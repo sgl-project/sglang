@@ -197,7 +197,6 @@ class TestKimiK3LoRARowsUnderDpAttention(CustomTestCase):
         self.assertFalse(inputs_whole)
 
 
-
 class TestKimiK3BankOnShards(CustomTestCase):
     def stack(self, *, carries):
         layers = {

@@ -45,7 +45,7 @@ from sglang.srt.layers.utils import pad_or_narrow_weight
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.true_on_policy import should_use_tp_invariant_row_linear
-from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_npu
+from sglang.srt.utils import is_cpu, is_hip, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator

@@ -15,9 +15,11 @@ serving packaging, through `_run_mm_processor` to the same worker pool; the
 sglang wrapper reaches it through its core.
 """
 
+import ast
 import asyncio
 import pathlib
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 

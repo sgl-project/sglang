@@ -3222,9 +3222,9 @@ class LoRAUpdateOutput(BaseReq, kw_only=True):
     pending: bool = False
 
 
-LoadLoRAAdapterReqOutput = (
-    LoadLoRAAdapterFromTensorsReqOutput
-) = UnloadLoRAAdapterReqOutput = RegisterLoRAAdapterReqOutput = LoRAUpdateOutput
+LoadLoRAAdapterReqOutput = LoadLoRAAdapterFromTensorsReqOutput = (
+    UnloadLoRAAdapterReqOutput
+) = RegisterLoRAAdapterReqOutput = LoRAUpdateOutput
 
 
 class BlockReqType(Enum):

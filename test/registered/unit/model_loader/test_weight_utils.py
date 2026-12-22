@@ -8,7 +8,6 @@ import tarfile
 import tempfile
 import unittest
 import weakref
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -330,6 +329,7 @@ class TestGGUFTensors(CustomTestCase):
                 torch.testing.assert_close(
                     embeddings, expected[token_ids], rtol=0, atol=0
                 )
+
 
 class _LiveBytes(TorchDispatchMode):
     """Peak bytes held by the tensors the dispatched ops allocate."""

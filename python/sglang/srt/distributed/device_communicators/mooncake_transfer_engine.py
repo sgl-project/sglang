@@ -16,7 +16,6 @@ from sglang.srt.runtime_context import (
     get_memory,
 )
 from sglang.srt.utils.common import run_with_deadline
-from sglang.srt.utils.device import get_device_module, is_npu
 from sglang.srt.utils.network import NetworkAddress, get_free_port, get_local_ip_auto
 
 logger = logging.getLogger(__name__)

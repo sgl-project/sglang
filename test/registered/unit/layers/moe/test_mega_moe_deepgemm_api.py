@@ -372,6 +372,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         torch.testing.assert_close(
             captured["topk_indices"], torch.tensor([[6, 7]] * 3 + [[-1, -1]])
         )
+
     def test_mega_gate_routes_vision_hash_and_padding(self):
         for is_hash in (False, True):
             for scale_in_topk in (False, True):

@@ -24,14 +24,17 @@ from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.lora.eviction_policy import get_eviction_policy
 from sglang.srt.lora.layers import BaseLayerWithLoRA, unwrap_lora_layer
 from sglang.srt.lora.lora import LoRAAdapter
-from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
+from sglang.srt.lora.lora_config import (
+    LORA_FUSED_MEMBER_SLOTS,
+    LORA_FUSED_MEMBERS,
+    PRESERVED_LORA_TARGET_NAMES,
+    LoRAConfig,
+    get_normalized_target_modules,
+)
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.utils import (
     ATTN_TP_LORA_MODULE_NAMES,
     EMBEDDING_NAMES,
-    LORA_FUSED_MEMBER_SLOTS,
-    LORA_FUSED_MEMBERS,
-    PRESERVED_LORA_TARGET_NAMES,
     REPLICATED_LINEAR_LORA_NAMES,
     ROW_PARALLELISM_LINEAR_LORA_NAMES,
     LoRAType,

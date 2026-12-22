@@ -1407,6 +1407,7 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
             "get_input_embedding() is not available in encoder_only mode"
         )
         return self.model.get_input_embedding(input_ids)
+
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
 

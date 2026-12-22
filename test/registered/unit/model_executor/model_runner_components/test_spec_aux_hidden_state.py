@@ -11,12 +11,8 @@ from sglang.srt.layers.aux_hidden_states import (
 )
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
 from sglang.srt.model_executor.model_runner_components import spec_aux_hidden_state
-from sglang.srt.model_executor.model_runner_components.misc_utils import (
-    resolve_aux_hidden_states_width,
-)
 from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (
     SpecAuxHiddenStateConfig,
-    _map_muse_target_layer_ids,
     _resolve_eagle_aux_hidden_state,
 )
 from sglang.srt.speculative.draft_parallel import legacy_draft_attn_tp_size
@@ -125,5 +121,7 @@ def test_an_mtp_depth_named_mtp_num_hidden_layers_counts_as_the_eagle_draft(
     )
 
     assert config.eagle_draft_num_layers == 1
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

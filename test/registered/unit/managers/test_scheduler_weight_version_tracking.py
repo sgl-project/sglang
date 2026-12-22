@@ -302,6 +302,7 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
         self.assertFalse(output.success)
         self.assertEqual(self.recorded, [])
 
+
 class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
     def test_rejects_all_runners_before_restoring_any_derived_weights(self):
         """A rejection (the weight cache, a derived-weight cache) is an answer,

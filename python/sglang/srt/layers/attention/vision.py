@@ -20,6 +20,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.runtime_context import (
     get_context,
+    get_exec,
     get_mm,
     get_parallel,
     get_platform,

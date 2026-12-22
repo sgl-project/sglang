@@ -192,6 +192,7 @@ class TestSamplingMaskMaterialization(CustomTestCase):
         self.assertEqual(finished.sampling_mask_rows.take().lengths.tolist(), [])
         self.assertEqual(running.sampling_mask_rows.take().lengths.tolist(), [2])
 
+
 class _PrefillReq(FakeReq):
     def __init__(self, *, rid: str, return_hidden_states):
         self.rid = rid

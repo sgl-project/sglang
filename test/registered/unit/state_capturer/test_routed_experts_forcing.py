@@ -15,7 +15,7 @@ from sglang.srt.layers.moe.topk import (
     fused_topk_softmax_torch_raw_logits,
     fused_topk_torch_native,
 )
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.runtime_context import get_forward
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.state_capturer.routed_experts_forcing import (

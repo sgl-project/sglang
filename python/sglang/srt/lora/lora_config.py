@@ -15,7 +15,7 @@
 import json
 import logging
 import os
-from typing import Dict, Iterable, Optional, Union
+from typing import Any, Dict, Iterable, Optional, Union
 
 from huggingface_hub import snapshot_download
 

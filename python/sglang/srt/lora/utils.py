@@ -330,7 +330,6 @@ def is_routed_only_fused_moe(module: torch.nn.Module) -> bool:
     )
 
 
-
 def get_stacked_multiply(
     module_name: str, base_model: Optional[torch.nn.Module] = None
 ) -> int:

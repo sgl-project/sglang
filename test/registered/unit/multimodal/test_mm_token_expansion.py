@@ -77,8 +77,17 @@ from sglang.srt.multimodal.media_io import (
     media_url_security_config,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
+from sglang.srt.multimodal.token_space_mm_process import (
+    TOKEN_SPACE_SERVING_SPEC_MAPPING,
+    TOKEN_SPACE_STRATEGY_MAPPING,
+)
 from sglang.srt.multimodal.token_space_mm_process import processor as processor_module
+from sglang.srt.multimodal.token_space_mm_process import (
+    register_token_space_models,
+    serving_spec_for,
+)
 from sglang.srt.multimodal.token_space_mm_process.expansion import (
     expand_token_placeholders,
 )

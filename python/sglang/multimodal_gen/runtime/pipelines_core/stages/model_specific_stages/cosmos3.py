@@ -28,7 +28,6 @@ import torch.nn.functional as F
 from sglang.kernels import get_kernel
 from sglang.multimodal_gen import envs as diffusion_envs
 from sglang.multimodal_gen.configs.post_training.rl_rollout import PRIMARY_STREAM
-from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.cache.conditioning import (
     _inference_cache,

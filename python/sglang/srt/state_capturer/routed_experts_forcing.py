@@ -40,7 +40,7 @@ from sglang.srt.utils.device import is_pin_memory_available
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location import ExpertLocationMetadata
     from sglang.srt.layers.moe.topk import TopKConfig
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.state_capturer.routed_experts import RoutedExpertsCapturer
 
 logger = logging.getLogger(__name__)

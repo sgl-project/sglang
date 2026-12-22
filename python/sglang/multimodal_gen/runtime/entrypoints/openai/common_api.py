@@ -48,18 +48,6 @@ class DiffusionModelCard(ModelCard):
     pipeline_class: Optional[str] = None
 
 
-def get_served_pipeline_class(server_args: ServerArgs):
-    """Resolve discovery metadata using the same explicit pipeline as serving."""
-    if server_args.pipeline_class_name:
-        return get_pipeline_class(server_args.pipeline_class_name)
-    model_info = get_model_info(
-        server_args.model_path,
-        backend=server_args.backend,
-        model_id=server_args.model_id,
-        revision=getattr(server_args, "revision", None),
-    )
-    return model_info.pipeline_cls if model_info else None
-
 def _build_model_card(
     server_args: ServerArgs, served_model_name: str
 ) -> DiffusionModelCard:

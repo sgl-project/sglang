@@ -301,6 +301,7 @@ class TestMultiTokenizerMixin(CustomTestCase):
             self.assertEqual(
                 _handle_output_by_index(output, i).indexer_topk_num_layers, 7
             )
+
     def test_batch_str_output_keeps_raw_replay_tensors(self):
         """Output-store requests read these tensors after IPC and the per-worker split."""
         output = _make_batch_str_output()

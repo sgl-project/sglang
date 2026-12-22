@@ -43,6 +43,7 @@ register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 REPO_ROOT = Path(__file__).resolve().parents[5]
 FIXTURES = REPO_ROOT / "rust" / "sglang-api-types" / "testdata" / "json_parity.json"
 
+
 class RustServer(enum.Enum):
     """What the Rust server does with a request field the schema lacks. Its
     decoder drops unknown keys, so a field it neither reads nor refuses is

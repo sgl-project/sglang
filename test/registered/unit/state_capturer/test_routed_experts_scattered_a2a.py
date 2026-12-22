@@ -235,7 +235,6 @@ class TestCaptureRoutedIdsOnly(CustomTestCase):
                     )
 
 
-
 class TestOutputRankHostCache(CustomTestCase):
     NUM_LAYERS = 3
     K = 2

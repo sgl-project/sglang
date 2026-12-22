@@ -208,6 +208,7 @@ class TestSchedulerLoRAUnload(CustomTestCase):
             events.append(("wait_stream", stream))
         )
         scheduler.tp_worker = Mock()
+
         def unload(req):
             events.append(("unload", req))
             return LoRAUpdateOutput(success=True)

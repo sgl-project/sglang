@@ -30,7 +30,6 @@ from sglang.srt.hf_transformers import AutoConfig
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.lora.backend.base_backend import BaseLoRABackend
 from sglang.srt.lora.lora_config import (
-    PRESERVED_LORA_TARGET_NAMES,
     LoRAConfig,
     get_normalized_target_modules,
 )

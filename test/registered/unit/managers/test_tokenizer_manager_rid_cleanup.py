@@ -68,12 +68,12 @@ from sglang.srt.managers.load_snapshot import (  # noqa: E402
 from sglang.srt.managers.multi_tokenizer_mixin import (  # noqa: E402
     MultiTokenizerRouter,
 )
+from sglang.srt.managers.output_store import TokenOutputCollector  # noqa: E402
 from sglang.srt.managers.pending_abort_table import PendingAbortTable  # noqa: E402
 from sglang.srt.managers.req_types import (  # noqa: E402
     MultimodalDataItem,
     MultimodalProcessorOutput,
 )
-from sglang.srt.managers.output_store import TokenOutputCollector  # noqa: E402
 from sglang.srt.managers.tokenizer_manager import (  # noqa: E402
     ReqState,
     TokenizerManager,

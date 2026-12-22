@@ -253,7 +253,6 @@ def test_manager_accepts_attention_tp_when_lora_inputs_stay_whole(monkeypatch):
     assert manager.attn_dp_enabled and manager.attn_tp_size == 2
 
 
-
 def test_dp_cuda_graph_global_routing_does_not_require_logprob_metadata(
     monkeypatch: pytest.MonkeyPatch,
 ):

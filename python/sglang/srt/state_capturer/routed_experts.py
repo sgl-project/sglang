@@ -235,6 +235,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         if self.sort_rows:
             slice_gpu = slice_gpu.sort(dim=-1).values
         return slice_gpu.to(self.host_dtype)
+
     def _get_local_slice(
         self,
         forward_batch: ForwardBatch,

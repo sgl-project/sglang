@@ -1924,6 +1924,7 @@ class ServingChatTestCase(CustomTestCase):
             self.chat._validate_request(req),
             "return_indexer_topk requires return_meta_info=true.",
         )
+
     def test_validate_request_rejects_output_store_without_meta_info(self):
         """meta_info is the only place a chat response can carry the ref; without it
         the stored object would leak."""

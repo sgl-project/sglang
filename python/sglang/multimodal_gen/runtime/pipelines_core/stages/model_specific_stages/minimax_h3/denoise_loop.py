@@ -685,7 +685,8 @@ def minimax_h3_denoise_loop(
                     on_denoised(
                         step,
                         video_target
-                        if rollout_ctx is not None or renoise_generator is not None
+                        if video_rollout_step is not None
+                        or renoise_generator is not None
                         else video_denoised_scratch,
                     )
 

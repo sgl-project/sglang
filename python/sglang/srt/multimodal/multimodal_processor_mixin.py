@@ -12,7 +12,6 @@ from sglang.srt.multimodal.media_budget import (
     wait_for_all,
     worker_result,
 )
-from sglang.srt.multimodal.media_errors import media_load_error
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
     GPUImageDecodeMode,

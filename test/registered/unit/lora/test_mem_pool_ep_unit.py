@@ -64,6 +64,7 @@ with mock.patch.dict(
         "sglang.srt.lora.lora": _LORA_ADAPTER_STUB,
     },
 ):
+    from sglang.srt.lora import mem_pool as mem_pool_module
     from sglang.srt.lora.mem_pool import (
         EMPTY_SLOT,
         LoRAMemoryPool,
@@ -1193,7 +1194,6 @@ class TestRoutedExpertBufferAllocation(unittest.TestCase):
             [t.shape[1] for t in fused.A_buffer["gate_up_proj_moe"]],
             [self.EXPERTS + 1] * 2,
         )
-
 
 
 if __name__ == "__main__":

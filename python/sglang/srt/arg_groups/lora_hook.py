@@ -279,6 +279,8 @@ def resolve_lora_moe_runner_backend(view: Any) -> dict:
         family,
     )
     return {"moe_runner_backend": backend}
+
+
 def _lora_targets_kv_b_proj(server_args: Any) -> bool:
     """Whether the CLI LoRA targets name ``kv_b_proj``.
 
@@ -291,7 +293,7 @@ def _lora_targets_kv_b_proj(server_args: Any) -> bool:
         return False
     if set(targets) == {"all"}:
         return use_mla_backend(server_args)
-    from sglang.srt.lora.utils import get_normalized_target_modules
+    from sglang.srt.lora.lora_config import get_normalized_target_modules
 
     return "kv_b_proj" in get_normalized_target_modules(targets)
 
