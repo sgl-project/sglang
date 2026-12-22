@@ -7697,7 +7697,7 @@ def decode_MediaInput(value: Any) -> MediaInput:
             return decode_MediaItems(value)
         if isinstance(value[0], list) or value[0] is None:
             return decode_MediaItemsList(value)
-        raise _invalid_type(value, expected="one of the MediaInput list shapes")
+        return decode_MediaItems(value)
     raise _invalid_type(value, expected="one of the MediaInput shapes")
 
 

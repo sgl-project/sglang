@@ -55,6 +55,17 @@ class TestGenerateContract(CustomTestCase):
 
 
 class TestGenerateRouteGate(CustomTestCase):
+    def test_invalid_first_media_item_error(self):
+        app = FastAPI()
+        app.add_api_route("/generate", http_server.generate_request, methods=["POST"])
+        client = TestClient(app)
+        expected = "invalid type: integer `1`, expected one of the MediaItem shapes"
+        for field in ("image_data", "video_data", "audio_data"):
+            with self.subTest(field=field):
+                response = client.post("/generate", json={"text": "hi", field: [1]})
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json()["error"], expected)
+
     def test_route_checks_the_contract_and_serve_does_not(self):
         """`/generate` refuses a contract violation before serving it;
         `serve_generate_request`, which routes with their own parser call,

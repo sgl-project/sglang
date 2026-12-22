@@ -1067,9 +1067,15 @@ fn emit_untagged_codec(out: &mut String, ctx: &Ctx, m: &MessageModel, variants: 
                     decode_expr(a)
                 ));
             }
-            de.push_str(&format!(
-                "        raise _invalid_type(value, expected=\"one of the {name} list shapes\")\n"
-            ));
+            if name == "MediaInput" {
+                // /generate reports the invalid MediaItem for a malformed flat
+                // list. Let the first list arm validate it as before.
+                de.push_str(&format!("        return {}\n", decode_expr(claimants[0])));
+            } else {
+                de.push_str(&format!(
+                    "        raise _invalid_type(value, expected=\"one of the {name} list shapes\")\n"
+                ));
+            }
             continue;
         }
         let check = match shape {
