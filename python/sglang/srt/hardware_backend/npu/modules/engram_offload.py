@@ -19,7 +19,8 @@ from torch import nn
 
 from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
 from sglang.srt.arg_groups.engram_config import EngramPoolConfig
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.layers.engram import EngramLayout, _e8m0_to_float
 from sglang.srt.runtime_context import (
     get_exec,
@@ -127,6 +128,24 @@ class EngramOffloadManager:
             owner * self.rows_per_slot
             + table.block_offset // table.entry_bytes
             + ids % table.rows
+        )
+
+    def encode_ids_fused(
+        self, ids: torch.Tensor, table: EngramOffloadTable, buffers: _OffloadForwardBuffers
+    ) -> None:
+        from sglang.kernels.ops.embeddings.engram_offload_encode import (
+            engram_offload_encode,
+        )
+
+        self.prepare_owners(ids.device)
+        engram_offload_encode(
+            ids,
+            self._owners,
+            buffers.ids,
+            buffers.count,
+            table_rows=table.rows,
+            rows_per_slot=self.rows_per_slot,
+            block_off=table.block_offset // table.entry_bytes,
         )
 
     def finish_load(self, layer_index: int) -> None:
@@ -559,10 +578,17 @@ class NpuEngramOffloadBackend:
                 ],
                 dim=0,
             )
-        # Layer IDs are a strided [T, L, H] slice; preserve [T, H] for copy_.
-        encoded = self._manager.encode_ids(indices, self._table)
-        buffers.ids[:count].view(indices.shape).copy_(encoded)
-        buffers.count.fill_(count)
+        if (
+            envs.SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_ENCODE.get()
+            and is_npu_arch35()
+            and indices.dtype == torch.int64
+        ):
+            self._manager.encode_ids_fused(indices, self._table, buffers)
+        else:
+            # Layer IDs can be a strided [T, L, H] slice.
+            encoded = self._manager.encode_ids(indices, self._table)
+            buffers.ids[:count].view(indices.shape).copy_(encoded)
+            buffers.count.fill_(count)
         ret = self._manager.entry_gather(
             buffers.staging,
             buffers.ids,

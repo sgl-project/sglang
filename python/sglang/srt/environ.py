@@ -2413,6 +2413,7 @@ class Envs:
     SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE = EnvBool(False)
     # Opt in to the shared Triton Engram hash kernel on Ascend A5.
     SGLANG_NPU_ENGRAM_HASH_TRITON = EnvBool(False)
+    SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_ENCODE = EnvBool(False)
     # Debug: compare every staged engram layer with the table lookup (one sync a layer).
     SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)
 
