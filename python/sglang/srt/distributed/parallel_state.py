@@ -1643,7 +1643,9 @@ class GroupCoordinator:
         if output_tensor_list is not None:
             # TODO(ch-wan): support other backends
             return torch.distributed.all_gather(
-                output_tensor_list, input_, group=self.device_group
+                output_tensor_list,
+                input_,
+                group=self.cpu_group if input_.is_cpu else self.device_group,
             )
 
         assert -input_.dim() <= dim < input_.dim(), (
@@ -1676,7 +1678,7 @@ class GroupCoordinator:
             if is_shm_available(input_.dtype, self.world_size, self.local_size):
                 return torch.ops.sgl_kernel.shm_allgather(input_, dim)
             else:
-                all_gather_single(output_tensor, input_, group=self.device_group)
+                all_gather_single(output_tensor, input_, group=self.cpu_group)
         else:
             self.all_gather_into_tensor(output_tensor, input_)
 

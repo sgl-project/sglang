@@ -721,6 +721,16 @@ def _run_variable_collectives_gloo(rank, init_method):
             patch.object(parallel_state, "_is_cpu", True),
             parallel_state.envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(False),
         ):
+            # PP send-allgather can carry host shards even when the device
+            # group has no CPU backend. Only the real Gloo group can serve them.
+            with patch.object(comm, "device_group", object()):
+                shard = torch.arange(3) + rank * 3
+                expected = torch.arange(6)
+                torch.testing.assert_close(comm.all_gather(shard, dim=0), expected)
+                parts = [torch.empty_like(shard) for _ in range(world_size)]
+                comm.all_gather(shard, output_tensor_list=parts)
+                torch.testing.assert_close(torch.cat(parts), expected)
+
             for sizes in (None, [2, 2], [1, 3], [0, 2], [2, 0], [0, 0]):
                 counts = sizes if sizes is not None else [2, 2]
                 base = torch.arange(sum(counts) * 3, dtype=torch.float32).reshape(-1, 3)
