@@ -59,11 +59,18 @@ def main():
         args.cycles + 2
     )  # the prepare stage: build every library before the ranks need it
     prebuild_s = time.perf_counter() - t
+    engine_kwargs = json.loads(args.engine_kwargs)
+    # Match the main demo's prompt batching as well as its cold-cache state.
+    if not engine_kwargs.get("enable_dynamic_batch_tokenizer") and all(
+        engine_kwargs.get(key, 1) == 1
+        for key in ("dp_size", "attn_dp_size", "dwdp_size")
+    ):
+        engine_kwargs.setdefault("enable_tokenizer_batch_encode", True)
     llm = sgl.Engine(
         model_path=args.model_path,
         tp_size=args.tp_size,
         disable_flashinfer_autotune=True,
-        **json.loads(args.engine_kwargs),
+        **engine_kwargs,
     )
     try:
         run_demo(llm, args, shapes, prebuild_s)

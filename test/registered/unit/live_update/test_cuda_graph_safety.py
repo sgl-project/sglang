@@ -55,6 +55,8 @@ from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     GraphRollbackError,
     GraphUpdateRefused,
     KernelCommunication,
+    KernelRef,
+    Launch,
     OpSwap,
     RegionSwap,
     is_random,
@@ -75,10 +77,19 @@ PLAN = rpc._kernel_plan(PARAMS)
 
 class TestGraphCoordination(CustomTestCase):
     def test_cuda_graph_demo_batching_and_failed_flush(self):
-        script = (
-            Path(__file__).resolve().parents[4]
-            / "scripts/playground/live_update_cuda_graph_demo.py"
-        )
+        playground = Path(__file__).resolve().parents[4] / "scripts/playground"
+        for script in (
+            playground / "live_update_cuda_graph_demo.py",
+            playground / "live_update_cuda_graph_newso/demo.py",
+        ):
+            with (
+                self.subTest(script=script),
+                patch.object(sys, "path", sys.path.copy()),
+                patch.dict(sys.modules, newso_silu=Mock()),
+            ):
+                self._check_demo_batching(script)
+
+    def _check_demo_batching(self, script):
         flag = "enable_tokenizer_batch_encode"
         with tempfile.TemporaryDirectory() as out:
             argv = [str(script), "--out-dir", out, "--tp-size", "2"]
@@ -110,6 +121,46 @@ class TestGraphCoordination(CustomTestCase):
                     else:
                         self.assertIs(kwargs[flag], expected)
                     llm.shutdown.assert_called_once_with()
+
+    def test_inferred_grid_must_match_the_captured_shape_before_replay(self):
+        # The initial shapes fit a 2x rule, but a partially filled last CTA
+        # needs just three blocks at the additional captured shape.
+        def launch(n):
+            return Launch(grid=(n, 1, 1), block=(128, 1, 1))
+
+        old, new = KernelRef(name="old", func=1), KernelRef(name="new", func=2)
+        step = GraphStep(updater=Mock())
+        step.updater.registry.entries.return_value = [Mock()]
+        with (
+            patch.object(rpc, "_rank", return_value=0),
+            patch.object(rpc, "_gather", side_effect=lambda vote: [vote]),
+            patch.object(
+                rpc,
+                "_calls",
+                side_effect=[
+                    [[(old, launch(1))], [(old, launch(4))]],
+                    [[(new, launch(2))], [(new, launch(8))]],
+                ]
+                * 2,
+            ),
+            patch.object(driver, "kernel_nodes", return_value=[Mock(func=1)]),
+            patch.object(rpc, "activation_site", return_value=(3, 128, launch(2))),
+            patch.object(rpc, "_activation_calls", return_value=(None, Mock(), Mock())),
+            patch.object(
+                rpc, "probe", side_effect=[[(old, launch(2))], [(new, launch(3))]]
+            ),
+            patch.object(rpc, "canary") as canary,
+        ):
+            params = dict(PARAMS, shapes=[[4, 128], [16, 128]], infer_launch=True)
+            for enabled, reason in (
+                (True, "launch changed at 3x128"),
+                (False, "requires a canary"),
+            ):
+                result = rpc._swap(step, dict(params, canary=enabled))
+                self.assertFalse(result["applied"])
+                self.assertIs(step.graph_plan.action, GraphAction.RECAPTURE)
+                self.assertIn(reason, step.graph_plan.reasons[0])
+            canary.assert_not_called()
 
     def test_registry_adapter_and_recording_share_dispatch_and_sites(self):
         from sglang.srt.live_update.cuda_graph import recording, region_record, registry

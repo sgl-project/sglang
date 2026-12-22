@@ -46,6 +46,11 @@ executables with the requested tag. Each `details` item reports the zero-based
 `index` within that tag's current registry order, median `us` and `replaced`
 status. Indices are not stable across recaptures.
 
+Compare matching shapes through the engine's `graph.replay()` path. For
+accuracy checks, flush the prefix cache before each generation and submit the
+same prompts together: different batch boundaries can change greedy output
+even when undo restores every node.
+
 Each swap or edit commits only when all participating ranks succeed. If swap A
 committed and swap B fails during apply, the failing rank rolls back its partial
 work and successful peers undo only B. After a clean rollback you can retry B
@@ -56,6 +61,13 @@ The dense activation RPC checks distinct captured input sizes in addition to the
 explicit probe shapes. It reads `ActivationParams` from the old launch, not just
 the grid dimensions. It cannot infer shapes for arbitrary kernel ABIs. A changed
 specialization or an unsupported activation layout requires recapture.
+
+With `infer_launch=True`, the RPC checks an inferred rule against the new
+launcher's grid, block and dynamic shared memory at every captured shape.
+An inferred override requires the canary. A mismatch requests recapture
+before replaying that shape, even if extra blocks would only process padding.
+An explicit `block` override is a separate experiment: its default grid
+scaling preserves thread coverage, not the replacement's actual CTA count.
 
 ### Programmatic dependent launch (PDL)
 

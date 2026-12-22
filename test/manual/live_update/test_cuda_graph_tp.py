@@ -80,6 +80,7 @@ class TestCudaGraphTensorParallel(unittest.TestCase):
             model_path=ARGS.model_path,
             tp_size=ARGS.tp_size,
             disable_flashinfer_autotune=True,
+            enable_tokenizer_batch_encode=True,
         )
         cls.addClassCleanup(cls.llm.shutdown)
         h = ARGS.intermediate_size // ARGS.tp_size
