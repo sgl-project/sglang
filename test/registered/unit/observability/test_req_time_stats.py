@@ -24,7 +24,7 @@ from sglang.srt.observability.trace import SpanAttributes
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 def _round_trip(
@@ -39,6 +39,35 @@ def _round_trip(
 
 def _meta_info(stats: rts.SchedulerReqTimeStats) -> dict:
     return _round_trip(stats.to_output_time_stats()).to_meta_info()
+
+
+class TestOutputTimeStatsKeepUnsetStamps(CustomTestCase):
+    def test_unset_stamp_stays_unset(self):
+        stats = rts.SchedulerReqTimeStats(enable_metrics=True)
+        stats.forward_entry_time = 123.456
+        stats.prefill_finished_time = 0.0
+
+        with mock.patch.object(rts, "global_diff_realtime_monotonic", 1_000_000.0):
+            sent = _round_trip(stats.to_output_time_stats())
+
+        self.assertIsNone(sent.prefill_finished_time)
+        self.assertNotIn("prefill_finished_time", sent.to_meta_info())
+        self.assertAlmostEqual(sent.forward_entry_time, 1_000_123.456)
+
+    def test_metrics_disabled_still_sends_time_stats(self):
+        # Scheduler timestamps are recorded for every request, so the output
+        # stats are sent even when Prometheus metrics are off; only stamps
+        # that were never recorded stay None.
+        stats = rts.SchedulerReqTimeStats()
+        stats.forward_entry_time = 123.456
+        stats.prefill_finished_time = 0.0
+
+        with mock.patch.object(rts, "global_diff_realtime_monotonic", 1_000_000.0):
+            sent = _round_trip(stats.to_output_time_stats())
+
+        self.assertAlmostEqual(sent.forward_entry_time, 1_000_123.456)
+        self.assertIsNone(sent.prefill_finished_time)
+        self.assertNotIn("prefill_finished_time", sent.to_meta_info())
 
 
 class TestOutputMetaInfo(CustomTestCase):
@@ -205,6 +234,25 @@ class TestQueueTimeAcrossRetraction(CustomTestCase):
         stats.set_quick_finish_time(self.T0 + 1.30)
 
         self.assertAlmostEqual(stats.get_queueing_time(), 0.35)
+
+    def test_decode_rebootstrap_keeps_first_token_time(self):
+        """A rebootstrapped decode request re-runs the prebuilt step; the first
+        token's time must not move to the resume, but the decode-loop base must."""
+        stats = self._stats(disagg_mode=rts.DisaggregationMode.DECODE)
+        stats.set_decode_prebuilt_finish_time(self.T0 + 0.10)
+        stats.set_retract_time(self.T0 + 0.50)
+        stats.set_decode_prebuilt_finish_time(self.T0 + 1.25)
+
+        sent = _round_trip(stats.to_output_time_stats())
+        self.assertAlmostEqual(
+            sent.decode_prebuilt_finish_time,
+            rts.convert_time_to_realtime(self.T0 + 0.10),
+        )
+        with mock.patch.object(stats, "trace_slice") as trace_slice:
+            stats.set_last_decode_finish_time(self.T0 + 1.30)
+        trace_slice.assert_called_once_with(
+            rts.RequestStage.DECODE_LOOP, self.T0 + 1.25, self.T0 + 1.30, mock.ANY
+        )
 
     def test_prefill_retry_reset_discards_earlier_attempt_waits(self):
         stats = self._stats(disagg_mode=rts.DisaggregationMode.PREFILL)

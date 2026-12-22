@@ -5,11 +5,15 @@ from typing import List, Tuple, Union
 
 import numpy as np
 import torch
+from transformers import ProcessorMixin
 
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.glm4v import Glm4vForConditionalGeneration
 from sglang.srt.models.glm4v_moe import Glm4vMoeForConditionalGeneration
+from sglang.srt.multimodal.exact_gpu_image_preprocess import (
+    with_exact_gpu_image_preprocess,
+)
 from sglang.srt.multimodal.media_io import GLM_MEDIA_CONFIG_KEYS
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
@@ -18,7 +22,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
-from sglang.srt.utils import print_warning_once
+from sglang.srt.utils import is_cuda, print_warning_once
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 try:
@@ -30,6 +34,8 @@ try:
     from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
 except ImportError:
     Glm5NextForConditionalGeneration = None
+
+_is_cuda = is_cuda()
 
 GLM_VIDEO_DEFAULT_FPS = 2.0
 GLM_VIDEO_DEFAULT_MAX_FRAMES = 2048
@@ -505,8 +511,19 @@ def _passthrough_video_metadata(video, video_config):
     return _glm_video_metadata(num_frames, fps, num_frames / fps, range(num_frames))
 
 
+def _glm4v_uses_mrope(hf_config) -> bool:
+    """Match ``ModelConfig.model_is_mrope`` so processor and runner stay aligned."""
+    text_config = getattr(hf_config, "text_config", None) or hf_config
+    rope_cfg = getattr(text_config, "rope_parameters", None) or getattr(
+        text_config, "rope_scaling", None
+    )
+    return isinstance(rope_cfg, dict) and "mrope_section" in rope_cfg
+
+
 class Glm4vImageProcessor(SGLangBaseProcessor):
+    pixel_values_in_model_dtype = True
     smart_rgb_conversion = True
+    generates_input_ids_from_raw_prompt = True
     video_preprocessing_device = "cpu"
     models = [
         m
@@ -521,6 +538,12 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
+        if (
+            _is_cuda
+            and not self.disable_fast_image_processor
+            and isinstance(_processor, ProcessorMixin)
+        ):
+            self._processor = with_exact_gpu_image_preprocess(_processor)
 
         # GLM-V specific tokens
         self.IMAGE_TOKEN = "<|image|>"
@@ -576,6 +599,9 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         return [offset for offset in all_offsets if not is_video_offset(offset)]
 
     def compute_mrope_positions(self, input_ids, mm_items):
+        if not _glm4v_uses_mrope(self.hf_config):
+            return None, None
+
         image_grid_thw = None
         video_grid_thw = None
         for item in mm_items:
@@ -618,6 +644,13 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             video_data=video_urls,
             multimodal_tokens=self.mm_tokens,
         )
+        num_images = sum(item is not None for item in image_data or [])
+        if num_images and not base_output.images:
+            raise ValueError(
+                f"Received {num_images} image(s), but the prompt has no "
+                f"{self.IMAGE_TOKEN} placeholder. Check the chat template or "
+                "input token IDs."
+            )
 
         video_metadata = None
         videos_kwargs = None
@@ -695,14 +728,20 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         )
 
         input_ids = input_ids.flatten()
-        mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
-            input_ids=input_ids.unsqueeze(0),
-            hf_config=self.hf_config,
-            image_grid_thw=getattr(ret, "image_grid_thw", None),
-            video_grid_thw=getattr(ret, "video_grid_thw", None),
-            attention_mask=getattr(ret, "attention_mask", None),
-        )
-        mrope_positions = mrope_positions.squeeze(1)
+        if _glm4v_uses_mrope(self.hf_config):
+            mrope_positions, mrope_position_delta = (
+                MRotaryEmbedding.get_rope_index_glm4v(
+                    input_ids=input_ids.unsqueeze(0),
+                    hf_config=self.hf_config,
+                    image_grid_thw=getattr(ret, "image_grid_thw", None),
+                    video_grid_thw=getattr(ret, "video_grid_thw", None),
+                    attention_mask=getattr(ret, "attention_mask", None),
+                )
+            )
+            mrope_positions = mrope_positions.squeeze(1)
+        else:
+            mrope_positions = None
+            mrope_position_delta = None
 
         return MultimodalProcessorOutput(
             input_ids=input_ids.tolist(),

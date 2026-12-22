@@ -11,7 +11,8 @@ export const KimiK2Deployment = () => {
         { id: 'b300', label: 'B300', default: false },
         { id: 'mi300x', label: 'MI300X', default: false },
         { id: 'mi325x', label: 'MI325X', default: false },
-        { id: 'mi355x', label: 'MI355X', default: false }
+        { id: 'mi355x', label: 'MI355X', default: false },
+        { id: 'xeon', label: 'XEON', default: false }
       ]
     },
     modelname: {
@@ -20,6 +21,10 @@ export const KimiK2Deployment = () => {
       items: [
         { id: 'instruct', label: 'Kimi-K2-Instruct', default: true },
         { id: 'thinking', label: 'Kimi-K2-Thinking', default: false }
+      ],
+      getDynamicItems: (values) => [
+        { id: 'instruct', label: 'Kimi-K2-Instruct', default: true },
+        { id: 'thinking', label: 'Kimi-K2-Thinking', default: false, disabled: values.hardware === 'xeon' }
       ]
     },
     strategy: {
@@ -28,8 +33,8 @@ export const KimiK2Deployment = () => {
       type: 'checkbox',
       items: [
         { id: 'tp', label: 'TP', default: true, required: true },
-        { id: 'dp', label: 'DP attention', default: false },
-        { id: 'ep', label: 'EP', default: false }
+        { id: 'dp', label: 'DP attention', default: false, disabledWhen: (v) => v.hardware === 'xeon' },
+        { id: 'ep', label: 'EP', default: false, disabledWhen: (v) => v.hardware === 'xeon' }
       ]
     },
     reasoning: {
@@ -38,6 +43,10 @@ export const KimiK2Deployment = () => {
       items: [
         { id: 'disabled', label: 'Disabled', default: true },
         { id: 'enabled', label: 'Enabled', default: false }
+      ],
+      getDynamicItems: (values) => [
+        { id: 'disabled', label: 'Disabled', default: true },
+        { id: 'enabled', label: 'Enabled', default: false, disabled: values.hardware === 'xeon' }
       ]
     },
     toolcall: {
@@ -72,12 +81,17 @@ export const KimiK2Deployment = () => {
 
     cmd += `  --model-path ${modelName}`;
 
+    const isXeon = hardware === 'xeon';
+    if (isXeon) {
+      cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule`;
+    }
+
     const strategyArray = Array.isArray(strategy) ? strategy : [];
-    cmd += ` \\\n  --tp 8`;
-    if (strategyArray.includes('dp')) {
+    cmd += isXeon ? ` \\\n  --tp 6` : ` \\\n  --tp 8`;
+    if (!isXeon && strategyArray.includes('dp')) {
       cmd += ` \\\n  --attn-dp-size 4`;
     }
-    if (strategyArray.includes('ep')) {
+    if (!isXeon && strategyArray.includes('ep')) {
       cmd += ` \\\n  --ep 4`;
     }
 
@@ -161,7 +175,15 @@ export const KimiK2Deployment = () => {
   }, []);
 
   const handleRadioChange = (optionName, value) => {
-    setValues((prev) => ({ ...prev, [optionName]: value }));
+    setValues((prev) => {
+      const next = { ...prev, [optionName]: value };
+      if (optionName === 'hardware' && value === 'xeon') {
+        next.modelname = 'instruct';
+        next.reasoning = 'disabled';
+        next.strategy = (next.strategy || []).filter((id) => id === 'tp');
+      }
+      return next;
+    });
   };
 
   const handleCheckboxChange = (optionName, itemId, isChecked) => {
@@ -192,20 +214,20 @@ export const KimiK2Deployment = () => {
   };
   const cardStyle = {
     padding: '8px 12px',
-    border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}`,
-    borderLeft: `3px solid ${isDark ? '#E85D4D' : '#D45D44'}`,
+    border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`,
+    borderLeft: '3px solid #D45D44',
     borderRadius: '4px',
     display: 'flex',
     alignItems: 'center',
     gap: '12px',
-    background: isDark ? '#1f2937' : '#fff',
+    background: isDark ? '#242424' : '#ffffff',
   };
   const titleStyle = {
     fontSize: '13px',
     fontWeight: '600',
     minWidth: '140px',
     flexShrink: 0,
-    color: isDark ? '#e5e7eb' : 'inherit',
+    color: isDark ? '#ededed' : 'inherit',
   };
   const itemsStyle = {
     display: 'flex',
@@ -217,7 +239,7 @@ export const KimiK2Deployment = () => {
   };
   const labelBaseStyle = {
     padding: '4px 10px',
-    border: `1px solid ${isDark ? '#9ca3af' : '#d1d5db'}`,
+    border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`,
     borderRadius: '3px',
     cursor: 'pointer',
     display: 'inline-flex',
@@ -231,8 +253,8 @@ export const KimiK2Deployment = () => {
     minWidth: '45px',
     textAlign: 'center',
     flex: 1,
-    background: isDark ? '#374151' : '#fff',
-    color: isDark ? '#e5e7eb' : 'inherit',
+    background: isDark ? '#181818' : '#ffffff',
+    color: isDark ? '#ededed' : 'inherit',
   };
   const checkedStyle = {
     background: '#D45D44',
@@ -254,28 +276,28 @@ export const KimiK2Deployment = () => {
     flex: 1,
     padding: '8px 10px',
     borderRadius: '4px',
-    border: `1px solid ${isDark ? '#4b5563' : '#d1d5db'}`,
-    background: isDark ? '#111827' : '#fff',
-    color: isDark ? '#e5e7eb' : '#111827',
+    border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`,
+    background: isDark ? '#181818' : '#ffffff',
+    color: isDark ? '#ededed' : '#171717',
     fontSize: '13px',
   };
   const commandDisplayStyle = {
     flex: 1,
     padding: '12px 16px',
-    background: isDark ? '#111827' : '#f5f5f5',
+    background: isDark ? '#141415' : '#f5f5f5',
     borderRadius: '6px',
     fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
     fontSize: '12px',
     lineHeight: '1.5',
-    color: isDark ? '#e5e7eb' : '#374151',
+    color: isDark ? '#ededed' : '#171717',
     whiteSpace: 'pre-wrap',
     overflowX: 'auto',
     margin: 0,
-    border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}`,
+    border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`,
   };
 
   return (
-    <div style={containerStyle} className="not-prose">
+    <div style={containerStyle} className="not-prose sg-command-visualizer sg-legacy-plate">
       {Object.entries(options).map(([key, option]) => {
         if (option.condition && !option.condition(values)) {
           return null;

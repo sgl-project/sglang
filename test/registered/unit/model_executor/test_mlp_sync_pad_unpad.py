@@ -32,10 +32,11 @@ from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
 from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
     EAGLEDraftExtendCudaGraphRunner,
 )
+from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _mock_model_runner(seq_len_fill_value: int = 1) -> MagicMock:
@@ -296,6 +297,30 @@ class TestMlpSyncPadUnpad(CustomTestCase):
             logits_output.mm_input_embeds, mm_input_embeds[:real]
         )
         self.assertEqual(logits_output.next_token_logits.shape[0], 1)
+
+    def test_draft_extend_unpad_accepts_a_depth_without_hidden_states(self):
+        """The last chain MTP depth captures no hidden states; unpadding must still
+        slice its logits instead of indexing the missing states."""
+        spec_info = SimpleNamespace(
+            num_tokens_per_req=4,
+            spec_input_type=SpecInputType.EAGLE_DRAFT_EXTEND,
+            hidden_states=None,
+        )
+        fb = ForwardBatch(
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            batch_size=2,
+            input_ids=torch.arange(8),
+            req_pool_indices=torch.tensor([1, 2]),
+            seq_lens=torch.tensor([5, 6]),
+            out_cache_loc=torch.arange(8),
+            seq_lens_sum=11,
+            positions=torch.arange(8),
+            spec_info=spec_info,
+        )
+        logits_output = _logits_output(16)
+        fb.post_forward_mlp_sync_batch(logits_output)
+        self.assertEqual(logits_output.next_token_logits.shape[0], 8)
+        self.assertIsNone(logits_output.hidden_states)
 
     def test_draft_extend_dummy_request_pads_cpu_and_gpu_lens(self):
         spec_info = MagicMock()

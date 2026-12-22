@@ -88,6 +88,7 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         video_metadata=None,
         image_device=None,
         video_device=None,
+        gpu_image_decode=None,
         compute_mrope_positions=False,
         package_output=None,
     ):
@@ -100,6 +101,7 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             video_metadata: Per-video frame metadata, in video order.
             image_device, video_device: Preprocessing devices; None keeps defaults.
                 Videos also decode on CPU when `video_device` is "cpu".
+            gpu_image_decode: Image decode mode; None keeps the class default.
             compute_mrope_positions: Also return M-RoPE positions; off for trainers
                 such as Megatron Bridge that compute them themselves.
             package_output: Runs on the BatchFeature in the same worker task,
@@ -117,6 +119,7 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             audio_sample_rate=self.strategy.audio_sample_rate,
             discard_alpha_channel=self.strategy.discard_alpha_channel,
             video_decode_device=video_device,
+            gpu_image_decode=gpu_image_decode,
         )
         request_options = dict(image_device=image_device, video_device=video_device)
         media_items = self._list_media_items(sources, loaded, video_metadata)

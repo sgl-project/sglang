@@ -164,53 +164,31 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
             )
             seqlens_expanded = cache_seqlens
             seqlens_expanded_size = bs
-
-            flashmla_metadata = None
-            if self.dsa_decode_impl == "flashmla_kv":
-                flashmla_metadata = self._compute_flashmla_metadata(
-                    cache_seqlens=dsa_cache_seqlens,
-                    seq_len_q=1,
-                )
-
-            return PrecomputedMetadata(
-                cache_seqlens=cache_seqlens,
-                cu_seqlens_k=cu_seqlens_k,
-                req_pool_indices=req_pool_indices,
-                page_indices=page_indices,
-                real_page_table=real_page_table,
-                seqlens_expanded=seqlens_expanded,
-                dsa_cache_seqlens=dsa_cache_seqlens,
-                dsa_cu_seqlens_k=dsa_cu_seqlens_k,
-                seqlens_expanded_size=seqlens_expanded_size,
-                max_len=max_len,
-                max_seqlen_k=max_len,
-                flashmla_metadata=flashmla_metadata,
-            )
-
-        # Convert to int32 and compute cumsum
-        cache_seqlens = seq_lens.to(torch.int32)
-        cu_seqlens_k = compute_cu_seqlens(cache_seqlens)
-
-        # Get page indices from cache
-        page_indices = self.req_to_token[req_pool_indices, :max_len].contiguous()
-
-        # Compute DSA seqlens
-        dsa_cache_seqlens = compute_dsa_seqlens(
-            cache_seqlens,
-            dsa_index_topk=self.dsa_index_topk,
-            index_kpool=self.dsa_index_kpool,
-        )
-        seqlens_expanded = cache_seqlens
-        seqlens_expanded_size = seqlens_expanded.shape[0]
-
-        # Compute DSA cumsum
-        dsa_cu_seqlens_k = compute_cu_seqlens(dsa_cache_seqlens)
-
-        # Transform page table if needed
-        if self.physical_page_size > 1:
-            real_page_table = self._transform_table_1_to_real(page_indices)
         else:
-            real_page_table = None  # Will use page_indices directly
+            # Convert to int32 and compute cumsum
+            cache_seqlens = seq_lens.to(torch.int32)
+            cu_seqlens_k = compute_cu_seqlens(cache_seqlens)
+
+            # Get page indices from cache
+            page_indices = self.req_to_token[req_pool_indices, :max_len].contiguous()
+
+            # Compute DSA seqlens
+            dsa_cache_seqlens = compute_dsa_seqlens(
+                cache_seqlens,
+                dsa_index_topk=self.dsa_index_topk,
+                index_kpool=self.dsa_index_kpool,
+            )
+            seqlens_expanded = cache_seqlens
+            seqlens_expanded_size = seqlens_expanded.shape[0]
+
+            # Compute DSA cumsum
+            dsa_cu_seqlens_k = compute_cu_seqlens(dsa_cache_seqlens)
+
+            # Transform page table if needed
+            if self.physical_page_size > 1:
+                real_page_table = self._transform_table_1_to_real(page_indices)
+            else:
+                real_page_table = None  # Will use page_indices directly
 
         # Compute FlashMLA metadata if needed
         flashmla_metadata = None
@@ -298,70 +276,50 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
                 physical_page_size=self.real_page_span,
                 next_n=self.speculative_num_draft_tokens,
             )
+        else:
+            # Cache seqlens with draft tokens
+            cache_seqlens = (seq_lens + self.speculative_num_draft_tokens).to(
+                torch.int32
+            )
+            cu_seqlens_k = compute_cu_seqlens(cache_seqlens)
 
-            flashmla_metadata = None
-            if self.dsa_decode_impl == "flashmla_kv":
-                flashmla_metadata = self._compute_flashmla_metadata(
-                    cache_seqlens=dsa_cache_seqlens,
-                    seq_len_q=1,
-                )
+            # Page indices (repeated for each draft token)
+            page_indices = self.req_to_token[req_pool_indices, :max_seqlen_k]
+            page_indices = torch.repeat_interleave(
+                page_indices, repeats=self.speculative_num_draft_tokens, dim=0
+            ).contiguous()
 
-            return PrecomputedMetadata(
-                cache_seqlens=cache_seqlens,
-                cu_seqlens_k=cu_seqlens_k,
-                req_pool_indices=req_pool_indices,
-                page_indices=page_indices,
-                real_page_table=real_page_table,
-                seqlens_expanded=seqlens_expanded,
-                dsa_cache_seqlens=dsa_cache_seqlens,
-                dsa_cu_seqlens_k=dsa_cu_seqlens_k,
-                seqlens_expanded_size=seqlens_expanded_size,
-                max_len=-1,
-                max_seqlen_k=max_seqlen_k,
-                flashmla_metadata=flashmla_metadata,
+            # Generate expanded seqlens on device. seq_lens_cpu is optional for DSA
+            # CUDA graph replay, so this fallback must not require a host mirror.
+            extend_seq_lens = torch.full(
+                (bs,),
+                self.speculative_num_draft_tokens,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            seqlens_expanded = seqlens_expand_triton(
+                extend_seq_lens,
+                cache_seqlens,
+                bs * self.speculative_num_draft_tokens,
+                self.speculative_num_draft_tokens,
             )
 
-        # Cache seqlens with draft tokens
-        cache_seqlens = (seq_lens + self.speculative_num_draft_tokens).to(torch.int32)
-        cu_seqlens_k = compute_cu_seqlens(cache_seqlens)
+            # Compute DSA seqlens
+            dsa_cache_seqlens = compute_dsa_seqlens(
+                seqlens_expanded,
+                self.dsa_index_topk,
+                index_kpool=self.dsa_index_kpool,
+            )
+            seqlens_expanded_size = seqlens_expanded.shape[0]
 
-        # Page indices (repeated for each draft token)
-        page_indices = self.req_to_token[req_pool_indices, :max_seqlen_k]
-        page_indices = torch.repeat_interleave(
-            page_indices, repeats=self.speculative_num_draft_tokens, dim=0
-        ).contiguous()
+            # DSA cumsum
+            dsa_cu_seqlens_k = compute_cu_seqlens(dsa_cache_seqlens)
 
-        # Generate expanded seqlens on device. seq_lens_cpu is optional for DSA
-        # CUDA graph replay, so this fallback must not require a host mirror.
-        extend_seq_lens = torch.full(
-            (bs,),
-            self.speculative_num_draft_tokens,
-            dtype=torch.int32,
-            device=self.device,
-        )
-        seqlens_expanded = seqlens_expand_triton(
-            extend_seq_lens,
-            cache_seqlens,
-            bs * self.speculative_num_draft_tokens,
-            self.speculative_num_draft_tokens,
-        )
-
-        # Compute DSA seqlens
-        dsa_cache_seqlens = compute_dsa_seqlens(
-            seqlens_expanded,
-            self.dsa_index_topk,
-            index_kpool=self.dsa_index_kpool,
-        )
-        seqlens_expanded_size = seqlens_expanded.shape[0]
-
-        # DSA cumsum
-        dsa_cu_seqlens_k = compute_cu_seqlens(dsa_cache_seqlens)
-
-        # Transform page table
-        if self.physical_page_size > 1:
-            real_page_table = self._transform_table_1_to_real(page_indices)
-        else:
-            real_page_table = None
+            # Transform page table
+            if self.physical_page_size > 1:
+                real_page_table = self._transform_table_1_to_real(page_indices)
+            else:
+                real_page_table = None
 
         # FlashMLA metadata
         flashmla_metadata = None

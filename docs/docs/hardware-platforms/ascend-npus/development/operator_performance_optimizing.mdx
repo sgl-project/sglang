@@ -18,7 +18,7 @@ The msProf tool is used to collect and analyze key performance indicators of ope
 msprof op python3 test_xxxxx.py
 ```
 
-The following is a case of using msprof for data collection.
+The following is a case of using msProf for data collection.
 
 | Attribute | Value |
 |------|------|
@@ -153,13 +153,13 @@ Below is the field-by-field breakdown of the operator performance record, aligne
 - On-chip cache (L2) → Fast
 - DDR (host memory) → Slowest
 
-### 3. Characteristics of Ascend instructions
+#### 3. Characteristics of Ascend instructions
 
-Good at accessing large contiguous memory blocks
+Good at accessing large contiguous memory blocks.
 
-Dislikes discrete access, stride access, and random access
+Dislikes discrete access, stride access, and random access.
 
-Must be 128-bit/256-bit aligned
+Must be 128-bit/256-bit aligned.
 
 Must be vectorized.
 
@@ -167,7 +167,7 @@ Must be vectorized.
 
 1. A2/A3 Series products usually have only 40 or 48 vector cores. If the number of grids exceeds 40 or 48 vector cores, the grids will be delivered in a queue, resulting in a long waiting time. Therefore, the number of cores for high-performance implementation does not exceed the number of vector cores.
 2. Try to use up all the UB as much as possible. Move a large block size at a time to ensure that the bound is in the MTE. No Redundant Copy.
-3. If the offset is a negative number, the current triton-ascend considers it as a discrete memory access scenario. As a result, the performance severely deteriorates, and the data is read from the entire DMA block instead of being read in scalar mode.
+3. If the offset is a negative number, the current Triton-Ascend considers it as a discrete memory access scenario. As a result, the performance severely deteriorates, and the data is read from the entire DMA block instead of being read in scalar mode.
 4. The UB of the Ascend hardware requires that the size of the tail axis of the tensor can be exactly divided by 32bytes. If the length of the tail axis is insufficient, the length of the tail axis is automatically supplemented. For example, the performance deteriorates exponentially due to automatic supplementation for the Tensor whose shape is (2048, 3). In this situation, you can perform the transposition operation to change the alignment axis to a lower dimension. In addition, the transposition operation is affected by the automatic supplement rule. Therefore, special skills are also required to avoid supplementation.
 5. Use Double Buffer, parallelizes computation and data transfer. While computing one block of data, another block of data is being transferred to L1.
 6. If hostbound behavior is severe, core binding can be used to address it.

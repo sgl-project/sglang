@@ -25,7 +25,7 @@ on Ascend hardware.
 <Note>
 The identifiers `sgl_kenel_npu_ops.h`, `KernalHelloworld`, and `retrive_*` (e.g., `retrive_index`,
 `retrive_next_token`, `retrive_next_sibling`) in this guide match the spelling used in the
-upstream [sgl-kernel-npu](https://github.com/sgl-project/sgl-kernel-npu) repository and are kept verbatim for consistency.
+upstream [SGL-Kernel-NPU](https://github.com/sgl-project/sgl-kernel-npu) repository and are kept verbatim for consistency.
 </Note>
 
 ```text
@@ -68,7 +68,7 @@ A complete Ascend C operator consists of two parts:
   data pre-processing, tiling, and kernel launch.
 
 We recommend starting with the
-[helloworld](https://github.com/sgl-project/sgl-kernel-npu/tree/main/csrc/helloworld)
+[helloworld Example Operator](https://github.com/sgl-project/sgl-kernel-npu/tree/main/csrc/helloworld)
 example, a simple operator that performs element-wise addition on two tensors.
 
 ### Step 1: Create the operator directory and files
@@ -264,7 +264,7 @@ TORCH_LIBRARY_IMPL(npu, PrivateUse1, m)
 - Optional parameters use the `Tensor?` annotation, with `c10::optional<T>`
   handling in the impl.
 - For detailed schema syntax, see the
-  [PyTorch Schema Reference](https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/native/README.md#func).
+  [PyTorch Custom Ops Schema Reference](https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/native/README.md#func).
 
 **Implementation binding rules:**
 
@@ -496,7 +496,7 @@ submitting a PR.
 ## Submitting a PR
 
 1. **Fork the repo**: Fork
-   [sgl-kernel-npu](https://github.com/sgl-project/sgl-kernel-npu) on GitHub,
+   [SGL-Kernel-NPU](https://github.com/sgl-project/sgl-kernel-npu) on GitHub,
    then clone locally.
 2. **Create a branch**: Create a new branch from `main`, e.g.,
    `feature/add-my-op`.

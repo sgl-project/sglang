@@ -23,6 +23,7 @@ _PTX_NARROW_KDA_ADD = tl.constexpr(is_cuda() and not _is_hip)
 _is_sm90 = is_sm90_supported()
 _is_sm103 = is_cuda() and get_device_sm() == 103
 _is_sm107 = is_cuda() and get_device_sm() == 107
+_is_sm120 = is_cuda() and get_device_sm() == 120
 
 
 def _select_recurrent_launch_config(
@@ -99,6 +100,10 @@ def _select_recurrent_launch_config(
         # with narrow tiles but not bit-identical to BV=32. Only the dense
         # intermediate-state verify sets target_verify; cache_ring keeps BV=32.
         return 4, 1
+    if _is_sm120 and target_verify and not is_kda and n == 1 and k == 128 and v == 128:
+        # RTX PRO 6000, one request, 32 value heads, 4..8-token verify: BV=8 is 24%
+        # faster than BV=32 and bit-identical; larger batches are unmeasured.
+        return 8, 1
     if (
         _is_sm103
         and is_kda
@@ -720,6 +725,8 @@ def fused_sigmoid_gating_delta_rule_update(
             "match_cutedsl_decode reproduces an NVIDIA-only kernel and is not "
             "available on ROCm."
         )
+    if torch.compiler.is_compiling():
+        q, k, v, a, b = (t.contiguous() for t in (q, k, v, a, b))
     B, T, H, K, V = *k.shape, v.shape[-1]
     stride_q = q.stride()[1]
     stride_k = k.stride()[1]
@@ -781,6 +788,12 @@ def fused_sigmoid_gating_delta_rule_update(
     # Adaptive spec changes the runtime draft count without changing the
     # allocated per-request pitch, which is preserved in stride(0).
     if intermediate_states_buffer is not None:
+        # The kernel addresses a row at `row * cache_steps * HV*K*V`.
+        assert intermediate_states_buffer.stride(0) % (HV * K * V) == 0, (
+            f"intermediate_states_buffer row stride "
+            f"{intermediate_states_buffer.stride(0)} is not a whole number of "
+            f"{HV * K * V}-element steps"
+        )
         cache_stride_steps = intermediate_states_buffer.stride(0) // (HV * K * V)
     elif u_states_buffer is not None:
         # The tuple ring keeps the allocated per-request pitch in dim 1, which

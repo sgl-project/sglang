@@ -6,6 +6,10 @@ export const Ernie45Deployment = () => {
       items: [
         { id: '21b', label: '21B', subtitle: 'A3B', default: true },
         { id: '300b', label: '300B', subtitle: 'A47B', default: false }
+      ],
+      getDynamicItems: (values) => [
+        { id: '21b', label: '21B', subtitle: 'A3B', default: true },
+        { id: '300b', label: '300B', subtitle: 'A47B', default: false, disabled: values.hardware === 'arc_b' }
       ]
     },
     hardware: {
@@ -15,7 +19,8 @@ export const Ernie45Deployment = () => {
         { id: 'mi300x', label: 'MI300X', default: true },
         { id: 'mi325x', label: 'MI325X', default: false },
         { id: 'mi355x', label: 'MI355X', default: false },
-        { id: 'xeon', label: 'XEON', default: false }
+        { id: 'xeon', label: 'XEON', default: false },
+        { id: 'arc_b', label: 'BMG', default: false }
       ]
     },
     strategy: {
@@ -24,8 +29,8 @@ export const Ernie45Deployment = () => {
       type: 'checkbox',
       items: [
         { id: 'tp', label: 'TP', subtitle: 'Tensor Parallel', default: true, required: true },
-        { id: 'dp', label: 'DP', subtitle: 'Data Parallel', default: false, disabledWhen: (values) => values.modelsize === '21b' || values.hardware === 'xeon' },
-        { id: 'ep', label: 'EP', subtitle: 'Expert Parallel', default: false, disabledWhen: (values) => values.modelsize === '21b' || values.hardware === 'xeon' }
+        { id: 'dp', label: 'DP', subtitle: 'Data Parallel', default: false, disabledWhen: (values) => values.modelsize === '21b' || values.hardware === 'xeon' || values.hardware === 'arc_b' },
+        { id: 'ep', label: 'EP', subtitle: 'Expert Parallel', default: false, disabledWhen: (values) => values.modelsize === '21b' || values.hardware === 'xeon' || values.hardware === 'arc_b' }
       ]
     }
   };
@@ -48,11 +53,14 @@ export const Ernie45Deployment = () => {
     cmd += `  --model-path ${modelPath}`;
 
     const isXeon = hardware === 'xeon';
+    const isArcB = hardware === 'arc_b';
     if (isXeon) {
       cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule`;
+    } else if (isArcB) {
+      cmd += ` \\\n  --device xpu \\\n  --attention-backend intel_xpu`;
     }
 
-    const tpValue = isXeon ? 6 : (modelsize === '300b' ? 8 : 1);
+    const tpValue = isXeon ? 6 : isArcB ? 4 : (modelsize === '300b' ? 8 : 1);
     const dpValue = modelsize === '300b' ? 8 : null;
     const epValue = modelsize === '300b' ? 8 : null;
 
@@ -60,11 +68,11 @@ export const Ernie45Deployment = () => {
       cmd += ` \\\n  --tp ${tpValue}`;
     }
 
-    if (strategyArray.includes('dp') && modelsize === '300b' && !isXeon) {
+    if (strategyArray.includes('dp') && modelsize === '300b' && !isXeon && !isArcB) {
       cmd += ` \\\n  --attn-dp-size ${dpValue}`;
     }
 
-    if (strategyArray.includes('ep') && modelsize === '300b' && !isXeon) {
+    if (strategyArray.includes('ep') && modelsize === '300b' && !isXeon && !isArcB) {
       cmd += ` \\\n  --ep ${epValue}`;
     }
 
@@ -129,7 +137,14 @@ export const Ernie45Deployment = () => {
   }, []);
 
   const handleRadioChange = (optionName, value) => {
-    setValues((prev) => ({ ...prev, [optionName]: value }));
+    setValues((prev) => {
+      const next = { ...prev, [optionName]: value };
+      if (optionName === 'hardware' && value === 'arc_b') {
+        next.modelsize = '21b';
+        next.strategy = ['tp'];
+      }
+      return next;
+    });
   };
 
   const handleCheckboxChange = (optionName, itemId, isChecked) => {
@@ -160,20 +175,20 @@ export const Ernie45Deployment = () => {
   };
   const cardStyle = {
     padding: '8px 12px',
-    border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}`,
-    borderLeft: `3px solid ${isDark ? '#E85D4D' : '#D45D44'}`,
+    border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`,
+    borderLeft: '3px solid #D45D44',
     borderRadius: '4px',
     display: 'flex',
     alignItems: 'center',
     gap: '12px',
-    background: isDark ? '#1f2937' : '#fff',
+    background: isDark ? '#242424' : '#ffffff',
   };
   const titleStyle = {
     fontSize: '13px',
     fontWeight: '600',
     minWidth: '140px',
     flexShrink: 0,
-    color: isDark ? '#e5e7eb' : 'inherit',
+    color: isDark ? '#ededed' : 'inherit',
   };
   const itemsStyle = {
     display: 'flex',
@@ -185,7 +200,7 @@ export const Ernie45Deployment = () => {
   };
   const labelBaseStyle = {
     padding: '4px 10px',
-    border: `1px solid ${isDark ? '#9ca3af' : '#d1d5db'}`,
+    border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`,
     borderRadius: '3px',
     cursor: 'pointer',
     display: 'inline-flex',
@@ -199,8 +214,8 @@ export const Ernie45Deployment = () => {
     minWidth: '45px',
     textAlign: 'center',
     flex: 1,
-    background: isDark ? '#374151' : '#fff',
-    color: isDark ? '#e5e7eb' : 'inherit',
+    background: isDark ? '#181818' : '#ffffff',
+    color: isDark ? '#ededed' : 'inherit',
   };
   const checkedStyle = {
     background: '#D45D44',
@@ -222,28 +237,28 @@ export const Ernie45Deployment = () => {
     flex: 1,
     padding: '8px 10px',
     borderRadius: '4px',
-    border: `1px solid ${isDark ? '#4b5563' : '#d1d5db'}`,
-    background: isDark ? '#111827' : '#fff',
-    color: isDark ? '#e5e7eb' : '#111827',
+    border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`,
+    background: isDark ? '#181818' : '#ffffff',
+    color: isDark ? '#ededed' : '#171717',
     fontSize: '13px',
   };
   const commandDisplayStyle = {
     flex: 1,
     padding: '12px 16px',
-    background: isDark ? '#111827' : '#f5f5f5',
+    background: isDark ? '#141415' : '#f5f5f5',
     borderRadius: '6px',
     fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
     fontSize: '12px',
     lineHeight: '1.5',
-    color: isDark ? '#e5e7eb' : '#374151',
+    color: isDark ? '#ededed' : '#171717',
     whiteSpace: 'pre-wrap',
     overflowX: 'auto',
     margin: 0,
-    border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}`,
+    border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`,
   };
 
   return (
-    <div style={containerStyle} className="not-prose">
+    <div style={containerStyle} className="not-prose sg-command-visualizer sg-legacy-plate">
       {Object.entries(options).map(([key, option]) => {
         if (option.condition && !option.condition(values)) {
           return null;

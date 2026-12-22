@@ -87,6 +87,8 @@ pub struct ServerInfo {
     /// Whether a prefill engine answers a request for at most one token with
     /// no decode; `false` when `/server_info` predates the field or did not answer.
     pub prefill_answers_alone: bool,
+    pub media_url_policy: Option<crate::workers::worker::MediaUrlPolicy>,
+    pub server_info_missing: bool,
 }
 
 /// PD classification derived from a worker's `/server_info` response.
@@ -156,6 +158,7 @@ impl WorkerIntrospector {
         // A worker that answers one endpoint and not the other still gets
         // registered with whatever did answer.
         // Parsed apart, so an engine that reports them oddly loses only OpenAI lowering.
+        let server_info_missing = parsed.is_none();
         let openai = parsed
             .as_ref()
             .filter(|info| info.get("incremental_streaming_output").is_some())
@@ -220,6 +223,17 @@ impl WorkerIntrospector {
             }),
             supports_inline_system: parsed.supports_inline_system,
             prefill_answers_alone: parsed.prefill_answers_alone,
+            media_url_policy: parsed.allow_private_media_hosts.map(|allow_private| {
+                crate::workers::worker::MediaUrlPolicy {
+                    allowed_domains: parsed.allowed_media_domains.unwrap_or_default(),
+                    allow_private,
+                    max_file_bytes: parsed
+                        .media_url_max_file_size_mb
+                        .filter(|&mb| mb > 0)
+                        .map(|mb| mb.saturating_mul(1 << 20)),
+                }
+            }),
+            server_info_missing,
         }
     }
 
@@ -451,6 +465,12 @@ struct ServerInfoBody {
     /// Set by engines that answer a hostless one-token PD prefill request.
     #[serde(default)]
     prefill_answers_alone: bool,
+    #[serde(default)]
+    allowed_media_domains: Option<Vec<String>>,
+    #[serde(default)]
+    allow_private_media_hosts: Option<bool>,
+    #[serde(default)]
+    media_url_max_file_size_mb: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -899,6 +919,63 @@ mod tests {
             let info = fast_introspector().fetch(&url).await;
             assert_eq!(info.supports_inline_system, want);
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_reads_the_media_url_policy() {
+        use crate::workers::MediaUrlPolicy;
+        let policy = |domains: &[&str], allow_private| {
+            Some(MediaUrlPolicy {
+                allowed_domains: domains.iter().map(|d| d.to_string()).collect(),
+                allow_private,
+                max_file_bytes: None,
+            })
+        };
+        let capped = |mb: u64| {
+            Some(MediaUrlPolicy {
+                max_file_bytes: Some(mb << 20),
+                ..policy(&[], false).unwrap()
+            })
+        };
+        for (body, want) in [
+            (
+                json!({"allowed_media_domains": [], "allow_private_media_hosts": false, "media_url_max_file_size_mb": 5}),
+                capped(5),
+            ),
+            (
+                json!({"allowed_media_domains": [], "allow_private_media_hosts": false, "media_url_max_file_size_mb": 0}),
+                policy(&[], false),
+            ),
+            (
+                json!({"allowed_media_domains": ["a.example"], "allow_private_media_hosts": false}),
+                policy(&["a.example"], false),
+            ),
+            (
+                json!({"allowed_media_domains": [], "allow_private_media_hosts": true}),
+                policy(&[], true),
+            ),
+            (
+                json!({"allowed_media_domains": null, "allow_private_media_hosts": false}),
+                policy(&[], false),
+            ),
+            (json!({"allowed_media_domains": ["a.example"]}), None),
+            (json!({}), None),
+        ] {
+            let (url, _shutdown) = spawn_fake_worker(body.clone()).await;
+            let info = fast_introspector().fetch(&url).await;
+            assert_eq!(info.media_url_policy, want, "{body}");
+            assert!(!info.server_info_missing);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_server_info_is_marked_missing() {
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let info = fast_introspector().fetch(&url).await;
+        assert!(info.server_info_missing);
+        assert_eq!(info.media_url_policy, None);
     }
 
     /// An engine that predates the field keeps every request on prefill and decode.

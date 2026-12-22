@@ -1,109 +1,91 @@
 import json
 import unittest
 
-from sglang.srt.entrypoints.openai.protocol import Function, Tool
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.minimax_m3 import MINIMAX_NS_TOKEN, MinimaxM3Detector
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.function_call_fixtures import function_tool
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 NS = MINIMAX_NS_TOKEN
 
 
 def _make_tools():
     return [
-        Tool(
-            type="function",
-            function=Function(
-                name="get_current_date",
-                description="Get the current date",
-                parameters={},
-            ),
+        function_tool(
+            name="get_current_date",
+            description="Get the current date",
+            parameters={},
         ),
-        Tool(
-            type="function",
-            function=Function(
-                name="get_weather",
-                description="Get weather information",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "city": {"type": "string", "description": "City name"},
-                    },
-                    "required": ["city"],
+        function_tool(
+            name="get_weather",
+            description="Get weather information",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "description": "City name"},
                 },
-            ),
+                "required": ["city"],
+            },
         ),
-        Tool(
-            type="function",
-            function=Function(
-                name="search",
-                description="Search the web",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string"},
-                        "count": {"type": "integer"},
-                        "ratio": {"type": "number"},
-                        "verbose": {"type": "boolean"},
-                    },
-                    "required": ["query"],
+        function_tool(
+            name="search",
+            description="Search the web",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "count": {"type": "integer"},
+                    "ratio": {"type": "number"},
+                    "verbose": {"type": "boolean"},
                 },
-            ),
+                "required": ["query"],
+            },
         ),
-        Tool(
-            type="function",
-            function=Function(
-                name="create_event",
-                description="Create a calendar event",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "title": {"type": "string"},
-                        "location": {
-                            "type": "object",
-                            "properties": {
-                                "city": {"type": "string"},
-                                "zip": {"type": "integer"},
-                            },
-                        },
-                        "tags": {
-                            "type": "array",
-                            "items": {"type": "string"},
+        function_tool(
+            name="create_event",
+            description="Create a calendar event",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "location": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string"},
+                            "zip": {"type": "integer"},
                         },
                     },
-                },
-            ),
-        ),
-        Tool(
-            type="function",
-            function=Function(
-                name="add_note",
-                description="Add a free-form note",
-                parameters={
-                    "type": "object",
-                    "properties": {"note": {"type": "string"}},
-                },
-            ),
-        ),
-        Tool(
-            type="function",
-            function=Function(
-                name="configure",
-                description="Configure runtime options",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "mode": {
-                            "type": "string",
-                            "enum": ["none", "low", "high"],
-                        },
-                        "optional": {"type": ["string", "null"]},
+                    "tags": {
+                        "type": "array",
+                        "items": {"type": "string"},
                     },
                 },
-            ),
+            },
+        ),
+        function_tool(
+            name="add_note",
+            description="Add a free-form note",
+            parameters={
+                "type": "object",
+                "properties": {"note": {"type": "string"}},
+            },
+        ),
+        function_tool(
+            name="configure",
+            description="Configure runtime options",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["none", "low", "high"],
+                    },
+                    "optional": {"type": ["string", "null"]},
+                },
+            },
         ),
     ]
 
@@ -468,30 +450,27 @@ class TestMinimaxM3Malformed(CustomTestCase):
 class TestMinimaxM3TopLevelOneOf(CustomTestCase):
     def setUp(self):
         self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="acme",
-                    description="Send a value to Acme.",
-                    parameters={
-                        "type": "object",
-                        "oneOf": [
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "count": {"type": "integer"},
-                                    "verbose": {"type": "boolean"},
-                                },
-                                "required": ["count", "verbose"],
+            function_tool(
+                name="acme",
+                description="Send a value to Acme.",
+                parameters={
+                    "type": "object",
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "count": {"type": "integer"},
+                                "verbose": {"type": "boolean"},
                             },
-                            {
-                                "type": "object",
-                                "properties": {"kind": {"const": "other"}},
-                                "required": ["kind"],
-                            },
-                        ],
-                    },
-                ),
+                            "required": ["count", "verbose"],
+                        },
+                        {
+                            "type": "object",
+                            "properties": {"kind": {"const": "other"}},
+                            "required": ["kind"],
+                        },
+                    ],
+                },
             ),
         ]
         self.segments = (
@@ -517,36 +496,30 @@ class TestMinimaxM3SchemaLessContainers(CustomTestCase):
 
     def setUp(self):
         self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="api_fetch",
-                    description="Call an API endpoint",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "url": {"type": "string"},
-                            "body": {"type": "object"},
-                        },
-                        "required": ["url", "body"],
+            function_tool(
+                name="api_fetch",
+                description="Call an API endpoint",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string"},
+                        "body": {"type": "object"},
                     },
-                ),
+                    "required": ["url", "body"],
+                },
             ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="deep_think",
-                    description="Manage the todo list",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "todo_list": {
-                                "type": "array",
-                                "items": {"type": "object"},
-                            },
+            function_tool(
+                name="deep_think",
+                description="Manage the todo list",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "todo_list": {
+                            "type": "array",
+                            "items": {"type": "object"},
                         },
                     },
-                ),
+                },
             ),
         ]
 
@@ -676,19 +649,16 @@ class TestMinimaxM3SchemaLessContainers(CustomTestCase):
 
     def test_top_level_param_without_type(self):
         tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="loose",
-                    description="Parameters declared without a type",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "flag": {"description": "no type"},
-                            "tags": {"description": "no type"},
-                        },
+            function_tool(
+                name="loose",
+                description="Parameters declared without a type",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "flag": {"description": "no type"},
+                        "tags": {"description": "no type"},
                     },
-                ),
+                },
             )
         ]
         segments = self._untyped_params("loose")
@@ -702,13 +672,10 @@ class TestMinimaxM3SchemaLessContainers(CustomTestCase):
         whitespace when streamed, as when parsed whole; only spacing before a
         nested tag is markup."""
         tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="loose",
-                    description="A parameter declared without a type",
-                    parameters={"type": "object", "properties": {"value": {}}},
-                ),
+            function_tool(
+                name="loose",
+                description="A parameter declared without a type",
+                parameters={"type": "object", "properties": {"value": {}}},
             )
         ]
         wire = _wire(

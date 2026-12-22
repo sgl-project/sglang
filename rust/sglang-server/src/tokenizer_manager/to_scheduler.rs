@@ -13,6 +13,7 @@ use crate::message::sampling::SamplingParams;
 use crate::message::types::OneOrMany;
 use crate::runtime::Runnable;
 use crate::tokenizer_manager::channel::ToSchedulerTx;
+use crate::tokenizer_manager::family_admission::FamilyAdmission;
 pub use crate::tokenizer_manager::to_scheduler_types::{Limits, MmDispatch};
 pub(crate) use crate::tokenizer_manager::to_scheduler_validation::input_length_error;
 use crate::tokenizer_manager::to_scheduler_validation::{
@@ -25,8 +26,9 @@ use crate::utils::{
 };
 
 /// Longest client-supplied rid accepted, in UTF-8 bytes. Namespaced caller IDs
-/// can exceed a UUID; keep their per-step wire and detokenizer-table cost bounded.
-pub(super) const MAX_RID_LEN: usize = 256;
+/// run to hundreds of bytes and the Python server takes any length; the bound
+/// only keeps their per-step wire and detokenizer-table cost finite.
+pub(super) const MAX_RID_LEN: usize = 4096;
 
 /// Intake FSM dispatcher stage. Owns its inbox + downstream handles, so the
 /// runtime spawns it as a [`Runnable`] rather than calling a free `run_*` fn
@@ -40,6 +42,9 @@ pub struct Intake {
     to_scheduler_tx: ToSchedulerTx,
     limits: Limits,
     mm: MmDispatch,
+    /// Family-consistent admission to the MM pool's queue; `None` (the
+    /// default) leaves the queue's own capacity check alone.
+    family: Option<FamilyAdmission>,
     /// Track request states when intake does not hold it.
     request_states: HashMap<Rid, RequestState>,
     /// The cancellation of each request the MM pool holds, for its abort.
@@ -64,10 +69,24 @@ impl Intake {
             to_scheduler_tx,
             limits,
             mm,
+            family: None,
             request_states: HashMap::new(),
             mm_cancellations: HashMap::new(),
             shutdown,
         }
+    }
+
+    /// Keep the top of the MM pool's queue for media already in progress (see
+    /// `FamilyAdmission`): from `high_water` times its capacity up, the queue
+    /// takes only requests whose media it admitted in the last minute. 0
+    /// leaves it off; `ServerArgs::validate` has refused any other value
+    /// outside (0, 1).
+    pub fn with_family_admission(mut self, high_water: f64) -> Self {
+        if high_water != 0.0 {
+            self.family = Some(FamilyAdmission::new(high_water));
+            tracing::info!(high_water, "MM queue family admission on");
+        }
+        self
     }
 }
 
@@ -91,7 +110,14 @@ enum Lane {
     Event(TmEvent),
 }
 
+/// The rid of a request that panics intake, for tests of its panic.
+#[cfg(test)]
+pub(crate) const TEST_PANIC_RID: &str = "test-panic-intake";
+
 impl Runnable for Intake {
+    /// Without it no request reaches the scheduler.
+    const FATAL_ON_PANIC: bool = true;
+
     fn run(mut self) {
         loop {
             // Select, not a drain-then-block: an abort arriving while the inbox is
@@ -107,6 +133,10 @@ impl Runnable for Intake {
                 // handoff; requests returning from either worker pool are already
                 // owned by Intake and continue through the state machine directly.
                 Some(Lane::Event(TmEvent::Intake { request, admission })) => {
+                    #[cfg(test)]
+                    if request.rid.client_facing() == TEST_PANIC_RID {
+                        panic!("injected to-scheduler panic");
+                    }
                     if admission.try_accept() {
                         self.drive(request);
                     } else {
@@ -161,6 +191,23 @@ impl Intake {
                 rid: req.rid.clone(),
             });
         }
+    }
+
+    /// Whether family admission turns `req` away from the MM pool's queue
+    /// (see `FamilyAdmission`). Never when it is off, nor for a rendezvous or
+    /// unbounded queue, which has no high-water mark.
+    fn sheds_from_mm_queue(&mut self, req: &Request) -> bool {
+        let Some(family) = self.family.as_mut() else {
+            return false;
+        };
+        let Some(capacity) = self.mm.tx.capacity().filter(|&capacity| capacity > 0) else {
+            return false;
+        };
+        let mm = match &req.kind {
+            RequestKind::Generate(g) => g.mm.as_deref(),
+            _ => None,
+        };
+        family.sheds(mm, self.mm.tx.len(), capacity, std::time::Instant::now())
     }
 
     /// Drive a request through its intake states until it terminates (failed or
@@ -287,6 +334,12 @@ impl Intake {
                 // is recorded in `request_states` and honored when it returns,
                 // and cancels the request's `MmCancellation` at once.
                 RequestState::Encoding => {
+                    // New media above the high-water mark: its own error, a
+                    // 429 where a full queue answers 503.
+                    if self.sheds_from_mm_queue(&req) {
+                        self.fail(&mut req, Error::MmFamilyShed, registered);
+                        return;
+                    }
                     let rid = req.rid.clone();
                     let mut cancellation = None;
                     if let RequestKind::Generate(g) = &mut req.kind
@@ -590,15 +643,23 @@ impl Intake {
             RequestKind::Generate(g) if g.already_tokenized() => {
                 // Final here, and before the buffers take them.
                 g.report_prompt_token_ids();
-                g.encode_header()
-                    .map(|header| (header, g.take_buffers(), g.dispatch_finish_time.clone()))
+                let input_tokens = g.input_ids.as_ref().map_or(0, |ids| ids.len() as u64);
+                g.encode_header().map(|header| {
+                    (
+                        header,
+                        g.take_buffers(),
+                        input_tokens,
+                        g.unpushed.take(),
+                        g.dispatch_finish_time.clone(),
+                    )
+                })
             }
             RequestKind::Generate(_) => Err(Error::Tokenize("empty input_ids".into())),
             _ => Err(Error::Internal(
                 "non-generate request reached push_to_channel".into(),
             )),
         };
-        let (header, buffers, dispatch_finish_time) = match serialized {
+        let (header, buffers, input_tokens, unpushed, dispatch_finish_time) = match serialized {
             Ok(v) => v,
             Err(e) => {
                 self.fail(&mut req, e, true); // on the push path: registered
@@ -609,10 +670,11 @@ impl Intake {
         // Stamped before the push: once the scheduler has the request, its
         // response can reach the hook that reads the stamp.
         dispatch_finish_time.set_now();
-        if !self
-            .to_scheduler_tx
-            .try_push(SchedulerRequest { header, buffers })
-        {
+        if !self.to_scheduler_tx.try_push_generation(
+            SchedulerRequest { header, buffers },
+            input_tokens,
+            unpushed,
+        ) {
             dispatch_finish_time.clear();
             self.fail(&mut req, Error::QueueFull(QueueStage::Scheduler), true); // registered
         }
