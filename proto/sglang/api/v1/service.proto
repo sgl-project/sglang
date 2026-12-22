@@ -259,12 +259,35 @@ message GetRequestStatusRequest {
   RequestStatusCursor after = 3;
   // Terminal page size (1–256). Defaults to 64.
   optional uint32 limit = 4;
+  // Request scheduler samples for the selected active executions only.
+  // Does not change terminal replay or advance the cursor.
+  optional bool include_progress = 5;
 }
 
 message ActiveRequestStatus {
   string rid = 1;
   // Unique within the owning instance even when the client reuses a RID.
   uint64 execution_id = 2;
+  // Absent unless requested and a sample for this exact execution is available.
+  RequestSchedulerProgress progress = 3;
+}
+
+// A point-in-time observation on the owning rank. Missing counters are
+// unknown. Zero is a measured value. Retraction may reduce completed work.
+message RequestSchedulerProgress {
+  // Current stage, e.g. "queued", "prefill", "decode" or "retracted".
+  // Clients must tolerate new stages.
+  string stage = 1;
+  // Prompt tokens actually reused from the prefix cache on this attempt.
+  optional uint32 cached_prefix_tokens = 2;
+  // Completed prefill excludes reused tokens and in-flight chunks. When all
+  // counts are known, cached + completed + remaining equals the prompt length.
+  optional uint32 prefill_completed_tokens = 3;
+  optional uint32 prefill_remaining_tokens = 4;
+  // Rank-local scheduler step that last advanced this execution.
+  optional uint64 last_progress_step = 5;
+  // Time of observation, independent of the listener's snapshot time.
+  double sampled_at_unix_seconds = 6;
 }
 
 message TerminalRequestStatus {

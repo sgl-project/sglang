@@ -73,6 +73,8 @@ impl CoreHandle {
                 .map(|active| api::ActiveRequestStatus {
                     rid: active.rid,
                     execution_id: active.execution_id,
+                    // The listener journal alone cannot establish scheduler progress.
+                    progress: None,
                 })
                 .collect(),
             terminal: snapshot

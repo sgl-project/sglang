@@ -4205,6 +4205,7 @@ class GetRequestStatusRequest(msgspec.Struct, kw_only=True, frozen=True):
     dp_rank: Optional[int] = None
     after: Optional[RequestStatusCursor] = None
     limit: Optional[int] = None
+    include_progress: Optional[bool] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GetRequestStatusRequest":
@@ -4221,6 +4222,7 @@ class ActiveRequestStatus(msgspec.Struct, kw_only=True, frozen=True):
 
     rid: str = ""
     execution_id: int = 0
+    progress: Optional[RequestSchedulerProgress] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "ActiveRequestStatus":
@@ -4230,6 +4232,26 @@ class ActiveRequestStatus(msgspec.Struct, kw_only=True, frozen=True):
     def to_json_value(self) -> Dict[str, Any]:
         """Encode to a JSON-ready value (json.dumps-compatible)."""
         return encode_ActiveRequestStatus(self)
+
+
+class RequestSchedulerProgress(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.RequestSchedulerProgress: JSON object (unknown keys ignored)."""
+
+    stage: str = ""
+    cached_prefix_tokens: Optional[int] = None
+    prefill_completed_tokens: Optional[int] = None
+    prefill_remaining_tokens: Optional[int] = None
+    last_progress_step: Optional[int] = None
+    sampled_at_unix_seconds: float = 0.0
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "RequestSchedulerProgress":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_RequestSchedulerProgress(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_RequestSchedulerProgress(self)
 
 
 class TerminalRequestStatus(msgspec.Struct, kw_only=True, frozen=True):
@@ -12226,6 +12248,8 @@ def decode_GetRequestStatusRequest(value: Any) -> GetRequestStatusRequest:
             kw["after"] = None if x is None else decode_RequestStatusCursor(x)
         elif key == "limit":
             kw["limit"] = None if x is None else _expect_uint(x, expected="u32")
+        elif key == "include_progress":
+            kw["include_progress"] = None if x is None else _expect_bool(x, expected="a boolean")
     return GetRequestStatusRequest(**kw)
 
 
@@ -12239,6 +12263,8 @@ def encode_GetRequestStatusRequest(v: GetRequestStatusRequest) -> Dict[str, Any]
         d["after"] = encode_RequestStatusCursor(v.after)
     if v.limit is not None:
         d["limit"] = v.limit
+    if v.include_progress is not None:
+        d["include_progress"] = v.include_progress
     return d
 
 
@@ -12250,6 +12276,8 @@ def decode_ActiveRequestStatus(value: Any) -> ActiveRequestStatus:
             kw["rid"] = _expect_str(x, expected="a string")
         elif key == "execution_id":
             kw["execution_id"] = _expect_uint(x, expected="u64")
+        elif key == "progress":
+            kw["progress"] = None if x is None else decode_RequestSchedulerProgress(x)
     return ActiveRequestStatus(**kw)
 
 
@@ -12257,6 +12285,42 @@ def encode_ActiveRequestStatus(v: ActiveRequestStatus) -> Dict[str, Any]:
     d: Dict[str, Any] = {}
     d["rid"] = v.rid
     d["execution_id"] = v.execution_id
+    if v.progress is not None:
+        d["progress"] = encode_RequestSchedulerProgress(v.progress)
+    return d
+
+
+def decode_RequestSchedulerProgress(value: Any) -> RequestSchedulerProgress:
+    m = _expect_map(value, expected="struct RequestSchedulerProgress")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "stage":
+            kw["stage"] = _expect_str(x, expected="a string")
+        elif key == "cached_prefix_tokens":
+            kw["cached_prefix_tokens"] = None if x is None else _expect_uint(x, expected="u32")
+        elif key == "prefill_completed_tokens":
+            kw["prefill_completed_tokens"] = None if x is None else _expect_uint(x, expected="u32")
+        elif key == "prefill_remaining_tokens":
+            kw["prefill_remaining_tokens"] = None if x is None else _expect_uint(x, expected="u32")
+        elif key == "last_progress_step":
+            kw["last_progress_step"] = None if x is None else _expect_uint(x, expected="u64")
+        elif key == "sampled_at_unix_seconds":
+            kw["sampled_at_unix_seconds"] = _expect_float(x, expected="f64")
+    return RequestSchedulerProgress(**kw)
+
+
+def encode_RequestSchedulerProgress(v: RequestSchedulerProgress) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    d["stage"] = v.stage
+    if v.cached_prefix_tokens is not None:
+        d["cached_prefix_tokens"] = v.cached_prefix_tokens
+    if v.prefill_completed_tokens is not None:
+        d["prefill_completed_tokens"] = v.prefill_completed_tokens
+    if v.prefill_remaining_tokens is not None:
+        d["prefill_remaining_tokens"] = v.prefill_remaining_tokens
+    if v.last_progress_step is not None:
+        d["last_progress_step"] = v.last_progress_step
+    d["sampled_at_unix_seconds"] = float(v.sampled_at_unix_seconds)
     return d
 
 

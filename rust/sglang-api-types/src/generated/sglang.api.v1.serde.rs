@@ -24328,6 +24328,9 @@ impl ::serde::Serialize for GetRequestStatusRequest {
         if let Some(v) = &self.limit {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "limit", v)?;
         }
+        if let Some(v) = &self.include_progress {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "include_progress", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -24348,6 +24351,7 @@ impl<'de> ::serde::Deserialize<'de> for GetRequestStatusRequest {
                 let mut f_dp_rank = None;
                 let mut f_after = None;
                 let mut f_limit = None;
+                let mut f_include_progress = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "rids" => {
@@ -24377,6 +24381,14 @@ impl<'de> ::serde::Deserialize<'de> for GetRequestStatusRequest {
                             }
                             f_limit = Some(map.next_value::<Option<u32>>()?);
                         }
+                        "include_progress" => {
+                            if f_include_progress.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "include_progress",
+                                ));
+                            }
+                            f_include_progress = Some(map.next_value::<Option<bool>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -24387,6 +24399,7 @@ impl<'de> ::serde::Deserialize<'de> for GetRequestStatusRequest {
                     dp_rank: f_dp_rank.flatten(),
                     after: f_after.flatten(),
                     limit: f_limit.flatten(),
+                    include_progress: f_include_progress.flatten(),
                 })
             }
         }
@@ -24399,6 +24412,9 @@ impl ::serde::Serialize for ActiveRequestStatus {
         let mut map = serializer.serialize_map(None)?;
         ::serde::ser::SerializeMap::serialize_entry(&mut map, "rid", &self.rid)?;
         ::serde::ser::SerializeMap::serialize_entry(&mut map, "execution_id", &self.execution_id)?;
+        if let Some(v) = &self.progress {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "progress", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -24417,6 +24433,7 @@ impl<'de> ::serde::Deserialize<'de> for ActiveRequestStatus {
             ) -> Result<Self::Value, A::Error> {
                 let mut f_rid = None;
                 let mut f_execution_id = None;
+                let mut f_progress = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "rid" => {
@@ -24431,6 +24448,13 @@ impl<'de> ::serde::Deserialize<'de> for ActiveRequestStatus {
                             }
                             f_execution_id = Some(map.next_value::<u64>()?);
                         }
+                        "progress" => {
+                            if f_progress.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("progress"));
+                            }
+                            f_progress =
+                                Some(map.next_value::<Option<RequestSchedulerProgress>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -24439,6 +24463,117 @@ impl<'de> ::serde::Deserialize<'de> for ActiveRequestStatus {
                 Ok(ActiveRequestStatus {
                     rid: f_rid.unwrap_or_default(),
                     execution_id: f_execution_id.unwrap_or_default(),
+                    progress: f_progress.flatten(),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for RequestSchedulerProgress {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "stage", &self.stage)?;
+        if let Some(v) = &self.cached_prefix_tokens {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "cached_prefix_tokens", v)?;
+        }
+        if let Some(v) = &self.prefill_completed_tokens {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "prefill_completed_tokens", v)?;
+        }
+        if let Some(v) = &self.prefill_remaining_tokens {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "prefill_remaining_tokens", v)?;
+        }
+        if let Some(v) = &self.last_progress_step {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "last_progress_step", v)?;
+        }
+        ::serde::ser::SerializeMap::serialize_entry(
+            &mut map,
+            "sampled_at_unix_seconds",
+            &self.sampled_at_unix_seconds,
+        )?;
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for RequestSchedulerProgress {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = RequestSchedulerProgress;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct RequestSchedulerProgress")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_stage = None;
+                let mut f_cached_prefix_tokens = None;
+                let mut f_prefill_completed_tokens = None;
+                let mut f_prefill_remaining_tokens = None;
+                let mut f_last_progress_step = None;
+                let mut f_sampled_at_unix_seconds = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "stage" => {
+                            if f_stage.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("stage"));
+                            }
+                            f_stage = Some(map.next_value::<::prost::alloc::string::String>()?);
+                        }
+                        "cached_prefix_tokens" => {
+                            if f_cached_prefix_tokens.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "cached_prefix_tokens",
+                                ));
+                            }
+                            f_cached_prefix_tokens = Some(map.next_value::<Option<u32>>()?);
+                        }
+                        "prefill_completed_tokens" => {
+                            if f_prefill_completed_tokens.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "prefill_completed_tokens",
+                                ));
+                            }
+                            f_prefill_completed_tokens = Some(map.next_value::<Option<u32>>()?);
+                        }
+                        "prefill_remaining_tokens" => {
+                            if f_prefill_remaining_tokens.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "prefill_remaining_tokens",
+                                ));
+                            }
+                            f_prefill_remaining_tokens = Some(map.next_value::<Option<u32>>()?);
+                        }
+                        "last_progress_step" => {
+                            if f_last_progress_step.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "last_progress_step",
+                                ));
+                            }
+                            f_last_progress_step = Some(map.next_value::<Option<u64>>()?);
+                        }
+                        "sampled_at_unix_seconds" => {
+                            if f_sampled_at_unix_seconds.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "sampled_at_unix_seconds",
+                                ));
+                            }
+                            f_sampled_at_unix_seconds = Some(map.next_value::<f64>()?);
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(RequestSchedulerProgress {
+                    stage: f_stage.unwrap_or_default(),
+                    cached_prefix_tokens: f_cached_prefix_tokens.flatten(),
+                    prefill_completed_tokens: f_prefill_completed_tokens.flatten(),
+                    prefill_remaining_tokens: f_prefill_remaining_tokens.flatten(),
+                    last_progress_step: f_last_progress_step.flatten(),
+                    sampled_at_unix_seconds: f_sampled_at_unix_seconds.unwrap_or_default(),
                 })
             }
         }
