@@ -2045,10 +2045,10 @@ class Envs:
     # on links that can drive more channels.
     SGLANG_DETERMINISTIC_NCCL_NCHANNELS = EnvInt(8)
     # FlashInfer's batch-invariant kernels under the deterministic and
-    # batch-invariant modes on SM100/SM103/SM107: the BF16 GEMM, the MXFP8
-    # activation quantizer and the dense MXFP8 GEMM. False returns to the
-    # previous kernels (DeepGEMM/Triton for BF16; the previous quantizer and the
-    # pinned GEMM tactic for MXFP8).
+    # batch-invariant modes on SM100/SM103/SM107: the BF16 GEMM, the BF16 MoE,
+    # the MXFP8 activation quantizer and the dense MXFP8 GEMM. False returns to
+    # the previous kernels (DeepGEMM/Triton for BF16 GEMM, Triton for BF16 MoE;
+    # the previous quantizer and the pinned GEMM tactic for MXFP8).
     SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS = EnvBool(True)
     # ROCm: only an explicit value is read; unset means on only for single-node
     # gfx1250 SPX TP2/TP4 (_use_custom_all_reduce_v2 in custom_all_reduce.py).
@@ -2487,7 +2487,8 @@ class Envs:
     # attention-TP group and all-gather the selections, instead of every rank
     # scoring every row. Identical to the replicated path under fp32 logits;
     # bf16 logits vary with the tile's row count, so picks near the selection
-    # floor can differ there.
+    # floor can differ there. Also shard SM120 ratio-1 verify candidates
+    # with static verification, deterministic top-k v2 and overlap disabled.
     SGLANG_OPT_DSV4_INDEXER_TP_SHARD = EnvBool(False)
     SGLANG_OPT_DSV4_NONPAGED_INDEXER = EnvBool(True)
     # Per-rank local query rows (after DP-attention sharding when enabled),
