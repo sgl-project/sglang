@@ -6,7 +6,10 @@ import torch
 from transformers import BaseImageProcessor, BatchFeature, ProcessorMixin
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
-from sglang.srt.multimodal.cache import build_processor_fingerprint
+from sglang.srt.multimodal.cache import (
+    MultimodalPreprocessCache,
+    build_processor_fingerprint,
+)
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
 )
@@ -30,7 +33,7 @@ from sglang.srt.multimodal.token_space_mm_process.serving_spec import (
     TokenSpaceServingSpec,
 )
 from sglang.srt.multimodal.transport.feature_transport import MultimodalFeatureTransport
-from sglang.srt.runtime_context import get_exec, get_mm
+from sglang.srt.runtime_context import get_exec, get_mm, get_serving
 from sglang.srt.utils import is_cuda, is_cuda_alike
 
 # MultimodalProcessorOutput token-ID field -> mm_token_expansion_params key.
@@ -142,10 +145,17 @@ class TokenSpaceSGLangProcessor:
         ):
             # The same exact copy the legacy processors use, so both routes match.
             _processor = with_exact_gpu_image_preprocess(_processor)
+        # The configured CPU budget is shared across tokenizer processes.
+        cache_mb = max(mm.mm_preprocess_cache_size_mb or 0, 0)
+        workers = max(int(get_serving().tokenizer_worker_num), 1)
+        self.mm_preprocess_cache = MultimodalPreprocessCache(
+            max_size_bytes=cache_mb * 1024 * 1024 // workers
+        )
         self._core = TokenSpaceProcessor.for_strategy(strategy_class)(
             hf_config,
             _processor,
             processor_config=processor_config,
+            item_feature_cache=self.mm_preprocess_cache,
             # nvJPEG and GPU video decode use bare "cuda", cuda:0 on a pool thread.
             worker_thread_device=server_args.base_gpu_id if is_cuda_alike() else None,
         )
@@ -338,7 +348,7 @@ class TokenSpaceSGLangProcessor:
         return resolve_hf_image_token_counts(self._core._processor, images)
 
     def clear_preprocess_cache(self) -> None:
-        """No preprocess cache to clear; token-space output is never cached."""
+        self.mm_preprocess_cache.clear()
 
     def shutdown(self) -> None:
         self.hash_executor.shutdown()

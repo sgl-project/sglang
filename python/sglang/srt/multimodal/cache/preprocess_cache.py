@@ -34,6 +34,17 @@ V = TypeVar("V")
 _USE_RESULT = object()
 
 
+async def _wait_for_shared(future: concurrent.futures.Future[V]) -> V:
+    wrapped = asyncio.wrap_future(future)
+    try:
+        return await asyncio.shield(wrapped)
+    except asyncio.CancelledError:
+        # Shield can detach before a later failure. Observe it on this caller's
+        # asyncio wrapper even when another waiter retrieves the shared error.
+        wrapped.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+        raise
+
+
 @dataclass(frozen=True)
 class CacheLookup(Generic[V]):
     """A resolved value returned immediately or after shared computation."""
@@ -41,6 +52,11 @@ class CacheLookup(Generic[V]):
     value: V
     hit: bool
     joined: bool = False
+
+
+class _MissFuture(concurrent.futures.Future[V]):
+    # Set under the cache lock when a waiter claims, before it starts awaiting.
+    joined = False
 
 
 @dataclass(frozen=True)
@@ -143,7 +159,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
         self.max_size_bytes = max_size_bytes
         self.max_entries = max_entries
         self._entries: OrderedDict[K, _Entry[V]] = OrderedDict()
-        self._inflight: dict[K, tuple[concurrent.futures.Future[V], int]] = {}
+        self._inflight: dict[K, tuple[_MissFuture[V], int]] = {}
         self._background_tasks: set[asyncio.Task] = set()
         self._lock = threading.Lock()
         self._generation = 0
@@ -282,12 +298,13 @@ class MultimodalPreprocessCache(Generic[K, V]):
         with self._lock:
             inflight = self._inflight.get(key)
             if inflight is None or inflight[1] != self._generation:
-                future = concurrent.futures.Future()
+                future = _MissFuture()
                 generation = self._generation
                 self._inflight[key] = (future, generation)
                 should_compute = True
             else:
                 future, generation = inflight
+                future.joined = True
                 self.singleflight_joins += 1
                 should_compute = False
 
@@ -300,7 +317,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
 
         # The cache owns the shared computation. Cancelling either its first
         # computing caller or a later waiter ends only that caller's local await.
-        value = await asyncio.shield(asyncio.wrap_future(future))
+        value = await _wait_for_shared(future)
         return CacheLookup(value, hit=False, joined=not should_compute)
 
     async def _compute_shared_value(
@@ -403,7 +420,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
                 self.misses += 1
                 inflight = self._inflight.get(key)
                 if inflight is None or inflight[1] != self._generation:
-                    future: concurrent.futures.Future[V] = concurrent.futures.Future()
+                    future = _MissFuture()
                     generation = self._generation
                     self._inflight[key] = (future, generation)
                     results.append(
@@ -416,6 +433,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
                     )
                 else:
                     future, generation = inflight
+                    future.joined = True
                     self.singleflight_joins += 1
                     results.append(
                         CacheMiss(key, future, generation, should_compute=False)
@@ -466,6 +484,16 @@ class MultimodalPreprocessCache(Generic[K, V]):
             ):
                 self._inflight.pop(miss.key, None)
 
+    def abandon_if_unwaited(self, miss: CacheMiss[K, V]) -> bool:
+        """Drop an unshared fill atomically, so later callers claim a fresh miss."""
+        with self._lock:
+            inflight = self._inflight.get(miss.key)
+            if not inflight or inflight[0] is not miss.future or inflight[0].joined:
+                return False
+            del self._inflight[miss.key]
+        miss.future.cancel()
+        return True
+
     def abandon_miss(self, miss: CacheMiss[K, V]) -> None:
         """Release a claim whose computation stopped because another key failed."""
         self.fail_miss(
@@ -478,7 +506,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
         Raises ``MissAbandoned`` when that caller gave up because another key
         failed; the key is no longer in flight and can be claimed again.
         """
-        return await asyncio.shield(asyncio.wrap_future(miss.future))
+        return await _wait_for_shared(miss.future)
 
     def stats(self) -> dict[str, int]:
         """Return a lock-consistent snapshot of cache and single-flight state."""
