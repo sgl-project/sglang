@@ -167,8 +167,8 @@ def _register(server, *, pp_rank, pp_size, wire, tp_rank=0, tp_size=1, **extra):
     )
 
 
-def _served_info(server):
-    response = asyncio.run(
+def _route_response(server):
+    return asyncio.run(
         server._handle_route_get(
             _Request(
                 query={
@@ -180,10 +180,23 @@ def _served_info(server):
             )
         )
     )
+
+
+def _served_info(server):
+    response = _route_response(server)
     return PrefillServerInfo(**json.loads(response.text))
 
 
 class TestStateEntryAgreement(CustomTestCase):
+    def _register_stages(self, stage_wires):
+        server = CommonKVBootstrapServer("127.0.0.1", 0)
+        for pp_rank, wire in enumerate(stage_wires):
+            self.assertEqual(
+                _register(server, pp_rank=pp_rank, pp_size=2, wire=wire).status, 200
+            )
+        info = _served_info(server)
+        return server, info
+
     def test_a_prefill_keeping_more_of_a_window_pairs(self):
         decode = _wire({"window_16": 16, "window_8": 8})
         check_state_wire(_wire({"window_16": 16, "window_8": 13}), decode)
@@ -232,12 +245,7 @@ class TestStateEntryAgreement(CustomTestCase):
             _wire({"window_16": 16, "window_8": 8}),
             _wire({"window_16": 16}),
         ]
-        server = CommonKVBootstrapServer("127.0.0.1", 0)
-        for pp_rank, wire in enumerate(stage_wires):
-            self.assertEqual(
-                _register(server, pp_rank=pp_rank, pp_size=2, wire=wire).status, 200
-            )
-        info = _served_info(server)
+        server, info = self._register_stages(stage_wires)
         self.assertIsNone(info.state_wire)
         self.assertEqual(info.state_wires, stage_wires)
 
@@ -268,12 +276,7 @@ class TestStateEntryAgreement(CustomTestCase):
             [["mamba", "mamba"]] + _wire({"window_4": 4, "window_32": 32}),
             decode_wire,
         ]
-        server = CommonKVBootstrapServer("127.0.0.1", 0)
-        for pp_rank, wire in enumerate(stage_wires):
-            self.assertEqual(
-                _register(server, pp_rank=pp_rank, pp_size=2, wire=wire).status, 200
-            )
-        info = _served_info(server)
+        server, info = self._register_stages(stage_wires)
         self.assertIsNone(info.state_wire)
 
         def decode(wire):
@@ -307,12 +310,7 @@ class TestStateEntryAgreement(CustomTestCase):
         the decode's entries (its own layers' state) must still pair."""
         decode_wire = [["swa", None], ["c128_state", None]]
         stage_wires = [[["swa", None]], decode_wire]
-        server = CommonKVBootstrapServer("127.0.0.1", 0)
-        for pp_rank, wire in enumerate(stage_wires):
-            self.assertEqual(
-                _register(server, pp_rank=pp_rank, pp_size=2, wire=wire).status, 200
-            )
-        info = _served_info(server)
+        server, info = self._register_stages(stage_wires)
         self.assertEqual(info.state_wires, stage_wires)
 
         def decode(wire):
@@ -366,18 +364,7 @@ class TestStateEntryAgreement(CustomTestCase):
                 self.assertEqual(
                     _register(server, pp_rank=0, pp_size=1, wire=wire).status, 200
                 )
-                response = asyncio.run(
-                    server._handle_route_get(
-                        _Request(
-                            query={
-                                "prefill_dp_rank": "-1",
-                                "prefill_cp_rank": "-1",
-                                "target_tp_rank": "-1",
-                                "target_pp_rank": "-1",
-                            }
-                        )
-                    )
-                )
+                response = _route_response(server)
                 self.assertLessEqual(set(json.loads(response.text)), older)
 
     def test_bootstrap_merges_spec_ring_layout_across_pp_stages(self):

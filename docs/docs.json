@@ -1321,6 +1321,7 @@
                   {
                     "group": "Amazon",
                     "pages": [
+                      "cookbook/autoregressive/Amazon/Ora",
                       "cookbook/autoregressive/Amazon/Ergo"
                     ]
                   },
@@ -1498,6 +1499,7 @@
                   {
                     "group": "Meta",
                     "pages": [
+                      "cookbook/autoregressive/Meta/MuseGlimmer1.5",
                       "cookbook/autoregressive/Meta/MuseSparkOpen",
                       "cookbook/autoregressive/Meta/MuseGlimmer",
                       "cookbook/autoregressive/Meta/Llama4",
@@ -1518,6 +1520,7 @@
                   {
                     "group": "Mistral",
                     "pages": [
+                      "cookbook/autoregressive/Mistral/Mistral-5",
                       "cookbook/autoregressive/Mistral/Mistral-Large-4",
                       "cookbook/autoregressive/Mistral/Ministral-3",
                       "cookbook/autoregressive/Mistral/Mistral-Small-4",
