@@ -162,8 +162,9 @@ def collate_prefixes(prefixes: list[PrefixContext]) -> PrefixContext:
 def advance_pi05_segment(model: Any, states: list[Pi05FlowState], length: int) -> None:
     """Advance compatible states without changing their original grids/budgets.
 
-    The first implementation uses eager denoising. Graph replay and action
-    sequence parallelism require separate validation before being enabled here.
+    Batches use the ragged CUDA-graph path when the model supports it and fall
+    back to eager masked denoising otherwise; action sequence parallelism is
+    not supported here.
     """
     if not states or len({id(s) for s in states}) != len(states):
         raise ValueError("Expected a nonempty batch of distinct flow states")
@@ -184,6 +185,20 @@ def advance_pi05_segment(model: Any, states: list[Pi05FlowState], length: int) -
         raise ValueError("Incompatible action tensors")
     prefix = collate_prefixes([s.prefix for s in states])
     x = torch.cat([s.x_t for s in states])
+    if model.ragged_actions_supported(prefix):
+        model.ragged_denoise(
+            prefix,
+            x,
+            [
+                torch.stack([s.timesteps[s.steps_done + offset] for s in states])
+                for offset in range(length)
+            ],
+            [s.dt for s in states],
+        )
+        for i, state in enumerate(states):
+            state.x_t = x[i : i + 1]
+            state.steps_done += length
+        return
     layout = model.core_model.prepare_denoise_layout(
         prefix.prefix_pad_masks,
         x,

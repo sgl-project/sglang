@@ -52,6 +52,7 @@ from typing import TYPE_CHECKING, Any, List, NamedTuple, Optional, Tuple, Union
 import msgspec
 import torch
 
+from sglang.kernels.ops.mamba.sconv_tracking import exact_track_seqlen
 from sglang.srt.beam_search.batch_tail import (
     BeamTail,
     append_beam_tail,
@@ -60,7 +61,6 @@ from sglang.srt.beam_search.batch_tail import (
     num_beam_member_rows,
     strip_beam_tail,
 )
-from sglang.srt.beam_search.fork import free_member_rows
 from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
     ScheduleBatchDisaggregationDecodeMixin,
 )
@@ -81,9 +81,12 @@ from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.capacity import capacity_decision
-from sglang.srt.mem_cache.common import evict_from_tree_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
-from sglang.srt.mem_cache.kv.alloc.demand import windows_retire_by_forward
+from sglang.srt.mem_cache.kv.alloc.demand import (
+    window_retire_interval,
+    window_retirement,
+    windows_retire_by_forward,
+)
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.encoder_swa_replay import resets_swa_window
@@ -91,6 +94,7 @@ from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_t
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.metrics_collector import DPBalanceStats, DPCooperationInfo
+from sglang.srt.sampling.custom_logit_processor import has_first_row_only_processor
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params_pool import SamplingRows
 
@@ -200,65 +204,40 @@ def set_mamba_track_indices_from_reqs(
     # A request with no ping-pong buffer (none given yet in spec v2 verify, or
     # freed under overlap, when it may already belong to another request) has
     # no slot.
-    positions = async_h2d(
-        [
-            -1 if req.kv.mamba_next_track_idx is None else position
-            for req, position in zip(batch.reqs, track_positions)
-        ],
-        dtype=torch.int64,
-        device=mapping.device,
-    )
-    batch.mamba_track_indices = _gather_mamba_track_indices(
-        mapping, batch.req_pool_indices, positions
-    )
+    host_positions = [
+        -1 if req.kv.mamba_next_track_idx is None else position
+        for req, position in zip(batch.reqs, track_positions)
+    ]
+    positions = async_h2d(host_positions, dtype=torch.int64, device=mapping.device)
+    if min(host_positions, default=0) >= 0:
+        batch.mamba_track_indices = mapping[batch.req_pool_indices, positions]
+    else:
+        batch.mamba_track_indices = _gather_mamba_track_indices(
+            mapping, batch.req_pool_indices, positions
+        )
 
 
-def unresumable_abort_message() -> str:
+def unresumable_abort_message(*, is_bidir: bool = False) -> str:
     if get_disagg().disaggregation_mode == "decode":
+        if is_bidir:
+            return (
+                "Retracted request aborted: the rebootstrap recomputes the KV from "
+                "token ids, which cannot rebuild bidir_prefix_len attention. Retry later."
+            )
         return (
             "Retracted request aborted: the rebootstrap recomputes the KV from "
             "token ids, which cannot rebuild multimodal inputs or embeds. Retry later."
         )
     return (
-        "Retracted request aborted: an input_embeds request that has sent output "
-        "cannot be recomputed. Retry later."
-    )
-
-
-def release_req(
-    *,
-    req: Req,
-    remaing_req_count: int,
-    tree_cache: BasePrefixCache,
-    request_retirer: RequestRetirer,
-    offload_kv: bool = True,
-) -> bool:
-    """Returns whether the request can be resumed."""
-    resumable = request_retirer.retract(req, offload_kv=offload_kv)
-    # NOTE(lsyin): we should use the newly evictable memory instantly.
-    num_tokens = remaing_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
-    evict_from_tree_cache(tree_cache, num_tokens)
-
-    req.reset_for_retract()
-    return resumable
-
-
-def free_beam_member_rows(
-    req: Req, req_to_token_pool, token_to_kv_pool_allocator
-) -> None:
-    """Free a beam leader's member rows. Call before releasing the leader:
-    the member rows are found through its lockstep allocated length."""
-    free_member_rows(
-        req.beam_group, kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator)
+        "Retracted input_embeds request cannot restart after sending output "
+        "or failing to restore its grammar. Retry later."
     )
 
 
 def retract_all(
     *,
     reqs: List[Req],
-    tree_cache: BasePrefixCache,
     request_retirer: RequestRetirer,
-    offload_kv: bool = True,
 ) -> List[Req]:
     """Returns the requests to abort, each with its abort reason recorded: those
     that cannot be resumed, and beam leaders, since beam groups cannot be
@@ -266,40 +245,169 @@ def retract_all(
     reqs_to_abort = []
     for idx, req in enumerate(reqs):
         if req.beam_group is not None:
-            req.request_finish(
-                FINISH_ABORT(
+            request_retirer.retract_to_abort(
+                req,
+                reason=FINISH_ABORT(
                     "Beam search group aborted: beam groups cannot be retracted, "
                     "so they are aborted instead of being requeued.",
                     status_code=HTTPStatus.SERVICE_UNAVAILABLE,
-                )
-            )
-            free_beam_member_rows(
-                req, tree_cache.req_to_token_pool, tree_cache.token_to_kv_pool_allocator
-            )
-            release_req(
-                req=req,
-                remaing_req_count=len(reqs) - idx,
-                tree_cache=tree_cache,
-                request_retirer=request_retirer,
-                offload_kv=False,
+                ),
+                evict_for_req_count=len(reqs) - idx,
             )
             reqs_to_abort.append(req)
             continue
-        if not release_req(
-            req=req,
-            remaing_req_count=len(reqs) - idx,
-            tree_cache=tree_cache,
-            request_retirer=request_retirer,
-            offload_kv=offload_kv,
+        # Decode-side retract rebootstraps or aborts, so a host backup would be
+        # discarded; non-decode modes never offload.
+        if not request_retirer.retract(
+            req, evict_for_req_count=len(reqs) - idx, offload_kv=False
         ):
             req.request_finish(
                 FINISH_ABORT(
-                    unresumable_abort_message(),
+                    unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
                     status_code=HTTPStatus.SERVICE_UNAVAILABLE,
                 )
             )
             reqs_to_abort.append(req)
     return reqs_to_abort
+
+
+def retract_victim(
+    req: Req,
+    *,
+    request_retirer: RequestRetirer,
+    evict_for_req_count: int,
+) -> bool:
+    """Retract one victim; return whether it can resume, else it is aborted
+    with its reason recorded."""
+    if req.beam_group is not None:
+        request_retirer.retract_to_abort(
+            req,
+            reason=FINISH_ABORT(
+                "Beam search group aborted: KV cache pool is full. Beam "
+                "groups cannot be retracted, so they are aborted instead "
+                "of being requeued.",
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            ),
+            evict_for_req_count=evict_for_req_count,
+        )
+        return False
+    if request_retirer.retract(
+        req, evict_for_req_count=evict_for_req_count, offload_kv=True
+    ):
+        return True
+    # No backup or rebuild exists and the device KV is already freed.
+    if get_disagg().disaggregation_mode != "decode":
+        message = unresumable_abort_message()
+        status_code = HTTPStatus.SERVICE_UNAVAILABLE
+    elif get_disagg().disaggregation_decode_retraction_backup == "host_pool":
+        message = "Retraction host KV pool exhausted. Aborting the request."
+        status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+    else:
+        message = (
+            "Retracted under decode memory pressure without a KV backup. Retry later."
+        )
+        status_code = HTTPStatus.SERVICE_UNAVAILABLE
+    req.request_finish(FINISH_ABORT(message, status_code=status_code))
+    logger.warning("retract_victim: aborted request %s: %s", req.rid, message)
+    return False
+
+
+def decode_retraction_order(reqs: List[Req]) -> List[int]:
+    """Return indices ordered from most-preferred to least-preferred to keep.
+
+    The retraction loop pops from the end of this list, so the least-preferred
+    request is retracted first.
+    """
+    sorted_indices = list(range(len(reqs)))
+
+    # TODO(lsyin): improve retraction policy for radix cache
+
+    def length_key(req: Req) -> Tuple[int, int]:
+        return (len(req.output_ids), -len(req.origin_input_ids))
+
+    if get_schedule().retraction_policy == "priority":
+        priority_sign = 1 if get_schedule().schedule_low_priority_values_first else -1
+
+        def retraction_key(req: Req) -> Tuple[int, int, int]:
+            priority = req.priority
+            if priority is None:
+                priority = (
+                    sys.maxsize
+                    if get_schedule().schedule_low_priority_values_first
+                    else -sys.maxsize - 1
+                )
+            return (priority * (-priority_sign), *length_key(req))
+
+        sorted_indices.sort(
+            key=lambda i: retraction_key(reqs[i]),
+            reverse=True,
+        )
+        return sorted_indices
+
+    sorted_indices.sort(
+        key=lambda i: length_key(reqs[i]),
+        reverse=True,
+    )
+    return sorted_indices
+
+
+@capacity_decision
+def retract_decode(
+    *, batch: ScheduleBatch, request_retirer: RequestRetirer
+) -> Tuple[List[Req], float, List[Req]]:
+    """Retract the decoding requests when there is not enough memory."""
+    sorted_indices = decode_retraction_order(batch.reqs)
+    sorted_indices = beam_retraction_order(sorted_indices, batch.reqs)
+
+    retracted_reqs = []
+    reqs_to_abort: List[Req] = []
+    first_iter = True
+    while first_iter or (not batch.check_decode_mem(selected_indices=sorted_indices)):
+        if len(sorted_indices) == 1:
+            # Always keep at least one request
+            break
+
+        first_iter = False
+        idx = sorted_indices.pop()
+        req = batch.reqs[idx]
+        if retract_victim(
+            req,
+            request_retirer=request_retirer,
+            evict_for_req_count=len(sorted_indices),
+        ):
+            retracted_reqs.append(req)
+        else:
+            reqs_to_abort.append(req)
+
+    if len(sorted_indices) <= 1 and not batch.check_decode_mem(
+        selected_indices=sorted_indices
+    ):
+        # Even the last remaining request cannot fit in memory.
+        # Instead of crashing the scheduler, gracefully abort it.
+        last_idx = sorted_indices.pop()
+        last_req = batch.reqs[last_idx]
+        request_retirer.retract_to_abort(
+            last_req,
+            reason=FINISH_ABORT(
+                "Out of memory even after retracting all other requests "
+                "in the decode batch. Aborting the last request.",
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            ),
+            evict_for_req_count=0,
+        )
+        reqs_to_abort.append(last_req)
+        logger.warning(
+            "retract_decode: aborted last request %s due to OOM", last_req.rid
+        )
+
+    batch.filter_batch(keep_indices=sorted_indices)
+
+    # Reqs in batch are filtered
+    new_estimate_ratio = NewTokenRatioTracker.estimate_new_token_ratio_after_retract(
+        batch.reqs
+    )
+
+    return retracted_reqs, new_estimate_ratio, reqs_to_abort
 
 
 def token_id_rows_for_extend(
@@ -401,7 +509,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # Batch configs
     model_config: ModelConfig = None
-    enable_overlap: bool = False
 
     # Device
     device: str = "cuda"
@@ -419,6 +526,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     chunked_req: Optional[Req] = None
     chunked_req_next_prompt_token: Optional[int] = None
     contains_last_prefill_chunk: bool = True
+    # Carries an external-linker load verdict around the PP ring.
+    pp_linker_load: bool = False
 
     # Tracks process_prefill_chunk() on the original scheduler batch only.
     prefill_chunk_processed: bool = False
@@ -449,6 +558,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     forward_iter: Optional[int] = None
     launch_ts: Optional[float] = None
     after_idle_gap: bool = False
+    # The step every attention-DP rank launches together (see DPStepCounter);
+    # None when no MLP-sync gather numbered this step.
+    dp_step_id: Optional[int] = None
 
     # === GPU tensors crossing to ForwardBatch (clone targets for stream isolation) ===
     # Batched arguments to model runner
@@ -526,6 +638,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Full-DP metadata from the existing scheduler gather.
     dp_spec_prefill_coordination_metadata: Optional[tuple] = None
     dp_spec_prefill_coordination_applied: bool = False
+    dp_spec_prefill_coordination_prefills: Optional[List[bool]] = None
 
     # For DP attention
     is_extend_in_batch: bool = False
@@ -556,6 +669,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # Has grammar
     has_grammar: bool = False
+
+    has_bidir_reqs: bool = False
 
     # The sum of all sequence lengths
     seq_lens_sum: int = None
@@ -612,10 +727,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
         tree_cache: BasePrefixCache,
         model_config: ModelConfig,
-        enable_overlap: bool,
         spec_algorithm: SpeculativeAlgorithm,
         chunked_req: Optional[Req] = None,
         dllm_config: Optional[DllmConfig] = None,
+        has_bidir_reqs: Optional[bool] = None,
     ):
         return_logprob = any(req.return_logprob for req in reqs)
 
@@ -627,9 +742,13 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             tree_cache=tree_cache,
             model_config=model_config,
-            enable_overlap=enable_overlap,
             return_logprob=return_logprob,
             has_grammar=any(req.grammar for req in reqs),
+            has_bidir_reqs=(
+                any(req.bidir_prefix_len >= 0 for req in reqs)
+                if has_bidir_reqs is None
+                else has_bidir_reqs
+            ),
             device=req_to_token_pool.device,
             spec_algorithm=spec_algorithm,
             return_hidden_states=return_hidden_states_mode.need_capture(),
@@ -683,21 +802,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         )
 
     def custom_logit_processor_needs_sync(self, *, mixed_chunk: bool) -> bool:
-        """Custom logit processors at verify read req.output_ids, which only
-        result processing extends. A mixed step samples without the barrier."""
+        """Whether a custom logit processor reads req.output_ids, which only result
+        processing extends, without the sampling barrier's pending output ids. A
+        speculative mixed step calls the barrier for grammar only."""
         info = self.sampling_info
-        if (
-            info is None
-            or not info.facts.custom_logit_processor
-            or self.spec_algorithm.is_none()
-        ):
+        if info is None or not info.facts.custom_logit_processor:
             return False
-        if mixed_chunk or not self.spec_algorithm.supports_sampling_barrier():
+        if not self.spec_algorithm.is_none() and (
+            mixed_chunk or not self.spec_algorithm.supports_sampling_barrier()
+        ):
             return True
-        return any(
-            not entry.processor.supports_row_prefix
-            for entry in info.custom_logit_processors
-        )
+        return has_first_row_only_processor(info)
 
     def prepare_encoder_info_extend(
         self, input_ids: List[array[int]], seq_lens: List[int]
@@ -848,7 +963,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         _pin = is_pin_memory_available(self.device)
         # Stay on pinned CPU; H2D is deferred to forward stream via
         # resolve_forward_inputs.
-        pinned_input_ids = flatten_arrays_to_pinned_cpu(input_ids, _pin)
+        if self.is_dllm() and all(r.dllm_block is not None for r in reqs):
+            # Every row is already on device for resolve_dllm_inputs.
+            pinned_input_ids = None
+        else:
+            pinned_input_ids = flatten_arrays_to_pinned_cpu(input_ids, _pin)
         seq_lens_tensor = torch.tensor(seq_lens, dtype=torch.int64, pin_memory=_pin).to(
             self.device, non_blocking=True
         )
@@ -1152,10 +1271,22 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         prefix_len = req.prefix_len
         seq_end = req.extend_end
+        track_end = (
+            min(seq_end, req.bidir_prefix_len) if req.bidir_prefix_len >= 0 else seq_end
+        )
+        track_extend_len = max(0, track_end - prefix_len)
+        if req.shares_history and prefix_len % checkpoint_grid != 0:
+            return self._streaming_turn_track_entry(
+                req=req,
+                checkpoint_grid=checkpoint_grid,
+                state_chunk_size=state_chunk_size,
+            )
         if get_parallel().dcp_enabled:
             # DCP widens radix pages beyond scheduler chunk boundaries. Pick an
             # absolute page depth only when the kernel produced an h snapshot.
-            mamba_track_seqlen_aligned = (seq_end // checkpoint_grid) * checkpoint_grid
+            mamba_track_seqlen_aligned = (
+                track_end // checkpoint_grid
+            ) * checkpoint_grid
             mask = (
                 mamba_track_seqlen_aligned > prefix_len
                 and (mamba_track_seqlen_aligned - prefix_len) % cache_chunk_size == 0
@@ -1165,7 +1296,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # checkpoint grid. Without DCP, keep tracking snapshots relative to
             # that request prefix so later chunks can continue donating states.
             boundary = prefill_checkpoint_boundary(
-                prefix_len, req.extend_len, checkpoint_grid
+                prefix_len=prefix_len,
+                extend_len=track_extend_len,
+                checkpoint_grid=checkpoint_grid,
             )
             mask = boundary is not None
             mamba_track_seqlen_aligned = prefix_len if boundary is None else boundary
@@ -1191,38 +1324,72 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 # so we need to add 1 to the seqlen to retrieve the correct mamba state from h.
                 mamba_track_seqlen = _force_track_h(mamba_track_seqlen_aligned)
 
-            # Track the branching point instead, if it lies within this extend.
-            branch = branch_checkpoint(
-                req.prefix_len,
-                req.mamba_branching_seqlen,
-                mamba_track_seqlen,
-                cache_chunk_size,
-            )
+            # Admission splits at the branch when alignment permits. Otherwise
+            # keep the tail snapshot if no later chunk can take another one.
+            branch = None
+            if (
+                req.mamba_branching_seqlen is not None
+                and len(req.full_untruncated_fill_ids) - seq_end >= checkpoint_grid
+            ):
+                branch = branch_checkpoint(
+                    req.prefix_len,
+                    req.mamba_branching_seqlen,
+                    mamba_track_seqlen,
+                    cache_chunk_size,
+                )
             if branch is not None:
                 # We want to track mamba_track_seqlen_aligned, and it's not the last position,
                 # so we need to add 1 to the seqlen to retrieve the correct mamba state from h.
                 # See _force_track_h() for more details.
                 mamba_track_seqlen = _force_track_h(branch)
                 mamba_track_seqlen_aligned = branch
-            kv_storage_of(
-                self.req_to_token_pool, self.token_to_kv_pool_allocator
-            ).advance(
-                req,
-                tracking=TrackingAdvance(
-                    boundary=mamba_track_seqlen_aligned,
-                    last_position=track_position,
-                    next_position=track_position
-                    if get_exec().mamba.enable_mamba_extra_buffer_lazy
-                    else self.req_to_token_pool.get_mamba_ping_pong_other_idx(
-                        track_position
-                    ),
-                ),
+            self._advance_state_tracking(
+                req, boundary=mamba_track_seqlen_aligned, track_position=track_position
             )
 
         return _MambaRadixCacheV2TrackEntry(
             track_mask=mask,
             track_position=track_position,
             track_seqlen=mamba_track_seqlen,
+        )
+
+    def _streaming_turn_track_entry(
+        self, *, req: Req, checkpoint_grid: int, state_chunk_size: int
+    ) -> _MambaRadixCacheV2TrackEntry:
+        """A streaming turn resumes off the page grid, so a checkpoint counted from
+        its prefix names no radix page: track the last page boundary the extend
+        crosses at an exact depth, which must leave a full state chunk inside it."""
+        boundary = req.extend_end // checkpoint_grid * checkpoint_grid
+        track_position = req.kv.mamba_next_track_idx
+        if boundary - req.prefix_len < state_chunk_size:
+            return _MambaRadixCacheV2TrackEntry(
+                track_mask=False, track_position=track_position, track_seqlen=-1
+            )
+        self._advance_state_tracking(
+            req, boundary=boundary, track_position=track_position
+        )
+        return _MambaRadixCacheV2TrackEntry(
+            track_mask=True,
+            track_position=track_position,
+            track_seqlen=exact_track_seqlen(boundary),
+        )
+
+    def _advance_state_tracking(
+        self, req: Req, *, boundary: int, track_position: int
+    ) -> None:
+        kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator).advance(
+            req,
+            tracking=TrackingAdvance(
+                boundary=boundary,
+                last_position=track_position,
+                next_position=(
+                    track_position
+                    if get_exec().mamba.enable_mamba_extra_buffer_lazy
+                    else self.req_to_token_pool.get_mamba_ping_pong_other_idx(
+                        track_position
+                    )
+                ),
+            ),
         )
 
     def _collect_deferred_mamba_cow_and_clear(self, reqs):
@@ -1352,6 +1519,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         )
         self.is_prefill_only = False
 
+    def decode_to_extend_prefix_lens(
+        self, seq_lens: Optional[List[int]] = None
+    ) -> List[int]:
+        """Each request's prefix once convert_decode_to_extend views it as a
+        1-token extend; the DP vote judges replay on the same view."""
+        if seq_lens is None:
+            seq_lens = self.seq_lens_cpu[: self.batch_size()].tolist()
+        return [seq_len - 1 for seq_len in seq_lens]
+
     def convert_decode_to_extend(self):
         """View every decode request as a 1-token extend with its context as
         prefix, making this a plain extend (prefill) batch. Called after the
@@ -1381,7 +1557,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # As in mix_with_running, read prefix and extend length off the batch.
             req.extend_end = seq_len
 
-        self.prefix_lens = [seq_len - 1 for seq_len in seq_lens]
+        self.prefix_lens = self.decode_to_extend_prefix_lens(seq_lens)
         self.extend_lens = [1] * bs
         self.extend_num_tokens = bs
         self.extend_logprob_start_lens = [0] * bs
@@ -1427,159 +1603,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             num_tokens=num_tokens,
             requests=requests,
             spec_algorithm=self.spec_algorithm,
-        )
-
-    @capacity_decision
-    def retract_decode(
-        self, request_retirer: RequestRetirer
-    ) -> Tuple[List[Req], float, List[Req]]:
-        """Retract the decoding requests when there is not enough memory."""
-        sorted_indices = self._get_decode_retraction_order(self.reqs)
-        sorted_indices = beam_retraction_order(sorted_indices, self.reqs)
-
-        retracted_reqs = []
-        reqs_to_abort: List[Req] = []
-        first_iter = True
-        while first_iter or (
-            not self.check_decode_mem(selected_indices=sorted_indices)
-        ):
-            if len(sorted_indices) == 1:
-                # Always keep at least one request
-                break
-
-            first_iter = False
-            idx = sorted_indices.pop()
-            req = self.reqs[idx]
-            if req.beam_group is not None:
-                req.request_finish(
-                    FINISH_ABORT(
-                        "Beam search group aborted: KV cache pool is full. Beam "
-                        "groups cannot be retracted, so they are aborted instead "
-                        "of being requeued.",
-                        status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                    )
-                )
-                reqs_to_abort.append(req)
-                free_beam_member_rows(
-                    req, self.req_to_token_pool, self.token_to_kv_pool_allocator
-                )
-                # Aborting, so a host backup to resume from would be wasted.
-                self.release_req(
-                    idx, len(sorted_indices), request_retirer, offload_kv=False
-                )
-                continue
-            # release memory and don't insert into the tree because we need the space instantly
-            if self.release_req(idx, len(sorted_indices), request_retirer):
-                retracted_reqs.append(req)
-            else:
-                # No backup or rebuild exists and the device KV is already freed.
-                if get_disagg().disaggregation_mode != "decode":
-                    message = unresumable_abort_message()
-                    status_code = HTTPStatus.SERVICE_UNAVAILABLE
-                elif (
-                    get_disagg().disaggregation_decode_retraction_backup == "host_pool"
-                ):
-                    message = "Retraction host KV pool exhausted. Aborting the request."
-                    status_code = HTTPStatus.INTERNAL_SERVER_ERROR
-                else:
-                    message = (
-                        "Retracted under decode memory pressure without a KV "
-                        "backup. Retry later."
-                    )
-                    status_code = HTTPStatus.SERVICE_UNAVAILABLE
-                req.request_finish(FINISH_ABORT(message, status_code=status_code))
-                reqs_to_abort.append(req)
-                logger.warning(
-                    "retract_decode: aborted request %s: %s", req.rid, message
-                )
-
-        if len(sorted_indices) <= 1 and not self.check_decode_mem(
-            selected_indices=sorted_indices
-        ):
-            # Even the last remaining request cannot fit in memory.
-            # Instead of crashing the scheduler, gracefully abort it.
-            last_idx = sorted_indices.pop()
-            last_req = self.reqs[last_idx]
-            last_req.request_finish(
-                FINISH_ABORT(
-                    "Out of memory even after retracting all other requests "
-                    "in the decode batch. Aborting the last request.",
-                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                )
-            )
-            reqs_to_abort.append(last_req)
-            if last_req.beam_group is not None:
-                free_beam_member_rows(
-                    last_req, self.req_to_token_pool, self.token_to_kv_pool_allocator
-                )
-            self.release_req(last_idx, 0, request_retirer, offload_kv=False)
-            logger.warning(
-                "retract_decode: aborted last request %s due to OOM", last_req.rid
-            )
-
-        self.filter_batch(keep_indices=sorted_indices)
-
-        # Reqs in batch are filtered
-        new_estimate_ratio = (
-            NewTokenRatioTracker.estimate_new_token_ratio_after_retract(self.reqs)
-        )
-
-        return retracted_reqs, new_estimate_ratio, reqs_to_abort
-
-    @staticmethod
-    def _get_decode_retraction_order(reqs: List[Req]) -> List[int]:
-        """Return indices ordered from most-preferred to least-preferred to keep.
-
-        The retraction loop pops from the end of this list, so the least-preferred
-        request is retracted first.
-        """
-        sorted_indices = list(range(len(reqs)))
-
-        # TODO(lsyin): improve retraction policy for radix cache
-
-        def length_key(req: Req) -> Tuple[int, int]:
-            return (len(req.output_ids), -len(req.origin_input_ids))
-
-        if get_schedule().retraction_policy == "priority":
-            priority_sign = (
-                1 if get_schedule().schedule_low_priority_values_first else -1
-            )
-
-            def retraction_key(req: Req) -> Tuple[int, int, int]:
-                priority = req.priority
-                if priority is None:
-                    priority = (
-                        sys.maxsize
-                        if get_schedule().schedule_low_priority_values_first
-                        else -sys.maxsize - 1
-                    )
-                return (priority * (-priority_sign), *length_key(req))
-
-            sorted_indices.sort(
-                key=lambda i: retraction_key(reqs[i]),
-                reverse=True,
-            )
-            return sorted_indices
-
-        sorted_indices.sort(
-            key=lambda i: length_key(reqs[i]),
-            reverse=True,
-        )
-        return sorted_indices
-
-    def release_req(
-        self,
-        idx: int,
-        remaing_req_count: int,
-        request_retirer: RequestRetirer,
-        offload_kv: bool = True,
-    ) -> bool:
-        return release_req(
-            req=self.reqs[idx],
-            remaing_req_count=remaing_req_count,
-            tree_cache=self.tree_cache,
-            request_retirer=request_retirer,
-            offload_kv=offload_kv,
         )
 
     def prepare_encoder_info_decode(self):
@@ -1675,6 +1698,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         rows = []
         for i, req in enumerate(self.reqs):
             assert req.kv.mamba_ping_pong_track_buffer is not None
+            if req.bidir_prefix_len >= 0:
+                # No slot (-1): a verify must not overwrite the state-block checkpoint.
+                track_positions.append(-1)
+                continue
             if not mamba_lazy_spec_in_window(
                 req, mamba_track_interval, max_draft_tokens
             ):
@@ -1757,6 +1784,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             mamba_track_interval = mamba_track_grid(self.tree_cache.page_size)
             track_remainders_cpu = self.seq_lens_cpu % mamba_track_interval
             track_mask_cpu = track_remainders_cpu == 0
+            if self.has_bidir_reqs and track_mask_cpu.any():
+                for i, req in enumerate(self.reqs):
+                    if req.bidir_prefix_len >= 0:
+                        track_mask_cpu[i] = False
 
             if len(self.reqs) == 0:
                 self.mamba_track_indices = torch.empty(
@@ -1771,11 +1802,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 set_mamba_track_indices_from_reqs(self)
 
             self.mamba_track_mask_cpu = track_mask_cpu.tolist()
-            self.mamba_track_mask_next_cpu = (
-                (track_remainders_cpu == mamba_track_interval - 1).tolist()
-                if self.enable_overlap
-                else None
-            )
+            if get_schedule().launches_before_result:
+                track_mask_next = track_remainders_cpu == mamba_track_interval - 1
+                if self.has_bidir_reqs and track_mask_next.any():
+                    for i, req in enumerate(self.reqs):
+                        if req.bidir_prefix_len >= 0:
+                            track_mask_next[i] = False
+                self.mamba_track_mask_next_cpu = track_mask_next.tolist()
+            else:
+                self.mamba_track_mask_next_cpu = None
             # ScheduleBatch.copy() snapshots the list of requests, but the Req
             # objects remain shared. The next overlapped decode can therefore
             # advance their counters before this batch's result is processed.
@@ -1819,6 +1854,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # Filter out all requests. Stale tensors are left as-is: is_empty()
             # keys off reqs, so callers drop the batch before a forward reads them.
             self.reqs = []
+            self.has_bidir_reqs = False
             # Release the requests the decode rows hold.
             self.decode_rows = None
             self.return_hidden_states = False
@@ -1876,6 +1912,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.token_ids_logprobs = None
 
         self.has_grammar = any(req.grammar for req in self.reqs)
+        self.has_bidir_reqs = self.has_bidir_reqs and any(
+            req.bidir_prefix_len >= 0 for req in self.reqs
+        )
         self.return_hidden_states_mode = get_batch_return_hidden_states_mode(self.reqs)
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
 
@@ -1942,6 +1981,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         self.return_logprob = self.return_logprob or other.return_logprob
         self.has_grammar = self.has_grammar or other.has_grammar
+        self.has_bidir_reqs = self.has_bidir_reqs or other.has_bidir_reqs
         self.return_hidden_states_mode = max(
             self.return_hidden_states_mode, other.return_hidden_states_mode
         )
@@ -1959,8 +1999,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         # original.
         return ScheduleBatch(
             reqs=self.reqs[:],
+            dllm_config=self.dllm_config,
             launched_reqs=self.launched_reqs,
             chunked_req=self.chunked_req,
+            pp_linker_load=self.pp_linker_load,
             extend_lens=self.extend_lens,
             prefix_lens=self.prefix_lens,
             req_to_token_pool=self.req_to_token_pool,
@@ -1972,6 +2014,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             out_cache_loc=self.out_cache_loc,
             return_logprob=self.return_logprob,
             has_grammar=self.has_grammar,
+            has_bidir_reqs=self.has_bidir_reqs,
             return_hidden_states=self.return_hidden_states,
             return_hidden_states_mode=self.return_hidden_states_mode,
             decoding_reqs=self.decoding_reqs,
@@ -1979,6 +2022,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             spec_info=self.spec_info,
             dp_spec_prefill_coordination_metadata=self.dp_spec_prefill_coordination_metadata,
             dp_spec_prefill_coordination_applied=self.dp_spec_prefill_coordination_applied,
+            dp_spec_prefill_coordination_prefills=self.dp_spec_prefill_coordination_prefills,
             global_num_tokens=self.global_num_tokens,
             global_num_tokens_for_logprob=self.global_num_tokens_for_logprob,
             can_run_decode_cuda_graph=self.can_run_decode_cuda_graph,
@@ -1988,7 +2032,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             is_extend_in_batch=self.is_extend_in_batch,
             is_prefill_only=self.is_prefill_only,
             seq_lens_cpu=self.seq_lens_cpu,
-            enable_overlap=self.enable_overlap,
             mamba_track_indices=self.mamba_track_indices,
             mamba_track_buffer_indices=self.mamba_track_buffer_indices,
             mamba_track_mask=self.mamba_track_mask,
@@ -2005,6 +2048,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             forward_iter=self.forward_iter,
             launch_ts=self.launch_ts,
             after_idle_gap=self.after_idle_gap,
+            dp_step_id=self.dp_step_id,
             extend_num_tokens=self.extend_num_tokens,
         )
 
@@ -2045,9 +2089,16 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 self.tree_cache, "release_swa_prefix_lock"
             )
 
-            eviction_interval = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get())
+            eviction_interval = window_retire_interval()
             window_evict_due, window_interval = self._window_eviction_trigger(
                 eviction_interval
+            )
+            retirement = (
+                window_retirement(
+                    shares_prefixes=self.tree_cache.supports_prefix_sharing()
+                )
+                if self.forward_mode.is_extend()
+                else None
             )
             self.token_to_kv_pool_allocator.free_group_begin()
             for idx, req in enumerate(self.reqs):
@@ -2077,19 +2128,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     and not self.tree_cache.supports_prefix_sharing()
                 ):
                     pre_len = self.prefix_lens[idx]
-                    if self.enable_overlap:
+                    if retirement.prefill_waits_for_result:
                         # In chunked prefill case, when the second extend batch is scheduling, the first extend batch is still running, so we cannot evict swa tokens
                         if req.extend_batch_idx < 2:
                             continue
-                        else:
-                            pre_len = (
-                                pre_len - get_schedule().chunked_prefill_size
-                                if get_schedule().chunked_prefill_size > 0
-                                else pre_len
-                            )
-                            self._evict_swa(req, pre_len)
-                    else:
-                        self._evict_swa(req, pre_len)
+                        pre_len -= retirement.prefill_retire_lag
+                    self._evict_swa(req, pre_len)
                 elif (
                     self.forward_mode.is_extend()
                     and req.kv.holds_kv
@@ -2105,7 +2149,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     # be in flight.
                     pre_len = self.prefix_lens[idx]
                     chunk = get_schedule().chunked_prefill_size
-                    if self.enable_overlap and chunk > 0:
+                    if retirement.prefill_waits_for_result and chunk > 0:
                         pre_len -= chunk
                     self._evict_swa(req, pre_len)
             self.token_to_kv_pool_allocator.free_group_end()
@@ -2144,6 +2188,15 @@ def schedule_batch_field_values(batch: ScheduleBatch) -> tuple:
         fields = batch.__dict__
         names = schedule_batch_field_names(type(batch))
         return tuple(fields.get(name) for name in names)
+
+
+class DecodePressure(msgspec.Struct, frozen=True):
+    """Provisional decode pressure before victim selection."""
+
+    batch: ScheduleBatch
+    initial_bs: int
+    kv_full: bool
+    forced: bool
 
 
 class NextBatchPlan(msgspec.Struct):
