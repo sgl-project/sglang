@@ -43,8 +43,8 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_parallel, get_stream
-from sglang.srt.utils import is_cuda
+from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
+from sglang.srt.utils import is_cpu, is_cuda
 
 
 class HYV3FeedForward(nn.Module):
@@ -503,13 +503,24 @@ class HYV3ForCausalLM(nn.Module):
         self.quant_config = quant_config
 
         self.model = HYV3Model(config, quant_config, prefix=f"{prefix}.model")
+        # FP32 logits read a logical matrix, not AMX-packed BF16 weights.
+        use_cpu_fp32_lm_head = is_cpu() and (
+            get_exec().features.enable_fp32_lm_head
+            or getattr(config, "enable_lm_head_fp32", False)
+        )
         self.lm_head = ParallelLMHead(
             config.vocab_size,
             config.hidden_size,
+            params_dtype=torch.float32 if use_cpu_fp32_lm_head else None,
             quant_config=quant_config,
             prefix=f"{prefix}.lm_head",
         )
-        if getattr(self.config, "tie_word_embeddings", False):
+        # Keep an untied FP32 copy for CPU FP32 logits so tying does not
+        # replace the logical FP32 head with the BF16 embedding weight.
+        if (
+            getattr(self.config, "tie_word_embeddings", False)
+            and not use_cpu_fp32_lm_head
+        ):
             self.lm_head.weight = self.model.embed_tokens.weight
         self.logits_processor = LogitsProcessor(config)
 
@@ -557,11 +568,10 @@ class HYV3ForCausalLM(nn.Module):
 
         params_dict = dict(self.named_parameters())
         num_nextn_layers = getattr(self.config, "num_nextn_predict_layers", 0)
+        tie_word_embeddings = getattr(self.config, "tie_word_embeddings", False)
 
         for name, loaded_weight in weights:
-            if "lm_head.weight" in name and getattr(
-                self.config, "tie_word_embeddings", False
-            ):
+            if "lm_head.weight" in name and tie_word_embeddings:
                 continue
 
             if "rotary_emb.inv_freq" in name:
@@ -614,6 +624,16 @@ class HYV3ForCausalLM(nn.Module):
 
             if "router.gate." in name:
                 name = name.replace("router.", "")
+            if (
+                tie_word_embeddings
+                and name == "model.embed_tokens.weight"
+                and "lm_head.weight" in params_dict
+            ):
+                lm_head_param = params_dict["lm_head.weight"]
+                lm_head_loader = getattr(
+                    lm_head_param, "weight_loader", default_weight_loader
+                )
+                lm_head_loader(lm_head_param, loaded_weight)
             if name not in params_dict:
                 continue
             param = params_dict[name]
