@@ -106,6 +106,34 @@ class TestServerArgsAnnotatedCli(CustomTestCase):
         self.assertIn(f"{field} is deprecated", "\n".join(logs.output))
         self.assertIsNone(resolution_result(args, field))
 
+    def test_boolean_optional_flags_load_from_yaml_config(self):
+        """A `--flag/--no-flag` option set in a YAML `--config` file must reach
+        the parser as the matching flag. The merger used to reject every
+        `BooleanOptionalAction` key as an unsupported option."""
+        cases = (
+            ("dllm-fdfo", "false", "--no-dllm-fdfo", "dllm_fdfo", False),
+            (
+                "lora-strict-loading",
+                "true",
+                "--lora-strict-loading",
+                "lora_strict_loading",
+                True,
+            ),
+            ("no-dllm-fdfo", "true", "--no-dllm-fdfo", "dllm_fdfo", False),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            config = os.path.join(tmp, "config.yaml")
+            for key, value, flag, dest, expected in cases:
+                with self.subTest(key=key, value=value):
+                    with open(config, "w") as handle:
+                        handle.write(f"{key}: {value}\n")
+                    argv = ConfigArgumentMerger(self.parser).merge_config_with_args(
+                        ["--config", config]
+                    )
+                    self.assertEqual(argv, [flag])
+                    args = self.parser.parse_args(["--model", "dummy", *argv])
+                    self.assertIs(getattr(args, dest), expected)
+
     def test_removed_flags_name_their_replacement(self):
         """A flag removed in SGLang 1.0 stops the launch with a message naming
         what to pass instead, not argparse's generic "unrecognized arguments";
