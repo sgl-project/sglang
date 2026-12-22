@@ -508,7 +508,7 @@ def _check_region_body(ordered, site):
                 or outputs[0].shape != tuple(upload.host.shape)
             ):
                 raise ValueError("fixed upload must be the sole region output")
-            # region_signature already checks input/output disjointness.
+            # region_signature already checks that inputs and outputs do not overlap.
             outputs = ()
         for t in (*site.args, *outputs):
             if (

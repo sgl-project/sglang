@@ -294,7 +294,7 @@ def plan_graph_update(
                     votes.append(
                         (
                             GraphAction.RECAPTURE,
-                            f"region {region.region}: kernel disjointness not proven",
+                            f"region {region.region}: cannot rule out kernel overlap",
                         )
                     )
         covered_paths = {p for s in region_swaps for p in s.covered_kernel_paths}
