@@ -7,10 +7,14 @@
 //! Computes visual token counts without decoding pixels or depending on
 //! `dynamo-multimodal`.
 
+pub mod deepseek_v41;
 pub mod generic;
+pub mod glm_v;
 pub mod minimax_m3;
 
+pub use deepseek_v41::DeepSeekV41VisionConfig;
 pub use generic::UNKNOWN_IMAGE_TOKENS;
+pub use glm_v::{GlmResizeMode, GlmVisionConfig};
 pub use minimax_m3::{EffectiveMaxPixels, MiniMaxM3VisionConfig};
 
 use serde_json::{Map, Value};
@@ -71,6 +75,8 @@ impl TokenComputation {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum VisionProfile {
     MiniMaxM3(MiniMaxM3VisionConfig),
+    GlmV(GlmVisionConfig),
+    DeepSeekV41(DeepSeekV41VisionConfig),
     #[default]
     Generic,
 }
@@ -91,6 +97,14 @@ impl VisionProfile {
         ) {
             return Self::MiniMaxM3(m3);
         }
+        if let Some(glm) =
+            GlmVisionConfig::from_configs(model_config, preprocessor_config, mm_process_config)
+        {
+            return Self::GlmV(glm);
+        }
+        if let Some(dsv41) = DeepSeekV41VisionConfig::from_configs(model_config) {
+            return Self::DeepSeekV41(dsv41);
+        }
         Self::Generic
     }
 
@@ -98,7 +112,10 @@ impl VisionProfile {
     /// computation (used by callers to decide whether to parse inline image
     /// metadata even when text tokenization is disabled).
     pub const fn supports_exact_computation(&self) -> bool {
-        matches!(self, Self::MiniMaxM3(_))
+        matches!(
+            self,
+            Self::MiniMaxM3(_) | Self::GlmV(_) | Self::DeepSeekV41(_)
+        )
     }
 
     /// Apply effective runtime `mm_process_config` introspected from the
@@ -108,6 +125,8 @@ impl VisionProfile {
             Self::MiniMaxM3(config) => {
                 Self::MiniMaxM3(config.with_mm_process_config(mm_process_config))
             }
+            Self::GlmV(config) => Self::GlmV(config.with_mm_process_config(mm_process_config)),
+            Self::DeepSeekV41(config) => Self::DeepSeekV41(config.clone()),
             Self::Generic => Self::Generic,
         }
     }
@@ -122,6 +141,8 @@ impl VisionProfile {
     ) -> TokenComputation {
         match self {
             Self::MiniMaxM3(config) => minimax_m3::compute(size, options, config),
+            Self::GlmV(config) => glm_v::compute(size, options, config),
+            Self::DeepSeekV41(config) => deepseek_v41::compute(size, options, config),
             Self::Generic => generic::compute(size, FallbackReason::UnsupportedModel),
         }
     }
