@@ -2074,17 +2074,29 @@ class HybridCacheController(BaseHiCacheController):
             self._resolve_sidecar_nonkv_derived_pool_transfers(operation)
             try:
                 results = {}
-                for extra_info, transfers in _trailing_chain_groups(
-                    operation.prefix_keys,
-                    sidecar_hashes,
-                    transfers_nonkv,
-                    extra_info=_storage_read_extra(operation),
+                chunk_exec = getattr(self, "_prefetch_chunk_executor", None)
+                tls = getattr(self, "_ack_sink_tls", None)
+                op_seq = getattr(tls, "op_seq", 0) if tls is not None else 0
+                for group_idx, (extra_info, transfers) in enumerate(
+                    _trailing_chain_groups(
+                        operation.prefix_keys,
+                        sidecar_hashes,
+                        transfers_nonkv,
+                        extra_info=_storage_read_extra(operation),
+                    )
                 ):
-                    results.update(
-                        self.storage_backend.batch_get_v2(
+                    if chunk_exec is not None:
+                        group_res = chunk_exec.submit(
+                            (op_seq, (1 << 30) + group_idx),
+                            lambda t=transfers, ei=extra_info: self.storage_backend.batch_get_v2(
+                                t, extra_info=ei
+                            ),
+                        ).result()
+                    else:
+                        group_res = self.storage_backend.batch_get_v2(
                             transfers, extra_info=extra_info
                         )
-                    )
+                    results.update(group_res)
                 pool_hits = count_pool_hits(results)
             except Exception:
                 logger.exception(
