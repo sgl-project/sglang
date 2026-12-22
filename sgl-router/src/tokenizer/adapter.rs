@@ -115,7 +115,7 @@ pub fn prompt_affixes(source: &str, files: &ModelFiles) -> Result<PromptAffixes>
     );
     let plain = create_tokenizer_from_file(&path)?;
     let ids = |t: &dyn traits::Tokenizer, text: &str| -> Result<Vec<u32>> {
-        Ok(t.encode(text)?.token_ids().to_vec())
+        Ok(t.encode(text)?.into_token_ids())
     };
     let special = |key: &str| -> Result<Option<u32>> {
         let Some(token) = config[key].as_str().or(config[key]["content"].as_str()) else {
@@ -567,7 +567,7 @@ impl ModelFiles {
 
 pub fn encode(t: &Tokenizer, text: &str) -> Result<Vec<u32>> {
     let enc = t.encode(text).context("encode")?;
-    Ok(enc.token_ids().to_vec())
+    Ok(enc.into_token_ids())
 }
 
 /// Decode token ids to a complete UTF-8 string.
@@ -687,7 +687,9 @@ mod prompt_affix_tests {
 
     #[test]
     fn matches_the_engines_special_tokens() {
-        let template = json!({"type": "TemplateProcessing", "pair": [], "single": [
+        let template = json!({"type": "TemplateProcessing",
+            "pair": [{"Sequence": {"id": "A", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}}],
+            "single": [
             {"SpecialToken": {"id": "<|endoftext|>", "type_id": 0}},
             {"Sequence": {"id": "A", "type_id": 0}}],
             "special_tokens": {"<|endoftext|>": {"id": "<|endoftext|>", "ids": [256], "tokens": ["<|endoftext|>"]}}});

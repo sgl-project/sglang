@@ -7,7 +7,6 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, List, Optional, Union
 
-import numpy as np
 import torch
 from PIL import Image
 from transformers import BaseImageProcessor, ProcessorMixin
@@ -47,6 +46,7 @@ from sglang.srt.multimodal.media_artifacts.base import (
 )
 from sglang.srt.multimodal.media_budget import cpu_only_media_tasks, worker_result
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.mrope_rope_index import get_image_mrope_positions
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
@@ -518,74 +518,25 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         ):
             return None
 
-        image_items = [item for item in mm_items if item.is_image()]
-        if not image_items or len(image_items) != len(mm_items):
-            return None
-
-        spatial_merge_size = self._spatial_merge_size
-        sorted_items = sorted(image_items, key=lambda item: item.offsets[0][0])
-        position_segments = []
-        st = 0
-        next_pos = 0
-
-        for item in sorted_items:
-            if item.offsets is None or len(item.offsets) != 1:
+        images = []
+        for item in mm_items:
+            if not item.is_image() or not item.offsets or len(item.offsets) != 1:
                 return None
-
-            start, end = item.offsets[0]
-            if start < st or end >= input_len:
-                return None
-
-            text_len = start - st
-            if text_len > 0:
-                position_segments.append(
-                    np.broadcast_to(
-                        np.arange(next_pos, next_pos + text_len), (3, text_len)
-                    )
-                )
-                next_pos += text_len
-
             grid = self._as_grid_batch(item.model_specific_data.get("image_grid_thw"))
             if grid is None or grid.shape[0] != 1:
                 return None
-            t, h, w = [int(x) for x in grid[0].tolist()]
-            llm_grid_t = t
-            llm_grid_h = h // spatial_merge_size
-            llm_grid_w = w // spatial_merge_size
-            num_image_tokens = llm_grid_t * llm_grid_h * llm_grid_w
-            if num_image_tokens != end - start + 1:
-                return None
+            start, end = item.offsets[0]
+            images.append(((start, end + 1), grid[0].tolist()))
 
-            grid_shape = (llm_grid_t, llm_grid_h, llm_grid_w)
-            t_index = np.broadcast_to(
-                np.arange(llm_grid_t).reshape(-1, 1, 1), grid_shape
-            ).reshape(-1)
-            h_index = np.broadcast_to(
-                np.arange(llm_grid_h).reshape(1, -1, 1), grid_shape
-            ).reshape(-1)
-            w_index = np.broadcast_to(
-                np.arange(llm_grid_w).reshape(1, 1, -1), grid_shape
-            ).reshape(-1)
-            position_segments.append(np.stack([t_index, h_index, w_index]) + next_pos)
-            next_pos += max(llm_grid_t, llm_grid_h, llm_grid_w)
-            st = end + 1
-
-        if st < input_len:
-            text_len = input_len - st
-            position_segments.append(
-                np.broadcast_to(np.arange(next_pos, next_pos + text_len), (3, text_len))
-            )
-
-        # Built in numpy: this runs on the tokenizer's event loop,
-        # where a torch op over a long prompt would enter the intra-op thread pool.
-        positions = np.concatenate(position_segments, axis=1)
-        mrope_positions = (
-            torch.from_numpy(positions).to(dtype=dtype, device=device).unsqueeze(1)
+        images.sort(key=lambda image: image[0][0])
+        return get_image_mrope_positions(
+            input_len,
+            [span for span, _ in images],
+            [grid for _, grid in images],
+            self._spatial_merge_size,
+            dtype,
+            device,
         )
-        mrope_position_delta = torch.tensor(
-            [[int(positions.max()) + 1 - input_len]], dtype=dtype, device=device
-        )
-        return mrope_positions, mrope_position_delta
 
     @classmethod
     def _concat_mm_item_grid(cls, mm_items: list[MultimodalDataItem], key, modality):

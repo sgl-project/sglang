@@ -30,12 +30,7 @@ from torch.distributed.tensor import DTensor
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.loader.utils import MappedRegions
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
-    COMPONENT_RESIDENCY_GROUPS,
-    LAYERWISE_OFFLOAD,
-    ComponentResidencyError,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     HostPinBudget,
     describe_host_memory,
     host_copies_are_redundant,
@@ -58,6 +53,11 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
     layerwise_component_matches_any_selection,
     normalize_layerwise_offload_components,
     normalize_residency_lifetime,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    COMPONENT_RESIDENCY_GROUPS,
+    LAYERWISE_OFFLOAD,
+    ComponentResidencyError,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
@@ -3534,7 +3534,7 @@ class LayerwiseOffloadableModuleMixin:
         total_layers = sum(manager.num_layers for manager in managers)
         resident_layers = sum(manager.resident_layers for manager in managers)
         if envs.SGLANG_DIFFUSION_DEBUG_HOST_MEMORY:
-            from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_breakdown import (
+            from sglang.multimodal_gen.runtime.managers.memory_managers.budget.breakdown import (
                 log_anon_vmas,
             )
 
