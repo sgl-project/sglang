@@ -15,7 +15,6 @@ from unittest.mock import MagicMock
 
 import msgspec
 
-from sglang.srt.constrained.utils import DEFAULT_MAX_GRAMMAR_INPUT_BYTES
 from sglang.srt.entrypoints.openai.protocol import OPENAI_MAX_N
 from sglang.srt.environ import envs
 from sglang.srt.sampling.sampling_params import (
@@ -486,26 +485,38 @@ class TestSamplingParamsVerify(CustomTestCase):
                 self._make(**{grammar: value}).verify(self.VOCAB_SIZE)
 
     def test_oversized_grammar_raises(self):
-        """Reject grammar strings exceeding DEFAULT_MAX_GRAMMAR_INPUT_BYTES."""
-        at_limit = "a" * DEFAULT_MAX_GRAMMAR_INPUT_BYTES
-        over_limit = "a" * (DEFAULT_MAX_GRAMMAR_INPUT_BYTES + 1)
-        utf8_over_limit = "é" * (DEFAULT_MAX_GRAMMAR_INPUT_BYTES // 2 + 1)
-        for grammar in self.GRAMMAR_VALUES:
-            with self.subTest(grammar=grammar):
-                self._make(**{grammar: at_limit}).verify(self.VOCAB_SIZE)
-                with self.assertRaisesRegex(ValueError, "exceeds maximum allowed size"):
-                    self._make(**{grammar: over_limit}).verify(self.VOCAB_SIZE)
-        with self.assertRaisesRegex(ValueError, "exceeds maximum allowed size"):
-            self._make(json_schema=utf8_over_limit).verify(self.VOCAB_SIZE)
-        for grammar, bad in (
-            ("json_schema", True),
-            ("regex", 123),
-            ("ebnf", ["a"]),
-            ("structural_tag", {"a": 1}),
-        ):
-            with self.subTest(grammar=grammar, bad=bad):
-                with self.assertRaisesRegex(ValueError, "must be a string"):
-                    self._make(**{grammar: bad}).verify(self.VOCAB_SIZE)
+        """Grammar input size limit is opt-in via SGLANG_GRAMMAR_MAX_INPUT_BYTES;
+        non-string grammar inputs are always rejected."""
+        limit = 1 << 20
+        at_limit = "a" * limit
+        over_limit = "a" * (limit + 1)
+        utf8_over_limit = "é" * (limit // 2 + 1)
+
+        # Default (0 / unset): large strings are allowed, non-strings are still rejected.
+        self.assertEqual(envs.SGLANG_GRAMMAR_MAX_INPUT_BYTES.default, 0)
+        with envs.SGLANG_GRAMMAR_MAX_INPUT_BYTES.override(0):
+            self._make(json_schema=over_limit).verify(self.VOCAB_SIZE)
+            for grammar, bad in (
+                ("json_schema", True),
+                ("regex", 123),
+                ("ebnf", ["a"]),
+                ("structural_tag", {"a": 1}),
+            ):
+                with self.subTest(grammar=grammar, bad=bad):
+                    with self.assertRaisesRegex(ValueError, "must be a string"):
+                        self._make(**{grammar: bad}).verify(self.VOCAB_SIZE)
+
+        # Opt-in limit enabled: enforce exact UTF-8 byte cap across all grammar types.
+        with envs.SGLANG_GRAMMAR_MAX_INPUT_BYTES.override(limit):
+            for grammar in self.GRAMMAR_VALUES:
+                with self.subTest(grammar=grammar):
+                    self._make(**{grammar: at_limit}).verify(self.VOCAB_SIZE)
+                    with self.assertRaisesRegex(
+                        ValueError, "exceeds maximum allowed size"
+                    ):
+                        self._make(**{grammar: over_limit}).verify(self.VOCAB_SIZE)
+            with self.assertRaisesRegex(ValueError, "exceeds maximum allowed size"):
+                self._make(json_schema=utf8_over_limit).verify(self.VOCAB_SIZE)
 
 
 class TestSamplingParamsNormalize(CustomTestCase):

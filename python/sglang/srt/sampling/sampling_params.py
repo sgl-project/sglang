@@ -20,10 +20,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Union
 
 import msgspec
 
-from sglang.srt.constrained.utils import (
-    DEFAULT_MAX_GRAMMAR_INPUT_BYTES,
-    check_grammar_input_size,
-)
+from sglang.srt.constrained.utils import check_grammar_input_size
 from sglang.srt.environ import envs
 from sglang.srt.sampling.stop_regex import validate_stop_regex
 from sglang.srt.sampling.watermarking.config import (
@@ -452,11 +449,12 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
                 raise ValueError(
                     f"{name} must be a string, got {type(grammar_str).__name__}."
                 )
-            size_bytes = check_grammar_input_size(grammar_str)
+            max_input_bytes = envs.SGLANG_GRAMMAR_MAX_INPUT_BYTES.get()
+            size_bytes = check_grammar_input_size(grammar_str, max_input_bytes)
             if size_bytes is not None:
                 raise ValueError(
                     f"{name} size ({size_bytes} bytes) exceeds maximum "
-                    f"allowed size ({DEFAULT_MAX_GRAMMAR_INPUT_BYTES} bytes)."
+                    f"allowed size ({max_input_bytes} bytes)."
                 )
 
     def normalize(self, tokenizer):

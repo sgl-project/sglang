@@ -510,6 +510,11 @@ class Envs:
     # ===================================================================
     SGLANG_GRAMMAR_POLL_INTERVAL = EnvFloat(0.005)
     SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = EnvInt(10000)
+    # <= 0 disables each grammar resource limit (default: unlimited / off).
+    SGLANG_GRAMMAR_MAX_CACHE_ENTRY_BYTES = EnvInt(0)
+    SGLANG_GRAMMAR_MAX_WORKERS = EnvInt(0)
+    SGLANG_GRAMMAR_MAX_PENDING_COMPILATIONS = EnvInt(0)
+    SGLANG_GRAMMAR_MAX_INPUT_BYTES = EnvInt(0)
 
     # ===================================================================
     # Fault injection and regression tests

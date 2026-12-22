@@ -15,6 +15,7 @@
 
 import json
 import logging
+import os
 import threading
 import time
 from collections import OrderedDict
@@ -28,6 +29,7 @@ from sglang.srt.constrained.utils import (
     DEFAULT_MAX_GRAMMAR_INPUT_BYTES,
     check_grammar_input_size,
 )
+from sglang.srt.environ import envs
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.runtime_context import (
     get_context,
@@ -256,9 +258,9 @@ class BaseGrammarBackend:
     # entry is safe.
     DEFAULT_CACHE_LIMIT_BYTES = 1 << 30
     DEFAULT_CACHE_MAX_SIZE = 4096
-    DEFAULT_MAX_CACHE_ENTRY_BYTES = 64 << 20
-    DEFAULT_MAX_WORKERS = 4
-    DEFAULT_MAX_PENDING_COMPILATIONS = 32
+    DEFAULT_MAX_CACHE_ENTRY_BYTES = 0
+    DEFAULT_MAX_WORKERS = 0
+    DEFAULT_MAX_PENDING_COMPILATIONS = 0
     DEFAULT_MAX_INPUT_BYTES = DEFAULT_MAX_GRAMMAR_INPUT_BYTES
     # Charged per entry when the backend has no size API (outlines, llguidance).
     NOMINAL_GRAMMAR_BYTES = 1 << 20
@@ -273,21 +275,26 @@ class BaseGrammarBackend:
         max_input_bytes: Optional[int] = None,
     ):
         if max_workers is None:
-            max_workers = self.DEFAULT_MAX_WORKERS
+            max_workers = envs.SGLANG_GRAMMAR_MAX_WORKERS.get()
         self.max_workers = int(max_workers)
-        if self.max_workers < 1:
-            raise ValueError(f"max_workers must be >= 1, got {self.max_workers!r}")
-        self.executor = ThreadPoolExecutor(max_workers=self.max_workers)
+        self._effective_max_workers = (
+            self.max_workers
+            if self.max_workers > 0
+            else min(32, (os.cpu_count() or 1) + 4)
+        )
+        self.executor = ThreadPoolExecutor(max_workers=self._effective_max_workers)
         if cache_limit_bytes is None:
             cache_limit_bytes = self.DEFAULT_CACHE_LIMIT_BYTES
         if cache_max_size is None:
             cache_max_size = self.DEFAULT_CACHE_MAX_SIZE
         if max_cache_entry_bytes is None:
-            max_cache_entry_bytes = self.DEFAULT_MAX_CACHE_ENTRY_BYTES
+            max_cache_entry_bytes = envs.SGLANG_GRAMMAR_MAX_CACHE_ENTRY_BYTES.get()
         if max_pending_compilations is None:
-            max_pending_compilations = self.DEFAULT_MAX_PENDING_COMPILATIONS
+            max_pending_compilations = (
+                envs.SGLANG_GRAMMAR_MAX_PENDING_COMPILATIONS.get()
+            )
         if max_input_bytes is None:
-            max_input_bytes = self.DEFAULT_MAX_INPUT_BYTES
+            max_input_bytes = envs.SGLANG_GRAMMAR_MAX_INPUT_BYTES.get()
         # <= 0 disables each bound.
         self.cache_limit_bytes = int(cache_limit_bytes)
         self.cache_max_size = int(cache_max_size)
@@ -509,7 +516,10 @@ class BaseGrammarBackend:
             waiters = list(entry.waiters.items())
             entry.waiters.clear()
             if is_worker:
-                while self._active_workers < self.max_workers and self._queued_entries:
+                while (
+                    self._active_workers < self._effective_max_workers
+                    and self._queued_entries
+                ):
                     next_key, next_entry = self._queued_entries.popitem(last=False)
                     if next_entry.done or not next_entry.waiters:
                         next_entry.done = True
@@ -628,7 +638,7 @@ class BaseGrammarBackend:
             entry = _InFlightCompilation(key, self._epoch, require_reasoning)
             waiter = self._attach_waiter_locked(entry, require_reasoning)
             self._in_flight[key] = entry
-            if self._active_workers < self.max_workers:
+            if self._active_workers < self._effective_max_workers:
                 entry.running = True
                 self._active_workers += 1
                 try:
