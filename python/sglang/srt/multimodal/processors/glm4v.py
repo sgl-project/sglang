@@ -1005,9 +1005,7 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
                     hf_config=self.hf_config,
                     image_grid_thw=image_grid_thw,
                     video_grid_thw=None,
-                    attention_mask=torch.ones(
-                        (1, len(expanded_ids)), dtype=torch.long
-                    ),
+                    attention_mask=torch.ones((1, len(expanded_ids)), dtype=torch.long),
                 )
             )
             mrope_positions = mrope_positions.squeeze(1)
