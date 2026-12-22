@@ -835,7 +835,7 @@ def test_high_quality_request_warns_when_bcg_suppresses_cache_dit():
     )
 
 
-def test_admission_rejects_steps_exceeding_online_adaln_gpu_plans():
+def test_admission_allows_steps_exceeding_online_adaln_gpu_plans():
     metadata = MiniMaxH3ReleaseMetadata.from_model_index(
         {
             "_minimax_h3": {
@@ -856,14 +856,11 @@ def test_admission_rejects_steps_exceeding_online_adaln_gpu_plans():
         is_warmup=False,
     )
     with patch.dict(os.environ, {"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS": "8"}):
-        with pytest.raises(
-            ValueError, match="SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS"
-        ):
-            stage.forward(batch, server_args)
+        # Longer schedules chunk AdaLN plan preparation in <= max_plans windows.
+        assert stage.forward(batch, server_args) is batch
 
         batch.num_inference_steps = 9
-        with pytest.raises(ValueError, match="9 AdaLN plans.*slab holds 8"):
-            stage.forward(batch, server_args)
+        assert stage.forward(batch, server_args) is batch
 
         batch.num_inference_steps = 8
         assert stage.forward(batch, server_args) is batch

@@ -9,7 +9,7 @@ import torch
 
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.entrypoints import diffusion_generator as dg
-from sglang.multimodal_gen.runtime.scheduler_client import SchedulerClient
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import SchedulerClient
 from sglang.multimodal_gen.runtime.utils.device_errors import (
     DiffusionRuntimeError,
     is_unrecoverable_device_error,

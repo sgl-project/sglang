@@ -1568,7 +1568,7 @@ class NativeOutputValidityTest(unittest.TestCase):
                         patch.object(sys, "argv", ["sglang", *argv]),
                         patch.object(ServerArgs, "__post_init__"),
                         patch(
-                            "sglang.multimodal_gen.runtime.launch_server.dispatch_launch"
+                            "sglang.multimodal_gen.runtime.entrypoints.launch_server.dispatch_launch"
                         ) as launch_mock,
                     ):
                         motubrain2_backend_run(SimpleNamespace(argv=argv))
