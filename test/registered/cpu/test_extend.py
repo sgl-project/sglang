@@ -445,7 +445,16 @@ class TestExtendAttention(CustomTestCase):
         )
 
     def _test_extend_attention_swa_mapping_case(
-        self, B, H_Q, H_KV, D, D_V, seq_len_prefix, seq_len_extend, window_size
+        self,
+        B,
+        H_Q,
+        H_KV,
+        D,
+        D_V,
+        seq_len_prefix,
+        seq_len_extend,
+        window_size,
+        kv_from_cache: bool = True,
     ):
         total_tokens = sum(seq_len_extend)
         seq_lens_list = [p + e for p, e in zip(seq_len_prefix, seq_len_extend)]
@@ -455,6 +464,11 @@ class TestExtendAttention(CustomTestCase):
         max_tokens_swa = 200
 
         q = torch.randn(total_tokens, H_Q, D, dtype=torch.bfloat16)
+        if kv_from_cache:
+            k_extend = v_extend = None
+        else:
+            k_extend = torch.randn(total_tokens, H_KV, D, dtype=torch.bfloat16)
+            v_extend = torch.randn(total_tokens, H_KV, D_V, dtype=torch.bfloat16)
         k_buffer_swa = torch.randn(max_tokens_swa, H_KV, D, dtype=torch.bfloat16)
         v_buffer_swa = torch.randn(max_tokens_swa, H_KV, D_V, dtype=torch.bfloat16)
         k_buffer_swa[0].fill_(float("nan"))
@@ -485,8 +499,8 @@ class TestExtendAttention(CustomTestCase):
         out1 = torch.empty(total_tokens, H_Q, D_V, dtype=torch.bfloat16)
         torch.ops.sgl_kernel.extend_attention_cpu(
             q,
-            None,
-            None,
+            k_extend,
+            v_extend,
             out1,
             k_buffer_swa,
             v_buffer_swa,
@@ -512,8 +526,8 @@ class TestExtendAttention(CustomTestCase):
         out2 = torch.empty(total_tokens, H_Q, D_V, dtype=torch.bfloat16)
         torch.ops.sgl_kernel.extend_attention_cpu(
             q,
-            None,
-            None,
+            k_extend,
+            v_extend,
             out2,
             k_buffer_swa,
             v_buffer_swa,
@@ -561,6 +575,18 @@ class TestExtendAttention(CustomTestCase):
             seq_len_prefix=[10, 15],
             seq_len_extend=[4, 2],
             window_size=32,
+        )
+        # 3. Two-stage extend with a later query block skipping Stage 1
+        self._test_extend_attention_swa_mapping_case(
+            B=2,
+            H_Q=8,
+            H_KV=2,
+            D=64,
+            D_V=64,
+            seq_len_prefix=[45, 59],
+            seq_len_extend=[40, 36],
+            window_size=29,
+            kv_from_cache=False,
         )
 
     def test_extend_attention_bidirectional(self):
