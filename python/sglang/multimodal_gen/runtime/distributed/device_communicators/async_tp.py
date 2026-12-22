@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Publish TP2 row ranges as they become ready for a downstream operator."""
+"""Publish TP row ranges as they become ready for a downstream operator."""
 
 from __future__ import annotations
 
@@ -63,6 +63,11 @@ class PendingPartials:
         tickets, self.tickets = self.tickets, ()
         return tickets
 
+    @property
+    def can_chain(self) -> bool:
+        # A TP2 pull still needs the peer's source buffer.
+        return self.state.pushed
+
     def _wait_rows(self, rows: slice, ticket: int) -> PartialSum:
         state = self.state
         state.memops.wait(state.compute_stream, state.flag, ticket)
@@ -86,7 +91,7 @@ class PendingPartials:
     ) -> PartialSum | PendingPartials:
         """Produce the next TP projection directly from each published range.
 
-        Both ranks must agree on the plan. Each input publication must match
+        All ranks must agree on the plan. Each input publication must match
         one output chunk, but output notifications may group multiple chunks.
         Write the entire destination slice on the original compute stream.
         """
@@ -95,7 +100,7 @@ class PendingPartials:
             or not layer.reduce_results
             or layer.tp_group.device_group is not self.state.group
         ):
-            raise ValueError("Chained projections require the same TP2 group")
+            raise ValueError("Chained projections require the same TP group")
         # Matching partials let next_slot alternate without resizing live buffers.
         mine = self.parts.mine
         if (
@@ -113,8 +118,7 @@ class PendingPartials:
         def fill(i, region, dst):
             # The first ticket means the peer has finished reading the old
             # contents of the alternate slot. Only then can we overwrite it.
-            parts = self._wait_rows(region, tickets[i - 1][1])
-            write_rows(region, parts, dst)
+            write_rows(region, self._wait_rows(region, tickets[i - 1][1]), dst)
 
         return self.state._publish(like, plan, chunks, fill)
 
@@ -145,6 +149,7 @@ class AsyncTp(TpPeerPartials):
         """Stage a rank-agreed plan, or return None before acquiring a slot.
 
         Consume all rows on the issuing stream before the next submission.
+        Whole results also alias the slot and follow this lifetime.
         """
         if (
             layer.tp_size != 2

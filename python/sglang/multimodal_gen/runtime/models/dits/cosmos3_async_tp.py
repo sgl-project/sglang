@@ -44,7 +44,7 @@ class ProjectionPlan(NamedTuple):
     schedule: AsyncTpPlan
 
 
-class Tp2Plan(NamedTuple):
+class LayerPlan(NamedTuple):
     attention: ProjectionPlan
     down: ProjectionPlan
 
@@ -75,7 +75,7 @@ def _standard_norm(norm) -> bool:
     )
 
 
-def supports_tp2_projections(layer, controller, precision: str, group=None) -> bool:
+def supports_projections(layer, controller, precision: str, group=None) -> bool:
     """Check all four native projections before bypassing their forwards."""
     attn, mlp = layer.cross_attention, layer.mlp
     for projection, expected in (
@@ -129,7 +129,7 @@ def _standard_layer(layer, controller, precision, group, width) -> bool:
         and _standard_norm(layer.post_attention_layernorm)
         and type(mlp.act_fn) is SiluAndMul
         and mlp.act_fn._forward_method == mlp.act_fn.forward_cuda
-        and supports_tp2_projections(layer, controller, precision, group)
+        and supports_projections(layer, controller, precision, group)
         and attn.to_qkv.input_size_per_partition == width
         and mlp.gate_up_proj.input_size_per_partition == width
         and attn.to_out.output_size == width
@@ -159,7 +159,7 @@ def _standard_layer(layer, controller, precision, group, width) -> bool:
 
 
 def _agree_on_mode(group, device, eligible: bool, precision: str) -> bool:
-    # Both ranks must agree on the same precision before publishing any slices.
+    # All ranks must agree on the same precision before publishing any slices.
     modes = torch.tensor(
         [eligible and precision == mode for mode in ("bf16", "w8a8", "w8a16")],
         dtype=torch.int32,
@@ -169,10 +169,10 @@ def _agree_on_mode(group, device, eligible: bool, precision: str) -> bool:
     return any(modes.tolist())
 
 
-def plan_tp2(
+def plan_projections(
     layers, hidden, controller, precision: str, *, allowed: bool
-) -> list[Tp2Plan] | None:
-    """Both ranks must accept the model's choice before publishing any rows."""
+) -> list[LayerPlan] | None:
+    """All ranks must accept the model's choice before publishing any rows."""
     group = get_tp_group()
     width = hidden.shape[-1]
     eligible = (
@@ -197,7 +197,7 @@ def plan_tp2(
         # At M=10560, swapping these counts changes cuBLAS accumulation order.
         attention = ProjectionPlan(precision, AsyncTpPlan(5))
         down = ProjectionPlan(precision, AsyncTpPlan(4))
-        return [Tp2Plan(attention, down)] * len(layers)
+        return [LayerPlan(attention, down)] * len(layers)
 
     # With a copy stream, later Gate/Up projections overlap the first Down copies.
     chunks = 6 if ASYNC_TP.copy_stream is not None else 4
@@ -206,7 +206,7 @@ def plan_tp2(
     # Only the last down projection has no subsequent QKV consumer.
     final = ProjectionPlan(precision, AsyncTpPlan(bands.chunks))
     return [
-        Tp2Plan(early, early if i + 1 < len(layers) else final)
+        LayerPlan(early, early if i + 1 < len(layers) else final)
         for i in range(len(layers))
     ]
 

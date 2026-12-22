@@ -82,13 +82,13 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_async_tp import (
+    LayerPlan,
     ProjectionPlan,
-    Tp2Plan,
     cosmos3_row_parallel,
-    plan_tp2,
+    plan_projections,
     project_mlp_rows,
     project_ready_rows,
-    supports_tp2_projections,
+    supports_projections,
 )
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
@@ -106,7 +106,7 @@ def is_cosmos_layer(name: str, _module: object) -> bool:
     return is_module_list_entry_in(name, ("layers", "gen_layers"))
 
 
-def _plan_async_tp(layers, hidden, controller) -> list[Tp2Plan] | None:
+def _plan_async_tp(layers, hidden, controller) -> list[LayerPlan] | None:
     """Select the Cosmos3 projections that can be chunked for this request."""
     if (
         torch.compiler.is_compiling()
@@ -141,7 +141,7 @@ def _plan_async_tp(layers, hidden, controller) -> list[Tp2Plan] | None:
                 "--allow-bf16-reduced-precision-reduction false to allow chunking."
             )
 
-    return plan_tp2(layers, hidden, controller, precision, allowed=allowed)
+    return plan_projections(layers, hidden, controller, precision, allowed=allowed)
 
 
 def _can_enable_t1_fused_qk_norm_rope(
@@ -1313,7 +1313,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
         round_norm_before_rope: bool = False,
         residual: torch.Tensor | None = None,
         multiview_layout: Any | None = None,
-        tp2_plan: Tp2Plan | None = None,
+        tp_plan: LayerPlan | None = None,
     ) -> tuple[torch.Tensor | PendingPartials, torch.Tensor]:
         # Fused add+rmsnorm: each `(hidden_states, residual) = norm(...)`
         # collapses the residual add and RMSNorm into one kernel. The
@@ -1337,8 +1337,8 @@ class Cosmos3GenDecoderLayer(nn.Module):
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
-        if tp2_plan is not None:
-            attention_args["output_plan"] = tp2_plan.attention
+        if tp_plan is not None:
+            attention_args["output_plan"] = tp_plan.attention
 
         hidden_states = self.cross_attention(
             hidden_states,
@@ -1355,14 +1355,13 @@ class Cosmos3GenDecoderLayer(nn.Module):
 
         mlp_args = {}
         if isinstance(hidden_states, PendingPartials):
-            # The staging allocation can switch both ranks to pull at Out.
-            if hidden_states.state.pushed:
+            if hidden_states.can_chain:
                 down = project_mlp_rows(
                     hidden_states,
                     self.post_attention_layernorm,
                     self.mlp,
                     residual,
-                    tp2_plan.down,
+                    tp_plan.down,
                 )
                 return down, residual
             mlp_args["gate_up"] = project_ready_rows(
@@ -1376,8 +1375,8 @@ class Cosmos3GenDecoderLayer(nn.Module):
             hidden_states, residual = self.post_attention_layernorm(
                 hidden_states, residual
             )
-        if tp2_plan is not None:
-            mlp_args["output_plan"] = tp2_plan.down
+        if tp_plan is not None:
+            mlp_args["output_plan"] = tp_plan.down
         hidden_states = self.mlp(hidden_states, **mlp_args)
 
         return hidden_states, residual
@@ -2265,7 +2264,7 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
                 v_und: torch.Tensor | tuple[torch.Tensor, torch.Tensor] = (v_u, v_c)
             else:
                 k_und, v_und = cached_kv_for_key[i]
-            layer_args = {"tp2_plan": plans[i]} if plans is not None else {}
+            layer_args = {"tp_plan": plans[i]} if plans is not None else {}
             hidden_gen, residual = layer(
                 hidden_gen,
                 k_und,
@@ -2566,7 +2565,7 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
             return "fp8" if self.step_precision_controller is not None else None
         if self.step_precision_controller is None and all(
             type(layer.mlp) is Cosmos3GatedMLP
-            and supports_tp2_projections(layer, None, "bf16")
+            and supports_projections(layer, None, "bf16")
             for layer in self.gen_layers
         ):
             return "bf16"

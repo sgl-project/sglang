@@ -167,7 +167,7 @@ def _device_initialized() -> bool:
 
 def _init_async_tp(mode: str | None) -> None:
     # All CFG/TP groups must agree on the loaded model and its dependencies
-    # before any pair starts exchanging IPC handles.
+    # before any group starts exchanging IPC handles.
     world = get_world_group()
     is_cuda = current_platform.is_cuda()
     has_fp8_out = False
@@ -214,7 +214,7 @@ def _init_async_tp(mode: str | None) -> None:
     )
     if not ready.item():
         raise RuntimeError(
-            "--enable-async-tp requires working CUDA P2P and IPC within every TP pair."
+            "--enable-async-tp requires working CUDA P2P and IPC within every TP group."
         )
 
 

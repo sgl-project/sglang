@@ -611,7 +611,7 @@ class TestCosmos3AsyncTP(CustomTestCase):
                 None,
                 None,
                 False,
-                tp2_plan=cosmos3_async_tp.Tp2Plan(attention, final),
+                tp_plan=cosmos3_async_tp.LayerPlan(attention, final),
             )
         self.assertEqual(
             projections, [("up", 2), ("down", 2)] * 5 + [("up", 1), ("down", 1)]
