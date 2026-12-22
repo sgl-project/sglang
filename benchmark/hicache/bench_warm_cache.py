@@ -15,6 +15,10 @@ shared-prefix percentage, the benchmark:
 Compared with the existing hicache shared-prefix benchmarks, this benchmark
 provides direct control over total length, shared-prefix length, and suffix
 length at the token-id level.
+
+Use --cache-report to compare the configured prefix with the cache hits
+reported by the server. With --output-file, each JSONL row includes the same
+cache report for that prefix percentage.
 """
 
 import argparse
@@ -23,7 +27,7 @@ import json
 import random
 import time
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
@@ -31,6 +35,8 @@ import numpy as np
 import requests
 from transformers import PreTrainedTokenizerBase
 
+from sglang.benchmark.cache_report import calculate_cache_report, print_cache_report
+from sglang.benchmark.traffic_requests import RequestFuncOutput
 from sglang.benchmark.utils import get_tokenizer, remove_prefix, set_ulimit
 
 AIOHTTP_TIMEOUT = aiohttp.ClientTimeout(total=20 * 60 * 60)
@@ -38,19 +44,6 @@ AIOHTTP_READ_BUFSIZE = 10 * 1024**2
 
 
 global args
-
-
-@dataclass
-class RequestFuncOutput:
-    generated_text: str = ""
-    success: bool = False
-    latency: float = 0.0
-    ttft: float = 0.0
-    itl: List[float] = field(default_factory=list)
-    prompt_len: int = 0
-    error: str = ""
-    output_len: int = 0
-    start_time: float = 0.0
 
 
 @dataclass
@@ -112,6 +105,8 @@ async def async_request_sglang_generate(
             "stream": True,
             **args.extra_request_body,
         }
+        if args.cache_report:
+            payload["return_cached_tokens_details"] = True
 
         output = RequestFuncOutput(prompt_len=prompt_len)
 
@@ -149,6 +144,11 @@ async def async_request_sglang_generate(
 
                         # Count tokens from meta_info.completion_tokens; text can be empty for special tokens.
                         meta = data.get("meta_info") or {}
+                        if args.cache_report and "cached_tokens" in meta:
+                            output.cached_tokens = meta["cached_tokens"]
+                            output.cached_tokens_details = meta.get(
+                                "cached_tokens_details"
+                            )
                         finish = meta.get("finish_reason") or {}
                         if isinstance(finish, dict) and finish.get("type") == "abort":
                             output.error = finish.get("message") or "request aborted"
@@ -435,6 +435,7 @@ def maybe_write_summary_jsonl(
     metrics: BenchmarkMetrics,
     output_file: Optional[str],
     benchmark_duration: float,
+    cache_report: Optional[Dict[str, Any]],
 ) -> None:
     if not output_file:
         return
@@ -482,6 +483,8 @@ def maybe_write_summary_jsonl(
         "p99_e2e_latency_ms": metrics.p99_e2e_latency_ms,
         "concurrency": metrics.concurrency,
     }
+    if cache_report is not None:
+        result["cache_report"] = cache_report
 
     with open(output_file, "a", encoding="utf-8") as fout:
         fout.write(json.dumps(result) + "\n")
@@ -558,6 +561,11 @@ async def benchmark_shared_prefix_pct(
         max_concurrency=args.max_concurrency,
     )
 
+    cache_report = None
+    if args.cache_report:
+        cache_report = calculate_cache_report(outputs)
+        print_cache_report(cache_report)
+
     maybe_write_summary_jsonl(
         pct=pct,
         prefix_len=prefix_len,
@@ -565,6 +573,7 @@ async def benchmark_shared_prefix_pct(
         metrics=metrics,
         output_file=args.output_file,
         benchmark_duration=benchmark_duration,
+        cache_report=cache_report,
     )
 
     return metrics, benchmark_duration, prefix_len, suffix_len, len(outputs)
@@ -639,6 +648,11 @@ async def main() -> None:
         "--disable-ignore-eos",
         action="store_true",
         help="Disable ignoring EOS.",
+    )
+    parser.add_argument(
+        "--cache-report",
+        action="store_true",
+        help="Report observed prompt cache hits for each shared-prefix percentage.",
     )
     parser.add_argument(
         "--output-file",
