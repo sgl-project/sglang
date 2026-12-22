@@ -81,12 +81,19 @@ if TYPE_CHECKING:
     # over the copy-engine transport (MiniMax-H3, and USPAttention's plain path),
     # or over the collective one for MiniMax-H3 on aiter, and for USPAttention's
     # dense path on ROCm, where only N >= 2 enables it (-1 keeps the sequential
-    # exchange):
+    # exchange); magi-2-preview pipelines its Ulysses exchange:
     # -1 picks the most groups that divide the heads per rank while each group's
     # call still fills the GPU (two on the collective path), and steps aside when
-    # the buffers do not fit; 0 or 1 keeps the sequential exchange; N >= 2 forces
-    # N groups
+    # the buffers do not fit; 0 or 1 keeps the sequential exchange; N >= 2 asks
+    # for N groups, reduced to a divisor of the local head count. magi-2-preview
+    # instead picks its own fixed preferred count and keeps the exchange
+    # sequential when its peers are fully NVLink-connected, where splitting it
+    # costs more than it hides
     SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS: int
+    # serialize attention launches across head-group streams while keeping
+    # input/output peer copies overlapped; unset defaults on for SM100 (B200)
+    # to prevent multi-stream 2-CTA self-contention
+    SGLANG_DIFFUSION_ULYSSES_PIPELINE_SERIALIZE_ATTN: bool | None
     # every in-kernel peer wait of the copy-engine transports: a deadlock
     # backstop, not a per-step budget, as a rank can legitimately stall for
     # seconds (layerwise offload, wan2.2 expert-tower swaps). Expiry retires the
@@ -97,6 +104,11 @@ if TYPE_CHECKING:
     # distinct (n_local, n_peer, dtype) staging pairs kept; each is two
     # slots and is never freed, so multi-resolution serving needs a cap
     SGLANG_DIFFUSION_IPC_A2A_MAX_BUFFERS: int
+    # B200/sm_100: route dense non-causal head_dim=128 attention with H >= 4 and
+    # Sq, Skv >= 1024 through FlashInfer cute-dsl FMHA inside DynamicCudnnSDPAImpl
+    # (keeping H < 4, short-KV cross-attention, exact mode, and non-SM100 GPUs on
+    # their existing paths). Set 0 to disable for cuDNN SDPA A/B comparison.
+    SGLANG_DIFFUSION_SM100_FLASHINFER_CUTE_DSL: bool
     # device-IPC K/V gather for a 2-rank K/V-gather SP group; ROCm only and off
     # by default while it is validated. Falls back to NCCL when unavailable.
     SGLANG_DIFFUSION_IPC_KV_GATHER: bool
@@ -170,6 +182,11 @@ if TYPE_CHECKING:
     SGLANG_USE_ROCM_VAE_CONV2D: bool
     SGLANG_USE_ROCM_VAE_CONV2D_BF16: bool
     SGLANG_USE_ROCM_AITER_TGEMM: bool
+    SGLANG_ROCM_MHA_V4: bool
+    SGLANG_DIFFUSION_AITER_FP8_ATTN: bool
+    SGLANG_USE_ROCM_FLYDSL: bool
+    SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT: bool
+    SGLANG_ROCM_VAE_NATIVE_CONV3D: bool
     SGLANG_USE_NVENC: bool
 
 
@@ -392,8 +409,10 @@ _register_bool("SGLANG_DIFFUSION_FLASHINFER_ULYSSES")
 _register_str("SGLANG_DIFFUSION_FLASHINFER_ULYSSES_BACKEND", "auto")
 _register_bool("SGLANG_DIFFUSION_IPC_A2A_MULTI", None)
 _register_number("SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", int, -1)
+_register_bool("SGLANG_DIFFUSION_ULYSSES_PIPELINE_SERIALIZE_ATTN", None)
 _register_number("SGLANG_DIFFUSION_IPC_A2A_TIMEOUT_MS", float, 10000.0)
 _register_number("SGLANG_DIFFUSION_IPC_A2A_MAX_BUFFERS", int, 16)
+_register_bool("SGLANG_DIFFUSION_SM100_FLASHINFER_CUTE_DSL", "true")
 # device-IPC K/V gather for a 2-rank K/V-gather SP group
 _register_bool("SGLANG_DIFFUSION_IPC_KV_GATHER")
 _register_number("SGLANG_DIFFUSION_IPC_KV_GATHER_MAX_BUFFERS", int, 8)
@@ -504,6 +523,17 @@ _register_bool("SGLANG_USE_ROCM_VAE_CONV2D_BF16")
 # ROCm: route unquantized bf16/fp16 linears through aiter tgemm, which picks
 # the backend per (M, N, K) from aiter's bf16_tuned_gemm CSVs
 _register_bool("SGLANG_USE_ROCM_AITER_TGEMM")
+# ROCm: dispatch BF16 head-dim-128 dense attention to the aiter MHA v4 kernel
+_register_bool("SGLANG_ROCM_MHA_V4")
+# ROCm: quantize eligible DiT attention to FP8 before the aiter FMHA FP8 kernel
+_register_bool("SGLANG_DIFFUSION_AITER_FP8_ATTN")
+# ROCm: FlyDSL fused (residual +) norm + scale/shift
+_register_bool("SGLANG_USE_ROCM_FLYDSL")
+# ROCm: FP32-compute Triton LayerNorm + scale/shift
+_register_bool("SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT")
+# ROCm: keep the Conv3d weight so the VAE runs one native conv3d instead of the
+# temporal unfold
+_register_bool("SGLANG_ROCM_VAE_NATIVE_CONV3D")
 # Use NVENC to accelerate video output encoding on the GPU.
 _register_bool("SGLANG_USE_NVENC")
 
