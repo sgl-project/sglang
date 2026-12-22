@@ -22,7 +22,7 @@ HIP_KERNELS = (
     (13, 22, "gdnw_c4_x3096", 4, 16),
 )
 HIP_CO = "gdn_decode_gfx942_hip.co"
-# (min B, max B, code object, symbol, grid y, dynamic LDS bytes)
+# (min B, max B, code object, symbol, grid y, shared bytes)
 KERNELS = (
     (
         4,
@@ -35,6 +35,20 @@ KERNELS = (
     (17, 48, "gdn_decode_gfx942_t2_bv8.co", "gdn2", 8, 16),
     (49, 96, "gdn_decode_gfx942_t2_bv4.co", "gdn2", 16, 0),
     (97, 256, "gdn_decode_gfx942_t2_bv8.co", "gdn2", 8, 16),
+)
+HIP_KERNELS_BF16 = (
+    (1, 4, "gdn_c1_f002_x152", 2, 4),
+    (5, 18, "gdn_c2_f002_x216", 4, 4),
+    (19, 30, "gdn_c2_f002_x152", 4, 4),
+    (31, 36, "gdn_c4_f002_x216", 8, 4),
+    (37, 44, "gdn_c2_f002_x216", 4, 4),
+    (45, 56, "gdn_c4_f002_x216", 8, 4),
+    (57, 80, "gdnw_c4_x3096", 8, 8),
+)
+HIP_CO_BF16 = "gdn_decode_gfx942_bf16_hip.co"
+KERNELS_BF16 = (
+    (81, 112, "gdn_decode_gfx942_bf16_t2_bv16.co", "gdn2", 4, 512),
+    (113, 256, "gdn_decode_gfx942_bf16_t1_bv32.co", "gdn2", 4, 512),
 )
 _PTRS = ("mixed_qkv", "a", "b", "A_log", "dt_bias", "o", "h0", "ht", "indices")
 _STRIDES = ("s_qkv", "s_a", "s_b", "s_h0", "s_ht")
@@ -107,8 +121,12 @@ def try_packed_decode(
     mixed_qkv, a, b, A_log, dt_bias, scale, initial_state, out, ssm_state_indices
 ):
     B = mixed_qkv.shape[0]
-    hip = next((e for e in HIP_KERNELS if e[0] <= B <= e[1]), None)
-    entry = hip or next((e for e in KERNELS if e[0] <= B <= e[1]), None)
+    if initial_state.dtype == torch.bfloat16:
+        hip_co, hips, tritons = HIP_CO_BF16, HIP_KERNELS_BF16, KERNELS_BF16
+    else:
+        hip_co, hips, tritons = HIP_CO, HIP_KERNELS, KERNELS
+    hip = next((e for e in hips if e[0] <= B <= e[1]), None)
+    entry = hip or next((e for e in tritons if e[0] <= B <= e[1]), None)
     s_h = initial_state.stride(0) if initial_state.dim() == 4 else 0
     if not (
         entry is not None
@@ -116,7 +134,8 @@ def try_packed_decode(
         and is_gfx942_supported()
         and not torch.compiler.is_compiling()
         and mixed_qkv.dtype == a.dtype == b.dtype == out.dtype == torch.bfloat16
-        and initial_state.dtype == A_log.dtype == torch.float32
+        and initial_state.dtype in (torch.float32, torch.bfloat16)
+        and A_log.dtype == torch.float32
         and dt_bias.dtype == torch.bfloat16
         and ssm_state_indices.dtype == torch.int32
         and tuple(mixed_qkv.shape) == (B, QKV_DIM)
@@ -138,9 +157,10 @@ def try_packed_decode(
         return False
     strides = (mixed_qkv.stride(0), a.stride(0), b.stride(0), s_h, s_h)
     if hip is not None:
-        if mixed_qkv.stride(0) % 4 or s_h % 4:
+        align = 16 // initial_state.element_size()
+        if mixed_qkv.stride(0) % align or s_h % align:
             return False
-        fn = _kernel((0, 0, HIP_CO, hip[2]))
+        fn = _kernel((0, 0, hip_co, hip[2]))
         if fn is None:
             return False
         args = ArgsHip(

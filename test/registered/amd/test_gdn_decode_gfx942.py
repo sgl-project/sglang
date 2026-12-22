@@ -1,5 +1,6 @@
 """gdn_decode_gfx942 against fla: same bits, or fall back."""
 
+import itertools
 import unittest
 
 import torch
@@ -11,6 +12,7 @@ from sglang.test.test_utils import CustomTestCase
 register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd")
 
 H, HV, D = 2, 8, 128
+STATE_DTYPES = (torch.float32, torch.bfloat16)
 
 
 @unittest.skipUnless(is_gfx942_supported(), "gfx942 (MI300X / MI325X) only")
@@ -25,7 +27,15 @@ class TestGdnDecodeGfx942(CustomTestCase):
         cls.g = g
         cls.ref = staticmethod(fused_recurrent_gated_delta_rule_packed_decode)
 
-    def inputs(self, B, seed, slots=None, a_stride=HV, dt_dtype=torch.bfloat16):
+    def inputs(
+        self,
+        B,
+        seed,
+        slots=None,
+        a_stride=HV,
+        dt_dtype=torch.bfloat16,
+        state_dtype=torch.float32,
+    ):
         gen = torch.Generator(device="cuda").manual_seed(seed)
         r = lambda *s: torch.randn(*s, device="cuda", generator=gen)
         slots = slots or 2 * B + 3
@@ -34,10 +44,15 @@ class TestGdnDecodeGfx942(CustomTestCase):
         b = r(B, HV).to(torch.bfloat16)
         A_log = r(HV)
         dt_bias = r(HV).to(dt_dtype)
-        state = r(slots, HV, D, D) * 0.1
+        state = (r(slots, HV, D, D) * 0.1).to(state_dtype)
         idx = torch.randperm(slots, device="cuda", generator=gen)[:B].to(torch.int32)
         idx[1::5] = -1
         return mixed, a, b, A_log, dt_bias, state, idx
+
+    def tables(self, state_dtype):
+        if state_dtype == torch.bfloat16:
+            return self.g.HIP_KERNELS_BF16, self.g.KERNELS_BF16
+        return self.g.HIP_KERNELS, self.g.KERNELS
 
     def run_both(self, B, seed, **kw):
         mixed, a, b, A_log, dt_bias, state, idx = self.inputs(B, seed, **kw)
@@ -63,23 +78,26 @@ class TestGdnDecodeGfx942(CustomTestCase):
         return handled, (o_ref, s_ref), (o_new, s_new), state
 
     def test_bits(self):
-        for lo, hi, *_ in self.g.HIP_KERNELS + self.g.KERNELS:
-            for B in sorted({lo, (lo + hi) // 2, hi}):
-                handled, ref, new, before = self.run_both(B, B)
-                self.assertTrue(handled, f"B={B}")
-                for r, n, what in zip(ref, new, ("out", "state")):
-                    torch.testing.assert_close(
-                        n, r, rtol=0, atol=0, msg=f"B={B} {what}"
-                    )
-                self.assertFalse(
-                    torch.equal(new[1], before), f"B={B}: state not updated"
-                )
+        for dtype in STATE_DTYPES:
+            hips, tritons = self.tables(dtype)
+            for lo, hi, *_ in hips + tritons:
+                for B in sorted({lo, (lo + hi) // 2, hi}):
+                    with self.subTest(B=B, state=dtype):
+                        handled, ref, new, before = self.run_both(
+                            B, B, state_dtype=dtype
+                        )
+                        self.assertTrue(handled)
+                        for r, n in zip(ref, new):
+                            torch.testing.assert_close(n, r, rtol=0, atol=0)
+                        self.assertFalse(torch.equal(new[1], before))
 
     def test_slot_pitch(self):
         # slot pitch larger than one state: HIP and t2 kernels take it, bv8 falls back
-        for B in (8, 32, 64, 128):
-            mixed, a, b, A_log, dt_bias, state, idx = self.inputs(B, 100 + B)
-            pool = torch.zeros(state.shape[0], HV * D * D + 16 * D, device="cuda")
+        for B, dtype in itertools.product((8, 32, 64, 128), STATE_DTYPES):
+            mixed, a, b, A_log, dt_bias, state, idx = self.inputs(
+                B, 100 + B, state_dtype=dtype
+            )
+            pool = state.new_zeros(state.shape[0], HV * D * D + 16 * D)
             view = pool[:, : HV * D * D].view(-1, HV, D, D)
             view.copy_(state)
             s_ref = state.clone()
@@ -100,14 +118,20 @@ class TestGdnDecodeGfx942(CustomTestCase):
             handled = self.g.try_packed_decode(
                 mixed, a, b, A_log, dt_bias, D**-0.5, view, o_new, idx
             )
-            hip = any(e[0] <= B <= e[1] for e in self.g.HIP_KERNELS)
-            self.assertEqual(handled, hip or B > 16, f"B={B}")
+            hip = any(e[0] <= B <= e[1] for e in self.tables(dtype)[0])
+            self.assertEqual(handled, hip or B > 16, f"B={B} {dtype}")
             if handled:
                 torch.testing.assert_close(o_new, o_ref, rtol=0, atol=0)
                 torch.testing.assert_close(view, s_ref, rtol=0, atol=0)
 
     def test_fallback(self):
-        self.assertFalse(self.run_both(257, 257)[0], "B=257")
+        for dtype in STATE_DTYPES:
+            self.assertFalse(
+                self.run_both(257, 257, state_dtype=dtype)[0], f"B=257 {dtype}"
+            )
+        self.assertFalse(
+            self.run_both(8, 8, state_dtype=torch.float16)[0], "fp16 state"
+        )
         # a with a token stride the Triton code objects were not built for
         self.assertFalse(self.run_both(64, 64, a_stride=2 * HV)[0], "a stride 16")
         for B in (8, 64):
