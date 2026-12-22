@@ -80,6 +80,8 @@ from sglang.srt.configs.all_configs import (
     MiniCPMV4_6VisionConfig,
     MiniCPMV4_7Config,
     MiniMaxM3VLConfig,
+    MistralLarge5Config,
+    MistralLarge5TextConfig,
     MultiModalityConfig,
     MuseGlimmerAssistantConfig,
     MuseGlimmerConfig,
@@ -217,6 +219,8 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
         InklingVisionConfig,
         InklingMMConfig,
         MiniMaxM3VLConfig,
+        MistralLarge5Config,
+        MistralLarge5TextConfig,
         Xing4_0Config,
         XllmConfig,
     ]
