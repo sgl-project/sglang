@@ -297,10 +297,13 @@ def staged_dispatch(module, source, edit):
     name = "_sglang_dispatch_" + digest
     _require(name not in sys.modules)
     tree = ast.parse(source)
+    # Keep compiler directives (not arbitrary module imports). Dropping
+    # postponed annotations changes co_flags and breaks eager swap.verify.
     tree.body = [
         fn
         for fn in tree.body
-        if isinstance(fn, ast.FunctionDef) and fn.name in (*edit.kernels, edit.host)
+        if (isinstance(fn, ast.ImportFrom) and fn.module == "__future__")
+        or (isinstance(fn, ast.FunctionDef) and fn.name in (*edit.kernels, edit.host))
     ]
     candidate = ModuleType(name)
     candidate.__dict__.update(vars(module))

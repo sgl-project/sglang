@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
+from types import CodeType, FunctionType, ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
@@ -161,3 +161,31 @@ class TestOperators(CustomTestCase):
             new.replace("512 if", "some_call() if"),
         ):
             self.assertIsNone(update.serving_edit(path, old, invalid))
+
+    def test_staged_binding_matches_whole_file_without_running_initializer(self):
+        def wrapper_code(src):
+            return next(
+                c
+                for c in compile(src, "test.py", "exec", dont_inherit=True).co_consts
+                if isinstance(c, CodeType) and c.co_name == update.MOE_HOST
+            )
+
+        source = (Path(update.__file__).parents[3] / update.MOE_PATH).read_text()
+        source += "\nraise AssertionError('module initializer ran')\n"
+        target = source.replace("BLOCK_DIM = 2048", "BLOCK_DIM = 512")
+        module = ModuleType("private_test")
+        module.triton = SimpleNamespace(jit=lambda fn: fn)
+        module._moe_sum_reduce_kernel = original_kernel = object()
+        alias = FunctionType(wrapper_code(source), vars(module))
+        setattr(module, update.MOE_HOST, alias)
+        original = alias.__code__
+        with patch.object(update, "prepare_operator") as verify:
+            edit = update.DispatchUpdate.prepare(module, source, target, ())
+        self.assertIs(alias.__code__, original)
+        edit.commit(module)
+        self.assertIs(alias.__code__, verify.call_args.args[1].__code__)
+        self.assertEqual(alias.__code__, wrapper_code(target))
+        self.assertEqual(alias.__code__.co_code, wrapper_code(target).co_code)
+        edit.restore(module)
+        self.assertIs(alias.__code__, original)
+        self.assertIs(module._moe_sum_reduce_kernel, original_kernel)

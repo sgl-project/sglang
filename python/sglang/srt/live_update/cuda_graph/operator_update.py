@@ -106,10 +106,16 @@ class DispatchUpdate:
             raise GraphUpdateRefused("operator baseline does not match live code")
         op = Operator(MOE_KEY, fn, edit.output)
         with staged_dispatch(module, new, edit) as candidate:
-            # Keep the original file name so the service recorder continues
-            # classifying the Python wrapper after the swap.
-            candidate.__code__ = candidate.__code__.replace(
-                co_filename=fn.__code__.co_filename
+            # The full module can assign different bytecode operands than
+            # compiling an isolated AST. Compile (never execute) the complete
+            # source, and canary exactly the code swap.verify will compare.
+            target_code = compile(
+                new, fn.__code__.co_filename, "exec", dont_inherit=True
+            )
+            candidate.__code__ = next(
+                code
+                for code in target_code.co_consts
+                if isinstance(code, CodeType) and code.co_qualname == edit.host
             )
             target = Binding(
                 candidate.__code__,

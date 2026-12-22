@@ -38,10 +38,16 @@ def main():
             json=dict(phase=action, deadline_s=600, **kwargs),
             timeout=650,
         )
-        response.raise_for_status()
         result = response.json()
-        if not result.get("success"):
-            raise RuntimeError((action, result.get("error_code")))
+        if not response.ok or not result.get("success"):
+            raise RuntimeError(
+                (
+                    action,
+                    response.status_code,
+                    result.get("error_code"),
+                    result.get("message"),
+                )
+            )
         return result
 
     def sample():
