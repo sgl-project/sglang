@@ -42,6 +42,11 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
+def _bare_model_config() -> ModelConfig:
+    """A ModelConfig whose fields the test sets; __init__ wants a checkpoint."""
+    return object.__new__(ModelConfig)
+
+
 class TestHybridLayerIds(CustomTestCase):
     def test_layer_type_architectures(self):
         config = SimpleNamespace(
@@ -147,7 +152,7 @@ class TestDraftModelConfig(CustomTestCase):
         ]
         for architecture, is_draft_model, hybrid, layer_types_hybrid in cases:
             with self.subTest(architecture=architecture, is_draft_model=is_draft_model):
-                config = object.__new__(ModelConfig)
+                config = _bare_model_config()
                 config.is_draft_model = is_draft_model
                 config.disable_hybrid_swa_memory = False
                 config.hf_config = SimpleNamespace(architectures=[architecture])
@@ -185,7 +190,7 @@ class TestDraftModelConfig(CustomTestCase):
     def test_native_ling_dspark_draft_drops_inherited_quantization(self):
         for arch in ("LingV3ForCausalLMDSparkMLA", "DSparkDraftModel"):
             with self.subTest(arch=arch):
-                config = object.__new__(ModelConfig)
+                config = _bare_model_config()
                 config.is_draft_model = True
                 config.speculative_algorithm = "DSPARK"
                 config.is_draft_quantization_explicit = False
@@ -213,6 +218,24 @@ class TestDraftModelConfig(CustomTestCase):
                 self.assertEqual(
                     config.hf_config.quantization_config,
                     None if native else {"quant_method": "fp8"},
+                )
+
+    def test_online_mxfp4_moe_draft_only_on_gfx95(self):
+        config = _bare_model_config()
+        config.is_draft_model = True
+        config.is_draft_quantization_explicit = True
+        config.quantization = "mxfp4"
+        quant_cfg = {"exclude": ["model.layers.78.mlp.experts.0.gate_proj"]}
+        for gfx95, expected in ((True, True), (False, False)):
+            with (
+                self.subTest(gfx95=gfx95),
+                mock.patch(
+                    "sglang.srt.configs.model_config.is_gfx95_supported",
+                    return_value=gfx95,
+                ),
+            ):
+                self.assertEqual(
+                    config._is_online_mxfp4_moe_draft("quark", quant_cfg), expected
                 )
 
 

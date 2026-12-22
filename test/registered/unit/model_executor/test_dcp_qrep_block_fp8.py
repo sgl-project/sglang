@@ -30,10 +30,21 @@ def _method(*, marlin=False, mxfp8=False):
     return method
 
 
-def _layer(n=256, k=512, *, preshuffled=False, marlin=False, mxfp8=False):
+def _layer(
+    n=256,
+    k=512,
+    *,
+    preshuffled=False,
+    marlin=False,
+    mxfp8=False,
+    scale_dtype=torch.float32,
+):
     layer = SimpleNamespace(
         quant_method=_method(marlin=marlin, mxfp8=mxfp8),
         weight=torch.empty(n, k, dtype=torch.float8_e4m3fn),
+        weight_scale_inv=torch.empty(
+            (n + 127) // 128, (k + 127) // 128, dtype=scale_dtype
+        ),
     )
     if preshuffled:
         layer.aiter_bpreshuffled = True
@@ -55,6 +66,11 @@ class TestDcpQrepBlockFp8(CustomTestCase):
         self.assertFalse(_is_block_fp8(_layer(n=136, k=512, preshuffled=True)))
         self.assertFalse(_is_block_fp8(_layer(n=256, k=528, preshuffled=True)))
         self.assertFalse(_is_block_fp8(_layer(preshuffled=True, marlin=True)))
+
+    def test_preshuffled_q_b_proj_needs_an_fp32_scale(self):
+        # gfx1250 preshuffles with an e8m0 scale the replica cannot re-prepare.
+        e8m0 = _layer(preshuffled=True, scale_dtype=torch.float8_e8m0fnu)
+        self.assertFalse(_is_block_fp8(e8m0))
 
 
 if __name__ == "__main__":

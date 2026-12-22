@@ -2634,11 +2634,12 @@ class ModelConfig:
         """An explicit mxfp4 draft over a quark checkpoint whose MTP layer ships
         BF16 experts (GLM-5.2 MXFP4): Mxfp4Config quantizes the draft's FusedMoE
         experts online and keeps every linear layer BF16 on HIP. A checkpoint that
-        already quantizes them (GLM-5.3 MXFP4) keeps its quark draft."""
+        already quantizes them (GLM-5.3 MXFP4) keeps its quark draft. Only gfx95
+        registers mxfp4 on ROCm, so other archs keep the quark draft too."""
         if not (
             self.is_draft_model
             and self.is_draft_quantization_explicit
-            and is_hip()
+            and is_gfx95_supported()
             and self.quantization == "mxfp4"
             and checkpoint_quant_method == "quark"
         ):
