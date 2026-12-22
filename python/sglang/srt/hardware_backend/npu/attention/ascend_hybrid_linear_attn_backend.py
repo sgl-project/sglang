@@ -13,6 +13,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
     MambaAttnBackendBase,
 )
+from sglang.srt.layers.attention.linear.utils import verify_scratch_source_rows
 from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     ForwardMetadata,
 )
@@ -278,7 +279,6 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
         - index_select kernel launches
         - nonzero kernel launches
         """
-        del req_pool_indices  # accepted for hook parity
         request_number = last_correct_step_indices.shape[0]
 
         if state_slots is None:
@@ -350,7 +350,19 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
                 draft_token_num,
             )
 
-        return
+        ple_src_indices_raw = verify_scratch_source_rows(
+            by_request_unit=False,
+            state_slots=state_slots,
+            request_rows=req_pool_indices,
+            num_requests=request_number,
+        )
+        self._update_ple_state_after_mtp_verify(
+            state_indices_tensor,
+            last_correct_step_indices,
+            mamba_track_indices,
+            mamba_steps_to_track,
+            ple_src_indices_raw,
+        )
 
     def update_verify_buffers_to_fill_after_draft(
         self, spec_info: SpecInput, cuda_graph_bs: Optional[int]
