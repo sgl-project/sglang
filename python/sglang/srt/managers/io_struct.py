@@ -188,6 +188,14 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     # first (new media, another cache_salt) shares nothing. A hybrid model that
     # cannot save its recurrent state at an exact depth aborts the request.
     share_history: Optional[bool] = None
+    # Attention-eviction sessions only: truncate full-attention KV back to this
+    # token length on commit while keeping all recurrent states intact.
+    evict_attention_to: Optional[int] = None
+    # Attention-eviction generation turns only: if the first generated token is
+    # in this list, keep the full turn instead of truncating to evict_attention_to.
+    evict_attention_keep_first_token_ids: Optional[List[int]] = None
+    # Exact three-axis MRoPE positions for this request's appended input tokens.
+    mrope_positions: Optional[List[List[int]]] = None
 
 
 # Type definitions for multimodal input data
@@ -2941,6 +2949,7 @@ class OpenSessionReqInput(BaseReq, kw_only=True):
     session_id: Optional[str] = None
     streaming: Optional[bool] = None
     timeout: Optional[float] = None
+    attention_eviction: bool = False
 
 
 class CloseSessionReqInput(BaseReq, kw_only=True):
