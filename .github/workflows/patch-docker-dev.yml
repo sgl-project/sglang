@@ -8,11 +8,19 @@ on:
         required: false
         default: ""
       image_tag:
-        description: "Base image tag to patch (e.g. dev, dev-cu13)"
+        description: "Base image tag to patch (e.g. dev)"
         required: true
       output_tag:
         description: "Tag to publish as. Overwrites it if it already exists."
         required: true
+      base_repo:
+        description: "Docker Hub repo holding image_tag (nightly dev images live in lmsysorg/sglang-nightly)"
+        required: false
+        default: "lmsysorg/sglang-nightly"
+      output_repo:
+        description: "Docker Hub repo to publish to (day-0 CUDA images live in lmsysorg/sglang)"
+        required: false
+        default: "lmsysorg/sglang"
 
 concurrency:
   # Keyed on the tag being written, which is the only resource two runs contend for.
@@ -29,6 +37,8 @@ jobs:
           # Inject via env so a crafted input cannot break out of the script.
           IMAGE_TAG: ${{ inputs.image_tag }}
           OUTPUT_TAG: ${{ inputs.output_tag }}
+          BASE_REPO: ${{ inputs.base_repo || 'lmsysorg/sglang-nightly' }}
+          OUTPUT_REPO: ${{ inputs.output_repo || 'lmsysorg/sglang' }}
         run: |
           # Whole-string checks. A '^...$' regex anchors per LINE, so a
           # multi-line value would pass and then inject extra GITHUB_ENV lines.
@@ -42,9 +52,18 @@ jobs:
           }
           validate_tag image_tag "${IMAGE_TAG}"
           validate_tag output_tag "${OUTPUT_TAG}"
+          for repo in "${BASE_REPO}" "${OUTPUT_REPO}"; do
+            case "${repo}" in
+              lmsysorg/sglang|lmsysorg/sglang-[a-z0-9-]*) ;;
+              *) echo "::error::${repo} is not an lmsysorg/sglang* repo"; exit 1 ;;
+            esac
+            case "${repo}" in
+              *[!a-z0-9/-]*) echo "::error::${repo} is not a valid repo name"; exit 1 ;;
+            esac
+          done
 
-          echo "BASE_IMAGE=lmsysorg/sglang:${IMAGE_TAG}" >> "$GITHUB_ENV"
-          echo "OUT_IMAGE=lmsysorg/sglang:${OUTPUT_TAG}" >> "$GITHUB_ENV"
+          echo "BASE_IMAGE=${BASE_REPO}:${IMAGE_TAG}" >> "$GITHUB_ENV"
+          echo "OUT_IMAGE=${OUTPUT_REPO}:${OUTPUT_TAG}" >> "$GITHUB_ENV"
 
       - name: Cleanup workspace (remove root-owned files from prior runs)
         run: sudo rm -rf "$GITHUB_WORKSPACE"/* || true

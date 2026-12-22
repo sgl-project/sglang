@@ -32,9 +32,15 @@ namespace sglang {
 
 namespace device::marlin_moe {
 
+#ifdef SGL_MARLIN_MOE_HOST_COPY
+__global__ void MarlinDefault(MARLIN_KERNEL_PARAMS, MARLIN_PAGED_EXPERT_PARAMS){};
+
+using MarlinFuncPtr = void (*)(MARLIN_KERNEL_PARAMS, MARLIN_PAGED_EXPERT_PARAMS);
+#else
 __global__ void MarlinDefault(MARLIN_KERNEL_PARAMS){};
 
 using MarlinFuncPtr = void (*)(MARLIN_KERNEL_PARAMS);
+#endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 
@@ -533,22 +539,28 @@ MarlinFuncPtr get_marlin_kernel(
   if (false) {
   }
 
+#ifndef SGL_MARLIN_MOE_HOST_COPY
   COMMON_GET_IF(host::kU4)
   COMMON_GET_IF(host::kU4B8)
   COMMON_GET_IF(host::kU8B128)
+#endif
 
   NVFP4_GET_IF(host::kFE2M1f)
 
+#ifndef SGL_MARLIN_MOE_HOST_COPY
   BIGGROUP_GET_IF(host::kFE4M3fn)
   FP8G32_GET_IF(host::kFE4M3fn)
 
   ACT_GET_IF(host::kU4B8)
   ACT_GET_IF(host::kU8B128)
+#endif
   if (std::is_same<scalar_t, nv_bfloat16>::value) {
     if (false) {
     }
     MXFP4_GET_IF(host::kFE2M1f)
+#ifndef SGL_MARLIN_MOE_HOST_COPY
     MXFP8_GET_IF(host::kFE4M3fn)
+#endif
   }
 
   return kernel;
@@ -613,7 +625,12 @@ exec_config_t determine_exec_config(
   }
 
   int count = 0;
+#ifdef SGL_MARLIN_MOE_HOST_COPY
+  // All 65536 registers of an SM, 4 bytes each: at 128 per thread four 128-thread blocks still fit.
+  constexpr int device_max_reg_size = 256 * 1024;
+#else
   constexpr int device_max_reg_size = 255 * 1024;
+#endif
   for (int i = 0; i < thread_configs_size; i++) {
     thread_config_t th_config = thread_configs[i];
 
@@ -775,6 +792,15 @@ void marlin_mm(
     bool use_atomic_add,
     bool use_fp32_reduce,
     bool is_zp_float,
+#ifdef SGL_MARLIN_MOE_HOST_COPY
+    int64_t B_host_delta,
+    int64_t scales_host_delta,
+    const void* scale2_host,
+    const void* expert_slot,
+    int host_ids_start,
+    const void* missing_expert_count,
+    bool single_token,
+#endif
     bool deterministic) {
   int thread_m_blocks = div_ceil(moe_block_size, 16);
   bool m_block_size_8 = moe_block_size == 8;
@@ -908,6 +934,20 @@ void marlin_mm(
   thread_k = thread_tfg.thread_k;
   thread_n = thread_tfg.thread_n;
   int blocks = sms * exec_cfg.blocks_per_sm;
+#ifdef SGL_MARLIN_MOE_HOST_COPY
+  // To reduce global memory writes, round up the number of tiles given to each thread block so that it cleanly
+  // divides the number of tiles per column slice (at most 16).
+  if (single_token) {
+    const int column_tiles = prob_k / thread_k;
+    const int tiles = column_tiles * (prob_n / thread_n) * prob_m * top_k;
+    for (int per_block = div_ceil(tiles, blocks); per_block <= 16 && per_block <= column_tiles; per_block++) {
+      if (column_tiles % per_block == 0) {
+        blocks = tiles / per_block;
+        break;
+      }
+    }
+  }
+#endif
   if (exec_cfg.blocks_per_sm > 1) max_shared_mem = max_shared_mem / exec_cfg.blocks_per_sm - kSharedMemoryLaunchReserve;
 
   int thread_k_blocks = thread_k / 16;
@@ -1008,7 +1048,14 @@ void marlin_mm(
       A_ptr, B_ptr, C_ptr, C_tmp_ptr, bias_ptr, s_ptr, s2_ptr, zp_ptr, g_idx_ptr,
       sorted_token_ids_ptr, expert_ids_ptr, num_tokens_past_padded_ptr,
       topk_weights_ptr, top_k, mul_topk_weights, is_ep, num_groups, prob_m,
-      prob_n, prob_k, locks, has_bias, use_atomic_add, use_fp32_reduce, max_shared_mem, deterministic);
+      prob_n, prob_k, locks, has_bias, use_atomic_add, use_fp32_reduce, max_shared_mem,
+#ifdef SGL_MARLIN_MOE_HOST_COPY
+      deterministic,
+      B_host_delta, scales_host_delta, (const uint16_t*)scale2_host, (const int32_t*)expert_slot, host_ids_start,
+      (const int32_t*)missing_expert_count);
+#else
+      deterministic);
+#endif
   // clang-format on
 }
 
@@ -1058,6 +1105,16 @@ void moe_wna16_marlin_gemm(
     bool use_atomic_add,
     bool use_fp32_reduce,
     bool is_zp_float,
+#ifdef SGL_MARLIN_MOE_HOST_COPY
+    // Paged experts, fused host copy: the host tables as offsets from the slot tables in 16-byte units,
+    // and device addresses of the other inputs (see marlin_template.h).
+    int64_t b_host_delta,
+    int64_t scales_host_delta,
+    int64_t scale2_host,
+    int64_t expert_slot,
+    int64_t host_ids_start,
+    int64_t missing_expert_count,
+#endif
     bool deterministic) {
   using namespace host;
 
@@ -1288,6 +1345,10 @@ void moe_wna16_marlin_gemm(
 
   // Early return for zero-size M (moved after all validation)
   if (size_m == 0) return;
+#ifdef SGL_MARLIN_MOE_HOST_COPY
+  // Use special tiling when the input is just one token
+  const bool single_token = topk_weights.dim() == 2 && topk_weights.size(0) == 1;
+#endif
 
   device::marlin_moe::
       marlin_mm<scalar_t, kQTypeId, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
@@ -1330,6 +1391,15 @@ void moe_wna16_marlin_gemm(
           use_atomic_add,
           use_fp32_reduce,
           is_zp_float,
+#ifdef SGL_MARLIN_MOE_HOST_COPY
+          b_host_delta,
+          scales_host_delta,
+          reinterpret_cast<const void*>(scale2_host),
+          reinterpret_cast<const void*>(expert_slot),
+          static_cast<int>(host_ids_start),
+          reinterpret_cast<const void*>(missing_expert_count),
+          single_token,
+#endif
           deterministic);
 }
 

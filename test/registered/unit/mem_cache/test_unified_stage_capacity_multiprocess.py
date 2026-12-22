@@ -88,7 +88,9 @@ def _limits_worker(rank, path):
     runner.forward_stream = None
     worker = NS(
         model_runner=runner,
-        model_config=NS(context_len=1 << 14),
+        model_config=NS(
+            context_len=1 << 14, hf_config=NS(architectures=["LlamaForCausalLM"])
+        ),
         random_seed=0,
         device="cpu",
         dllm_algorithm=None,
@@ -315,6 +317,7 @@ def _loop_worker(rank, path, level, drift_round):
             )
             self.request_receiver = NS(recv_requests=self._recv_requests)
             self.flush_wrapper = NS(prepare_pp_probe=lambda vote: False)
+            self.checkpoint_manager = NS(pp_step=lambda all_ranks: None)
             self.metrics_reporter = NS(record_scheduler_active=lambda start: None)
             self.invariant_checker = NS(run=lambda *args: None)
             self.new_token_ratio_tracker = NS(current=0.5)
