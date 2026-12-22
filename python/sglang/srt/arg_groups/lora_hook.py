@@ -285,9 +285,12 @@ def _preload_may_have_routed_weights(path: str, cfg: Any) -> bool:
         LoadConfig(load_format=load_format, download_dir=cfg.download_dir)
     )
     try:
-        _, files, use_safetensors = loader._prepare_weights(
-            path, revision=None, fall_back_to_pt=True, verify_checksum=False
-        )
+        # Only the file set matters here; staggering by TP rank needs the parallel
+        # config, which is published after server args resolve.
+        with envs.SGLANG_SORT_WEIGHT_FILES.override(0):
+            _, files, use_safetensors = loader._prepare_weights(
+                path, revision=None, fall_back_to_pt=True, verify_checksum=False
+            )
     except RuntimeError:
         # Local config-only adapters rely on target modules. Propagate download
         # failures so startup cannot reuse a partially downloaded snapshot.

@@ -326,6 +326,20 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
             lora_paths=[self.moe_adapter],
         )
 
+    def test_staggered_weight_file_order_does_not_need_parallel_config(self):
+        """SGLANG_SORT_WEIGHT_FILES > 0 must not make the runner probe read the TP rank."""
+        import torch
+        from safetensors.torch import save_file
+
+        from sglang.srt.environ import envs
+
+        adapter = Path(self.moe_adapter)
+        shared = "mlp.shared_experts.gate_proj.lora_A.weight"
+        save_file({shared: torch.ones(2, 4)}, adapter / "adapter_model.safetensors")
+        with envs.SGLANG_SORT_WEIGHT_FILES.override(2):
+            self.assert_runner(None, quantization="fp8", lora_paths=[self.moe_adapter])
+            self.assertEqual(envs.SGLANG_SORT_WEIGHT_FILES.get(), 2)
+
     def test_hub_adapter_includes_separate_routed_weights(self):
         """Probing a single Hub file can leave the loader with a partial snapshot."""
         import torch
