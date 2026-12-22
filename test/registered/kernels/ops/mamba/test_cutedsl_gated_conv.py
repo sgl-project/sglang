@@ -175,17 +175,23 @@ class TestCuteDslGatedConv(CustomTestCase):
         self.assertTrue(torch.equal(state, state_ref))
 
     def test_pick_chunk_thresholds(self):
-        """Measured on B300 (148 SMs) at LFM3-1.7B's conv width: >= 6 CTAs per SM."""
+        """Measured on B300 (148 SMs) at LFM3-1.7B's conv width: >= 3 CTAs per SM."""
         from sglang.kernels.ops.mamba import cutedsl_gated_conv as m
 
         device = torch.device("cuda", 0)
         saved = m._sm_count_cache.get(device)
         m._sm_count_cache[device] = 148
         try:
-            for tokens, chunk in ((512, 16), (2048, 32), (4097, 64), (8192, 128)):
+            for tokens, chunk in (
+                (512, 16),
+                (2048, 16),
+                (4097, 32),
+                (8192, 64),
+                (16384, 128),
+            ):
                 with self.subTest(tokens=tokens):
                     got = m._pick_chunk(
-                        total_tokens=tokens, dim=2048, block_d=128, device=device
+                        total_tokens=tokens, dim=2048, block_d=512, device=device
                     )
                     self.assertEqual(got, chunk)
         finally:
