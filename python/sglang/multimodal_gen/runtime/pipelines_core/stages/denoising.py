@@ -128,17 +128,26 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
-    is_fsdp_managed_module,
-)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
     is_layerwise_offloaded_module,
     streams_layers_every_forward,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
+    is_fsdp_managed_module,
+)
+from sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks import (
+    maybe_nvtx_range,
+)
+from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
+from sglang.multimodal_gen.runtime.observability.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.component_loading import (
     load_transformer_if_needed,
     register_loaded_transformer,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.preview import (
+    LatentPreviewer,
+    flow_denoised_estimate,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
@@ -169,8 +178,6 @@ from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import maybe_nvtx_range
-from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.utils.precision import (
     autocast_context as precision_autocast_context,
 )
@@ -180,7 +187,6 @@ from sglang.multimodal_gen.runtime.utils.precision import (
 from sglang.multimodal_gen.runtime.utils.precision import (
     resolve_precision,
 )
-from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.runtime.utils.torch_compile import (
     CompiledModuleRegistry,
     apply_inductor_config,
@@ -1848,6 +1854,10 @@ class DenoisingStage(PipelineStage):
             )[0]
             if latents.dtype != latents_dtype and latents.device.type == "mps":
                 latents = latents.to(latents_dtype)
+            if ctx.extra.get("preview_due"):
+                ctx.extra["preview_x0"] = flow_denoised_estimate(
+                    ctx.scheduler, ctx.latents, noise_pred
+                )
             ctx.latents = latents
 
         # 6. Re-apply any model-specific latent constraints after the update.
@@ -1858,6 +1868,23 @@ class DenoisingStage(PipelineStage):
             ctx.latents,
             ctx.z,
         )
+
+    def _send_preview(
+        self,
+        ctx: DenoisingContext,
+        batch: Req,
+        previewer: LatentPreviewer,
+        step_index: int,
+    ) -> None:
+        """Hand the denoised estimate, in decode layout, to the previewer."""
+        latents = ctx.extra.pop("preview_x0", None)
+        if latents is None:
+            # a model-specific step or scheduler: the current latents instead,
+            # copied since a step may update them in place
+            latents = ctx.latents.clone()
+        latents, _ = self._postprocess_sp_latents(batch, latents, None)
+        latents = self.server_args.pipeline_config.post_denoising_loop(latents, batch)
+        previewer.submit(step_index, latents)
 
     def _record_trajectory(
         self,
@@ -2254,6 +2281,7 @@ class DenoisingStage(PipelineStage):
         # below honor this request's is_warmup state. Layer hooks are
         # registered by the residency manager at the use-site.
         use_nvtx = self._apply_nvtx_gate(ctx.is_warmup)
+        previewer = LatentPreviewer.for_request(batch, num_steps=num_timesteps)
 
         with (
             precision_autocast_context(
@@ -2290,9 +2318,15 @@ class DenoisingStage(PipelineStage):
                             t_host,
                             timesteps_cpu,
                         )
+                        preview_due = previewer is not None and previewer.due(
+                            step_index
+                        )
+                        ctx.extra["preview_due"] = preview_due
                         self._run_denoising_step(ctx, step, batch, server_args)
                         if collect_trajectory:
                             self._record_trajectory(ctx, step, batch, server_args)
+                        if preview_due:
+                            self._send_preview(ctx, batch, previewer, step_index)
 
                         self.check_cancelled(batch)
                         if step_index == num_timesteps - 1 or (
@@ -2849,6 +2883,13 @@ class DenoisingStage(PipelineStage):
                         call_kwargs, current_model=current_model, force_bucket=bucket
                     )
                 )
+            warmup_kwargs_provider = bcg_utils.select_warmup_kwargs_provider(
+                current_model, call_kwargs
+            )
+            if warmup_kwargs_provider is not None:
+                additional_kwargs = warmup_kwargs_provider(call_kwargs, current_model)
+                if additional_kwargs is not None:
+                    runner.capture(**additional_kwargs)
         return runner(
             **self._bcg_pad_prompt_kwargs(call_kwargs, current_model=current_model)
         )
