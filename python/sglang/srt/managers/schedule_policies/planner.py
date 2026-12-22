@@ -33,10 +33,11 @@ from sglang.srt.managers.schedule_policies.rankers.uniboost import UniBoostRanke
 from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
     GammaAdaController,
 )
-from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.model_executor.encoder_swa_replay import prefill_replay_len
 from sglang.srt.runtime_context import get_disagg, get_memory
 from sglang.srt.utils.common import ceil_align, ceil_div
 
@@ -324,7 +325,9 @@ class SchedulePlanner:
         the most recent."""
         if self._matches_unranked_waiting():
             for r in tail:
-                r.init_next_round_input(self.tree_cache)
+                r.init_next_round_input(
+                    self.tree_cache, match_mode=PrefixMatchMode.PROBE
+                )
         self._touch_waiting_prefixes(tail, bootstrap_queue)
 
     @property
@@ -559,9 +562,11 @@ class SchedulePlanner:
             # Recompute work already includes any feasible replay, which is page-aligned.
             charge = ceil_div(work, page_size) * page_size
             if not req.swa_recompute_hit_length:
-                # Encoder replay is charged separately at admission.
+                # Admission also charges the chunk a hit's encoder replay rows. It
+                # re-matches the prefix, but a longer page-aligned match adds at most
+                # as many replay rows as it drops extend tokens, so this still fits.
                 cached = len(req.origin_input_ids) + len(req.output_ids) - work
-                charge += PrefillAdder._replay_len(req, cached, self.tree_cache)
+                charge += prefill_replay_len(req, cached)
             if (
                 self.ranker.prefill_rank(req, work, processed_tokens) >= chunked_rank
                 or reserved + charge > budget - page_size
