@@ -116,9 +116,9 @@ fn breaker_outcome(status: reqwest::StatusCode) -> BreakerOutcome {
 fn stream_breaker_outcome(end: sse::StreamEnd) -> BreakerOutcome {
     use sse::StreamEndReason;
     match end.reason {
-        StreamEndReason::Expired
-        | StreamEndReason::Aborted
-        | StreamEndReason::ClientDisconnect => BreakerOutcome::Neutral,
+        StreamEndReason::Expired | StreamEndReason::Aborted | StreamEndReason::ClientDisconnect => {
+            BreakerOutcome::Neutral
+        }
         StreamEndReason::Completed => BreakerOutcome::Success,
         StreamEndReason::UpstreamError
         | StreamEndReason::IdleTimeout
