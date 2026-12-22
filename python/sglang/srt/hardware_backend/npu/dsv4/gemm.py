@@ -89,6 +89,12 @@ def prepare_fp8_projection(layer, *, input_size: int, output_size: int):
         scale = (scale.to(torch.int32) << 23).view(torch.float32)
     elif scale.dtype != torch.float32:
         return None
+    # DeepGEMM's scale packer only consumes UE8M0 (sign-free, mantissa-free)
+    # values. Validate every accepted layout, including [N, K/32] and
+    # [N, K/64, 2], so arbitrary FP32 scales never reach the UE8M0 packer.
+    bits = scale.contiguous().view(torch.int32)
+    if (bits & 0x807FFFFF).any().item():
+        return None
     import deep_gemm
 
     # Scale is already [N, K/32], including after block-scale expansion above.

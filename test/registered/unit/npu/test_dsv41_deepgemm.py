@@ -127,6 +127,29 @@ class TestDSV41DeepGemm(CustomTestCase):
         layer = SimpleNamespace(weight=torch.ones(128, 64, dtype=torch.bfloat16))
         self.assertIsNone(prepare_fp8_projection(layer, input_size=64, output_size=128))
 
+    def test_wq_b_rejects_non_ue8m0_fp32_scales_for_all_shapes(self):
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import prepare_fp8_projection
+
+        w = torch.randn(128, 64).to(torch.float8_e4m3fn)
+        ue8m0 = torch.tensor([0.25, 2.0] * 128).reshape(128, 2).float()
+        for bad in (
+            torch.full((128, 2), 0.3),
+            -torch.ones(128, 2),
+        ):
+            for scale in (bad, bad.reshape(128, 1, 2)):
+                layer = SimpleNamespace(weight=w, weight_scale_inv=scale)
+                self.assertIsNone(
+                    prepare_fp8_projection(layer, input_size=64, output_size=128)
+                )
+        # DeepGEMM accepts any non-negative float with a zero mantissa,
+        # including powers of two and zero.
+        for good in (ue8m0, torch.zeros(128, 2)):
+            for scale in (good, good.reshape(128, 1, 2)):
+                layer = SimpleNamespace(weight=w, weight_scale_inv=scale)
+                self.assertIsNotNone(
+                    prepare_fp8_projection(layer, input_size=64, output_size=128)
+                )
+
     def test_wq_b_dynamic_and_prequantized_inputs_match(self):
         from sglang.srt.hardware_backend.npu.dsv4.gemm import apply_fp8_projection
 
