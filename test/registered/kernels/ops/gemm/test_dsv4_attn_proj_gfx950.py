@@ -96,9 +96,16 @@ class TestWqkvAGemm(CustomTestCase):
         for m_rows in rows:
             x = self._x(m_rows, seed=m_rows)
             out = self.m.wqkv_a_gemm(x, self.w_shuf, self.ws)
+            route = self.m._route(m_rows)[0]
+            if out is None and route == "fused":
+                # an LLVM whose fused binary fails _isa_hazard_free leaves these rows stock
+                rejected = [k for k, ok in self.m._verified.items() if k[0] == "fused"]
+                self.assertIn(False, [self.m._verified[k] for k in rejected], m_rows)
+                print(f"wqkv_a rows {m_rows}: fused binary rejected by the ISA check")
+                continue
             if out is None:
                 # splitk rows the tuned table gives to aiter's asm split-K stay stock
-                self.assertEqual(self.m._route(m_rows)[0], "splitk", m_rows)
+                self.assertEqual(route, "splitk", m_rows)
                 self.assertTrue(self.m._table_picks_asm_splitk(m_rows), m_rows)
                 continue
             q, s = self.m.quant_1x128(x)
