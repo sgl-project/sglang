@@ -322,8 +322,11 @@ class Mxfp4Config(QuantizationConfig):
         ignored_layers: Optional[list[str]] = None,
         is_checkpoint_mxfp4_serialized: bool = False,
         fp8_channelwise_layers: Optional[list[str]] = None,
+        packed_modules_mapping: Optional[dict[str, list[str]]] = None,
     ):
         super().__init__()
+        if packed_modules_mapping is not None:
+            self.update_packed_modules_mapping(packed_modules_mapping)
         self.is_checkpoint_mxfp4_serialized = is_checkpoint_mxfp4_serialized
         self.ignored_layers = ignored_layers
         self.fp8_channelwise_layers = fp8_channelwise_layers
@@ -346,19 +349,11 @@ class Mxfp4Config(QuantizationConfig):
                 )
 
         if _is_sail:
-            # Only SAIL's dense MXFP4 path honors the checkpoint's skip lists;
-            # elsewhere they keep being ignored, as upstream always did.
-            return cls(
-                ignored_layers=cls.get_from_keys_or(
-                    config,
-                    ["ignore", "ignored_layers", "modules_to_not_convert"],
-                    None,
-                ),
-                is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized,
-                fp8_channelwise_layers=cls.get_from_keys_or(
-                    config, ["fp8_channelwise_layers"], None
-                ),
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+                make_mixed_mxfp4_config,
             )
+
+            return make_mixed_mxfp4_config(cls, config, is_checkpoint_mxfp4_serialized)
         return cls(is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized)
 
     @classmethod
@@ -388,6 +383,13 @@ class Mxfp4Config(QuantizationConfig):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+                resolve_mixed_mxfp4_method,
+            )
+
+            return resolve_mixed_mxfp4_method(self, layer, prefix)
+
         # fp8 channelwise
         if self.fp8_channelwise_layers and is_layer_skipped(
             prefix=prefix,
@@ -409,13 +411,6 @@ class Mxfp4Config(QuantizationConfig):
                 return UnquantizedLinearMethod()
             elif _is_hip:
                 return UnquantizedLinearMethod()
-            # SAIL DeepGEMM supports serialized MXFP4 dense weights.
-            elif self.is_checkpoint_mxfp4_serialized and _is_sail:
-                from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
-                    Mxfp4LinearMethod,
-                )
-
-                return Mxfp4LinearMethod(prefix=prefix)
             else:
                 raise NotImplementedError
         elif isinstance(layer, FusedMoE):
@@ -1328,27 +1323,45 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 torch.stack(gemm2_bias_shuffled).reshape(E, -1),
                 requires_grad=False,
             )
-            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            from sglang.srt.layers.moe.moe_runner.cuda_moe_sm100 import (
                 cuda_mxfp4_decode_moe_supported,
+                cuda_mxfp4_prefill_moe_supported,
+            )
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 reserve_trtllm_mxfp4_moe_workspace,
             )
 
-            layer.use_cuda_mxfp4_decode_moe = getattr(
-                runner_config, "is_gated", True
-            ) and cuda_mxfp4_decode_moe_supported(
-                layer,
-                "situ",
-                layer.w13_weight.shape[1] // 2,  # after the 128 padding
-                self.hidden_size,
-                self.with_bias,
-                self.flashinfer_mxfp4_moe_precision,
+            is_gated = getattr(runner_config, "is_gated", True)
+            padded_inter = layer.w13_weight.shape[1] // 2  # after the 128 padding
+            layer.use_cuda_mxfp4_decode_moe = (
+                is_gated
+                and cuda_mxfp4_decode_moe_supported(
+                    layer,
+                    "situ",
+                    padded_inter,
+                    self.hidden_size,
+                    self.with_bias,
+                    self.flashinfer_mxfp4_moe_precision,
+                )
             )
-            reserve_trtllm_mxfp4_moe_workspace(
-                layer=layer,
-                hidden_size=self.hidden_size,
-                intermediate_size=self.intermediate_size_per_partition,
-                precision=self.flashinfer_mxfp4_moe_precision,
+            layer.use_cuda_mxfp4_prefill_moe = (
+                is_gated
+                and cuda_mxfp4_prefill_moe_supported(
+                    layer,
+                    "situ",
+                    padded_inter,
+                    self.hidden_size,
+                    self.with_bias,
+                    self.flashinfer_mxfp4_moe_precision,
+                )
             )
+            if not layer.use_cuda_mxfp4_prefill_moe:
+                reserve_trtllm_mxfp4_moe_workspace(
+                    layer=layer,
+                    hidden_size=self.hidden_size,
+                    intermediate_size=self.intermediate_size_per_partition,
+                    precision=self.flashinfer_mxfp4_moe_precision,
+                )
             return
         if self.use_aiter_moe:
             if getattr(layer, "w13_weight_bias", None) is not None:
@@ -2114,6 +2127,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             hidden_size=self.hidden_size,
             flashinfer_mxfp4_moe_precision=self.flashinfer_mxfp4_moe_precision,
             use_cuda_mxfp4_decode_moe=layer.use_cuda_mxfp4_decode_moe,
+            use_cuda_mxfp4_prefill_moe=layer.use_cuda_mxfp4_prefill_moe,
         )
 
     def apply(
