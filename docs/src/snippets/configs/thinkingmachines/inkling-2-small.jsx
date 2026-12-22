@@ -193,7 +193,7 @@ export const config = {
         { id: null,       label: "Auto" },
         { id: "file",     label: "File" },
         { id: "mooncake", label: "Mooncake" },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       writePolicies: [
         { id: "auto",          label: "Auto" },
