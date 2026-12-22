@@ -5569,6 +5569,40 @@ class TestGemma4Detector(CustomTestCase):
                     )
                     self.assertEqual(parser.parse_stream_end(), ("", []))
 
+    def test_short_opener_after_consumed_call(self):
+        tokyo = '<call:get_weather{location:<|"|>Tokyo<|"|>}<tool_call|>'
+        paris = tokyo.replace("Tokyo", "Paris")
+        spaced = tokyo.replace("}<", "} \n\t<")
+        for first in (tokyo, "<|tool_call>" + tokyo[1:], spaced):
+            text = first + paris
+            result = self.detector.detect_and_parse(text, self.tools)
+            expected = [{"location": "Tokyo"}, {"location": "Paris"}]
+            self.assertEqual(result.normal_text, "")
+            self.assertEqual([json.loads(c.parameters) for c in result.calls], expected)
+
+            for split in range(len(text) + 1):
+                with self.subTest(first=first, split=split):
+                    detector = Gemma4Detector()
+                    content, calls, _ = _collect_indexed_stream(
+                        detector, self.tools, [text[:split], text[split:]]
+                    )
+                    self.assertEqual(
+                        content + detector.finish(self.tools).normal_text, ""
+                    )
+                    self.assertEqual(list(calls), [0, 1])
+                    self.assertEqual(
+                        [json.loads(c["parameters"]) for c in calls.values()], expected
+                    )
+
+    def test_short_opener_releases_prose_before_stream_end(self):
+        parser = FunctionCallParser(self.tools, "gemma4", tool_choice="auto")
+        prefix = "<call:get_weather{"
+        self.assertEqual(parser.parse_stream_chunk(prefix), ("", []))
+        prose = " is the prefix it uses."
+        self.assertEqual(parser.parse_stream_chunk(prose), (prefix + prose, []))
+        self.assertEqual(parser.parse_stream_chunk(" More text."), (" More text.", []))
+        self.assertEqual(parser.parse_stream_end(), ("", []))
+
     def test_short_opener_preserves_segment_order(self):
         parser = FunctionCallParser(self.tools, "gemma4", tool_choice="auto")
         block = '<call:get_weather{location:<|"|>Tokyo<|"|>}<tool_call|>'
@@ -5587,6 +5621,9 @@ class TestGemma4Detector(CustomTestCase):
         start = '<call:get_weather{location:<|"|>Tokyo<|"|>}'
         for text in (
             "Example: " + start + "<tool_call|>",
+            "<tool_call|>" + start + "<tool_call|>",
+            "<call:unknown{" + start + "<tool_call|>",
+            "<|tool_call>" + start + "<tool_call|>",
             start + "/>",
             start + " extra<tool_call|>",
             "<call:get_weather{args:{days:3}<tool_call|>",

@@ -23,10 +23,10 @@ TOOL_CALL_END = "<tool_call|>"
 STRING_DELIM = '<|"|>'
 _VALUE_BOUNDARY = re.compile(r":|" + re.escape(STRING_DELIM))
 
-_TOOL_START = regex.compile(
-    regex.escape(TOOL_CALL_START) + r"|^(?P<short><)call:(?P<name>[\w.-]+)\{",
-    regex.MULTILINE,
-)
+_SHORT_OPENER = r"(?P<short><)call:(?P<name>[\w.-]+)\{"
+_TOOL_START = regex.compile(regex.escape(TOOL_CALL_START) + "|" + _SHORT_OPENER)
+_SHORT_LINE_START = regex.compile("^" + _SHORT_OPENER, regex.MULTILINE)
+_ARGUMENT_START = regex.compile(r"\s*(?:\}|[\w.-]+\s*:)")
 
 
 class _ShortenedToolCall(Enum):
@@ -36,18 +36,24 @@ class _ShortenedToolCall(Enum):
 
 
 def _classify_shortened_tool_call(text: str, args_start: int) -> _ShortenedToolCall:
+    if not _ARGUMENT_START.match(text, args_start, partial=True):
+        return _ShortenedToolCall.LITERAL
+
     end = text.find(TOOL_CALL_END, args_start)
     body = text[args_start:] if end == -1 else text[args_start:end]
     if TOOL_CALL_START in body:
         return _ShortenedToolCall.LITERAL
 
     brace = _find_matching_brace(body) if "}" in body else -1
-    if end == -1:
-        if brace == -1 or TOOL_CALL_END.startswith(body[brace + 1 :]):
-            return _ShortenedToolCall.INCOMPLETE
-        return _ShortenedToolCall.LITERAL
+    if brace == -1:
+        return (
+            _ShortenedToolCall.INCOMPLETE if end == -1 else _ShortenedToolCall.LITERAL
+        )
 
-    if brace == -1 or brace != len(body) - 1:
+    suffix = body[brace + 1 :].lstrip()
+    if end == -1 and TOOL_CALL_END.startswith(suffix):
+        return _ShortenedToolCall.INCOMPLETE
+    if suffix:
         return _ShortenedToolCall.LITERAL
 
     args = body[:brace]
@@ -62,16 +68,16 @@ def _next_tool_start(
     pos: int,
     *,
     streaming: bool = False,
-    line_start: bool = True,
+    at_call_boundary: bool,
 ) -> tuple[int, Optional[int]]:
     if text.find("<", pos) == -1:
         return len(text), None
 
     for match in _TOOL_START.finditer(text, pos, partial=streaming):
         start = match.start()
-        inline = start == 0 and not line_start
+        inline = not at_call_boundary if start == pos else text[start - 1] != "\n"
         if match.partial:
-            if inline and not TOOL_CALL_START.startswith(text):
+            if inline and not TOOL_CALL_START.startswith(text[start:]):
                 continue
             return start, None
 
@@ -336,7 +342,7 @@ class Gemma4Detector(BaseFormatDetector):
         self.tool_call_end_token = TOOL_CALL_END
 
         # Streaming state
-        self._line_start = True
+        self._at_call_boundary = True
         self.parsed_pos: int = 0
         self.is_inside_tool_call: bool = False
         self.current_func_name: Optional[str] = None
@@ -351,8 +357,11 @@ class Gemma4Detector(BaseFormatDetector):
         normal_text = []
         results = []
         search_from = 0
+        at_call_boundary = True
         while True:
-            start, body_start = _next_tool_start(text, tools, search_from)
+            start, body_start = _next_tool_start(
+                text, tools, search_from, at_call_boundary=at_call_boundary
+            )
             if body_start is None:
                 normal_text.append(text[search_from:])
                 break
@@ -366,6 +375,7 @@ class Gemma4Detector(BaseFormatDetector):
             )
             if not is_tool_call:
                 normal_text.append(TOOL_CALL_START)
+                at_call_boundary = False
                 search_from = start + len(TOOL_CALL_START)
                 continue
             if inner.startswith("call:"):
@@ -381,6 +391,7 @@ class Gemma4Detector(BaseFormatDetector):
             # unless its arguments are complete, as streaming does.
             if end == -1:
                 break
+            at_call_boundary = True
             search_from = end + len(TOOL_CALL_END)
         return "".join(normal_text), results
 
@@ -388,7 +399,7 @@ class Gemma4Detector(BaseFormatDetector):
         if TOOL_CALL_START in text:
             return True
         end = text.rfind(TOOL_CALL_END)
-        return end != -1 and _TOOL_START.search(text, endpos=end) is not None
+        return end != -1 and _SHORT_LINE_START.search(text, endpos=end) is not None
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         calls = []
@@ -435,6 +446,7 @@ class Gemma4Detector(BaseFormatDetector):
             if segments[-1].calls:
                 segments.append(StreamingParseResult())
             segments[-1].normal_text += text
+            self._at_call_boundary = text.endswith("\n")
 
         try:
             while True:
@@ -448,7 +460,7 @@ class Gemma4Detector(BaseFormatDetector):
                         tools,
                         self.parsed_pos,
                         streaming=True,
-                        line_start=self._line_start,
+                        at_call_boundary=self._at_call_boundary,
                     )
                     if start > self.parsed_pos:
                         append_text(self._buffer[self.parsed_pos : start])
@@ -466,6 +478,7 @@ class Gemma4Detector(BaseFormatDetector):
                         self.current_func_name or self.call_parsed_in_block
                     ):
                         self.parsed_pos += len(self.tool_call_end_token)
+                        self._at_call_boundary = True
                         self.is_inside_tool_call = False
                         self.current_func_name = None
                         self.call_parsed_in_block = False
@@ -578,7 +591,6 @@ class Gemma4Detector(BaseFormatDetector):
             self.parsed_pos = 0
 
         if self.parsed_pos > 0:
-            self._line_start = self._buffer[self.parsed_pos - 1] == "\n"
             self._buffer = self._buffer[self.parsed_pos :]
             self.parsed_pos = 0
 
@@ -598,6 +610,7 @@ class Gemma4Detector(BaseFormatDetector):
         else:
             text = ""
         self._buffer = ""
+        self._at_call_boundary = True
         self.parsed_pos = 0
         self.is_inside_tool_call = False
         self.current_func_name = None
