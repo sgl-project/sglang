@@ -106,7 +106,7 @@ def _get_neox_rotated_x(
 
 @triton.jit
 def _to_q_out(x, dtype: tl.constexpr, q_dtype: tl.constexpr, keep_nan: tl.constexpr):
-    # The disabled writer stores in Q dtype before the separate quantizer.
+    # Round through Q's dtype first so the bytes match scaled_fp8_quant of a stored Q.
     if dtype == tl.float8e4nv or dtype == tl.float8e4b8:
         x = x.to(q_dtype).to(tl.float32)
     if dtype == tl.float8e4nv:

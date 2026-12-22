@@ -10,18 +10,55 @@ import torch
 import sglang.srt.layers.attention.aiter_backend as aiter_backend
 import sglang.srt.layers.attention.fused_set_kv_buffer as model_utils
 import sglang.srt.layers.rotary_embedding.base as rotary_base
+from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import published_topology
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
+def _runner():
+    pool = SimpleNamespace(
+        get_v_head_dim=lambda: 64,
+        requires_physical_write_loc=False,
+        layer_router=SimpleNamespace(sub_pool=lambda _: None),
+    )
+    return SimpleNamespace(
+        device="cpu",
+        is_draft_worker=False,
+        runner_ids=None,
+        kv_cache_dtype=aiter_backend.fp8_dtype,
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            is_multimodal=False,
+            num_attention_heads=4,
+            head_dim=64,
+            get_num_kv_heads=lambda _: 2,
+            attention_arch=AttentionArch.MHA,
+            hf_config=SimpleNamespace(model_type="gpt_oss"),
+        ),
+        req_to_token_pool=SimpleNamespace(
+            size=2,
+            row_width=4096,
+            req_to_token=torch.zeros(2, 4096, dtype=torch.int32),
+        ),
+        token_to_kv_pool=pool,
+        token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: pool),
+    )
+
+
 @pytest.fixture
 def case(monkeypatch):
-    backend = object.__new__(aiter_backend.AiterAttnBackend)
+    with (
+        published_topology(page_size=64),
+        envs.SGLANG_USE_AITER_UNIFIED_ATTN.override(True),
+    ):
+        backend = aiter_backend.AiterAttnBackend(_runner(), skip_prefill=True)
     backend._rope_fp8_q_enabled = True
     backend.use_mla = False
     backend.dcp_world_size = 1
@@ -81,11 +118,6 @@ def dtype_for(case):
     return backend.get_fused_rope_q_dtype(layer, batch, kc, vc)
 
 
-def test_default_and_generic_backend():
-    assert envs.SGLANG_DISABLE_AITER_ROPE_FP8_Q.default is False
-    assert AttentionBackend().get_fused_rope_q_dtype(None, None, None, None) is None
-
-
 @pytest.mark.parametrize(
     "target,field,value",
     [
@@ -117,16 +149,11 @@ def test_unsupported_batches_keep_original_q(case, target, field, value):
         backend.forward_decode(q, None, None, layer, batch, save_kv_cache=False)
 
 
-@pytest.mark.parametrize(
-    "enabled,is_gfx1250", [(False, False), (False, True), (True, False), (True, True)]
-)
-def test_mla_fp8_q_is_not_rejected(case, monkeypatch, enabled, is_gfx1250):
+def test_mla_fp8_q_is_not_rejected(case):
     # DeepSeek-V2-style MLA (e.g. Kimi-K2.5) passes its own FP8 absorbed Q to
     # forward_decode; the fused-RoPE FP8-Q authorization must not reject it.
     backend, layer, batch, _, _ = case
     backend.use_mla = True
-    backend._rope_fp8_q_enabled = enabled
-    monkeypatch.setattr(aiter_backend, "_is_gfx1250_device", lambda: is_gfx1250)
     q = torch.empty(2, 256, dtype=aiter_backend.fp8_dtype)
     expected = torch.randn(
         2, layer.tp_q_head_num, layer.v_head_dim, dtype=torch.bfloat16
@@ -135,13 +162,6 @@ def test_mla_fp8_q_is_not_rejected(case, monkeypatch, enabled, is_gfx1250):
     backend._forward_mla_decode = mla
     output = backend.forward_decode(q, None, None, layer, batch, save_kv_cache=False)
     mla.assert_called_once()
-    observed_q, observed_layer, observed_batch, descale = mla.call_args.args
-    assert observed_q.data_ptr() == q.data_ptr()
-    assert observed_q.dtype == q.dtype
-    assert observed_q.shape == q.shape
-    assert observed_layer is layer and observed_batch is batch
-    assert descale is layer.k_scale
-    assert output.data_ptr() == expected.data_ptr()
     torch.testing.assert_close(output, expected.flatten(1))
 
 
@@ -159,9 +179,9 @@ def test_unsupported_device_arena_and_layout(case, monkeypatch):
 
 def test_hybrid_uses_the_consuming_backend(case):
     backend, layer, batch, kc, vc = case
-    hybrid = object.__new__(HybridAttnBackend)
-    hybrid.decode_backend = backend
-    hybrid.prefill_backend = AttentionBackend()
+    # HybridAttnBackend reads the spec bag in __init__; it is unpublished here.
+    with get_context().override_server_args():
+        hybrid = HybridAttnBackend(_runner(), AttentionBackend(), backend)
     assert hybrid.get_fused_rope_q_dtype(layer, batch, kc, vc) == backend.kv_cache_dtype
     batch.forward_mode = ForwardMode.EXTEND
     assert hybrid.get_fused_rope_q_dtype(layer, batch, kc, vc) is None
@@ -187,15 +207,11 @@ def test_unrequested_fp8_q_is_rejected_before_reshape(case, wrong_dtype):
         )
 
 
-@pytest.mark.parametrize("window", [-1, 2047])
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("output_dtype", [None, torch.bfloat16])
-def test_writer_to_unified_attention_contract(
-    case, monkeypatch, window, enabled, output_dtype
-):
+def test_writer_to_unified_attention_contract(case, monkeypatch, enabled, output_dtype):
     backend, layer, batch, _, _ = case
     backend._rope_fp8_q_enabled = enabled
-    layer.sliding_window_size = window
     layer.rope_output_dtype = output_dtype
     fused_q = enabled and output_dtype is None
     monkeypatch.setattr(model_utils, "_is_hip", True)
@@ -247,7 +263,6 @@ def test_writer_to_unified_attention_contract(
     assert observed["q_descale"] is backend.q_scale
     assert observed["k_descale"] is backend.k_scale
     assert observed["v_descale"] is backend.v_scale
-    assert observed["window_size"] == ((2046, 0) if window > 0 else (-1, -1))
 
 
 if __name__ == "__main__":

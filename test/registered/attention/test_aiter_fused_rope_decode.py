@@ -1,6 +1,6 @@
 """gfx1250 writer-to-AITER decode and changed-input graph integration.
 
-Manual-only on gfx1250; the generic AMD runner may skip this architecture.
+Skips off gfx1250.
 """
 
 import sys
@@ -31,8 +31,11 @@ def test_native_writer_backend_decode_graph(gfx1250, window):
     """Reach the native prepared-Q handoff with calibrated KV and graph replay."""
     from aiter.ops.triton.attention.unified_attention import unified_attention
 
+    from sglang.srt.configs.model_config import AttentionArch
+    from sglang.srt.environ import envs
     from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
     from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.test.test_utils import published_topology
 
     torch.manual_seed(73)
     bs, qh, kh, d, page = 2, 8, 2, 64, 64
@@ -54,7 +57,38 @@ def test_native_writer_backend_decode_graph(gfx1250, window):
     q8 = torch.empty(q.shape, device="cuda", dtype=fp8_dtype)
     q_original, k_out = torch.empty_like(q), torch.empty_like(k)
     kv = SimpleNamespace(kv=lambda: (kc.flatten(0, 1), vc.flatten(0, 1)))
-    backend = object.__new__(AiterAttnBackend)
+    pool = SimpleNamespace(
+        get_v_head_dim=lambda: d,
+        requires_physical_write_loc=False,
+        layer_router=SimpleNamespace(sub_pool=lambda _: None),
+    )
+    runner = SimpleNamespace(
+        device="cuda",
+        is_draft_worker=False,
+        runner_ids=None,
+        kv_cache_dtype=fp8_dtype,
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            is_multimodal=False,
+            num_attention_heads=qh,
+            head_dim=d,
+            get_num_kv_heads=lambda _: kh,
+            attention_arch=AttentionArch.MHA,
+            hf_config=SimpleNamespace(model_type="gpt_oss"),
+        ),
+        req_to_token_pool=SimpleNamespace(
+            size=bs,
+            row_width=4096,
+            req_to_token=torch.zeros(bs, 4096, dtype=torch.int32, device="cuda"),
+        ),
+        token_to_kv_pool=pool,
+        token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: pool),
+    )
+    with (
+        published_topology(page_size=page),
+        envs.SGLANG_USE_AITER_UNIFIED_ATTN.override(True),
+    ):
+        backend = AiterAttnBackend(runner, skip_prefill=True)
     backend._rope_fp8_q_enabled = True
     backend.use_mla = backend.kv_cache_is_vectorized_5d = False
     backend.use_muse_attention_paths = False

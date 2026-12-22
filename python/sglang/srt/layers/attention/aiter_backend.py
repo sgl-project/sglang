@@ -1252,11 +1252,9 @@ class AiterAttnBackend(AttentionBackend):
                 device=self.device,
             )
 
-        # Q's unit scale is independent of calibrated K/V scales.
-        self.q_scale = torch.ones(1, dtype=torch.float32, device=self.device)
-        self.k_scale = self.v_scale = torch.tensor([1.0], dtype=torch.float32).to(
-            self.device
-        )
+        self.q_scale = self.k_scale = self.v_scale = torch.tensor(
+            [1.0], dtype=torch.float32
+        ).to(self.device)
 
         self.logits_soft_cap = 0.0
 
