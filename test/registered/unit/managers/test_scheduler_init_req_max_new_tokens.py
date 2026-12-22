@@ -332,6 +332,15 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         self.assertTrue(try_admit().admitted)
         self.assertEqual(req.sampling_params.max_new_tokens, 256)
 
+    def test_dcp_rounds_ordinary_prompts_to_the_allocator_page(self):
+        with get_parallel().override(attn_dcp_size=4):
+            scheduler = self._new_scheduler(max_total_num_tokens=128, page_size=8)
+            scheduler.token_to_kv_pool_allocator.page_size = 32
+            req = self._new_req(max_new_tokens=100, input_len=9)
+            scheduler.init_req_max_new_tokens(req)
+            # One logical prompt page, the guard page and one spare token.
+            self.assertEqual(req.sampling_params.max_new_tokens, 128 - 32 - 32 - 1)
+
     def test_dcp_budget_is_already_in_logical_tokens(self):
         with get_parallel().override(attn_dcp_size=4):
             scheduler = self._new_scheduler(max_total_num_tokens=24, page_size=4)

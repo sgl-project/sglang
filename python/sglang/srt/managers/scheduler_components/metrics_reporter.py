@@ -548,6 +548,18 @@ class SchedulerMetricsReporter:
             "num_draft_tokens": num_draft_tokens or 0,
         }
 
+    def record_retractions(self, reqs: list[Req]) -> None:
+        """Count rows that will resume, excluding failed retractions."""
+        self.num_retracted_reqs = len(reqs)
+        if self.enable_metrics and reqs:
+            self.metrics_collector.increment_retracted_reqs(
+                num_retracted_reqs=len(reqs),
+                num_retracted_input_tokens=sum(
+                    len(req.origin_input_ids) for req in reqs
+                ),
+                num_retracted_output_tokens=sum(len(req.output_ids) for req in reqs),
+            )
+
     def update_spec_metrics(
         self,
         bs: int,

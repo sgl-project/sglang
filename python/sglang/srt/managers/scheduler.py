@@ -3665,7 +3665,9 @@ class Scheduler(
             self.max_total_num_tokens * self.kv_shard_widening
             - self.page_size * (self.kv_shard_widening - 1)
         )
-        prompt_alignment = self.page_size
+        # An allocator may own a wider logical page across DCP ranks.
+        # Leave ordinary prompt rounding to that allocator.
+        prompt_alignment = None
         if is_cp_sharded_padded():
             token_capacity = from_cp_sharded(token_capacity)
             # Reserve one logical page across the CP group.
@@ -3699,7 +3701,7 @@ class Scheduler(
             shares_prefixes=retirement.shares_prefixes,
         )
         if blocks is not None and max_new_tokens is not None:
-            max_new_tokens = blocks.clip(requested, max_new_tokens)
+            max_new_tokens = blocks.clip(requested=requested, available=max_new_tokens)
         if max_new_tokens is None or (prefill_handoff and max_new_tokens < 1):
             req.set_finish_with_abort(
                 f"Request prompt and first dLLM block exceed the KV memory budget: input_len={input_len}."
@@ -4393,19 +4395,22 @@ class Scheduler(
             self._embedding_preserve_last_token_id,
             is_multimodal=recv_req.mm_inputs is not None,
         )
+        if error_msg:
+            if req.eviction_request is not None:
+                self._reject_bad_request(req, error_msg)
+                return
+            req.set_finish_with_abort(error_msg)
+            if self.dllm_config is None:
+                self._add_request_to_queue(req)
+            else:
+                self.request_retirer.retire_unadmitted(req)
+            return
         if self.dllm_config is not None:
             self.init_req_max_new_tokens(req)
             if isinstance(req.to_finish, FINISH_ABORT):
                 # Even a queued abort would have to run a denoising block.
                 self.request_retirer.retire_unadmitted(req)
                 return
-        if error_msg:
-            if req.eviction_request is not None:
-                self._reject_bad_request(req, error_msg)
-                return
-            req.set_finish_with_abort(error_msg)
-            self._add_request_to_queue(req)
-            return
         if req.eviction_request is not None:
             max_pos_emb = int(
                 vars(self.model_config.hf_text_config).get("max_position_embeddings", 0)
@@ -6379,17 +6384,7 @@ class Scheduler(
                 else None
             )
 
-            self.metrics_reporter.num_retracted_reqs = len(retracted_reqs)
-            if self.metrics_reporter.enable_metrics and len(retracted_reqs) > 0:
-                self.metrics_reporter.metrics_collector.increment_retracted_reqs(
-                    num_retracted_reqs=len(retracted_reqs),
-                    num_retracted_input_tokens=sum(
-                        len(r.origin_input_ids) for r in retracted_reqs
-                    ),
-                    num_retracted_output_tokens=sum(
-                        len(r.output_ids) for r in retracted_reqs
-                    ),
-                )
+            self.metrics_reporter.record_retractions(retracted_reqs)
             self.new_token_ratio_tracker.current = new_token_ratio
             # 503: nothing resumes the request (no KV backup, no recompute).
             num_unresumable = sum(

@@ -380,6 +380,7 @@ class SchedulerDllmMixin:
             return
         if len(holders) == 1:
             # Replaying the only live row would reproduce the same shortfall.
+            logger.warning("dLLM KV stall. The only active request cannot advance.")
             self._abort_unavailable(
                 holders[0], message="No pending work can free the next dLLM block."
             )
@@ -390,15 +391,22 @@ class SchedulerDllmMixin:
             if not self.tree_cache.is_session_owned(victim):
                 break
         else:
+            logger.warning("dLLM KV stall. All active rows belong to sessions.")
             self._abort_unavailable(
                 holders[-1], message="No dLLM session can allocate its next KV block."
             )
             return
 
         # A resumable victim stays in the dLLM queue with its committed output.
-        if not retract_victim(
+        if retract_victim(
             victim, request_retirer=self.request_retirer, evict_for_req_count=1
         ):
+            self.metrics_reporter.record_retractions([victim])
+            logger.warning(
+                "dLLM KV stall. Retracted one of %d active requests.", len(holders)
+            )
+        else:
+            logger.warning("dLLM KV stall. The retracted request cannot resume.")
             self.request_retirer.abort_retracted(victim, reason=victim.to_finish)
 
     def _process_batch_by_phase(
@@ -423,7 +431,7 @@ class SchedulerDllmMixin:
         adder = admission.adder
         blocks = self.dllm_manager.pending_decode_blocks(adder.can_run_list)
         with adder.memory_budget.reserve_decode_blocks(
-            blocks, self.dllm_config.block_size
+            count=blocks, block_size=self.dllm_config.block_size
         ):
             self.process_dllm_incoming_reqs(
                 admission, incoming_reqs, running_batch=running_batch
@@ -494,7 +502,10 @@ class SchedulerDllmMixin:
                         or not adder.preempt_to_schedule(req, self.request_retirer)
                     ):
                         if self._only_parked_dllm_rows(adder, running_batch):
-                            unschedulable = req
+                            unschedulable = (
+                                req,
+                                "No pending work can free a request row for this dLLM request.",
+                            )
                         break
 
                     outcome = admission.add_incoming(
@@ -507,7 +518,10 @@ class SchedulerDllmMixin:
                         outcome.scan_verdict == AddReqResult.NO_TOKEN
                         and self._only_parked_dllm_rows(adder, running_batch)
                     ):
-                        unschedulable = req
+                        unschedulable = (
+                            req,
+                            "No pending work can free enough KV memory for this dLLM request.",
+                        )
                         break
                     if outcome.scan_verdict == AddReqResult.NO_TOKEN:
                         running_batch.batch_is_full = True
@@ -516,10 +530,9 @@ class SchedulerDllmMixin:
 
         if unschedulable is not None:
             # Roll back the provisional match before retiring the request.
-            self._abort_unavailable(
-                unschedulable,
-                message="No pending work can free enough KV memory for this dLLM request.",
-            )
+            req, message = unschedulable
+            logger.warning("%s", message)
+            self._abort_unavailable(req, message=message)
             return AddReqResult.UNSCHEDULABLE
         return AddReqResult.CONTINUE
 

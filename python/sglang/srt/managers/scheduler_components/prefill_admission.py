@@ -997,7 +997,9 @@ class PrefillAdder:
             return _REJECTED[AddReqResult.NO_TOKEN]
 
         input_tokens, max_new = self._prefill_lengths(req, block)
-        total_tokens, state_slots = self._prefill_charge(req, input_tokens, max_new)
+        total_tokens, state_slots = self._prefill_charge(
+            req, input_tokens=input_tokens, output_tokens=max_new
+        )
         if not self.memory_budget.state_slots_fit(state_slots):
             self.memory_budget.defer_for_state_slots(req)
             return _REJECTED[AddReqResult.NO_TOKEN]

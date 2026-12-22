@@ -36,7 +36,7 @@ class OutputBlocks(msgspec.Struct, frozen=True):
             if config.requires_separate_context_encoding
             else input_tokens % config.block_size
         )
-        return cls(config.block_size, used)
+        return cls(width=config.block_size, used=used)
 
     def span(self, requested: int) -> int:
         """KV positions through the final block, including its unused tail."""

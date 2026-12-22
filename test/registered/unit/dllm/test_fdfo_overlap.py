@@ -778,10 +778,15 @@ class TestFdfoOverlap(CustomTestCase):
         first.inflight_steps = 1
         self.assertIsNone(self.scheduler.get_new_batch_dllm(running, staged=[]))
         self.scheduler.request_retirer.retract.assert_not_called()
+        self.scheduler.metrics_reporter.record_retractions.assert_not_called()
         first.inflight_steps = 0
         self.assertIsNone(self.scheduler.get_new_batch_dllm(running, staged=[]))
         self.scheduler.request_retirer.retract.assert_called_once()
         self.assertIs(self.scheduler.request_retirer.retract.call_args.args[0], second)
+
+        self.scheduler.metrics_reporter.record_retractions.assert_called_once_with(
+            [second]
+        )
 
         # Model the release and check the next pass actually advances the survivor.
         second.kv.req_pool_idx = None
@@ -831,6 +836,25 @@ class TestFdfoOverlap(CustomTestCase):
         self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
         self.scheduler._abort_unavailable.assert_called_once()
         self.assertIs(self.scheduler._abort_unavailable.call_args.args[0], req)
+
+        self.assertIn(
+            "KV memory", self.scheduler._abort_unavailable.call_args.kwargs["message"]
+        )
+
+    def test_parked_sessions_can_exhaust_rows_even_with_free_kv(self):
+        req = self.req([1] * 8, incoming=True)
+        cache = RadixCache.create_simulated()
+        cache.session_records = Mock(
+            return_value={"idle": SimpleNamespace(holds_kv=True)}
+        )
+        adder = self._make_prefill_adder(available_size=128, tree_cache=cache)
+        self.scheduler.get_num_allocatable_reqs.return_value = 0
+        self.scheduler._abort_unavailable = Mock()
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.assertIs(self.scheduler._abort_unavailable.call_args.args[0], req)
+        self.assertIn(
+            "request row", self.scheduler._abort_unavailable.call_args.kwargs["message"]
+        )
 
     def test_stalled_session_turns_cannot_be_parked_to_recover_space(self):
         """Prefer a releasable row. Parking a session would keep its KV live."""
