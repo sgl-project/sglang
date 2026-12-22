@@ -349,7 +349,9 @@ def _npu_scatter_num_programs(device_index: int, total_work: int) -> int:
             )
         except (AttributeError, RuntimeError, TypeError):
             cores = None
-    return min(total_work, int(cores) if cores and cores > 0 else _DEFAULT_NPU_VECTOR_CORES)
+    return min(
+        total_work, int(cores) if cores and cores > 0 else _DEFAULT_NPU_VECTOR_CORES
+    )
 
 
 @triton.jit
@@ -706,8 +708,8 @@ def _fused_conv_window_scatter_with_mask_kernel(
 
 
 def fused_conv_window_scatter_with_mask(
-    dst: torch.Tensor,  # conv_states [num_layers, cache_size, dim, K-1] (contiguous)
-    src: torch.Tensor,  # deduped conv-window view [num_layers, spec_size, draft_tokens, dim, K-1]
+    dst: torch.Tensor,  # conv_states with a contiguous per-slot window
+    src: torch.Tensor,  # [num_layers, spec_size, draft_tokens, dim, K-1]
     dst_indices_raw: torch.Tensor,  # [total_requests]
     step_indices_raw: torch.Tensor,  # [total_requests], entry >= 0 means valid
     src_indices_raw: torch.Tensor | None = None,  # [total_requests]
@@ -715,12 +717,9 @@ def fused_conv_window_scatter_with_mask(
 ):
     """Conv-window variant of :func:`fused_mamba_state_scatter_with_mask`.
 
-    ``src`` is the deduplicated sliding-window conv-intermediate cache: an
-    overlapping ``as_strided`` view over a shared ``[..., dim, D+K-2]`` buffer,
-    so its per-step windows are intentionally non-contiguous. This kernel indexes
-    ``(dim, win)`` elements through the view's strides instead of flat-copying.
-    ``dst`` (the real conv-state pool) is the usual contiguous
-    ``[layers, cache, dim, K-1]``.
+    Each source window has shape ``[dim, K-1]``. Its strides also support
+    overlapping sliding windows. The NPU pool stores the active window in
+    the last ``K-1`` rows of a ``[window + draft_tokens - 1, dim]`` slot.
 
     ``raw_indices`` lets the kernel read 1-D contiguous int32 / int64 indices
     without the int32 copies and the scratch-row ``arange``; it is verified on
@@ -739,6 +738,11 @@ def fused_conv_window_scatter_with_mask(
         raise ValueError(f"Unexpected ranks: {dst.ndim=} (want 4) {src.ndim=} (want 5)")
     if dst.shape[0] != src.shape[0]:
         raise ValueError(f"Layer dim mismatch: {dst.shape[0]=} vs {src.shape[0]=}")
+    if dst.device.type == "npu" and dst.shape[-1] == src.shape[-2]:
+        # Keep the rollback prefix intact. Both views retain the original
+        # slot strides, so the kernel can still write a flat contiguous entry.
+        dst = dst[:, :, -src.shape[-1] :, :]
+        src = src.transpose(-1, -2)
     if dst.shape[2:] != src.shape[3:]:
         raise ValueError(f"Window dims mismatch: {dst.shape[2:]=} vs {src.shape[3:]=}")
     if dst_indices_raw.ndim != 1 or step_indices_raw.ndim != 1:
