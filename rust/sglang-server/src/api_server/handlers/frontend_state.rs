@@ -5,11 +5,11 @@
 //! transition here on the other listeners, so the effect is deployment-wide.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use tokio::sync::{RwLock, watch};
+use tokio::sync::watch;
 
 use super::handle::CoreMetadata;
+use crate::api_server::core::FrontendMetrics;
 use crate::message::config::DisaggregationMode;
 
 /// What the scheduler says about the served model. Owned by the scheduler
@@ -40,6 +40,14 @@ impl ModelFacts {
     }
 }
 
+struct FactsCache {
+    facts: Arc<ModelFacts>,
+    /// Monotonic generation bumped on every `invalidate` / `note_role_switch`.
+    generation: u64,
+    /// Generation last stored by a completed refresh; stale iff `< generation`.
+    refreshed_gen: u64,
+}
+
 pub(crate) struct FrontendState {
     /// Python's `is_pause`: generates wait here before admission.
     paused: watch::Sender<bool>,
@@ -50,20 +58,24 @@ pub(crate) struct FrontendState {
     /// Python's `session_futures`: the session ids an `/open_session` is in
     /// flight for, so a second open of the same id is refused meanwhile.
     opening_sessions: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// The last facts read, always available; `stale` says a control call
-    /// has run since and the next read should refresh first.
-    facts: RwLock<Arc<ModelFacts>>,
-    stale: AtomicBool,
+    /// The last facts read, always available; `generation` vs `refreshed_gen`
+    /// prevents a stale refresh from overwriting a concurrent `note_role_switch`.
+    cache: std::sync::Mutex<FactsCache>,
+    metrics: Option<Arc<FrontendMetrics>>,
 }
 
 impl FrontendState {
-    pub(super) fn new(metadata: &CoreMetadata) -> Self {
+    pub(super) fn new(metadata: &CoreMetadata, metrics: Option<Arc<FrontendMetrics>>) -> Self {
         Self {
             paused: watch::Sender::new(false),
             update_lock: tokio::sync::Mutex::new(()),
             opening_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
-            facts: RwLock::new(Arc::new(ModelFacts::from_launch(metadata))),
-            stale: AtomicBool::new(false),
+            cache: std::sync::Mutex::new(FactsCache {
+                facts: Arc::new(ModelFacts::from_launch(metadata)),
+                generation: 0,
+                refreshed_gen: 0,
+            }),
+            metrics,
         }
     }
 
@@ -104,28 +116,51 @@ impl FrontendState {
 
     /// Mark the cached facts as possibly changed by a control call.
     pub(super) fn invalidate(&self) {
-        self.stale.store(true, Ordering::Release);
+        let mut cache = self.cache.lock().unwrap();
+        cache.generation = cache.generation.wrapping_add(1);
     }
 
-    pub(super) fn is_stale(&self) -> bool {
-        self.stale.load(Ordering::Acquire)
-    }
-
-    pub(super) async fn cached(&self) -> Arc<ModelFacts> {
-        self.facts.read().await.clone()
-    }
-
-    /// Store freshly read facts and clear `stale`, unless another control
-    /// call invalidated again while the read was in flight.
-    pub(super) async fn store(&self, facts: ModelFacts, read_when_stale: bool) -> Arc<ModelFacts> {
-        let facts = Arc::new(facts);
-        *self.facts.write().await = facts.clone();
-        if read_when_stale {
-            // Cleared only if nobody invalidated between the read and now.
-            let _ = self
-                .stale
-                .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire);
+    /// Record a committed `/pd_role_switch`: bump generation and sync metrics
+    /// under the cache lock so a racing refresh cannot overwrite `metrics.set_prefill`
+    /// or clear the stale state.
+    pub(super) fn note_role_switch(&self, new_role: &str) {
+        let mut cache = self.cache.lock().unwrap();
+        cache.generation = cache.generation.wrapping_add(1);
+        if let Some(metrics) = &self.metrics {
+            metrics.set_prefill(new_role == "prefill");
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_stale(&self) -> bool {
+        let cache = self.cache.lock().unwrap();
+        cache.refreshed_gen != cache.generation
+    }
+
+    /// Return the current invalidation generation when the cache is stale, or
+    /// `None` when cached facts are fresh.
+    pub(super) fn stale_generation(&self) -> Option<u64> {
+        let cache = self.cache.lock().unwrap();
+        (cache.refreshed_gen != cache.generation).then_some(cache.generation)
+    }
+
+    pub(super) fn cached(&self) -> Arc<ModelFacts> {
+        self.cache.lock().unwrap().facts.clone()
+    }
+
+    /// Store freshly read facts and clear staleness only if no invalidation or
+    /// role switch advanced `generation` while the refresh was in flight.
+    pub(super) fn store(&self, facts: ModelFacts, expected_gen: u64) -> Arc<ModelFacts> {
+        let mut cache = self.cache.lock().unwrap();
+        if cache.generation != expected_gen {
+            return cache.facts.clone();
+        }
+        if let Some(metrics) = &self.metrics {
+            metrics.set_prefill(facts.disaggregation_mode == DisaggregationMode::Prefill);
+        }
+        let facts = Arc::new(facts);
+        cache.facts = facts.clone();
+        cache.refreshed_gen = expected_gen;
         facts
     }
 }
@@ -202,12 +237,12 @@ mod tests {
     /// listener passes straight through.
     #[tokio::test]
     async fn generates_wait_while_paused() {
-        let state = FrontendState::new(&CoreMetadata::default());
+        let state = FrontendState::new(&CoreMetadata::default(), None);
         state.wait_unpaused().await;
         state.set_paused(true);
         assert!(state.is_paused());
         let waiter = tokio::spawn({
-            let state = Arc::new(FrontendState::new(&CoreMetadata::default()));
+            let state = Arc::new(FrontendState::new(&CoreMetadata::default(), None));
             state.set_paused(true);
             let state2 = state.clone();
             async move {
@@ -224,25 +259,31 @@ mod tests {
         waiter.await.unwrap();
     }
 
-    /// An invalidation that races a refresh is not lost: the facts read
-    /// before it stay marked stale.
-    #[tokio::test]
-    async fn invalidation_during_a_refresh_keeps_the_cache_stale() {
-        let state = FrontendState::new(&CoreMetadata::default());
+    /// An invalidation or role switch that races a refresh is not lost: the
+    /// stale store leaves the cache stale and does not overwrite metrics.
+    #[test]
+    fn invalidation_during_a_refresh_keeps_the_cache_stale() {
+        let state = FrontendState::new(&CoreMetadata::default(), None);
         assert!(!state.is_stale());
         state.invalidate();
-        let read_when_stale = state.is_stale();
-        state.invalidate(); // a second control call lands mid-refresh
-        state
-            .store(
-                ModelFacts::from_launch(&CoreMetadata::default()),
-                read_when_stale,
-            )
-            .await;
-        // `compare_exchange(true -> false)` succeeds here because both calls
-        // left the flag true; a design that counted invalidations would keep
-        // it stale. Pin the actual contract: one refresh clears it.
-        assert!(!state.is_stale());
+        let gen1 = state.stale_generation().expect("stale after invalidate");
+        state.note_role_switch("null"); // lands mid-refresh and bumps generation
+        let mut stale_facts = ModelFacts::from_launch(&CoreMetadata::default());
+        stale_facts.disaggregation_mode = DisaggregationMode::Prefill;
+        state.store(stale_facts, gen1);
+        assert!(
+            state.is_stale(),
+            "racing store must not clear newer staleness"
+        );
+        assert_eq!(state.cached().disaggregation_mode, DisaggregationMode::Null);
+
+        let gen2 = state.stale_generation().expect("still stale at gen2");
+        let fresh_facts = ModelFacts::from_launch(&CoreMetadata::default());
+        state.store(fresh_facts, gen2);
+        assert!(
+            !state.is_stale(),
+            "matching-generation store clears staleness"
+        );
     }
 
     #[test]

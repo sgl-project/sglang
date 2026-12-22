@@ -3640,6 +3640,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         wait_event=None,
         indices_event=None,
         trace_ctx=None,
+        speculative_zero_prefix: bool = False,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         assert not is_last_chunk or (is_last_chunk and aux_index is not None)
@@ -3658,6 +3659,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             num_kv_tokens=num_kv_tokens,
             wait_event=wait_event,
             indices_event=indices_event,
+            speculative_zero_prefix=speculative_zero_prefix,
         )
         if self._hold_until_transfer_info(kv_chunk):
             return None

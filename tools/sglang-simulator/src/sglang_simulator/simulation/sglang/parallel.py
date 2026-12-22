@@ -184,7 +184,7 @@ def _simulation_parallel_args(server_args: "ServerArgs") -> "ServerArgs":
         cp_strategy=None,
         cp_kv_layout=None,
         enable_cp_tp_group_sharing=False,
-        enable_cp_decode_attn_tp=False,
+        cp_decode_attn_mode=None,
         enable_kv_cache_sharding=False,
         enable_dsa_cache_layer_split=False,
     )

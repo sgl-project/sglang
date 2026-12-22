@@ -32,7 +32,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.generate_session 
 from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
     get_realtime_model_adapter,
 )
-from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import ViduS3Checkpoint
+from sglang.multimodal_gen.runtime.loader.checkpoints.vidu_s3 import ViduS3Checkpoint
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3_media import (
     VIDU_REALTIME_CHUNK_BYTES,
     VIDU_REALTIME_PCM_CONDITION,
@@ -611,7 +611,7 @@ def test_virtual_tensor_parallel_slices(tmp_path, tp_size, tp_rank):
     rows keep their slice axis, BF16 rows concatenate along the input."""
     from safetensors.torch import save_file
 
-    from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import load_weights
+    from sglang.multimodal_gen.runtime.loader.checkpoints.vidu_s3 import load_weights
     from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import (
         GroupedW4A8Linear,
         W4A8Linear,

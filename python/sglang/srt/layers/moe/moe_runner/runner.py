@@ -178,9 +178,14 @@ class MoeRunner:
             runner_backend.is_flashinfer_trtllm()
             or runner_backend.is_flashinfer_trtllm_routed()
             or runner_backend.is_flashinfer_cutedsl()
-            or runner_backend.is_flashinfer_cutlass()
         ):
             self.runner_core = None  # Fused path only.
+        elif runner_backend.is_flashinfer_cutlass():
+            from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+                FlashInferCutlassRunnerCore,
+            )
+
+            self.runner_core = FlashInferCutlassRunnerCore(config)
         elif runner_backend.is_flashinfer_batch_invariant():
             if lora_enabled:
                 raise NotImplementedError(

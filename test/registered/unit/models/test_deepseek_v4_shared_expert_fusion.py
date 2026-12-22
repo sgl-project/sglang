@@ -68,10 +68,11 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
             num_nextn_predict_layers=1,
         )
 
-    def test_v41_vision_admits_cuda_megamoe_with_dp_attention(self):
+    def test_v41_vision_admits_megamoe_with_dp_attention(self):
         """A vision-capable checkpoint must initialize for text or image serving
-        with DP attention and prefill CP, using no A2A or CUDA MegaMoE.
-        PP and unsupported A2A paths must fail before constructing the tower.
+        with DP attention and prefill CP, using no A2A or MegaMoE: CUDA MegaMoE,
+        or aiter MegaMoEv2 on ROCm without CP (not MegaMoEGfx1250). PP and
+        unsupported A2A paths must fail before constructing the tower.
         """
         self._publish(enforce=False)
         config = DeepSeekV4Config(
@@ -93,15 +94,22 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
         backbone.start_layer = 0
         backbone.end_layer = 0
         cases = (
-            (MoeA2ABackend.MEGAMOE, True, 1, 1, True),
-            (MoeA2ABackend.NONE, True, 1, 1, True),
-            (MoeA2ABackend.MEGAMOE, False, 1, 1, False),
-            (MoeA2ABackend.DEEPEP, True, 1, 1, False),
-            (MoeA2ABackend.DEEPEP, True, 2, 1, False),
-            (MoeA2ABackend.MEGAMOE, True, 1, 2, False),
+            (MoeA2ABackend.MEGAMOE, "cuda", 1, 1, True),
+            (MoeA2ABackend.NONE, "cuda", 1, 1, True),
+            (MoeA2ABackend.MEGAMOE, "other", 1, 1, False),
+            (MoeA2ABackend.DEEPEP, "cuda", 1, 1, False),
+            (MoeA2ABackend.DEEPEP, "cuda", 2, 1, False),
+            (MoeA2ABackend.MEGAMOE, "cuda", 1, 2, False),
+            (MoeA2ABackend.MEGAMOE, "rocm", 1, 1, True),
+            (MoeA2ABackend.NONE, "rocm", 1, 1, True),
+            (MoeA2ABackend.MORI, "rocm", 1, 1, False),
+            (MoeA2ABackend.MEGAMOE, "rocm", 2, 1, False),
+            # MegaMoEGfx1250 does not route vision tokens.
+            (MoeA2ABackend.MEGAMOE, "rocm-gfx1250", 1, 1, False),
+            (MoeA2ABackend.NONE, "rocm-gfx1250", 1, 1, True),
         )
-        for backend, cuda, cp, pp, admitted in cases:
-            with self.subTest(backend=backend, cuda=cuda, cp=cp, pp=pp):
+        for backend, platform, cp, pp, admitted in cases:
+            with self.subTest(backend=backend, platform=platform, cp=cp, pp=pp):
                 with (
                     get_parallel().override(
                         tp_size=4,
@@ -116,7 +124,13 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
                     get_model().override(
                         shared_experts=SharedExpertsConfig(fusion_disabled=True)
                     ),
-                    patch.object(deepseek_v4, "_is_cuda", cuda),
+                    patch.object(deepseek_v4, "_is_cuda", platform == "cuda"),
+                    patch.object(deepseek_v4, "_is_hip", platform.startswith("rocm")),
+                    patch.object(
+                        deepseek_v4,
+                        "_is_gfx1250_supported",
+                        platform == "rocm-gfx1250",
+                    ),
                     patch.object(deepseek_v4, "ViT", return_value=nn.Identity()),
                     patch.object(deepseek_v4, "Aligner", return_value=nn.Identity()),
                     patch.object(deepseek_v4, "DeepseekV4Model", return_value=backbone),

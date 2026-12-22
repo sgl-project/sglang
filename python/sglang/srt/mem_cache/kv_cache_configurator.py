@@ -3956,10 +3956,6 @@ class KVCacheConfigurator:
 
         additional_ratio = 0
         if get_exec().mamba.enable_mamba_extra_buffer:
-            if not get_schedule().launches_before_result:
-                assert not get_exec().mamba.enable_mamba_extra_buffer_lazy, (
-                    "Lazy extra buffer requires overlap schedule (--disable-overlap-schedule is incompatible)"
-                )
             additional_ratio = get_mamba_tracking_slots(
                 extra_buffer=True,
                 overlap=get_schedule().launches_before_result,

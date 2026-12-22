@@ -62,6 +62,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
     ) -> None:
         self._decode_runner = cuda_graph_runner
         self._graphs: Dict[Any, Any] = {}
+        self._replayed_graph_keys: set[ShapeKey] = set()
         self._outputs: Dict[Any, Any] = {}
         self._pool = None
         self._device_module = cuda_graph_runner.device_module
@@ -471,6 +472,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             out = forward_fn()
 
         self._graphs[shape_key] = graph
+        self._replayed_graph_keys.discard(shape_key)
         self._outputs[shape_key] = out
 
     def _uses_npu_qsa_block_path(self) -> bool:
@@ -591,8 +593,10 @@ class NPUCudaGraphBackend(BaseGraphBackend):
     ) -> Any:
         """Rebind seq_lens on the recorded NPU graph, then replay.
 
-        NPUGraph.update must complete before replay can consume the updated
-        KV lengths. Used when the model is not deepseek-nsa.
+        The first replay waits for host updates to avoid a startup race.
+        Later replays overlap host updates with device execution, whose
+        captured external events guard consumption of the updated KV lengths.
+        Used when the model is not deepseek-nsa.
 
         Two calling conventions:
         1. (legacy) seq_lens + attr_name + attr_type:
@@ -613,8 +617,14 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         update_future = self._update_executor.submit(
             graph.update, cpu_update_input=cpu_update_input
         )
-        graph.replay()
-        update_future.result()
+        if shape_key not in self._replayed_graph_keys:
+            # Finish the host update before the first replay of this graph.
+            update_future.result()
+            graph.replay()
+            self._replayed_graph_keys.add(shape_key)
+        else:
+            graph.replay()
+            update_future.result()
 
         fence = self._device_module.Event()
         fence.record()
@@ -627,6 +637,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             self._rebind_fence.synchronize()
             self._rebind_fence = None
         self._graphs.clear()
+        self._replayed_graph_keys.clear()
         self._outputs.clear()
         self._pool = None
         self._decode_runner = None

@@ -448,6 +448,11 @@ def _prefix_last_locs(
     return last_locs
 
 
+def reuses_block_kv(req: Req) -> bool:
+    """Only an incomplete denoising block can reuse the in-place prefix row."""
+    return bool(req.dllm_incomplete_ids) and req.kv.holds_kv
+
+
 def alloc_for_extend(
     batch: ScheduleBatch,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -467,10 +472,7 @@ def alloc_for_extend(
 
     reuse_kv = None
     if batch.is_dllm():
-        reuse_kv = [
-            in_place and bool(r.dllm_incomplete_ids)
-            for r, in_place in zip(batch.reqs, prefix_in_place)
-        ]
+        reuse_kv = [reuses_block_kv(req) for req in batch.reqs]
 
     # Create tensors for allocation
     pin_memory = is_pin_memory_available(batch.device)

@@ -143,7 +143,7 @@ def moe_align_block_size(
     sorted_token_ids: torch.Tensor,
     expert_ids: torch.Tensor,
     num_tokens_post_pad: torch.Tensor,
-    cumsum_buffer: torch.Tensor,
+    cumsum_buffer: torch.Tensor | None,
     pad_sorted_token_ids: bool = False,
     *,
     write_inactive_prefix_count: bool = False,
@@ -155,10 +155,12 @@ def moe_align_block_size(
 
     ``write_inactive_prefix_count`` requires an aligned int32[2] count output.
     ``pad_expert_ids`` fills unused expert-map capacity with -1.
+    ``cumsum_buffer`` may be ``None`` for single-CTA or small-batch shapes
+    (``topk_ids.numel() < 1024`` and ``num_experts <= 64``).
     IDs must be in ``[-1, num_experts - 2]`` unless
     ``map_invalid_experts_to_sentinel`` maps other signed IDs into bucket zero.
     ``try_single_cta=False`` skips the single-CTA check when the caller has already
-    ruled it out.
+    ruled it out or requires legacy small-batch alignment.
     """
     if try_single_cta and topk_ids.is_cuda and torch.version.hip is None:
         threads = select_single_cta_threads(

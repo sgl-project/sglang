@@ -15,6 +15,7 @@ from sglang.srt.mem_cache.common import (
     backup_kv_cache,
     discard_kv_cache_backup,
     evict_from_tree_cache,
+    holds_kv_resources,
     release_kv_cache,
 )
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -115,7 +116,7 @@ class RequestRetirer:
         # HiSparse clears its mapping of the row before the row is freed.
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
-        if req.kv.holds_kv or req.kv.holds_mamba:
+        if holds_kv_resources(req):
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
 
     def retract(self, req: Req, *, evict_for_req_count: int, offload_kv: bool) -> bool:
@@ -194,7 +195,7 @@ class RequestRetirer:
 
     def _release_for_retraction(self, req: Req, *, evict_for_req_count: int) -> None:
         # TODO (csy): for preempted requests, we may want to insert into the tree
-        if req.kv.holds_kv or req.kv.holds_mamba:
+        if holds_kv_resources(req):
             release_kv_cache(req, self.tree_cache, checkpoint=False)
         # NOTE(lsyin): we should use the newly evictable memory instantly.
         num_tokens = evict_for_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()

@@ -28,7 +28,7 @@ from sglang.kernels.ops.diffusion import (
 )
 from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
-from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import (
+from sglang.multimodal_gen.runtime.loader.checkpoints.vidu_s3 import (
     load_weights,
     resolve_checkpoint,
 )

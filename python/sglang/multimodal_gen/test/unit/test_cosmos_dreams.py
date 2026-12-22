@@ -1463,7 +1463,7 @@ class TestCosmosDreamsUnifiedContract(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             _write_unified_export(root)
             with mock.patch(
-                "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils."
+                "sglang.multimodal_gen.runtime.loader.weights.hub."
                 "prepare_diffusers_component_path_for_loading",
                 side_effect=fake_component_path,
             ):

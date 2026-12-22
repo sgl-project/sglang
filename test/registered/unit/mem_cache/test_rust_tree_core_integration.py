@@ -2020,6 +2020,7 @@ def test_hybrid_backup_pool_pressure_preserves_host_victim(backend):
         pool = Mock(can_use_write_back_jit=False)
         pool.alloc.side_effect = lambda count, ct=ct: allocate(count, ct)
         pool.free.side_effect = lambda indices, ct=ct: release(indices, ct)
+        pool.available_size.side_effect = lambda ct=ct: len(free_slots[ct])
         entries.append(
             PoolEntry(
                 name=name,
