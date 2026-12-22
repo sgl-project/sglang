@@ -34,6 +34,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
+from sglang.kernels.ops.elementwise.clamp_max_bound import clamp_max_bound
 from sglang.srt.configs.nemotron_shortcut import (
     GDP_LAYER_TYPES,
     MOE_LAYER_TYPES,
@@ -388,7 +389,7 @@ class NemotronShortcutGDPMixer(nn.Module):
             upper = _decay_input_upper(
                 g_clamp_value=self.g_clamp_value, A_log=self.A_log, dt_bias=self.dt_bias
             )
-        return torch.minimum(a.float(), upper).to(a.dtype)
+        return clamp_max_bound(a, upper)
 
 
 def _decay_input_upper(
