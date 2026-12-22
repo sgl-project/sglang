@@ -75,11 +75,15 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 )
 from sglang.srt.runtime_context import (
     get_buffer,
+    get_exec,
     get_parallel,
     get_schedule,
     get_spec,
 )
-from sglang.srt.speculative.dflash_utils import mla_draft_compact_window_narrows
+from sglang.srt.speculative.dflash_utils import (
+    mla_draft_compact_window_narrows,
+    supports_dflash_compact_window_narrowing,
+)
 from sglang.srt.utils import is_flashinfer_available, is_float4_e2m1fn_x2
 
 if is_flashinfer_available():
@@ -332,7 +336,9 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             and mla_draft_compact_window_narrows(
                 dcp_size=parallel.dcp_size if parallel.dcp_enabled else 1,
                 page_size=self.page_size,
-                megakernel=self._megakernel,
+                megakernel=supports_dflash_compact_window_narrowing(
+                    get_exec().kernel.megakernel_route
+                ),
             )
             else None
         )

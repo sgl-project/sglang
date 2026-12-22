@@ -570,6 +570,11 @@ def validate_dflash_mla_draft_config(draft_hf_config: Any) -> None:
         )
 
 
+def supports_dflash_compact_window_narrowing(megakernel_route: Optional[str]) -> bool:
+    """Whether the selected route can narrow the MLA draft's sliding window."""
+    return megakernel_route in ("nvidia", "msa")
+
+
 def mla_draft_compact_window_narrows(
     *, dcp_size: int, page_size: int, megakernel: bool
 ) -> bool:

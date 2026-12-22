@@ -14,6 +14,7 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     find_target_registration,
 )
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
+from sglang.srt.arg_groups.overrides import declare_resolution
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -32,13 +33,29 @@ def get_oot_megakernel_selection(server_args: ServerArgs) -> MegakernelSelection
     return getattr(server_args, "_oot_megakernel_selection", None)
 
 
-def select_oot_megakernel(server_args: ServerArgs) -> None:
-    """Resolve the exact registration from metadata before other settings use it."""
+def select_megakernel_route(server_args: ServerArgs) -> None:
+    """Resolve who handles the opt-in before speculative arguments are resolved."""
     from sglang.srt.platforms import current_platform
 
     cfg = resolving_view(server_args)
-    if not cfg.enable_megakernel or not current_platform.is_out_of_tree():
+    if not cfg.enable_megakernel:
         return
+    if not current_platform.is_out_of_tree():
+        from sglang.srt.kernel_plugins.amd.binding import msa_serves
+
+        architectures = model_config_of(server_args).hf_config.architectures
+        # Conflicting flags still go through NVIDIA validation for its combined error.
+        route = (
+            "msa"
+            if not (cfg.enable_amd_monokernel or cfg.enable_xpu_monokernel)
+            and msa_serves(architectures)
+            else "nvidia"
+        )
+        declare_resolution(
+            server_args, "select_megakernel_route", megakernel_route=route
+        )
+        return
+
     if not current_platform.capabilities.supports_megakernel:
         raise ValueError(
             f"--enable-megakernel is unsupported on {current_platform.device_name}"
@@ -67,6 +84,7 @@ def select_oot_megakernel(server_args: ServerArgs) -> None:
     server_args._oot_megakernel_selection = MegakernelSelection(
         architecture, target, path, MEGAKERNEL_API_VERSION
     )
+    declare_resolution(server_args, "select_megakernel_route", megakernel_route="oot")
 
 
 def load_selected_oot_megakernel(server_args: ServerArgs) -> MegakernelSpec | None:

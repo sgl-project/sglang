@@ -280,6 +280,10 @@ class ExecKernel(msgspec.Struct):
         bool,
         "Enable the megakernel provider for the model and platform. NVIDIA uses sgl-nvidia-mega or the MSA plugin for MiniMax-M3.1. Out-of-tree platforms require a provider registered for the model architecture and device target. Unsupported configurations fail at startup. Experimental feature.",
     ] = False
+    megakernel_route: A[
+        Optional[Literal["nvidia", "msa", "oot"]],
+        Arg(help="Resolved megakernel execution route.", no_cli=True, resolvable=True),
+    ] = None
     enable_amd_monokernel: A[
         bool,
         "Enable the AMD monokernels from the sgl-amd-mono package. Supported decode and verify steps use persistent kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",

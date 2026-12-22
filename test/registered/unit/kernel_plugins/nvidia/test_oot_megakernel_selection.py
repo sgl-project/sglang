@@ -88,8 +88,8 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         registry.register(architecture=ARCH, target=TARGET, path=path)
 
     def select(self, *, enabled=True, **options):
-        args = server_args(enable_megakernel=enabled, **options)
-        megakernel.select_oot_megakernel(args)
+        args = server_args(enable_megakernel=enabled, megakernel_route=None, **options)
+        megakernel.select_megakernel_route(args)
         return args
 
     def test_explicit_selection_records_a_lazy_picklable_identity(self):
@@ -136,6 +136,7 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         args = self.select()
         cfg = resolving_view(args)
         self.assertTrue(cfg.enable_megakernel)
+        self.assertEqual(cfg.megakernel_route, "oot")
         binding.handle_nvidia_megakernel(args)
         self.assertIsNone(selected_monokernel(cfg))
 
@@ -145,12 +146,20 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported on fake"):
             self.select()
 
-    def test_in_tree_selection_leaves_the_flag_for_nvidia_or_msa(self):
+    def test_in_tree_selection_routes_to_nvidia_or_msa(self):
         self.platform._enum = PlatformEnum.CUDA
         self.register_provider()
-        args = self.select()
-        self.assertIsNone(megakernel.get_oot_megakernel_selection(args))
-        self.assertTrue(resolving_view(args).enable_megakernel)
+        for msa_registered, expected_route in ((False, "nvidia"), (True, "msa")):
+            with (
+                self.subTest(route=expected_route),
+                patch(
+                    "sglang.srt.kernel_plugins.amd.binding.msa_serves",
+                    return_value=msa_registered,
+                ),
+            ):
+                args = self.select()
+                self.assertIsNone(megakernel.get_oot_megakernel_selection(args))
+                self.assertEqual(resolving_view(args).megakernel_route, expected_route)
 
     def test_invalid_match_refuses_with_the_registry_reason(self):
         self.register_provider("provider_does_not_exist:SPEC")

@@ -54,13 +54,11 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
 )
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.amd.binding import msa_serves
 from sglang.srt.kernel_plugins.nvidia.eagle_binding import EagleBinding
 from sglang.srt.kernel_plugins.nvidia.settings import (
     ENTRY_POINT,
     FLAG,
     FLAG_SETS_ENV,
-    nvidia_megakernel_requested,
 )
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
@@ -1285,11 +1283,8 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
     listing every reason. The model processes, started after it, inherit what it sets
     for the spec (FLAG_SETS_ENV)."""
     cfg = resolving_view(server_args)
-    if not nvidia_megakernel_requested(cfg):
+    if cfg.megakernel_route != "nvidia":
         return
-    archs = model_config_of(server_args).hf_config.architectures
-    if msa_serves(archs) and not cfg.enable_amd_monokernel:
-        return  # handle_monokernel checks the MSA plugin's spec
     env_set = []
     reasons = plugin_reasons()
     if not reasons:
@@ -1328,11 +1323,9 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
 def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
     """Register the served spec's hooks on SGLang's code and apply them; runs in each
     model process before its workers and model are built, and only with the flag."""
-    if not megakernel_enabled():
+    if resolving_view(server_args).megakernel_route != "nvidia":
         return
     archs = model_config_of(server_args).hf_config.architectures
-    if msa_serves(archs):
-        return
     spec, _ = find_spec(architectures=archs, isa=_device_target_before_cuda(gpu_id))
     if spec is None or spec.register_hooks is None:
         return
@@ -1394,7 +1387,7 @@ def megakernel_enabled() -> bool:
     # the model loader also runs without a server's config (tools, unit tests)
     if not get_context().is_config_namespace_published("exec"):
         return False
-    return nvidia_megakernel_requested(get_exec().kernel)
+    return get_exec().kernel.megakernel_route in ("nvidia", "msa")
 
 
 def _kimi_build_widths(
@@ -1448,7 +1441,7 @@ def install_megakernel(
     launch_provider: tuple[str, str, int] | None = None,
 ) -> None:
     """Build the model's spec and install its forward; runs before KV cache sizing."""
-    if not megakernel_enabled() or msa_serves(hf_config.architectures):
+    if not megakernel_enabled() or get_exec().kernel.megakernel_route != "nvidia":
         return
     spec = _find_spec_on_every_rank(
         hf_config=hf_config, is_draft=is_draft, launch_provider=launch_provider

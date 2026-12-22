@@ -72,9 +72,9 @@ loading a provider.
 
 Pass `--enable-megakernel` to select an exact match and validate it against the
 resolved launch settings. Without the flag, SGLang uses the ordinary model
-path. An explicit request fails at startup if there is no exact match. The
-launcher records the selection so a model worker can verify it against the
-registrations loaded at startup.
+path. The launcher records which route handles the request before resolving
+speculative decoding. An out-of-tree request must have an exact match, and
+model workers verify that selection against the registrations loaded at startup.
 Installation in an out-of-tree model worker requires the platform execution
 lifecycle.
 

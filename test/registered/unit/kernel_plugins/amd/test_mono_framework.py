@@ -585,13 +585,16 @@ class TestMonokernelFramework(CustomTestCase):
             ],
         )
 
-    def test_the_nvidia_megakernel_flag_selects_the_msa_backend(self):
-        for field, backend in (
-            ("enable_amd_monokernel", BACKEND),
-            ("enable_megakernel", binding.MSA_BACKEND),
+    def test_resolved_monokernel_route_selects_the_backend(self):
+        for fields, backend in (
+            ({"enable_amd_monokernel": True}, BACKEND),
+            (
+                {"enable_megakernel": True, "megakernel_route": "msa"},
+                binding.MSA_BACKEND,
+            ),
         ):
-            with self.subTest(field=field):
-                publish(ServerArgs(model_path="dummy", **{field: True}), role="test")
+            with self.subTest(fields=fields):
+                publish(ServerArgs(model_path="dummy", **fields), role="test")
                 self.assertEqual(binding._backend(), backend)
                 reset_context()
         with patch.dict(
