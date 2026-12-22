@@ -1807,6 +1807,7 @@ class TestPrefillAdder(CustomTestCase):
         cache = self.mock_tree_cache
         cache.page_size = cache.logical_page_size = adder.memory_budget.page_size
         cache.supports_mamba.return_value = False
+        cache.path_token_lens.side_effect = lambda nodes: [()] * len(nodes)
         cache.session_windows_cover.return_value = True
         if not isinstance(cache.session, StreamingSession):
             cache.session = StreamingSession(cache)
@@ -1817,7 +1818,7 @@ class TestPrefillAdder(CustomTestCase):
         rid = str(len(session.slots))
         req = self.create_shared_req(rid, max_new_tokens=decode)
         req.sampling_params.ignore_eos = exact
-        req.full_untruncated_fill_ids = list(range(end))
+        req.origin_input_ids = req.full_untruncated_fill_ids = list(range(end))
         req.session = SimpleNamespace(streaming=True, session_id=rid)
         req.to_finish = None
         req.shares_history = False
@@ -1948,6 +1949,41 @@ class TestPrefillAdder(CustomTestCase):
                     self._resume_row(adder, 256, 382, decode=2, exact=exact)
                 )
                 self.assertEqual(adder.memory_budget.total_offset, 640)
+
+    def test_exact_parked_decode_is_not_clipped_or_released_by_projection(self):
+        self.mock_tree_cache.logical_page_size = 128
+        self.mock_token_allocator.available_size.return_value = 9216
+        adder = self.create_adder(page_size=128)
+        first = self._resume_row(adder, 256, 384, decode=6144, exact=True)
+        self.assertIsNotNone(first)
+        self.assertEqual(adder.memory_budget.total_offset, 6272)
+        self.assertIsNone(self._resume_row(adder, 256, 384, decode=6144, exact=True))
+        ordinary = self.create_shared_req("ordinary", max_new_tokens=6144)
+        ordinary.sampling_params.ignore_eos = True
+        ordinary.origin_input_ids = ordinary.full_untruncated_fill_ids = list(
+            range(128)
+        )
+        self.assertFalse(
+            adder.add_one_req(
+                ordinary, has_chunked_req=False, truncation_align_size=None
+            ).admitted
+        )
+
+        first.kv.kv_allocated_len = 384
+        self.mock_token_allocator.available_size.return_value = 9216 - 128
+        next_pass = self.create_adder(self.create_running_batch([first]), page_size=128)
+        self.assertIsNone(
+            self._resume_row(next_pass, 256, 384, decode=6144, exact=True)
+        )
+        self.mock_token_allocator.available_size.return_value = 12800
+        next_pass._decode_headroom = 1.1
+        self.assertIsNone(
+            self._resume_row(next_pass, 256, 384, decode=6144, exact=True)
+        )
+        next_pass._decode_headroom = 1.0
+        self.assertIsNotNone(
+            self._resume_row(next_pass, 256, 384, decode=6144, exact=True)
+        )
 
     def test_private_ring_needs_no_second_request_row(self):
         adder, _ = self._build_hicache_restore_admission(available_swa=0, ring=True)

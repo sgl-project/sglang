@@ -256,14 +256,31 @@ class PrefillBudget:
     prices_by_demand = False
     # Whether `check_prefill` takes a `DecodeProjection` for a request that
     # decodes an exact length; without one, every decode is charged at once.
-    _projects_decodes = True
+    projects_decodes = True
 
-    @property
-    def projects_decodes(self) -> bool:
-        # Token projections release a request's private rows when it finishes.
-        # A session parks those pages instead. Charge its whole page growth
-        # and keep that reservation for later candidates in the same pass.
-        return self._projects_decodes and self._row_prefix is None
+    @staticmethod
+    def retains_rows(req) -> bool:
+        """A streaming turn parks its rows when generation finishes."""
+        return req.session is not None and req.session.streaming
+
+    def retained_decode_growth(self, req, tokens: int, *, running: bool) -> int:
+        """Physical growth of a row that cannot fund another projected finish."""
+        if running:
+            end = len(req.origin_input_ids) + len(req.output_ids)
+            held = req.kv.kv_allocated_len
+        else:
+            end = held = len(req.full_untruncated_fill_ids)
+        return max(
+            0, self.ceil_paged_tokens(end + tokens) - self.ceil_paged_tokens(held)
+        )
+
+    def _projected_input(self, projection: DecodeProjection) -> int:
+        if self.replacement is None:
+            return projection.paged_input
+        req = self.replacement.req
+        return self._prompt_charge(
+            len(req.full_untruncated_fill_ids) - req.prefix_len, projection.paged_input
+        )
 
     def __init__(self, allocator, tree_cache, *, num_mixed_decode_tokens: int = 0):
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -522,6 +539,12 @@ class PrefillBudget:
         once, or, with ``decode_projection``, finishing one after another."""
         pages = self._row_pages(growth)
         if pages is not None:
+            if decode_projection is not None:
+                return (
+                    self._projected_input(decode_projection)
+                    + decode_projection.peak_tokens()
+                    <= self.remaining_current
+                )
             extra = total_tokens - growth - self.page_size
             return pages + extra + state_slots * self.state_slot_cost <= min(
                 self.remaining_current, self.remaining_total
@@ -620,7 +643,6 @@ class PrefillBudget:
             raw_extend_input_len = extend_input_len
         pages = self._row_pages(raw_extend_input_len)
         if pages is not None:
-            self._projects_decodes = False
             total = (
                 raw_extend_input_len
                 + max_new_tokens
@@ -675,7 +697,7 @@ class SWAPrefillBudget(PrefillBudget):
         self.all_swa = all_swa
         # The projection prices a pool that holds the whole prompt: the FULL
         # pool here, but a pure-SWA pool's total is its window.
-        self._projects_decodes = not all_swa
+        self.projects_decodes = not all_swa
         self.req_ring = is_swa_req_ring(self.allocator)
 
     def _can_write_tokens(self, need: int) -> bool:
@@ -1022,7 +1044,7 @@ class ChainPrefillBudget(PrefillBudget):
         self.has_state_slots = allocator.mamba_allocator is not None
         self.pending_state_slots = 0
         # Shared prefixes and window pools are not projected yet.
-        self._projects_decodes = (
+        self.projects_decodes = (
             not tree_cache.supports_prefix_sharing() and not allocator.has_window_pool
         )
         # Rows the admitted requests bind, each a unit of every request sub-pool.
@@ -1453,7 +1475,7 @@ class ChainPrefillBudget(PrefillBudget):
             credited_window_tokens=credited_window_tokens,
         )
         return self._fits(
-            decode_projection.paged_input + decode_projection.peak_tokens(),
+            self._projected_input(decode_projection) + decode_projection.peak_tokens(),
             request.window_tokens,
             request.state_slots,
             request.request_rows,
@@ -1772,8 +1794,6 @@ class ChainPrefillBudget(PrefillBudget):
         # page the tree never locks. `extra_tokens` keeps the page-ceiled charge.
         prompt_tokens = raw_extend_input_len + unfinished_input_len
         placed = self._row_prefix is not None
-        if placed:
-            self._projects_decodes = False
         committed = self.request_demand(
             prompt_tokens,
             max_new_tokens + deferred_max_new_tokens,

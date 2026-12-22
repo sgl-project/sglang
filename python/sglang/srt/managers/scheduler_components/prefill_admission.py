@@ -342,7 +342,18 @@ class PrefillAdder:
 
         return AddReqResult.OTHER
 
+    def _retains_exact_decode(self, req: Req) -> bool:
+        return (
+            self.memory_budget.projects_decodes
+            and self._exact_length(req)
+            and self.memory_budget.retains_rows(req)
+        )
+
     def _get_running_request_total_token_offset(self, req: Req) -> int:
+        if self._retains_exact_decode(req):
+            return self.memory_budget.retained_decode_growth(
+                req, max(0, self._tokens_left(req)), running=True
+            )
         # Fixed-length requests cannot benefit from the early-EOS estimate.
         ratio = 1.0 if req.sampling_params.ignore_eos else self.new_token_ratio
         return beam_decode_budget(
@@ -356,11 +367,13 @@ class PrefillAdder:
 
     def _admitted_decode_tokens(self, req: Req) -> int:
         """The decode the total budget charges a request admitted whole, or a
-        chunked one once its rest is committed: clipped, or a beam group's
-        slots."""
-        return beam_decode_budget(
-            req, min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
-        )
+        chunked one once its rest is committed, including beam expansion."""
+        return beam_decode_budget(req, self._decode_limit(req))
+
+    def _decode_limit(self, req: Req) -> int:
+        if self._retains_exact_decode(req):
+            return max(0, self._tokens_left(req))
+        return min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
 
     def _admit(self, req: Req) -> None:
         self.can_run_list.append(req)
@@ -376,9 +389,10 @@ class PrefillAdder:
 
     def _remaining_decode_tokens(self, req: Req) -> int:
         """Tokens a request may still decode, for capacity checks.
-        Remaining, then clipped: clip-then-subtract would zero out a request
-        that has already generated >= CLIP tokens but still has a long decode
-        ahead, under-reserving its remaining decode."""
+        Keep the whole remaining exact decode if its pages stay parked.
+        For estimates, clip after subtracting tokens already generated."""
+        if self._retains_exact_decode(req):
+            return max(0, self._tokens_left(req))
         return beam_decode_budget(
             req,
             min(
@@ -838,8 +852,8 @@ class PrefillAdder:
             requests=self._decoding_requests([*running, *admitted]),
             paged_input=self._paged_input(req),
             reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
-            upfront_tokens=self._estimated_tokens(running, running=True)
-            + self._estimated_tokens(admitted, running=False),
+            upfront_tokens=self._upfront_tokens(running, running=True)
+            + self._upfront_tokens(admitted, running=False),
             headroom=self._decode_headroom,
         )
 
@@ -848,12 +862,12 @@ class PrefillAdder:
             running = self._running_reqs()
             self._running_decode_tokens = self._exact_tokens(
                 running
-            ) + self._estimated_tokens(running, running=True)
+            ) + self._upfront_tokens(running, running=True)
         admitted = [*self.counted_reqs, req]
         return DecodeProjection.at_once(
             self._running_decode_tokens
             + self._exact_tokens(admitted)
-            + self._estimated_tokens(admitted, running=False),
+            + self._upfront_tokens(admitted, running=False),
             paged_input=self._paged_input(req),
             reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
             headroom=self._decode_headroom,
@@ -906,21 +920,29 @@ class PrefillAdder:
     def _exact_tokens(self, reqs: List[Req]) -> float:
         """What the exact-length ``reqs`` decode to their ends, with the
         reserve of each."""
-        tokens_left = (self._tokens_left(r) for r in reqs if self._exact_length(r))
+        tokens_left = (self._tokens_left(r) for r in reqs if self._projects_finish(r))
         return sum(t + IGNORE_EOS_RESERVE_TOKENS for t in tokens_left if t > 0)
 
-    def _estimated_tokens(self, reqs: List[Req], *, running: bool) -> float:
-        """What the other ``reqs`` may decode, as the total budget charges
-        them: a running request at the decode ratio, an admitted one whole."""
-        return sum(
-            (
-                self._get_running_request_total_token_offset(r)
-                if running
-                else self._admitted_decode_tokens(r)
-            )
-            for r in reqs
-            if not self._exact_length(r)
-        )
+    def _projects_finish(self, req: Req) -> bool:
+        return self._exact_length(req) and not self.memory_budget.retains_rows(req)
+
+    def _upfront_tokens(self, reqs: List[Req], *, running: bool) -> float:
+        """Charge retained rows through their last page, even for exact decodes.
+        Only requests that give their rows back can fund a later finish."""
+        total = 0
+        for req in reqs:
+            if self._projects_finish(req):
+                continue
+            if running:
+                total += self._get_running_request_total_token_offset(req)
+            else:
+                tokens = self._admitted_decode_tokens(req)
+                if self.memory_budget.retains_rows(req):
+                    tokens = self.memory_budget.retained_decode_growth(
+                        req, tokens, running=False
+                    )
+                total += tokens
+        return total
 
     def _decoding_requests(self, reqs: List[Req]) -> List[DecodingRequest]:
         """Only input prefixes are shared: the tree prefix is the lock's path;
@@ -942,7 +964,9 @@ class PrefillAdder:
             )
             requests.append(
                 DecodingRequest(
-                    tokens_left=(self._tokens_left(r) if self._exact_length(r) else 0),
+                    tokens_left=(
+                        self._tokens_left(r) if self._projects_finish(r) else 0
+                    ),
                     private_tokens=len(r.origin_input_ids)
                     + len(r.output_ids)
                     - tree_tokens,
@@ -1118,9 +1142,7 @@ class PrefillAdder:
                     )
                     max_new_tokens = admission.max_new_tokens
                     if admission.is_chunked and not is_chunked:
-                        max_new_tokens = min(
-                            req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS
-                        )
+                        max_new_tokens = self._decode_limit(req)
                     admission = _PrefillAdmission(
                         prefix_len,
                         extend_len,
@@ -1260,7 +1282,7 @@ class PrefillAdder:
             return AddReqResult.OTHER
 
         is_chunked = False
-        max_new_tokens = min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+        max_new_tokens = self._decode_limit(req)
         tile_tokens = input_tokens
         if block is not None:
             assert truncation_align_size is None, (
