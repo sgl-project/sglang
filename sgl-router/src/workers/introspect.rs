@@ -160,6 +160,14 @@ impl WorkerIntrospector {
             Self::fetch_with_retry::<serde_json::Value>(&self.client, &server_info_url, worker_url),
             Self::fetch_with_retry::<ModelInfoBody>(&self.client, &model_info_url, worker_url),
         );
+        let model_mode = model_info
+            .as_ref()
+            .and_then(|info| info.disaggregation_mode.as_deref());
+        // A missing reply leaves an explicitly Plain worker on HTTP/1.1.
+        // A reply with invalid PD metadata must still go through the role gate.
+        let plain_fallback = parsed.is_none() && model_mode == Some("null");
+        let model_reports_non_plain = model_mode.is_some_and(|mode| mode != "null");
+
         // Parsed apart, so an engine that reports them oddly loses only OpenAI lowering.
         let openai = parsed
             .as_ref()
@@ -175,12 +183,6 @@ impl WorkerIntrospector {
         });
         let server_info_missing = parsed.is_none();
         let parsed: ServerInfoBody = parsed.unwrap_or_default();
-        let model_reports_pd = model_info.as_ref().is_some_and(|info| {
-            matches!(
-                info.disaggregation_mode.as_deref(),
-                Some("prefill" | "decode")
-            )
-        });
 
         // `/model_info` is the effective identity; `/server_info` is the launch
         // record, kept as the fallback for workers that predate the field
@@ -214,7 +216,10 @@ impl WorkerIntrospector {
         );
 
         let role_unresolved = disaggregation_role.is_none()
-            && (server_info_missing || parsed.disaggregation_mode.is_some() || model_reports_pd);
+            && !plain_fallback
+            && (server_info_missing
+                || parsed.disaggregation_mode.is_some()
+                || model_reports_non_plain);
 
         ServerInfo {
             served_model_name,

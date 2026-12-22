@@ -1704,11 +1704,9 @@ mod tests {
     /// A worker whose `/server_info` never answers joins its model pool on
     /// the HTTP/1.1 default.
     ///
-    /// `enable_http2` comes from `/server_info`, so a worker that cannot
-    /// serve it has no readable protocol. It still resolves a model name and
-    /// becomes routable, and `reconcile_unresolved_workers` keys on empty
-    /// `model_ids`, so it is never revisited — the worker forwards over
-    /// HTTP/1.1 for its lifetime. A throughput cost, never a correctness one.
+    /// `enable_http2` comes from `/server_info`, so the worker forwards over
+    /// HTTP/1.1 until the manager can read its protocol. The model name alone
+    /// is enough here because discovery has already classified the worker.
     ///
     /// The reconcile interval here is far longer than the timeout, so the
     /// result cannot be the repair loop arriving late either way.
@@ -1761,6 +1759,45 @@ mod tests {
 
         drop(tx);
         let _ = manager_handle.await;
+    }
+
+    #[tokio::test]
+    async fn static_worker_needs_explicit_plain_role_to_route_without_server_info() {
+        for role in [None, Some("unknown"), Some("null")] {
+            let mut model_info = json!({"served_model_name": "m"});
+            if let Some(role) = role {
+                model_info["disaggregation_mode"] = json!(role);
+            }
+            let (url, _shutdown) = spawn_worker_without_server_info(model_info).await;
+            let registry = Arc::new(WorkerRegistry::default());
+            let mut cfg = cfg_with_model_cb("m", 5, 60);
+            cfg.discovery = DiscoveryBackend::StaticUrls(StaticUrlsDiscoveryConfig {
+                urls: vec![url.clone()],
+            });
+            register_one(
+                WorkerSpec {
+                    id: WorkerId(url.clone()),
+                    url,
+                    ..Default::default()
+                },
+                registry.clone(),
+                Some(Arc::new(cfg)),
+                None,
+                fast_introspector(),
+            )
+            .await
+            .unwrap();
+
+            let workers = registry.workers_for(&ModelId("m".into()));
+            let expected =
+                (role == Some("null")).then_some((WorkerMode::Plain, WireProtocol::Http1));
+            assert_eq!(workers.len(), usize::from(expected.is_some()), "{role:?}");
+            assert_eq!(
+                workers.first().map(|w| (w.mode(), w.protocol())),
+                expected,
+                "{role:?}"
+            );
+        }
     }
 
     #[tokio::test]
