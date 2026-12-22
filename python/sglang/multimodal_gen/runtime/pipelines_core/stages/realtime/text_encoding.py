@@ -131,18 +131,22 @@ class RealtimeTextEncodingStage(TextEncodingStage):
         for field in _TEXT_CACHE_FIELDS:
             setattr(state, field, _copy_text_cache_field(field, getattr(batch, field)))
 
+    def _encode_realtime_text(self, batch: Req, server_args: ServerArgs) -> Req:
+        return super().forward(batch, server_args)
+
     @torch.no_grad()
     def forward(
         self,
         batch: Req,
         server_args: ServerArgs,
     ) -> Req:
+        if batch.session is None:
+            return super().forward(batch, server_args)
         if (
-            batch.session is None
-            or server_args.disable_conditioning_cache
+            server_args.disable_conditioning_cache
             or server_args.conditioning_cache_max_size_mb == 0
         ):
-            return super().forward(batch, server_args)
+            return self._encode_realtime_text(batch, server_args)
 
         state = batch.session.get_or_create_state(RealtimeTextState)
         assert isinstance(state, RealtimeTextState)
@@ -154,8 +158,7 @@ class RealtimeTextEncodingStage(TextEncodingStage):
 
         state.clear_text_cache()
 
-        # perform regular text encoding
-        batch = super().forward(batch, server_args)
+        batch = self._encode_realtime_text(batch, server_args)
 
         state.cache_key = cache_key
         self._store_outputs(batch, state)

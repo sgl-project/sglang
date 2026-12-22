@@ -13,6 +13,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineSta
 from sglang.multimodal_gen.runtime.pipelines_core.stages.realtime import (
     RealtimeImageVAEEncodingStage,
     RealtimeInputValidationStage,
+    RealtimeTextEncodingStage,
 )
 from sglang.multimodal_gen.runtime.realtime.states import (
     RealtimeCausalDiTState,
@@ -37,6 +38,35 @@ class IrisInputStage(RealtimeInputValidationStage):
         batch.condition_image = torch.from_numpy(np.array(image)).permute(2, 0, 1)[
             None, :, None
         ]
+
+
+class IrisTextEncodingStage(RealtimeTextEncodingStage):
+    def _encode_realtime_text(self, batch, server_args):
+        def encode_segment(text, length):
+            (embeds,), (mask,), _, _, (lengths,) = self.encode_text(
+                text,
+                server_args,
+                max_length=length,
+                padding="max_length",
+                return_attention_mask=True,
+                encoder_options={"separate_qkv": True},
+            )
+            # Wan postprocessing pads every encoder output back to 512.
+            return embeds[:, :length], mask[:, :length], lengths
+
+        # Iris encodes global and local captions independently. Keyboard-only
+        # controls have an empty local caption, whose EOS still conditions the DiT.
+        global_embeds, global_mask, global_lens = encode_segment(batch.prompt, 384)
+        local_embeds, local_mask, local_lens = encode_segment("", 128)
+        size = global_embeds.shape[0]
+        mask = torch.cat((global_mask, local_mask.expand(size, -1)), dim=1)
+        batch.prompt_embeds = [
+            torch.cat((global_embeds, local_embeds.expand(size, -1, -1)), dim=1)
+        ]
+        batch.prompt_attention_mask = [mask]
+        batch.prompt_embeds_mask = [mask.bool()]
+        batch.prompt_seq_lens = [[n + local_lens[0] for n in global_lens]]
+        return batch
 
 
 class IrisFirstFrameStage(RealtimeImageVAEEncodingStage):

@@ -6,12 +6,15 @@ import torch
 from fastapi import HTTPException
 from starlette.datastructures import FormData
 from torch.nn import functional as F
+from transformers import BatchEncoding
 
+from sglang.multimodal_gen.configs.models.encoders import BaseEncoderOutput
 from sglang.multimodal_gen.configs.pipeline_configs.abot_world_iris import (
     IrisPipelineConfig,
 )
 from sglang.multimodal_gen.configs.sample.abot_world_iris import IrisSamplingParams
 from sglang.multimodal_gen.registry import get_model_info
+from sglang.multimodal_gen.runtime.cache.conditioning import ConditioningCache
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     RealtimeEvent,
     RealtimeVideoGenerationsRequest,
@@ -42,6 +45,7 @@ from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.abot_world_iris import (
     IrisDenoisingStage,
+    IrisTextEncodingStage,
 )
 from sglang.multimodal_gen.runtime.realtime.session import RealtimeSession
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, set_global_server_args
@@ -175,6 +179,70 @@ def test_iris_realtime_controls(cuda_platform, iris_model_path, tmp_path):
         5,
     )
     assert sample() == ("snow", ["SL"], 5)
+
+
+@pytest.mark.parametrize("disable_cache", [False, True])
+def test_iris_realtime_text(cuda_platform, iris_model_path, monkeypatch, disable_cache):
+    """The empty local prompt contributes its own EOS even for short global prompts."""
+    args = ServerArgs.from_kwargs(
+        model_path=iris_model_path, disable_conditioning_cache=disable_cache
+    )
+    set_global_server_args(args)
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.text_encoding.get_local_torch_device",
+        lambda: torch.device("cpu"),
+    )
+
+    def tokenize(texts, max_length, **kwargs):
+        ids = torch.zeros(len(texts), max_length, dtype=torch.long)
+        for row, text in zip(ids, texts, strict=True):
+            n = min(len(text), max_length - 1)
+            row[:n] = 2
+            row[n] = 1  # EOS
+        return BatchEncoding({"input_ids": ids, "attention_mask": ids.ne(0).long()})
+
+    class Encoder(torch.nn.Module):
+        def forward(self, input_ids, attention_mask, separate_qkv=False, **kwargs):
+            # Make each reference projection distinguishable at its EOS.
+            if separate_qkv:
+                input_ids = input_ids.masked_fill(input_ids == 1, input_ids.shape[1])
+            return BaseEncoderOutput(
+                last_hidden_state=input_ids.unsqueeze(-1).float(),
+                attention_mask=attention_mask,
+            )
+
+    stage = IrisTextEncodingStage([Encoder().eval()], [tokenize])
+    session = RealtimeSession()
+
+    def encode(prompt, session, max_length=None):
+        batch = Req(
+            sampling_params=IrisSamplingParams(prompt=prompt),
+            session=session,
+            max_sequence_length=max_length,
+        )
+        return stage.forward(batch, args)
+
+    cache = ConditioningCache(65536)
+    with cache.scope(enabled=not disable_cache), cache.group_scope():
+        short = encode("day", session)
+        # Identical tokenizer inputs must not share different QKV projections.
+        offline = encode("day", None, max_length=384)
+        assert offline.prompt_embeds[0][0, 3, 0] == 1
+    assert short.prompt_embeds[0].shape == (1, 512, 1)
+    assert short.prompt_embeds[0][0, 3, 0] == 384
+    assert short.prompt_embeds[0][0, 384, 0] == 128
+    assert short.prompt_seq_lens == [[5]]
+    for mask in (short.prompt_attention_mask[0], short.prompt_embeds_mask[0]):
+        assert mask[0].nonzero().flatten().tolist() == [0, 1, 2, 3, 384]
+    if not disable_cache:
+        assert encode("day", session).prompt_embeds[0] is short.prompt_embeds[0]
+
+    long = "x" * 400
+    live = encode(long, session).prompt_embeds[0][0, :, 0]
+    assert live[382:386].tolist() == [2, 384, 128, 0]
+    offline = encode(long, None).prompt_embeds[0][0, :, 0]
+    assert offline[384] == 2
+    assert offline[400] == 1
 
 
 def test_iris_realtime_denoising(cuda_platform, iris_model_path):

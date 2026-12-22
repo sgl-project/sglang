@@ -33,9 +33,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.a
     IrisDenoisingStage,
     IrisFirstFrameStage,
     IrisInputStage,
-)
-from sglang.multimodal_gen.runtime.pipelines_core.stages.realtime import (
-    RealtimeTextEncodingStage,
+    IrisTextEncodingStage,
 )
 
 
@@ -122,7 +120,7 @@ class ABotWorldIrisPipeline(WanCausalDMDPipeline):
     def create_pipeline_stages(self, server_args):
         self.add_stage(IrisInputStage())
         self.add_stage(
-            RealtimeTextEncodingStage(
+            IrisTextEncodingStage(
                 text_encoders=[self.get_module("text_encoder")],
                 tokenizers=[self.get_module("tokenizer")],
             )
