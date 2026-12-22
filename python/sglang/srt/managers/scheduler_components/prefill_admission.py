@@ -197,12 +197,9 @@ class _Refused(msgspec.Struct, frozen=True):
 def preemptible(running_req: Req) -> bool:
     """Whether preempting the running ``running_req`` frees its row and lets
     it resume, which a victim of a request that outranks it needs."""
-    # NOTE: A request finishes in two phases:
-    #   1. In process_batch_result_decode, it is marked finished_reason
-    #      but stays in the running batch for one more step.
-    #   2. In update_running_batch (next step), it is removed from the batch.
-    # A phase-1 request is still listed here, but its KV is already
-    # freed: releasing it again would free it twice, so skip it.
+    # NOTE: A finished request (marked in process_batch_result_decode) stays in
+    # the running batch one more step, until update_running_batch removes it.
+    # Its KV is already freed: releasing it again would free it twice, so skip it.
     return (
         not running_req.finished()
         and running_req.beam_group is None
