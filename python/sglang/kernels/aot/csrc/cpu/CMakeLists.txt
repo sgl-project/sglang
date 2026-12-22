@@ -109,15 +109,6 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     list(REMOVE_ITEM SOURCES ${SGLANG_CPU_X86_ONLY_SOURCES})
 endif()
 
-if(NOT DEFINED ENV{SGLANG_CPU_FP8_CVT_FTZ})
-    set(ENV{SGLANG_CPU_FP8_CVT_FTZ} "1")
-endif()
-
-if("$ENV{SGLANG_CPU_FP8_CVT_FTZ}" STREQUAL "1")
-    message(STATUS "Enabling macro: SGLANG_CPU_FP8_CVT_FTZ")
-    add_compile_definitions(SGLANG_CPU_FP8_CVT_FTZ)
-endif()
-
 if(MY_ARCH_DIR STREQUAL "x86_64")
     add_compile_options(
         -O3
