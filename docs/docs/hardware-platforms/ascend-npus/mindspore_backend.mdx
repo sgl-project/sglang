@@ -1,3 +1,7 @@
+---
+title: MindSpore Backend
+---
+
 ## Introduction
 
 MindSpore is a high-performance AI framework optimized for Ascend NPUs. This doc guides users to run MindSpore models in SGLang.
