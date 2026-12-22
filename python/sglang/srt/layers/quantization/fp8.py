@@ -167,6 +167,12 @@ _is_gfx95_supported = is_gfx95_supported()
 
 if _is_hip:
     from sglang.srt.layers.quantization import fp8_hip
+if _is_xpu:
+    from sglang.srt.hardware_backend.xpu.quantization.fp8_w8a16 import (
+        apply_xpu_fp8_w8a16_linear,
+        prepare_xpu_fp8_w8a16_layer,
+        xpu_fp8_w8a16_enabled,
+    )
 # gfx942 (MI300) has no MX matmul HW; MXFP8 checkpoints are converted to
 # block-fp8 [128,128] at load and run through the native block-fp8 kernels.
 # SGLANG_FORCE_MXFP8_BLOCK_CONVERT=1 opts into that same block-fp8 path on
@@ -588,6 +594,10 @@ class Fp8LinearMethod(LinearMethodBase):
             force_marlin = envs.SGLANG_FORCE_FP8_MARLIN.get()
             auto_enable = can_auto_enable_marlin_fp8()
             self.use_marlin = force_marlin or auto_enable
+
+        # On XPU devices without an FP8 matrix engine, sgl-kernel-xpu runs the
+        # dense GEMM weight-only (W8A16), the XPU counterpart of Marlin.
+        self.use_xpu_w8a16 = _is_xpu and xpu_fp8_w8a16_enabled(self.quant_config)
 
         self.use_mxfp8 = getattr(self.quant_config, "use_mxfp8", False)
         self.block_quant = (
@@ -1508,6 +1518,10 @@ class Fp8LinearMethod(LinearMethodBase):
                 _amx_process_weight_after_loading(layer, ["weight"])
                 return
 
+        # _is_xpu first: other platforms (and tests that build the method with __new__) never read the XPU flag.
+        if _is_xpu and self.use_xpu_w8a16:
+            prepare_xpu_fp8_w8a16_layer(layer, self.block_quant)
+
         if self.use_marlin:
             if self.block_quant:
                 layer.weight_block_size = self.weight_block_size
@@ -1531,6 +1545,9 @@ class Fp8LinearMethod(LinearMethodBase):
                 size_k=layer.input_size_per_partition,
                 bias=bias,
             )
+
+        if _is_xpu and self.use_xpu_w8a16 and layer.xpu_fp8_w8a16:
+            return apply_xpu_fp8_w8a16_linear(layer, x, bias, self.block_quant)
 
         if _is_hip and self.block_fp8_as_mxfp8 and self.mxfp8_dense_backend.is_gfx95():
             return fp8_hip.apply_dense(self, layer, x, bias)
@@ -2357,6 +2374,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             from sglang.srt.layers.moe.mega_moe import MEGA_MOE_ONLINE_UPDATE_ERROR
 
             layer._derived_weight_cache_error = MEGA_MOE_ONLINE_UPDATE_ERROR
+        elif self.use_mxfp8 and get_moe_runner_backend().is_flashinfer_prims_ts():
+            from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts import (
+                PRIMS_TS_ONLINE_UPDATE_ERROR,
+            )
+
+            layer._derived_weight_cache_error = PRIMS_TS_ONLINE_UPDATE_ERROR
 
     def _tp_weight_block_sizes(
         self,
@@ -2981,7 +3004,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             return NotImplementedError(
                 "NVIDIA MXFP8 MoE does not support "
                 f"--moe-runner-backend {get_moe_runner_backend().value}; use "
-                "deep_gemm, cutlass, flashinfer_trtllm or flashinfer_trtllm_routed."
+                "deep_gemm, cutlass, flashinfer_trtllm, flashinfer_trtllm_routed "
+                "or flashinfer_prims_ts."
             )
 
         def _quantize_with_flashinfer_trtllm(weight: torch.Tensor):
@@ -3000,6 +3024,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             return qweight.view_as(weight), scale_u8
 
         from sglang.srt.layers.quantization.mxfp8_block_convert import _ue8m0_to_fp32
+
+        runner_backend = get_moe_runner_backend()
+        uses_trtllm_gen_layout = (
+            runner_backend.is_flashinfer_trtllm()
+            or runner_backend.is_flashinfer_trtllm_routed()
+            or runner_backend.is_flashinfer_prims_ts()
+        )
 
         def _quantize_canonical(weight: torch.Tensor):
             """MXFP8 with the canonical row-major per-32 UE8M0 scale kept as-is.
@@ -3089,12 +3120,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             elif get_moe_runner_backend().is_deep_gemm():
                 w13_q, w13_s = _quantize_for_deepgemm(layer.w13_weight.data)
                 w2_q, w2_s = _quantize_for_deepgemm(layer.w2_weight.data)
-            elif (
-                get_moe_runner_backend().is_flashinfer_trtllm()
-                or get_moe_runner_backend().is_flashinfer_trtllm_routed()
-                # The LoRA MoE runner packs the canonical scales itself.
-                or get_moe_runner_backend().is_lora()
-            ):
+            elif uses_trtllm_gen_layout or get_moe_runner_backend().is_lora():
                 # Match FlashInfer TRT-LLM MoE test contracts:
                 # 1) quantize in canonical (non-swizzled) scale layout, and
                 # 2) do row/layout shuffling in align_mxfp8_moe_weights_for_flashinfer_trtllm.
@@ -3108,8 +3134,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 or _is_xpu
                 or get_moe_a2a_backend().is_megamoe()
                 or get_moe_runner_backend().is_cutlass()
-                or get_moe_runner_backend().is_flashinfer_trtllm()
-                or get_moe_runner_backend().is_flashinfer_trtllm_routed()
+                or uses_trtllm_gen_layout
                 or get_moe_runner_backend().is_lora()
             ):
                 # Keep serialized per-32 UE8M0 scales. MegaMoE re-lays them out later.
@@ -3168,15 +3193,21 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         layer.w13_input_scale = None
         layer.w2_input_scale = None
 
-        if (
-            get_moe_runner_backend().is_flashinfer_trtllm()
-            or get_moe_runner_backend().is_flashinfer_trtllm_routed()
-        ):
+        if uses_trtllm_gen_layout:
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 align_mxfp8_moe_weights_for_flashinfer_trtllm,
             )
 
             align_mxfp8_moe_weights_for_flashinfer_trtllm(layer)
+            if (
+                runner_backend.is_flashinfer_prims_ts()
+                and not get_moe_a2a_backend().is_megamoe()
+            ):
+                from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts import (
+                    PRIMS_TS_ONLINE_UPDATE_ERROR,
+                )
+
+                layer._derived_weight_cache_error = PRIMS_TS_ONLINE_UPDATE_ERROR
 
         if _is_hip and _is_gfx95_supported and get_moe_runner_backend().is_aiter():
             from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
@@ -3671,7 +3702,19 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             or moe_runner_backend.is_flashinfer_trtllm_routed()
             or moe_runner_backend.is_hpc_ops()
             or moe_runner_backend.is_flashinfer_megamoe()
+            or moe_runner_backend.is_flashinfer_prims_ts()
         ):
+            if moe_runner_backend.is_flashinfer_prims_ts():
+                if not self.use_mxfp8:
+                    raise ValueError(
+                        "--moe-runner-backend flashinfer_prims_ts supports only MXFP8 "
+                        "experts (--quantization mxfp8 or an MXFP8 checkpoint)."
+                    )
+                from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts_plans import (
+                    validate_prims_ts_capabilities,
+                )
+
+                validate_prims_ts_capabilities(is_mxfp4=False)
             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
             self._owns_moe_runner = True
         else:
@@ -3836,7 +3879,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
             topk_weights, topk_ids, _ = dispatch_output.topk_output
             topk_weights, topk_ids = route_dropped_experts_to_local(
-                topk_weights=topk_weights, topk_ids=topk_ids
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                moe_runner_config=moe_runner_config,
             )
             assert layer.w13_weight.dtype == layer.w2_weight.dtype
             use_fp8_w8a8 = layer.w13_weight.dtype == torch.float8_e4m3fn
@@ -4007,6 +4052,20 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     else None
                 ),
                 activation_type=activation_type,
+            )
+        elif self.runner.runner_backend.is_flashinfer_prims_ts():
+            from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts import (
+                FlashInferPrimsTsMoeQuantInfo,
+            )
+
+            quant_info = FlashInferPrimsTsMoeQuantInfo(
+                w13_weight=layer.w13_weight,
+                w13_scale=layer.w13_weight_scale_inv,
+                w2_weight=layer.w2_weight,
+                w2_scale=layer.w2_weight_scale_inv,
+                num_experts=layer.num_experts,
+                num_local_experts=layer.num_local_experts,
+                intermediate_size=layer.intermediate_size_per_partition,
             )
         elif self.runner.runner_backend.is_hpc_ops():
             quant_info = self._get_hpc_ops_quant_info(layer)
