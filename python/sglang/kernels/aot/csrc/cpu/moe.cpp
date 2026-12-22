@@ -329,14 +329,14 @@ void fused_experts_kernel_impl(
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
 
-  // stage 1: intermediate_cache1 = silu(hidden_states @ w1)
+  // stage 1: intermediate_cache1 = activation(hidden_states @ w1)
   const int64_t MB = div_up(num_tokens_post_pad, BLOCK_M);
   const int64_t NB = div_up(N, BLOCK_N);
 
-  // strides for w1: [E, 2N, K]
   TORCH_CHECK(N % BLOCK_N == 0, "Fixme when N is not multiples of ", BLOCK_N);
 
-  const int64_t stride_e = 2 * N * K;
+  const bool is_relu2 = act_func == CPUActMethod::relu2;
+  const int64_t stride_e = (is_relu2 ? N : 2 * N) * K;
   const int64_t stride_n = K;
 
   int64_t avg_M = std::max(int64_t(1), M * topk / E);
@@ -350,102 +350,118 @@ void fused_experts_kernel_impl(
     alignas(64) float C0[BLOCK_M * BLOCK_N];
     alignas(64) float C1[BLOCK_M * BLOCK_N];
 
-    loop_2d<scalar_t>(mb0, mb1, nb0, nb1, BLOCK_N * K * 2, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-      // nb_upper from top half and nb_lower from bottom half
-      int64_t nb_upper = nb, nb_lower = nb + NB;
-      int64_t n_size = std::min(N - nb * BLOCK_N, BLOCK_N);
+    loop_2d<scalar_t>(
+        mb0, mb1, nb0, nb1, BLOCK_N * K * (is_relu2 ? 1 : 2), [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+          // nb_upper from top half and nb_lower from bottom half
+          int64_t nb_upper = nb, nb_lower = nb + NB;
+          int64_t n_size = std::min(N - nb * BLOCK_N, BLOCK_N);
 
-      // B shape [K, n_size] in vnni format
-      int32_t expert_id = expert_ids[mb];
-      const scalar_t* __restrict__ B0 = packed_w1 + expert_id * stride_e + nb_upper * BLOCK_N * stride_n;
-      const scalar_t* __restrict__ B1 = packed_w1 + expert_id * stride_e + nb_lower * BLOCK_N * stride_n;
-      const float* __restrict__ B0_bias = with_bias ? w1_bias + expert_id * 2 * N + nb_upper * BLOCK_N : nullptr;
-      const float* __restrict__ B1_bias = with_bias ? w1_bias + expert_id * 2 * N + nb_lower * BLOCK_N : nullptr;
+          // B shape [K, n_size] in vnni format
+          int32_t expert_id = expert_ids[mb];
+          const scalar_t* __restrict__ B0 = packed_w1 + expert_id * stride_e + nb_upper * BLOCK_N * stride_n;
+          const scalar_t* __restrict__ B1 =
+              is_relu2 ? nullptr : (packed_w1 + expert_id * stride_e + nb_lower * BLOCK_N * stride_n);
+          const float* __restrict__ B0_bias =
+              with_bias ? (w1_bias + expert_id * (is_relu2 ? N : 2 * N) + nb_upper * BLOCK_N) : nullptr;
+          const float* __restrict__ B1_bias =
+              (with_bias && !is_relu2) ? (w1_bias + expert_id * 2 * N + nb_lower * BLOCK_N) : nullptr;
 
-      int64_t m_size = offsets[mb + 1] - offsets[mb];
+          int64_t m_size = offsets[mb + 1] - offsets[mb];
 
-      if (nb_offset == 0) {
-        // 1.a load A
-        const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
-        for (int64_t m = 0; m < m_size; ++m) {
-          int32_t index = A_ids[m] / topk;
-          copy_stub(A + m * K, input + index * K, K);
-        }
-      }
-
-      const bool use_fused_tinygemm = !use_brgemm && act_func == CPUActMethod::silu_and_mul && !with_bias;
-      if (use_brgemm) {
-        // 1.b gemm: C0 = A @ B0
-        at::native::cpublas::brgemm(
-            /* M     */ m_size,
-            /* N     */ n_size,
-            /* K     */ K,
-            /* lda   */ K,
-            /* ldb   */ n_size,
-            /* ldc   */ BLOCK_N,
-            /* add_C */ false,
-            /* A     */ A,
-            /* B     */ B0,
-            /* C     */ C0);
-
-        // 1.c gemm: C1 = A @ B1
-        at::native::cpublas::brgemm(
-            /* M     */ m_size,
-            /* N     */ n_size,
-            /* K     */ K,
-            /* lda   */ K,
-            /* ldb   */ n_size,
-            /* ldc   */ BLOCK_N,
-            /* add_C */ false,
-            /* A     */ A,
-            /* B     */ B1,
-            /* C     */ C1);
-
-      } else if (!use_fused_tinygemm) {
-        tinygemm_kernel(
-            /* A     */ A,
-            /* B     */ B0,
-            /* C     */ C0,
-            /* M     */ m_size,
-            /* N     */ n_size,
-            /* K     */ K,
-            /* lda   */ K,
-            /* ldb   */ n_size,
-            /* ldc   */ BLOCK_N);
-        tinygemm_kernel(
-            /* A     */ A,
-            /* B     */ B1,
-            /* C     */ C1,
-            /* M     */ m_size,
-            /* N     */ n_size,
-            /* K     */ K,
-            /* lda   */ K,
-            /* ldb   */ n_size,
-            /* ldc   */ BLOCK_N);
-      } else {
-        // fused 1.bcd: silu_and_mul(A @ B0, A @ B1)
-        tinygemm_kernel(
-            /* A     */ A,
-            /* B0    */ B0,
-            /* B1    */ B1,
-            /* C     */ ic1 + offsets[mb] * N + nb * BLOCK_N,
-            /* M     */ m_size,
-            /* N     */ n_size,
-            /* K     */ K,
-            /* lda   */ K,
-            /* ldb   */ n_size,
-            /* ldc   */ N);
-      }
-      if (!use_fused_tinygemm) {
-        if (with_bias) {
-          for (int64_t m = 0; m < m_size; ++m) {
-            add_bias_stub(C0 + m * BLOCK_N, B0_bias, n_size);
-            add_bias_stub(C1 + m * BLOCK_N, B1_bias, n_size);
+          if (nb_offset == 0) {
+            // 1.a load A
+            const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
+            for (int64_t m = 0; m < m_size; ++m) {
+              int32_t index = A_ids[m] / topk;
+              copy_stub(A + m * K, input + index * K, K);
+            }
           }
-        }
-        apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, act_func, alpha, limit);
-      }
-    });
+
+          const bool use_fused_tinygemm = !use_brgemm && act_func == CPUActMethod::silu_and_mul && !with_bias;
+          if (use_brgemm) {
+            // 1.b gemm: C0 = A @ B0
+            at::native::cpublas::brgemm(
+                /* M     */ m_size,
+                /* N     */ n_size,
+                /* K     */ K,
+                /* lda   */ K,
+                /* ldb   */ n_size,
+                /* ldc   */ BLOCK_N,
+                /* add_C */ false,
+                /* A     */ A,
+                /* B     */ B0,
+                /* C     */ C0);
+
+            if (!is_relu2) {
+              // 1.c gemm: C1 = A @ B1
+              at::native::cpublas::brgemm(
+                  /* M     */ m_size,
+                  /* N     */ n_size,
+                  /* K     */ K,
+                  /* lda   */ K,
+                  /* ldb   */ n_size,
+                  /* ldc   */ BLOCK_N,
+                  /* add_C */ false,
+                  /* A     */ A,
+                  /* B     */ B1,
+                  /* C     */ C1);
+            }
+
+          } else if (!use_fused_tinygemm) {
+            tinygemm_kernel(
+                /* A     */ A,
+                /* B     */ B0,
+                /* C     */ C0,
+                /* M     */ m_size,
+                /* N     */ n_size,
+                /* K     */ K,
+                /* lda   */ K,
+                /* ldb   */ n_size,
+                /* ldc   */ BLOCK_N);
+            if (!is_relu2) {
+              tinygemm_kernel(
+                  /* A     */ A,
+                  /* B     */ B1,
+                  /* C     */ C1,
+                  /* M     */ m_size,
+                  /* N     */ n_size,
+                  /* K     */ K,
+                  /* lda   */ K,
+                  /* ldb   */ n_size,
+                  /* ldc   */ BLOCK_N);
+            }
+          } else {
+            // fused 1.bcd: silu_and_mul(A @ B0, A @ B1)
+            tinygemm_kernel(
+                /* A     */ A,
+                /* B0    */ B0,
+                /* B1    */ B1,
+                /* C     */ ic1 + offsets[mb] * N + nb * BLOCK_N,
+                /* M     */ m_size,
+                /* N     */ n_size,
+                /* K     */ K,
+                /* lda   */ K,
+                /* ldb   */ n_size,
+                /* ldc   */ N);
+          }
+          if (!use_fused_tinygemm) {
+            if (with_bias) {
+              for (int64_t m = 0; m < m_size; ++m) {
+                add_bias_stub(C0 + m * BLOCK_N, B0_bias, n_size);
+                if (!is_relu2) {
+                  add_bias_stub(C1 + m * BLOCK_N, B1_bias, n_size);
+                }
+              }
+            }
+            if (is_relu2) {
+              for (int64_t m = 0; m < m_size; ++m) {
+                relu2_stub(ic1 + (offsets[mb] + m) * N + nb * BLOCK_N, C0 + m * BLOCK_N, n_size);
+              }
+            } else {
+              apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, act_func, alpha, limit);
+            }
+          }
+        });
 
     if (use_brgemm) {
       at::native::cpublas::brgemm_release();
@@ -888,7 +904,8 @@ at::Tensor fused_experts_cpu(
     bool is_vnni,
     const std::optional<std::string>& activation) {
   const CPUActMethod act_func = act_method_from_string(activation, alpha.has_value(), limit.has_value());
-  // The int8 kernel only supports SiLU; int4 supports SiLU and GELU.
+  const bool is_relu2 = act_func == CPUActMethod::relu2;
+  // The int8 kernel only supports SiLU; int4 supports SiLU and GELU; relu2 is UNQUANT only.
   TORCH_CHECK(
       !(moe_comp_method == CPUQuantMethod::INT8_W8A8) || act_func == CPUActMethod::silu_and_mul,
       "fused_experts_cpu: INT8_W8A8 supports activation='silu' only");
@@ -896,6 +913,9 @@ at::Tensor fused_experts_cpu(
       moe_comp_method != CPUQuantMethod::INT4_W4A8 || act_func == CPUActMethod::silu_and_mul ||
           act_func == CPUActMethod::gelu_and_mul,
       "fused_experts_cpu: INT4_W4A8 supports activation='silu' or 'gelu'");
+  TORCH_CHECK(
+      !is_relu2 || moe_comp_method == CPUQuantMethod::BF16,
+      "fused_experts_cpu: activation='relu2' is only supported for unquantized weights");
 
   auto packed_w1 = is_vnni ? w1 : convert_weight_packed(w1);
   auto packed_w2 = is_vnni ? w2 : convert_weight_packed(w2);
@@ -929,7 +949,7 @@ at::Tensor fused_experts_cpu(
   int64_t M = hidden_states.size(0);
   int64_t K = hidden_states.size(1);
   int64_t N = moe_comp_method == CPUQuantMethod::INT4_W4A8 ? w1_scale.value().size(1) * w1_scale.value().size(3) / 2
-                                                           : w1.size(1) / 2;
+                                                           : (is_relu2 ? w1.size(1) : w1.size(1) / 2);
   int64_t E = w1.size(0);
   int64_t topk = topk_weights_.size(1);
 

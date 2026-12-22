@@ -73,6 +73,7 @@ enum class CPUActMethod : int {
   swiglu = 1,
   gelu_and_mul = 2,
   silu_and_mul_clamp = 3,
+  relu2 = 4,
 };
 
 // swiglu is selected by its (alpha, limit) parameters rather than by name and
@@ -97,7 +98,10 @@ act_method_from_string(const std::optional<std::string>& activation, bool has_al
   if (activation.value() == "gelu") {
     return CPUActMethod::gelu_and_mul;
   }
-  TORCH_CHECK(false, "Unsupported activation: ", activation.value(), ". Supported: silu, gelu");
+  if (activation.value() == "relu2") {
+    return CPUActMethod::relu2;
+  }
+  TORCH_CHECK(false, "Unsupported activation: ", activation.value(), ". Supported: silu, gelu, relu2");
 }
 
 enum class CPUQuantMethod : int64_t {
