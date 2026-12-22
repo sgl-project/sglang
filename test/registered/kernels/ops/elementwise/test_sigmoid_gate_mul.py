@@ -132,5 +132,41 @@ def test_sigmoid_gate_mul_fp8_attn_output_writes_gate_dtype():
     torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
 
 
+@pytest.mark.parametrize("inplace", [False, True])
+def test_sigmoid_gate_mul_rejects_noncontiguous_attn_output(inplace):
+    from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+
+    torch.manual_seed(0)
+    num_tokens, hidden_dim = 8, 128
+    parent = torch.randn(
+        num_tokens, 2 * hidden_dim, dtype=torch.bfloat16, device=DEVICE
+    )
+    parent_before = parent.clone()
+    attn_output = parent[:, :hidden_dim]  # column slice: stride=(256, 1)
+    gate = torch.randn(num_tokens, hidden_dim, dtype=torch.bfloat16, device=DEVICE)
+
+    with pytest.raises(AssertionError, match="attn_output must be contiguous"):
+        fused_sigmoid_mul(attn_output, gate, inplace=inplace)
+
+    torch.testing.assert_close(parent, parent_before, rtol=0, atol=0)
+
+
+def test_sigmoid_gate_mul_rejects_strided_gate_on_same_shape_flat_path():
+    from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+
+    torch.manual_seed(0)
+    num_tokens, num_heads, head_dim = 8, 4, 32
+    attn_output = torch.randn(
+        num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device=DEVICE
+    )
+    gate_parent = torch.randn(
+        num_tokens, num_heads, 2 * head_dim, dtype=torch.bfloat16, device=DEVICE
+    )
+    gate = gate_parent[:, :, :head_dim]
+
+    with pytest.raises(AssertionError, match="gate must be contiguous"):
+        fused_sigmoid_mul(attn_output, gate)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
