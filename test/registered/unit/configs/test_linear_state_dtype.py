@@ -1,10 +1,4 @@
-"""The launch-time linear-attention state dtype equals the state pool's.
-
-``linear_state_dtype`` answers without building cache params, so it cannot
-read them; this keeps it equal to ``mamba2_cache_params``'s dtype for every
-linear-attention config family (GDN, KDA, lightning), whichever source sets
-the dtype.
-"""
+"""``linear_state_dtype`` matches pool dtypes across config families and sources."""
 
 import unittest
 from types import SimpleNamespace
