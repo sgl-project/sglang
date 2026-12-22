@@ -108,6 +108,11 @@ class Qwen2MLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
+        if quant_config is None:
+            self.act_fn.prewarm(
+                self.gate_up_proj.output_size_per_partition // 2,
+                self.gate_up_proj.params_dtype,
+            )
         self.dual_gemm = DualGemm(self.gate_up_proj, self.down_proj, hidden_size)
         self.activation_quant = DenseSiluAndMulQuant(self.down_proj)
         # Off unless the decoder layer enables the fused SiLU+mul+NVFP4 quant path.

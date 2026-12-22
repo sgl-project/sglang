@@ -5,8 +5,11 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import torch
 
+from sglang.kernels.jit import warmup
+from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_exec, get_spec
+from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
+from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -51,6 +54,24 @@ class DSATopKBackend(Enum):
 
     def should_use_topk_v2(self) -> bool:
         return self.is_sgl_kernel() and envs.SGLANG_OPT_USE_TOPK_V2.get()
+
+    @classmethod
+    def prewarm(cls, model_runner: ModelRunner) -> None:
+        """Queue the DSA top-k v2 JIT modules this runner will load."""
+        if (
+            not is_cuda()
+            or model_runner.device != "cuda"
+            or not is_deepseek_dsa(model_runner.model_config.hf_config)
+        ):
+            return
+        backend = cls.resolve(model_runner)
+        if not backend.should_use_topk_v2():
+            return
+        from sglang.kernels.ops.attention.dsv4.topk import topk_v2_warmup_builder
+
+        warmup.submit(topk_v2_warmup_builder())
+        if get_parallel().attn_dcp_size > 1:
+            warmup.submit(topk_v2_warmup_builder(deterministic=True))
 
     def topk_func(
         self,

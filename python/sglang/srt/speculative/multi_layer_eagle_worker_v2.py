@@ -157,7 +157,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         nccl_port: int,
         target_worker: TpModelWorker,
     ):
-        super().__init__()
+        super().__init__(prewarm_tree=True)
 
         # copy args
         self.server_args = server_args
