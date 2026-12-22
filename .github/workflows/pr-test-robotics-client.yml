@@ -1,0 +1,40 @@
+name: PR Test (sglang-robotics-client)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "sglang-robotics-client/**"
+      - ".github/workflows/pr-test-robotics-client.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "sglang-robotics-client/**"
+      - ".github/workflows/pr-test-robotics-client.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: robotics-client-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -e "sglang-robotics-client[test]"
+
+      - name: Run unit tests
+        run: pytest sglang-robotics-client/tests -m "not smoke" -v
