@@ -72,6 +72,9 @@ class KVArgs:
     kv_cache_dtype_str: str
     # KV byte layout both PD roles must share; None for pools with only one.
     kv_layout: Optional[str] = None
+    # Target DSA latent row encoding, independent of padding between host pages.
+    dsa_kv_format: Optional[str] = None
+    watermark_policy: Optional[str] = None
     host_kv_data_ptrs: Optional[List[int]] = None
     host_kv_data_lens: Optional[List[int]] = None
     host_kv_item_lens: Optional[List[int]] = None
@@ -109,6 +112,8 @@ class KVArgs:
     swa_kv_cache_layout: Optional[str]
     # NIXL KV packing: an SWA hybrid of NHD MHA pools (see setup_state_kv_args).
     kv_packable: bool = False
+    # PD sends a full copy of this Index-K state to each Decode DCP rank.
+    dsa_index_k_replicated_on_decode: bool = False
     dsa_index_k_token_bytes: Optional[Tuple[int, int]] = None
     ib_device: str
     gpu_id: int
@@ -126,14 +131,26 @@ class KVArgs:
     page_size: int
     draft_rows_dcp_collapsed: bool = False
     draft_kv_ring_paged: bool = False
+    # Per-rank KV heads of a paged draft KV ring; 0 without one.
+    draft_kv_ring_head_num: int = 0
     # for system dp
     system_dp_rank: int
     # Local Rust /route registry port; None on scheduler ranks without a listener.
     rust_http_port: Optional[int]
     # for pp prefill
     pp_rank: int
+    # This stage's first entry in a peer's KV list: its first layer, or where the
+    # KV list holds full-attention layers only, the count of those before it.
     prefill_start_layer: int
-    # Absolute end layer (exclusive) for this prefill PP stage. Needed to
+    # This stage's first entry in a peer's sliding-window state list, which an
+    # SWA hybrid keeps apart from its full-attention KV list.
+    prefill_swa_start_layer: int
+    # An SWA hybrid's full-attention and sliding-window layers across every PP
+    # stage: the length of the K block in each of those two lists.
+    hidden_full_kv_layers: Optional[int] = None
+    hidden_swa_kv_layers: Optional[int] = None
+    # Absolute end layer (exclusive) for this prefill PP stage, a model layer id
+    # also where prefill_start_layer is an entry offset. Needed to
     # reconstruct PP sub-ranges when kv_data_ptrs does not use a flat
     # layer-indexed layout (e.g. DeepSeek V4's buffer-type-organized flat
     # list).
@@ -172,6 +189,11 @@ class BaseKVManager(ABC):
         whose digest covers a different byte range, e.g. a TP width mismatch where
         each decode rank receives only a slice of what the sender digested."""
         return True
+
+    def has_parallel_info(self, bootstrap_addr: str) -> bool:
+        """Whether a lookup that try_ensure_parallel_info left running has landed,
+        so the next call answers at once. A backend whose call waits has none."""
+        return False
 
     @abstractmethod
     def __init__(
@@ -230,12 +252,36 @@ class BaseKVSender(ABC):
         """
         ...
 
-    def mark_prefill_complete(self) -> None:
-        """Publish retained final-prefill KV for an enabled allocation policy."""
+    def signal_decode_readiness(self) -> None:
+        """Signal decode to reserve destination KV for a deferred allocation policy."""
         raise NotImplementedError
+
+    def mark_prefill_complete(self) -> None:
+        """Compatibility alias for signal_decode_readiness."""
+        self.signal_decode_readiness()
 
     def pop_decode_prefix_len(self) -> int:
         return 0
+
+    def set_speculative_zero_prefix(self, enabled: bool) -> None:
+        pass
+
+    def consume_dropped_for_decode_prefix(self) -> bool:
+        return False
+
+    def reset_for_resend(self) -> None:
+        pass
+
+    def prefetch_send_indices(self, seq_len: int) -> None:
+        """The scheduler is queuing the host copies of the indices this
+        request's last send takes, before the forward that computes its KV up
+        to ``seq_len`` launches. A sender that copies indices of its own at
+        send time may queue those copies here, on the same stream; the event
+        recorded after this call covers them."""
+
+    def drop_prefetched_send_indices(self) -> None:
+        """The request's rows may have changed since prefetch_send_indices:
+        the send copies its indices again."""
 
     @abstractmethod
     def get_transfer_metric(self) -> KVTransferMetric:
