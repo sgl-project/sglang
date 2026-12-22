@@ -70,6 +70,50 @@ class KVDemand(msgspec.Struct, frozen=True):
         )
 
 
+class PrefillWrite(msgspec.Struct, frozen=True):
+    """One selected write. Raw lengths determine locks and window coverage.
+    Storage can differ from the page ceiling when a shard reuses padding.
+    A capacity check counts remaining decode, a reservation the admitted span.
+    """
+
+    extend_input_len: int
+    max_new_tokens: int
+    storage_tokens: int | None = None
+    extra_tokens: int = 0
+    state_slots: int = 0
+    request_rows: int = 0
+    chunk_limit: int | None = None
+    admitted_chunk_limit: int | None = None
+    cached_tokens: int = 0
+    credited_window_tokens: Mapping[str, int] | None = None
+    unfinished_input_len: int = 0
+    deferred_max_new_tokens: int = 0
+    is_chunked_continuation: bool = False
+    commit_unfinished: bool = False
+    check_decode_tokens: int | None = None
+    host_hit_tokens: int = 0
+    window_host_hit_lengths: Mapping[str, int] | None = None
+
+    @property
+    def decode_to_check(self) -> int:
+        return (
+            self.max_new_tokens
+            if self.check_decode_tokens is None
+            else self.check_decode_tokens
+        )
+
+
+class PrefillCost(msgspec.Struct, frozen=True, kw_only=True):
+    """Physical costs of a selected write. The shape check can include a
+    host restore that will already be resident when we reserve the write.
+    Current and committed demand are alternative horizons, never additive.
+    """
+
+    step: KVDemand
+    committed: KVDemand
+    required: KVDemand
+
+
 def retained_window_tokens(
     sliding_window_size: int,
     page_size: int,
