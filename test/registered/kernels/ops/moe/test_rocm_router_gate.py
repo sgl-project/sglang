@@ -155,6 +155,116 @@ class TestRocmRouterGate(CustomTestCase):
             self.assertTrue(bool((out_i[num_valid:] == NUM_EXPERTS).all()), msg)
             self.assertFalse(bool(out_w[num_valid:].any()), msg)
 
+    def test_gate_maps_routed_ids_and_leaves_the_padded_id_unmapped(self):
+        """Static EPLB: real rows hold map[id] with unchanged weights; padded_id lies past
+        the map and is written as given."""
+        logits = self._randn(ROCM_ROUTER_MAX_TOKENS, NUM_EXPERTS)
+        ref_w, ref_i = rocm_router_gate(
+            logits, self.bias_bf16, TOPK, True, ROUTED_SCALING
+        )
+        to_physical = torch.randperm(
+            NUM_EXPERTS, device=self.device, generator=self.gen
+        )
+        for dtype in (torch.int32, torch.int64):
+            for num_valid in (0, 37, ROCM_ROUTER_MAX_TOKENS):
+                out_w, out_i = rocm_router_gate(
+                    logits,
+                    self.bias_bf16,
+                    TOPK,
+                    True,
+                    ROUTED_SCALING,
+                    num_token_non_padded=torch.tensor(
+                        [num_valid], dtype=torch.int32, device=self.device
+                    ),
+                    padded_id=NUM_EXPERTS,
+                    to_physical_map=to_physical.to(dtype),
+                )
+                msg = f"{dtype} num_valid={num_valid}"
+                expected = to_physical[ref_i[:num_valid].long()].int()
+                self.assertTrue(torch.equal(out_i[:num_valid], expected), msg)
+                self.assertTrue(torch.equal(out_w[:num_valid], ref_w[:num_valid]), msg)
+                self.assertTrue(bool((out_i[num_valid:] == NUM_EXPERTS).all()), msg)
+                self.assertFalse(bool(out_w[num_valid:].any()), msg)
+
+    def test_select_experts_maps_static_eplb_ids_once(self):
+        """MegaMoE under static EPLB gets physical ids whether the ROCm gate applies the
+        map or, for a shape it does not serve, the generic remap does."""
+        from unittest.mock import patch
+
+        from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
+        from sglang.srt.layers.moe import topk as topk_module
+        from sglang.srt.layers.moe.topk import TopKConfig, select_experts
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+        from sglang.srt.runtime_context import get_context, get_flags
+
+        config = get_context().override_server_args(
+            ep_dispatch_algorithm="static",
+            init_expert_location="map.pt",
+            enable_eplb=False,
+            expert_distribution_recorder_mode=None,
+        )
+        config.install()
+        self.addCleanup(config.restore)
+
+        for num_experts, topk, num_tokens, use_partials, gate_maps in (
+            (NUM_EXPERTS, TOPK, 64, True, True),
+            (NUM_EXPERTS, TOPK, 96, False, True),
+            (NUM_EXPERTS, 17, 96, False, False),
+            (256, TOPK, 96, False, False),
+        ):
+            bias = (self._randn(num_experts) * 0.5).to(torch.bfloat16)
+            logits = self._randn(num_tokens, num_experts)
+            kwargs = {}
+            if use_partials:
+                partials = self._randn(4, num_tokens, num_experts)
+                kwargs["router_logits_partials"] = partials
+                rocm_router_reduce_partials(partials, logits)
+            ref_w, ref_i = _aiter_gate(logits, bias, topk, True, ROUTED_SCALING)
+            to_physical = torch.randperm(
+                num_experts, device=self.device, generator=self.gen
+            )
+            info = ExpertLocationDispatchInfo(
+                ep_dispatch_algorithm="static",
+                partial_logical_to_rank_dispatch_physical_map=to_physical,
+                partial_logical_to_all_physical_map=to_physical[:, None],
+                partial_logical_to_all_physical_map_num_valid=torch.ones_like(
+                    to_physical
+                ),
+                num_physical_experts=num_experts,
+            )
+            real = num_tokens - 2
+            with (
+                get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
+                topk_module.megamoe_routing(),
+                patch.object(
+                    topk_module, "rocm_router_gate", wraps=rocm_router_gate
+                ) as gate,
+            ):
+                out = select_experts(
+                    self._randn(num_tokens, 8),
+                    torch.empty_like(logits) if use_partials else logits,
+                    TopKConfig(
+                        top_k=topk,
+                        renormalize=True,
+                        correction_bias=bias,
+                        routed_scaling_factor=ROUTED_SCALING,
+                        scoring_func="sqrtsoftplus",
+                    ),
+                    num_token_non_padded=torch.tensor(
+                        [real], dtype=torch.int32, device=self.device
+                    ),
+                    expert_location_dispatch_info=info,
+                    **kwargs,
+                )
+            msg = f"experts={num_experts} topk={topk} partials={use_partials}"
+            self.assertEqual(gate.call_count, int(gate_maps), msg)
+            if gate_maps:
+                self.assertIs(gate.call_args.kwargs["to_physical_map"], to_physical)
+            expected = to_physical[ref_i[:real].long()].int()
+            self.assertTrue(torch.equal(out.topk_ids[:real].int(), expected), msg)
+            self.assertTrue(torch.equal(out.topk_weights[:real], ref_w[:real]), msg)
+            self.assertTrue(bool((out.topk_ids[real:] == num_experts).all()), msg)
+
     def test_select_experts_writes_the_megamoe_dropped_id_in_the_gate(self):
         """With MegaMoE masking, the gate itself gives the padded rows id 384, with or
         without the decode partials, and the real rows stay aiter's."""
