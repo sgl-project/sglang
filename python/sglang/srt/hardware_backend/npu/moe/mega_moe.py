@@ -384,11 +384,7 @@ def _is_arch22_ascendc_active(mega_moe_fn) -> bool:
     if not getattr(mega_moe_fn, "__module__", "").startswith("sgl_kernel_npu"):
         return False
     choice = os.environ.get("SGL_MEGA_MOE_ARCH22_IMPL", "ascendc").strip().lower()
-    if choice not in ("ascendc", "auto", "1"):
-        return False
-    return hasattr(torch.ops.npu, "sgl_mega_moe") or hasattr(
-        torch.ops.sgl_ops_transformer_megamoe, "npu_sgl_mega_moe"
-    )
+    return choice in ("ascendc", "auto", "1")
 
 
 def _can_fast_prepare(

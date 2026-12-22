@@ -852,28 +852,17 @@ class TestMegaMoEFastPrepare(CustomTestCase):
 
     def test_is_arch22_ascendc_active(self):
         fn = SimpleNamespace(__module__="sgl_kernel_npu.operators.moe.mega_moe")
-        with (
-            patch.dict(os.environ, {"SGL_MEGA_MOE_ARCH22_IMPL": "ascendc"}),
-            patch.object(
-                self.mega_mod.torch.ops, "npu", SimpleNamespace(), create=True
-            ),
-        ):
-            self.assertFalse(self.mega_mod._is_arch22_ascendc_active(fn))
-        with (
-            patch.dict(os.environ, {"SGL_MEGA_MOE_ARCH22_IMPL": "ascendc"}),
-            patch.object(
-                self.mega_mod.torch.ops,
-                "npu",
-                SimpleNamespace(sgl_mega_moe=1),
-                create=True,
-            ),
-        ):
+        with patch.dict(os.environ, {"SGL_MEGA_MOE_ARCH22_IMPL": "ascendc"}):
             self.assertTrue(self.mega_mod._is_arch22_ascendc_active(fn))
             self.assertFalse(
                 self.mega_mod._is_arch22_ascendc_active(
                     SimpleNamespace(__module__="cann_ops_transformer.ops")
                 )
             )
+        with patch.dict(
+            os.environ, {"SGL_MEGA_MOE_ARCH22_IMPL": "cann_ops_transformer"}
+        ):
+            self.assertFalse(self.mega_mod._is_arch22_ascendc_active(fn))
 
 
 if __name__ == "__main__":
