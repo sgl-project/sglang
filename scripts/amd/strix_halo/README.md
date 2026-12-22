@@ -63,7 +63,7 @@ checkout.  In this repository the change is already applied, so do not apply it
 again here (it would fail with "patch does not apply").  To verify:
 
 ```bash
-cd /home/yiakwy/workspace/Github/sglang-dev
+cd /path/to/sglang-dev
 git diff -- python/sglang/multimodal_gen/runtime/managers/scheduler.py
 python -m py_compile python/sglang/multimodal_gen/runtime/managers/scheduler.py
 ```
@@ -88,14 +88,14 @@ The upstream fix (20 us → 2 ms backoff) is
 Build a patched 7.2.4 runtime:
 
 ```bash
-cd /home/yiakwy/workspace/Github/sglang-dev
+cd /path/to/sglang-dev
 bash scripts/amd/strix_halo/build_hsa_idle_runtime.sh
 ```
 
-Default install location:
+Default install location (inside the repository; `**/lib/` is ignored):
 
 ```text
-/home/yiakwy/opt/rocm-hsa-idle/lib/
+scripts/amd/strix_halo/lib/
 ├── libhsa-runtime64.so.1.18.0
 ├── libhsa-runtime64.so.1 -> libhsa-runtime64.so.1.18.0
 ├── libhsa-runtime64.so   -> libhsa-runtime64.so.1.18.0
@@ -111,7 +111,7 @@ headers, so it works without root.
 
 ```bash
 HSA_ENABLE_DXG_DETECTION=1
-LD_PRELOAD=/home/yiakwy/opt/rocm-hsa-idle/lib/libhsa-runtime64.so.1
+LD_PRELOAD=scripts/amd/strix_halo/lib/libhsa-runtime64.so.1
 ```
 
 The preload is scoped to the server command; the health-check `curl` does not
@@ -127,7 +127,7 @@ workaround is normally unnecessary.
 ## 3. Idle CPU test (`vmstat` + `/proc` thread ticks)
 
 ```bash
-cd /home/yiakwy/workspace/Github/sglang-dev
+cd /path/to/sglang-dev
 bash scripts/amd/strix_halo/test_idle_cpu.sh
 ```
 
@@ -167,7 +167,7 @@ generic SGLang entrypoint; its paths are specific to this machine.
 - INT8 checkpoint is now the default (`USE_INT8=1`); `USE_INT8=0` keeps the
   exact bf16 path.
 - The selected model is printed at startup, e.g.
-  `model=/home/yiakwy/models/yue2-3b (INT8 H128 delta)`.
+  `model=<checkpoint> (INT8 H128 delta)`.
 - `HSA_ENABLE_DXG_DETECTION=1` and `LD_PRELOAD` are added only for the server
   launch when the patched runtime exists.
 - OpenMP uses passive waits (`OMP_WAIT_POLICY=passive`, `GOMP_SPINCOUNT=0`,

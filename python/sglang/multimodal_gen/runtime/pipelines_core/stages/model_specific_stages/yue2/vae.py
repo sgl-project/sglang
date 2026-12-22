@@ -67,6 +67,7 @@ class Yue2VAEDecodeStage(PipelineStage):
             audio_sample_rate=sample_rate,
             output_file_paths=[output_path] if batch.save_output else None,
             metrics=batch.metrics,
+            extra=dict(batch.extra),
         )
 
     def _decode(self, latents: torch.Tensor, core: int, halo: int) -> torch.Tensor:

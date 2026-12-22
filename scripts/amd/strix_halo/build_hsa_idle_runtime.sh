@@ -7,8 +7,10 @@
 # Usage:
 #   bash scripts/amd/strix_halo/build_hsa_idle_runtime.sh [PREFIX]
 #
-# PREFIX defaults to ~/opt/rocm-hsa-idle.  The result is a drop-in runtime used
-# through LD_PRELOAD; see scripts/amd/strix_halo/README.md.
+# PREFIX defaults to this script's directory (scripts/amd/strix_halo); the
+# result is installed under PREFIX/lib/ and ignored by the repo's **/lib/ rule.
+# The result is a drop-in runtime used through LD_PRELOAD; see
+# scripts/amd/strix_halo/README.md.
 #
 # This machine has no host g++/cmake/ninja and no root.  The script therefore:
 #   - uses the venv's uv to fetch cmake/ninja wheels when they are missing;
@@ -17,7 +19,8 @@
 #   - provides tiny Clang/LLVM CMake config files for the trap-handler build.
 set -euo pipefail
 
-PREFIX="${1:-${PREFIX:-$HOME/opt/rocm-hsa-idle}}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+PREFIX="${1:-${PREFIX:-$HERE}}"
 
 ROCM="${ROCM:-/opt/rocm}"
 TAG="${TAG:-rocm-7.2.4}"
@@ -25,7 +28,6 @@ TAG="${TAG:-rocm-7.2.4}"
 WORK="${WORK:-/tmp/hsa-idle-build}"
 
 JOBS="${JOBS:-$(nproc)}"
-HERE="$(cd "$(dirname "$0")" && pwd)"
 
 PATCH_FILE="${PATCH_FILE:-$HERE/patches/hsa-async-events-poll-backoff.patch}"
 
@@ -164,4 +166,4 @@ echo "installed: $PREFIX/lib/$BASE"
 echo "use:"
 echo "  export HSA_ENABLE_DXG_DETECTION=1"
 echo "  export LD_PRELOAD=$PREFIX/lib/libhsa-runtime64.so.1"
-echo "or simply: bash start_yue2.sh   (uses this path by default)"
+echo "or simply: bash start_yue2.sh   (uses scripts/amd/strix_halo/lib by default)"

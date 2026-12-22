@@ -65,7 +65,7 @@ os.environ.setdefault(
 ABC_EXAMPLE = Path(
     os.environ.get(
         "SGLANG_TEST_YUE2_ABC",
-        "/home/yiakwy/workspace/Github/YuE/examples/melody.abc",
+        str(Path.home() / "workspace/Github/YuE/examples/melody.abc"),
     )
 )
 

@@ -66,13 +66,10 @@ class Yue2NARStage(PipelineStage):
         return [self(batch, server_args) for batch in batches]
 
     def _forward_batched(self, batches):
-        from sglang.srt.models.yue2.nar_fast import _sgl_kernel, synthesize_batched
+        from sglang.srt.models.yue2.nar_fast import synthesize_batched
 
         if os.environ.get("SGLANG_YUE2_FAST_NAR", "1") != "1":
             raise _NarBatchUnsupported("FAST_NAR disabled")
-        if _sgl_kernel() is None:
-            raise _NarBatchUnsupported("sgl_kernel unavailable")
-
         session = batches[0].extra.get("yue2_session")
         if session is None:
             raise _NarBatchUnsupported("no AR session")

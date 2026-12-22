@@ -7,6 +7,7 @@ semantic phase wrote it slot by slot.
 """
 from __future__ import annotations
 
+import logging
 import os
 import threading
 
@@ -18,6 +19,7 @@ from .protocol import MUSIC_END, chunk_ranges
 
 
 _SGL_KERNEL = None
+_LOGGER = logging.getLogger(__name__)
 
 
 def _sgl_kernel():
@@ -33,9 +35,80 @@ def _sgl_kernel():
             import sgl_kernel as module
 
             _SGL_KERNEL = module
-        except Exception:
+            _LOGGER.info("YuE2 NAR kernels: sgl_kernel")
+        except Exception as exc:
             _SGL_KERNEL = False
+            _LOGGER.info("YuE2 NAR kernels: Triton fallback (%s)", exc)
     return _SGL_KERNEL or None
+
+
+class _TorchNARKernels:
+    """Fallback NAR kernels for environments without sgl_kernel.
+
+    On ROCm the preferred path is the AOT ``sgl_kernel`` extension, which now
+    provides ``rmsnorm``, ``fused_add_rmsnorm``, and ``fused_qk_norm_rope``.
+    This class keeps the same call signatures using Triton/native ops.
+    """
+
+    def __init__(self, model):
+        self.model = model
+        self.head_dim = model.config.head_dim
+        self.rope_theta = float(model.config.rope_theta)
+
+    def rmsnorm(self, x, weight, eps):
+        # F.rms_norm keeps the exact bf16 output contract; the AITER wrapper
+        # in this environment disagrees with the installed aiter op signature.
+        return F.rms_norm(x, (x.shape[-1],), weight, eps)
+
+    def fused_add_rmsnorm(self, x, residual, weight, eps):
+        residual.add_(x)
+        x.copy_(F.rms_norm(residual, (residual.shape[-1],), weight, eps))
+
+    def fused_qk_norm_rope(
+        self,
+        qkv,
+        num_heads_q,
+        num_heads_k,
+        num_heads_v,
+        head_dim,
+        eps,
+        q_weight,
+        k_weight,
+        base,
+        is_neox,
+        position_ids,
+        factor,
+        low,
+        high,
+        attention_factor,
+        rotary_dim=None,
+    ):
+        from .triton_norm_rope import fused_qk_norm_rope_
+
+        positions = position_ids.to(torch.float32)
+        inv_freq = 1.0 / (
+            float(base)
+            ** (
+                torch.arange(0, head_dim, 2, dtype=torch.float32, device=qkv.device)
+                / float(head_dim)
+            )
+        )
+        angles = positions.unsqueeze(-1) * inv_freq
+        fused_qk_norm_rope_(
+            qkv,
+            q_weight,
+            k_weight,
+            angles.cos(),
+            angles.sin(),
+            num_heads_q,
+            num_heads_k,
+            head_dim,
+            eps,
+        )
+
+    def silu_and_mul(self, x):
+        half = x.shape[-1] // 2
+        return F.silu(x[..., :half]) * x[..., half:]
 
 
 def model_fused_nar_weights(model):
@@ -64,21 +137,8 @@ class SessionNAR:
 
     def __init__(self, model, session, ar_length, noise, branch=0,
                  query_chunk_size=None):
-        kernel = _sgl_kernel()
-        if kernel is None:
-            # NAR stage treats ValueError as "fall back to the reference
-            # implementation" — degrade gracefully instead of failing the
-            # request when sgl_kernel cannot be imported.
-            raise ValueError(
-                "sgl_kernel is unavailable; falling back to the reference NAR "
-                "(export FLASHINFER_DISABLE_VERSION_CHECK=1 and reinstall "
-                "sgl-kernel to enable the fused path)"
-            )
-
+        kernel = _sgl_kernel() or _TorchNARKernels(model)
         self.model, self.session = model, session
-
-        # TODO (yiakwy) : sgl_kernel seems to be removed from sources, check if it is still needed in the future
-        # NOTE (yiakwy) : we verified with sgl_kernel == 0.4.7 and flashinfer (0.7.0.post1)
         self.kernel = kernel
 
         self.fused = model_fused_nar_weights(model)
@@ -188,10 +248,19 @@ class SessionNAR:
             kernel.fused_add_rmsnorm(
                 attn, residual.view(B * self.nar_length, H), layer.nar_pre_mlp_layernorm.weight, eps)
             
-            # TODO (yiakwy) : fuse linear into rmsnorm
-            gate_up = F.linear(attn, gate_up_w)
+            # Gate/up projection + SiLU*up in one Triton kernel.
+            try:
+                from .triton_gated_mlp import available as gated_available
+                from .triton_gated_mlp import gated_silu_mul
 
-            mlp = layer.nar_mlp.down_proj(kernel.silu_and_mul(gate_up))
+                if gated_available():
+                    mlp = layer.nar_mlp.down_proj(gated_silu_mul(attn, gate_up_w))
+                else:
+                    gate_up = F.linear(attn, gate_up_w)
+                    mlp = layer.nar_mlp.down_proj(kernel.silu_and_mul(gate_up))
+            except Exception:
+                gate_up = F.linear(attn, gate_up_w)
+                mlp = layer.nar_mlp.down_proj(kernel.silu_and_mul(gate_up))
             next_weight = (self.layers[index + 1].nar_input_layernorm.weight
                            if index < self.last else model.model.norm.weight)
             
@@ -230,11 +299,8 @@ class BatchedSessionNAR:
     """
 
     def __init__(self, model, session, branches, ar_lengths, noise_list):
-        kernel = _sgl_kernel()
-        if kernel is None:
-            raise ValueError("sgl_kernel is unavailable; falling back to reference NAR")
-
-        self.model, self.session, self.kernel = model, session, kernel
+        self.model, self.session = model, session
+        self.kernel = _sgl_kernel() or _TorchNARKernels(model)
         self.fused = model_fused_nar_weights(model)
         config = model.config
         self.H = config.hidden_size
@@ -325,8 +391,18 @@ class BatchedSessionNAR:
             attn = layer.nar_self_attn.o_proj(h.reshape(self.sum_nar, HQ * HD))
             kernel.fused_add_rmsnorm(
                 attn, residual, layer.nar_pre_mlp_layernorm.weight, eps)
-            gate_up = F.linear(attn, gate_up_w)
-            mlp = layer.nar_mlp.down_proj(kernel.silu_and_mul(gate_up))
+            try:
+                from .triton_gated_mlp import available as gated_available
+                from .triton_gated_mlp import gated_silu_mul
+
+                if gated_available():
+                    mlp = layer.nar_mlp.down_proj(gated_silu_mul(attn, gate_up_w))
+                else:
+                    gate_up = F.linear(attn, gate_up_w)
+                    mlp = layer.nar_mlp.down_proj(kernel.silu_and_mul(gate_up))
+            except Exception:
+                gate_up = F.linear(attn, gate_up_w)
+                mlp = layer.nar_mlp.down_proj(kernel.silu_and_mul(gate_up))
             next_weight = (self.layers[index + 1].nar_input_layernorm.weight
                            if index < self.last else model.model.norm.weight)
             kernel.fused_add_rmsnorm(mlp, residual, next_weight, eps)
@@ -440,10 +516,18 @@ class VelocityGraphPool:
         with self._lock:
             graph = self._graphs.get(key)
             if graph is None and len(self._graphs) < self.max_shapes:
-                graph = _VelocityGraph(
-                    model, session, ar_length, noise, branch=branch,
-                    query_chunk_size=query_chunk_size,
-                )
+                try:
+                    graph = _VelocityGraph(
+                        model, session, ar_length, noise, branch=branch,
+                        query_chunk_size=query_chunk_size,
+                    )
+                except Exception:
+                    # CUDA graph capture is not available on every ROCm
+                    # runtime; keep the fast NAR path alive eagerly.
+                    return SessionNAR(
+                        model, session, ar_length, noise, branch=branch,
+                        query_chunk_size=query_chunk_size,
+                    )
                 self._graphs[key] = graph
                 return graph
         if graph is not None:

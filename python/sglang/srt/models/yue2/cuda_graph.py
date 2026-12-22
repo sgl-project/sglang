@@ -122,10 +122,10 @@ class GraphAR:
         # much slower math kernel. Keep a cuDNN/public-SDPA fallback explicit.
         if attention_backend == "auto":
             if torch.version.hip is not None:
-                # gfx1151: variable-length flash/cuDNN paths are not validated;
-                # the AMDGPU port uses the masked SDPA fallback only for graph
-                # capture and runs the length-sliced eager path elsewhere.
-                attention_backend = "sdpa"
+                # gfx1151: native ATen varlen attention honours seqused_k and
+                # is graph-capturable; use it instead of the capacity-wide
+                # boolean-mask SDPA path.
+                attention_backend = "flash" if flash else "sdpa"
             else:
                 attention_backend = "flash" if flash else "cudnn" if fused and torch.backends.cudnn.is_available() else "sdpa"
         if attention_backend == "flash" and not flash:
@@ -166,7 +166,9 @@ class GraphAR:
                                                torch.cat([layer.mlp.gate_proj.weight, layer.mlp.up_proj.weight], dim=0)))
         self.fused_weight_bytes = sum(value.numel() * value.element_size() for pair in self.fused_weights for value in pair)
         self.use_fused_kernels = False
-        if _fused_enabled() and self.device.type == "cuda" and \
+        # ROCm: the fused AR decode is slower than the reference loop on
+        # gfx1151 (122 s vs 67 s), so keep it CUDA-only.
+        if _fused_enabled() and self.device.type == "cuda" and torch.version.hip is None and \
                 self.dtype in {torch.bfloat16, torch.float16} and not fuse_projections:
             try:
                 import sgl_kernel  # noqa: F401

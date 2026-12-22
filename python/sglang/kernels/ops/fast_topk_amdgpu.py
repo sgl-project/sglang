@@ -6,16 +6,26 @@ return_value=True)`` with ``k <= 100`` and shapes ``[B, V_pad]``. The AMDGPU
 kernel supports k in {512, 1024, 2048}, so calls are padded to the next bucket
 and sliced afterwards.
 
-Key mapping: the kernel bins ``int(x)`` into 256 buckets, so scores are shifted
-by ``hi - 255`` and clamped to [0, 255] (no rescaling). That keeps the
-fractional part of every logit, and the kernel's 3 residual rounds resolve the
-ordering inside the boundary bucket at 32-bit precision. ``-inf`` mask entries
-land in bucket 0 and are never selected unless fewer than ``k`` tokens are
-allowed. Values are gathered from the raw scores, so softmax is exact.
+Two selection paths:
 
-Every buffer is preallocated and keyed by shape; the call is HIP-graph
-capturable (the kernel build must happen before capture, which
-``is_deepselect_supported`` guarantees).
+* 1<=B<=32, width<=200000, k<=1024: the library automatically selects the
+  native fused small-k path, one CTA per row.  It reads the raw scores through
+  the monotonic float key (no max/sub/clamp pass), refines the boundary bucket,
+  bitonic-sorts the selected (value, index) keys in-kernel and writes both the
+  sorted indices and the raw values.  The adapter then copies the int32 indices
+  into its preallocated int64 buffer once: no normalization, torch.sort or
+  gather.
+* Otherwise (B>32, width>200k, k>1024): the adapter keeps an EXPLICIT
+  compatibility fallback.  Scores are shifted by ``hi - 255`` and clamped to
+  [0, 255] (no rescaling), the 3-stage distributed radix runs, then the adapter
+  copies the int32 indices to int64 and torch.gather/sort produce values and
+  value-sorted indices here.  The library itself never hides this slow sort: it
+  raises for sorted=True on unsupported shapes.  ``-inf`` mask entries land in
+  bucket 0 and are never selected unless fewer than ``k`` tokens are allowed.
+
+Every buffer is preallocated and keyed by shape; both paths are HIP-graph
+capturable after the first eager call (which allocates the kernel's scratch),
+which ``is_deepselect_supported`` helps guarantee by building the module.
 """
 from __future__ import annotations
 
@@ -26,19 +36,27 @@ from typing import Optional
 import torch
 
 _K_BUCKETS = (512, 1024, 2048)
+# Keep in sync with can_use_small_k_fb / kSmallKMaxB in flash-float.
+# The fused one-CTA-per-row path is ROCm-only; CUDA stays on the B=1 branch.
+_MAX_FUSED_BATCH = 32 if torch.version.hip is not None else 1
 _BUFFERS: dict[tuple, dict[str, torch.Tensor]] = {}
 
 
-def _kernel():
+def _topk_indexer():
     root = os.environ.get(
-        "FLASH_FLOAT_JIT_ROOT", "/home/yiakwy/workspace/Github/flash-float-jit-kernels"
+        "FLASH_FLOAT_JIT_ROOT",
+        os.path.expanduser("~/workspace/Github/flash-float-jit-kernels"),
     )
     if root not in sys.path:
         sys.path.insert(0, root)
     from jit_kernel import topk_indexer  # noqa: PLC0415
 
     topk_indexer._jit_fast_topk_v3_module()  # build/load now, never in capture
-    return topk_indexer.fast_topk_v3
+    return topk_indexer
+
+
+def _kernel():
+    return _topk_indexer().fast_topk_v3
 
 
 def is_deepselect_supported(device: Optional[int] = None) -> bool:
@@ -113,12 +131,48 @@ def topk(
     k_pad = _k_pad(k)
     b = _slots(rows, width, k_pad, input.device)
 
-    # Shift-only normalization: hi -> 255, fractional parts preserved, -inf -> 0.
+    # Native fused small-k path, selected automatically by shape: 1<=B<=32,
+    # width <= 200k, k <= 1024. The kernel takes raw logits (monotonic float
+    # key, no max/sub/clamp), returns value-sorted indices and writes the
+    # selected raw values, so no normalization, torch.sort or gather is needed;
+    # only the explicit int32->int64 copy below remains. The compatibility
+    # fallback handles B>32, wider rows and k>1024.
+    if (
+        1 <= rows <= _MAX_FUSED_BATCH
+        and width <= 200000
+        and k_pad in (512, 1024)
+        and k <= 1024
+    ):
+        # k < k_pad must still return the exact top-k, so the padded selection
+        # has to be ordered before slicing even when the caller asked unsorted.
+        kernel_sorted = bool(sorted) or k < k_pad
+        _kernel()(
+            input,
+            b["lengths"],
+            k_pad,
+            out=b["out32"],
+            sorted=kernel_sorted,
+            values=b["vals"] if return_value else None,
+        )
+        b["idx64"].copy_(b["out32"])
+        indices = b["idx64"]
+        values = b["vals"]
+        values = values[:, :k] if return_value else None
+        indices = indices[:, :k]
+        if indices_type is torch.int32:
+            indices = indices.to(torch.int32)
+        if output_idx is not None:
+            output_idx.copy_(indices)
+            indices = output_idx
+        return (values, indices) if return_value else (None, indices)
+
+    # Fallback: shift-only normalization into the kernel's int(x) key domain,
+    # the 3-stage distributed radix, then gather/sort in torch.
     torch.max(input, dim=-1, keepdim=True, out=(b["hi"], b["hi_idx"]))
     torch.sub(input, b["hi"], out=b["norm"])
     b["norm"].add_(255.0).clamp_(0.0, 255.0)
 
-    _kernel()(b["norm"], b["lengths"], k_pad, out=b["out32"])
+    _kernel()(b["norm"], b["lengths"], k_pad, out=b["out32"], small_k_fb=False)
     b["idx64"].copy_(b["out32"])
     torch.gather(input, 1, b["idx64"], out=b["vals"])
 

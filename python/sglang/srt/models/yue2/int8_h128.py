@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 import os
+import weakref
 from pathlib import Path
 
 import torch
@@ -113,6 +114,24 @@ class Int8H128Linear(nn.Linear):
     _qw = None
     _sw = None
     _h = None
+    # q/k/v (and gate/up) share one normalized activation per layer.  Reusing
+    # its rotation+quantization removes the dominant batch-1 overhead; a weak
+    # reference makes the cache safe when the temporary tensor is collected.
+    _act_cache = None
+
+    def _quantized_input(self, x: torch.Tensor, flat: torch.Tensor):
+        cached = Int8H128Linear._act_cache
+        if (
+            cached is not None
+            and cached[0]() is x
+            and cached[1] == x.data_ptr()
+        ):
+            return cached[2], cached[3]
+        h = self._h if self._h is not None else hadamard(_BLOCK, x.device)
+        self._h = h
+        xq, xscale = _quantize_activation(flat, h)
+        Int8H128Linear._act_cache = (weakref.ref(x), x.data_ptr(), xq, xscale)
+        return xq, xscale
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if (
@@ -122,9 +141,7 @@ class Int8H128Linear(nn.Linear):
             and x.shape[-1] == self.in_features
         ):
             flat = x.reshape(1, self.in_features).to(torch.bfloat16)
-            h = self._h if self._h is not None else hadamard(_BLOCK, x.device)
-            self._h = h
-            xq, xscale = _quantize_activation(flat, h)
+            xq, xscale = self._quantized_input(x, flat)
             out = torch.empty(
                 (1, self.out_features), dtype=torch.bfloat16, device=x.device
             )
