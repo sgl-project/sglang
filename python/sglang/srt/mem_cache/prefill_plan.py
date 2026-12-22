@@ -78,9 +78,7 @@ def prefill_alignment(
 
 
 class PrefillCuts(msgspec.Struct, frozen=True, kw_only=True):
-    """Cut constraints for one pass. Always apply them to the current prefix
-    and the limit the budget actually admitted, even after host load-back.
-    """
+    """Apply cuts to the live prefix and budget after host load-back."""
 
     page_size: int
     grid: int = 1
@@ -159,9 +157,7 @@ class PrefillCuts(msgspec.Struct, frozen=True, kw_only=True):
         limit: int,
         alignment: int | None,
     ) -> int:
-        """The caller supplies a limit below the remaining input, including
-        any window cap. Even an exact fill must stay within that limit.
-        """
+        """Even an exact fill must respect the caller's window cap."""
         page_size = self.page_size
         if not self.exact_fill:
             limit = limit // page_size * page_size
