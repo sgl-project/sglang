@@ -3,6 +3,7 @@ import unittest
 import torch
 import torch.nn.functional as F
 
+from sglang.srt.configs.muse_glimmer import MuseGlimmerVisionConfig
 from sglang.srt.models.muse_glimmer import MuseGlimmerVisionModel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -13,8 +14,10 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 class TestMuseGlimmerPixelShuffle(CustomTestCase):
     def test_channel_and_frame_order(self):
         # The adapter expects each channel's 2x2 patch offsets together.
-        model = MuseGlimmerVisionModel.__new__(MuseGlimmerVisionModel)
-        model.merge_size = 2
+        config = MuseGlimmerVisionConfig(
+            hidden_size=16, num_attention_heads=1, num_hidden_layers=0, merge_size=2
+        )
+        model = MuseGlimmerVisionModel(config)
         for grids in ([[2, 4, 6]], [[1, 2, 4], [2, 4, 2]]):
             with self.subTest(grids=grids):
                 patches, expected = [], []
