@@ -12,7 +12,7 @@ flowchart TD
 
     walk["_scan_files → _read_source<br/>ast.parse each .py file"] --> cls
 
-    cls{"_is_communicator(class)<br/>Skip classes named _*,<br/>FlyDSLQuickAllReduce, DeviceCommunicatorBase"}
+    cls{"_is_communicator(class)<br/>Skip classes named _*,<br/>FlyDSLQuickAllReduce, CudaCommunicator,<br/>DeviceCommunicatorBase"}
     cls -- no --> drop1["Ignored"]
     cls -- yes --> meth
 
