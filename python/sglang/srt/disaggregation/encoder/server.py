@@ -4,7 +4,6 @@ import ctypes
 import hashlib
 import logging
 import os
-import pickle
 import time
 import traceback
 from abc import ABC, abstractmethod
@@ -33,6 +32,7 @@ from sglang.srt.disaggregation.encoder.receiver import (
     is_epd_accelerator,
     video_meta_attrs_for,
 )
+from sglang.srt.disaggregation.encoder.wire import async_sock_recv
 from sglang.srt.distributed.parallel_state import (
     create_custom_parallel_group,
     get_default_distributed_backend,
@@ -45,11 +45,7 @@ from sglang.srt.layers.dp_attention import (
     init_dp_gathered_buffer,
     initialize_dp_attention_flags,
 )
-from sglang.srt.managers.io_struct import (
-    ProfileReq,
-    ProfileReqType,
-    async_sock_recv,
-)
+from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.model_executor.model_runner_components.load_model_utils import (
@@ -77,6 +73,8 @@ from sglang.srt.runtime_context import (
     publish,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.media_collectives import gather_errors
+from sglang.srt.utils.media_wire import encode_media
 from sglang.srt.utils.network import (
     NetworkAddress,
     config_socket,
@@ -366,7 +364,7 @@ def _preprocess_layout_digest(ctx: EncodeContext) -> tuple[int, int]:
         tuple(ctx.preprocess_result.token_counts),
         normalize(ctx.preprocess_result.grid_thw),
     )
-    digest = hashlib.blake2b(pickle.dumps(signature), digest_size=16).digest()
+    digest = hashlib.blake2b(encode_media(signature), digest_size=16).digest()
     return (
         int.from_bytes(digest[:8], byteorder="little", signed=True),
         int.from_bytes(digest[8:], byteorder="little", signed=True),
@@ -530,14 +528,7 @@ def _get_mm_feature(mm_inputs, modality):
 
 
 def _normalize_aux_value(val):
-    """Normalize aux values to pickle types compatible with safe_pickle_loads.
-
-    HF multimodal processors (e.g. Qwen3-VL/Omni) emit numpy arrays for
-    fields like ``video_timestamps`` / ``second_per_grid_ts``. ``numpy.*`` is
-    not in SafeUnpickler's allowlist, so the receiver would refuse to load
-    those payloads. Convert numpy values to torch tensors (numeric) or plain
-    Python lists (object dtype) before pickling.
-    """
+    """Keep numeric arrays as tensors and normalize object arrays to lists."""
     if val is None:
         return None
     if isinstance(val, np.ndarray):
@@ -1479,8 +1470,8 @@ class MMEncoder:
             return statuses
 
         errors = (
-            tp_group.all_gather_object(
-                str(local_error) if local_error is not None else None
+            gather_errors(
+                tp_group, str(local_error) if local_error is not None else None
             )
             if tp_group.world_size > 1
             else [str(local_error)]
@@ -2195,21 +2186,15 @@ class MMEncoder:
         endpoint = NetworkAddress.parse(url).to_tcp()
         logger.info(f"{endpoint = }")
 
-        # Serialize data
-        if get_disagg().encoder_transfer_backend == "mooncake":
-            # Mooncake already pushed the embedding via RDMA;
-            new_mm_data = mm_data.copy_without_embedding()
-            serialized_data = pickle.dumps(new_mm_data)
-            buffer = None
-        else:
-            new_mm_data = mm_data.copy_without_embedding()
-            if new_mm_data.error_msg is not None:
-                buffer = None
-                serialized_data = pickle.dumps(new_mm_data)
-            else:
-                embedding_tensor = TensorWrapper(mm_data.embedding)
-                serialized_data = pickle.dumps(new_mm_data)
-                buffer = embedding_tensor.__buffer__()
+        # Only metadata crosses the control socket. Mooncake already wrote the embedding.
+        serialized_data = mm_data.encode_metadata()
+        buffer = None
+        if (
+            get_disagg().encoder_transfer_backend != "mooncake"
+            and mm_data.error_msg is None
+        ):
+            embedding_tensor = TensorWrapper(mm_data.embedding)
+            buffer = embedding_tensor.__buffer__()
 
         transfer_start = time.perf_counter()
         if self.transfer_backend == "zmq_to_scheduler" and url is not None:
