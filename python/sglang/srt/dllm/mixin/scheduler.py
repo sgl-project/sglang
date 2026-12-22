@@ -5,6 +5,7 @@ from array import array
 from functools import partial
 from typing import TYPE_CHECKING, Callable, List, Optional, Set
 
+from sglang.srt.dllm.admission import DllmAdmission, block_quota
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.req import DllmReqPhase
 from sglang.srt.managers.req import Req
@@ -22,6 +23,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.scheduler_components.request_retirer import (
     stream_then_release,
 )
+from sglang.srt.mem_cache.allocation import reuses_block_kv
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
 from sglang.srt.runtime_context import get_exec, get_schedule
@@ -199,27 +201,9 @@ class SchedulerDllmMixin:
                     )
                     continue
 
-                req.dllm_incomplete_ids = array("q")
-                req.dllm_algo_state = None
-
-                # Mirror the resolved block into the committed fill ids so the
-                # prefix cache keys on the real tokens, not the mask block, next
-                # round. Index relative to extend_end (the truncated/
-                # committed length), which can be shorter than
-                # full_untruncated_fill_ids when the staging adder truncates the
-                # block to the KV budget.
-                req.full_untruncated_fill_ids[
-                    req.extend_end - block_size : req.extend_end
-                ] = array("q", next_token_ids)
-
-                # A retracted request may also be re-encoding committed output.
-                len_input = req.seqlen
-                len_fill = req.extend_end
-                if len_fill <= len_input:
+                next_token_ids = req.commit_dllm_block(next_token_ids)
+                if not next_token_ids:
                     continue
-
-                if len_fill - len(next_token_ids) < len_input:
-                    next_token_ids = next_token_ids[len_input - len_fill :]
 
                 self.metrics_reporter.num_generated_tokens += len(next_token_ids)
                 req.output_ids.extend(next_token_ids)
@@ -338,6 +322,7 @@ class SchedulerDllmMixin:
         self: Scheduler, running_bs: int, running_batch: ScheduleBatch
     ) -> PrefillAdder:
         """Create a prefill adder configured for DLLM scheduling."""
+        mixed_tokens = running_bs if self.is_mixed_chunk else 0
         return PrefillAdder(
             self.page_size,
             self.tree_cache,
@@ -346,21 +331,23 @@ class SchedulerDllmMixin:
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             self.chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            mixed_tokens,
             self.priority_scheduling_preemption_threshold,
             prefill_max_requests=get_schedule().prefill_max_requests,
-            dllm_config=self.dllm_config,
+            block_tokens=block_quota(
+                self.dllm_config, input_tokens=self.max_prefill_tokens - mixed_tokens
+            ),
         )
 
     def _process_dllm_batches(
         self: Scheduler, adder: PrefillAdder, running_batch: ScheduleBatch
     ) -> ForwardMode:
         """Process prefill or decode batches for DLLM."""
-        # Try prefill batch first
+        admission = DllmAdmission(self.dllm_config, adder)
         prefill_reqs = self.dllm_manager.get_prefill_requests()
         if prefill_reqs:
             self._process_batch_by_phase(
-                adder,
+                admission,
                 prefill_reqs,
                 DllmReqPhase.STAGING_PREFILL,
                 DllmReqPhase.INCOMING_PREFILL,
@@ -372,9 +359,9 @@ class SchedulerDllmMixin:
                 retained = [
                     req
                     for req in self.dllm_manager.get_decode_requests()
-                    if req.dllm_incomplete_ids and req.kv.holds_kv
+                    if reuses_block_kv(req)
                 ]
-                self.process_dllm_staging_reqs(adder, retained)
+                admission.add_staged_reqs(retained)
                 if adder.can_run_list:
                     return ForwardMode.DLLM_EXTEND
             return (
@@ -386,7 +373,7 @@ class SchedulerDllmMixin:
             # Fall back to decode batch
             decode_reqs = self.dllm_manager.get_decode_requests()
             self._process_batch_by_phase(
-                adder,
+                admission,
                 decode_reqs,
                 DllmReqPhase.STAGING_DECODE,
                 DllmReqPhase.INCOMING_DECODE,
@@ -396,7 +383,7 @@ class SchedulerDllmMixin:
 
     def _process_batch_by_phase(
         self,
-        adder: PrefillAdder,
+        admission: DllmAdmission,
         batch: List[Req],
         staging_phase: DllmReqPhase,
         incoming_phase: DllmReqPhase,
@@ -405,14 +392,14 @@ class SchedulerDllmMixin:
         """Process a batch, separating staging and incoming requests."""
         staging_reqs = [req for req in batch if req.dllm_phase == staging_phase]
         if staging_reqs:
-            staging_result = self.process_dllm_staging_reqs(adder, staging_reqs)
+            staging_result = admission.add_staged_reqs(staging_reqs)
             if staging_result != AddReqResult.CONTINUE:
                 return
 
         incoming_reqs = [req for req in batch if req.dllm_phase == incoming_phase]
         if incoming_reqs:
             self.process_dllm_incoming_reqs(
-                adder, incoming_reqs, running_batch=running_batch
+                admission, incoming_reqs, running_batch=running_batch
             )
 
     def _update_state_for_batch(self: Scheduler, adder: PrefillAdder) -> None:
@@ -457,11 +444,12 @@ class SchedulerDllmMixin:
 
     def process_dllm_incoming_reqs(
         self: Scheduler,
-        adder: PrefillAdder,
+        admission: DllmAdmission,
         reqs: List[Req],
         running_batch: ScheduleBatch,
     ) -> AddReqResult:
         """Process incoming DLLM requests with resource allocation and preemption."""
+        adder = admission.adder
         res = AddReqResult.CONTINUE
         for req in reqs:
             # Check if batch is full
@@ -481,10 +469,8 @@ class SchedulerDllmMixin:
 
             # Prepare and add request
             req.init_next_round_input(self.tree_cache)
-            res = adder.add_one_req(
-                req,
-                has_chunked_req=True,
-                truncation_align_size=self.truncation_align_size,
+            res = admission.add_incoming(
+                req, truncation_align_size=self.truncation_align_size
             ).scan_verdict
 
             if res != AddReqResult.CONTINUE:
@@ -493,16 +479,6 @@ class SchedulerDllmMixin:
                 break
 
         return res
-
-    def process_dllm_staging_reqs(
-        self: Scheduler, adder: PrefillAdder, reqs: List[Req]
-    ) -> AddReqResult:
-        """Keep scanning for blocks that can reuse KV, but stop new admissions."""
-        result = AddReqResult.CONTINUE
-        for req in reqs:
-            if adder.add_dllm_staging_req(req) == AddReqResult.NO_TOKEN:
-                result = AddReqResult.NO_TOKEN
-        return result
 
 
 class DllmManager:

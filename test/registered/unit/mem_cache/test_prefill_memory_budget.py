@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.dllm.admission import DllmAdmission, block_quota
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req, ReqKvInfo
@@ -917,8 +918,9 @@ class TestDecodeProjection(unittest.TestCase):
         self.assertGreater(bound_admits, 100)
 
 
-def _dllm_adder(allocator, cache, *, block_size):
-    return PrefillAdder(
+def _dllm_admission(allocator, cache, *, block_size):
+    config = DllmConfig("LowConfidence", {}, block_size, 15, 2)
+    adder = PrefillAdder(
         page_size=allocator.page_size,
         tree_cache=cache,
         token_to_kv_pool_allocator=allocator,
@@ -926,14 +928,9 @@ def _dllm_adder(allocator, cache, *, block_size):
         new_token_ratio=1.0,
         rem_input_tokens=2 * block_size,
         rem_chunk_tokens=None,
-        dllm_config=DllmConfig(
-            "LowConfidence",
-            {},
-            block_size=block_size,
-            mask_id=15,
-            max_running_requests=2,
-        ),
+        block_tokens=block_quota(config, input_tokens=2 * block_size),
     )
+    return DllmAdmission(config, adder)
 
 
 class TestFixedPrefillMemoryBudget(unittest.TestCase):
@@ -961,37 +958,54 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
         setup_allocator_context()
         allocator = self._allocator()
         allocator.swa_available_size = lambda: 4
-        adder = _dllm_adder(allocator, _cache(), block_size=8)
+        admission = _dllm_admission(allocator, _cache(), block_size=8)
+        adder = admission.adder
 
         def block(rid):
-            req = Req(rid, None, array("q", range(8)), SamplingParams(max_new_tokens=8))
+            req = Req(
+                rid,
+                None,
+                array("q", range(8)),
+                SamplingParams(max_new_tokens=8),
+                dllm_config=DllmConfig("LowConfidence", {}, 8, 15, 2),
+            )
             req.refresh_fill_ids()
             return req
 
         fresh = block("fresh")
-        self.assertEqual(adder.add_dllm_staging_req(fresh), AddReqResult.NO_TOKEN)
+        self.assertEqual(admission.add_staged(fresh), AddReqResult.NO_TOKEN)
         self.assertFalse(adder.can_run_list)
 
         retained = block("retained")
         retained.dllm_incomplete_ids = retained.origin_input_ids
         retained.kv.req_pool_idx = 1
-        self.assertEqual(adder.add_dllm_staging_req(retained), AddReqResult.CONTINUE)
+        self.assertEqual(admission.add_staged(retained), AddReqResult.CONTINUE)
         self.assertEqual(adder.can_run_list, [retained])
-        self.assertEqual(adder.rem_dllm_tokens, 8)
+        self.assertEqual(adder.rem_block_tokens, 8)
         self.assertEqual(adder.memory_budget.remaining_window_tokens, 4)
 
         allocator.swa_available_size = lambda: 8
-        adder.add_dllm_staging_req(fresh)
+        admission.add_staged(fresh)
         self.assertEqual(adder.can_run_list, [retained, fresh])
 
     def test_dllm_full_only_pool_needs_no_window_rows(self):
         setup_allocator_context()
         allocator = TokenToKVPoolAllocator(8, torch.bfloat16, "cpu", None, False)
         cache = RadixCache.create_simulated(mock_allocator=allocator)
-        adder = _dllm_adder(allocator, cache, block_size=8)
-        self.assertEqual(adder._get_dllm_remain_tokens(), 8)
+        budget = create_prefill_budget(allocator, cache)
+        self.assertEqual(
+            budget.block_limit(
+                None, compute_tokens=16, width=8, aligned=True, reuses_kv=False
+            ),
+            8,
+        )
         allocator.alloc(1)
-        self.assertEqual(adder._get_dllm_remain_tokens(), 0)
+        self.assertEqual(
+            budget.block_limit(
+                None, compute_tokens=16, width=8, aligned=True, reuses_kv=False
+            ),
+            0,
+        )
 
     def test_ring_slot_is_reserved_once_per_request(self):
         """A chunked continuation takes no second ring slot, and the last

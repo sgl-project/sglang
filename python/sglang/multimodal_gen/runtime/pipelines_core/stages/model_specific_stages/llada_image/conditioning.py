@@ -328,7 +328,6 @@ class LLaDAImageTextEncoderRunner:
             self.server_args.max_prefill_tokens,
             chunked_prefill_size,
             prefill_max_requests=len(reqs),
-            dllm_config=None,
         )
         with self.tree_cache.prefill_scan(
             adder.memory_budget, num_candidates=len(reqs)

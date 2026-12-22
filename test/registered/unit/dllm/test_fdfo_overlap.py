@@ -7,8 +7,10 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.arg_groups.dllm_hook import handle_dllm_inference
 from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.arg_groups.overrides import _dllm_overlap_disable
+from sglang.srt.dllm.admission import DllmAdmission, block_quota
 from sglang.srt.dllm.algorithm.base import DeviceStepAlgorithm
 from sglang.srt.dllm.algorithm.gemma4_renoise import Gemma4Renoise
 from sglang.srt.dllm.algorithm.joint_threshold import JointThreshold
@@ -31,6 +33,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.prefill_budget import PrefillBudget
+from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, override_platform
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -49,7 +52,14 @@ class TestFdfoOverlap(CustomTestCase):
                 disable_overlap_schedule=False, pp_size=1
             )
         )
-        self.config = DllmConfig("LowConfidence", {}, 4, 15, 8, True)
+        self.config = DllmConfig(
+            algorithm="LowConfidence",
+            algorithm_config={},
+            block_size=4,
+            mask_id=15,
+            max_running_requests=8,
+            first_done_first_out_mode=True,
+        )
         self.scheduler = SchedulerDllmMixin()
         self.scheduler.dllm_config = self.config
         self.scheduler.model_config = SimpleNamespace(context_len=64)
@@ -244,6 +254,27 @@ class TestFdfoOverlap(CustomTestCase):
             req, checkpoint=False
         )
 
+    def test_resolution_keeps_dllm_on_the_block_scheduler(self):
+        args = ServerArgs(
+            model_path="dummy",
+            device="cuda",
+            dllm_algorithm="LowConfidence",
+            page_size=4,
+            pp_size=2,
+            cuda_graph_config=CudaGraphConfig(),
+            disaggregation_mode="prefill",
+            enable_mixed_chunk=True,
+        )
+        with (
+            override_platform(is_cuda=True),
+            patch.object(DllmConfig, "from_server_args", return_value=self.config),
+        ):
+            handle_dllm_inference(args)
+        config = resolved_view(args)
+        self.assertEqual(config.pp_size, 1)
+        self.assertEqual(config.disaggregation_mode, "null")
+        self.assertFalse(config.enable_mixed_chunk)
+
     def test_overlap_gate(self):
         args = dict(
             dllm_algorithm="LowConfidence",
@@ -338,7 +369,14 @@ class TestFdfoOverlap(CustomTestCase):
 
     def test_step_falls_back_to_highest_confidence_position(self):
         algo = LowConfidence(
-            DllmConfig("LowConfidence", {"threshold": 0.5}, 4, 0, 2, True)
+            DllmConfig(
+                algorithm="LowConfidence",
+                algorithm_config={"threshold": 0.5},
+                block_size=4,
+                mask_id=0,
+                max_running_requests=2,
+                first_done_first_out_mode=True,
+            )
         )
         input_ids = torch.tensor([[0, 0, 3, 4], [1, 2, 3, 4]], dtype=torch.int64)
         logits = torch.zeros((2, 4, 6))
@@ -563,8 +601,31 @@ class TestFdfoOverlap(CustomTestCase):
             rem_input_tokens=rem_input_tokens,
             rem_chunk_tokens=None,
             num_mixed_decode_tokens=0,
-            dllm_config=self.config,
+            block_tokens=block_quota(self.config, input_tokens=rem_input_tokens),
         )
+
+    def test_context_can_split_but_its_next_canvas_cannot(self):
+        self.config.requires_separate_context_encoding = True
+        req = self.req([1] * 5)
+        for prefix, budget, end in ((0, 3, 3), (3, 3, 5), (5, 3, None), (5, 4, 9)):
+            with self.subTest(prefix=prefix, budget=budget):
+                req.prefix_len = prefix
+                req.init_next_round_input()
+                adder = self._make_prefill_adder(
+                    available_size=64, rem_input_tokens=budget
+                )
+                mode = self.scheduler._process_dllm_batches(
+                    adder, ScheduleBatch(reqs=[])
+                )
+                if end is None:
+                    self.assertFalse(adder.can_run_list)
+                else:
+                    self.assertEqual(adder.can_run_list, [req])
+                    self.assertEqual(req.extend_end, end)
+                    self.assertEqual(
+                        mode,
+                        ForwardMode.EXTEND if prefix < 5 else ForwardMode.DLLM_EXTEND,
+                    )
 
     def test_revisit_can_run_when_a_new_block_would_be_truncated(self):
         fresh = self.req([1], limit=4096)
@@ -573,7 +634,7 @@ class TestFdfoOverlap(CustomTestCase):
         retained.kv.req_pool_idx = 1
 
         adder = self._make_prefill_adder(available_size=3, rem_input_tokens=8)
-        result = self.scheduler.process_dllm_staging_reqs(adder, [fresh, retained])
+        result = DllmAdmission(self.config, adder).add_staged_reqs([fresh, retained])
         self.assertEqual(result, AddReqResult.NO_TOKEN)
         self.assertEqual(adder.can_run_list, [retained])
         self.assertEqual(retained.extend_len, 4)
@@ -581,7 +642,9 @@ class TestFdfoOverlap(CustomTestCase):
         self.assertEqual(adder.memory_budget.current_offset, 0)
 
         adder.memory_budget.allocator.available_size.return_value = 4
-        self.assertEqual(adder.add_dllm_staging_req(fresh), AddReqResult.CONTINUE)
+        self.assertEqual(
+            DllmAdmission(self.config, adder).add_staged(fresh), AddReqResult.CONTINUE
+        )
         self.assertEqual(fresh.extend_len, 4)
 
     def test_blocked_staging_keeps_scanning_but_skips_incoming(self):
@@ -607,8 +670,8 @@ class TestFdfoOverlap(CustomTestCase):
         fresh_b = self.req([3], limit=4096)
 
         adder = self._make_prefill_adder(available_size=32, rem_input_tokens=16)
-        result = self.scheduler.process_dllm_staging_reqs(
-            adder, [fresh_a, retained, fresh_b]
+        result = DllmAdmission(self.config, adder).add_staged_reqs(
+            [fresh_a, retained, fresh_b]
         )
         self.assertEqual(result, AddReqResult.CONTINUE)
         self.assertEqual(adder.can_run_list, [fresh_a, retained, fresh_b])
@@ -700,7 +763,7 @@ class TestFdfoOverlap(CustomTestCase):
                 else:
                     self.assertEqual(mode, ForwardMode.DLLM_EXTEND)
                     self.assertEqual(adder.can_run_list, [req])
-                    self.assertEqual(adder.rem_dllm_tokens, 0)
+                    self.assertEqual(adder.rem_block_tokens, 0)
                     self.assertEqual(adder.memory_budget.current_offset, 0)
 
 
