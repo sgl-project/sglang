@@ -88,6 +88,7 @@ def _finished_turn(storage, session_id):
         origin_input_ids=list(range(4)),
         output_ids=[],
         finished_reason=FINISH_LENGTH(length=0),
+        to_finish=None,
         finished_len=0,
         swa_branching_seqlen=None,
         lock=None,

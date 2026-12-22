@@ -189,7 +189,7 @@ def test_streaming_session_eviction_trim_media_and_dflash_bonus():
         MultimodalInputs(mm_items=[mm]),
         True,
     )
-    sess._inflight, sess._inflight_req = True, req
+    sess._inflight_req = req
     ss.slots["ev1"] = SessionSlot(kv=kv, publishes_prompt=False)
     with patch.object(MultimodalDataItem, "release_transport_proxies") as mock_rel:
         assert ss.try_cache_finished_req(req) is True
@@ -212,15 +212,16 @@ def test_session_abort_identity_guard_and_match_tree_bypass():
         [1, 2], _pos(0, 2), evict_to=None, prefill_only=False
     )
     req_a = NS(eviction_request=ev, kv=ReqKvInfo())
-    sess._inflight, sess._inflight_req = True, req_a
+    sess._inflight_req = req_a
     sess.abort_req(NS(eviction_request=None, kv=ReqKvInfo()))
     assert sess._inflight is True and sess._inflight_req is req_a
     sess.abort_req(req_a)
     assert sess._inflight is False and sess.eviction_state.failed is False
-    # Direct _inflight=True without _inflight_req still clears on abort_req(req).
-    sess._inflight = True
+    # A late abort from the previous turn cannot clear its successor.
+    next_req = NS(eviction_request=None, kv=ReqKvInfo())
+    sess._inflight_req = next_req
     sess.abort_req(req_a)
-    assert sess._inflight is False
+    assert sess._inflight_req is next_req
 
     empty = object()
     fail = MagicMock(side_effect=AssertionError("must not match tree"))

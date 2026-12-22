@@ -81,6 +81,18 @@ class _FakeInnerCache:
     def checkpoint(self, req, *, up_to):
         pass
 
+    def claim_kv_row(self, req):
+        return self.session.try_cache_finished_req(req)
+
+    def on_release(self, req, *, checkpointed):
+        pass
+
+    def finish(self, handle, outcome):
+        pass
+
+    def supports_prefix_sharing(self):
+        return False
+
     def supports_mamba(self):
         return self.mamba
 
@@ -157,6 +169,100 @@ def _finished_turn(tree_cache, req):
     req.finished_reason = FINISH_LENGTH(length=0)
     assert tree_cache.session.try_cache_finished_req(req)
     return tree_cache.session.slots[req.session.session_id]
+
+
+@pytest.mark.parametrize("retry", [True, False])
+def test_retraction_keeps_the_append_private(retry):
+    """A yielded turn cannot be appended to or forked until it succeeds."""
+    from array import array
+
+    from sglang.srt.managers.io_struct import SessionParams, TokenizedGenerateReqInput
+    from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.sampling.sampling_params import SamplingParams
+    from sglang.srt.session.session_controller import Session, SessionController
+
+    session = Session(128, "s", streaming=True)
+    cache = _single_row_cache()
+    retirer = RequestRetirer(
+        tree_cache=cache,
+        beam_coordinator=SimpleNamespace(retire_group=lambda req: None),
+        hisparse_coordinator=None,
+        uocr_runtime=None,
+        sampling_params_pool=SimpleNamespace(release=lambda req: None),
+        send_abort_output=None,
+        stream_output=None,
+    )
+
+    def append(rid, ids, parent=None):
+        packet = TokenizedGenerateReqInput(
+            rid=rid,
+            input_text="",
+            input_ids=array("q", ids),
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=8),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            session_params=SessionParams(
+                id="s", rid=parent, offset=-1 if parent else None
+            ),
+        )
+        return session.create_req(packet, None, 128, set())
+
+    def run(req, tokens):
+        req.refresh_fill_ids()
+        if not req.kv.holds_kv:
+            req.kv = ReqKvInfo(req_pool_idx=0)
+        cache.session.take(req)
+        req.output_ids.extend(tokens)
+        req.refresh_fill_ids()
+        req.kv.set_row_len(len(req.full_untruncated_fill_ids) - 1)
+
+    def finish(req):
+        req.finish_outside_step(FINISH_LENGTH(length=len(req.output_ids)))
+        retirer.release(req, checkpoint=False)
+
+    reset_context()
+    publish(ServerArgs(model_path="dummy"), role="scheduler")
+    try:
+        with get_parallel().override(tp_rank=0):
+            a = append("A", [1, 2])
+            run(a, [3])
+            finish(a)
+            b = append("B", [4, 5])
+            cache.session.try_match_prefix(
+                SimpleNamespace(req=b, key=b.origin_input_ids, cow_mamba=False)
+            )
+            run(b, [6, 8])
+            assert retirer.retract(b, evict_for_req_count=0, offload_kv=False)
+            assert SessionController._has_live_readers(session)
+            assert append("blocked", [7]).to_finish is not None
+            assert list(append("fork-a", [7], "A").origin_input_ids) == [1, 2, 7]
+            assert append("fork-b", [7], "B").to_finish is not None
+            assert cache.req_to_token_pool.free_slots == [0]
+            assert not cache.session.slots
+            if retry:
+                run(b, [9])
+                finish(b)
+                assert b.session is session
+                expected = [1, 2, 3, 4, 5, 6, 8, 9, 7]
+            else:
+                b.finish_outside_step(FINISH_ABORT("cancelled"))
+                retirer.release(b, checkpoint=False)
+                expected = [1, 2, 3, 7]
+            assert not SessionController._has_live_readers(session)
+            c = append("C", [7])
+            assert list(c.origin_input_ids) == expected
+            session.finish_req(b)
+            assert session._inflight_req is c
+            assert list(session.turns) == ["B" if retry else "A"]
+    finally:
+        reset_context()
 
 
 def test_finished_turn_leaves_its_record_in_the_slot():
@@ -346,9 +452,8 @@ def test_npu_checks_turn_history_before_page_rewind(monkeypatch, eviction):
     assert turn.kv.kv_committed_len == turn.kv.kv_allocated_len == 4
 
 
-def test_preabort_detaches_session_and_preserves_slot():
-    """A request aborted before its match is detached from the session; the
-    slot stays intact."""
+def test_preabort_preserves_the_slot_until_retirement():
+    """Matching a pending abort cannot settle the turn or consume the slot."""
     req_to_token = torch.arange(256, dtype=torch.int32).reshape(2, 128)
     req_to_token_pool = _FakeReqToTokenPool(req_to_token)
     allocator = _FakeAllocator(page_size=16)
@@ -385,7 +490,8 @@ def test_preabort_detaches_session_and_preserves_slot():
         )
     )
 
-    assert req.session is None
+    assert req.session is not None
+    tree_cache.session.take(req)
     slot = tree_cache.session.slots["session-a"]
     assert slot.kv.req_pool_idx == 0
     assert slot.kv.kv_committed_len == 48
