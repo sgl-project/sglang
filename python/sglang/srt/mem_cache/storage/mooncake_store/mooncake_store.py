@@ -1128,7 +1128,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             raise TypeError("Mooncake Store Register Buffer Error.") from err
         if (
             self.unified_suffixes is None
-            and getattr(self, "split_factor", 1) == 1
+            and not getattr(self, "should_split_heads", False)
+            and getattr(self, "split_factor", 0) <= 1
             and (self.is_mla_backend or isinstance(self.mha_suffix, str))
         ):
             self.registered_pools[PoolName.KV] = self.mem_pool_host
@@ -1140,7 +1141,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             and getattr(self.mem_pool_host, "kv_buffer", None) is not None
             and PoolName.KV in self.registered_pools
             and self.unified_suffixes is None
-            and getattr(self, "split_factor", 1) == 1
+            and not getattr(self, "should_split_heads", False)
+            and getattr(self, "split_factor", 0) <= 1
             and (self.is_mla_backend or isinstance(self.mha_suffix, str))
         )
 

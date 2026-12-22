@@ -1516,7 +1516,7 @@ class HiCacheController:
 
     def _prefetch_io_workers(self) -> int:
         if getattr(self.storage_backend, "supports_fused_kv_get_v2", False):
-            return 4
+            return 8
         return 1
 
     def _emit_prefetch_ack(self, ack: PrefetchAck) -> None:
@@ -1668,6 +1668,12 @@ class HiCacheController:
         Auxiliary function conducting IO operations for prefetching.
         """
         max_workers = self._prefetch_io_workers()
+        logger.info(
+            "HiCache prefetch IO worker started: max_workers=%d, batch_size=%d, fused_kv_get_v2=%s",
+            max_workers,
+            self._storage_batch_size(),
+            getattr(self.storage_backend, "supports_fused_kv_get_v2", False),
+        )
         if max_workers <= 1:
             # After the stop event the queued operations are still taken, and the
             # worker waits for any producer still alive, so every rank publishes the
