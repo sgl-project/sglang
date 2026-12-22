@@ -910,7 +910,6 @@ class KimiK3MoEHip:
                 gu0 = _k3_bf16_gemm(
                     normed_all_0,
                     moe.shared_experts.gate_up_proj.weight,
-                    out_dtype=torch.float32,
                 )
                 sr0 = _k3_bf16_gemm(
                     moe.shared_experts.act_fn(gu0),
@@ -960,7 +959,6 @@ class KimiK3MoEHip:
                         gu_k = _k3_bf16_gemm(
                             cur_normed,
                             moe.shared_experts.gate_up_proj.weight,
-                            out_dtype=torch.float32,
                         )
                         sr_k = _k3_bf16_gemm(
                             moe.shared_experts.act_fn(gu_k),
@@ -998,7 +996,6 @@ class KimiK3MoEHip:
                 gate_up = _k3_bf16_gemm(
                     normed_all,
                     moe.shared_experts.gate_up_proj.weight,
-                    out_dtype=torch.float32,
                 )
                 shared_rows = _k3_bf16_gemm(
                     moe.shared_experts.act_fn(gate_up),
@@ -1083,7 +1080,6 @@ class KimiK3MoEHip:
                 gu2 = _k3_bf16_gemm(
                     normed_all_2,
                     moe.shared_experts.gate_up_proj.weight,
-                    out_dtype=torch.float32,
                 )
                 sr2 = _k3_bf16_gemm(
                     moe.shared_experts.act_fn(gu2),
@@ -1171,7 +1167,6 @@ class KimiK3MoEHip:
             gu1 = _k3_bf16_gemm(
                 normed_all_1,
                 moe.shared_experts.gate_up_proj.weight,
-                out_dtype=torch.float32,
             )
             sr1 = _k3_bf16_gemm(
                 moe.shared_experts.act_fn(gu1),
@@ -1189,7 +1184,6 @@ class KimiK3MoEHip:
             gu2 = _k3_bf16_gemm(
                 normed_all_2,
                 moe.shared_experts.gate_up_proj.weight,
-                out_dtype=torch.float32,
             )
             sr2 = _k3_bf16_gemm(
                 moe.shared_experts.act_fn(gu2),
