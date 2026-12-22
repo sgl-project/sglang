@@ -249,12 +249,11 @@ def _recv_buffer(
     value: TensorMetadata, all_gather_group: Optional["GroupCoordinator"]
 ) -> torch.Tensor:
     """The buffer one tensor of a tensor dict message is received into."""
-    tensor = torch.empty(value.size, dtype=value.dtype, device=value.device)
+    size = value.size
     if _is_send_allgather_slice(value, all_gather_group):
-        tensor = tensor.reshape(all_gather_group.world_size, -1)[
-            all_gather_group.rank_in_group
-        ]
-    return tensor
+        # All-gather allocates its own output. Only receive the local flat shard.
+        size = (size.numel() // all_gather_group.world_size,)
+    return torch.empty(size, dtype=value.dtype, device=value.device)
 
 
 class HostTensorDictPart(msgspec.Struct, frozen=True):
@@ -2262,27 +2261,14 @@ class GroupCoordinator:
         # ---- 2. Prepare recv buffers and collect all tensor ops ----
         recv_tensor_dict: Dict[str, Any] = {}
         tensor_ops: List[torch.distributed.P2POp] = []
-        recv_tensor_info: List[
-            Tuple[str, torch.Tensor, bool, Optional[torch.Size]]
-        ] = []
+        recv_tensor_info: List[Tuple[str, torch.Tensor, TensorMetadata]] = []
 
         for key, value in recv_metadata_list:
             if isinstance(value, TensorMetadata):
-                tensor = torch.empty(value.size, dtype=value.dtype, device=value.device)
+                tensor = _recv_buffer(value, recv_all_gather_group)
                 if tensor.numel() == 0:
                     recv_tensor_dict[key] = tensor
                     continue
-
-                use_all_gather = (
-                    recv_all_gather_group is not None
-                    and tensor.numel() % recv_all_gather_group.world_size == 0
-                )
-                orig_shape = None
-                if use_all_gather:
-                    orig_shape = tensor.shape
-                    tensor = tensor.reshape(recv_all_gather_group.world_size, -1)[
-                        recv_all_gather_group.rank_in_group
-                    ]
 
                 comm_group = metadata_group if tensor.is_cpu else group
                 tensor_ops.append(
@@ -2293,7 +2279,7 @@ class GroupCoordinator:
                         group=comm_group,
                     )
                 )
-                recv_tensor_info.append((key, tensor, use_all_gather, orig_shape))
+                recv_tensor_info.append((key, tensor, value))
             else:
                 recv_tensor_dict[key] = value
 
@@ -2327,10 +2313,10 @@ class GroupCoordinator:
                 req.wait()
 
         # ---- 4. Post-process received tensors (all_gather if needed) ----
-        for key, tensor, use_all_gather, orig_shape in recv_tensor_info:
-            if use_all_gather:
+        for key, tensor, value in recv_tensor_info:
+            if _is_send_allgather_slice(value, recv_all_gather_group):
                 tensor = recv_all_gather_group.all_gather(tensor, dim=0)
-                tensor = tensor.reshape(orig_shape)
+                tensor = tensor.reshape(value.size)
             recv_tensor_dict[key] = tensor
 
         return recv_tensor_dict
