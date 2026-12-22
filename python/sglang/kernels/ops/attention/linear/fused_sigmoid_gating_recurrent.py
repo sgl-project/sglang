@@ -7,7 +7,6 @@ import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 from sglang.srt.utils import (
     get_device_sm,
     is_cuda,
@@ -421,11 +420,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                     + cache_idx * cache_steps * HV * K * V
                     + step_offset
                     + i_hv * K * V
-                    + (
-                        o_v[:, None] * K + o_k[None, :]
-                        if STATE_CONTIG
-                        else o_v[None, :] * K + o_k[:, None]
-                    )
+                    + o_v[None, :] * K
+                    + o_k[:, None]
                 )
                 b_h = tl.load(cache_ptr, mask=mask_h, other=0).to(tl.float32)
 
@@ -570,10 +566,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                 # the compiler pick a plain multiply.
                 b_h = tl.fma(
                     b_h,
-                    b_gate_multiplier[None, :]
-                    if STATE_CONTIG
-                    else b_gate_multiplier[:, None],
-                    tl.zeros((BV, BK) if STATE_CONTIG else (BK, BV), tl.float32),
+                    b_gate_multiplier[:, None],
+                    tl.zeros((BK, BV), tl.float32),
                 )
             else:
                 b_h *= tl.exp(b_g[None, :] if STATE_CONTIG else b_g[:, None])
@@ -591,24 +585,13 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
 
         # Update hidden state: h += k[:, None] * v[None, :]
         if MATCH_CUTEDSL_DECODE:
-            b_h = tl.fma(
-                b_k[None, :] if STATE_CONTIG else b_k[:, None],
-                b_v[:, None] if STATE_CONTIG else b_v[None, :],
-                b_h,
-            )
+            b_h = tl.fma(b_k[:, None], b_v[None, :], b_h)
         elif (IS_KDA and V == 128) and (BV == 4 and _PTX_NARROW_KDA_ADD):
             # The narrow KDA tile keeps the separate FP32 multiply/add rounding.
             b_h = tl.inline_asm_elementwise(
                 "add.rn.f32 $0, $1, $2;",
                 constraints="=f,f,f",
-                args=[
-                    b_h,
-                    (
-                        b_k[None, :] * b_v[:, None]
-                        if STATE_CONTIG
-                        else b_k[:, None] * b_v[None, :]
-                    ),
-                ],
+                args=[b_h, b_k[:, None] * b_v[None, :]],
                 dtype=tl.float32,
                 is_pure=True,
                 pack=1,
@@ -635,11 +618,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                     + cache_idx * cache_steps * HV * K * V
                     + step_offset
                     + i_hv * K * V
-                    + (
-                        o_v[:, None] * K + o_k[None, :]
-                        if STATE_CONTIG
-                        else o_v[None, :] * K + o_k[:, None]
-                    )
+                    + o_v[None, :] * K
+                    + o_k[:, None]
                 )
                 tl.store(cache_ptr, b_h.to(cache_ptr.dtype.element_ty), mask=mask_h)
 
@@ -754,6 +734,10 @@ def fused_sigmoid_gating_delta_rule_update(
     u_states_buffer: Optional[torch.Tensor] = None,
     k_states_buffer: Optional[torch.Tensor] = None,
     g_states_buffer: Optional[torch.Tensor] = None,
+    # Whether the device is an NPU arch35 (Ascend 950). Passed in by the srt
+    # caller so this shared kernel module needs no hardware_backend import;
+    # it flips plain KDA decode to the state-contiguous tile orientation.
+    npu_arch35: bool = False,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -887,8 +871,8 @@ def fused_sigmoid_gating_delta_rule_update(
     # measured on Ascend 950, TP8 decode). K-axis reductions flip
     # axis 0 -> axis 1: ~1 ulp fp32 vs the default orientation, not
     # bit-exact. Verify / spec-decode paths (state caching, tree
-    # attention, ring writes, state update disable) always keep the
-    # default orientation.
+    # attention, ring writes, state update disable, lossless tuple ring)
+    # always keep the default orientation.
     _use_state_contig = (
         _is_npu
         and is_kda
@@ -896,7 +880,8 @@ def fused_sigmoid_gating_delta_rule_update(
         and intermediate_states_buffer is None
         and retrieve_parent_token is None
         and not cache_ring
-        and is_ascend_950()
+        and u_states_buffer is None
+        and npu_arch35
     )
 
     # PDL (sm90+): chain this kernel behind its producer conv1d_update, which

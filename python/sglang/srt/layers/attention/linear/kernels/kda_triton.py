@@ -15,6 +15,14 @@ from sglang.srt.utils import (
 )
 
 _is_hip = is_hip()
+_is_npu = is_npu()
+if _is_npu:
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35 as _is_npu_arch35
+else:
+
+    def _is_npu_arch35() -> bool:
+        return False
+
 if _is_hip:
     from sglang.kernels.ops.attention.linear import kda_gfx950_prefill
 
@@ -174,6 +182,7 @@ class TritonKDAKernel(LinearAttnKernelBase):
             softplus_threshold=20.0,
             is_kda=True,
             lower_bound=lower_bound,
+            npu_arch35=_is_npu_arch35(),
         )
 
     def target_verify(
