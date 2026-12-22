@@ -1908,15 +1908,7 @@ class Scheduler(
 
         # Init recv skipper and input blocker
         self.recv_skipper = SchedulerRecvSkipper.maybe_create()
-        self.input_blocker = (
-            SchedulerInputBlocker(
-                noop=(
-                    get_parallel().attn_tp_rank != 0 or get_parallel().attn_cp_rank != 0
-                )
-            )
-            if envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.get()
-            else None
-        )
+        self.input_blocker = SchedulerInputBlocker.maybe_create()
 
         configure_gc_logging("Scheduler")
 

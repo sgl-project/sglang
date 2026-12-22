@@ -1,6 +1,5 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -9,7 +8,6 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers import scheduler as scheduler_module  # noqa: E402
 from sglang.srt.managers.scheduler_components.recv_skipper import (  # noqa: E402
     SchedulerRecvSkipper,
 )
@@ -96,21 +94,15 @@ class TestSchedulerInputBlockerSwitch(CustomTestCase):
     def test_colocated_batch_gen_accepts_the_declared_boolean_spellings(self):
         """SGLANG_ENABLE_COLOCATED_BATCH_GEN is a declared boolean, so "yes" turns
         the scheduler's input blocker on just as "1" does."""
-        _publish(self, 1)
         for value, enabled in (("1", True), ("yes", True), ("0", False)):
             with (
                 self.subTest(value=value),
                 envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.override(value),
                 get_parallel().override(attn_tp_rank=0, attn_cp_rank=0),
-                patch.object(scheduler_module, "create_scheduler_watchdog"),
             ):
-                scheduler = scheduler_module.Scheduler.__new__(
-                    scheduler_module.Scheduler
-                )
-                scheduler.server_args = SimpleNamespace(elastic_ep_backend=None)
-                scheduler.init_watch_dog_memory_saver_input_blocker()
+                blocker = SchedulerInputBlocker.maybe_create()
                 self.assertEqual(
-                    isinstance(scheduler.input_blocker, SchedulerInputBlocker),
+                    isinstance(blocker, SchedulerInputBlocker),
                     enabled,
                 )
 
@@ -118,13 +110,6 @@ class TestSchedulerInputBlockerSwitch(CustomTestCase):
         """Only ranks that pull raw requests (attn_tp_rank == 0 and attn_cp_rank == 0)
         run the blocker in active mode; all other ranks must use noop=True so
         handle(None) does not fail its assertion."""
-        override = get_context().override_server_args(
-            scheduler_recv_interval=1,
-            tp_size=4,
-            attn_cp_size=2,
-        )
-        override.install()
-        self.addCleanup(override.restore)
         for attn_tp_rank, attn_cp_rank, expected_noop in (
             (0, 0, False),
             (1, 0, True),
@@ -137,15 +122,10 @@ class TestSchedulerInputBlockerSwitch(CustomTestCase):
                 get_parallel().override(
                     attn_tp_rank=attn_tp_rank, attn_cp_rank=attn_cp_rank
                 ),
-                patch.object(scheduler_module, "create_scheduler_watchdog"),
             ):
-                scheduler = scheduler_module.Scheduler.__new__(
-                    scheduler_module.Scheduler
-                )
-                scheduler.server_args = SimpleNamespace(elastic_ep_backend=None)
-                scheduler.init_watch_dog_memory_saver_input_blocker()
-                self.assertIsInstance(scheduler.input_blocker, SchedulerInputBlocker)
-                self.assertEqual(scheduler.input_blocker._noop, expected_noop)
+                blocker = SchedulerInputBlocker.maybe_create()
+                self.assertIsInstance(blocker, SchedulerInputBlocker)
+                self.assertEqual(blocker._noop, expected_noop)
 
 
 if __name__ == "__main__":
