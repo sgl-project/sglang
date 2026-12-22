@@ -12,12 +12,10 @@ from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
     is_hip,
-    is_npu,
     is_sm90_supported,
 )
 
 _is_hip = is_hip()
-_is_npu = is_npu()
 _is_gfx95 = is_gfx95_supported()
 # The narrow-tile PTX add below has no AMDGCN form and is CUDA-only;
 # other backends (e.g. Ascend NPU) must keep the generic add.
@@ -281,7 +279,6 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     MATCH_CUTEDSL_DECODE: tl.constexpr = False,
     ROUND_STATE_TO_BF16: tl.constexpr = False,
     ROUND_BETA_TO_INPUT_DTYPE: tl.constexpr = False,
-    STATE_CONTIG: tl.constexpr = False,
     # Lossless GDN tuple verify: cache per-position corrected values
     # u (=beta*(v - k^T h)), the l2-normed k and the decay g instead of full
     # [K,V] states. Per-layer shapes [slots, cache_steps, HV, {V,K,-}] (no
@@ -344,13 +341,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
 
     mask_k = o_k < K
     mask_v = o_v < V
-    if STATE_CONTIG:
-        # State-major orientation: the state tile is [BV, BK], matching the
-        # state pool's natural [slot, HV, V, K] row-major layout so state
-        # load/store compile to contiguous bulk copies.
-        mask_h = mask_v[:, None] & mask_k[None, :]
-    else:
-        mask_h = mask_k[:, None] & mask_v[None, :]
+    mask_h = mask_k[:, None] & mask_v[None, :]
 
     if IS_VARLEN:
         num_seqs = tl.num_programs(1) if SPLIT_N_HV_GRID else tl.num_programs(2) // HV
@@ -362,10 +353,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                 p_pad = o + ((i_k * all + pad_token) * HV + i_hv) * V + o_v
                 tl.store(p_pad, 0.0, mask=mask_v)
 
-    if STATE_CONTIG:
-        b_h = tl.zeros([BV, BK], dtype=tl.float32)
-    else:
-        b_h = tl.zeros([BK, BV], dtype=tl.float32)
+    b_h = tl.zeros([BK, BV], dtype=tl.float32)
     if USE_INITIAL_STATE:
         # Slot stride comes from the caller (h0_source.stride(0)): the state pool
         # may be an envelope-strided view (page-major / unified memory), where the
@@ -377,11 +365,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                 h0_source
                 + idx * stride_h0_source
                 + i_hv * K * V
-                + (
-                    o_v[:, None] * K + o_k[None, :]
-                    if STATE_CONTIG
-                    else o_v[None, :] * K + o_k[:, None]
-                )
+                + o_v[None, :] * K
+                + o_k[:, None]
             )
             b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
@@ -570,15 +555,12 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                     tl.zeros((BK, BV), tl.float32),
                 )
             else:
-                b_h *= tl.exp(b_g[None, :] if STATE_CONTIG else b_g[:, None])
+                b_h *= tl.exp(b_g[:, None])
         else:
             b_h *= tl.exp(b_g)
 
         # Delta rule: v -= sum(h * k, dim=0)
-        if STATE_CONTIG:
-            b_v -= tl.sum(b_h * b_k[None, :], 1)
-        else:
-            b_v -= tl.sum(b_h * b_k[:, None], 0)
+        b_v -= tl.sum(b_h * b_k[:, None], 0)
 
         # Apply beta gating: v *= beta
         b_v *= b_beta
@@ -597,16 +579,10 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                 pack=1,
             )
         else:
-            if STATE_CONTIG:
-                b_h += b_k[None, :] * b_v[:, None]
-            else:
-                b_h += b_k[:, None] * b_v[None, :]
+            b_h += b_k[:, None] * b_v[None, :]
 
         # Compute output: o = sum(h * q, dim=0)
-        if STATE_CONTIG:
-            b_o = tl.sum(b_h * b_q[None, :], 1)
-        else:
-            b_o = tl.sum(b_h * b_q[:, None], 0)
+        b_o = tl.sum(b_h * b_q[:, None], 0)
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
 
         # Cache intermediate states if enabled
@@ -680,11 +656,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                     h0_source
                     + idx * stride_h0_source
                     + i_hv * K * V
-                    + (
-                        o_v[:, None] * K + o_k[None, :]
-                        if STATE_CONTIG
-                        else o_v[None, :] * K + o_k[:, None]
-                    )
+                    + o_v[None, :] * K
+                    + o_k[:, None]
                 )
                 tl.store(p_h0, b_h.to(p_h0.dtype.element_ty), mask=mask_h)
 
@@ -734,10 +707,6 @@ def fused_sigmoid_gating_delta_rule_update(
     u_states_buffer: Optional[torch.Tensor] = None,
     k_states_buffer: Optional[torch.Tensor] = None,
     g_states_buffer: Optional[torch.Tensor] = None,
-    # Whether the device is an NPU arch35 (Ascend 950). Passed in by the srt
-    # caller so this shared kernel module needs no hardware_backend import;
-    # it flips plain KDA decode to the state-contiguous tile orientation.
-    npu_arch35: bool = False,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -864,26 +833,6 @@ def fused_sigmoid_gating_delta_rule_update(
         max_cache_len = 0
         stride_rawv_slot = stride_rawk_slot = stride_g_slot = stride_beta_slot = 0
 
-    # KDA decode state-contiguous dispatch (Ascend 950+, env-gated). The
-    # state tile oriented [BV, BK] matches the state pool's natural
-    # [slot, HV, V, K] row-major layout, so state load/store compile to
-    # contiguous bulk copies instead of strided gathers (~4x faster
-    # measured on Ascend 950, TP8 decode). K-axis reductions flip
-    # axis 0 -> axis 1: ~1 ulp fp32 vs the default orientation, not
-    # bit-exact. Verify / spec-decode paths (state caching, tree
-    # attention, ring writes, state update disable, lossless tuple ring)
-    # always keep the default orientation.
-    _use_state_contig = (
-        _is_npu
-        and is_kda
-        and not disable_state_update
-        and intermediate_states_buffer is None
-        and retrieve_parent_token is None
-        and not cache_ring
-        and u_states_buffer is None
-        and npu_arch35
-    )
-
     # PDL (sm90+): chain this kernel behind its producer conv1d_update, which
     # already launches dependents. Bit-exact (scheduling only) — benefits both
     # KDA and GDN recurrent paths.
@@ -966,7 +915,6 @@ def fused_sigmoid_gating_delta_rule_update(
         SEPARATE_RING_INDEX=ring_indices is not None,
         SPLIT_N_HV_GRID=split_n_hv_grid,
         MATCH_CUTEDSL_DECODE=match_cutedsl_decode,
-        STATE_CONTIG=_use_state_contig,
         ROUND_STATE_TO_BF16=round_state_to_bf16,
         ROUND_BETA_TO_INPUT_DTYPE=round_beta_to_input_dtype,
         num_warps=num_warps,
