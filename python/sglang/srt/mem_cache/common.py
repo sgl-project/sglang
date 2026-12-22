@@ -28,6 +28,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_disagg, get_serving, get_spec
@@ -219,20 +220,20 @@ def match_kv_cache(
     tree_cache: BasePrefixCache,
     token_ids: Optional[array] = None,
     *,
-    cow_mamba: bool = False,
-    defer_cow_slot: bool = False,
+    match_mode: PrefixMatchMode = PrefixMatchMode.PROBE,
     max_prefix_len: Optional[int] = None,
     probe_external: bool = True,
 ) -> MatchResult:
-    """Match token_ids against tree_cache and adopt the hit as req's prefix."""
+    """Adopt the matched prefix. Only prefill modes stage a working copy."""
     if token_ids is None:
         token_ids = req.origin_input_ids + req.output_ids
 
     match_result = tree_cache.match_prefix(
         MatchPrefixParams(
             key=_req_radix_key(tree_cache, req, token_ids, max_prefix_len),
-            cow_mamba=cow_mamba,
-            defer_cow_slot=defer_cow_slot,
+            cow_mamba=match_mode is not PrefixMatchMode.PROBE
+            and tree_cache.supports_mamba(),
+            defer_cow_slot=match_mode is PrefixMatchMode.PREFILL_DEFERRED_SLOT,
             req=req,
             probe_external=probe_external,
         )
