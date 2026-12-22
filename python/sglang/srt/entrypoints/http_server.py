@@ -50,7 +50,6 @@ from typing import (
 )
 
 import aiohttp
-import meteorjson
 import numpy as np
 import requests
 import setproctitle
@@ -241,6 +240,7 @@ from sglang.srt.utils.json_response import (
     ORJSONResponse,
     SGLangORJSONResponse,
     dumps_json,
+    loads_json,
     model_json_response,
     orjson_response,
 )
@@ -444,6 +444,14 @@ async def lifespan(fast_api_app: FastAPI):
 
             tool_server = NativeToolServer()
 
+    # Built-in web tools on /v1/chat/completions and /v1/responses serve any
+    # tool-calling model, so they run the configured backend directly instead of
+    # the harmony tool server, and this lifespan owns that client's lifetime.
+    from sglang.srt.entrypoints.search.backend import create_web_search_backend
+
+    web_search_backend = create_web_search_backend()
+    fast_api_app.state.openai_serving_chat.web_search_backend = web_search_backend
+
     try:
         from sglang.srt.entrypoints.openai.serving_responses import (
             OpenAIServingResponses,
@@ -454,6 +462,9 @@ async def lifespan(fast_api_app: FastAPI):
             _global_state.template_manager,
             enable_prompt_tokens_details=True,
             tool_server=tool_server,
+        )
+        fast_api_app.state.openai_serving_responses.web_search_backend = (
+            web_search_backend
         )
     except Exception as e:
         # Optional endpoint; a load failure (e.g. the gpt-oss harmony vocab
@@ -490,8 +501,17 @@ async def lifespan(fast_api_app: FastAPI):
         # Start the HTTP server
         yield
     finally:
-        if tool_server is not None and hasattr(tool_server, "aclose"):
-            await tool_server.aclose()
+        try:
+            if tool_server is not None and hasattr(tool_server, "aclose"):
+                await tool_server.aclose()
+        finally:
+            # One client's close must not leave the other's socket open.
+            if web_search_backend is not None:
+                await web_search_backend.close()
+        if get_spec().speculative_token_map_record:
+            await asyncio.to_thread(
+                _global_state.tokenizer_manager.finish_token_map_record
+            )
         if warmup_thread is not None:
             warmup_thread.join()
         if metrics_renderer is not None:
@@ -500,15 +520,11 @@ async def lifespan(fast_api_app: FastAPI):
 
 # Fast API
 class ORJSONRequest(Request):
-    """Request whose ``json()`` uses meteorjson, for the tens-of-MB multimodal
-    bodies FastAPI would otherwise hand to stdlib json. Stricter than stdlib
-    on bare NaN/Infinity and on numbers past the float64 range: those now 400
-    instead of parsing. Integers past 64 bits decode as floats, not ints.
-    """
+    """Decode requests without rounding large JSON integers to floats."""
 
     async def json(self) -> Any:
         if not hasattr(self, "_json"):
-            self._json = meteorjson.loads(await self.body())
+            self._json = loads_json(await self.body())
         return self._json
 
 
@@ -563,6 +579,7 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
     get_serving,
+    get_spec,
     publish,
 )
 
@@ -2492,7 +2509,7 @@ async def vertex_generate(
     )
     ret = await generate_request(req, raw_request)
     if isinstance(ret, Response) and ret.status_code == 200 and hasattr(ret, "body"):
-        return ORJSONResponse({"predictions": meteorjson.loads(ret.body)})
+        return ORJSONResponse({"predictions": loads_json(ret.body)})
     return ret
 
 
@@ -2854,6 +2871,8 @@ def _mark_server_up(server_args: ServerArgs):
     ):
         kill_process_tree(os.getpid())
         return
+    if get_spec().speculative_token_map_record:
+        _global_state.tokenizer_manager.start_token_map_record_dumps()
     _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
 
