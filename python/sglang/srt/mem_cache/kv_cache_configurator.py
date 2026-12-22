@@ -3508,6 +3508,11 @@ class KVCacheConfigurator:
                     NPUDSATokenToKVPool,
                 )
 
+                # Both peers need the same KV layout even when Prefill uses DCP=1.
+                if not self.is_draft_worker and is_kimi_k31(
+                    self.model_config.hf_config
+                ):
+                    return partial(NPUDSATokenToKVPool, enable_index_k_sharding=True)
                 return NPUDSATokenToKVPool
             return dsa_pool_class
         if _is_npu:
@@ -3957,10 +3962,6 @@ class KVCacheConfigurator:
 
         additional_ratio = 0
         if get_exec().mamba.enable_mamba_extra_buffer:
-            if not get_schedule().launches_before_result:
-                assert not get_exec().mamba.enable_mamba_extra_buffer_lazy, (
-                    "Lazy extra buffer requires overlap schedule (--disable-overlap-schedule is incompatible)"
-                )
             additional_ratio = get_mamba_tracking_slots(
                 extra_buffer=True,
                 overlap=get_schedule().launches_before_result,

@@ -8,8 +8,12 @@ import torch
 
 from sglang.srt.layers.moe.topk import TopKOutputFormat
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    enable_breakable_cuda_graph,
+)
 from sglang.srt.models import deepseek_v2
-from sglang.srt.runtime_context import get_forward
+from sglang.srt.models.deepseek_common import moe_transport
+from sglang.srt.runtime_context import get_context, get_forward, get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -19,6 +23,7 @@ register_cuda_ci(est_time=16, stage="base-b", runner_config="1-gpu-small")
 class DualStreamOperand:
     """Small CUDA computations isolate the custom-op boundary from expert kernels."""
 
+    _fork_alt_stream = deepseek_v2.DeepseekV2MoE._fork_alt_stream
     _can_dual_stream_graph = deepseek_v2.DeepseekV2MoE._can_dual_stream_graph
 
     def __init__(self, replicated):
@@ -64,6 +69,86 @@ class TestDualStreamOutputs(CustomTestCase):
         if torch.version.cuda is None or not torch.cuda.is_available():
             raise unittest.SkipTest("CUDA required")
 
+    def _check_skip_shared(self, operand, value):
+        for breakable in (False, True):
+            with (
+                self.subTest(breakable=breakable),
+                patch.object(deepseek_v2, "get_is_capture_mode", return_value=True),
+                patch.object(
+                    deepseek_v2, "is_in_breakable_cuda_graph", return_value=breakable
+                ),
+                patch.object(operand, "forward_normal", create=True) as normal,
+                patch.object(
+                    operand, "forward_normal_dual_stream", side_effect=AssertionError
+                ),
+            ):
+                deepseek_v2.DeepseekV2MoE.forward(
+                    operand, value, skip_shared_experts=True, leave_output_sum=True
+                )
+                normal.assert_called_once()
+                self.assertTrue(normal.call_args.kwargs["skip_shared_experts"])
+
+    def test_local_shared_replay(self):
+        moe = DualStreamOperand(replicated=True)
+        value = torch.randn(4, 128, device="cuda", dtype=torch.bfloat16)
+        local = torch.empty_like(value)
+        expected_stream = moe.alt_stream
+
+        def shared(x):
+            self.assertIs(x, value)
+            self.assertEqual(torch.cuda.current_stream(), expected_stream)
+            return x * 0.5
+
+        def invoke(abort=False):
+            stage = moe_transport.MoeRowTransport(
+                moe,
+                value,
+                SimpleNamespace(dp_padding_mode=None),
+                None,
+                None,
+                boundary_reduction="ar",
+                use_cp=False,
+            )
+            try:
+                if not abort:
+                    return stage.return_output(stage.input * 2)
+            finally:
+                stage.release()
+
+        moe._forward_shared_experts = shared
+        with (
+            get_context().override_server_args(moe_a2a_backend="none"),
+            get_parallel().override(
+                tp_size=2, attn_dp_size=2, attn_tp_size=1, moe_ep_size=2
+            ),
+            patch.multiple(
+                moe_transport,
+                SHARED_EXPERT_LOCAL=True,
+                dp_gather=lambda x, _: torch.cat((x + 10, x)),
+                return_to_dp_local=lambda x, *_: local.copy_(x.chunk(2)[1]),
+            ),
+        ):
+            self.assertIs(invoke(), local)
+            torch.testing.assert_close(local, value * 2 + value * 0.5)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                result = invoke()
+            for offset in (1, -3):
+                value.add_(offset)
+                graph.replay()
+                torch.testing.assert_close(result, value * 2 + value * 0.5)
+            # Even a dropped invocation must rejoin the capture stream.
+            with torch.cuda.graph(torch.cuda.CUDAGraph()):
+                invoke(abort=True)
+
+            expected_stream = torch.cuda.current_stream()
+            for guard in (
+                get_parallel().override(tp_size=4, attn_tp_size=2, moe_ep_size=4),
+                enable_breakable_cuda_graph(),
+            ):
+                with guard:
+                    torch.testing.assert_close(invoke(), value * 2 + value * 0.5)
+
     def test_dispatch_compile_and_replay_preserve_separate_replicated_shared(self):
         for replicated in (False, True):
             with self.subTest(replicated=replicated):
@@ -100,6 +185,7 @@ class TestDualStreamOutputs(CustomTestCase):
                     self.assertIsInstance(selected, deepseek_v2.MergedMoEOutput)
                     self.assertEqual(operand.calls, 1)
                     if replicated:
+                        self._check_skip_shared(operand, value)
                         torch.testing.assert_close(
                             selected.routed, torch.sin(value) * 0.25
                         )
