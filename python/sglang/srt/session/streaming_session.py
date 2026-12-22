@@ -80,6 +80,82 @@ class SessionSlot:
     # An active row, including a transfer destination, has no parked prefix.
     parked: Optional[ParkedPrefix] = None
 
+    def checkpoints_into_tree(self, req: Req) -> bool:
+        return self.publishes_prompt or req.shares_history
+
+
+class SessionCut(msgspec.Struct, frozen=True):
+    """Last private match, independent of the reported prefix or a row loan."""
+
+    parked: ParkedPrefix
+    prefix_len: int
+
+    def resolve(self, session: StreamingSession, req: Req) -> SessionSlot | None:
+        slot = session.find_parked_slot(req)
+        return slot if slot is not None and slot.parked is self.parked else None
+
+    def returned_tokens(
+        self, slot: SessionSlot, page: int, window: str | None = None
+    ) -> int:
+        """Whole private pages on the same parked row, excluding window holes."""
+        if slot.parked is not self.parked:
+            return 0
+        kv = slot.kv
+        start = ceil_align(self.prefix_len, page)
+        end = ceil_align(kv.kv_allocated_len, page)
+        if window is None:
+            return max(0, end - start)
+        lo = max(start, kv.window_dead_lo(page))
+        hi = min(end, kv.get_evicted_seqlen(window))
+        return max(0, end - start - max(0, ceil_align(hi, page) - lo))
+
+
+class SessionMatch(msgspec.Struct, kw_only=True):
+    """A private hit with a trial view of the row for one admission decision."""
+
+    session: StreamingSession
+    slot: SessionSlot
+    cut: SessionCut
+    req: Req
+    previous: ReqKvInfo
+    shares_history: bool
+    trial: ReqKvInfo
+
+    def validate(self) -> None:
+        if (
+            self.cut.resolve(self.session, self.req) is not self.slot
+            or self.req.session_cut is not self.cut
+            or (
+                self.req.prefix_len != 0
+                and (
+                    self.req.last_node is not self.slot.virtual_node
+                    or self.req.prefix_len != self.cut.prefix_len
+                )
+            )
+            or self.req.kv is not self.trial
+        ):
+            raise RuntimeError("Streaming match changed during admission")
+
+    def discard(self) -> None:
+        self.req.kv = self.previous
+        self.req.shares_history = self.shares_history
+
+    def consume(self) -> None:
+        self.validate()
+        # The final reported prefix may be forced to zero after lending the
+        # row. Only the private match determines which tail becomes free.
+        old = self.slot.kv
+        self.session._free_kv_aligned(old, self.cut.prefix_len, old.kv_allocated_len)
+        self.slot.kv = self.trial
+        self.slot.parked = None
+        self.req.session_cut = None
+
+    def checkpoints_into_tree(self) -> bool:
+        return self.slot.checkpoints_into_tree(self.req)
+
+    def returned_tokens(self, page: int, window: str | None = None) -> int:
+        return self.cut.returned_tokens(self.slot, page, window)
+
 
 def is_virtual_node(node: Any) -> bool:
     """A slot's stand-in node: locking it is a no-op."""
@@ -129,11 +205,13 @@ class StreamingSession:
         return slot if slot is not None and slot.parked is not None else None
 
     def will_lend_record(self, req: Optional[Req]) -> bool:
-        return self.find_active_slot(req) is not None
+        return (
+            self.find_parked_slot(req) is not None
+            or self.borrowed_slot(req) is not None
+        )
 
     def try_match_prefix(self, params: MatchPrefixParams) -> Optional[MatchResult]:
-        """Returns a MatchResult iff the request hits an active session slot;
-        otherwise None (caller falls back to its raw match)."""
+        """Probe, provisionally borrow or directly bind the matched row."""
         if self.uocr_doc_reuse is not None:
             reuse = self.uocr_doc_reuse.try_match_prefix(params)
             if reuse is not None:
@@ -141,45 +219,60 @@ class StreamingSession:
         slot = self.find_active_slot(params.req)
         if slot is None:
             return None
-
-        req = params.req
-
-        point = self.resume_point(slot.kv, req, len(params.key))
+        if slot.parked is None:
+            # Decode without radix matching revisits its own preallocated row.
+            # A scan or a different request cannot borrow a live destination.
+            if (
+                params.is_probe
+                or params.match_scope is not None
+                or params.req.kv is not slot.kv
+            ):
+                return None
+        point = self.resume_point(slot.kv, params.req, len(params.key))
         if point is None:
-            self.release_session(req.session.session_id)
+            if not params.is_probe:
+                self.release_session(params.req.session.session_id)
             return None
-
-        # Lend the record; the slot keeps the tree lock. A rejected chunked
-        # request matches again next cycle and borrows the same record. The
-        # row stays parked until `take`: a match is not admission.
-        req.kv = slot.kv
-        if point.checkpoint_depth is not None and params.cow_mamba:
-            # The turn's first forward copies it into the working slot.
-            position = self.cache.req_to_token_pool.get_mamba_ping_pong_keep_idx(req)
-            req.kv.mamba_cow_src_index = (
-                req.kv.mamba_ping_pong_track_buffer[position].unsqueeze(0).clone()
+        if point.prefix_len < slot.kv.cache_protected_len:
+            raise RuntimeError("Streaming prefix would release a protected page")
+        req = params.req
+        if params.is_probe or params.match_scope is not None:
+            # Preemption can follow ranking or a rejected admission without
+            # another probe. Neither observation grants ownership of the row.
+            req.session_cut = SessionCut(slot.parked, point.prefix_len)
+        if not params.is_probe:
+            if params.match_scope is None:
+                # Direct decode preallocation precedes the row's take(). It
+                # can retry with this same row until a transfer binds it.
+                req.kv = slot.kv
+                self._free_tail(slot.kv, point.prefix_len)
+            else:
+                trial = slot.kv.for_admission()
+                trial.truncate(point.prefix_len)
+                params.match_scope.session_match = SessionMatch(
+                    session=self,
+                    slot=slot,
+                    cut=req.session_cut,
+                    req=req,
+                    previous=req.kv,
+                    shares_history=req.shares_history,
+                    trial=trial,
+                )
+                req.kv = trial
+            req.shares_history = (
+                req.shares_history and tree_namespace(req) == slot.tree_namespace
             )
-        # Under another key namespace (new media, another cache salt) a second
-        # tree path would own the session's pages twice.
-        req.shares_history = req.shares_history and (
-            tree_namespace(req) == slot.tree_namespace
-        )
-
-        # Streaming sessions are append-only (session_controller rollback
-        # ensures turns always points to the last successful req).
-        prefix_len = point.matched_len
-        assert prefix_len >= slot.kv.cache_protected_len, (
-            f"streaming session prefix shrank: {prefix_len=} < "
-            f"{slot.kv.cache_protected_len=}"
-        )
-
-        if point.rewind_to is not None:
-            req.kv.truncate_committed(point.rewind_to)
-        prefix_len = point.prefix_len
-        self._free_tail(req.kv, prefix_len)
-
+            if point.checkpoint_depth is not None and params.cow_mamba:
+                # Only the index is staged. Admission prices the source and
+                # the forward stream copies its contents once the row binds.
+                position = self.cache.req_to_token_pool.get_mamba_ping_pong_keep_idx(
+                    req
+                )
+                req.kv.mamba_cow_src_index = (
+                    req.kv.mamba_ping_pong_track_buffer[position].unsqueeze(0).clone()
+                )
         return MatchResult(
-            device_prefix_len=prefix_len,
+            device_prefix_len=point.prefix_len,
             last_device_node=slot.virtual_node,
             last_host_node=slot.virtual_node,
             best_match_node=slot.virtual_node,
@@ -305,7 +398,7 @@ class StreamingSession:
         prompt (`try_checkpoint`) or the turn shares its history. Reads only;
         callers may ask ahead."""
         slot = self.borrowed_slot(req)
-        return slot is None or slot.publishes_prompt or req.shares_history
+        return slot is None or slot.checkpoints_into_tree(req)
 
     def try_checkpoint(self, req: Req, *, up_to: int, **kwargs) -> bool:
         # A turn publishes nothing of its own, except the first prompt: the slot

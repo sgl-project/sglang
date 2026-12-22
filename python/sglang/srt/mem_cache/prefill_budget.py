@@ -234,6 +234,44 @@ class PrefillBudget:
         self.current_offset = num_mixed_decode_tokens
         self.swa_offset = 0
 
+        self._pricing_match = None
+        self._total_window = None
+
+    @contextmanager
+    def pricing_match(self, match):
+        """Price the candidate's tail through preemption and admission."""
+        match.session_match.validate()
+        previous, self._pricing_match = self._pricing_match, match
+        try:
+            yield
+        finally:
+            self._pricing_match = previous
+
+    @property
+    def _private_hit(self):
+        # A kept match has already returned its tail to the allocator.
+        match = self._pricing_match
+        return match.session_match if match is not None and not match.retained else None
+
+    def remaining_for_preemption(self, req):
+        """Price the row and its tail together, even before a retry rematches."""
+        remaining = self.remaining_total
+        kv = req.kv
+        cut = req.session_cut
+        if self._private_hit is None and cut is not None:
+            slot = cut.resolve(self.tree_cache.session, req)
+            if slot is not None:
+                kv = slot.kv
+                remaining += cut.returned_tokens(
+                    slot, self.page_size, self._total_window
+                )
+        return remaining - self._slot_reserve(kv, len(req.full_untruncated_fill_ids))
+
+    def _tail_credit(self, window: str | None = None) -> int:
+        if self._private_hit is None:
+            return 0
+        return self._private_hit.returned_tokens(self.page_size, window)
+
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
 
@@ -263,7 +301,7 @@ class PrefillBudget:
         global_available_size = self.allocator.available_size()
         if is_cp_sharded_padded():
             global_available_size = from_cp_sharded(global_available_size)
-        return global_available_size + evictable
+        return global_available_size + evictable + self._tail_credit()
 
     @property
     def remaining_total(self):
@@ -293,9 +331,12 @@ class PrefillBudget:
     ) -> int:
         if extend_input_len is None:
             extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        return self._slot_reserve(req.kv, req.prefix_len + extend_input_len)
+
+    def _slot_reserve(self, kv, prefill_tokens: int) -> int:
         return self.allocator.request_slot_reserve(
-            has_req_pool_slot=req.kv.req_pool_idx is not None,
-            prefill_tokens=req.prefix_len + extend_input_len,
+            has_req_pool_slot=kv.req_pool_idx is not None,
+            prefill_tokens=prefill_tokens,
         )
 
     def state_slots_with_load_back(self, req) -> int:
@@ -539,6 +580,10 @@ class SWAPrefillBudget(PrefillBudget):
     def __init__(self, *args, all_swa=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.all_swa = all_swa
+        if all_swa:
+            from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+
+            self._total_window = BaseSWAKVPool.WINDOW_SUB_POOL
         # The projection prices a pool that holds the whole prompt: the FULL
         # pool here, but a pure-SWA pool's total is its window.
         self.projects_decodes = not all_swa
@@ -559,7 +604,8 @@ class SWAPrefillBudget(PrefillBudget):
         """Evictable tokens of the static pools' one window."""
         from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 
-        return self.tree_cache.window_evictable_size(BaseSWAKVPool.WINDOW_SUB_POOL)
+        name = BaseSWAKVPool.WINDOW_SUB_POOL
+        return self.tree_cache.window_evictable_size(name) + self._tail_credit(name)
 
     def _available_and_evictable(self):
         if self.all_swa:
@@ -570,7 +616,11 @@ class SWAPrefillBudget(PrefillBudget):
         global_full_available_size = self.allocator.full_available_size()
         if is_cp_sharded_padded():
             global_full_available_size = from_cp_sharded(global_full_available_size)
-        return global_full_available_size + self.tree_cache.full_evictable_size()
+        return (
+            global_full_available_size
+            + self.tree_cache.full_evictable_size()
+            + self._tail_credit()
+        )
 
     @property
     def remaining_window_tokens(self):
@@ -958,7 +1008,10 @@ class ChainPrefillBudget(PrefillBudget):
         if not self.windows:
             return None
         session = self.tree_cache.session
-        if (
+        if self._private_hit is not None and self._private_hit.req is req:
+            if self._private_hit.checkpoints_into_tree():
+                return None
+        elif (
             session is None
             or session.borrowed_slot(req) is None
             or session.checkpoints_into_tree(req)
@@ -1061,6 +1114,12 @@ class ChainPrefillBudget(PrefillBudget):
         )
 
         evictable = None if empty_pool else self._evictable()
+        if evictable is not None and self._private_hit is not None:
+            owner, windows, _ = self.allocator.sub_pool_roles()
+            evictable = evictable.copy()
+            evictable[owner] += self._tail_credit()
+            for name in windows:
+                evictable[name] += self._tail_credit(name)
         # The allocator's answer depends only on the question and its pricing
         # key (`ChainAllocator.pricing_key`), so it is priced once per memory state.
         key = (

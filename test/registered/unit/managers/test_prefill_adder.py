@@ -12,6 +12,7 @@ from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     max_bootstrap_input_len,
 )
+from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req, ReqKvInfo, RetractionAction
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -29,8 +30,10 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     DecLockRefResult,
     IncLockRefResult,
+    MatchPrefixParams,
     TreeLock,
 )
+from sglang.srt.mem_cache.common import match_kv_cache
 from sglang.srt.mem_cache.kv.alloc.demand import PrefillWrite, WindowRetirement
 from sglang.srt.mem_cache.page_interleave import PageShardSpec
 from sglang.srt.mem_cache.prefill_budget import (
@@ -38,7 +41,7 @@ from sglang.srt.mem_cache.prefill_budget import (
     PrefillBudget,
     SWAPrefillBudget,
 )
-from sglang.srt.mem_cache.prefill_match import MatchScope
+from sglang.srt.mem_cache.prefill_match import MatchScope, PrefillScan, PrefixMatchMode
 from sglang.srt.mem_cache.prefill_plan import GridPolicy, PrefillCuts
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -48,7 +51,11 @@ from sglang.srt.observability.req_time_stats import RequestStage, SchedulerReqTi
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
-from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
+from sglang.srt.session.streaming_session import (
+    ParkedPrefix,
+    SessionSlot,
+    StreamingSession,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase
@@ -205,6 +212,7 @@ class TestPrefillAdder(CustomTestCase):
         req.beam_group = None
         req.eviction_request = None
         req.last_node = MagicMock()
+        req.session_cut = None
         return req
 
     def create_adder(self, running_batch=None, **kwargs):
@@ -813,6 +821,85 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertEqual(adder.preempt_list, [running[i] for i in evicted])
                 if evicted:
                     self.assertGreaterEqual(adder.rem_total_tokens, new_tokens)
+
+    def test_preemption_counts_only_the_current_private_cut(self):
+        for forced, retry, stale in (
+            (False, False, False),
+            (True, False, False),
+            (False, True, False),
+            (True, True, False),
+            (True, True, True),
+        ):
+            with self.subTest(forced=forced, retry=retry, stale=stale):
+                adder, running = self._preemption_adder(
+                    [("first", 0, 50), ("second", 1, 75)], low_values_first=False
+                )
+                # A new row also needs eight tokens of scratch. A valid
+                # private cut keeps the row for pricing even after rejection.
+                self.mock_token_allocator.request_slot_reserve.side_effect = (
+                    lambda *, has_req_pool_slot, prefill_tokens: (
+                        0 if has_req_pool_slot else 8
+                    )
+                )
+                tree = adder.tree_cache
+                tree.page_size = adder.memory_budget.page_size = 4
+                tree.session = StreamingSession(tree)
+                slot = SessionSlot(
+                    kv=ReqKvInfo(
+                        req_pool_idx=0, kv_committed_len=7, kv_allocated_len=7
+                    ),
+                    parked=ParkedPrefix(),
+                )
+                tree.session.slots["s"] = slot
+                tree.match_prefix.side_effect = tree.session.try_match_prefix
+                tree.supports_prefix_sharing.return_value = True
+                req = self.create_mock_req(
+                    "next", priority=2, max_new_tokens=46 if forced else 50
+                )
+                req.extra_key = req.cache_salt = req._user_cache_salt = None
+                req.media_prefix_identity = None
+                req._compute_max_prefix_len.return_value = 7
+                req.session = SimpleNamespace(session_id="s", streaming=True)
+                req.to_finish = None
+                req.prefix_match_alignment = 1
+                req.full_untruncated_fill_ids = list(range(8))
+                with (
+                    envs.SGLANG_RADIX_FORCE_MISS.override(forced),
+                    patch(
+                        "sglang.srt.session.streaming_session.is_npu", return_value=True
+                    ),
+                ):
+                    ids = array("q", range(8))
+                    if retry:
+                        req.shares_history = False
+                        req.init_next_round_input = lambda cache, **kw: match_kv_cache(
+                            req, cache, ids, **kw
+                        )
+                        scan = PrefillScan(
+                            cache=tree,
+                            mode=PrefixMatchMode.PREFILL,
+                            track_state=False,
+                            budget=adder.memory_budget,
+                        )
+                        with scan.match(req):
+                            self.assertEqual(
+                                adder.memory_budget.remaining_for_preemption(req), 4
+                            )
+                        self.assertFalse(req.kv.holds_kv)
+                    else:
+                        match_kv_cache(req, tree, ids)
+                self.assertEqual(req.prefix_len, 0 if forced else 4)
+                if stale:
+                    slot.parked = ParkedPrefix()
+                # Both requests need 54 tokens. Only the last page is private
+                # to the cut even when the reported match is zero.
+                self.assertEqual(
+                    adder.memory_budget.remaining_for_preemption(req),
+                    -8 if stale else 4,
+                )
+                self.assertTrue(adder.preempt_to_schedule(req, MagicMock()))
+                self.assertEqual(adder.preempt_list, running if stale else running[:1])
+                tree.free_kv_row.assert_not_called()
 
     def test_preemption_refused_evicts_no_one(self):
         """Refused preemption must preserve the running batch and its budget."""
@@ -1827,10 +1914,11 @@ class TestPrefillAdder(CustomTestCase):
             eviction_request=None,
             prefix_match_alignment=1,
         )
-        self.assertIsNotNone(
-            session.try_match_prefix(SimpleNamespace(req=next_turn, key=list(range(4))))
+        hit = session.try_match_prefix(
+            MatchPrefixParams(req=next_turn, key=list(range(4)), is_probe=True)
         )
-        self.assertIs(next_turn.kv, session.slots["idle"].kv)
+        self.assertIsNotNone(hit)
+        self.assertFalse(next_turn.kv.holds_kv)
         self.assertFalse(storage.others_hold_rows(None))
         continuation = self.create_shared_req("continuation")
         continuation.full_untruncated_fill_ids = list(range(64))
@@ -1842,6 +1930,7 @@ class TestPrefillAdder(CustomTestCase):
         )
         self.assertEqual(again.can_run_list, [continuation])
         # Allocating the admitted turn's rows puts the row in use again.
+        session.try_match_prefix(MatchPrefixParams(req=next_turn, key=range(4)))
         session.take(next_turn)
         self.assertTrue(storage.others_hold_rows(None))
 
@@ -1963,6 +2052,74 @@ class TestPrefillAdder(CustomTestCase):
         cost = reserve.call_args.args[0]
         self.assertEqual(cost.required.full_tokens, 2 + 2 + 1)
         self.assertEqual(cost.committed.full_tokens, 4 + 4 + 1)
+
+    def test_rejected_match_cannot_spend_or_release_private_pages(self):
+        for split in (False, True):
+            with self.subTest(split=split):
+                tree = self.create_tree_cache()
+                tree.page_size = 1
+                tree.supports_mamba.return_value = False
+                tree.supports_prefix_sharing.return_value = False
+                tree.sliding_window_size = 8
+                tree.session = StreamingSession(tree)
+                slot = SessionSlot(
+                    kv=ReqKvInfo(
+                        req_pool_idx=0, kv_allocated_len=12, kv_committed_len=12
+                    ),
+                    parked=ParkedPrefix(),
+                )
+                tree.session.slots["s"] = slot
+                req = self.create_mock_req("s", 0, 1)
+                req.session = SimpleNamespace(session_id="s", streaming=True)
+                req.to_finish = None
+                req.shares_history = False
+                req.prefix_match_alignment = 1
+                req.full_untruncated_fill_ids = list(range(9))
+
+                def prepare(cache, *, match_mode, match_scope):
+                    hit = cache.session.try_match_prefix(
+                        MatchPrefixParams(
+                            req=req, key=range(4), match_scope=match_scope
+                        )
+                    )
+                    req.prefix_len, req.last_node = (
+                        hit.device_prefix_len,
+                        hit.last_device_node,
+                    )
+
+                req.init_next_round_input = prepare
+                delayer = _RecordingDelayer(allow=False)
+                build = self._swa_budget_adder if split else self.create_adder
+                adder = build(
+                    tree_cache=tree, page_size=1, prefill_delayer_single_pass=delayer
+                )
+                scan = PrefillScan(
+                    cache=tree,
+                    mode=PrefixMatchMode.PREFILL,
+                    track_state=False,
+                    budget=adder.memory_budget,
+                )
+                # The only capacity is in the row being replaced.
+                for allow in (False, True):
+                    delayer.allow = allow
+                    with scan.match(req) as match:
+                        # Preemption reads this before add_one_req. The hit
+                        # must lose its credit as soon as its tail is returned.
+                        self.assertEqual(adder.rem_total_tokens, 8)
+                        result = adder.add_one_req(req, False, None, match=match)
+                        if allow:
+                            after_keep = adder.rem_total_tokens
+                    if allow:
+                        self.assertEqual(adder.rem_total_tokens, after_keep)
+                    self.assertEqual(result.admitted, allow)
+                    if not allow:
+                        tree.free_kv_row.assert_not_called()
+                        self.assertEqual(adder.rem_total_tokens, 0)
+                        self.assertFalse(req.kv.holds_kv)
+                self.assertEqual(delayer.calls, [True, True])
+                tree.free_kv_row.assert_called_once()
+                self.assertEqual(tree.free_kv_row.call_args.args[1], [(4, 12)])
+                self.assertIs(req.kv, slot.kv)
 
     def test_selected_chunk_reserves_the_checked_cost(self):
         """Repricing after truncation can omit the rest of the prompt from the reservation."""
