@@ -90,7 +90,12 @@ def test_reserve_correct_drafts_respects_decode_boundaries(mode, expected):
     from unittest.mock import patch
 
     import torch
+    from sglang_simulator.simulation.sglang.sgl_kernel_hook import (
+        install_load_utils_stub,
+    )
     from sglang_simulator.simulation.sglang.speculative import reserve_correct_drafts
+
+    install_load_utils_stub()
 
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.mem_cache.decode_tracking import DecodeBoundaries, DecodeTracking
