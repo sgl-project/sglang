@@ -966,9 +966,7 @@ class TestWindowIndices(CustomTestCase):
             fb.positions = torch.arange(10, 10 + 3 * width)
             controller.refresh_graph_in_graph(graph_layout, fb, raw_bs=3)
             self.assertTrue(graph_layout.commit_mask.all())
-            self.assertIs(
-                fm.swa_page_table, controller._cached_page_table(graph_layout)
-            )
+            self.assertIs(fm.swa_page_table, controller.page_table(graph_layout))
             self.assertEqual(fm.swa_page_table.shape, (3, graph_layout.group_pages_max))
             incompatible = window.build_layout(
                 torch.tensor([1, 2, 3]),

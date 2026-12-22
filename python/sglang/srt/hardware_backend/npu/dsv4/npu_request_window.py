@@ -511,32 +511,13 @@ class NPURequestWindowController:
         self.sliding_window = sliding_window
         self.device = device
         self.graph_tokens_per_req = graph_tokens_per_req
-        self._graph_page_tables: dict[tuple, torch.Tensor] = {}
 
-    def page_table(
-        self, layout: NPUWindowLayout, *, graph: bool = False
-    ) -> torch.Tensor:
-        if graph:
-            return self._cached_page_table(layout)
-        return self._page_table(layout)
-
-    def _page_table(self, layout: NPUWindowLayout) -> torch.Tensor:
+    def page_table(self, layout: NPUWindowLayout) -> torch.Tensor:
         if layout.ring_page_table is not None:
             return layout.ring_page_table
         return identity_page_table(
             layout.num_reqs, layout.group_pages_max, layout.pos.device
         )
-
-    def _cached_page_table(self, layout: NPUWindowLayout) -> torch.Tensor:
-        """Cache fixed workspace tables. Ring tables refresh with the layout."""
-        if layout.ring_page_table is not None:
-            return layout.ring_page_table
-        key = (layout.num_reqs, layout.group_pages_max)
-        table = self._graph_page_tables.get(key)
-        if table is None:
-            table = self._page_table(layout)
-            self._graph_page_tables[key] = table
-        return table
 
     def _extend_inputs(self, forward_batch):
         bs = int(forward_batch.batch_size)
@@ -656,12 +637,12 @@ class NPURequestWindowController:
             return
         self._bind_layout(fm, layout)
 
-    def _bind_layout(self, metadata, layout: NPUWindowLayout, *, graph: bool = False):
+    def _bind_layout(self, metadata, layout: NPUWindowLayout):
         metadata.request_window_layout = layout
         metadata.swa_loc = layout.write_loc
         metadata.dsv41_win_sparse_indices = layout.indices.unsqueeze(1).contiguous()
         metadata.dsv41_win_topk_length = layout.lengths.unsqueeze(1).contiguous()
-        metadata.swa_page_table = self.page_table(layout, graph=graph)
+        metadata.swa_page_table = self.page_table(layout)
 
     def init_graph_metadata(
         self, metadata, forward_batch, *, ragged_layout=None
@@ -696,7 +677,7 @@ class NPURequestWindowController:
             ),
             graph=True,
         )
-        self._bind_layout(metadata, layout, graph=True)
+        self._bind_layout(metadata, layout)
         metadata._window_in_graph_mode = None
 
     def refresh_graph_in_graph(
