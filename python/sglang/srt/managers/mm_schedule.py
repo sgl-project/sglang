@@ -306,18 +306,13 @@ def _move_items_to_device(
             item.feature = item.feature.to(device, non_blocking=True)
 
 
-def _chunk_span_bounds(
+def _chunk_first_pos(
     offsets: List[Tuple[int, int]], chunk_start: int, chunk_end: int
-) -> Optional[Tuple[int, int]]:
-    first, last = None, -1
-    for start, end in offsets:
-        if end >= chunk_start and start < chunk_end:
-            s, e = max(start, chunk_start), min(end, chunk_end - 1)
-            if first is None or s < first:
-                first = s
-            if e > last:
-                last = e
-    return None if first is None else (first, last)
+) -> Optional[int]:
+    return min(
+        (max(s, chunk_start) for s, e in offsets if e >= chunk_start and s < chunk_end),
+        default=None,
+    )
 
 
 def _item_overlap(
@@ -1387,27 +1382,36 @@ def _get_chunked_prefill_embedding(
     frame_group_requests = []  # long videos, per request
     all_chunks: List[Tuple[Tuple[int, int, int], torch.Tensor]] = []
 
+    def _append_slices(
+        req_info: PerImageRequestInfo, items_for_pos, slices, mixed: bool
+    ) -> None:
+        pfx = req_info.extend_prefix_len
+        end_pos = pfx + req_info.extend_seq_len
+        for k, chunk in enumerate(slices):
+            pos = (
+                _chunk_first_pos(items_for_pos[k].offsets, pfx, end_pos) or 0
+                if mixed and items_for_pos is not None
+                else 0
+            )
+            all_chunks.append(((req_info.req_idx, pos, k), chunk))
+
     def _enqueue_per_image(req_info: PerImageRequestInfo, mixed=False) -> None:
         if _is_hip or _is_xpu:
-            pfx = req_info.extend_prefix_len
-            seq = req_info.extend_seq_len
-            ov = req_info.preselected
             slices = _get_chunked_embedding_by_item(
                 data_embedding_func,
                 req_info.items,
-                pfx,
-                seq,
+                req_info.extend_prefix_len,
+                req_info.extend_seq_len,
                 device,
-                preselected=ov,
+                preselected=req_info.preselected,
                 owner=req_info.owner,
             )
-            for k, chunk in enumerate(slices):
-                pos = (
-                    (_chunk_span_bounds(ov[k][1].offsets, pfx, pfx + seq) or (0,))[0]
-                    if mixed and ov is not None
-                    else 0
-                )
-                all_chunks.append(((req_info.req_idx, pos, k), chunk))
+            ov_items = (
+                [e[1] for e in req_info.preselected]
+                if req_info.preselected is not None
+                else None
+            )
+            _append_slices(req_info, ov_items, slices, mixed)
         else:
             per_image_requests.append(req_info)
 
@@ -1486,27 +1490,36 @@ def _get_chunked_prefill_embedding(
             if frame_group_request is not None:
                 frame_group_requests.append(frame_group_request)
                 continue
-            if req_interleaved or not multi or len(multi) == len(embedding_items_per_req):
+            if (
+                req_interleaved
+                or not multi
+                or len(multi) == len(embedding_items_per_req)
+            ):
                 full_path_requests.append((req_info, 0))
                 continue
             end_pos = extend_prefix_len + extend_seq_len
-            m_bounds = _chunk_span_bounds(multi_offs, extend_prefix_len, end_pos)
+            m_pos = _chunk_first_pos(multi_offs, extend_prefix_len, end_pos)
             per_ov = (
-                [e for e in req_overlapping if len(e[1].offsets) == 1 or e[1].is_audio()]
+                [
+                    e
+                    for e in req_overlapping
+                    if len(e[1].offsets) == 1 or e[1].is_audio()
+                ]
                 if req_overlapping is not None
                 else [
                     (idx, it, tc)
                     for idx, it in enumerate(embedding_items_per_req)
                     if it.offsets
                     and (len(it.offsets) == 1 or it.is_audio())
-                    and (tc := _item_overlap(it, extend_prefix_len, end_pos)) is not None
+                    and (tc := _item_overlap(it, extend_prefix_len, end_pos))
+                    is not None
                 ]
             )
             if per_ov:
                 _enqueue_per_image(replace(req_info, preselected=per_ov), mixed=True)
-            if m_bounds is not None:
+            if m_pos is not None:
                 req_info.items, req_info.items_offset = multi, multi_offs
-                full_path_requests.append((req_info, m_bounds[0]))
+                full_path_requests.append((req_info, m_pos))
 
     # Phase 1: batch encode all per-image cache misses in ONE ViT call
     hash_to_embedding: Dict[Tuple[bytes, int], torch.Tensor] = {}
@@ -1521,15 +1534,12 @@ def _get_chunked_prefill_embedding(
         chunk_slices = _assemble_per_image_chunk(
             req_info=req_info, hash_to_embedding=hash_to_embedding
         )
-        if req_info.req_idx in mixed_reqs:
-            end_pos = req_info.extend_prefix_len + req_info.extend_seq_len
-            for k, ((item, _, _, _), chunk) in enumerate(
-                zip(req_info.overlapping, chunk_slices)
-            ):
-                pos = (_chunk_span_bounds(item.offsets, req_info.extend_prefix_len, end_pos) or (0,))[0]
-                all_chunks.append(((req_info.req_idx, pos, k), chunk))
-        else:
-            all_chunks.extend(((req_info.req_idx, 0, k), chunk) for k, chunk in enumerate(chunk_slices))
+        _append_slices(
+            req_info,
+            [e[0] for e in req_info.overlapping],
+            chunk_slices,
+            req_info.req_idx in mixed_reqs,
+        )
 
     for req_info, sort_pos in full_path_requests:
         chunk_embedding, input_ids = _get_chunked_embedding_full(

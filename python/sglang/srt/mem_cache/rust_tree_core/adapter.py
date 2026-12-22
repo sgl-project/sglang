@@ -125,6 +125,40 @@ def _radix_key_buffer(key: RadixKey) -> array | memoryview:
 _BLOCK_ROUTING_SPAN_CAPACITY = 1 << 18
 
 
+def _tiered_lru_put(
+    values: OrderedDict,
+    mediums: Optional[dict[int, set[StorageMedium]]],
+    key: int,
+    value,
+    medium: StorageMedium,
+) -> None:
+    values[key] = value
+    values.move_to_end(key)
+    if mediums is not None:
+        mediums.setdefault(key, set()).add(medium)
+    if len(values) > _BLOCK_ROUTING_SPAN_CAPACITY:
+        evicted, _ = values.popitem(last=False)
+        if mediums is not None:
+            mediums.pop(evicted, None)
+
+
+def _tiered_lru_discard(
+    values: Optional[OrderedDict],
+    mediums: Optional[dict[int, set[StorageMedium]]],
+    keys: Sequence[int],
+    medium: StorageMedium,
+) -> None:
+    if values is None or mediums is None:
+        return
+    for key in keys:
+        tiers = mediums.get(key)
+        if tiers is not None:
+            tiers.discard(medium)
+            if not tiers:
+                mediums.pop(key, None)
+                values.pop(key, None)
+
+
 def _resolve_rust_routing_spans(
     block_hashes: Sequence[int],
     token_ids,
@@ -136,41 +170,36 @@ def _resolve_rust_routing_spans(
 ):
     if occurrence_spans:
         spans = mm_routing_spans(
-            token_ids,
-            block_size,
-            len(block_hashes),
-            occurrence_spans=occurrence_spans,
+            token_ids, block_size, len(block_hashes), occurrence_spans=occurrence_spans
         )
         if spans is not None and block_routing_spans is not None:
             for block_hash, block_span in zip(block_hashes, spans):
                 if block_span:
-                    block_routing_spans[block_hash] = block_span
-                    block_routing_spans.move_to_end(block_hash)
-                    if block_mediums is not None:
-                        block_mediums.setdefault(block_hash, set()).add(medium)
-                    if len(block_routing_spans) > _BLOCK_ROUTING_SPAN_CAPACITY:
-                        evicted_hash, _ = block_routing_spans.popitem(last=False)
-                        if block_mediums is not None:
-                            block_mediums.pop(evicted_hash, None)
+                    _tiered_lru_put(
+                        block_routing_spans,
+                        block_mediums,
+                        block_hash,
+                        block_span,
+                        medium,
+                    )
         return spans
     # Preserve cached spans for blocks still live on another resident tier
     # (first-label-wins across GPU/CPU); eviction from the last tier clears them.
     if block_routing_spans and any(h in block_routing_spans for h in block_hashes):
-        per_block = []
-        any_span = False
+        per_block, any_span = [], False
         for idx, block_hash in enumerate(block_hashes):
             cached = block_routing_spans.get(block_hash)
             if cached is not None:
                 if block_mediums is not None:
                     block_mediums.setdefault(block_hash, set()).add(medium)
-                per_block.append(cached)
-                any_span = True
+                block_span = cached
             else:
-                block_tokens = token_ids[idx * block_size : (idx + 1) * block_size]
-                fallback = mm_routing_spans(block_tokens, block_size, 1)
+                fallback = mm_routing_spans(
+                    token_ids[idx * block_size : (idx + 1) * block_size], block_size, 1
+                )
                 block_span = fallback[0] if fallback else []
-                per_block.append(block_span)
-                any_span = any_span or bool(block_span)
+            per_block.append(block_span)
+            any_span = any_span or bool(block_span)
         return per_block if any_span else None
     return mm_routing_spans(token_ids, block_size, len(block_hashes))
 
@@ -244,18 +273,8 @@ def _kv_event_from_tagged(
         )
         block_hashes = [namespaced_block_hash(h, namespace_seed=seed) for h in event[1]]
         medium = StorageMedium(event[2])
-        if block_routing_spans is not None and block_mediums is not None:
-            for block_hash in block_hashes:
-                mediums = block_mediums.get(block_hash)
-                if mediums is not None:
-                    mediums.discard(medium)
-                    if not mediums:
-                        block_mediums.pop(block_hash, None)
-                        block_routing_spans.pop(block_hash, None)
-        return BlockRemoved(
-            block_hashes=block_hashes,
-            medium=medium,
-        )
+        _tiered_lru_discard(block_routing_spans, block_mediums, block_hashes, medium)
+        return BlockRemoved(block_hashes=block_hashes, medium=medium)
     if tag == "all_blocks_cleared":
         if block_routing_spans is not None:
             block_routing_spans.clear()
@@ -508,31 +527,25 @@ class _RustKVCacheEventRecorder(KVCacheEventRecorder):
         if not self._track_mm_routing_spans or block_size <= 0:
             return
         for i, block_hash in enumerate(block_hashes):
-            self._block_depth[block_hash] = start_depth + (i + 1) * block_size
-            self._block_depth.move_to_end(block_hash)
-            mediums = self._block_depth_mediums.get(block_hash)
-            if mediums is None:
-                self._block_depth_mediums[block_hash] = {medium}
-            else:
-                mediums.add(medium)
-            if len(self._block_depth) > _BLOCK_ROUTING_SPAN_CAPACITY:
-                evicted_hash, _ = self._block_depth.popitem(last=False)
-                self._block_depth_mediums.pop(evicted_hash, None)
+            _tiered_lru_put(
+                self._block_depth,
+                self._block_depth_mediums,
+                block_hash,
+                start_depth + (i + 1) * block_size,
+                medium,
+            )
 
     def _prune_block_depths(self, event: tuple) -> None:
         if not self._track_mm_routing_spans:
             return
-        tag = event[0]
-        if tag == "block_removed":
-            medium = StorageMedium(event[2])
-            for block_hash in event[1]:
-                mediums = self._block_depth_mediums.get(block_hash)
-                if mediums is not None:
-                    mediums.discard(medium)
-                    if not mediums:
-                        self._block_depth_mediums.pop(block_hash, None)
-                        self._block_depth.pop(block_hash, None)
-        elif tag == "all_blocks_cleared":
+        if event[0] == "block_removed":
+            _tiered_lru_discard(
+                self._block_depth,
+                self._block_depth_mediums,
+                event[1],
+                StorageMedium(event[2]),
+            )
+        elif event[0] == "all_blocks_cleared":
             self._block_depth.clear()
             self._block_depth_mediums.clear()
 
@@ -547,99 +560,59 @@ class _RustKVCacheEventRecorder(KVCacheEventRecorder):
         tagged = self._binding.take_events()
         if not tagged:
             return
-        if occurrence_key is None:
-            for event in tagged:
-                if self._track_mm_routing_spans and event[0] == "block_stored":
-                    parent = event[2]
-                    start_depth = 0 if parent is None else self._block_depth.get(parent)
-                    if start_depth is not None:
-                        self._record_block_depths(
-                            event[1], start_depth, event[4], StorageMedium(event[5])
-                        )
-                else:
-                    self._prune_block_depths(event)
-                self._native_events.append(
-                    _kv_event_from_tagged(
-                        event,
-                        self.lora_names,
-                        self.dynamo_format,
-                        block_routing_spans=self._block_routing_spans,
-                        block_mediums=self._block_mediums,
-                    )
-                )
-            return
-
-        last_stored_idx = -1
-        first_stored_idx = -1
-        for idx, event in enumerate(tagged):
-            if event[0] == "block_stored":
-                if first_stored_idx < 0:
-                    first_stored_idx = idx
-                last_stored_idx = idx
-
+        stored_idxs = (
+            [i for i, e in enumerate(tagged) if e[0] == "block_stored"]
+            if occurrence_key is not None
+            else ()
+        )
+        first_stored_idx = stored_idxs[0] if stored_idxs else -1
+        last_stored_idx = stored_idxs[-1] if stored_idxs else -1
         base_depth: Optional[int] = 0
-        if relative_to_parent:
+        if occurrence_key is not None and relative_to_parent:
             base_depth = None
-            if first_stored_idx >= 0 and first_offset is not None:
+            if first_stored_idx >= 0:
                 first_parent = tagged[first_stored_idx][2]
                 if first_parent is None:
                     base_depth = 0
-                elif first_parent in self._block_depth:
+                elif first_offset is not None and first_parent in self._block_depth:
                     base_depth = self._block_depth[first_parent] - first_offset
-            elif first_stored_idx >= 0 and tagged[first_stored_idx][2] is None:
-                base_depth = 0
 
-        key_spans = occurrence_key.mm_routing_spans
+        key_spans = () if occurrence_key is None else occurrence_key.mm_routing_spans
         batch_end_offsets: dict[int, int] = {}
         for idx, event in enumerate(tagged):
             occ = ()
             if event[0] == "block_stored":
                 parent = event[2]
-                event_len = len(event[3])
-                offset: Optional[int] = None
-                if parent is None:
-                    offset = 0
-                elif base_depth is not None and parent in self._block_depth:
-                    offset = self._block_depth[parent] - base_depth
-                elif parent in batch_end_offsets:
-                    offset = batch_end_offsets[parent]
-                elif first_offset is not None and idx == first_stored_idx:
-                    offset = first_offset
-                elif (
-                    terminal_end_offset is not None
-                    and idx == last_stored_idx
-                    and terminal_end_offset >= event_len
-                ):
-                    offset = terminal_end_offset - event_len
-                if offset is not None:
-                    if event[1]:
-                        batch_end_offsets[event[1][-1]] = offset + event_len
-                    if base_depth is not None:
-                        self._record_block_depths(
-                            event[1],
-                            base_depth + offset,
-                            event[4],
-                            StorageMedium(event[5]),
-                        )
-                    elif parent in self._block_depth:
-                        self._record_block_depths(
-                            event[1],
-                            self._block_depth[parent],
-                            event[4],
-                            StorageMedium(event[5]),
-                        )
-                    if key_spans:
-                        occ = slice_mm_routing_spans(
-                            key_spans,
-                            offset,
-                            offset + event_len,
-                        )
-                elif parent in self._block_depth:
+                start_depth = 0 if parent is None else self._block_depth.get(parent)
+                if occurrence_key is not None:
+                    event_len = len(event[3])
+                    offset: Optional[int] = None
+                    if parent is None:
+                        offset = 0
+                    elif base_depth is not None and start_depth is not None:
+                        offset = start_depth - base_depth
+                    elif parent in batch_end_offsets:
+                        offset = batch_end_offsets[parent]
+                    elif first_offset is not None and idx == first_stored_idx:
+                        offset = first_offset
+                    elif (
+                        terminal_end_offset is not None
+                        and idx == last_stored_idx
+                        and terminal_end_offset >= event_len
+                    ):
+                        offset = terminal_end_offset - event_len
+                    if offset is not None:
+                        if event[1]:
+                            batch_end_offsets[event[1][-1]] = offset + event_len
+                        if base_depth is not None:
+                            start_depth = base_depth + offset
+                        if key_spans:
+                            occ = slice_mm_routing_spans(
+                                key_spans, offset, offset + event_len
+                            )
+                if start_depth is not None:
                     self._record_block_depths(
-                        event[1],
-                        self._block_depth[parent],
-                        event[4],
-                        StorageMedium(event[5]),
+                        event[1], start_depth, event[4], StorageMedium(event[5])
                     )
             else:
                 self._prune_block_depths(event)
@@ -1296,61 +1269,57 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             and self.kv_events.dynamo_format
             and bool(key.mm_routing_spans)
         )
+        self._active_insert_key = None
         if track_spans:
             self.kv_events.drain_native()
-            self._active_insert_key = key
-        else:
-            self._active_insert_key = None
-        try:
-            step = self._binding.begin_insert(
-                self._bindings.InsertParamsBinding(
-                    key=_radix_key_buffer(key),
-                    value=value,
-                    extra_key=key.extra_key,
-                    cache_salt=key.cache_salt,
-                    media_boundaries=key.media_identity.slice(
-                        0, key._raw_len()
-                    ).boundaries,
-                    request_cache_salt=(
-                        key.request_cache_salt if has_request_cache_salt else None
-                    ),
-                    has_request_cache_salt=has_request_cache_salt,
-                    session_id=params.session_id,
-                    mamba_value=params.mamba_value,
-                    mamba_host_value=params.mamba_host_value,
-                    allow_missing_mamba=params.allow_missing_mamba,
-                    prev_prefix_len=params.prev_prefix_len,
-                    swa_evicted_seqlen=params.get_evicted_seqlen(
-                        self.slot_id(TREE_WINDOW)
-                    ),
-                    swa_branching_seqlen=params.swa_branching_seqlen,
-                    inserted_len=params.inserted_len,
-                    priority=0 if params.priority is None else params.priority,
-                    track_adopted_ranges=params.track_adopted_ranges,
-                    rotation_base=params.rotation_base,
-                )
+        step = self._binding.begin_insert(
+            self._bindings.InsertParamsBinding(
+                key=_radix_key_buffer(key),
+                value=value,
+                extra_key=key.extra_key,
+                cache_salt=key.cache_salt,
+                media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
+                request_cache_salt=(
+                    key.request_cache_salt if has_request_cache_salt else None
+                ),
+                has_request_cache_salt=has_request_cache_salt,
+                session_id=params.session_id,
+                mamba_value=params.mamba_value,
+                mamba_host_value=params.mamba_host_value,
+                allow_missing_mamba=params.allow_missing_mamba,
+                prev_prefix_len=params.prev_prefix_len,
+                swa_evicted_seqlen=params.get_evicted_seqlen(self.slot_id(TREE_WINDOW)),
+                swa_branching_seqlen=params.swa_branching_seqlen,
+                inserted_len=params.inserted_len,
+                priority=0 if params.priority is None else params.priority,
+                track_adopted_ranges=params.track_adopted_ranges,
+                rotation_base=params.rotation_base,
             )
-        except BaseException:
-            self._active_insert_key = None
-            raise
-        if self._active_insert_key is not None:
-            try:
-                aligned_len = (
-                    len(self._active_insert_key) // self._page_size * self._page_size
-                )
-                terminal_end_offset = (
-                    aligned_len
-                    if step.result is not None and step.result.prefix_len < aligned_len
-                    else None
-                )
-                self.kv_events.drain_native(
-                    occurrence_key=self._active_insert_key,
-                    terminal_end_offset=terminal_end_offset,
-                )
-            finally:
-                if step.result is not None:
-                    self._active_insert_key = None
+        )
+        if track_spans:
+            self._active_insert_key = key
+            self._drain_active_insert_events(step)
         return self._insert_step_from_binding(step)
+
+    def _drain_active_insert_events(self, step) -> None:
+        if self._active_insert_key is None:
+            return
+        try:
+            aligned_len = (
+                len(self._active_insert_key) // self._page_size * self._page_size
+            )
+            terminal_end_offset = (
+                aligned_len
+                if step.result is not None and step.result.prefix_len < aligned_len
+                else None
+            )
+            self.kv_events.drain_native(
+                occurrence_key=self._active_insert_key,
+                terminal_end_offset=terminal_end_offset,
+            )
+        finally:
+            if step.result is not None:
+                self._active_insert_key = None
 
     def resume_insert(self) -> InsertStepResult:
         try:
@@ -1358,23 +1327,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         except BaseException:
             self._active_insert_key = None
             raise
-        if self._active_insert_key is not None:
-            try:
-                aligned_len = (
-                    len(self._active_insert_key) // self._page_size * self._page_size
-                )
-                terminal_end_offset = (
-                    aligned_len
-                    if step.result is not None and step.result.prefix_len < aligned_len
-                    else None
-                )
-                self.kv_events.drain_native(
-                    occurrence_key=self._active_insert_key,
-                    terminal_end_offset=terminal_end_offset,
-                )
-            finally:
-                if step.result is not None:
-                    self._active_insert_key = None
+        self._drain_active_insert_events(step)
         return self._insert_step_from_binding(step)
 
     def has_ongoing_insert(self) -> bool:

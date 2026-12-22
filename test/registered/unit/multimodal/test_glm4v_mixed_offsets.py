@@ -445,9 +445,8 @@ def _glm5_next_processor(pixel_dtype=None, out_hidden_size=1 << 26):
     proc.video_config, proc._pixel_values_dtype = {}, pixel_dtype
     proc.precompute_hash_before_cpu_transfer = False
     proc._feature_transport = _NS(prepare_mm_items_for_transport=lambda items: items)
-    proc.ATTR_NAME_TO_MODALITY = dict(image_grid_thw=_I, pixel_values=_I) | dict(
-        video_grid_thw=_V, pixel_values_videos=_V
-    )
+    img_m = dict(image_grid_thw=_I, pixel_values=_I)
+    proc.ATTR_NAME_TO_MODALITY = img_m | dict(video_grid_thw=_V, pixel_values_videos=_V)
     proc.FEATURE_NAMES = ["pixel_values", "pixel_values_videos"]
     return proc
 
@@ -668,27 +667,24 @@ def test_glm5_next_split_video_uses_one_shm_segment_and_reconstructs_views(
     monkeypatch.setattr(mm_utils, "_get_is_default_transport", lambda: False)
     monkeypatch.setattr(mm_utils, "get_serving", lambda: _NS(skip_tokenizer_init=False))
     monkeypatch.setattr(io_struct, "_USE_PICKLE_IPC", pickle_ipc)
-
     handles = []
     try:
         mm_utils.wrap_shm_features(req, pending_handles=handles)
         assert len(handles) == 1 and mm_utils.has_shm_features([req])
         shm_name = handles[0].shm_name
         assert estimate_shm_bytes(req) == exp.numel() * exp.element_size()
-
         req.wrap_pickle_fields()
         wire = pickle.dumps(req) if pickle_ipc else io_struct.msgpack_encode(req)
         opens, real_shm = [0], shared_memory.SharedMemory
 
-        def counted_shm(*a, **kw):
+        def cnt_shm(*a, **kw):
             opens[0] += 1
             return real_shm(*a, **kw)
 
-        monkeypatch.setattr(mm_utils.shared_memory, "SharedMemory", counted_shm)
+        monkeypatch.setattr(mm_utils.shared_memory, "SharedMemory", cnt_shm)
         recv = pickle.loads(wire) if pickle_ipc else io_struct.msgpack_decode(wire)
         recv.unwrap_pickle_fields()
         assert opens[0] == 1 and mm_utils.has_shm_features([recv])
-
         mm_utils.unwrap_shm_features(recv)
         restored = [i.feature for i in recv.mm_inputs.mm_items]
         assert len(restored) == 1024
@@ -752,74 +748,71 @@ def test_pp_relay_and_tp_broadcast_avoid_shared_storage_amplification(monkeypatc
     assert len(pickle.dumps(compacted, -1)) < nbytes * 2 + 32768
 
 
-def test_session_cuts_media_rejects_mid_split_video_and_preserves_turn_boundaries():
-    def turn_video(spans):
-        items = [_item(_V, offsets=[s], routing_group_index=0) for s in spans]
+def test_session_video_turns_keep_boundaries_and_track_rebased_items():
+    from sglang.srt.managers.req import Req
+
+    def mk_turn(offs, val=None):
+        items = []
+        for i, o in enumerate(offs):
+            f = None if val is None else torch.full((4, 2), float(val + i))
+            items.append(_item(_V, offsets=[o], feature=f, routing_group_index=0))
         return _MM_IN(mm_items=items)
 
-    mm1, mm2 = turn_video([(2, 3), (6, 7)]), turn_video([(12, 13), (16, 17)])
+    mm1, mm2 = mk_turn([(2, 3), (6, 7)]), mk_turn([(12, 13), (16, 17)])
     mm1.merge(mm2)
     assert [i.routing_group_index for i in mm1.mm_items] == [0, 0, 1, 1]
     assert [i.routing_group_index for i in mm2.mm_items] == [0, 0]
     assert all(Session._cuts_media(mm1, c) for c in (3, 4, 5, 6, 7, 13, 14, 15, 16, 17))
     assert not any(Session._cuts_media(mm1, c) for c in (2, 8, 10, 12, 18))
 
-
-def test_glm5_next_split_respects_cache_and_patch_budgets(monkeypatch):
-    def run(budget, cache_mb, t=2, out_hidden=4096):
-        monkeypatch.setenv("SGLANG_GLM5_NEXT_VISION_MAX_PATCHES", str(budget))
-        monkeypatch.setenv("SGLANG_VLM_CACHE_SIZE_MB", str(cache_mb))
-        proc = _glm5_next_processor(out_hidden_size=out_hidden)
-        src = torch.zeros((t * 8, 3), dtype=torch.bfloat16)
-        offs = [(3 * i + 1, 3 * i + 2) for i in range(t)]
-        item = _item(_V, feature=src, offsets=offs, model_specific_data={"video_grid_thw": torch.tensor([[t, 2, 4]])})
-        return item, proc._postprocess_mm_items_before_transport([item], images=[])
-
-    # Fits both one tower pass and embedding cache -> stays whole & ungrouped.
-    whole, out = run(budget=16, cache_mb=1)
-    assert out == [whole] and whole.routing_group_index is None
-    # Exceeds patch budget, cache_mb=0, or positive cache limit -> splits by slice.
-    _, by_patch = run(budget=8, cache_mb=1)
-    _, by_zero_cache = run(budget=16, cache_mb=0)
-    _, by_cache_cap = run(budget=16, cache_mb=1, out_hidden=1 << 20)
-    assert len(by_patch) == len(by_zero_cache) == len(by_cache_cap) == 2
-    assert all(i.routing_group_index == 0 for i in by_patch + by_zero_cache + by_cache_cap)
-    # Patch budget == 0 disables splitting completely (even when cache_mb == 0).
-    bypass, out0 = run(budget=0, cache_mb=0, t=2)
-    single0, out1 = run(budget=0, cache_mb=0, t=1)
-    assert out0 == [bypass] and bypass.routing_group_index is None
-    assert out1 == [single0] and single0.routing_group_index is None
-    # Request-wide combined budget: two clips that fit individually (16 <= 24)
-    # but exceed combined max_patches (32 > 24) both split.
-    monkeypatch.setenv("SGLANG_GLM5_NEXT_VISION_MAX_PATCHES", "24")
-    monkeypatch.setenv("SGLANG_VLM_CACHE_SIZE_MB", "1")
-    proc2 = _glm5_next_processor(out_hidden_size=4096)
-    g2 = {"video_grid_thw": torch.tensor([[2, 2, 4]])}
-    v0 = _item(_V, feature=torch.zeros((16, 3), dtype=torch.bfloat16), offsets=[(1, 2), (4, 5)], model_specific_data=g2)
-    v1 = _item(_V, feature=torch.zeros((16, 3), dtype=torch.bfloat16), offsets=[(10, 11), (13, 14)], model_specific_data=g2)
-    both_split = proc2._postprocess_mm_items_before_transport([v0, v1], images=[])
-    assert len(both_split) == 4 and [i.routing_group_index for i in both_split] == [0, 0, 1, 1]
-
-
-def test_session_second_video_turn_tracks_rebased_items():
-    from sglang.srt.managers.req import Req
-
-    def make_turn(offs, val):
-        items = [_item(_V, offsets=[o], feature=torch.full((4, 2), float(val + i)), routing_group_index=0) for i, o in enumerate(offs)]
-        return _MM_IN(mm_items=items)
-
     req = object.__new__(Req)
-    req.rid = "r-session-turn"
-    req.session, req.multimodal_inputs, req._session_mm_items = object(), None, []
+    req.rid, req.session = "r-session-turn", object()
+    req.multimodal_inputs, req._session_mm_items = None, []
     req.origin_input_ids, req.full_untruncated_fill_ids = array("q"), array("q")
-    t1, t2 = make_turn([(1, 2), (4, 5)], 1), make_turn([(10, 11), (13, 14)], 10)
+    t1, t2 = mk_turn([(1, 2), (4, 5)], 1), mk_turn([(10, 11), (13, 14)], 10)
     req._extend_session_image_inputs(t1)
     req._extend_session_image_inputs(t2)
     rebased = req.multimodal_inputs.mm_items[2:]
-    assert [i.routing_group_index for i in rebased] == [1, 1] and req._session_mm_items[2:] == rebased
-    assert all(s is r and s is not orig for s, r, orig in zip(req._session_mm_items[2:], rebased, t2.mm_items))
+    assert [i.routing_group_index for i in rebased] == [1, 1]
+    assert req._session_mm_items[2:] == rebased
+    triples = zip(req._session_mm_items[2:], rebased, t2.mm_items)
+    assert all(s is r and s is not o for s, r, o in triples)
     req.release_mm_inputs_on_abort()
-    assert all(r.feature is None for r in rebased) and t2.mm_items[0].feature is not None
+    assert (
+        all(r.feature is None for r in rebased) and t2.mm_items[0].feature is not None
+    )
+
+
+def test_glm5_next_split_respects_cache_and_patch_budgets(monkeypatch):
+    def mk_v(t, offs):
+        f = torch.zeros((t * 8, 3), dtype=torch.bfloat16)
+        g = {"video_grid_thw": torch.tensor([[t, 2, 4]])}
+        return _item(_V, feature=f, offsets=offs, model_specific_data=g)
+
+    def run(budget, cache_mb, t=2, out_hidden=4096, items=None):
+        monkeypatch.setenv("SGLANG_GLM5_NEXT_VISION_MAX_PATCHES", str(budget))
+        monkeypatch.setenv("SGLANG_VLM_CACHE_SIZE_MB", str(cache_mb))
+        proc = _glm5_next_processor(out_hidden_size=out_hidden)
+        if items is None:
+            items = [mk_v(t, [(3 * i + 1, 3 * i + 2) for i in range(t)])]
+        return items[0], proc._postprocess_mm_items_before_transport(items, images=[])
+
+    # Fits both one tower pass and embedding cache -> stays whole & ungrouped.
+    whole, out = run(16, 1)
+    assert out == [whole] and whole.routing_group_index is None
+    # Exceeds patch budget, cache_mb=0, or positive cache limit -> splits by slice.
+    splits = [run(8, 1)[1], run(16, 0)[1], run(16, 1, out_hidden=1 << 20)[1]]
+    assert all(
+        len(s) == 2 and all(i.routing_group_index == 0 for i in s) for s in splits
+    )
+    # Patch budget == 0 disables splitting completely (even when cache_mb == 0).
+    for t in (2, 1):
+        orig, res = run(0, 0, t=t)
+        assert res == [orig] and orig.routing_group_index is None
+    # Request-wide combined budget: two 16-patch clips exceed 24 -> both split.
+    v0, v1 = mk_v(2, [(1, 2), (4, 5)]), mk_v(2, [(10, 11), (13, 14)])
+    _, both = run(24, 1, items=[v0, v1])
+    assert len(both) == 4 and [i.routing_group_index for i in both] == [0, 0, 1, 1]
 
 
 @pytest.mark.parametrize(

@@ -23,7 +23,9 @@ from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
-from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens
+from sglang.srt.multimodal.processors.base_processor import (
+    MultimodalSpecialTokens,
+)
 from sglang.srt.utils import is_cuda, print_warning_once
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
@@ -617,38 +619,36 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
                 self._glm5_next_video_layout(item) if item.is_video() else None
                 for item in mm_items
             ]
-            # Evaluate patch and cache budgets across all videos in the request so
-            # mixing short and long clips cannot keep one clip whole and force the
-            # whole request onto uncached monolithic encoding in mm_schedule.
-            out_hidden_size = self.hf_config.vision_config.out_hidden_size
-            total_patches = 0
-            total_embed_bytes = 0
-            for item, layout in zip(mm_items, layouts):
-                if layout is None:
-                    continue
-                t, _h, _w, _patch_rows, span_length = layout
-                total_patches += item.feature.shape[0]
-                total_embed_bytes += (
-                    t * span_length * out_hidden_size * item.feature.element_size()
-                )
+            # Evaluate patch & cache budgets across all videos in the request so
+            # short clips do not stay whole alongside long clips and force uncached
+            # monolithic encoding in mm_schedule.
+            out_hidden = self.hf_config.vision_config.out_hidden_size
+            total_patches = sum(
+                it.feature.shape[0]
+                for it, lay in zip(mm_items, layouts)
+                if lay is not None
+            )
+            total_embed_bytes = sum(
+                lay[0] * lay[4] * out_hidden * it.feature.element_size()
+                for it, lay in zip(mm_items, layouts)
+                if lay is not None
+            )
             cache_bytes = envs.SGLANG_VLM_CACHE_SIZE_MB.get() * 1024 * 1024
             keep_whole = (
                 total_patches <= max_patches
                 and cache_bytes > 0
                 and total_embed_bytes <= cache_bytes
             )
-            expanded = []
-            video_index = 0
+            expanded, video_index = [], 0
             for item, layout in zip(mm_items, layouts):
                 if item.is_video():
-                    if layout is not None:
-                        expanded.extend(
-                            self._split_video_item(
-                                item, video_index, layout, keep_whole=keep_whole
-                            )
+                    expanded.extend(
+                        self._split_video_item(
+                            item, video_index, layout, keep_whole=keep_whole
                         )
-                    else:
-                        expanded.append(item)
+                        if layout is not None
+                        else [item]
+                    )
                     video_index += 1
                 else:
                     expanded.append(item)
