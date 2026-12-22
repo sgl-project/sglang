@@ -1,12 +1,15 @@
 """Unit tests for srt/entrypoints/openai/serving_rerank"""
 
 import asyncio
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock
 
 from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
 from sglang.srt.entrypoints.openai.protocol import V1RerankReqInput
 from sglang.srt.managers.tokenizer_manager_score_mixin import ScoreResult
+from sglang.srt.parser.template_manager import TemplateManager
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -73,6 +76,51 @@ class TestServingRerankTemplateRoles(CustomTestCase):
         adapted, _ = handler._convert_to_internal_request(request)
         asyncio.run(handler._handle_non_streaming_request(adapted, request, Mock()))
         return captured
+
+    def _load_template(self, path):
+        tm = _DummyTokenizerManager(None, [])
+        tm.tokenizer.get_vocab.return_value = {}
+        TemplateManager().load_chat_template(tm, str(path), tm.model_config.model_path)
+        return tm.tokenizer.chat_template
+
+    def test_qwen3_reranker_templates_match_checkpoint(self):
+        """The yes/no prediction must follow the two newlines after </think>."""
+        path = (
+            Path(__file__).resolve().parents[5]
+            / "examples/chat_template/qwen3_reranker.jinja"
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".jinja") as f:
+            f.write(QWEN3_RERANKER_CHECKPOINT_TEMPLATE)
+            f.flush()
+            checkpoint_file = self._load_template(f.name)
+
+        templates = {
+            "raw example": path.read_text(encoding="utf-8"),
+            "example file": self._load_template(path),
+            "checkpoint file": checkpoint_file,
+        }
+
+        for instruct in (None, "Retrieve passages that answer the query."):
+            request = V1RerankReqInput(
+                query="法国首都是哪里？",
+                documents=[
+                    "法国的首都是巴黎。",
+                    "德国的首都是柏林。",
+                    "香蕉是黄色的水果。",
+                ],
+                instruct=instruct,
+                top_n=2,
+            )
+            expected = self._prompts(QWEN3_RERANKER_CHECKPOINT_TEMPLATE, request)
+            self.assertEqual(len(expected), len(request.documents))
+            for prompt in expected:
+                self.assertTrue(
+                    prompt.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+                    repr(prompt),
+                )
+            for name, template in templates.items():
+                with self.subTest(template=name, instruct=instruct):
+                    self.assertEqual(self._prompts(template, request), expected)
 
     def test_qwen3_checkpoint_template_renders_query_and_document(self):
         """The prompt handed to score_prompts must contain the query and the document."""
