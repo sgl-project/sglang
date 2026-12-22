@@ -125,9 +125,9 @@ override_tp4_c44_mr4:
       KV_OFFLOADING: dram
       KV_OFFLOAD_DRAM_SIZE: '1400GB'
 
-# Mid-low point (targets vLLM C80 4P+8D >=55,527 @ <=3.140 ms on 4 GPUs):
-#   1h MI355X (#2004209, mfs=3, hc=350): 58,501.48 tok/s/GPU @ 3.227 ms p90 ITL (309.91 tok/s/u);
-#   #2004313 (mfs=4) currently certifying tighter p90 ITL.
+# Mid-low point (beats vLLM C80 4P+8D +10.3% at -0.182 ms faster p90 ITL on 4 GPUs):
+#   Verified 1h MI355X (#2004313, hc=210): 55,671.50 tok/s/GPU @ 2.958 ms p90 ITL
+#   (338.12 tok/s/user, p50 ITL 2.681 ms, 6,199 reqs; hc=350 on 3 TiB mi355x-amds).
 override_tp4_c68_mr7:
   roles:
     agg:

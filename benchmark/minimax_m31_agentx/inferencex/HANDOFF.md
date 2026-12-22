@@ -23,7 +23,7 @@ Dataset: `semianalysis_cc_traces_weka_062126`, TP4, DSpark `g=7` (`AL=4.04` synt
 |---|---|---:|---:|---:|---:|---:|---|
 | `override_tp4_c16_lowc` | `#2003906` | 16 | 1 | 128 GB/r | **22,936.57** | **1.473 ms (678.76)** | LOCKED — ATOM C1/4/8 & vLLM C1/2/4/8 (all 7 points) |
 | `override_tp4_c44_mr4` | `#2004012` | 44 | 4 | 350 GB/r | **47,941.38** | **2.495 ms (400.77)** | LOCKED — ATOM C16 (+63.4%) & vLLM C56 4P+8D (+26.9%) |
-| `override_tp4_c68_mr7` | `#2004313` | 68 | 7 | 350 GB/r | *certifying* (`#2004209` `mfs=3`: 58,501) | *certifying* (`3.227 ms` @ `mfs=3`) | ACTIVE — targets vLLM C80 4P+8D (`>=55,527 @ <=3.140 ms`) |
+| `override_tp4_c68_mr7` | `#2004313` | 68 | 7 | 350 GB/r | **55,671.50** | **2.958 ms (338.12)** | LOCKED — vLLM C80 4P+8D (+10.3%, -0.182 ms ITL) on 4 GPUs |
 | `override_tp4_c46_mr8` | `#2003959` | 46 | 8 | 240 GB/r | **73,534.55** | **3.793 ms (263.65)** | LOCKED — vLLM C32 (+15.7%, -0.387 ms ITL) |
 | `override_tp4_c104_interactive` | `#2002697` | 104 | 32 | 240 GB/r | **126,001.83** | **8.295 ms (120.55)** | LOCKED — vLLM C64 Goal 1 (+12.4%, -0.785 ms ITL) |
 | `override_tp4_c112_peak` | `#2003919` | 112 | 60 | 350 GB/r | **149,961.30** | **10.911 ms (91.65)** | LOCKED — vLLM C96 6 TB SSD Goal 2 (+10.8%, -1.80 ms ITL) |

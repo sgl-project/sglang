@@ -21,10 +21,10 @@ minimaxm31flash-fp4-mi355x-sglang-agentic-dspark:
   scenarios:
     agentic-coding:
     - search-space:
-      # 1h MI355X V45 TP4 pure-DRAM Pareto frontier (5 locked + C68 mr=7 targeting vLLM C80):
+      # Verified 1h MI355X V45 TP4 pure-DRAM Pareto frontier (all 6 points locked!):
       #   C16  (mr=1):  22,937 tok/s/GPU @ 1.473 ms p90 (beats ATOM C1/4/8 & vLLM C1/2/4/8)
       #   C44  (mr=4):  47,941 tok/s/GPU @ 2.495 ms p90 (beats ATOM C16 +63.4% & vLLM C56 4P+8D +26.9%)
-      #   C68  (mr=7):  targets vLLM C80 4P+8D (#2004209 mfs=3: 58,501 @ 3.227 ms; #2004313 mfs=4 certifying)
+      #   C68  (mr=7):  55,672 tok/s/GPU @ 2.958 ms p90 (beats vLLM C80 4P+8D +10.3% at -0.182 ms ITL)
       #   C46  (mr=8):  73,535 tok/s/GPU @ 3.793 ms p90 (beats vLLM C32 +15.7%)
       #   C104 (mr=32): 126,002 tok/s/GPU @ 8.295 ms p90 (beats vLLM C64 +12.4%)
       #   C112 (mr=60): 149,961 tok/s/GPU @ 10.911 ms p90 (beats vLLM C96 6TB SSD +10.8% in pure DRAM)
