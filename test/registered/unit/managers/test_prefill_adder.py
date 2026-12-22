@@ -29,6 +29,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     DecLockRefResult,
     IncLockRefResult,
+    MatchResult,
     TreeLock,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import WindowRetirement
@@ -38,6 +39,7 @@ from sglang.srt.mem_cache.prefill_budget import (
     PrefillBudget,
     SWAPrefillBudget,
 )
+from sglang.srt.mem_cache.prefill_match import PrefillScan, PrefixMatchMode
 from sglang.srt.mem_cache.prefill_plan import GridPolicy, PrefillCuts
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -1840,11 +1842,11 @@ class TestPrefillAdder(CustomTestCase):
             budget.replacement = None
 
     def test_host_only_state_restore_reuses_the_working_destination(self):
-        for host in (0, 8):
-            with self.subTest(host=host):
-                self._restore_parked_state(host)
+        for anchor, host in ((128, 0), (128, 8), (128, 24), (0, 128)):
+            with self.subTest(anchor=anchor, host=host):
+                self._restore_parked_state(anchor, host)
 
-    def _restore_parked_state(self, host):
+    def _restore_parked_state(self, anchor, host):
         cache = self.create_tree_cache()
         self.mock_tree_cache = cache
         cache.supports_mamba.return_value = True
@@ -1855,61 +1857,77 @@ class TestPrefillAdder(CustomTestCase):
         )
         cache.page_size = 1
         cache.token_to_kv_pool_allocator = self.mock_token_allocator
-        self.mock_token_allocator.available_size.return_value = 32
+        self.mock_token_allocator.available_size.return_value = 16
         session = cache.session = StreamingSession(cache)
         slot = session.slots["host"] = SessionSlot(
             kv=ReqKvInfo(
                 req_pool_idx=1,
                 kv_allocated_len=160,
                 kv_committed_len=160,
-                cache_protected_len=128,
+                cache_protected_len=anchor,
                 mamba_pool_idx=torch.tensor(9),
             )
         )
-        req = self.create_shared_req("host", max_new_tokens=0)
-        req.full_untruncated_fill_ids = list(range(168))
+        req = Req("host", "", array("q", range(168)), SamplingParams(max_new_tokens=0))
         req.session = SimpleNamespace(streaming=True, session_id="host")
-        req.to_finish = None
-        req.shares_history = False
-        req.prefix_len = 128
-        req.best_match_node = req.last_node
-        req.mamba_host_hit_length = 1
-        req.needs_host_load_back.return_value = True
-        req.host_hit_length = host
         component = MagicMock(spec=MambaComponent)
         component._alloc_request_state_slot.return_value = None
+
+        def match(params):
+            depth = anchor + host if len(params.key) >= anchor + host else anchor
+            return MatchResult(
+                anchor,
+                anchor,
+                depth,
+                depth,
+                host_hit_length=depth - anchor,
+                mamba_host_hit_length=int(depth > 0),
+            )
 
         def load(params):
             MambaComponent.prepare_load_back(component, params.best_match_node, req=req)
             self.assertEqual(req.kv.mamba_pool_idx.item(), 9)
             if succeed:
-                self.mock_token_allocator.available_size.return_value -= host
-                return host, req.last_node
+                self.mock_token_allocator.available_size.return_value -= (
+                    req.host_hit_length
+                )
+                return req.host_hit_length, req.last_node
             return None
 
+        cache.match_prefix.side_effect = match
         cache.init_load_back.side_effect = load
         for succeed in (False, True):
-            # Each scan starts with fresh request metadata. The only occupied
-            # working slot stays parked until the successful restore.
-            req.kv = ReqKvInfo()
             adder = self.create_adder()
             budget = adder.memory_budget
-            offer = budget.replacement = session.offer(req, slot)
-            self.assertEqual(offer.load.full_tokens, host)
-            self.assertEqual(offer.load.state_slots, 0)
-            self.assertEqual(budget.remaining_total, 64)
-            outcome = adder.add_one_req(
-                req, has_chunked_req=False, truncation_align_size=None
+            scan = PrefillScan(
+                cache=cache,
+                budget=budget,
+                mode=PrefixMatchMode.PREFILL,
+                track_state=True,
             )
-            self.assertEqual(outcome.admitted, succeed)
-            self.assertIs(session.slots["host"], slot)
-            cache.free_kv_row.assert_not_called()
-            if succeed:
-                offer.accept()
-                self.assertEqual(budget.total_offset, 40 - host)
-            budget.replacement = None
+            with scan.match(req) as scope:
+                # The old pages can fund the extend but not the transfer.
+                # If the transfer alone did not fit, only the resident
+                # prefix is probed again, with a fresh state check.
+                copied = 0 if succeed and host > 16 else host
+                self.assertEqual(req.host_hit_length, copied)
+                self.assertEqual(budget.remaining_total, 16 + 160 - anchor)
+                outcome = adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
+                self.assertEqual(outcome.admitted, succeed)
+                self.assertIs(session.slots["host"], slot)
+                cache.free_kv_row.assert_not_called()
+                if succeed:
+                    scope.keep()
+                    self.assertEqual(budget.total_offset, 168 - anchor - copied)
+            if not succeed:
+                self.assertFalse(req.kv.holds_mamba)
+                self.assertEqual(slot.kv.mamba_pool_idx.item(), 9)
+                if host > 16:
+                    cache.init_load_back.assert_not_called()
         component._alloc_request_state_slot.assert_not_called()
-        cache.free_kv_row.assert_called_once_with(slot.kv, [(128, 160)])
+        cache.free_kv_row.assert_called_once_with(slot.kv, [(anchor, 160)])
         self.assertEqual(req.kv.mamba_pool_idx.item(), 9)
         self.assertIsNone(slot.kv.mamba_pool_idx)
 

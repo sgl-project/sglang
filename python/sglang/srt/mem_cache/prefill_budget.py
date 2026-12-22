@@ -293,7 +293,18 @@ class PrefillBudget:
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
 
-    def prepare_load_back(
+    def prepare_load_back(self, **kwargs) -> bool:
+        if self._prepare_load_back(**kwargs):
+            return True
+        if self._replacement_load is not None:
+            # The transfer cannot borrow the parked pages. Rematch at most
+            # the resident prefix next pass, including its state validators.
+            # Retrying the same deeper host hit can never free those pages.
+            req = self.replacement.req
+            req.load_back_limit = req.prefix_len
+        return False
+
+    def _prepare_load_back(
         self,
         *,
         full_tokens: int,
@@ -683,8 +694,8 @@ class SWAPrefillBudget(PrefillBudget):
             (window,) = self.allocator.window_pool_names()
         return super()._returned_tokens(window)
 
-    def prepare_load_back(self, **kwargs) -> bool:
-        if not super().prepare_load_back(**kwargs):
+    def _prepare_load_back(self, **kwargs) -> bool:
+        if not super()._prepare_load_back(**kwargs):
             return False
         load = self._replacement_load
         if load is None or self.req_ring:
@@ -1886,7 +1897,7 @@ class ChainPrefillBudget(PrefillBudget):
             request_rows + self.pending_request_rows if self.has_request_rows else 0,
         )
 
-    def prepare_load_back(self, **kwargs) -> bool:
+    def _prepare_load_back(self, **kwargs) -> bool:
         if self._replacement_load is not None and self._replacement_load.is_empty():
             return True
         return (

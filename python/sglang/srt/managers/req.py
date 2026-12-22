@@ -579,6 +579,9 @@ class Req(ReqDllmMixin):
         self.mamba_host_hit_length = 0
         # See LOAD_BACK_REFUSAL_LIMIT; a load or a retraction starts it over.
         self.load_back_refusals = 0
+        # Upper bound for a new match when a restore would need pages
+        # that are still parked until admission. Never reuse a stale node.
+        self.load_back_limit: Optional[int] = None
         # PP external linker: the prefix PP0 found restorable on every stage,
         # which later stages reuse instead of probing the store. None outside PP.
         self.external_cache_hit_length: Optional[int] = None
@@ -1270,6 +1273,8 @@ class Req(ReqDllmMixin):
     def _compute_max_prefix_len(self, input_len: int) -> int:
         # NOTE: the matched length is at most 1 less than the input length to enable logprob computation
         max_prefix_len = input_len - 1
+        if self.load_back_limit is not None:
+            max_prefix_len = min(max_prefix_len, self.load_back_limit)
         if self.return_logprob and self.logprob_start_len >= 0:
             max_prefix_len = min(max_prefix_len, self.logprob_start_len)
         if self.bidir_prefix_len >= 0:
@@ -1809,6 +1814,7 @@ class Req(ReqDllmMixin):
         self.temp_input_token_ids_logprobs_idx = None
         self.mamba_branching_seqlen = None
         self.load_back_refusals = 0
+        self.load_back_limit = None
         self.already_computed = 0
         self.kv.reset_for_retract()
         self.prefill_weight_versions = None
