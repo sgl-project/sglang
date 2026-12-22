@@ -111,6 +111,7 @@ ChatFormatter::allows_compat_fallback() -> bool
 ChatFormatter::supports_openai_lowering() -> bool
 ChatFormatter::encode_chat_request(&Value, &default_kwargs, &dyn TextTokenizer) -> Result<Vec<i32>, TemplateError>
 ChatFormatter::encode_chat_request_with(&Value, &default_kwargs, &dyn TextTokenizer, ChatPrepareOptions) -> Result<Vec<i32>, TemplateError>
+ChatFormatter::can_reuse_multimodal_text_ids(&dyn TextTokenizer) -> bool
 TemplateArgs::new(&Value, &default_kwargs) -> TemplateArgs
 ValidatedChat::{new, with_tools, body, prepare}
 ValidatedTokenizeChat::{new, body, prepare, prepare_compat}

@@ -39,6 +39,7 @@ jobs:
           filters: |
             processor:
               - 'rust/sglang-processor/**'
+              - 'rust/sglang-llmd-render/**'
               # Workspace dependency resolution, toolchain and cargo config.
               - 'rust/Cargo.toml'
               - 'rust/Cargo.lock'
@@ -101,6 +102,9 @@ jobs:
       - name: Clippy all targets
         run: cargo clippy --locked -p sglang-processor --all-targets --all-features -- -D warnings
 
+      - name: Clippy llm-d render service
+        run: cargo clippy --locked -p sglang-llmd-render --all-targets -- -D warnings
+
   sgl-processor-test:
     name: ${{ github.event.action == 'labeled' && github.event.label.name != 'run-ci' && 'ignored-label-sgl-processor-test' || 'sgl-processor-test' }}
     needs: [sgl-processor-changes, sgl-processor-gate, sgl-processor-lint]
@@ -143,6 +147,9 @@ jobs:
 
       - name: Test all features
         run: cargo test --locked -p sglang-processor --all-features
+
+      - name: Test llm-d render service
+        run: cargo test --locked -p sglang-llmd-render
 
       - name: Test without optional features
         run: cargo test --locked -p sglang-processor --no-default-features

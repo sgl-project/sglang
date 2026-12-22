@@ -848,6 +848,31 @@ impl ChatFormatter {
             .map_err(TemplateError::Tokenize)
     }
 
+    /// Checks the formatter and tokenizer's automatic special tokens for multimodal
+    /// text-ID reuse (mirrors `serving_chat.py::_can_reuse_text_only_prompt_ids`,
+    /// conservatively excluding `Beam`). Callers also check architecture-specific
+    /// overrides (MossVL, etc.), lossy round trips, and `tokenizer_config.json`
+    /// `add_bos_token` / `add_eos_token` flags.
+    #[cfg(feature = "tokenizer")]
+    pub fn can_reuse_multimodal_text_ids(&self, tokenizer: &dyn crate::TextTokenizer) -> bool {
+        let reusable_formatter = match self {
+            Self::HuggingFace { jinja: Some(_), .. }
+            | Self::Glm53 { .. }
+            | Self::Qwen38 { .. }
+            | Self::Step3p5 { .. }
+            | Self::MiniMaxM3 { .. } => true,
+            Self::HuggingFace { jinja: None, .. }
+            | Self::KimiK25 { .. }
+            | Self::Beam { .. }
+            | Self::Legacy(_)
+            | Self::KimiK3
+            | Self::KimiK31
+            | Self::DeepSeekV4(_)
+            | Self::DeepSeekV41(_) => false,
+        };
+        reusable_formatter && tokenizer.encode("", true).is_ok_and(|ids| ids.is_empty())
+    }
+
     /// Select `KimiK31` vs `KimiK3` matching `dynamo_renderer::kimi_k3_formatter_for`:
     /// `model_type` is authoritative; fall back to display name only when absent.
     pub fn kimi_k3_for(model_type: Option<&str>, display_name: &str) -> Self {
@@ -1377,6 +1402,125 @@ pub enum TemplateError {
 
     #[error("unsupported message role `{role}` in legacy chat template")]
     UnsupportedRole { role: &'static str },
+}
+
+#[cfg(all(test, feature = "tokenizer"))]
+mod multimodal_text_ids_tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::{ProcessorError, TextTokenizer};
+
+    struct EmptyPrompt(Result<Vec<i32>, ProcessorError>);
+
+    impl TextTokenizer for EmptyPrompt {
+        fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<i32>, ProcessorError> {
+            assert_eq!(text, "");
+            assert!(add_special_tokens);
+            self.0.clone()
+        }
+    }
+
+    fn select(template: Option<&str>, tool_parser: Option<&str>) -> ChatFormatter {
+        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tiny-chat").into(),
+            chat_template: template.map(str::to_owned),
+            tool_call_parser: tool_parser.map(str::to_owned),
+            ..Default::default()
+        });
+        assert!(error.is_none(), "{error:?}");
+        formatter.unwrap()
+    }
+
+    #[test]
+    fn jinja_requires_empty_encoding_with_special_tokens() {
+        let formatter = select(None, None);
+        assert!(formatter.can_reuse_multimodal_text_ids(&EmptyPrompt(Ok(vec![]))));
+        assert!(!formatter.can_reuse_multimodal_text_ids(&EmptyPrompt(Ok(vec![1]))));
+        assert!(!formatter.can_reuse_multimodal_text_ids(&EmptyPrompt(Err(
+            ProcessorError::Tokenize("probe failed".into())
+        ))));
+    }
+
+    #[test]
+    fn model_jinja_formatters_reuse_text_ids_when_empty_encoding_has_no_special_tokens() {
+        for (name, raw) in [
+            (
+                "qwen38",
+                include_str!("../../tests/fixtures/parity/qwen3.8-27b.json"),
+            ),
+            (
+                "glm53",
+                include_str!("../../tests/fixtures/parity/glm-5.3-flash.json"),
+            ),
+            (
+                "step3p5",
+                include_str!("../../tests/fixtures/parity/step-3.5-flash.json"),
+            ),
+            (
+                "minimax_m3",
+                include_str!("../../tests/fixtures/parity/minimax-m3.json"),
+            ),
+        ] {
+            let fixture: Value = serde_json::from_str(raw).unwrap();
+            let formatter = ChatFormatter::from_tokenizer_config(&fixture).unwrap();
+            assert!(
+                matches!(
+                    (name, &formatter),
+                    ("qwen38", ChatFormatter::Qwen38 { .. })
+                        | ("glm53", ChatFormatter::Glm53 { .. })
+                        | ("step3p5", ChatFormatter::Step3p5 { .. })
+                        | ("minimax_m3", ChatFormatter::MiniMaxM3 { .. })
+                ),
+                "{name}: unexpected formatter variant"
+            );
+            assert!(
+                formatter.can_reuse_multimodal_text_ids(&EmptyPrompt(Ok(vec![]))),
+                "{name} should allow text-ID reuse without auto special tokens"
+            );
+            assert!(
+                !formatter.can_reuse_multimodal_text_ids(&EmptyPrompt(Ok(vec![1]))),
+                "{name} must decline text-ID reuse with auto special tokens"
+            );
+        }
+    }
+
+    #[test]
+    fn compat_unverified_legacy_and_native_formatters_decline() {
+        let ChatFormatter::HuggingFace {
+            formatter: inner,
+            thinking,
+            ..
+        } = ChatFormatter::from_tokenizer_config(&json!({
+            "chat_template": "{{ messages[0].content }}"
+        }))
+        .unwrap()
+        else {
+            panic!("expected HuggingFace formatter");
+        };
+        let kimi_k25 = ChatFormatter::KimiK25 {
+            formatter: inner,
+            thinking,
+            response_template_parser: false,
+        };
+        let beam = ChatFormatter::from_tokenizer_config(&json!({
+            "chat_template": "<|channel|><rfl:parameter{{ messages[0].content }}"
+        }))
+        .unwrap();
+        assert!(matches!(beam, ChatFormatter::Beam { .. }));
+        for formatter in [
+            select(None, Some("kimi_k3")),
+            kimi_k25,
+            beam,
+            select(Some("llama-2"), None),
+            ChatFormatter::KimiK3,
+            ChatFormatter::KimiK31,
+            ChatFormatter::DeepSeekV4(None),
+            ChatFormatter::DeepSeekV41(None),
+        ] {
+            assert!(!formatter.can_reuse_multimodal_text_ids(&EmptyPrompt(Ok(vec![]))));
+        }
+    }
 }
 
 #[cfg(test)]
