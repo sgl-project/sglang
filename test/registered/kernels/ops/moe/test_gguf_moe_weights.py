@@ -18,6 +18,40 @@ register_musa_ci(est_time=6, suite="nightly-test-1-gpu-musa", nightly=True)
 
 
 class TestGgufMoeWeights(CustomTestCase):
+    @unittest.skipIf(is_musa(), "CUDA GGUF MMQ stride test")
+    @torch.inference_mode()
+    def test_mmq_wide_expert_stride_matches_compact_weights(self):
+        """Widely spaced expert weights must give the same projections as a compact copy."""
+        from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
+            moe_align_block_size,
+        )
+
+        wide = getattr(torch.ops.sgl_kernel.ggml_moe_a8, "wide_expert_offsets", None)
+        if wide is None:
+            self.skipTest("Requires the CUDA wheel with 64-bit GGUF MMQ offsets")
+        if torch.cuda.mem_get_info()[0] < (4 << 30) + (512 << 20):
+            self.skipTest("Needs 4.5 GiB free for the strided allocation")
+        q2 = GGMLQuantizationType.Q2_K
+        # Two whole Q2_K blocks per row. Only the small expert views are populated.
+        weights = torch.empty_strided(
+            (5, 32, 168), (1 << 30, 168, 1), dtype=torch.uint8, device="cuda"
+        )
+        weights.zero_()
+        weights[-1].fill_(0x33)  # Finite, nonzero Q2_K scales and codes.
+        x = torch.ones((2, 512), dtype=torch.float16, device="cuda")
+        # Both views reach the same last expert. The second also needs a 64-bit stride argument.
+        for view in (weights, weights[::4]):
+            ids = torch.tensor(
+                [[0], [view.size(0) - 1]], dtype=torch.int32, device="cuda"
+            )
+            layout = moe_align_block_size(ids, 4, view.size(0), pad_expert_ids=True)
+            expected = torch.ops.sgl_kernel.ggml_moe_a8.default(
+                x, view.contiguous(), *layout, q2, 32, 1, 2
+            )
+            actual = wide(x, view, *layout, q2, 32, 1, 2)
+            self.assertFalse(torch.equal(expected[0], expected[1]))
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     @unittest.skipIf(is_musa(), "Local GGUF vector projection is CUDA-only")
     @torch.inference_mode()
     def test_vector_formats_match_native_and_replay_inactive_routes(self):

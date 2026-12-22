@@ -2,6 +2,7 @@
 
 import unittest
 from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -227,6 +228,64 @@ class TestGgufInactiveRoutes(CustomTestCase):
         self.assertLess(
             ((combined - reference).norm() / reference.norm()).item(), 0.035
         )
+
+    def test_mmq_expert_byte_offset_boundary(self):
+        """The last expert's byte offset, including gaps between experts, determines the required kernel."""
+        q2 = GGMLQuantizationType.Q2_K
+        wide_op = object()
+        wide_wheel = SimpleNamespace(wide_expert_offsets=wide_op)
+        with patch.object(torch.ops.sgl_kernel, "ggml_moe_a8", wide_wheel):
+            for stride in (2**30 - 1, 2**30, 2**31):
+                # Two full Q2_K blocks per row. Metadata suffices to select the kernel.
+                weight = torch.empty_strided(
+                    (3, 32, 168), (stride, 168, 1), device="meta", dtype=torch.uint8
+                )
+                selected = gguf_runtime._select_gguf_mmq(weight, q2)
+                self.assertIs(selected, None if 2 * stride < 2**31 else wide_op)
+
+    @torch.inference_mode()
+    def test_legacy_mmq_checks_the_padded_stride(self):
+        """Padding can push the last expert past the old limit. Row chunks must reconstruct the same projection."""
+        q2 = GGMLQuantizationType.Q2_K
+        rows, tokens = 63, 8
+        blocks = np.random.default_rng(42).integers(
+            0, 256, (4, rows, 84), dtype=np.uint8
+        )
+        blocks[..., -4:] = np.array([0.003, 0.004], dtype=np.float16).view(np.uint8)
+        weight = torch.from_numpy(blocks).cuda()
+        x = torch.ones((tokens, 256), device="cuda", dtype=torch.float16)
+        ids = (
+            torch.arange(tokens, device="cuda", dtype=torch.int32)
+            .remainder(4)
+            .view(-1, 1)
+        )
+        layout = gguf_runtime.moe_align_block_size(ids, 4, 4, pad_expert_ids=True)
+        native = torch.ops.sgl_kernel.ggml_moe_a8.default
+        expected = native(
+            torch.nn.functional.pad(x, (0, 256)),
+            torch.nn.functional.pad(weight, (0, 84)),
+            *layout,
+            q2,
+            rows,
+            1,
+            tokens,
+        )
+        # Scale the offset limit down: unpadded weights fit, padded rows split 32 + 31.
+        limit = 3 * 32 * 168
+
+        def checked(inp, packed, *args):
+            self.assertLessEqual((packed.size(0) - 1) * packed.stride(0), limit)
+            return native(inp, packed, *args)
+
+        with (
+            patch.object(gguf_runtime, "_GGUF_MMQ_INT32_MAX", limit),
+            patch.object(torch.ops.sgl_kernel, "ggml_moe_a8", SimpleNamespace()),
+            patch.object(gguf_runtime, "ggml_moe_a8", side_effect=checked) as launches,
+        ):
+            selected = gguf_runtime._select_gguf_mmq(weight, q2)
+            actual = selected(x, weight, *layout, q2, rows, 1, tokens)
+        self.assertGreater(launches.call_count, 1)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     def test_qwen3_cuda_routing_preserves_normalization(self):
         """GGUF must honor the model's selected-expert normalization on CUDA."""

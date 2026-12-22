@@ -239,13 +239,65 @@ def fused_mul_mat_gguf(
     return y
 
 
-def _padded_ggml_moe_a8(inputs, weight, *args, extra_columns, extra_bytes):
+def _padded_ggml_moe_a8(inputs, weight, *args, extra_columns, extra_bytes, mmq=None):
     # MMQ reads a full K tile, including packed scales. Pad each weight row
     # and its corresponding activation columns only for the affected projection.
-    return ggml_moe_a8(
+    return (mmq or ggml_moe_a8)(
         torch.nn.functional.pad(inputs, (0, extra_columns)),
         torch.nn.functional.pad(weight, (0, extra_bytes)),
         *args,
+    )
+
+
+_GGUF_MMQ_INT32_MAX = 2**31 - 1
+
+
+def _legacy_chunked_ggml_moe_a8(
+    inputs,
+    weight,
+    sorted_ids,
+    expert_ids,
+    num_padded,
+    quant_type,
+    row,
+    top_k,
+    tokens,
+    *,
+    rows_per_call,
+    extra_columns,
+    extra_bytes,
+):
+    # Older wheels address experts with a signed 32-bit byte offset. Repack
+    # slices of the output rows so each launch can reach every expert.
+    if not rows_per_call:
+        raise ValueError(
+            "GGUF MMQ needs a kernel with 64-bit expert offsets for this row width"
+        )
+    if extra_columns:
+        inputs = torch.nn.functional.pad(inputs, (0, extra_columns))
+
+    def project(rows):
+        packed = (
+            torch.nn.functional.pad(rows, (0, extra_bytes))
+            if extra_bytes
+            else rows.clone(memory_format=torch.contiguous_format)
+        )
+        return ggml_moe_a8(
+            inputs,
+            packed,
+            sorted_ids,
+            expert_ids,
+            num_padded,
+            quant_type,
+            rows.size(1),
+            top_k,
+            tokens,
+        )
+
+    if row <= rows_per_call:
+        return project(weight)
+    return torch.cat(
+        [project(rows) for rows in weight.split(rows_per_call, dim=1)], dim=1
     )
 
 
@@ -265,13 +317,32 @@ def _select_gguf_mmq(weight: torch.Tensor, quant_type: int):
         )
     blocks_per_tile = tile_width // block_width
     pad_blocks = -blocks % blocks_per_tile
+    extra_columns = pad_blocks * block_width
+    extra_bytes = pad_blocks * block_bytes
+    row_bytes = weight.size(-1) + extra_bytes
+    # Padding compacts the uint8 weights; otherwise MMQ sees the original byte stride.
+    expert_stride = weight.size(1) * row_bytes if pad_blocks else weight.stride(0)
+    max_stride = _GGUF_MMQ_INT32_MAX // max(1, weight.size(0) - 1)
+    mmq = None
+    if expert_stride > max_stride:
+        # Probe the loaded binary: an older wheel can have the same package version.
+        try:
+            mmq = torch.ops.sgl_kernel.ggml_moe_a8.wide_expert_offsets
+        except AttributeError:
+            return partial(
+                _legacy_chunked_ggml_moe_a8,
+                rows_per_call=max_stride // row_bytes,
+                extra_columns=extra_columns,
+                extra_bytes=extra_bytes,
+            )
     if pad_blocks:
         return partial(
             _padded_ggml_moe_a8,
-            extra_columns=pad_blocks * block_width,
-            extra_bytes=pad_blocks * block_bytes,
+            extra_columns=extra_columns,
+            extra_bytes=extra_bytes,
+            mmq=mmq,
         )
-    return None
+    return mmq
 
 
 def _empty_gguf_moe(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
