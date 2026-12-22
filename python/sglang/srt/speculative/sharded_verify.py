@@ -16,7 +16,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.plugin_kernels.nvidia.spec import VocabShardView
+from sglang.kernels.plugin_kernels.megakernel.spec import VocabShardView
 from sglang.srt.utils import is_hip
 
 if TYPE_CHECKING:
