@@ -81,6 +81,14 @@ def _is_sm107_supported() -> bool:
     return get_device_capability() == (10, 7)
 
 
+def _get_cpu_mxfp4_quant_method() -> CPUQuantMethod:
+    return (
+        CPUQuantMethod.MXFP4_W4A8_INT8
+        if envs.SGLANG_ENABLE_CPU_MXFP4_W4A8.get()
+        else CPUQuantMethod.MXFP4_W4A16
+    )
+
+
 def _prepare_flashinfer_mxfp8_activations(
     x: torch.Tensor, hidden_size: int
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
@@ -1447,20 +1455,21 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return
 
         if _is_cpu and _is_cpu_amx_available:
-            _amx_process_weight_after_loading(layer, ["w13_weight", "w2_weight"])
+            quant_method = _get_cpu_mxfp4_quant_method()
+            _amx_process_weight_after_loading(
+                layer,
+                ["w13_weight", "w13_weight_scale"],
+                None,
+                quant_method,
+            )
+            _amx_process_weight_after_loading(
+                layer,
+                ["w2_weight", "w2_weight_scale"],
+                None,
+                quant_method,
+            )
             if use_intel_amx_backend(layer):
-                packed_w13_weight_scale = torch.ops.sgl_kernel.convert_scale_packed(
-                    layer.w13_weight_scale
-                )
-                packed_w2_weight_scale = torch.ops.sgl_kernel.convert_scale_packed(
-                    layer.w2_weight_scale
-                )
-                layer.w13_weight_scale = Parameter(
-                    packed_w13_weight_scale, requires_grad=False
-                )
-                layer.w2_weight_scale = Parameter(
-                    packed_w2_weight_scale, requires_grad=False
-                )
+                layer.cpu_mxfp4_quant_method = int(quant_method)
                 if hasattr(layer, "w13_weight_bias"):
                     layer.w13_weight_bias = Parameter(
                         layer.w13_weight_bias.float(), requires_grad=False
@@ -2212,11 +2221,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     topk_weights,
                     topk_ids,
                     False,  # inplace See [Note] inplace should be False in fused_experts.
-                    CPUQuantMethod.MXFP4,
+                    layer.cpu_mxfp4_quant_method,
                     layer.w13_weight_scale,  # w1_scale
                     layer.w2_weight_scale,  # w2_scale
-                    None,  # w1_zp
-                    None,  # w2_zp
+                    layer.w13_weight_shift,  # w1_zp / group_shifts
+                    layer.w2_weight_shift,  # w2_zp / group_shifts
                     None,  # block_size
                     getattr(layer, "w13_weight_bias", None),
                     getattr(layer, "w2_weight_bias", None),
@@ -2243,10 +2252,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
             assert TopKOutputChecker.format_is_standard(topk_output)
             topk_weights, topk_ids, _ = topk_output
-            topk_weights, topk_ids = route_dropped_experts_to_local(
-                topk_weights=topk_weights, topk_ids=topk_ids
-            )
             moe_runner_config = self.moe_runner_config
+            topk_weights, topk_ids = route_dropped_experts_to_local(
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                moe_runner_config=moe_runner_config,
+            )
             output = sgl_fused_experts(
                 x,
                 layer.w13_weight,

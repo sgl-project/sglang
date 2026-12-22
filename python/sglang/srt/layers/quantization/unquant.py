@@ -5,7 +5,7 @@ import logging
 import threading
 import time
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Iterable, List, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -455,11 +455,32 @@ _BF16_SM107_FUSED_A_SPLITK_KEYS = frozenset(
 _use_sm107_splitk_tactics = False
 # The warp split-K table in use; rebound by initialize_bf16_gemm_config.
 _active_warp_splitk_tactics = _BF16_WARP_SPLITK_TUNED_TACTICS
+_BF16_SM107_REGISTERED_CLUSTER_TACTICS: dict[
+    tuple[int, int, int], tuple[int, int, int, int]
+] = {}
+_BF16_SM107_REGISTERED_WARP_TACTICS: dict[
+    tuple[int, int, int], tuple[int, int, int, int, int]
+] = {}
+
+
+def register_sm107_bf16_splitk_tactics(
+    *,
+    cluster: Mapping[tuple[int, int, int], tuple[int, int, int, int]],
+    warp: Mapping[tuple[int, int, int], tuple[int, int, int, int, int]],
+) -> None:
+    _BF16_SM107_REGISTERED_CLUSTER_TACTICS.update(cluster)
+    _BF16_SM107_REGISTERED_WARP_TACTICS.update(warp)
+    if _use_sm107_splitk_tactics:
+        _active_warp_splitk_tactics.update(warp)
 
 
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
-    return key in _BF16_SPLITK_TUNED_TACTICS or key in _active_warp_splitk_tactics
+    return (
+        key in _BF16_SPLITK_TUNED_TACTICS
+        or key in _active_warp_splitk_tactics
+        or (_use_sm107_splitk_tactics and key in _BF16_SM107_REGISTERED_CLUSTER_TACTICS)
+    )
 
 
 def prefer_bf16_splitk_over_fused_a(x: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -477,7 +498,15 @@ def precompile_splitk_tactics(
     if not _enable_bf16_splitk_gemm:
         return False
     if keys is None:
-        keys = {**_BF16_SPLITK_TUNED_TACTICS, **_active_warp_splitk_tactics}
+        keys = {
+            **_BF16_SPLITK_TUNED_TACTICS,
+            **_active_warp_splitk_tactics,
+            **(
+                _BF16_SM107_REGISTERED_CLUSTER_TACTICS
+                if _use_sm107_splitk_tactics
+                else {}
+            ),
+        }
     device = torch.cuda.current_device()
     for m, n, k in keys:
         x = torch.zeros(m, k, dtype=torch.bfloat16, device=device)
@@ -596,6 +625,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
             _active_warp_splitk_tactics = {
                 **_BF16_WARP_SPLITK_TUNED_TACTICS,
                 **_BF16_SM107_WARP_SPLITK_TUNED_TACTICS,
+                **_BF16_SM107_REGISTERED_WARP_TACTICS,
             }
             _use_sm107_splitk_tactics = True
         elif not get_exec().kernel.disable_flashinfer_autotune:
@@ -664,7 +694,20 @@ def _bf16_splitk_gemm_out(
     out: torch.Tensor,
 ) -> torch.Tensor:
     m, n, k = x_2d.shape[0], weight.shape[0], weight.shape[1]
-    warp_tactic = _active_warp_splitk_tactics.get((m, n, k))
+    key = (m, n, k)
+    if _use_sm107_splitk_tactics:
+        sm107_cluster = _BF16_SM107_REGISTERED_CLUSTER_TACTICS.get(key)
+        if sm107_cluster is not None:
+            _run_splitk_dense(
+                x_2d,
+                weight.T,
+                bias,
+                out,
+                True,
+                _splitk_tactic(*sm107_cluster),
+            )
+            return out
+    warp_tactic = _active_warp_splitk_tactics.get(key)
     if warp_tactic is not None:
         _run_warp_splitk_dense(
             x_2d, weight.T, out, True, _warp_splitk_tactic(*warp_tactic), bias
@@ -673,7 +716,7 @@ def _bf16_splitk_gemm_out(
         tactic = _direct_default_tactic(m, n, k)
         _run_direct_dense(x_2d, weight.T, out, True, tactic)
     else:
-        tactic = _splitk_tactic(*_BF16_SPLITK_TUNED_TACTICS[(m, n, k)])
+        tactic = _splitk_tactic(*_BF16_SPLITK_TUNED_TACTICS[key])
         _run_splitk_dense(
             x_2d,
             weight.T,
@@ -1057,9 +1100,7 @@ def _log_gfx115_padding(model: torch.nn.Module) -> None:
     log("gfx115x weight padding: padded %s; skipped %s", dict(padded), dict(skipped))
 
 
-class UnquantizedEmbeddingMethod(QuantizeMethodBase):
-    """Unquantized method for embeddings."""
-
+class _UnquantizedWeightMixin:
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -1070,7 +1111,6 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
-        """Create weights for embedding layer."""
         weight = Parameter(
             torch.empty(
                 sum(output_partition_sizes),
@@ -1082,6 +1122,10 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
         layer.register_parameter("weight", weight)
         set_weight_attrs(weight, extra_weight_attrs)
+
+
+class UnquantizedEmbeddingMethod(_UnquantizedWeightMixin, QuantizeMethodBase):
+    """Unquantized method for embeddings."""
 
     def apply(
         self,
@@ -1095,30 +1139,8 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         return F.embedding(input_, layer.weight)
 
 
-class UnquantizedLinearMethod(LinearMethodBase):
+class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
     """Linear method without quantization."""
-
-    def create_weights(
-        self,
-        layer: torch.nn.Module,
-        input_size_per_partition: int,
-        output_partition_sizes: List[int],
-        input_size: int,
-        output_size: int,
-        params_dtype: torch.dtype,
-        **extra_weight_attrs,
-    ):
-        weight = Parameter(
-            torch.empty(
-                sum(output_partition_sizes),
-                input_size_per_partition,
-                dtype=params_dtype,
-            ),
-            requires_grad=False,
-        )
-        set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
-        layer.register_parameter("weight", weight)
-        set_weight_attrs(weight, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if _is_cpu and _is_cpu_amx_available:
@@ -2251,7 +2273,9 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 topk_weights = torch.ones_like(topk_weights)
             # after the reset to 1, so dropped slots still end at weight 0
             topk_weights, topk_ids = route_dropped_experts_to_local(
-                topk_weights=topk_weights, topk_ids=topk_ids
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                moe_runner_config=moe_runner_config,
             )
             output = fused_experts(
                 x,
