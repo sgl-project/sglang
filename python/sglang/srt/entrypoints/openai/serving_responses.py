@@ -805,7 +805,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             and not self._declares_tool(request, tool_choice)
         ):
             return self.create_error_response(
-                f"Tool {tool_choice['name']!r} is not declared in tools",
+                f"Tool {tool_choice['name']!r} is not declared in tools "
+                f"with type {tool_choice['type']!r}",
                 param="tool_choice",
             )
 
@@ -1985,9 +1986,17 @@ class OpenAIServingResponses(OpenAIServingChat):
             if choice is not None and choice.get("namespace") is not None:
                 member = (choice["namespace"], choice["name"])
                 return choice["type"] == "function" and member in members.values()
+        # A tool adapter has already matched the type, and always names a function.
+        any_type = self._tool_adapter_cls is not None
         return any(
             tool.type in ("function", "custom")
-            and (choice is None or tool.name == choice["name"])
+            and (
+                choice is None
+                or (
+                    tool.name == choice["name"]
+                    and (any_type or tool.type == choice["type"])
+                )
+            )
             for tool in request.tools
         )
 

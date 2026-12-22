@@ -71,6 +71,33 @@ class CustomToolAdapterTestCase(CustomTestCase):
 
 
 class CustomToolShimTestCase(CustomTestCase):
+    def test_named_choice_must_match_the_declared_tool_type(self):
+        serving = make_serving()
+        serving._make_request = Mock(side_effect=AssertionError("unexpected rendering"))
+        for declared, chosen in (("function", "custom"), ("custom", "function")):
+            for stream in (False, True):
+                with self.subTest(declared=declared, chosen=chosen, stream=stream):
+                    request = _custom_request(
+                        tools=[{"type": declared, "name": "lookup"}],
+                        tool_choice={"type": chosen, "name": "lookup"},
+                        stream=stream,
+                    )
+                    result = asyncio.run(serving.create_responses(request))
+                    self.assertEqual(result.status_code, 400)
+                    self.assertIn(b"tool_choice", result.body)
+        serving.tokenizer_manager.generate_request.assert_not_called()
+
+    def test_named_custom_tool_is_accepted_behind_a_tool_adapter(self):
+        for model_type in ("beam", "minicpm5_moe"):
+            with self.subTest(model_type=model_type):
+                serving = make_serving(model_type=model_type)
+                serving._make_request = Mock(side_effect=ValueError("rendering"))
+                request = _custom_request(
+                    tool_choice={"type": "custom", "name": "emit_command"}
+                )
+                asyncio.run(serving.create_responses(request))
+                serving._make_request.assert_called_once()
+
     def test_custom_tool_becomes_a_single_string_function_tool(self):
         request = _custom_request()
         (tool,) = make_serving()._response_tools_to_chat_tools(request)
