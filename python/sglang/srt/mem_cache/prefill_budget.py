@@ -435,11 +435,14 @@ class PrefillBudget:
             < self.remaining_current
         )
 
+    def _write_storage_tokens(self, write: PrefillWrite) -> int:
+        if write.storage_tokens is not None:
+            return write.storage_tokens
+        return self.ceil_paged_tokens(write.extend_input_len)
+
     def price(self, write: PrefillWrite) -> PrefillCost:
         """Quote a fixed shape without changing the pass's reservations."""
-        storage = write.storage_tokens
-        if storage is None:
-            storage = self.ceil_paged_tokens(write.extend_input_len)
+        storage = self._write_storage_tokens(write)
         overhead = (
             self.page_size
             + write.extra_tokens
@@ -736,9 +739,7 @@ class SWAPrefillBudget(PrefillBudget):
             if self.all_swa and write.commit_unfinished
             else write
         )
-        storage = write.storage_tokens
-        if storage is None:
-            storage = self.ceil_paged_tokens(write.extend_input_len)
+        storage = self._write_storage_tokens(write)
         window = (
             0
             if self.req_ring and write.is_chunked_continuation
@@ -1440,9 +1441,7 @@ class ChainPrefillBudget(PrefillBudget):
         if limit is None:
             limit = write.chunk_limit
         raw = write.extend_input_len
-        storage = write.storage_tokens
-        if storage is None:
-            storage = self.ceil_paged_tokens(raw)
+        storage = self._write_storage_tokens(write)
         prompt = raw + write.unfinished_input_len
         # Only complete prompt pages lock. Two chunks can still consume
         # separate partial pages at their boundary.

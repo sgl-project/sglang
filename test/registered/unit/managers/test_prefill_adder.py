@@ -1951,8 +1951,8 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertEqual(req.extend_end, prompt)
 
     def test_shape_check_preserves_physical_pages_when_allocator_widens(self):
+        """Charging whole DCP groups at the physical page gate can reject a fitting write."""
         adder = self.create_shared_adder(total_bytes=8192)
-        # Two physical pages per allocator group, as with DCP.
         adder.page_size = adder.logical_page_size = adder.per_req_token_overhead = 2
         req = self.create_shared_req("dcp", max_new_tokens=1)
         req.full_untruncated_fill_ids = [1]
@@ -1965,6 +1965,7 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(cost.committed.full_tokens, 4 + 4 + 1)
 
     def test_selected_chunk_reserves_the_checked_cost(self):
+        """Repricing after truncation can omit the rest of the prompt from the reservation."""
         adder = self.create_shared_adder(total_bytes=8192)
         req = self.create_shared_req("chunk")
         req.full_untruncated_fill_ids = list(range(35))

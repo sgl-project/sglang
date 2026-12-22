@@ -81,6 +81,7 @@ class PrefillWrite(msgspec.Struct, frozen=True):
     storage_tokens: int | None = None
     extra_tokens: int = 0
     state_slots: int = 0
+    # Only shared pools price request rows alongside token storage.
     request_rows: int = 0
     chunk_limit: int | None = None
     admitted_chunk_limit: int | None = None
@@ -90,7 +91,7 @@ class PrefillWrite(msgspec.Struct, frozen=True):
     deferred_max_new_tokens: int = 0
     is_chunked_continuation: bool = False
     commit_unfinished: bool = False
-    check_decode_tokens: int | None = None
+    decode_check_override: int | None = None
     # The gate counts host rows at the scheduler's page width. A DCP
     # allocation can reserve a wider group after that check.
     checked_input_tokens: int | None = None
@@ -100,8 +101,8 @@ class PrefillWrite(msgspec.Struct, frozen=True):
     def decode_to_check(self) -> int:
         return (
             self.max_new_tokens
-            if self.check_decode_tokens is None
-            else self.check_decode_tokens
+            if self.decode_check_override is None
+            else self.decode_check_override
         )
 
 
