@@ -4,13 +4,14 @@ import json
 import logging
 import os
 from functools import cache
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from sglang.srt.arg_groups.choices import (
     DFLASH_MLA_ONLY_DRAFT_BACKENDS,
     DRAFT_ATTENTION_BACKEND_CHOICES,
 )
 from sglang.srt.arg_groups.model_override_base import (
+    ResolvingConfig,
     attention_backends_of,
     dspark_dp_a2a_backends,
     model_config_of,
@@ -436,32 +437,53 @@ def _handle_dflash(server_args: ServerArgs) -> None:
                 "DFLASH requires --speculative-dflash-block-size to be positive, "
                 f"got {cfg.speculative_dflash_block_size}."
             )
-        if cfg.speculative_num_draft_tokens is not None and int(
-            cfg.speculative_num_draft_tokens
-        ) != int(cfg.speculative_dflash_block_size):
+        from sglang.srt.speculative.dflash_utils import is_dmtp_draft_config
+
+        draft_hf_config = _load_draft_hf_config(cfg)
+        is_dmtp = is_dmtp_draft_config(draft_hf_config)
+        if (
+            not is_dmtp
+            and cfg.speculative_num_draft_tokens is not None
+            and int(cfg.speculative_num_draft_tokens)
+            != int(cfg.speculative_dflash_block_size)
+        ):
             raise ValueError(
                 "Both --speculative-num-draft-tokens and --speculative-dflash-block-size are set "
                 "but they differ. For DFLASH they must match. "
                 f"speculative_num_draft_tokens={cfg.speculative_num_draft_tokens}, "
                 f"speculative_dflash_block_size={cfg.speculative_dflash_block_size}."
             )
-        declare_resolution(
-            server_args,
-            "_handle_dflash",
-            speculative_num_draft_tokens=int(cfg.speculative_dflash_block_size),
-        )
+        if cfg.speculative_num_draft_tokens is None:
+            # DMTP may score the last draft query too: its target verify width
+            # is then one larger than the draft model's input block.
+            verify_width = (
+                draft_hf_config.dflash_config["total_proposal_token_count"]
+                if is_dmtp
+                else cfg.speculative_dflash_block_size
+            )
+            declare_resolution(
+                server_args,
+                "_handle_dflash",
+                speculative_num_draft_tokens=int(verify_width),
+            )
 
     if cfg.speculative_num_draft_tokens is None:
         from sglang.srt.speculative.dflash_utils import (
+            is_dmtp_draft_config,
             parse_dflash_draft_config,
         )
 
         inferred_block_size = None
         try:
             draft_hf_config = _load_draft_hf_config(cfg)
-            inferred_block_size = parse_dflash_draft_config(
-                draft_hf_config=draft_hf_config
-            ).resolve_block_size(default=None)
+            if is_dmtp_draft_config(draft_hf_config):
+                inferred_block_size = int(
+                    draft_hf_config.dflash_config["total_proposal_token_count"]
+                )
+            else:
+                inferred_block_size = parse_dflash_draft_config(
+                    draft_hf_config=draft_hf_config
+                ).resolve_block_size(default=None)
         except Exception as e:
             logger.warning(
                 "Failed to infer DFLASH block_size from draft model config; "
@@ -865,6 +887,23 @@ _DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES = {"fp8": "is_gfx95", "mxfp8": "is_blackwe
 def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
     dtype = resolving_view(server_args).speculative_dspark_lm_head_dtype
     if dtype is None:
+        from sglang.srt.configs.model_config import is_mistral_large_4
+
+        if get_platform().is_sm100 and is_mistral_large_4(
+            model_config_of(server_args).hf_config
+        ):
+            declare_resolution(
+                server_args,
+                "_resolve_dspark_lm_head_dtype",
+                speculative_dspark_lm_head_dtype="mxfp8",
+            )
+        return
+    if dtype == "none":
+        declare_resolution(
+            server_args,
+            "_resolve_dspark_lm_head_dtype",
+            speculative_dspark_lm_head_dtype=None,
+        )
         return
     probe = _DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES[dtype]
     if not getattr(get_platform(), probe):
@@ -1120,6 +1159,8 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             "will be a no-op."
         )
 
+    _resolve_dspark_draft_kv_ring(server_args)
+
 
 def _load_draft_hf_config(cfg):
     from sglang.srt.hf_transformers import get_config
@@ -1349,18 +1390,95 @@ def _resolve_dflash_mla_draft_window(server_args: ServerArgs) -> None:
 
 def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
     """Runs after the draft backend is final, which it reads."""
-    from sglang.srt.speculative.dflash_draft_ring import (
-        draft_kv_ring_unsupported_reason,
-    )
-
     switch = envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING
     if not switch.get():
         logger.info("DFLASH draft KV ring: off, SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0.")
         return
     cfg = resolving_view(server_args)
-    reason = draft_kv_ring_unsupported_reason(
-        lambda: _load_draft_hf_config(cfg),
+    reason = _draft_kv_ring_unsupported_reason(
+        cfg,
         draft_backend=cfg.speculative_draft_attention_backend,
+        load_draft_hf_config=lambda: _load_draft_hf_config(cfg),
+    )
+    if reason is not None:
+        if switch.is_set():
+            raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
+        logger.info("DFLASH draft KV ring: off, %s.", reason)
+        return
+    logger.info("DFLASH draft KV ring: on.")
+    declare_resolution(
+        server_args,
+        "_resolve_dflash_draft_kv_ring",
+        speculative_dflash_draft_kv_ring=True,
+    )
+
+
+def _resolve_dspark_draft_kv_ring(server_args: ServerArgs) -> None:
+    """Mistral Large 4's all-sliding-window DSpark draft keeps its KV in the DFLASH
+    ring on SM100 with a trtllm_mha draft; other DSpark drafts never do."""
+    from sglang.srt.configs.model_config import is_mistral_large_4
+    from sglang.srt.speculative.dspark_components.dspark_config import (
+        normalize_dspark_draft_hf_config,
+    )
+
+    switch = envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING
+    if not switch.get() or not is_mistral_large_4(
+        model_config_of(server_args).hf_config
+    ):
+        return
+    cfg = resolving_view(server_args)
+    # PD peers resolve the ring on their own flags, so a pair must ask for it on both.
+    if not switch.is_set() and cfg.disaggregation_mode != "null":
+        logger.info(
+            "DSpark draft KV ring: off; SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1 asks "
+            "for it under disaggregation mode %s.",
+            cfg.disaggregation_mode,
+        )
+        return
+    draft_backend = cfg.speculative_draft_attention_backend or "trtllm_mha"
+    reason = (
+        "the DSpark draft KV ring runs only on SM100 with a trtllm_mha draft"
+        if not get_platform().is_sm100 or draft_backend != "trtllm_mha"
+        else _draft_kv_ring_unsupported_reason(
+            cfg,
+            draft_backend=draft_backend,
+            load_draft_hf_config=lambda: normalize_dspark_draft_hf_config(
+                _load_draft_hf_config(cfg)
+            ),
+        )
+    )
+    if reason is not None:
+        if switch.is_set():
+            raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
+        logger.info("DSpark draft KV ring: off, %s.", reason)
+        return
+    if cfg.speculative_draft_attention_backend is None:
+        declare_resolution(
+            server_args,
+            "_resolve_dspark_draft_kv_ring",
+            speculative_draft_attention_backend=draft_backend,
+        )
+    logger.info("DSpark draft KV ring: on, draft attention backend %s.", draft_backend)
+    declare_resolution(
+        server_args,
+        "_resolve_dspark_draft_kv_ring",
+        speculative_dflash_draft_kv_ring=True,
+    )
+
+
+def _draft_kv_ring_unsupported_reason(
+    cfg: ResolvingConfig,
+    *,
+    draft_backend: Optional[str],
+    load_draft_hf_config: Callable[[], Any],
+) -> Optional[str]:
+    from sglang.srt.speculative.dflash_draft_ring import (
+        draft_kv_ring_unsupported_reason,
+    )
+
+    return draft_kv_ring_unsupported_reason(
+        load_draft_hf_config,
+        draft_backend=draft_backend,
         page_size=cfg.page_size,
         disaggregation_mode=cfg.disaggregation_mode,
         disaggregation_transfer_backend=cfg.disaggregation_transfer_backend,
@@ -1374,17 +1492,6 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
         enable_dp_attention=attn_dp_enabled_of(cfg),
         draft_window_size=cfg.speculative_draft_window_size,
         is_cuda=current_platform.is_cuda(),
-    )
-    if reason is not None:
-        if switch.is_set():
-            raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
-        logger.info("DFLASH draft KV ring: off, %s.", reason)
-        return
-    logger.info("DFLASH draft KV ring: on.")
-    declare_resolution(
-        server_args,
-        "_resolve_dflash_draft_kv_ring",
-        speculative_dflash_draft_kv_ring=True,
     )
 
 
