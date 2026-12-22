@@ -36,6 +36,22 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _has_grammar_constraint(req: Req) -> bool:
+    """An explicit output constraint, independent of strict thinking's token filter."""
+    params = req.sampling_params
+    return (
+        params.json_schema is not None
+        or params.regex is not None
+        or params.ebnf is not None
+        or params.structural_tag is not None
+    )
+
+
+def has_output_grammar(req: Req) -> bool:
+    # An aborted request retains its sampling params but drops its grammar.
+    return req.grammar is not None and _has_grammar_constraint(req)
+
+
 class GrammarManager:
     def __init__(self, scheduler: Scheduler):
         self.scheduler = scheduler
@@ -233,12 +249,7 @@ class GrammarManager:
     def process_req_with_grammar(self, req: Req) -> bool:
         # Init grammar cache for this request
         add_to_grammar_queue = False
-        if (
-            req.sampling_params.json_schema is not None
-            or req.sampling_params.regex is not None
-            or req.sampling_params.ebnf is not None
-            or req.sampling_params.structural_tag is not None
-        ):
+        if _has_grammar_constraint(req):
             if self.grammar_backend is None:
                 error_msg = "Grammar-based generation (json_schema, regex, ebnf, structural_tag) is not supported when the server is launched with --grammar-backend none"
                 req.set_finish_with_abort(error_msg)
