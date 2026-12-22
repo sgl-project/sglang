@@ -15,6 +15,7 @@ import torch.nn.functional as F
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.ops.activation.clamped_relu2 import clamped_relu2
 from sglang.kernels.ops.activation.silu_and_mul_block_quant import (
     silu_and_mul_block_quant_two_group,
 )
@@ -976,10 +977,9 @@ def _fused_moe_kernel_sequence(
         gemm1_out = intermediate_cache1.view(-1, N)
         if gemm1_limit is not None:
             # Nemotron Shortcut: relu(c * tanh(x / c))^2, the soft clamp taken in FP32.
-            gemm1_out = (gemm1_limit * torch.tanh(gemm1_out.float() / gemm1_limit)).to(
-                gemm1_out.dtype
-            )
-        intermediate_cache2 = torch.square(F.relu(gemm1_out))
+            intermediate_cache2 = clamped_relu2(gemm1_out, gemm1_limit)
+        else:
+            intermediate_cache2 = torch.square(F.relu(gemm1_out))
     else:
         raise ValueError(f"Unsupported activation: {activation=}, with {is_gated=}")
 

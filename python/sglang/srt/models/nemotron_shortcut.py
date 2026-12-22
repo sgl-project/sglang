@@ -27,10 +27,10 @@ from collections.abc import Iterable
 from typing import List, Optional
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.kernels.ops.activation.clamped_relu2 import clamped_relu2
 from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
 from sglang.srt.configs.nemotron_shortcut import (
     GDP_LAYER_TYPES,
@@ -92,13 +92,6 @@ from sglang.srt.models.pixtral import PixtralHFVisionModel
 from sglang.srt.runtime_context import get_parallel, should_skip_vision_tower
 
 logger = logging.getLogger(__name__)
-
-
-def clamped_relu2(x: torch.Tensor, clamp_value: float) -> torch.Tensor:
-    """Soft-clamped squared ReLU, relu(c * tanh(x / c))^2, with the soft clamp
-    taken in FP32 as in the reference."""
-    x = (clamp_value * torch.tanh(x.float() / clamp_value)).to(x.dtype)
-    return torch.square(F.relu(x))
 
 
 # ---------------------------------------------------------------------------
