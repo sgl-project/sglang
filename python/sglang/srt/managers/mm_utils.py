@@ -839,6 +839,16 @@ def offload_mm_features_to_host(mm_inputs_list, device: torch.device) -> None:
         mm_schedule.host_offload_event.record(stream)
 
 
+def require_vision_tower(tower: Any, model_name: str = "Model") -> Any:
+    """Fail fast if a vision-encoding entrypoint is called without a vision tower."""
+    if tower is None:
+        raise RuntimeError(
+            f"{model_name} has no vision tower loaded on this worker "
+            "(skipped in language-model-only, language-only, or pure PD decode mode)."
+        )
+    return tower
+
+
 def prepare_mm_inputs(
     input_ids: torch.Tensor,
     forward_batch: ForwardBatch,

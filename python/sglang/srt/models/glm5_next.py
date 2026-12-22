@@ -100,6 +100,7 @@ from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
     prepare_mm_inputs,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -161,6 +162,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     linear_attn_parallel_group,
     linear_attn_tp_size,
+    should_skip_vision_tower,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
@@ -1692,6 +1694,7 @@ class Glm5NextModel(nn.Module):
 
 class Glm5NextForConditionalGeneration(nn.Module):
     supports_pd_decode_metadata_only_mm_inputs = True
+    vision_weight_prefixes = ("visual.",)
 
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={
@@ -1803,7 +1806,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
         self.visual = None
-        if not self.language_only:
+        if not self.language_only and not should_skip_vision_tower(config):
             self.visual = Glm5NextVisionModel(
                 config.vision_config,
                 quant_config=quant_config,
@@ -2328,6 +2331,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         return features
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        require_vision_tower(self.visual, type(self).__name__)
         if self.use_data_parallel:
             features, unit_spans, grid_thw_list = self._build_item_unit_spans(
                 items, "image_grid_thw", flatten_temporal=False
@@ -2341,6 +2345,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         return self.visual(pixel_values, grid_thw=image_grid_thw)
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        require_vision_tower(self.visual, type(self).__name__)
         if items and getattr(items[0], "dp_decode_sharded", False):
             if len(items) != 1:
                 raise ValueError("DP-sharded video decode requires one video item")
@@ -2541,7 +2546,9 @@ class Glm5NextForConditionalGeneration(nn.Module):
             is_visual_weight = "visual" in name
             if getattr(self, "encoder_only", False) and not is_visual_weight:
                 continue
-            if getattr(self, "language_only", False) and is_visual_weight:
+            if is_visual_weight and (
+                getattr(self, "language_only", False) or self.visual is None
+            ):
                 continue
 
             if "language_model." in name:

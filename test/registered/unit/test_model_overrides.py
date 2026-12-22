@@ -1568,6 +1568,148 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             (self._publish(sa), self._leaf("attention_backend"))[1], "triton"
         )
 
+    def test_backend_page_size_preserves_dsa_target_with_trtllm_mha_draft(self):
+        from sglang.srt.arg_groups import overrides as overrides_module
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+
+        for is_dsa in (False, True):
+            hf_config = SimpleNamespace(
+                architectures=[
+                    "DeepseekV3ForCausalLM" if is_dsa else "LlamaForCausalLM"
+                ],
+                index_topk=2048 if is_dsa else None,
+            )
+            for draft_only in (False, True):
+                for page_size in (None, 64, 128, 192, 256, 65):
+                    with self.subTest(
+                        is_dsa=is_dsa, draft_only=draft_only, page_size=page_size
+                    ):
+                        view = ResolvedView(
+                            SimpleNamespace(
+                                _model_config=SimpleNamespace(hf_config=hf_config),
+                                page_size=page_size,
+                                attention_backend=None if draft_only else "trtllm_mha",
+                                prefill_attention_backend=None,
+                                decode_attention_backend=None,
+                                speculative_draft_attention_backend=(
+                                    "trtllm_mha" if draft_only else None
+                                ),
+                            )
+                        )
+                        preserve = page_size in (16, 32, 64, 128) or (
+                            is_dsa and page_size is not None and page_size % 64 == 0
+                        )
+                        expected = page_size if preserve else 64
+                        with patch.object(overrides_module.logger, "warning") as warn:
+                            self.assertEqual(
+                                overrides_module._backend_snapped_page_size(view),
+                                expected,
+                            )
+                            warn.assert_not_called()
+                            self.assertEqual(
+                                overrides_module._mla_backend_page_constraints(view),
+                                {}
+                                if expected == page_size
+                                else {"page_size": expected},
+                            )
+                            self.assertEqual(warn.call_count, 0 if preserve else 1)
+
+    def test_mamba_radix_cache_resolution_sail_paths(self):
+        """FlashMLA's page-64 snap is platform-independent; the FlashKDA
+        extra-buffer allowance is SAIL-only."""
+        from sglang.srt import platforms
+        from sglang.srt.arg_groups import overrides as overrides_module
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import (
+            _mamba_radix_cache_resolution,
+            supports_mamba_cache_extra_buffer,
+        )
+
+        self.enterContext(
+            patch.object(
+                overrides_module,
+                "get_platform",
+                return_value=SimpleNamespace(is_sail=False, is_xpu=False, is_hip=False),
+            )
+        )
+        from sglang.srt.platforms.interface import SRTPlatform
+        from sglang.srt.platforms.sail import SailSRTPlatform
+
+        self.enterContext(patch.object(platforms, "current_platform", SRTPlatform()))
+        kimi_k3 = SimpleNamespace(
+            architectures=["KimiK3ForConditionalGeneration"],
+            linear_attn_config={"kda_layers": [0]},
+        )
+
+        def _view(**kw):
+            defaults = dict(
+                disable_radix_cache=False,
+                mamba_radix_cache_strategy="auto",
+                disable_overlap_schedule=True,
+                page_size=1,
+                linear_attn_backend="flashkda",
+                linear_attn_prefill_backend=None,
+                attention_backend=None,
+                decode_attention_backend="flashmla",
+                prefill_attention_backend=None,
+                speculative_draft_attention_backend=None,
+            )
+            defaults.update(kw)
+            return ResolvedView(
+                SimpleNamespace(
+                    _model_config=SimpleNamespace(hf_config=kimi_k3), **defaults
+                )
+            )
+
+        # FlashMLA decode means the cache is paged even though this pass still
+        # sees page_size 1; off SAIL the FlashKDA backend is not an extra-buffer
+        # backend, so the strategy still resolves to no_buffer.
+        self.assertFalse(
+            supports_mamba_cache_extra_buffer(
+                SimpleNamespace(linear_attn_backend="flashkda"), kimi_k3
+            )
+        )
+        self.assertEqual(
+            _mamba_radix_cache_resolution(_view())["mamba_radix_cache_strategy"],
+            "no_buffer",
+        )
+        # The paging decision itself does not depend on the platform: the same
+        # FlashMLA decode view gets the extra buffer on the triton backend.
+        self.assertEqual(
+            _mamba_radix_cache_resolution(_view(linear_attn_backend="triton"))[
+                "mamba_radix_cache_strategy"
+            ],
+            "extra_buffer",
+        )
+        # On SAIL both allowances apply: FlashKDA prefill still snapshot-writes
+        # tracked states through Triton, and the FlashMLA decode backend means
+        # real paging even though this pass still sees page_size 1.
+        with (
+            patch.object(
+                overrides_module,
+                "get_platform",
+                return_value=SimpleNamespace(is_sail=True, is_xpu=False),
+            ),
+            patch.object(platforms, "current_platform", SailSRTPlatform()),
+        ):
+            self.assertFalse(
+                supports_mamba_cache_extra_buffer(
+                    SimpleNamespace(linear_attn_backend="flashkda"),
+                    SimpleNamespace(
+                        architectures=["Qwen3_5MoeForConditionalGeneration"]
+                    ),
+                )
+            )
+            self.assertTrue(
+                supports_mamba_cache_extra_buffer(
+                    SimpleNamespace(linear_attn_backend="flashkda"), kimi_k3
+                )
+            )
+            self.assertEqual(
+                _mamba_radix_cache_resolution(_view())["mamba_radix_cache_strategy"],
+                "extra_buffer",
+            )
+
     def test_mamba_radix_cache_resolution_reads_registry_specs(self):
         """A spec registered by config predicate (archs=[]) drives the leaves
         exactly like an arch-registered one, and the spec's
@@ -1595,6 +1737,10 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 page_size=None,
                 linear_attn_backend="triton",
                 linear_attn_prefill_backend=None,
+                attention_backend=None,
+                decode_attention_backend=None,
+                prefill_attention_backend=None,
+                speculative_draft_attention_backend=None,
             )
             defaults.update(kw)
             return ResolvedView(
@@ -1731,6 +1877,35 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         self.assertEqual(len(conflicts), 2)
         self.assertIn("decode", conflicts[0])
         self.assertIn("prefill", conflicts[1])
+
+    def test_qwen4_qsa_page_size_for_npu_block_path(self):
+        args = ServerArgs(model_path="dummy", ple_offload_embedding=False)
+        for npu, budget, page_size in (
+            (True, 2048, 128),  # 512 blocks, supported by the NPU block path.
+            (True, 8192, 64),  # 2048 blocks, keep the token path.
+            (False, 2048, 64),
+        ):
+            config = SimpleNamespace(
+                num_experts=None,
+                indexer_n_heads=4,
+                indexer_kv_heads=1,
+                indexer_head_dim=128,
+                indexer_budget=budget,
+                indexer_compress_ratio=4,
+            )
+            with (
+                self.subTest(npu=npu, budget=budget),
+                override_platform(
+                    is_npu=npu, is_cuda=not npu, is_sm100=False, is_blackwell=False
+                ),
+            ):
+                declarations = collect_model_override_declarations(
+                    "Qwen4ExpForConditionalGeneration", args, config
+                )
+                overrides = {}
+                for _, fields in declarations:
+                    overrides.update(fields)
+                self.assertEqual(overrides["page_size"], page_size)
 
     def test_qwen4_defaults_fp4_kv_cache_on_blackwell(self):
         from sglang.srt.arg_groups.model_overrides.qwen4_exp import (
