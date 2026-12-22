@@ -40,7 +40,9 @@ class _FakePrefetchOp:
 
 
 class TestPriorityChunkPrefetch(unittest.TestCase):
-    def _run_rank(self, rank_id: int, ops: list[_FakePrefetchOp]):
+    def _run_rank(
+        self, rank_id: int, ops: list[_FakePrefetchOp], *, batch_size: int | None = None
+    ):
         ctrl = object.__new__(HybridCacheController)
         ctrl.page_size = 128
         ctrl.storage_stop_event = threading.Event()
@@ -74,16 +76,19 @@ class TestPriorityChunkPrefetch(unittest.TestCase):
             supports_fused_kv_get_v2=True,
             batch_get_v2=fake_batch_get_v2,
         )
+        if batch_size is not None:
+            ctrl._storage_batch_size = lambda: batch_size
+        eff_bs = ctrl._storage_batch_size()
 
         def fake_kv_batch(op, batch_hashes, batch_host_indices, extra_info, kv_derived):
             nonlocal active, max_active
-            chunk_idx = int(batch_hashes[0].split("_p")[1]) // 64
+            chunk_idx = int(batch_hashes[0].split("_p")[1]) // eff_bs
             with lock:
                 active += 1
                 max_active = max(max_active, active)
                 started_chunks.append((op.request_id, chunk_idx))
             try:
-                expected_prefix = ["root"] + op.hash_value[: chunk_idx * 64]
+                expected_prefix = ["root"] + op.hash_value[: chunk_idx * eff_bs]
                 self.assertEqual(extra_info.prefix_keys, expected_prefix)
                 self.assertEqual(
                     int(batch_host_indices.numel()), len(batch_hashes) * 128
@@ -96,7 +101,7 @@ class TestPriorityChunkPrefetch(unittest.TestCase):
                 )
                 time.sleep(delay)
                 if op.request_id == "long0" and chunk_idx == 1 and rank_id == 1:
-                    return 30
+                    return min(30, len(batch_hashes) - 1)
                 if op.request_id == "med2" and chunk_idx == 0 and rank_id == 0:
                     return 0
                 return len(batch_hashes)
@@ -129,11 +134,11 @@ class TestPriorityChunkPrefetch(unittest.TestCase):
         acks = []
         while not ctrl.prefetch_sync_queue.empty():
             acks.append(ctrl.prefetch_sync_queue.get())
-        return acks, max_active, started_chunks, sidecar_calls
+        return acks, max_active, started_chunks, sidecar_calls, eff_bs
 
-    def test_mixed_long_short_inverted_delays_partial_miss_and_real_sidecar_bound(self):
+    def _assert_priority_chunk_behavior(self, batch_size: int | None):
         # Put short0 (1 chunk -> hits real _page_transfer_sidecar immediately) right
-        # before long1 (512p = 8 chunks occupying all 4 chunk workers) so any bypass
+        # before long1 (512p occupying all 4 chunk workers) so any bypass
         # of _prefetch_chunk_executor in _page_transfer_sidecar spikes max_active >= 5.
         def make_ops():
             return [
@@ -148,7 +153,9 @@ class TestPriorityChunkPrefetch(unittest.TestCase):
         results = {}
 
         def target(rank_id: int):
-            results[rank_id] = self._run_rank(rank_id, make_ops())
+            results[rank_id] = self._run_rank(
+                rank_id, make_ops(), batch_size=batch_size
+            )
 
         t0 = threading.Thread(target=target, args=(0,))
         t1 = threading.Thread(target=target, args=(1,))
@@ -157,8 +164,8 @@ class TestPriorityChunkPrefetch(unittest.TestCase):
         t0.join()
         t1.join()
 
-        acks0, max0, started0, sc0 = results[0]
-        acks1, max1, _, sc1 = results[1]
+        acks0, max0, _, sc0, eff_bs = results[0]
+        acks1, max1, _, sc1, _ = results[1]
 
         # Real _page_transfer_sidecar actually ran batch_get_v2 on full-KV-hit ops.
         self.assertGreaterEqual(sc0, 3)
@@ -181,13 +188,22 @@ class TestPriorityChunkPrefetch(unittest.TestCase):
                     min(a0.completed_tokens, a1.completed_tokens)
                 )
 
+        def nchunks(pages: int) -> int:
+            return (pages + eff_bs - 1) // eff_bs
+
         self.assertEqual(min_kv["short0"], [32 * 128])
-        self.assertEqual(min_kv["long1"], [64 * 128 * (i + 1) for i in range(8)])
         self.assertEqual(
-            min_kv["long0"], [64 * 128, 94 * 128, 94 * 128, 94 * 128, 94 * 128]
+            min_kv["long1"],
+            [min(512, eff_bs * (i + 1)) * 128 for i in range(nchunks(512))],
         )
-        self.assertEqual(min_kv["med2"], [0, 0, 0])
-        self.assertEqual(min_kv["cancel3"], [0, 0, 0])
+        long0_n = nchunks(320)
+        long0_partial = (eff_bs + 30) * 128
+        self.assertEqual(
+            min_kv["long0"],
+            [eff_bs * 128] + [long0_partial] * (long0_n - 1),
+        )
+        self.assertEqual(min_kv["med2"], [0] * nchunks(130))
+        self.assertEqual(min_kv["cancel3"], [0] * nchunks(192))
         self.assertEqual(min_kv["short4"], [40 * 128])
 
         # Real hybrid sidecar ACK strictly follows KV chunk ACKs and precedes completed_req.
@@ -204,6 +220,11 @@ class TestPriorityChunkPrefetch(unittest.TestCase):
             )
             if rid in ("short0", "long1", "short4"):
                 self.assertEqual(op_acks[-2][2], {PoolName.MAMBA: 1})
+
+    def test_mixed_long_short_default_40p_and_64p_with_real_sidecar_bound(self):
+        for bs in (None, 40, 64):
+            with self.subTest(batch_size=bs):
+                self._assert_priority_chunk_behavior(bs)
 
 
 if __name__ == "__main__":
