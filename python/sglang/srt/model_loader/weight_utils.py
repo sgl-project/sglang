@@ -47,6 +47,7 @@ from huggingface_hub.errors import HfHubHTTPError
 from pydantic import BaseModel, ConfigDict, ValidationInfo, model_validator
 from tqdm.auto import tqdm
 
+from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.configs.load_config import (
     _DEFAULT_LOAD_GROUP,
     LoadConfig,
@@ -70,20 +71,23 @@ from sglang.srt.model_loader.checkpoint_quantization import (
     resolve_checkpoint_quant_spec,
 )
 from sglang.srt.model_loader.ci_weight_validation import (
+    _raise_if_read_only_cache,
     ci_download_with_validation_and_retry,
     ci_validate_and_cleanup_local_snapshot,
 )
+from sglang.srt.model_loader.utils import _is_moe_model
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.utils import (
     BAR_FORMAT,
     find_local_repo_dir,
     is_cpu,
+    is_cuda_alike,
     is_hip,
+    is_xpu,
     log_info_on_rank0,
     print_warning_once,
 )
-from sglang.srt.utils.device import is_cuda_alike
 
 try:
     from fastsafetensors import SafeTensorsFileLoader, SingleGroup
@@ -174,6 +178,10 @@ temp_dir = tempfile.gettempdir()
 def get_lock(
     model_name_or_path: str, cache_dir: Optional[str] = None, suffix: str = ""
 ):
+    if cache_dir is not None:
+        _raise_if_read_only_cache(
+            "an explicit download directory would place a lock in the model cache"
+        )
     lock_dir = cache_dir or temp_dir
     os.makedirs(os.path.dirname(lock_dir), exist_ok=True)
     model_name = model_name_or_path.replace("/", "-")
@@ -427,8 +435,23 @@ def _modelopt_quant_section(config: dict) -> dict:
     return config
 
 
-# TODO(woosuk): Move this to other place.
 def get_quant_config(
+    model_config: ModelConfig,
+    load_config: LoadConfig,
+    packed_modules_mapping: Dict[str, List[str]],
+    remap_prefix: Dict[str, str] | None = None,
+) -> QuantizationConfig:
+    quant_config = _get_quant_config(
+        model_config, load_config, packed_modules_mapping, remap_prefix
+    )
+    if getattr(quant_config, "is_nvfp4_online", False):
+        quant_config.set_quantize_dense_linears(
+            not _is_moe_model(model_config, model_config.hf_config.architectures)
+        )
+    return quant_config
+
+
+def _get_quant_config(
     model_config: ModelConfig,
     load_config: LoadConfig,
     packed_modules_mapping: Dict[str, List[str]],
@@ -441,12 +464,11 @@ def get_quant_config(
         return quant_cls.from_config({})
 
     checkpoint_quant_spec = resolve_checkpoint_quant_spec(model_config.hf_config)
-    if checkpoint_quant_spec is not None:
-        hf_quant_config = checkpoint_quant_spec.config
-        # For modelopt_mixed, config.json's quantization_config may not
-        # contain all runtime metadata. Fall through to the file-based
-        # hf_quant_config.json path when the per-layer map or KV-cache
-        # quantization metadata is missing.
+    hf_quant_config = (
+        checkpoint_quant_spec.config if checkpoint_quant_spec is not None else None
+    )
+    if hf_quant_config is not None:
+        # ModelOpt can put the layer map or KV-cache settings in the sidecar.
         modelopt_mixed_config_incomplete = (
             model_config.quantization == "modelopt_mixed"
             and (
@@ -457,7 +479,12 @@ def get_quant_config(
                 )
             )
         )
-        if not modelopt_mixed_config_incomplete:
+        # Backend-only ModelSlim metadata has its per-layer descriptions in
+        # quant_model_description.json rather than config.json.
+        modelslim_config_incomplete = model_config.quantization == "modelslim" and not (
+            hf_quant_config.keys() - {"quant_method"}
+        )
+        if not (modelopt_mixed_config_incomplete or modelslim_config_incomplete):
             hf_quant_config["packed_modules_mapping"] = packed_modules_mapping
             hf_quant_config["hf_config"] = model_config.hf_config
 
@@ -538,14 +565,26 @@ def get_quant_config(
                 online_scheme=model_config.quantization,
                 hf_config=model_config.hf_config,
             )
+        if model_config.quantization == "nvfp4_online":
+            return quant_cls(packed_modules_mapping=packed_modules_mapping)
         return quant_cls()
 
-    config_files = glob.glob(os.path.join(hf_folder, "*.json"))
+    config_files = glob.glob(os.path.join(glob.escape(hf_folder), "*.json"))
 
     quant_config_files = [
         f for f in config_files if any(f.endswith(x) for x in possible_config_filenames)
     ]
     if len(quant_config_files) == 0:
+        if (
+            model_config.quantization == "modelopt_mixed"
+            and hf_quant_config is not None
+            and hf_quant_config.get("quantized_layers")
+        ):
+            # An inline-only export may leave the KV cache unquantized.
+            hf_quant_config["packed_modules_mapping"] = packed_modules_mapping
+            return _resolve_explicit_draft_quant_config(
+                model_config, quant_cls.from_config(hf_quant_config)
+            )
         if model_config.quantization == "modelopt_fp4":
             # Without serialized metadata, quantize MoE expert weights online;
             # leave dense layers in source precision.
@@ -574,11 +613,11 @@ def get_quant_config(
                     for key in quant_section[exclude_key]
                 ]
         config["packed_modules_mapping"] = packed_modules_mapping
+        if getattr(quant_cls, "needs_hf_config_for_sidecar", False):
+            config["hf_config"] = model_config.hf_config
 
         if model_config.quantization == "bitsandbytes":
             config["adapter_name_or_path"] = model_name_or_path
-        elif model_config.quantization == "modelslim":
-            config["hf_config"] = model_config.hf_config
         elif model_config.quantization.startswith("modelopt") and (
             config.get("producer", {}).get("name", "").startswith("modelopt")
         ):
@@ -738,8 +777,10 @@ def _find_local_hf_snapshot_dir_unlocked(
         for pattern in allow_patterns:
             matched_files = glob.glob(os.path.join(found_local_snapshot_dir, pattern))
             for f in matched_files:
-                # os.path.exists returns False for broken symlinks.
-                if not os.path.exists(f):
+                # Skip trie metadata and broken symlinks.
+                if os.path.basename(
+                    f
+                ) == TRIE_OUTPUT_HEAD_FILENAME or not os.path.exists(f):
                     continue
                 local_weight_files.append(f)
     except Exception as e:
@@ -836,6 +877,10 @@ def download_weights_from_hf(
             # Valid local cache found, skip download
             return path
 
+        _raise_if_read_only_cache(
+            f"no complete validated snapshot for {model_name_or_path}"
+        )
+
         # In CI, skip HF API calls if we're in offline mode or want to avoid rate limits
         # But we already checked for local cache above, so if we're here we need to download
         if not huggingface_hub.constants.HF_HUB_OFFLINE:
@@ -854,6 +899,11 @@ def download_weights_from_hf(
                 local_dir = find_local_repo_dir(model_name_or_path, revision)
                 file_list = os.listdir(local_dir) if local_dir else []
 
+            file_list = [
+                path
+                for path in file_list
+                if os.path.basename(path) != TRIE_OUTPUT_HEAD_FILENAME
+            ]
             # depending on what is available we download different things
             for pattern in allow_patterns:
                 matching = fnmatch.filter(file_list, pattern)
@@ -911,7 +961,10 @@ def download_safetensors_index_file_from_hf(
                 filename=index_file,
                 cache_dir=cache_dir,
                 revision=revision,
-                local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+                local_files_only=(
+                    huggingface_hub.constants.HF_HUB_OFFLINE
+                    or envs.SGLANG_HF_CACHE_READ_ONLY.get()
+                ),
             )
         # If file not found on remote or locally, we should not fail since
         # only some models will have index_file.
@@ -926,6 +979,23 @@ def download_safetensors_index_file_from_hf(
                 index_file,
                 model_name_or_path,
             )
+
+
+def filter_safetensors_files_by_weight_name(
+    hf_weights_files: List[str],
+    is_unused_weight: Optional[Callable[[str], bool]],
+) -> List[str]:
+    """Keep shards containing at least one weight required by the model."""
+    if is_unused_weight is None:
+        return hf_weights_files
+    kept = []
+    for path in hf_weights_files:
+        with safetensors.safe_open(path, framework="pt") as weights:
+            names = weights.keys()
+            if any(not is_unused_weight(name) for name in names):
+                kept.append(path)
+    # Preserve the model's existing missing-weight validation on empty selection.
+    return kept or hf_weights_files
 
 
 # For models like Mistral-7B-v0.3, there are both sharded
@@ -1810,6 +1880,9 @@ def gguf_quant_weights_iterator(
             if weight_type.name != "F32":
                 name = name.replace("weight", "qweight")
             param = torch.tensor(weight)
+            if weight_type == gguf.GGMLQuantizationType.BF16:
+                # gguf-py exposes BF16 data as raw bytes.
+                param = param.view(torch.bfloat16)
             yield name, param
 
 
@@ -1934,7 +2007,7 @@ def runai_safetensors_weights_iterator(
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
-    device = device if is_distributed and is_cuda_alike() else "cpu"
+    device = device if is_distributed and (is_cuda_alike() or is_xpu()) else "cpu"
 
     with SafetensorsStreamer() as streamer:
         streamer.stream_files(
@@ -2030,6 +2103,10 @@ def initialize_dummy_weights(
             # Neutral FP4 global scales keep fused gate/up projections compatible.
             if name.endswith(("weight_scale_inv", "weight_scale_2")):
                 param.fill_(1.0)
+                continue
+            # A unit SSMax factor (s = 0, b = 1); the DSA indexer rejects non-positive ones.
+            if name.endswith(("ssmax_scaling_s", "ssmax_scaling_b")):
+                param.fill_(1.0 if name.endswith("_b") else 0.0)
                 continue
             generator = torch.Generator(device=param.data.device)
             generator.manual_seed(seed)
@@ -2337,3 +2414,19 @@ def pad_loaded_weight(loaded_weight, output_dim, output_sizes):
         return torch.cat(loaded_weight_pad, dim=output_dim)
     else:
         return loaded_weight
+
+
+def resolve_expert_param_name(
+    name: str, params_dict: Dict[str, torch.nn.Parameter]
+) -> Optional[str]:
+    """The registered parameter an expert checkpoint tensor loads into.
+
+    Mxfp4MoEMethod fuses the experts into `w13_weight` / `w2_weight` while
+    compressed-tensors names the packed tensor `weight_packed`; a scheme that
+    registers the packed name, such as NPU's MXFP4 MoE, matches before the
+    rename. Returns None when no parameter claims the tensor.
+    """
+    if name in params_dict:
+        return name
+    unpacked = name.replace("weight_packed", "weight")
+    return unpacked if unpacked in params_dict else None

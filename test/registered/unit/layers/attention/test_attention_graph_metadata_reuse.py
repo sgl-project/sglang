@@ -9,13 +9,15 @@ import torch
 
 from sglang.srt.layers.attention import flashinfer_mla_backend as mla
 from sglang.srt.layers.attention import trtllm_mla_backend as trtllm_mla
+from sglang.srt.layers.attention.dots_hybrid_backend import DotsSWAMLAAttnBackend
 from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
 from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _init_mla_graph_state(backend):
@@ -24,7 +26,7 @@ def _init_mla_graph_state(backend):
     )
 
 
-class TestFlashInferCudaGraphMetadataReuse(unittest.TestCase):
+class TestFlashInferCudaGraphMetadataReuse(CustomTestCase):
     def test_variants_share_wrappers_until_the_graph_state_is_reinitialized(self):
         for mode in (
             ForwardMode.DECODE,
@@ -36,11 +38,13 @@ class TestFlashInferCudaGraphMetadataReuse(unittest.TestCase):
                 backend = FlashInferAttnBackend.__new__(FlashInferAttnBackend)
                 backend.decode_cuda_graph_metadata = {}
                 backend.prefill_cuda_graph_metadata = {}
+                backend.dllm_graph_ragged_wrappers = []
                 backend.draft_extend_cuda_graph_metadata = {}
                 backend.num_wrappers = 1
                 backend.max_kv_len = 4
                 backend.skip_prefill = True
                 backend.use_sliding_window_kv_pool = False
+                backend.use_paged = False
                 backend.init_cuda_graph_state(
                     4, 4, kv_indices_buf=torch.zeros(16, dtype=torch.int32)
                 )
@@ -64,6 +68,21 @@ class TestFlashInferCudaGraphMetadataReuse(unittest.TestCase):
                 )
                 backend._prepare_cuda_graph_metadata(2, 2, mode, None)
                 self.assertIsNot(getattr(backend.forward_metadata, field), first)
+
+    def test_dllm_graph_metadata_matches_paged_prefill_mode(self):
+        for use_paged in (False, True):
+            with self.subTest(use_paged=use_paged):
+                backend = FlashInferAttnBackend.__new__(FlashInferAttnBackend)
+                backend.prefill_cuda_graph_metadata = {}
+                backend.dllm_graph_ragged_wrappers = []
+                backend.use_paged = use_paged
+                backend._create_prefill_wrappers = lambda bs, use_custom_mask=False: [
+                    object()
+                ]
+                backend._prepare_cuda_graph_metadata(
+                    2, 8, ForwardMode.DLLM_EXTEND, None
+                )
+                self.assertEqual(backend.forward_metadata.use_ragged, not use_paged)
 
     def test_mla_replay_refreshes_shared_wrappers_until_the_state_is_reinitialized(
         self,
@@ -177,9 +196,15 @@ class TestTRTLLMMLAGraphMetadata(unittest.TestCase):
                     torch.arange(8, dtype=torch.int32).reshape(2, 4) + 8 * index
                 )
                 lengths.copy_(torch.tensor([7 + index, 11 + index]))
-                backend._apply_cuda_graph_metadata(
-                    page_table, 2, torch.tensor([0, 1]), lengths, mode
+                batch = SimpleNamespace(
+                    forward_mode=mode,
+                    batch_size=2,
+                    iteration_ids=page_table,
+                    req_pool_indices=torch.tensor([0, 1]),
+                    seq_lens=lengths,
                 )
+                backend.init_forward_metadata_out_graph(batch)
+                backend.init_forward_metadata_in_graph(batch)
 
                 expected = lengths.to(torch.int32)
                 if mode.is_target_verify():
@@ -209,46 +234,44 @@ class _FakeChildBackend:
         self.forward_metadata = (self.name, forward_batch.forward_mode)
 
 
-class TestHybridBackendForwardMetadata(unittest.TestCase):
+class TestHybridBackendForwardMetadata(CustomTestCase):
     def test_forward_metadata_follows_the_serving_child(self):
-        """Model code reads get_attn_backend().forward_metadata, the idle path resets
-        it, and a metadata glue replay restores it without re-running init. Behind a
-        prefill/decode split all three must reach the child that served the forward:
-        a decode replay after an EXTEND used to write the saved decode metadata into
-        the prefill child."""
-        override = get_context().override_server_args(
-            speculative_attention_mode="prefill"
+        """Restoring decode metadata must reselect decode without changing prefill."""
+        runner = SimpleNamespace(
+            kv_cache_dtype=None,
+            token_to_kv_pool=object(),
+            req_to_token_pool=object(),
+            runner_ids=None,
         )
-        override.install()
-        try:
-            runner = SimpleNamespace(
-                model_config=SimpleNamespace(context_len=2048),
-                kv_cache_dtype=None,
-                token_to_kv_pool=object(),
-                req_to_token_pool=object(),
-                runner_ids=None,
-            )
-            prefill = _FakeChildBackend("prefill")
-            decode = _FakeChildBackend("decode")
-            split = HybridAttnBackend(
-                model_runner=runner, prefill_backend=prefill, decode_backend=decode
-            )
+        prefill = _FakeChildBackend("prefill")
+        decode = _FakeChildBackend("decode")
+        with get_context().override_server_args(speculative_attention_mode="prefill"):
+            split = HybridAttnBackend(runner, prefill, decode)
+        dots = DotsSWAMLAAttnBackend(split)
+        extend = SimpleNamespace(forward_mode=ForwardMode.EXTEND, out_cache_loc=None)
+        step = SimpleNamespace(forward_mode=ForwardMode.DECODE, out_cache_loc=None)
+        for backend in (split, dots):
+            with (
+                self.subTest(backend=type(backend).__name__),
+                patch.object(dots, "_init_prefill_metadata"),
+            ):
+                backend.init_forward_metadata(step)
+                snapshot = backend.snapshot_forward_metadata()
+                backend.forward_metadata = None
+                self.assertIsNone(decode.forward_metadata)
 
-            split.init_forward_metadata(SimpleNamespace(forward_mode=ForwardMode.EXTEND))
-            self.assertEqual(split.forward_metadata, ("prefill", ForwardMode.EXTEND))
-            split.init_forward_metadata(SimpleNamespace(forward_mode=ForwardMode.DECODE))
-            self.assertEqual(split.forward_metadata, ("decode", ForwardMode.DECODE))
-            snapshot = split.snapshot_forward_metadata()
-
-            split.forward_metadata = None
-            self.assertIsNone(decode.forward_metadata)
-
-            split.init_forward_metadata(SimpleNamespace(forward_mode=ForwardMode.EXTEND))
-            split.restore_forward_metadata(snapshot)
-            self.assertEqual(split.forward_metadata, ("decode", ForwardMode.DECODE))
-            self.assertEqual(prefill.forward_metadata, ("prefill", ForwardMode.EXTEND))
-        finally:
-            override.restore()
+                backend.init_forward_metadata(extend)
+                self.assertEqual(
+                    backend.forward_metadata, ("prefill", ForwardMode.EXTEND)
+                )
+                backend.restore_forward_metadata(snapshot)
+                self.assertEqual(
+                    backend.forward_metadata, ("decode", ForwardMode.DECODE)
+                )
+                self.assertIs(split.forward_metadata, decode.forward_metadata)
+                self.assertEqual(
+                    prefill.forward_metadata, ("prefill", ForwardMode.EXTEND)
+                )
 
 
 if __name__ == "__main__":

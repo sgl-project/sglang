@@ -31,7 +31,7 @@ from sglang.srt.parser.chat_parsing.response_templates import load_response_temp
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 cohere_template = {
@@ -528,6 +528,27 @@ def _chunk_random(text: str, rng: random.Random):
     yield text[prev:]
 
 
+def _stream_fields(template, text):
+    streamer = ResponseParser(template, prefix="")
+    events: list[dict] = []
+    for ch in text:  # 1-byte chunks hit the most anchor boundaries
+        events.extend(streamer.feed(ch))
+    _, final_events = streamer.finalize()
+    events.extend(final_events)
+
+    # Reconstruct per-field.
+    per_field_chunks: dict[str, list[str]] = {}
+    per_field_dirty: dict[str, set[bool]] = {}
+    per_field_close_value: dict[str, object] = {}
+    for ev in events:
+        if ev["type"] == "region_chunk":
+            per_field_chunks.setdefault(ev["field"], []).append(ev["text"])
+            per_field_dirty.setdefault(ev["field"], set()).add(ev["dirty"])
+        elif ev["type"] == "region_close":
+            per_field_close_value[ev["field"]] = ev["value"]
+    return per_field_chunks, per_field_dirty, per_field_close_value
+
+
 class ResponseEventStreamTest(CustomTestCase):
     def test_stream_matches_whole_string_all_templates_fixed_chunking(self):
         """For every fixed chunking step we try, the streamed finalize()
@@ -608,23 +629,9 @@ class ResponseEventStreamTest(CustomTestCase):
         is delivered only in region_close."""
         # Single representative case with a long text region and a JSON region.
         text = _STREAMING_FIXTURES[0][2]  # cohere fixture
-        streamer = ResponseParser(cohere_template, prefix="")
-        events: list[dict] = []
-        for ch in text:  # 1-byte chunks hit the most anchor boundaries
-            events.extend(streamer.feed(ch))
-        _, final_events = streamer.finalize()
-        events.extend(final_events)
-
-        # Reconstruct per-field.
-        per_field_chunks: dict[str, list[str]] = {}
-        per_field_dirty: dict[str, set[bool]] = {}
-        per_field_close_value: dict[str, object] = {}
-        for ev in events:
-            if ev["type"] == "region_chunk":
-                per_field_chunks.setdefault(ev["field"], []).append(ev["text"])
-                per_field_dirty.setdefault(ev["field"], set()).add(ev["dirty"])
-            elif ev["type"] == "region_close":
-                per_field_close_value[ev["field"]] = ev["value"]
+        per_field_chunks, per_field_dirty, per_field_close_value = _stream_fields(
+            cohere_template, text
+        )
 
         # `thinking` is text → chunks are clean and concatenate to its value.
         self.assertIn("thinking", per_field_chunks)
@@ -670,23 +677,9 @@ class ResponseEventStreamTest(CustomTestCase):
             "<t> hello world </t><n>42</n><f>0.5</f><b>true</b><l>tag</l>"
             '<j>{"a": 1, "b": 2}</j><x><name=foo><age=10></x><kv>k1: v1\nk2: v2</kv>'
         )
-        # Drive byte-by-byte to maximise chunk count.
-        streamer = ResponseParser(spec, prefix="")
-        events: list[dict] = []
-        for ch in text:
-            events.extend(streamer.feed(ch))
-        _, final_events = streamer.finalize()
-        events.extend(final_events)
-
-        per_field_chunks: dict[str, list[str]] = {}
-        per_field_dirty: dict[str, set[bool]] = {}
-        per_field_close_value: dict[str, object] = {}
-        for ev in events:
-            if ev["type"] == "region_chunk":
-                per_field_chunks.setdefault(ev["field"], []).append(ev["text"])
-                per_field_dirty.setdefault(ev["field"], set()).add(ev["dirty"])
-            elif ev["type"] == "region_close":
-                per_field_close_value[ev["field"]] = ev["value"]
+        per_field_chunks, per_field_dirty, per_field_close_value = _stream_fields(
+            spec, text
+        )
 
         self.assertEqual(per_field_dirty["thinking"], {False}, "thinking should be clean")
         for field in ("score", "ratio", "flag", "labeled", "json_call", "xml_call", "kv_call"):
