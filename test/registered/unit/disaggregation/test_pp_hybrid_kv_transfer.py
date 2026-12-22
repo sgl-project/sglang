@@ -484,6 +484,7 @@ def _npu_mla_pool(
     # CPU tensors exercise the real registration methods without NPU allocation.
     pool = NPUMLATokenToKVPool.__new__(NPUMLATokenToKVPool)
     pool.start_layer, pool.layer_num = start_layer, layer_num
+    pool.dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
     pool.use_combined_kv_buffer = combined
     pool.dsa_kv_cache_store_c8 = fp8
     pool.is_draft_worker, pool.dcp_size = False, 1

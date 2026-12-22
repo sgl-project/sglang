@@ -140,6 +140,13 @@ The B300 **Low-Latency** recipe serves batch-size-1 decode through the MSA-V1 Mo
 - **Hierarchical KV cache for multi-turn traffic.** `--enable-hierarchical-cache --hicache-size <GB per rank>` keeps evicted prefixes in host memory so a returning session reloads its prefix instead of recomputing it. Adding `--hicache-storage-backend mooncake` puts a Mooncake storage tier (L3) under it, which a set of replicas can share; pick **Mooncake** under **Storage** in the HiCache card of the [Playground](#playground). The Mooncake tier is validated on GB300 and B300, with DSpark and with DFlash speculative decoding. Other storage backends have not been validated. For the Mooncake master and environment setup, see [Deployment with Mooncake](../../../docs/advanced_features/hicache_best_practices#deployment-with-mooncake). When several replicas serve one endpoint, put the router in front with `--policy cache_aware` so a session's later turns reach the replica that holds its prefix.
 - **`--max-running-requests` and `--cuda-graph-max-bs-decode`** are both 128 in the recipes. Keep them equal so every decode batch the scheduler can form replays a captured CUDA graph.
 
+<a id="h200-tips" />
+
+### NVIDIA H200
+
+- **DSpark.** The H200 recipes run without speculative decoding. To turn it on, start from **Balanced** and pick **DSpark** in the Speculative card of the [Playground](#playground). On 8x H200 (GSM8K, up to 8,192 output tokens), DSpark raised output throughput at concurrency 1 from 200 to 389 tokens/s, or to 459 without `--speculative-use-block-verification`. With 64 concurrent clients it is faster to keep that flag: 4,036 tokens/s with it and 3,689 without. With speculative decoding the server runs at most 48 requests at once unless you set `--max-running-requests`. GSM8K accuracy was 95.75% with DSpark and 95.9% without.
+- DFlash2 needs Blackwell; the server rejects it on H200.
+
 <a id="amd-tips" />
 
 ### AMD MI350X / MI355X

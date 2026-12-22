@@ -71,6 +71,8 @@ class TokenSpaceSGLangProcessor:
     """
 
     prefer_tokenized_input = True
+    generates_input_ids_from_raw_prompt = False
+    string_content_media_placeholders: Optional[dict[str, str]] = None
     _strategy_class = None
     _serving_spec_class = TokenSpaceServingSpec
 
@@ -103,6 +105,14 @@ class TokenSpaceSGLangProcessor:
         )
         self._disable_fast_image_processor = mm.image_processor_backend == "pil"
         self._rl_on_policy_target = get_exec().deterministic.rl_on_policy_target
+        self._mm_preprocessing_device = mm.mm_preprocessing_device
+        # nvJPEG and GPU video decode would allocate on the GPU that CPU
+        # preprocessing keeps free.
+        self._gpu_image_decode = None
+        if self._mm_preprocessing_device == "cpu":
+            self._gpu_image_decode = False
+            if self._video_preprocessing_device is None:
+                self._video_preprocessing_device = "cpu"
         processor_config = MultimodalProcessorConfig(
             image_processor_backend=mm.image_processor_backend,
             mm_process_config=mm.mm_process_config,
@@ -115,6 +125,7 @@ class TokenSpaceSGLangProcessor:
                     _processor,
                     disable_fast_image_processor=self._disable_fast_image_processor,
                     rl_on_policy_target=self._rl_on_policy_target,
+                    mm_preprocessing_device=self._mm_preprocessing_device,
                 ),
                 declared=None,
             ),
@@ -182,6 +193,7 @@ class TokenSpaceSGLangProcessor:
                 processor,
                 base_gpu_id=self._server_args.base_gpu_id,
                 rl_on_policy_target=self._rl_on_policy_target,
+                mm_preprocessing_device=self._mm_preprocessing_device,
             )
             if device == "npu":
                 apply_npu_image_preprocess_patches(processor)
@@ -217,6 +229,7 @@ class TokenSpaceSGLangProcessor:
             input_ids=input_ids,
             image_device=image_device,
             video_device=video_device,
+            gpu_image_decode=self._gpu_image_decode,
             compute_mrope_positions=True,
             package_output=self._package_output,
         )
