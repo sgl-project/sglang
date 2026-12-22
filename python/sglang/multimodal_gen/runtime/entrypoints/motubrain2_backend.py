@@ -61,6 +61,6 @@ def _run(request: ServeRequest) -> None:
     ):
         parser.error("the motubrain2 backend requires Motubrain2Pipeline")
 
-    from sglang.multimodal_gen.runtime.launch_server import dispatch_launch
+    from sglang.multimodal_gen.runtime.entrypoints.launch_server import dispatch_launch
 
     dispatch_launch(server_args)
