@@ -156,7 +156,6 @@ def _create(
     dcp_size=1,
     comm_backend="a2a",
     attn_dp_size=1,
-    speculative=None,
 ):
     full_backend = full_backend or TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
     with (
@@ -175,10 +174,6 @@ def _create(
                 dcp_comm_backend=comm_backend,
                 attn_dp_size=attn_dp_size,
             ),
-        ),
-        patch(
-            f"{_MODULE}.get_spec",
-            return_value=SimpleNamespace(speculative_algorithm=speculative),
         ),
         patch(f"{_MODULE}.SdsaAttnBackend", return_value="sdsa"),
     ):
@@ -225,19 +220,16 @@ class TestSdsaIndexKeySidecar(CustomTestCase):
             self.assertEqual(tuple(buffer.shape), (128, 1, 16))
             self.assertEqual(buffer.data_ptr(), source.data_ptr())
 
-    def test_dcp_needs_an_all_to_all_reduce_and_no_draft_or_attention_dp(self):
+    def test_dcp_needs_an_all_to_all_reduce_and_no_attention_dp(self):
         self.assertEqual(_create(dcp_size=4), "sdsa")
         self.assertEqual(_create(dcp_size=4, comm_backend="fi_a2a"), "sdsa")
         # The partial outputs are merged by the all-to-all reduce only.
         with self.assertRaises(ValueError):
             _create(dcp_size=4, comm_backend="ag_rs")
-        # The MTP draft layer and attention DP are not sharded yet.
-        with self.assertRaises(NotImplementedError):
-            _create(dcp_size=4, speculative="NEXTN")
         with self.assertRaises(NotImplementedError):
             _create(dcp_size=4, attn_dp_size=2)
-        # Without DCP none of these matter.
-        self.assertEqual(_create(comm_backend="ag_rs", speculative="NEXTN"), "sdsa")
+        # Without DCP the backend choice does not matter.
+        self.assertEqual(_create(comm_backend="ag_rs"), "sdsa")
 
 
 class TestSdsaAttnBackendInit(CustomTestCase):

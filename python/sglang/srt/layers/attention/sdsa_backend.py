@@ -32,6 +32,8 @@ DCP rank ``p % N``) while the index keys stay replicated, so every rank selects
 the same Top-K. A rank attends, with the query heads of the whole DCP group, to
 its own selected keys; the partial outputs are merged by their base-2 LSE through
 the generic DCP all-to-all reduce. All attention takes the sparse path.
+With speculative decoding, verify rows take the same path. The dense MTP draft layer
+keeps a replicated K/V cache and attends without the DCP group.
 """
 
 from __future__ import annotations
@@ -45,7 +47,7 @@ from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.sdsa_kv_pool import SDSA_INDEX_PAGE, SdsaTokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.runtime_context import get_disagg, get_parallel, get_spec
+from sglang.srt.runtime_context import get_disagg, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -81,10 +83,6 @@ def create_sdsa_backend(runner: ModelRunner, full_attn_backend):
         raise NotImplementedError("SDSA does not support PD disaggregation yet.")
     parallel = get_parallel()
     if parallel.attn_dcp_size > 1:
-        if get_spec().speculative_algorithm is not None:
-            raise NotImplementedError(
-                "SDSA does not support speculative decoding with --dcp-size > 1 yet."
-            )
         if parallel.attn_dp_size != 1:
             raise NotImplementedError(
                 "SDSA does not support --dcp-size > 1 with attention data parallelism."
