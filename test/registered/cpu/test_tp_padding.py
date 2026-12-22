@@ -16,7 +16,7 @@ from sglang.srt.configs.nemotron_h import NemotronHConfig
 from sglang.srt.configs.qwen3_5 import Qwen3_5TextConfig
 from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
 from sglang.srt.hf_transformers import get_config, get_hf_text_config
-from sglang.srt.layers.linear import MergedColumnParallelLinear
+from sglang.srt.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear
 from sglang.srt.layers.quantization.auto_round import AutoRoundConfig
 from sglang.srt.runtime_context import reset_context
 from sglang.srt.server_args import ServerArgs
@@ -243,6 +243,50 @@ class TestCPUTPPadding(unittest.TestCase):
         quant.sym = False
         with self.assertRaisesRegex(ValueError, "output size is not aligned"):
             MergedColumnParallelLinear(128, [12, 12], bias=False, quant_config=quant)
+
+    @unittest.skipUnless(cpu_has_amx_support(), "INT4 requires Intel AMX")
+    def test_int4_single_projection(self) -> None:
+        quant = AutoRoundConfig.from_config({"bits": 4, "group_size": 128, "sym": True})
+        x = torch.ones(2, 128, dtype=torch.bfloat16)
+        # No shard width is a multiple of the eight channels packed per qzeros word.
+        for tp, width in ((1, 20), (1, 36), (3, 36), (6, 36)):
+            with self.subTest(tp=tp, width=width):
+                scales = torch.arange(1, width + 1, dtype=torch.bfloat16)[None]
+                outputs = []
+                for rank in range(tp):
+                    with parallel_scope(
+                        tp_size=tp,
+                        tp_rank=rank,
+                        attn_tp_size=tp,
+                        attn_tp_rank=rank,
+                        moe_tp_size=tp,
+                        moe_tp_rank=rank,
+                    ):
+                        layer = ColumnParallelLinear(
+                            128,
+                            width,
+                            bias=False,
+                            params_dtype=x.dtype,
+                            quant_config=quant,
+                        )
+                        for param, weight in (
+                            (
+                                layer.qweight,
+                                torch.full((16, width), 0x77777777, dtype=torch.int32),
+                            ),
+                            (
+                                layer.qzeros,
+                                torch.zeros((1, width // 8), dtype=torch.int32),
+                            ),
+                            (layer.scales, scales),
+                        ):
+                            param.weight_loader(param, weight)
+                        layer.quant_method.process_weights_after_loading(layer)
+                        outputs.append(layer(x)[0])
+
+                torch.testing.assert_close(
+                    torch.cat(outputs, -1), (-128 * scales).expand(2, -1)
+                )
 
 
 if __name__ == "__main__":
