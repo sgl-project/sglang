@@ -68,7 +68,11 @@ class _StubTokenizer:
         i = 0
         while i < len(text):
             matched = next(
-                ((tok, tid) for tok, tid in self._special.items() if text.startswith(tok, i)),
+                (
+                    (tok, tid)
+                    for tok, tid in self._special.items()
+                    if text.startswith(tok, i)
+                ),
                 None,
             )
             if matched is not None:
@@ -177,7 +181,12 @@ class _DummyConfig(SimpleNamespace):
 
 
 def _run_model(
-    proc, model: str, images: list, *, prefix: str = "hi ", placeholders: int | None = None
+    proc,
+    model: str,
+    images: list,
+    *,
+    prefix: str = "hi ",
+    placeholders: int | None = None,
 ) -> MultimodalProcessorOutput:
     n = len(images) if placeholders is None else placeholders
     if model == "m3":

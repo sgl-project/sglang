@@ -703,6 +703,7 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             processor_device = self._fast_image_processor_device(processor)
             if processor_device is not None:
                 image_kwargs["device"] = processor_device
+
         def _run_image_processor(device, call_kwargs):
             call_images = [
                 entry.media.cpu()
@@ -722,7 +723,9 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         result = retry_on_cpu_after_gpu_oom(
             lambda: _run_image_processor(processor_device, image_kwargs),
             lambda: _run_image_processor("cpu", {**image_kwargs, "device": "cpu"}),
-            device=image_kwargs.get("device") if self.retry_on_cpu_after_gpu_oom else None,
+            device=image_kwargs.get("device")
+            if self.retry_on_cpu_after_gpu_oom
+            else None,
             what=f"Multimodal preprocessing of {len(entries)} image(s)",
         )
         return self.build_image_grid_artifacts(
