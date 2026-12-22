@@ -608,6 +608,20 @@ class TestPythonicDetector(unittest.TestCase):
         self.assertTrue(self.detector.has_tool_call('[get_weather(location="Tokyo")]'))
         self.assertFalse(self.detector.has_tool_call("plain text only"))
 
+    def test_whitespace_before_keyword_equals(self):
+        """Whitespace before the first '=' used to hide the entire call list."""
+        text = '[get_weather(location = "Tokyo"), search(query="rain")]'
+        self.assertTrue(self.detector.has_tool_call(text))
+        for result in (
+            self.detector.detect_and_parse(text, self.tools),
+            self.detector.parse_streaming_increment(text, self.tools),
+        ):
+            self.assertEqual(result.normal_text, "")
+            self.assertEqual(
+                [(call.name, json.loads(call.parameters)) for call in result.calls],
+                [("get_weather", {"location": "Tokyo"}), ("search", {"query": "rain"})],
+            )
+
     def test_invalid_escape_sequence_still_parses(self):
         """An invalid Python escape (e.g. "\\d+") must not drop the tool call.
 
