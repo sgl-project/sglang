@@ -18,7 +18,6 @@ from sglang.srt.model_executor.cuda_graph_config import (
     check_cuda_graph_backend,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.speculative.spec_info import SpecInputType
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -106,8 +105,10 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         self._native_decode_bt: dict = {}
         # NPU: per-forward cached metadata for the triton paths (rebuilt each forward).
         self._prefill_meta: Optional[SimpleNamespace] = None
+        self._extend_meta: Optional[SimpleNamespace] = None
+        self._extend_meta_key: Optional[int] = None
         self._decode_seq_lens_i32_cg: dict[int, torch.Tensor] = {}
-        self._verify_meta: Optional[SimpleNamespace] = None
+        self._verify_meta_cg: dict[tuple, SimpleNamespace] = {}
 
         # Prime the native sparse op probe before cuda-graph capture.
         from sgl_kernel_npu.operators.attention.flash_decode_bnsd_with_gqa_share_sparse import (
@@ -166,59 +167,75 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
             return 16
         return 1
 
+    @staticmethod
+    def _verify_queries(
+        forward_batch: ForwardBatch, ndt: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Replay can include the whole verify block in seq_lens. Each query
+        # may only attend through its own absolute position.
+        lengths = forward_batch.positions.reshape(-1).to(torch.int32) + 1
+        requests = forward_batch.req_pool_indices.long().repeat_interleave(ndt)
+        return lengths, requests
+
+    def _build_verify_metadata(
+        self, forward_batch: ForwardBatch, ndt: int
+    ) -> SimpleNamespace:
+        lengths, requests = self._verify_queries(forward_batch, ndt)
+        return SimpleNamespace(
+            per_query_seq_lens=lengths,
+            per_query_req=requests,
+            native_bt=self._build_native_block_table(
+                requests, self.max_kv_len // self.page_size, requests.device
+            ),
+        )
+
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
     ):
         self._prefill_seqblock_meta = None
+        # Invalidate cached prefill/extend metadata; rebuilt on first sparse layer.
         self._prefill_meta = None
+        self._extend_meta = None
+        self._extend_meta_key = None
 
-        # Capture sees dummy lengths. Direct lookup can only address complete pages.
-        fm = forward_batch.forward_mode
-        capacity = self.max_kv_len // self.page_size * self.page_size
-        if in_capture and (fm.is_decode_or_idle() or fm.is_target_verify()):
-            self._max_seqlen_k = capacity
-        elif fm.is_target_verify():
-            # The host hint includes the verify window. Without it, CPU lengths
-            # may still be just the accepted prefix (EAGLE).
-            bound = getattr(forward_batch, "max_seq_len_host", None)
-            cpu = forward_batch.seq_lens_cpu
-            if not bound and cpu is not None and cpu.numel():
-                bound = int(cpu.max())
-                spec = getattr(forward_batch, "spec_info", None)
-                # DFlash and DSpark already include the window in the CPU mirror.
-                if spec is None or spec.spec_input_type != SpecInputType.DFLASH_VERIFY:
-                    bound += (
-                        getattr(spec, "draft_token_num", None)
-                        or self.speculative_num_draft_tokens
-                        or capacity
-                    )
-            self._max_seqlen_k = min(bound or capacity, capacity)
+        extend_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
+        if extend_lens is not None:
+            self._max_seqlen_q = int(max(extend_lens))
+        else:
+            self._max_seqlen_q = 1
+
+        if in_capture and (
+            forward_batch.forward_mode.is_decode_or_idle()
+            or forward_batch.forward_mode.is_target_verify()
+        ):
+            # Capture uses tiny dummy seq_lens; bound by full context so replay
+            # (longer sequences) does not miss KV blocks.
+            # The request row includes up to page_size - 1 spare columns for
+            # allocation rounding. Direct lookup only accepts complete pages.
+            self._max_seqlen_k = self.max_kv_len // self.page_size * self.page_size
         else:
             self._max_seqlen_k = int(forward_batch.seq_lens_cpu.max().item())
 
+        ndt = self.speculative_num_draft_tokens
+        if forward_batch.forward_mode.is_target_verify() and ndt:
+            cached = self._verify_meta_cg.get((forward_batch.seq_lens.shape[0], ndt))
+            if cached is not None:
+                # Replay reads the captured buffers by address.
+                current = self._build_verify_metadata(forward_batch, ndt)
+                cached.per_query_req.copy_(current.per_query_req)
+                cached.per_query_seq_lens.copy_(current.per_query_seq_lens)
+                cached.native_bt.copy_(current.native_bt)
+
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
-        # Eager runs this hook once. Replay reruns the recorded ops on the
-        # static input buffers, including any positions filled by draft hooks.
+        # Layer-invariant decode/verify metadata as captured ops (re-read at replay).
         fm = forward_batch.forward_mode
         if fm.is_target_verify():
-            reqs = forward_batch.req_pool_indices.long()
-            positions = forward_batch.positions.reshape(-1)
-            extend_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
-            if extend_lens is not None:
-                positions = positions[: sum(extend_lens)]
-            ndt = positions.numel() // max(reqs.numel(), 1)
-            max_blocks = (self._max_seqlen_k + self.page_size - 1) // self.page_size
-            per_query_req = reqs.repeat_interleave(ndt)
-            block_table = None
-            if self._native_sparse_ok and _native_attn_enabled():
-                block_table = self._build_native_block_table(per_query_req, max_blocks)
-            self._verify_meta = SimpleNamespace(
-                per_query_seq_lens=positions.to(torch.int32) + 1,
-                per_query_req=per_query_req,
-                max_blocks=max_blocks,
-                native_bt=block_table,
-                index_bt=None,
-            )
+            ndt = self.speculative_num_draft_tokens
+            if ndt:
+                key = (forward_batch.seq_lens.shape[0], ndt)
+                self._verify_meta_cg[key] = self._build_verify_metadata(
+                    forward_batch, ndt
+                )
         elif fm.is_decode_or_idle():
             self._decode_seq_lens_i32_cg[forward_batch.seq_lens.shape[0]] = (
                 forward_batch.seq_lens.to(torch.int32)
@@ -365,13 +382,13 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         return topk_merged.permute(1, 0, 2).contiguous()
 
     def _build_native_block_table(
-        self, req_indices: torch.Tensor, max_blocks: int
+        self, req_indices: torch.Tensor, max_blocks: int, device
     ) -> torch.Tensor:
-        """Gather just the first token of each page, without copying whole rows."""
-        page_starts = self.req_to_token[
-            :, : max_blocks * self.page_size : self.page_size
-        ]
-        return (page_starts.index_select(0, req_indices) // self.page_size).to(
+        """Logical->physical page table for the native sparse main op."""
+        blk_cols = (
+            torch.arange(max_blocks, device=device, dtype=torch.long) * self.page_size
+        ).clamp(max=self.max_kv_len - 1)
+        return (self.req_to_token[req_indices][:, blk_cols] // self.page_size).to(
             torch.int32
         )
 
@@ -423,7 +440,7 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
                 _bt = self._native_decode_bt.get(_fb_id)
                 if _bt is None or _bt.shape[0] != q.shape[0]:
                     _bt = self._build_native_block_table(
-                        forward_batch.req_pool_indices.long(), max_blocks
+                        forward_batch.req_pool_indices.long(), max_blocks, q.device
                     )
                     self._native_decode_bt = {_fb_id: _bt}
                 _native_main_kwargs = {"block_table": _bt}
@@ -440,10 +457,14 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
                 sanitize_page_ids=False,
             )
         else:
+            req_idx = forward_batch.req_pool_indices.long()
+            max_cols = self.max_kv_len
+            blk_cols = (
+                torch.arange(max_blocks, device=q.device, dtype=torch.long) * page_size
+            ).clamp(max=max_cols - 1)
+            token_slots = self.req_to_token[req_idx][:, blk_cols]
             page_source_kwargs = dict(
-                block_table=self._build_native_block_table(
-                    forward_batch.req_pool_indices.long(), max_blocks
-                )
+                block_table=(token_slots // page_size).to(torch.int32)
             )
 
         idx_o, topk_idx = flash_decode_bnsd_with_topk_idx(
@@ -500,17 +521,22 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         idx_k_cache: torch.Tensor,
         idx_v_cache: Optional[torch.Tensor],
         forward_batch: ForwardBatch,
+        prefix_lens: torch.Tensor,
     ):
         """Capture-safe sparse attention for TARGET_VERIFY."""
+        del prefix_lens
         from sgl_kernel_npu.operators.attention import (
             flash_decode_bnsd_with_gqa_share_sparse,
         )
         from sgl_kernel_npu.operators.indexer import flash_decode_bnsd_with_topk_idx
 
         page_size = self.page_size
+        head_dim = q.shape[2]
         num_idx_heads = idx_q.shape[1]
+        idx_dim = idx_q.shape[2]
+        num_tokens = q.shape[0]
         bs = forward_batch.seq_lens.shape[0]
-        ndt = q.shape[0] // max(bs, 1)
+        ndt = num_tokens // max(bs, 1)
 
         k_bnsd, v_bnsd, num_pages, num_kv_heads, head_dim = _kv_cache_to_bnsd(
             k_cache, v_cache, page_size
@@ -519,40 +545,84 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
             idx_k_cache, idx_v_cache, page_size
         )
 
-        meta = self._verify_meta
-        per_query_seq_lens = meta.per_query_seq_lens
-        max_blocks = meta.max_blocks
+        vmeta = self._verify_meta_cg.get((bs, ndt))
+        if vmeta is None:
+            per_query_seq_lens, per_query_req = self._verify_queries(forward_batch, ndt)
+        else:
+            per_query_seq_lens = vmeta.per_query_seq_lens
+            per_query_req = vmeta.per_query_req
+
+        max_seqlen = (
+            int(self._max_seqlen_k)
+            if self._max_seqlen_k
+            else int(per_query_seq_lens.max().item())
+        )
+        max_blocks = (max_seqlen + page_size - 1) // page_size
         disable_index_value = idx_v_cache is None
+
+        _native_main_kwargs = None
+        if self._native_sparse_ok and _native_attn_enabled():
+            try:
+                _bt = (
+                    vmeta.native_bt
+                    if (
+                        vmeta is not None
+                        and getattr(vmeta, "native_bt", None) is not None
+                    )
+                    else None
+                )
+                if _bt is None:
+                    _bt = self._build_native_block_table(
+                        per_query_req.long(), max_blocks, q.device
+                    )
+                _native_main_kwargs = {"block_table": _bt}
+            except Exception:
+                _native_main_kwargs = None
+
         if disable_index_value:
             page_source_kwargs = dict(
                 block_table=None,
                 req_to_token=self.req_to_token,
-                req_pool_indices=meta.per_query_req,
+                req_pool_indices=per_query_req,
                 max_num_blocks=max_blocks,
                 num_pages=num_pages,
                 sanitize_page_ids=True,
             )
         else:
-            if meta.index_bt is None:
-                table = meta.native_bt
-                if table is None:
-                    table = self._build_native_block_table(
-                        meta.per_query_req, max_blocks
-                    )
-                meta.index_bt = table.clamp(0, num_pages - 1)
-            page_source_kwargs = dict(block_table=meta.index_bt)
+            max_cols = self.max_kv_len
+            blk_cols = (
+                torch.arange(max_blocks, device=q.device, dtype=torch.long) * page_size
+            ).clamp(max=max_cols - 1)
+            token_slots = self.req_to_token[per_query_req][:, blk_cols]
+            block_table = (token_slots // page_size).to(torch.int32)
+            block_table = block_table.clamp(min=0, max=num_pages - 1)
+            page_source_kwargs = dict(block_table=block_table)
 
-        pack_verify = disable_index_value and ndt > 1 and num_idx_heads == idx_kv_heads
-        idx_q_score = idx_q
-        score_seq_lens = per_query_seq_lens
-        score_page_source_kwargs = page_source_kwargs
+        pack_verify = (
+            disable_index_value and int(ndt) > 1 and num_idx_heads == idx_kv_heads
+        )
         if pack_verify:
             idx_q_score = idx_q.reshape(bs, ndt * num_idx_heads, idx_dim)
-            if num_idx_heads > 1:
-                score_seq_lens = per_query_seq_lens.repeat_interleave(num_idx_heads)
+            if num_idx_heads == 1:
+                score_seq_lens = per_query_seq_lens
+            else:
+                score_seq_lens = (
+                    per_query_seq_lens.view(bs, ndt, 1)
+                    .expand(bs, ndt, num_idx_heads)
+                    .reshape(-1)
+                )
             score_page_source_kwargs = dict(
-                page_source_kwargs, req_pool_indices=forward_batch.req_pool_indices
+                block_table=None,
+                req_to_token=self.req_to_token,
+                req_pool_indices=forward_batch.req_pool_indices,
+                max_num_blocks=max_blocks,
+                num_pages=num_pages,
+                sanitize_page_ids=True,
             )
+        else:
+            idx_q_score = idx_q
+            score_seq_lens = per_query_seq_lens
+            score_page_source_kwargs = page_source_kwargs
 
         idx_o, topk_idx = flash_decode_bnsd_with_topk_idx(
             q=idx_q_score,
@@ -561,7 +631,7 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
             v_cache_bnsd=idx_v_bnsd,
             **score_page_source_kwargs,
             seq_lens=score_seq_lens,
-            max_seqlen=self._max_seqlen_k,
+            max_seqlen=max_seqlen,
             block_size=page_size,
             topk=self.topk_blocks,
             init_blocks=0,
@@ -595,14 +665,17 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
             max_blocks,
         )
 
-        if meta.native_bt is not None:
-            page_source_kwargs["block_table"] = meta.native_bt
+        _vmain_kwargs = (
+            {**page_source_kwargs, **_native_main_kwargs}
+            if _native_main_kwargs is not None
+            else page_source_kwargs
+        )
         o = flash_decode_bnsd_with_gqa_share_sparse(
             q=q,
             sink=None,
             k_cache_bnsd=k_bnsd,
             v_cache_bnsd=v_bnsd,
-            **page_source_kwargs,
+            **_vmain_kwargs,
             seq_lens=per_query_seq_lens,
             block_size=page_size,
             topk_idx=topk_idx,
@@ -852,6 +925,10 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
                     forward_batch.seq_lens.to(torch.int32) - int(_ndt)
                 ).clamp(min=0)
 
+        if self._extend_meta_key == id(forward_batch) and self._extend_meta is not None:
+            m = self._extend_meta
+            return m.cu_seqlens, m.seq_lens, m.prefix_lens
+
         cu_seqlens = torch.cat(
             [
                 torch.zeros(
@@ -866,6 +943,10 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         else:
             prefix_lens = torch.zeros_like(seq_lens)
 
+        self._extend_meta = SimpleNamespace(
+            cu_seqlens=cu_seqlens, seq_lens=seq_lens, prefix_lens=prefix_lens
+        )
+        self._extend_meta_key = id(forward_batch)
         return cu_seqlens, seq_lens, prefix_lens
 
     def forward_extend(
@@ -904,29 +985,34 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         else:
             idx_k_cache, idx_v_cache = self.kv_pool.get_index_kv_buffer(layer.layer_id)
 
-        # DP attention may pad q beyond the real tokens. Verify already has
-        # one length per query and needs no prefill prefix sums.
-        verify = forward_batch.forward_mode.is_target_verify()
-        if verify:
-            actual_num_tokens = self._verify_meta.per_query_seq_lens.numel()
-        else:
-            cached = self._prefill_seqblock_meta
-            if cached is None or cached[0] is not forward_batch:
-                cached = (forward_batch, *self._resolve_extend_meta(forward_batch, q))
-                self._prefill_seqblock_meta = cached
-            _, cu_seqlens, seq_lens, prefix_lens = cached
-            extend_lens = forward_batch.extend_seq_lens_cpu
-            actual_num_tokens = (
-                int(sum(extend_lens))
-                if extend_lens is not None
-                else int(cu_seqlens[-1].item())
+        cached = self._prefill_seqblock_meta
+        if cached is None or cached[0] is not forward_batch:
+            cu_seqlens, seq_lens, prefix_lens = self._resolve_extend_meta(
+                forward_batch, q
             )
+            cached = (
+                forward_batch,
+                cu_seqlens,
+                seq_lens,
+                prefix_lens,
+                None,
+                None,
+                None,
+            )
+            self._prefill_seqblock_meta = cached
+        _, cu_seqlens, seq_lens, prefix_lens, _, _, _ = cached
+
+        # DP attention pads q beyond real tokens; trim (CPU list avoids a sync).
+        if forward_batch.extend_seq_lens_cpu is not None:
+            actual_num_tokens = int(sum(forward_batch.extend_seq_lens_cpu))
+        else:
+            actual_num_tokens = int(cu_seqlens[-1].item())
         original_num_tokens = q.shape[0]
         if actual_num_tokens < original_num_tokens:
             q = q[:actual_num_tokens]
             idx_q = idx_q[:actual_num_tokens]
 
-        if verify:
+        if forward_batch.forward_mode.is_target_verify():
             idx_o, o = self._forward_npu_triton_verify(
                 q,
                 k_cache,
@@ -935,6 +1021,7 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
                 idx_k_cache,
                 idx_v_cache,
                 forward_batch,
+                prefix_lens,
             )
         else:
             idx_o, o = self._forward_npu_triton_prefill(
