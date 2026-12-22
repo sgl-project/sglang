@@ -7,9 +7,15 @@ from unittest import mock
 
 import numpy
 import torch
+from compressed_tensors import CompressionFormat
 from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.token_dispatcher import standard
+from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+    CompressedTensorsConfig,
+)
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsWNA16MoE,
 )
@@ -20,6 +26,7 @@ from sglang.srt.layers.quantization.marlin_utils import (
     marlin_zero_points,
     moe_awq_to_marlin_zero_points,
 )
+from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -32,52 +39,63 @@ EXPERTS = 2
 BITS = 4
 
 
-def _scheme():
-    # Bypass __init__, which needs a full CompressedTensorsConfig.
-    scheme = CompressedTensorsWNA16MoE.__new__(CompressedTensorsWNA16MoE)
-    scheme.group_size = GROUP
-    scheme.sym = False
-    scheme.actorder = None
-    scheme.strategy = "group"
-    scheme.num_bits = BITS
-    scheme.packed_factor = 32 // BITS
-    return scheme
-
-
-def _fused_moe_shell(*, tp_size, tp_rank):
-    """FusedMoE with real loader methods but no distributed/device init."""
-    layer = FusedMoE.__new__(FusedMoE)
-    torch.nn.Module.__init__(layer)
-    for name, value in dict(
-        moe_tp_size=tp_size,
-        moe_tp_rank=tp_rank,
-        intermediate_size_per_partition=INTERMEDIATE // tp_size,
-        use_presharded_weights=False,
-        use_padded_loading=False,
-        use_triton_kernels=False,
-        use_flashinfer_trtllm_moe=False,
-        uses_expert_location=False,
-        _has_fused_shared=False,
-        _expert_storage_rank=0,
-        _num_local_routed=EXPERTS,
-        _num_global_routed=EXPERTS,
-        num_local_experts=EXPERTS,
-        layer_id=0,
-        quant_config=None,
-        moe_runner_config=SimpleNamespace(is_gated=True),
-    ).items():
-        setattr(layer, name, value)
-    scheme = _scheme()
-    layer.scheme = layer.quant_method = scheme
-    scheme.create_weights(
-        layer,
-        EXPERTS,
-        HIDDEN,
-        INTERMEDIATE // tp_size,
-        torch.float32,
-        weight_loader=layer.weight_loader,
+def _fused_moe(*, tp_size, tp_rank):
+    """A FusedMoE on one MoE TP rank for an asymmetric W4A16 checkpoint, and the
+    scheme its config resolves to."""
+    config = CompressedTensorsConfig.from_config(
+        {
+            "quant_method": "compressed-tensors",
+            "format": CompressionFormat.pack_quantized.value,
+            "ignore": [],
+            "config_groups": {
+                "group_0": {
+                    "targets": ["Linear"],
+                    "weights": {
+                        "num_bits": BITS,
+                        "type": "int",
+                        "strategy": "group",
+                        "group_size": GROUP,
+                        "symmetric": False,
+                    },
+                }
+            },
+        }
     )
-    return layer, scheme
+    with (
+        get_context().override_server_args(model_path="dummy", device="cpu"),
+        get_flags().moe.override(
+            a2a_backend=MoeA2ABackend.NONE, runner_backend=MoeRunnerBackend.AUTO
+        ),
+        get_parallel().override(
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            attn_tp_size=tp_size,
+            attn_tp_rank=tp_rank,
+            moe_ep_size=1,
+            moe_ep_rank=0,
+            moe_tp_size=tp_size,
+            moe_tp_rank=tp_rank,
+        ),
+        mock.patch.object(standard, "get_device", return_value="cpu"),
+        mock.patch.object(
+            standard,
+            "get_lora",
+            return_value=SimpleNamespace(enable_lora=False, lora_paths=None),
+        ),
+    ):
+        layer = FusedMoE(
+            num_experts=EXPERTS,
+            top_k=1,
+            hidden_size=HIDDEN,
+            intermediate_size=INTERMEDIATE,
+            layer_id=0,
+            params_dtype=torch.float32,
+            quant_config=config,
+            prefix="model.layers.0.mlp.experts",
+            uses_expert_location=False,
+        )
+    assert type(layer.scheme) is CompressedTensorsWNA16MoE
+    return layer, layer.scheme
 
 
 def _checkpoint_zero_points(seed):
@@ -139,7 +157,7 @@ class TestCompressedTensorsWNA16MoEZeroPoints(CustomTestCase):
         for tp_size in (1, 2):
             for tp_rank in range(tp_size):
                 with self.subTest(tp_size=tp_size, tp_rank=tp_rank):
-                    layer, scheme = _fused_moe_shell(tp_size=tp_size, tp_rank=tp_rank)
+                    layer, scheme = _fused_moe(tp_size=tp_size, tp_rank=tp_rank)
                     _load(layer, packed)
                     for expert in range(EXPERTS):
                         exp13, exp2 = _expected_unpacked(zps, expert, tp_size, tp_rank)
@@ -156,7 +174,7 @@ class TestCompressedTensorsWNA16MoEZeroPoints(CustomTestCase):
         packs in channel order, so no AWQ interleave may be undone."""
         zps, packed = _checkpoint_zero_points(seed=1)
         tp_size, tp_rank = 2, 1
-        layer, scheme = _fused_moe_shell(tp_size=tp_size, tp_rank=tp_rank)
+        layer, scheme = _fused_moe(tp_size=tp_size, tp_rank=tp_rank)
         # Fill the buffers in their loaded layout directly, so this test does not
         # depend on the loader (covered above).
         pf, shard = scheme.packed_factor, INTERMEDIATE // tp_size
