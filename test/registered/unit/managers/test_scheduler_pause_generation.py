@@ -1074,6 +1074,46 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         self.assertEqual(len(decoding.dllm_incomplete_ids), 0)
         self.assertIsNone(decoding.dllm_algo_state)
 
+    def test_retract_does_not_requeue_aborted_chunk(self):
+        """An aborted parked chunk must not evict a live waiter on a retract pause."""
+        from sglang.test.scheduler_test_utils import empty_request_lists
+
+        scheduler = self._new_scheduler()
+        empty_request_lists(scheduler)
+        scheduler.enable_continuous_input_polling = False
+        scheduler.enable_unified_cache_external_linker = False
+        scheduler._linker_ingress_pending = None
+        scheduler.enable_hicache_storage = scheduler.enable_lmcache = False
+        scheduler.processed_tokens_counter = 0
+        scheduler.enable_priority_scheduling = True
+        scheduler.schedule_low_priority_values_first = True
+        scheduler.max_queued_requests = 1
+
+        waiting = self._make_req("waiting")
+        waiting.priority = 1
+        move([waiting], scheduler.waiting_queue)
+        cancelled = self._make_req("cancelled")
+        cancelled.priority = 0
+        cancelled.kv.req_pool_idx = 0
+        move([cancelled], scheduler.chunked_reqs)
+
+        scheduler.abort_request(AbortReq(rid=cancelled.rid))
+        with patch(
+            "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache",
+            side_effect=lambda req, *_, **__: setattr(req.kv, "req_pool_idx", None),
+        ) as release:
+            scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+            scheduler.process_pending_chunked_abort()
+
+        self.assertEqual(list(scheduler.waiting_queue), [waiting])
+        self.assertIsNone(cancelled.owner_list)
+        self.assertIsInstance(cancelled.finished_reason, FINISH_ABORT)
+        scheduler.send_abort_output.assert_called_once()
+        self.assertEqual(
+            scheduler.send_abort_output.call_args.args[0].rid, cancelled.rid
+        )
+        release.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

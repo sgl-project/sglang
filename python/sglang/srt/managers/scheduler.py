@@ -597,6 +597,7 @@ class Scheduler(
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
     _last_stall_publish_ts: float = float("-inf")
+    _pending_chunked_abort_req: Optional[Req] = None
     # The reason the abort recorded in `_pending_chunked_abort_req` came with, if any.
     _pending_chunked_abort_reason: Optional[FINISH_ABORT] = None
     kv_checksum_computer: Optional[KvChecksumComputer] = None
@@ -5083,10 +5084,11 @@ class Scheduler(
 
         ``abort_request`` only records the target in ``_pending_chunked_abort_req``
         (tearing it down mid-iteration is unsafe). Clearing ``chunked_req`` here at
-        the top of the scheduling step stops the next chunk from launching; the
-        chunk already launched is drained when its result is resolved. Under overlap
-        the result lands a step later; its batch still names the request as its
-        ``chunked_req``, so the batch-result processors skip the aborted chunk:
+        the top of the scheduling step, or before a retract pause collects requests,
+        stops the next chunk from launching; the chunk already launched is drained
+        when its result is resolved. Under overlap the result lands a step later;
+        its batch still names the request as its ``chunked_req``, so the batch-result
+        processors skip the aborted chunk:
         ``process_batch_result_disagg_prefill`` via its ``is_aborted`` drop, and
         ``process_batch_result_prefill`` as a row no longer in the batch (the
         aborted req left the chunked slot, so it commits and streams nothing, and
@@ -7879,6 +7881,14 @@ class Scheduler(
         holds one `(running_batch, last_batch)` pair per PP micro-batch, none in
         flight. PD prefill keeps the chunked request and a prefill already handed
         to transfer."""
+        if self.decode_offload_manager is not None:
+            # Pending offload copies may still read the device KV that abort or
+            # retraction frees, and the paused decode loop never drains them.
+            self.decode_offload_manager.drain_before_retraction()
+        # An abort may be pending from the same intake as this pause. Settle it
+        # now that no forward is in flight, before retraction can requeue the
+        # cancelled chunk as a live waiter.
+        self.process_pending_chunked_abort()
         retract_reqs = []
         for running_batch, last_batch in batches:
             retract_reqs += [r for r in running_batch.reqs if not r.finished()]
@@ -7928,10 +7938,6 @@ class Scheduler(
         # The chunked, a staged or a dLLM request may also sit in a batch.
         retract_reqs = list(dict.fromkeys(retract_reqs))
 
-        if self.decode_offload_manager is not None:
-            # Pending offload copies may still read the device KV that retraction frees,
-            # and the paused decode loop never drains them.
-            self.decode_offload_manager.drain_before_retraction()
         reqs_to_abort = []
         if retract_reqs:
             reqs_to_abort = retract_all(
