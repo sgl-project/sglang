@@ -316,8 +316,9 @@ class TestPrefillAdder(CustomTestCase):
                 max_mm_patch_tokens_per_request=None,
                 max_prefill_mm_patch_tokens=1024,
             )
-            with self.subTest(encoder_only=encoder_only), self.assertRaisesRegex(
-                ValueError, "colocated vision encoder"
+            with (
+                self.subTest(encoder_only=encoder_only),
+                self.assertRaisesRegex(ValueError, "colocated vision encoder"),
             ):
                 handle_multimodal(args)
 
