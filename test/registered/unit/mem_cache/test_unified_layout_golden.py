@@ -28,6 +28,7 @@ from sglang.srt.mem_cache.kv.decl import (
     MLARowFormat,
     StateGeometry,
     WindowLayers,
+    WindowLifetime,
     kv_layer_decls,
     target_lifetimes,
     with_state_ple,
@@ -37,15 +38,14 @@ from sglang.srt.mem_cache.layout.fused_draft import (
     LAYER_FULL,
     LAYER_STATE,
     LAYER_WINDOW,
-    DenseDraftRegion,
     DraftKVGeometry,
     DraftKVProfile,
     DraftLayerSet,
     DraftMLAGeometry,
     DraftStateGeometry,
-    DraftStateRegion,
     FusedDraftPlacement,
     PlacementContext,
+    describe_draft_parts,
     place_fused_draft,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -63,27 +63,23 @@ from sglang.test.unified_allocator_fixtures import (
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 
-_DENSE_DRAFT = DenseDraftRegion(
-    lane_num=1, head_num=1, head_dim=8, store_dtype=torch.float16
+_DENSE_DRAFT = MHAGeometry(
+    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.float16
 )
-_STATE_DRAFT = DraftStateRegion(
-    lane_num=1,
-    state=DraftStateGeometry(
-        conv_state_shapes=((3, 8),),
-        conv_dtype=torch.bfloat16,
-        temporal_state_shape=(1, 4, 8),
-        temporal_dtype=torch.float32,
-    ),
+_STATE_DRAFT = StateGeometry(
+    conv_state_shapes=((3, 8),),
+    conv_dtype=torch.bfloat16,
+    temporal_state_shape=(1, 4, 8),
+    temporal_dtype=torch.float32,
 )
 
 
 def _draft(*hosts: str) -> FusedDraftPlacement:
-    regions = {h: _STATE_DRAFT if h == "mamba" else _DENSE_DRAFT for h in hosts}
+    geometries = {h: _STATE_DRAFT if h == "mamba" else _DENSE_DRAFT for h in hosts}
     return FusedDraftPlacement.from_counts(
         counts={h: [1] for h in hosts},
-        regions=regions,
+        geometries=geometries,
         # The target's window sub-pool hosts as a window.
-        hosted={h: "window" for h in hosts if h.startswith("window_")},
     )
 
 
@@ -200,6 +196,53 @@ _CONFIGS = {
     "tri_p16_slice_axis": _tri(
         page_size=16,
         conv_slice_axis=1,
+        full_tokens=64 * 16,
+        swa_tokens=64 * 16,
+    ),
+    # Speculative verify scratch in the request entries beside each state
+    # sub-pool: per-step SSM states laid out as the committed ones, on the
+    # 4096-byte address granule, plus per-step conv windows and the accept
+    # count. GDN-like: one conv window, fp32 [HV, V, K] states.
+    "gdn_spec_p16": _mamba(
+        page_size=16,
+        conv_shapes=((3, 48),),
+        temporal_shape=(2, 8, 8),
+        speculative_num_draft_tokens=3,
+        full_tokens=64 * 16,
+    ),
+    # KDA-like: q, k and v conv windows, bf16 states.
+    "kda_spec_p16": _mamba(
+        page_size=16,
+        conv_shapes=((3, 16), (3, 16), (3, 16)),
+        temporal_shape=(2, 8, 8),
+        temporal_dtype=torch.bfloat16,
+        speculative_num_draft_tokens=4,
+        full_tokens=64 * 16,
+    ),
+    # Mamba2-like: one conv window, fp32 [heads, head_dim, state] states.
+    "mamba2_spec_p16": _mamba(
+        page_size=16,
+        conv_shapes=((3, 24),),
+        temporal_shape=(2, 4, 8),
+        speculative_num_draft_tokens=2,
+        full_tokens=64 * 16,
+    ),
+    # One state layer with a 96 B SSM step: the granule alone would give an
+    # 8192 B entry; a whole number of steps too takes lcm(4096, 96) = 12288.
+    "pitch_spec_p16": UnifiedGeometry(
+        chain="mamba",
+        full_layer_ids=(0, 1),
+        state_layer_ids=(2,),
+        page_size=16,
+        temporal_shape=(1, 3, 8),
+        speculative_num_draft_tokens=3,
+        full_tokens=64 * 16,
+    ),
+    # A fused draft state band over a state pool that keeps verify scratch.
+    "tri_spec_p16_draft_state": _tri(
+        page_size=16,
+        fused_draft=_draft("mamba"),
+        speculative_num_draft_tokens=3,
         full_tokens=64 * 16,
         swa_tokens=64 * 16,
     ),
@@ -437,6 +480,17 @@ def _kv(heads, dim, v=None):
     )
 
 
+def _full_window_draft(full_geometry, window_geometry, *, window_len):
+    return _Draft(
+        num_layers=2,
+        full=(0,),
+        full_geometry=full_geometry,
+        window=(1,),
+        window_geometry=window_geometry,
+        window_len=window_len,
+    )
+
+
 _LATENT = DraftMLAGeometry(kv_lora_rank=16, qk_rope_head_dim=8)
 _DRAFT_STATE = DraftStateGeometry(
     conv_state_shapes=((3, 16), (3, 16), (3, 16)),
@@ -566,60 +620,25 @@ _FUSED = {
     # Window layers: one sharing the target's window, ones in bands of their own.
     "matched_window": (
         _SWA,
-        _Draft(
-            num_layers=2,
-            full=(0,),
-            full_geometry=_kv(2, 8),
-            window=(1,),
-            window_geometry=_kv(1, 8),
-            window_len=32,
-        ),
+        _full_window_draft(_kv(2, 8), _kv(1, 8), window_len=32),
     ),
     "unmatched_window_mha": (
         _TRI,
-        _Draft(
-            num_layers=2,
-            full=(0,),
-            full_geometry=_kv(1, 8),
-            window=(1,),
-            window_geometry=_kv(2, 8),
-            window_len=64,
-        ),
+        _full_window_draft(_kv(1, 8), _kv(2, 8), window_len=64),
     ),
     "unmatched_window_mla": (
         _MLA_KDA,
-        _Draft(
-            num_layers=2,
-            full=(0,),
-            full_geometry=_LATENT,
-            window=(1,),
-            window_geometry=_LATENT,
-            window_len=128,
-        ),
+        _full_window_draft(_LATENT, _LATENT, window_len=128),
     ),
     # Several target window sub-pools: a draft window equal to the longer one
     # shares that sub-pool; one equal to neither gets a band of its own.
     "two_windows_draft_in_longer": (
         _TWO_WINDOWS,
-        _Draft(
-            num_layers=2,
-            full=(0,),
-            full_geometry=_kv(2, 8),
-            window=(1,),
-            window_geometry=_kv(1, 8),
-            window_len=128,
-        ),
+        _full_window_draft(_kv(2, 8), _kv(1, 8), window_len=128),
     ),
     "two_windows_draft_unmatched": (
         _TWO_WINDOWS,
-        _Draft(
-            num_layers=2,
-            full=(0,),
-            full_geometry=_kv(2, 8),
-            window=(1,),
-            window_geometry=_kv(1, 8),
-            window_len=64,
-        ),
+        _full_window_draft(_kv(2, 8), _kv(1, 8), window_len=64),
     ),
     # A draft whose every layer attends through the target's window: it
     # rides in the window sub-pool alone, the full sub-pool carries nothing.
@@ -644,14 +663,7 @@ _FUSED = {
     # Full and window draft layers over a short-conv state trunk.
     "full_and_window_over_sconv": (
         _SCONV,
-        _Draft(
-            num_layers=2,
-            full=(0,),
-            full_geometry=_kv(2, 16),
-            window=(1,),
-            window_geometry=_kv(1, 16),
-            window_len=127,
-        ),
+        _full_window_draft(_kv(2, 16), _kv(1, 16), window_len=127),
     ),
 }
 
@@ -771,10 +783,11 @@ class TestUnifiedLayoutGolden(CustomTestCase):
                 continue
             with self.subTest(case=name):
                 placement = _place(target, draft)
-                for band_name, band in placement.new_bands.items():
-                    self.assertEqual(band.kind, LAYER_WINDOW, band_name)
+                for band_name in placement.own_bands(target_lifetimes(target.decls())):
+                    lifetime = placement.parts[band_name].lifetime
+                    self.assertIsInstance(lifetime, WindowLifetime, band_name)
                     self.assertTrue(band_name.startswith("window_"), band_name)
-                    self.assertNotIn(band.window, target.windows())
+                    self.assertNotIn(lifetime.window, target.windows())
 
     def test_draft_ids_follow_the_sub_pool_storing_them(self):
         """A fused draft runner writes each sub-pool's rows at the physical
@@ -832,6 +845,69 @@ class TestUnifiedLayoutGolden(CustomTestCase):
         check_physical_id_bound(sub_pool="full", n_rows=2**31 - 1)
         with self.assertRaises(AssertionError):
             check_physical_id_bound(sub_pool="full", n_rows=2**31)
+
+
+class TestFusedDraftParts(CustomTestCase):
+    """What readers take from a placement's declared parts."""
+
+    def setUp(self):
+        setup_allocator_context()
+
+    def test_a_draft_only_window_never_becomes_the_primary_window(self):
+        """A band holding only draft layers is not a window the target
+        declares: the target's longest window stays primary even when the
+        draft's is longer, and the draft's band is primary only when the
+        target declares no window."""
+        expected = {
+            # case: (draft-only sub-pools, primary window)
+            "unmatched_window_mha": (["window_64"], "window_32"),
+            "two_windows_draft_unmatched": (["window_64"], "window_128"),
+            "unmatched_window_mla": (["window_128"], "window_128"),
+            "matched_window": ([], "window_32"),
+        }
+        for name, (draft_only, primary) in expected.items():
+            with self.subTest(case=name):
+                bundle, _, _ = build_fused_case(name)
+                plan = bundle.token_to_kv_pool_allocator.plan
+                self.assertEqual(sorted(plan.draft_only_names()), draft_only)
+                self.assertEqual(plan.primary_window().name, primary)
+
+    def test_boot_log_describes_each_part(self):
+        expected = {
+            ("mha_in_mla", "full"): (
+                "fused draft region in 'full': 1 lane(s) x 2 kv head(s) x 8/8 "
+                "k/v head_dim @ torch.bfloat16 = 64 B/token; runner lanes [(0,)]"
+            ),
+            ("fp8_draft_in_bf16", "full"): (
+                "fused draft region in 'full': 1 lane(s) x 2 kv head(s) x 8/8 "
+                "k/v head_dim @ torch.float8_e4m3fn (stored as torch.uint8) "
+                "= 32 B/token; runner lanes [(0,)]"
+            ),
+            ("replicas4_mha_host", "full"): (
+                "fused draft region in 'full': 1 lane(s) x 2 kv head(s) x 8/8 "
+                "k/v head_dim @ torch.bfloat16 x 4 token replicas = 64 B/token; "
+                "runner lanes [(0,)]"
+            ),
+            ("mla_in_mla", "full"): (
+                "fused draft latent region in 'full': 1 lanes of 16+8 elements "
+                "@ torch.bfloat16; 48 B/token; runner lanes [(0,)]"
+            ),
+            ("state_per_depth", "mamba"): (
+                "fused draft state in 'mamba': 2 lane(s) x 3 conv stream(s) @ "
+                "torch.bfloat16 + temporal (2, 8, 8) @ torch.float32 = 1600 "
+                "B/slot; runner lanes [(0,), (1,)]"
+            ),
+        }
+        for (name, host), line in expected.items():
+            with self.subTest(case=name, host=host):
+                placement = _place(*_FUSED[name])
+                lanes = [
+                    tuple(placement.lanes_for(r, host))
+                    for r in range(len(placement.runners))
+                ]
+                self.assertEqual(
+                    describe_draft_parts(host, placement.parts[host], lanes), line
+                )
 
 
 if __name__ == "__main__":

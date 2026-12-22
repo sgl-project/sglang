@@ -506,6 +506,10 @@ def _inputs(tokens, start, case, seed):
         bias[start + 5] += (
             100.0  # every token routes to the same local expert (bitmask bit T - 1 set)
         )
+    if case == "all_local":
+        bias[start : start + LOCAL] += (
+            100.0  # all T x 8 routes local: the most mask ORs
+        )
     x = torch.randn(tokens, HIDDEN, device="cuda", generator=g).bfloat16()
     if case == "zero_rows":
         # amax 0, AITER's e8m0 rule on empty blocks: whole rows, and one 32-block inside the other rows
@@ -555,6 +559,42 @@ def test_fused_front_matches_aiter_chain(tokens, start, fp8, case):
             s.view(torch.uint8).flatten()[idx], r_s.view(torch.uint8).flatten()[idx]
         )
         assert (moe_buf == 0).all()
+
+
+@_needs_gfx950_front
+@pytest.mark.parametrize("case", ["one_expert", "all_local"])
+@pytest.mark.parametrize("tokens", [2, 16])
+def test_fused_front_graph_replays_keep_the_sorted_layout(tokens, case):
+    """Serving replays the front in a CUDA graph on one state, which the front's last program resets after each
+    launch: 1,000 back-to-back replays all write AITER's sorted layout bitwise."""
+    pytest.importorskip("aiter")
+    from sglang.kernels.ops.moe.inkling2_aiter_front import FrontState, fused_front
+
+    one = torch.ones((), device="cuda")
+    state = FrontState(torch.device("cuda"), LOCAL)
+    partials, bias, x = _inputs(tokens, 0, case, seed=tokens)
+    _, _, r_si, r_sw, r_se, r_nv = _aiter_chain(partials, bias, one, x, 0, False)[:6]
+    n0 = int(r_nv[0])
+    ref = torch.cat(
+        [r_si[:n0], r_sw[:n0].view(torch.int32), r_se[: n0 // BLOCK_M], r_nv]
+    )
+
+    def layout():
+        out = fused_front(
+            state=state, partials=partials, bias=bias, global_scale=one, route_scale=ROUTE_SCALE, x=x, start=0,
+            num_experts=EXPERTS,
+        )  # fmt: skip
+        si, sw, se, nv = out[2:6]
+        return torch.cat([si[:n0], sw[:n0].view(torch.int32), se[: n0 // BLOCK_M], nv])
+
+    assert torch.equal(layout(), ref)
+    mismatches = torch.zeros((), dtype=torch.int64, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        mismatches += (layout() != ref).sum()
+    for _ in range(1000):
+        graph.replay()
+    assert int(mismatches) == 0
 
 
 if __name__ == "__main__":

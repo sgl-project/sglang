@@ -385,6 +385,7 @@ class Inkling2Experts(nn.Module):
             hidden=hidden,
             intermediate=intermediate,
             moe_tp_size=self.tp_size,
+            ep_size=self.ep_size,
             num_local=num_local,
         )
 

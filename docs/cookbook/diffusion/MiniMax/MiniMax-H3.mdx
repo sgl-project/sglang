@@ -4,13 +4,15 @@ description: Run native MiniMax-H3 video-and-audio generation with SGLang Diffus
 metatags:
     description: "Serve MiniMax-H3 with SGLang Diffusion for text-to-video-and-audio, first/last-frame conditioning, video-to-video, and multimodal reference conditioning."
 modalities: [video, audio]
+use_cases: [video-generation]
+capabilities: [t2v, i2v]
+highlights: ["T2VA / FL2VA / Ref2VA", "multimodal references", "4–15 seconds", "768p"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality#audio">Audio</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><span>T2VA / FL2VA / Ref2VA</span><span>multimodal references</span><span>4–15 seconds</span><span>768p</span></div>
+
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config } from "/src/snippets/configs/MiniMaxAI/minimax-h3.jsx";
-
-<DiffusionModelTags tags={["video + audio", "T2VA / FL2VA / Ref2VA", "multimodal references", "4–15 seconds", "768p"]} />
 
 ## 1. Quick start
 
@@ -752,6 +754,9 @@ resized before encoding:
   upscaling smaller references. Use this with the
   [ModelTC Ref2VA Turbo LoRA](https://github.com/ModelTC/Minimax-H3-Turbo#note-on-reference-image-resizing),
   whose training uses this policy.
+- `canvas` scales the short edge to the target canvas short edge, including
+  upscaling. This is the default for
+  [VDN-H3 Ref2VA-like](#7-vdn-h3-hybrid-attention-8-step-distill) requests.
 
 All modes scale without cropping, then round each dimension to the nearest
 multiple of 32. This rounding can slightly change the aspect ratio. The option
@@ -1220,8 +1225,8 @@ Delta Attention, for long-range context.
 applies it to MiniMax-H3: the released `stage-dmd-step-250` checkpoint adds a
 4.3 GB linear branch and OpenVDN's own 8-step DMD2 LoRA on the unchanged H3
 backbone. It is the FL2VA partition, so it serves `t2va` and `fl2va` (first,
-last, or both keyframes); `ref2va` is rejected. The weights inherit the
-MiniMax-H3 Community License.
+last, or both keyframes), plus Ref2VA-like `ref2va` with image references
+(see below). The weights inherit the MiniMax-H3 Community License.
 
 Pass the repository directly to `--model-path`. On first launch a registered
 overlay prefuses both adapters into the transformer weights (a 62 GB write)
@@ -1253,6 +1258,23 @@ and `conditions: []`, or `task: "fl2va"` with the
 345-frame paper workload). The default `num_inference_steps: 8` is the only
 accepted value: nine sigma grid points, eight DiT forwards. Each keyframe adds
 about 2,000 dense rows, so an `fl2va` forward costs a little more than `t2va`.
+
+**Ref2VA-like.** OpenVDN documents a
+[Ref2VA-like mode](https://github.com/OpenVDN/vdn-minimax-h3#supporting-ref2va-like-task):
+the FL2VA weights read ordered image references zero-shot when they are
+packed as Ref2VA condition blocks. Send `task: "ref2va"` with one or more
+`{"type": "image", "role": "reference"}` conditions and name them in the
+prompt as `<Picture 1>`, `<Picture 2>`, and so on, as in the
+[multimodal Ref2VA request](#4-generate-video-and-audio). The same server
+serves it; no extra weights or flags are needed. Reference rows stay dense
+in the window softmax and outside the linear branch, and each one is
+encoded at the canvas short edge (`reference_resize_mode: "canvas"`, the
+VDN-H3 default, 768 px on a 768p canvas), as in OpenVDN's recipe. Audio and
+video references and keyframes in a `ref2va` request are rejected: they
+need the trained Ref2VA transformer of `MiniMaxAI/MiniMax-H3
+--model-variant ref2va`. Because no Ref2VA weights were trained, quality
+follows the FL2VA checkpoint's zero-shot ability rather than the Ref2VA
+release.
 
 `hybrid_window_attn_h3` is required: a dense backend would silently skip the
 linear branch and the gates and produce the wrong model. On Blackwell
@@ -2502,7 +2524,7 @@ For a measured lower-count AMD deployment, set both `--num-gpus` and
 BF16 SDPA at cosine similarity `0.9999991655` on MI355X and `0.9999991059` on
 MI300X.
 
-## 10. Run in ComfyUI
+## 12. Run in ComfyUI
 
 import { ComfyUISupport } from '/src/snippets/diffusion/comfyui-support.jsx';
 

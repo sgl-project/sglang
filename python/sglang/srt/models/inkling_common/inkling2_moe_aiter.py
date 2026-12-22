@@ -36,6 +36,9 @@ from sglang.srt.utils.device import is_gfx95_supported, is_hip
 # e2m1 code -> value (bit 3 is the sign)
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
+# The measured expert layout: Inkling-2-Small at EP8 (48 local experts). Other EP sizes keep SGLang's own kernels.
+_MEASURED_EP_SIZE = 8
+
 
 # The keywords each AITER entry point is called with; a pin whose entry point lacks one keeps the layer off that call.
 _FUSED_MOE_KEYWORDS = (
@@ -112,19 +115,27 @@ def _front_available() -> bool:
 
 
 def applies(
-    fmt: str | None, hidden: int, intermediate: int, moe_tp_size: int, num_local: int
+    fmt: str | None,
+    hidden: int,
+    intermediate: int,
+    moe_tp_size: int,
+    ep_size: int,
+    num_local: int,
 ) -> bool:
     """fmt "nvfp4" / "mxfp8" experts on gfx950 with AITER, pure EP (expert_mask covers whole experts), 256-aligned
     widths; not under deterministic inference, since AITER's stage 2 accumulates atomically. Only the measured
-    layout: at most MAX_LOCAL_EXPERTS local experts (Inkling-2-Small at EP8) with the fused front's AITER."""
+    layout, EP8 with at most MAX_LOCAL_EXPERTS local experts (Inkling-2-Small: 48), with the fused front's AITER;
+    SGLANG_OPT_USE_INKLING2_AITER_MOE=0 keeps every layout on SGLang's own kernels."""
     from sglang.kernels.ops.moe.inkling2_aiter_front import MAX_LOCAL_EXPERTS
 
     return (
         fmt in ("nvfp4", "mxfp8")
+        and ep_size == _MEASURED_EP_SIZE
         and num_local <= MAX_LOCAL_EXPERTS
         and is_hip()
         and is_gfx95_supported()
         and envs.SGLANG_USE_AITER.get()
+        and envs.SGLANG_OPT_USE_INKLING2_AITER_MOE.get()
         and moe_tp_size == 1
         and hidden % 256 == 0
         and intermediate % 256 == 0
@@ -340,7 +351,7 @@ def decode_configs(state, gate_cap, up_cap):
         get_padded_M,
     )
 
-    from sglang.kernels.ops.moe.inkling2_aiter_front import MAX_TOKENS
+    from sglang.kernels.ops.moe.inkling2_aiter_front import BLOCK_M, MAX_TOKENS
 
     num, model_dim, inter_dim = get_inter_dim(state.w13.shape, state.w2.shape)
     beta, linear_beta, _ = _normalize_mxfp4_activation_params(
@@ -349,9 +360,10 @@ def decode_configs(state, gate_cap, up_cap):
     keywords = dict(
         is_ep=True, has_stage1_bias=False, has_stage2_bias=False, situ_beta=beta, situ_linear_beta=linear_beta,
         swiglu_limit=None, opus_weights_shuffled=True, gate_up_interleave=None, config_file=None,
-        input_dtype=torch.bfloat16, _has_input_activation_scales=False,
+        input_dtype=torch.bfloat16, _has_input_activation_scales=False, block_size_M=BLOCK_M,
     )  # fmt: skip
-    # AITER pins differ in the resolver's keywords; fused_moe_2stages passes only those its resolver takes.
+    # AITER pins differ in the resolver's keywords; fused_moe_2stages passes only those its resolver takes (the
+    # forward's block_size_M too, where the resolver takes it and discards rows of another block_m).
     accepted = inspect.signature(get_2stage_cfgs).parameters
     keywords = {key: value for key, value in keywords.items() if key in accepted}
     buckets = sorted({get_padded_M(tokens) for tokens in range(1, MAX_TOKENS + 1)})
