@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 import torch
 from torch.profiler import profiler as torch_profiler
 
-from sglang.multimodal_gen.runtime.utils import profiler as profiler_module
+from sglang.multimodal_gen.runtime.observability import profiler as profiler_module
 from sglang.srt.observability import profile_analysis_npu
 
 # The public torch.profiler aliases may already be replaced by torch_npu.
