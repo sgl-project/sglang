@@ -1173,6 +1173,86 @@ class TestMXFP8Method(CustomTestCase):
             moe_mod.ascend_dispatch.get_dispatch_dtype(layer).value, "bf16"
         )
 
+    def test_process_weights_deepep_arch35_sets_dispatcher_quant_config(self):
+        with _PatchRuntime():
+            method = NPUMXFP8MoEMethod("w13")
+        layer = _Layer(
+            w13_weight=torch.nn.Parameter(
+                torch.zeros(2, 4, 8, dtype=torch.float8_e4m3fn), requires_grad=False
+            ),
+            w13_weight_scale=torch.nn.Parameter(
+                torch.zeros(2, 4, 4, dtype=torch.uint8), requires_grad=False
+            ),
+            dispatcher=SimpleNamespace(set_quant_config=MagicMock()),
+        )
+        with (
+            _PatchRuntime(),
+            patch(
+                "sglang.srt.layers.moe.get_moe_a2a_backend",
+                return_value=SimpleNamespace(is_deepep=lambda: True),
+            ),
+            patch.object(moe_mod, "is_npu_arch35", MagicMock(return_value=True)),
+        ):
+            method.process_weights_after_loading(layer, "w13")
+        layer.dispatcher.set_quant_config.assert_called_once_with(
+            dict(NPUMXFP8MoEMethod.DISPATCHER_QUANT_CONFIG)
+        )
+        self.assertEqual(
+            layer.dispatcher.set_quant_config.call_args.args[0][
+                "low_latency_dispatcher_output_dtype"
+            ],
+            "mxfp8",
+        )
+
+    def test_process_weights_deepep_without_dispatcher_does_not_raise(self):
+        # The shared _Layer stand-in carries no dispatcher attribute; the
+        # DeepEP path must skip set_quant_config instead of raising.
+        with _PatchRuntime():
+            method = NPUMXFP8MoEMethod("w13")
+        layer = _Layer(
+            w13_weight=torch.nn.Parameter(
+                torch.zeros(2, 4, 8, dtype=torch.float8_e4m3fn), requires_grad=False
+            ),
+            w13_weight_scale=torch.nn.Parameter(
+                torch.zeros(2, 4, 4, dtype=torch.uint8), requires_grad=False
+            ),
+        )
+        with (
+            _PatchRuntime(),
+            patch(
+                "sglang.srt.layers.moe.get_moe_a2a_backend",
+                return_value=SimpleNamespace(is_deepep=lambda: True),
+            ),
+            patch.object(moe_mod, "is_npu_arch35", MagicMock(return_value=True)),
+        ):
+            method.process_weights_after_loading(layer, "w13")
+        self.assertEqual(
+            moe_mod.ascend_dispatch.get_dispatch_dtype(layer).value, "bf16"
+        )
+
+    def test_process_weights_deepep_non_arch35_skips_dispatcher_config(self):
+        with _PatchRuntime():
+            method = NPUMXFP8MoEMethod("w13")
+        layer = _Layer(
+            w13_weight=torch.nn.Parameter(
+                torch.zeros(2, 4, 8, dtype=torch.float8_e4m3fn), requires_grad=False
+            ),
+            w13_weight_scale=torch.nn.Parameter(
+                torch.zeros(2, 4, 4, dtype=torch.uint8), requires_grad=False
+            ),
+            dispatcher=SimpleNamespace(set_quant_config=MagicMock()),
+        )
+        with (
+            _PatchRuntime(),
+            patch(
+                "sglang.srt.layers.moe.get_moe_a2a_backend",
+                return_value=SimpleNamespace(is_deepep=lambda: True),
+            ),
+            patch.object(moe_mod, "is_npu_arch35", MagicMock(return_value=False)),
+        ):
+            method.process_weights_after_loading(layer, "w13")
+        layer.dispatcher.set_quant_config.assert_not_called()
+
     def test_apply_fused_quantizes_when_scale_missing(self):
         with _PatchRuntime():
             method = NPUMXFP8MoEMethod("w13")
@@ -1269,6 +1349,26 @@ class TestMXFP8Method(CustomTestCase):
                 torch.zeros(2, 64),
                 torch.zeros(2),
                 torch.zeros(2, 1, 2),
+                0,
+            )
+        method.hidden_states_quantizer.assert_not_called()
+        self.assertEqual(
+            method.matmul.forward.call_args.kwargs["x_scale"].shape,
+            (2, 1, 2),
+        )
+
+    def test_apply_fused_reshapes_flat_supplied_scale(self):
+        # DeepEP low-latency dispatch hands over flat [M, K/32] e8m0 scales;
+        # gmm1 must pair-split them to [M, K/64, 2].
+        with _PatchRuntime():
+            method = NPUMXFP8MoEMethod("w13")
+        quant_info = _quant_info(w13_weight_scale="s")
+        with _PatchRuntime():
+            method.apply_fused_gmm1_swiglu(
+                quant_info,
+                torch.zeros(2, 64),
+                torch.zeros(2),
+                torch.zeros(2, 2),
                 0,
             )
         method.hidden_states_quantizer.assert_not_called()
