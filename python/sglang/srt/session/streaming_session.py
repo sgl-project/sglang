@@ -98,13 +98,13 @@ class StreamingSession:
         gets None; the slot stays for the next request."""
         if not _is_streaming(req):
             return None
-        slot = self.slots.get(req.session.session_id)
-        if slot is None or not slot.kv.holds_kv:
-            return None
         if req.to_finish is not None:
             req.release_mm_inputs_on_abort()
-            req.session.abort_req()
+            req.session.abort_req(req)
             req.session = None
+            return None
+        slot = self.slots.get(req.session.session_id)
+        if slot is None or not slot.kv.holds_kv:
             return None
         return slot
 
@@ -148,8 +148,14 @@ class StreamingSession:
         # already applied). min handles retract retry where committed_len
         # can exceed len(token_ids) by 1.
         prefix_len = min(slot.kv.kv_committed_len, len(params.key))
+        if req.eviction_request is not None and prefix_len != slot.kv.kv_committed_len:
+            raise RuntimeError(
+                "Attention eviction cannot rewind consumed recurrent history."
+            )
 
-        resumes_from_checkpoint = self._resumes_from_checkpoint(slot.kv)
+        resumes_from_checkpoint = (
+            req.eviction_request is None and self._resumes_from_checkpoint(slot.kv)
+        )
         if resumes_from_checkpoint and slot.kv.mamba_last_track_seqlen != prefix_len:
             # No checkpoint where the record ends: match the tree like a
             # first turn.
@@ -220,27 +226,51 @@ class StreamingSession:
             del self.slots[req.session.session_id]
             req.lock, slot.lock = slot.lock, None
             req.release_mm_inputs_on_abort()
-            req.session.abort_req()
+            req.session.abort_req(req)
             return False
 
         finished_len = (
             req.finished_len if req.finished_len is not None else len(req.output_ids)
         )
         target = len(req.origin_input_ids) + finished_len
+        if req.eviction_request is not None:
+            if req.kv.kv_committed_len > target:
+                raise RuntimeError(
+                    "Recurrent state consumed tokens beyond the completed request."
+                )
+            req.eviction_request.validate_input(
+                req.origin_input_ids, req.multimodal_inputs
+            )
         kv_end = None
         if trims_inflight_sampled_tail(self.cache):
             # As release_kv_cache: the next turn prefills the stop token.
             kv_end = drop_inflight_sampled_tail(req, req.kv.kv_committed_len)
         self._trim_overshoot(req, finished_len, kv_end=kv_end)
-        if self._resumes_from_checkpoint(req.kv):
+        if req.eviction_request is None and self._resumes_from_checkpoint(req.kv):
             self._end_at_checkpoint(req)
 
-        req.detach_kv()
-        req.swa_branching_seqlen = None
         slot.publishes_prompt = False
         # Use the finished length, not the req clock (it lags an in-flight verify
         # by ~1 under overlap); clamp so committed <= allocated.
-        slot.kv.commit_finished(target)
+        # Under DFLASH verify, the final bonus token was sampled without being
+        # forwarded into KV or recurrent state, so commit target - 1.
+        commit_target = target - int(
+            req.eviction_request is not None and req.spec_verify_ct > 0
+        )
+        slot.kv.commit_finished(commit_target)
+        if req.eviction_request is not None:
+            retained_len, did_evict = req.session.eviction_state.finish(
+                req.eviction_request,
+                input_ids=req.origin_input_ids,
+                output_ids=req.output_ids,
+                consumed_len=slot.kv.kv_committed_len,
+            )
+            self._free_tail(slot.kv, retained_len)
+            if did_evict:
+                self._trim_evicted_media(req, retained_len)
+
+        req.detach_kv()
+        req.swa_branching_seqlen = None
         # The slot keeps its row until the next turn, with nothing running.
         self._storage().park_row(slot)
 
@@ -283,8 +313,14 @@ class StreamingSession:
         session_id = req.session.session_id
         assert session_id not in self.slots, f"{session_id=} already has a slot"
         slot = SessionSlot(
-            kv=req.kv, publishes_prompt=True, tree_namespace=_tree_namespace(req)
+            kv=req.kv,
+            publishes_prompt=(req.eviction_request is None),
+            tree_namespace=_tree_namespace(req),
         )
+        if req.eviction_request is not None and req.kv.cache_protected_len != 0:
+            raise RuntimeError(
+                "An attention-eviction session must own its entire KV prefix."
+            )
         self._lock_to_slot(req, slot)
         self.slots[session_id] = slot
 
@@ -336,6 +372,29 @@ class StreamingSession:
             slot.kv.mamba_ping_pong_empty = None
 
     # -- Internal helpers (streaming body bits) --
+
+    @staticmethod
+    def _trim_evicted_media(req: Req, retained_len: int) -> None:
+        """Drop media payloads whose entire token span was evicted."""
+        mm = req.multimodal_inputs
+        if mm is None:
+            return
+        kept = []
+        for item in mm.mm_items:
+            if item.offsets and all(end < retained_len for _, end in item.offsets):
+                kept.append(item)
+            else:
+                item.release_transport_proxies()
+                item.feature = None
+        mm.mm_items = kept
+        mm.mrope_positions = None
+        mm.mrope_position_delta = None
+        mm.mrope_position_delta_repeated_cache = None
+        mm.mrope_position_delta_device_cache = None
+        if not kept:
+            req.multimodal_inputs = None
+        # recompute token counts from retained media on the next turn
+        req.mm_token_counts_ready = False
 
     def _storage(self):
         return kv_storage_of(

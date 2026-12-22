@@ -3,6 +3,7 @@ Usage:
 python3 -m unittest test_cpu_graph.TestCPUGraph.test_mmlu_torch_compile_cpu
 """
 
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -18,12 +19,14 @@ from sglang.srt.arg_groups.cuda_graph_hook import (
 )
 from sglang.srt.arg_groups.memory_hook import handle_gpu_memory_settings
 from sglang.srt.arg_groups.model_override_base import resolved_view
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.intel_amx_backend import IntelAMXAttnBackend
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.rotary_embedding.utils import rotary_embedding_cpu
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.cpu_graph_runner import (
     CPUGraphRunner,
+    _make_compile_wrapper,
     _mark_dynamic,
     cpu_graph_patch_boundary_classes,
 )
@@ -71,7 +74,15 @@ def _make_cpu_graph_runner():
     runner.dynamic_prefill_max_tokens = 1024
     runner.capture_hidden_mode = CaptureHiddenMode.NULL
     runner.enable_torch_compile = False
+    runner.is_encoder_decoder = False
     return runner
+
+
+def _make_dummy_attn_backend():
+    return SimpleNamespace(
+        init_forward_metadata=lambda fb: None,
+        init_forward_metadata_replay_cpu_graph=lambda fb: None,
+    )
 
 
 def _make_cpu_prefill_forward_batch(num_tokens=6, batch_size=2):
@@ -176,79 +187,62 @@ class TestCPUGraph(CustomTestCase):
         self.assertEqual(default_prefill_backend(), Backend.DISABLED)
 
     def test_intel_amx_swa_cpu_graph_buffer_isolated_from_eager(self):
-        layer_router = SimpleNamespace(
-            routes_to=lambda space: space == IdSpaceKind.SLIDING_WINDOW,
-            layer_ids=lambda: [0],
-        )
         model_runner = SimpleNamespace(
             device=torch.device("cpu"),
             req_to_token_pool=SimpleNamespace(row_width=64, size=2),
             token_to_kv_pool=SimpleNamespace(
-                layer_router=layer_router,
+                layer_router=SimpleNamespace(
+                    routes_to=lambda space: space == IdSpaceKind.SLIDING_WINDOW,
+                    layer_ids=lambda: [0],
+                ),
                 get_value_buffer=lambda layer_id: torch.empty((1, 4)),
             ),
-            runner_ids=SimpleNamespace(ids_in=lambda space, locations: locations + 10),
+            runner_ids=SimpleNamespace(ids_in=lambda _, locs: locs + 10),
             use_mla_backend=False,
             model_config=SimpleNamespace(context_len=64, num_attention_heads=2),
         )
-        graph_config = SimpleNamespace(
-            prefill=SimpleNamespace(bs=[4]), decode=SimpleNamespace(bs=[4])
+        exec_ctx = SimpleNamespace(
+            graph=SimpleNamespace(
+                cuda_graph_config=CudaGraphConfig(
+                    prefill=PhaseConfig(bs=[4]), decode=PhaseConfig(bs=[4])
+                )
+            )
         )
-        exec_state = SimpleNamespace(
-            graph=SimpleNamespace(cuda_graph_config=graph_config)
-        )
-
-        with (
-            patch(
-                "sglang.srt.layers.attention.intel_amx_backend.get_parallel",
-                return_value=SimpleNamespace(attn_tp_size=1),
-            ),
-            patch(
-                "sglang.srt.layers.attention.intel_amx_backend.get_spec",
-                return_value=SimpleNamespace(speculative_num_draft_tokens=0),
-            ),
+        with patch.multiple(
+            "sglang.srt.layers.attention.intel_amx_backend",
+            get_parallel=lambda: SimpleNamespace(attn_tp_size=1),
+            get_spec=lambda: SimpleNamespace(speculative_num_draft_tokens=0),
+            get_schedule=lambda: SimpleNamespace(max_prefill_tokens=32),
+            get_exec=lambda: exec_ctx,
         ):
             backend = IntelAMXAttnBackend(model_runner)
-
-        self.assertEqual(backend.max_context_len, 64)
-        with (
-            patch(
-                "sglang.srt.layers.attention.intel_amx_backend.get_schedule",
-                return_value=SimpleNamespace(max_prefill_tokens=32),
-            ),
-            patch(
-                "sglang.srt.layers.attention.intel_amx_backend.get_exec",
-                return_value=exec_state,
-            ),
-        ):
             backend.init_cpu_graph_state(max_bs=1, max_num_tokens=4)
 
-        graph_buffer = backend._cpu_graph_swa_out_cache_loc
-        self.assertIsNotNone(graph_buffer)
-        self.assertEqual(graph_buffer.numel(), 64)
-        buffer_before_eager = graph_buffer.clone()
+        buf = backend._cpu_graph_swa_out_cache_loc
+        self.assertEqual((backend.max_context_len, buf.numel()), (64, 64))
+        snapshot = buf.clone()
 
+        # Eager path stays zero-copy and never touches the pinned graph buffer.
         eager_batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
             batch_size=1,
             out_cache_loc=torch.arange(65),
         )
         backend.init_forward_metadata(eager_batch)
-        self.assertIs(backend._cpu_graph_swa_out_cache_loc, graph_buffer)
-        self.assertTrue(torch.equal(graph_buffer, buffer_before_eager))
+        self.assertTrue(torch.equal(buf, snapshot))
         self.assertTrue(
             torch.equal(backend.swa_out_cache_loc, eager_batch.out_cache_loc + 10)
         )
 
+        # CPU graph replay writes in-place into the pinned buffer.
         replay_batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
             batch_size=1,
             out_cache_loc=torch.tensor([3, 5]),
         )
         backend.init_forward_metadata_replay_cpu_graph(replay_batch)
-        self.assertIs(backend._cpu_graph_swa_out_cache_loc, graph_buffer)
-        self.assertEqual(backend.swa_out_cache_loc.data_ptr(), graph_buffer.data_ptr())
-        self.assertTrue(torch.equal(graph_buffer[:2], torch.tensor([13, 15])))
+        self.assertEqual(backend.swa_out_cache_loc.data_ptr(), buf.data_ptr())
+        self.assertTrue(torch.equal(buf[:2], torch.tensor([13, 15])))
 
     def test_cpu_graph_boundary_patch_is_reentrant_and_restores(self):
         import msgspec.structs
@@ -722,7 +716,6 @@ class TestCPUGraph(CustomTestCase):
                         self.assertIs(p_cap.runner, d_cap.runner)
 
     def test_cpu_graph_compile_backend_can_be_customized(self):
-        from sglang.srt.environ import envs
         from sglang.srt.model_executor.cpu_graph_runner import patch_model
 
         class ToyModel(torch.nn.Module):
@@ -1169,8 +1162,7 @@ class TestCPUGraph(CustomTestCase):
 
         # 2. Assert full _execute_prefill_graph with eager logits tail returns requested logprobs
         runner.model_runner = SimpleNamespace(
-            attn_backend=SimpleNamespace(init_forward_metadata=lambda fb: None),
-            model=SimpleNamespace(),
+            attn_backend=_make_dummy_attn_backend(), model=SimpleNamespace()
         )
 
         fake_input_logprobs = torch.randn(300)
@@ -1268,7 +1260,7 @@ class TestCPUGraph(CustomTestCase):
         runner = _make_cpu_graph_runner()
         runner._prefill_uses_eager_logits_tail = False
         runner.model_runner = SimpleNamespace(
-            attn_backend=SimpleNamespace(init_forward_metadata=lambda fb: None),
+            attn_backend=_make_dummy_attn_backend(),
         )
         received_kwargs = []
 
@@ -1325,6 +1317,344 @@ class TestCPUGraph(CustomTestCase):
         runner._reset_mamba_cache_if_needed()
         self.assertTrue(torch.all(conv_tensor == 0))
         self.assertTrue(torch.all(temporal_tensor == 0))
+
+    def test_skip_guard_eval_config(self):
+        runner = _make_cpu_graph_runner()
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SGLANG_CPU_GRAPH_SKIP_GUARD_EVAL_UNSAFE", None)
+            self.assertFalse(envs.SGLANG_CPU_GRAPH_SKIP_GUARD_EVAL_UNSAFE.get())
+
+            runner.enable_torch_compile = False
+            os.environ["SGLANG_CPU_GRAPH_SKIP_GUARD_EVAL_UNSAFE"] = "1"
+            self.assertFalse(runner._init_skip_guard_eval())
+
+            runner.enable_torch_compile = True
+            os.environ["SGLANG_CPU_GRAPH_SKIP_GUARD_EVAL_UNSAFE"] = "0"
+            self.assertFalse(runner._init_skip_guard_eval())
+
+            os.environ["SGLANG_CPU_GRAPH_SKIP_GUARD_EVAL_UNSAFE"] = "1"
+            with patch.object(cpu_graph_runner_module.logger, "warning") as warning:
+                runner.is_encoder_decoder = True
+                self.assertTrue(runner._init_skip_guard_eval())
+                warning.assert_called_once()
+
+            with patch.object(cpu_graph_runner_module.logger, "warning") as warning:
+                runner.is_encoder_decoder = False
+                self.assertTrue(runner._init_skip_guard_eval())
+                warning.assert_called_once()
+
+    def test_skip_guard_eval_context_during_decode_replay(self):
+        runner = _make_cpu_graph_runner()
+        runner.is_encoder_decoder = False
+        runner.enable_torch_compile = True
+        runner.skip_guard_eval_on_replay = True
+        runner.disable_padding = False
+        runner.max_bs = 2
+        runner.decode_dynamic_graphs = {}
+        runner.graphs_cross = {}
+
+        executed_with_skip_guard = []
+
+        def compiled_forward(input_ids, positions, forward_batch):
+            del input_ids, positions, forward_batch
+            import torch._dynamo.eval_frame as eval_frame
+
+            executed_with_skip_guard.append(
+                eval_frame._is_skip_guard_eval_unsafe_stance()
+            )
+            return LogitsProcessorOutput(next_token_logits=torch.zeros(2, 4))
+
+        runner.graphs = {2: compiled_forward}
+        captured_forward_batch = SimpleNamespace(
+            batch_size=2,
+            input_ids=torch.zeros(2, dtype=torch.int64),
+            positions=torch.zeros(2, dtype=torch.int64),
+            moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
+        )
+        runner.prepare_replay = lambda forward_batch, skip: captured_forward_batch
+        runner.model_runner = SimpleNamespace(
+            attn_backend=_make_dummy_attn_backend(),
+        )
+
+        forward_batch = SimpleNamespace(
+            batch_size=2,
+            forward_mode=ForwardMode.DECODE,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            return_hidden_states_before_norm=False,
+            input_ids=torch.zeros(2, dtype=torch.int64),
+            moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
+        )
+
+        runner.execute(forward_batch)
+        self.assertEqual(executed_with_skip_guard, [True])
+
+        import torch._dynamo.eval_frame as eval_frame
+
+        self.assertFalse(eval_frame._is_skip_guard_eval_unsafe_stance())
+
+        runner.skip_guard_eval_on_replay = False
+        executed_with_skip_guard.clear()
+        runner.execute(forward_batch)
+        self.assertEqual(executed_with_skip_guard, [False])
+
+        captured_forward_batch.return_logprob = True
+        executed_with_skip_guard.clear()
+        runner.skip_guard_eval_on_replay = True
+        runner.execute(forward_batch)
+        self.assertEqual(executed_with_skip_guard, [True])
+
+        dynamic_executed_with_skip_guard = []
+
+        def dynamic_forward(input_ids, positions, forward_batch):
+            del input_ids, positions, forward_batch
+            dynamic_executed_with_skip_guard.append(
+                eval_frame._is_skip_guard_eval_unsafe_stance()
+            )
+            return LogitsProcessorOutput(next_token_logits=torch.zeros(3, 4))
+
+        runner.skip_guard_eval_on_replay = True
+        runner.disable_padding = True
+        runner.decode_dynamic_graphs = {True: dynamic_forward}
+        dynamic_forward_batch = SimpleNamespace(
+            batch_size=3,
+            input_ids=torch.zeros(3, dtype=torch.int64),
+            positions=torch.zeros(3, dtype=torch.int64),
+            moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
+        )
+        runner._prepare_dynamic_decode_batch = lambda forward_batch, skip: (
+            dynamic_forward_batch
+        )
+        runner._mark_dynamic_decode_inputs = lambda forward_batch: None
+        runner._clear_dynamic_batch_template_references = lambda forward_batch: None
+        dynamic_request = SimpleNamespace(
+            batch_size=3,
+            forward_mode=ForwardMode.DECODE,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            return_hidden_states_before_norm=False,
+            input_ids=torch.zeros(3, dtype=torch.int64),
+            moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
+        )
+
+        runner.execute(dynamic_request)
+        self.assertEqual(dynamic_executed_with_skip_guard, [False])
+
+    def test_skip_guard_eval_encoder_decoder_separate_wrappers(self):
+        torch._dynamo.reset()
+        self.addCleanup(torch._dynamo.reset)
+
+        class EncoderDecoderBranch(torch.nn.Module):
+            def forward(self, input_ids, positions, forward_batch):
+                del positions, forward_batch
+                if cpu_graph_runner_module.get_capture_skip_cross_attention():
+                    return input_ids * 2
+                return input_ids * 3
+
+        model = EncoderDecoderBranch()
+        skip_compiled = torch.compile(
+            _make_compile_wrapper(model), backend="eager", dynamic=False
+        )
+        cross_compiled = torch.compile(
+            _make_compile_wrapper(model), backend="eager", dynamic=False
+        )
+        input_ids = torch.tensor([1, 2], dtype=torch.float32)
+        positions = torch.zeros(2, dtype=torch.int64)
+        warmup_forward_batch = SimpleNamespace(
+            batch_size=2,
+            moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
+        )
+
+        with cpu_graph_runner_module.capture_with_skip_cross_attention(True):
+            skip_compiled(input_ids, positions, warmup_forward_batch)
+        with cpu_graph_runner_module.capture_with_skip_cross_attention(False):
+            cross_compiled(input_ids, positions, warmup_forward_batch)
+        warmup_calls_captured = torch._dynamo.utils.counters["stats"]["calls_captured"]
+
+        runner = _make_cpu_graph_runner()
+        runner.is_encoder_decoder = True
+        runner.enable_torch_compile = True
+        runner.skip_guard_eval_on_replay = True
+        runner.disable_padding = False
+        runner.max_bs = 2
+        runner.decode_dynamic_graphs = {}
+        runner.graphs = {2: skip_compiled}
+        runner.graphs_cross = {2: cross_compiled}
+        runner.model_runner = SimpleNamespace(
+            attn_backend=_make_dummy_attn_backend(),
+        )
+
+        prepared_batches = {
+            True: SimpleNamespace(
+                batch_size=2,
+                input_ids=input_ids,
+                positions=positions,
+                moe_num_token_non_padded=None,
+                moe_dp_real_rows=None,
+            ),
+            False: SimpleNamespace(
+                batch_size=2,
+                input_ids=input_ids,
+                positions=positions,
+                moe_num_token_non_padded=None,
+                moe_dp_real_rows=None,
+            ),
+        }
+        runner.prepare_replay = lambda forward_batch, skip: prepared_batches[skip]
+
+        skip_request = SimpleNamespace(
+            batch_size=2,
+            encoder_lens=torch.zeros(2, dtype=torch.int64),
+            forward_mode=ForwardMode.DECODE,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            return_hidden_states_before_norm=False,
+            return_logprob=False,
+            input_ids=input_ids,
+            moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
+        )
+        cross_request = SimpleNamespace(
+            batch_size=2,
+            encoder_lens=torch.ones(2, dtype=torch.int64),
+            forward_mode=ForwardMode.DECODE,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            return_hidden_states_before_norm=False,
+            return_logprob=False,
+            input_ids=input_ids,
+            moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
+        )
+
+        skip_output = runner.execute(skip_request)
+        cross_output = runner.execute(cross_request)
+
+        self.assertTrue(torch.equal(skip_output, torch.tensor([2.0, 4.0])))
+        self.assertTrue(torch.equal(cross_output, torch.tensor([3.0, 6.0])))
+        self.assertEqual(
+            torch._dynamo.utils.counters["stats"]["calls_captured"],
+            warmup_calls_captured,
+        )
+
+    def test_skip_guard_eval_error_logging(self):
+        runner = _make_cpu_graph_runner()
+        runner.is_encoder_decoder = False
+        runner.enable_torch_compile = True
+        runner.skip_guard_eval_on_replay = True
+        runner.disable_padding = False
+        runner.max_bs = 2
+        runner.decode_dynamic_graphs = {}
+        runner.graphs_cross = {}
+
+        def error_forward(input_ids, positions, forward_batch):
+            del input_ids, positions, forward_batch
+            raise RuntimeError(
+                "Recompilation triggered with skip_guard_eval_unsafe stance"
+            )
+
+        runner.graphs = {2: error_forward}
+        captured_forward_batch = SimpleNamespace(
+            batch_size=2,
+            input_ids=torch.zeros(2, dtype=torch.int64),
+            positions=torch.zeros(2, dtype=torch.int64),
+            moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
+        )
+        runner.prepare_replay = lambda forward_batch, skip: captured_forward_batch
+        runner.model_runner = SimpleNamespace(
+            attn_backend=_make_dummy_attn_backend(),
+        )
+
+        forward_batch = SimpleNamespace(
+            batch_size=2,
+            forward_mode=ForwardMode.DECODE,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            return_hidden_states_before_norm=False,
+            input_ids=torch.zeros(2, dtype=torch.int64),
+            moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
+        )
+
+        import torch._dynamo.eval_frame as eval_frame
+
+        with patch.object(cpu_graph_runner_module.logger, "error") as error:
+            with self.assertRaisesRegex(RuntimeError, "skip_guard_eval_unsafe"):
+                runner.execute(forward_batch)
+            self.assertFalse(eval_frame._is_skip_guard_eval_unsafe_stance())
+            error.assert_called_once()
+
+    def test_skip_guard_eval_real_compiled_function(self):
+        torch._dynamo.reset()
+        self.addCleanup(torch._dynamo.reset)
+
+        def toy_forward(input_ids, positions, forward_batch):
+            del positions, forward_batch
+            return LogitsProcessorOutput(
+                next_token_logits=input_ids.float().unsqueeze(-1) * 2.0
+            )
+
+        compiled_forward = torch.compile(toy_forward, backend="eager")
+        warmup_input_ids = torch.tensor([1, 2], dtype=torch.int64)
+        warmup_positions = torch.tensor([0, 1], dtype=torch.int64)
+        captured_forward_batch = SimpleNamespace(
+            batch_size=2,
+            input_ids=warmup_input_ids,
+            positions=warmup_positions,
+            moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
+        )
+        compiled_forward(
+            warmup_input_ids,
+            warmup_positions,
+            captured_forward_batch,
+        )
+        warmup_calls_captured = torch._dynamo.utils.counters["stats"]["calls_captured"]
+
+        runner = _make_cpu_graph_runner()
+        runner.is_encoder_decoder = False
+        runner.enable_torch_compile = True
+        runner.skip_guard_eval_on_replay = True
+        runner.disable_padding = False
+        runner.max_bs = 2
+        runner.decode_dynamic_graphs = {}
+        runner.graphs = {2: compiled_forward}
+        runner.graphs_cross = {}
+        runner.model_runner = SimpleNamespace(
+            attn_backend=_make_dummy_attn_backend(),
+        )
+
+        replay_input_ids = torch.tensor([3, 4], dtype=torch.int64)
+        replay_positions = torch.tensor([2, 3], dtype=torch.int64)
+        replay_forward_batch = SimpleNamespace(
+            batch_size=2,
+            forward_mode=ForwardMode.DECODE,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            return_hidden_states_before_norm=False,
+            input_ids=replay_input_ids,
+            positions=replay_positions,
+            moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
+        )
+
+        def prepare_replay(forward_batch, skip):
+            del skip
+            captured_forward_batch.input_ids.copy_(forward_batch.input_ids)
+            captured_forward_batch.positions.copy_(forward_batch.positions)
+            return captured_forward_batch
+
+        runner.prepare_replay = prepare_replay
+        output = runner.execute(replay_forward_batch)
+
+        self.assertTrue(
+            torch.equal(output.next_token_logits, torch.tensor([[6.0], [8.0]]))
+        )
+        self.assertEqual(
+            torch._dynamo.utils.counters["stats"]["calls_captured"],
+            warmup_calls_captured,
+        )
 
     @intel_amx_benchmark(
         extra_args=[

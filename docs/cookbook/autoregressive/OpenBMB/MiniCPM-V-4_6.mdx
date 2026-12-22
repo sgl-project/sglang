@@ -34,7 +34,7 @@ Pull the nightly Docker image (rolling tag, tracks `main`):
 
 ```bash
 # CUDA 13 (Hopper / Blackwell, default)
-docker pull lmsysorg/sglang:dev
+docker pull lmsysorg/sglang-nightly:dev
 
 # CUDA 12 (Ampere or older drivers). Final build: the CUDA 12 lane is retired,
 # so this tag no longer tracks main.
@@ -301,7 +301,7 @@ To get the final natural-language answer, feed the tool's result back as a `tool
 **Common Test Environment (all benchmarks below):**
 
 - Hardware: 1× NVIDIA H200 (141 GB), single GPU (no TP / DP)
-- Docker Image: `lmsysorg/sglang:dev` (transformers 5.6.0, sgl-kernel 0.4.2.post1)
+- Docker Image: `lmsysorg/sglang-nightly:dev` (transformers 5.6.0, sgl-kernel 0.4.2.post1)
 - Precision: BF16
 
 **Common Server Launch Command:**
