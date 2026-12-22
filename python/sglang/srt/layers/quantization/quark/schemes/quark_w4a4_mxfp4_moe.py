@@ -201,10 +201,15 @@ _GFX942_W4A16_TOKEN_BUCKETS = (
 )
 
 
-def _w4a16_opt_flags(shape_key, gemm: str, num_tokens: int) -> dict:
+def _w4a16_opt_flags_table(
+    num_experts: int, hidden_size: int, intermediate_size: int
+) -> dict | None:
     if _arch != "gfx942":
-        return {}
-    table = _GFX942_W4A16_OPT_FLAGS.get(shape_key)
+        return None
+    return _GFX942_W4A16_OPT_FLAGS.get((num_experts, hidden_size, intermediate_size))
+
+
+def _w4a16_opt_flags(table: dict | None, gemm: str, num_tokens: int) -> dict:
     if table is None:
         return {}
     for upper, bucket in _GFX942_W4A16_TOKEN_BUCKETS:
@@ -213,17 +218,25 @@ def _w4a16_opt_flags(shape_key, gemm: str, num_tokens: int) -> dict:
     return table[gemm][16384]
 
 
-def _w4a16_opt_flags_scope(shape_key, gemm: str, num_tokens: int):
-    flags = _w4a16_opt_flags(shape_key, gemm, num_tokens)
+def _w4a16_opt_flags_scope(table: dict | None, gemm: str, num_tokens: int):
+    flags = _w4a16_opt_flags(table, gemm, num_tokens)
     if not flags:
         return contextlib.nullcontext()
     try:
-        from triton_kernels.matmul_details.opt_flags import (
-            scoped_opt_flags_constraints,
-        )
-    except ImportError:
+        from triton_kernels.matmul_details import opt_flags as tk_opt_flags
+
+        scoped_constraints = tk_opt_flags.scoped_opt_flags_constraints
+        outer_flags = tk_opt_flags._opt_flags.get()
+        outer_constraints = tk_opt_flags._get_opt_flags_constraints()
+    except (ImportError, AttributeError):
         return contextlib.nullcontext()
-    return scoped_opt_flags_constraints(flags)
+    # A caller's flags or constraints take precedence over the table: triton_kernels
+    # asserts on constraints under explicit flags, and a partial outer constraint
+    # merged with an entry can pick a tile that overflows gfx942's 64 KiB LDS
+    # (e.g. block_m=128 with block_k=256).
+    if outer_flags is not None or outer_constraints:
+        return contextlib.nullcontext()
+    return scoped_constraints(flags)
 
 
 def _clamped_swiglu_oai(
@@ -1357,6 +1370,9 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         )
         self.num_experts = layer.w13_weight.shape[0]
         self.intermediate_size = layer.w13_weight.shape[1] // 2
+        self._w4a16_tile_table = _w4a16_opt_flags_table(
+            self.num_experts, layer.w2_weight.shape[1], self.intermediate_size
+        )
         precision_configs = []
         for name in ("w13", "w2"):
             weight, flex, scale = _swizzle_mxfp4(
@@ -1416,8 +1432,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         ragged = make_ragged_tensor_metadata(counts[:-1], num_tokens * top_k)
         gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
 
-        shape_key = (self.num_experts, x.shape[-1], self.intermediate_size)
-        with _w4a16_opt_flags_scope(shape_key, "w13", num_tokens):
+        with _w4a16_opt_flags_scope(self._w4a16_tile_table, "w13", num_tokens):
             gate_up = matmul(
                 x,
                 self.w13_triton_weight,
@@ -1440,7 +1455,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 device=x.device,
             )
             silu_and_mul(gate_up.view(-1, 2 * self.intermediate_size), act)
-        with _w4a16_opt_flags_scope(shape_key, "w2", num_tokens):
+        with _w4a16_opt_flags_scope(self._w4a16_tile_table, "w2", num_tokens):
             out = matmul(
                 act,
                 self.w2_triton_weight,
