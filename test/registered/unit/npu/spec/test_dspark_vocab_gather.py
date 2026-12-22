@@ -33,6 +33,8 @@ def test_markov_vocab_gather_skips_nvlink_on_npu(npu, enabled, expected):
     draft = SimpleNamespace(
         is_nemotron_35_draft=False,
         supports_vocab_parallel_draft_logits=True,
+        quantize_markov_bias=DSparkDraftMixin.quantize_markov_bias,
+        vocab_sharded_markov_heads=DSparkDraftMixin.vocab_sharded_markov_heads,
         markov_head=head,
     )
     lm_head = SimpleNamespace(tp_size=8)
@@ -192,7 +194,45 @@ def test_rotation_rejects_invalid_blocks_and_nonfinite_matrix(tmp_path):
         rotation.fold_fc(torch.ones(2, 8))
 
 
-def test_minimax_vocab_reads_only_original_tables(tmp_path):
+def test_rotation_rechecks_header_on_reload(tmp_path):
+    args = _quarot_args(tmp_path)
+    target = args["target_model_config"]
+    desc = args["target_model"].quant_config.quant_description
+    rotation = draft_quarot.ModelSlimRotation.from_target(target, desc)
+    save_file({"global_rotation": torch.eye(3)}, tmp_path / "q.safetensors")
+    with pytest.raises(ValueError, match="shape"):
+        rotation.fold_fc(torch.ones(2, 8))
+    with pytest.raises(ValueError, match="shape"):
+        draft_quarot.ModelSlimRotation.from_target(target, desc)
+
+
+def test_rotation_folds_strided_tp_rows_and_partial_tile(tmp_path):
+    width = 260
+    path = tmp_path / "q.safetensors"
+    save_file({"global_rotation": torch.eye(width).roll(1, 0)}, path)
+    rotation = draft_quarot.ModelSlimRotation(str(path), width)
+    # A TP2 shard spans one full 128-row tile and two trailing rows.
+    fc = torch.arange(width * width * 3).remainder(251).bfloat16()
+    fc = fc.view(width, 3 * width)[::2]
+    expected = fc.view(-1, 3, width).roll(-1, dims=-1).reshape_as(fc)
+    torch.testing.assert_close(rotation.fold_fc(fc), expected, rtol=0, atol=0)
+
+
+def test_rotation_checks_overflow_after_cast(tmp_path):
+    path = tmp_path / "q.safetensors"
+    save_file({"global_rotation": 2 * torch.eye(2)}, path)
+    rotation = draft_quarot.ModelSlimRotation(str(path), 2)
+    fc = torch.full((1, 2), torch.finfo(torch.float16).max, dtype=torch.float16)
+    with pytest.raises(ValueError, match="converted FC"):
+        rotation.fold_fc(fc)
+
+
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_minimax_vocab_reads_only_original_tables(tmp_path, snapshot):
+    root = tmp_path / "snapshots" / "revision" if snapshot else tmp_path
+    if snapshot:
+        root.mkdir(parents=True)
+        (tmp_path / "blobs").mkdir()
     embed = "language_model.model.embed_tokens.weight"
     head = "language_model.lm_head.weight"
     weights = {
@@ -201,12 +241,18 @@ def test_minimax_vocab_reads_only_original_tables(tmp_path):
     }
     mapping = {embed: "embed.safetensors", head: "head.safetensors"}
     for key, tensor in weights.items():
-        save_file({key: tensor}, tmp_path / mapping[key])
+        path = root / mapping[key]
+        if snapshot:
+            blob = tmp_path / "blobs" / key
+            save_file({key: tensor}, blob)
+            path.symlink_to(f"../../blobs/{key}")
+        else:
+            save_file({key: tensor}, path)
     # Only the shards containing the two original tables need to be present.
     mapping["model.embed_tokens.weight"] = "unrelated.safetensors"
-    index = tmp_path / "model.safetensors.index.json"
+    index = root / "model.safetensors.index.json"
     index.write_text(json.dumps({"weight_map": mapping}))
-    plan = dspark_quarot.build_dspark_quarot_config(**_quarot_args(tmp_path))
+    plan = dspark_quarot.build_dspark_quarot_config(**_quarot_args(root))
     tables = dict(plan.prepare_weights((), 8))
     prefix = "language_model.model.dspark."
     torch.testing.assert_close(tables[prefix + "embed_tokens.weight"], weights[embed])
@@ -215,6 +261,33 @@ def test_minimax_vocab_reads_only_original_tables(tmp_path):
     del mapping[head]
     index.write_text(json.dumps({"weight_map": mapping}))
     with pytest.raises(ValueError, match="Missing language_model.lm_head.weight"):
+        list(plan.prepare_weights((), 8))
+
+
+@pytest.mark.parametrize("kind", ["absolute", "traversal", "unrelated", "external"])
+def test_minimax_vocab_rejects_unsafe_members(tmp_path, kind):
+    root = tmp_path / "snapshots" / "revision"
+    root.mkdir(parents=True)
+    shard = root / "vocab"
+    if kind in ("absolute", "traversal"):
+        shard.touch()
+        member = str(shard) if kind == "absolute" else "../revision/vocab"
+    else:
+        target = (
+            tmp_path / "other"
+            if kind == "unrelated"
+            else tmp_path / "other-repo" / "blobs" / "hash"
+        )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.touch()
+        shard.symlink_to(target)
+        member = shard.name
+    mapping = {"language_model.model.embed_tokens.weight": member}
+    (root / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": mapping})
+    )
+    plan = dspark_quarot.build_dspark_quarot_config(**_quarot_args(root))
+    with pytest.raises(ValueError, match="Invalid MiniMax checkpoint member"):
         list(plan.prepare_weights((), 8))
 
 
