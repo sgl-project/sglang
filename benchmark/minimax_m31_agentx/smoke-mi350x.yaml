@@ -15,6 +15,8 @@ base:
     type: sglang
     repo: '@recipe.repo'
     ref: '@recipe.ref'
+  extra_mount:
+  - "/mnt/slurm-shared/v2/users/$USER/m31-meteorjson-3.13.0:/m31-pydeps:ro"
   health_check:
     max_attempts: 1440
     interval_seconds: 5
@@ -53,6 +55,7 @@ base:
         hicache-write-policy: write_back
         revision: f5eedd7748646371ac11d123f2aae0abd92be63c
       env:
+        PYTHONPATH: /m31-pydeps
         PYTHONNOUSERSITE: '1'
         PYTHONUNBUFFERED: '1'
         SGLANG_TIMEOUT_KEEP_ALIVE: '1800'
