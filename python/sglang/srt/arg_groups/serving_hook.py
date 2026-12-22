@@ -10,6 +10,7 @@ import random
 import socket
 from typing import Any
 
+from sglang.srt.arg_groups.fields.disagg import DEFERRED_DECODE_ALLOCATION_POLICIES
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
@@ -403,6 +404,19 @@ def handle_environment_variables(server_args: Any):
 
 def handle_other_validations(server_args: Any):
     cfg = resolving_view(server_args)
+    if cfg.speculative_token_map_record:
+        # Rejected before any child process starts: each tokenizer worker would
+        # record only its own requests, and the record needs the tokenizer.
+        if cfg.tokenizer_worker_num > 1:
+            raise ValueError(
+                "--speculative-token-map-record needs a single tokenizer worker "
+                f"(got --tokenizer-worker-num {cfg.tokenizer_worker_num})."
+            )
+        if cfg.skip_tokenizer_init:
+            raise ValueError(
+                "--speculative-token-map-record needs the tokenizer; drop "
+                "--skip-tokenizer-init for the profiling run."
+            )
     if cfg.default_chat_template_kwargs is not None and not isinstance(
         cfg.default_chat_template_kwargs, dict
     ):
@@ -410,15 +424,17 @@ def handle_other_validations(server_args: Any):
 
     # Handle optimistic prefill validation
     if cfg.optimistic_prefill_attempts > 0 and cfg.disaggregation_mode == "prefill":
-        # Under PP only prefill_complete resolves parked requests on a PP-wide
-        # consensus; the other policies' yield paths act on per-stage polls.
+        # Under PP only deferred decode allocation policies resolve parked
+        # requests on a PP-wide consensus; early yield paths act on per-stage polls.
         if (
             cfg.pp_size > 1
-            and cfg.disaggregation_decode_allocation_policy != "prefill_complete"
+            and cfg.disaggregation_decode_allocation_policy
+            not in DEFERRED_DECODE_ALLOCATION_POLICIES
         ):
             logger.warning(
-                "Optimistic prefill supports pp_size > 1 only with "
-                "--disaggregation-decode-allocation-policy prefill_complete"
+                "Optimistic prefill supports pp_size > 1 only with a deferred "
+                "--disaggregation-decode-allocation-policy (%s)",
+                ", ".join(DEFERRED_DECODE_ALLOCATION_POLICIES),
             )
             declare_resolution(
                 server_args,
@@ -447,13 +463,14 @@ def handle_other_validations(server_args: Any):
             )
 
     if (
-        cfg.disaggregation_decode_allocation_policy == "prefill_complete"
+        cfg.disaggregation_decode_allocation_policy
+        in DEFERRED_DECODE_ALLOCATION_POLICIES
         and cfg.disaggregation_mode == "prefill"
         and resolving_view(server_args).optimistic_prefill_attempts <= 0
     ):
         raise ValueError(
-            "prefill_complete requires optimistic prefill, but the resolved "
-            "model/cache configuration disabled it."
+            f"{cfg.disaggregation_decode_allocation_policy} requires optimistic "
+            "prefill, but the resolved model/cache configuration disabled it."
         )
 
     # Handle model inference tensor dump.
@@ -582,6 +599,10 @@ def handle_missing_default_values(server_args: Any):
     if cfg.mm_process_config is None:
         declare_resolution(
             server_args, "_handle_missing_default_values", mm_process_config={}
+        )
+    if cfg.moe_a2a_backend is None:
+        declare_resolution(
+            server_args, "_handle_missing_default_values", moe_a2a_backend="none"
         )
 
     # Handle ModelScope model downloads

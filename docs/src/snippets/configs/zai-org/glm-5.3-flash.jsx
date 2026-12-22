@@ -153,7 +153,7 @@ export const config = {
     {
       id: "bcg",
       showWhen: (s) => !["a3", "a5"].includes(s.hw),
-      title: "Breakable Cuda Graph",
+      title: "Breakable CUDA Graph",
       default: "off",
       options: [
         { id: "off", label: "Off" },
@@ -183,6 +183,16 @@ export const config = {
           disableReason: "The TPU7x recipe serves the language model only (--language-model-only).",
           stripPrefixes: ["--mm-feature-transport"],
           flags: ["--mm-feature-transport cpu"],
+        },
+        {
+          id: "cuda-ipc",
+          label: "CUDA IPC",
+          subtitle: "Lower TTFT",
+          disabled: (s) => ["mi355x", "tpu7x"].includes(s.hw),
+          disableReason: "CUDA IPC transport requires NVIDIA GPUs.",
+          stripPrefixes: ["--mm-feature-transport"],
+          flags: ["--mm-feature-transport cuda_ipc"],
+          hints: ["Measured on H200: lower median TTFT than CPU transport on image requests; the IPC pool reserves 1 GiB on the base GPU by default."],
         },
       ],
     },
@@ -279,7 +289,7 @@ export const config = {
 `# Low Latency speed rows whose notes mention SGLANG_SIMULATE_ACC_LEN=3 were served
 # with it to pin the accept length; that number is throughput evidence only. Never
 # run accuracy against it.
-python3 -m sglang.benchmark.serving \\
+python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -389,15 +399,15 @@ sgl-eval run gsm8k \\
             label: "flashinfer_trtllm",
             flags: ["--moe-runner-backend flashinfer_trtllm"],
             disable: { hw: ["h100", "h200", "mi355x", "tpu7x"] },
-            disableReason: "Use flashinfer_trtllm on B200, B300, GB200 or GB300; Hopper uses DeepGemm, MI355X uses AITER and TPU7x its own Pallas MoE kernel.",
+            disableReason: "Use flashinfer_trtllm on B200, B300, GB200 or GB300. Hopper uses DeepGEMM, MI355X uses AITER and TPU7x uses its own Pallas MoE kernel.",
           },
           {
             id: "deep_gemm",
-            label: "DeepGemm",
+            label: "DeepGEMM",
             flags: ["--moe-runner-backend deep_gemm"],
             disable: [
-              { when: { hw: ["mi355x"] }, reason: "DeepGemm is a CUDA backend; MI355X uses AITER." },
-              { when: { hw: ["tpu7x"] }, reason: "DeepGemm is a CUDA backend; TPU7x uses its own Pallas MoE kernel." },
+              { when: { hw: ["mi355x"] }, reason: "DeepGEMM is a CUDA backend. MI355X uses AITER." },
+              { when: { hw: ["tpu7x"] }, reason: "DeepGEMM is a CUDA backend. TPU7x uses its own Pallas MoE kernel." },
             ],
           },
           {
@@ -491,7 +501,7 @@ sgl-eval run gsm8k \\
             "--speculative-draft-model-path incoai/GLM-5.3-Flash-DFlash2",
             "--speculative-draft-attention-backend fa4",
           ],
-          note: "⚠️ The draft checkpoint incoai/GLM-5.3-Flash-DFlash2 is access-gated: request access on its Hugging Face page, then download it alongside the target before serving.",
+          note: "The draft checkpoint incoai/GLM-5.3-Flash-DFlash2 is access-gated: request access on its Hugging Face page, then download it alongside the target before serving.",
           disable: [
             { when: { hw: ["mi355x", "tpu7x"] }, reason: "The FA4 draft-attention path is CUDA-only." },
             {
@@ -726,7 +736,7 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: true,
       verificationStatus: (s) =>
-        s.bcg !== "off" ? "unverified" : (s.hicache === "off" ? "in-progress" : "unverified"),
+        s.bcg !== "off" || s.mmTransport === "cuda-ipc" ? "unverified" : (s.hicache === "off" ? "in-progress" : "unverified"),
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -1279,7 +1289,7 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: true,
       verificationStatus: (s) =>
-        s.bcg !== "off" ? "unverified" :
+        s.bcg !== "off" || s.mmTransport === "cuda-ipc" ? "unverified" :
         ["off", "l2"].includes(s.hicache)
           ? (s.kvDsaPair === "bf16-q8-prefill" ? "in-progress" : "verified")
           : "unverified",
@@ -1330,7 +1340,7 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: true,
       verificationStatus: (s) =>
-        s.bcg !== "off" ? "unverified" :
+        s.bcg !== "off" || s.mmTransport === "cuda-ipc" ? "unverified" :
         ["off", "l2"].includes(s.hicache)
           ? (s.kvDsaPair === "bf16-q8-prefill" ? "in-progress" : "verified")
           : "unverified",
@@ -1353,7 +1363,7 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: true,
       verificationStatus: (s) =>
-        s.bcg !== "off" ? "unverified" : (s.hicache === "off" ? "in-progress" : "unverified"),
+        s.bcg !== "off" || s.mmTransport === "cuda-ipc" ? "unverified" : (s.hicache === "off" ? "in-progress" : "unverified"),
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -1375,7 +1385,7 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: true,
       verificationStatus: (s) =>
-        s.bcg !== "off" ? "unverified" :
+        s.bcg !== "off" || s.mmTransport === "cuda-ipc" ? "unverified" :
         ["off", "l2"].includes(s.hicache) ? "in-progress" : "unverified",
       env: [],
       flags: [
@@ -1394,7 +1404,7 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: true,
       verificationStatus: (s) =>
-        s.bcg !== "off" ? "unverified" :
+        s.bcg !== "off" || s.mmTransport === "cuda-ipc" ? "unverified" :
         ["off", "l2"].includes(s.hicache) ? "in-progress" : "unverified",
       env: [],
       flags: [
