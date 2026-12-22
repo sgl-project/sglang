@@ -1013,10 +1013,18 @@ class TestWindowIndices(CustomTestCase):
             spec_info=SimpleNamespace(draft_token_num=3),
         )
         fm = SimpleNamespace()
-        ctrl.init_graph_metadata(fm, fb, ragged_layout=ragged)
+        ctrl.init_forward(fm, fb, ragged_layout=ragged, graph_shape=(8, 3))
         self.assertEqual(
             fm.request_window_layout.commit_mask.tolist(), [True] * 3 + [False] * 5
         )
+        fb.out_cache_loc[0] = ctrl.page_size - 1
+        ctrl.refresh_graph_in_graph(
+            fm.request_window_layout, fb, raw_bs=1, ragged_layout=ragged
+        )
+        self.assertEqual(
+            fm.request_window_layout.commit_mask.tolist(), [False, True] + [False] * 6
+        )
+        fb.out_cache_loc[0] = ctrl.page_size
         ctrl.init_forward(fm, fb, ragged_layout=ragged)
         self.assertEqual(
             fm.request_window_layout.commit_mask.tolist(), [True] * 6 + [False] * 2
@@ -1097,10 +1105,16 @@ class TestWindowIndices(CustomTestCase):
             fb.out_cache_loc.fill_(4)
             fb.num_padding = 1
             active = window.layout
-            controller.init_graph_metadata(fm, fb)
+            controller.init_forward(fm, fb, graph_shape=(3 * width, width))
             self.assertIs(window.layout, active)
             graph_layout = fm.request_window_layout
-            controller.activate(fm)
+            self.assertEqual(
+                fm.dsv41_win_sparse_indices.data_ptr(), graph_layout.indices.data_ptr()
+            )
+            self.assertEqual(
+                fm.dsv41_win_topk_length.data_ptr(), graph_layout.lengths.data_ptr()
+            )
+            backend._activate_request_window()
             self.assertIs(window.layout, graph_layout)
             pointers = {
                 name: getattr(graph_layout, name).data_ptr()
@@ -2170,8 +2184,9 @@ class TestEagerGraphMetadataParity(CustomTestCase):
         backend.req_to_token = torch.arange(128).reshape(4, 32)
         backend.speculative_num_draft_tokens = 3
         backend._dsv4_has_low_ratio = False
+        backend.request_window = SimpleNamespace(activate=MagicMock())
         backend.request_window_controller = SimpleNamespace(
-            refresh_graph_in_graph=MagicMock(), activate=MagicMock()
+            refresh_graph_in_graph=MagicMock()
         )
         layout = SimpleNamespace(pos=torch.zeros(2, dtype=torch.int64))
         captured = SimpleNamespace(
@@ -2222,6 +2237,7 @@ class TestEagerGraphMetadataParity(CustomTestCase):
                 raw_bs=1,
                 graph_mode=mode,
                 is_idle_replay=False,
+                ragged_layout=None,
             )
             backend._build_dsv4_graph_replay_ctx = lambda batch, ctx=ctx: ctx
             backend.request_window_controller.refresh_graph_in_graph.reset_mock()
@@ -2237,7 +2253,7 @@ class TestEagerGraphMetadataParity(CustomTestCase):
             if calls:
                 self.assertEqual(
                     backend.request_window_controller.refresh_graph_in_graph.call_args.kwargs,
-                    {"raw_bs": 1, "is_idle": False},
+                    {"raw_bs": 1, "is_idle": False, "ragged_layout": None},
                 )
 
 

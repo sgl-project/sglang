@@ -34,6 +34,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
 from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
     NPURequestWindowController,
+    NPUWindowLayout,
 )
 from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
     ring_page_table,
@@ -4018,7 +4019,6 @@ class DeepseekV4AscendAttnBackend(
 
         if self.request_window_controller is None:
             metadata.swa_page_table = self.graph_metadata["swa_page_table"][:bs, :]
-        metadata.swa_loc = torch.zeros(n_tok, dtype=torch.int64, device=device)
         self._seed_draft_graph_page_table(bs)
         metadata.dsv4_max_input_capacity = tokens_per_req
         # C2 addresses a bank per request; C4/C128 use explicit token locations.
@@ -4109,9 +4109,14 @@ class DeepseekV4AscendAttnBackend(
             ]
 
         if self.request_window_controller is not None:
-            self.request_window_controller.init_graph_metadata(
-                metadata, forward_batch, ragged_layout=ragged_layout
+            self.request_window_controller.init_forward(
+                metadata,
+                forward_batch,
+                ragged_layout=ragged_layout,
+                graph_shape=(n_tok, tokens_per_req),
             )
+        if getattr(metadata, "request_window_layout", None) is None:
+            metadata.swa_loc = torch.zeros(n_tok, dtype=torch.int64, device=device)
 
         if self._dsv4_has_low_ratio:
             # The live-row mask the captured graphs read; filled per replay by
@@ -4900,7 +4905,7 @@ class DeepseekV4AscendAttnBackend(
 
         self.forward_metadata = metadata
         self.graph_mode = True
-        self._activate_request_window()
+        window_layout = self._activate_request_window()
         if in_capture:
             return
 
@@ -4909,7 +4914,6 @@ class DeepseekV4AscendAttnBackend(
         # Shared: request bank + sequence lengths/masks (both generations).
         self._refresh_cycle_state_block_table(ctx)
         self._refresh_graph_seq_metadata(ctx)
-        window_layout = getattr(ctx.fm, "request_window_layout", None)
         window_in_graph = (
             window_layout is not None
             and getattr(ctx.fm, "_window_in_graph_mode", None) == ctx.graph_mode
@@ -4920,13 +4924,12 @@ class DeepseekV4AscendAttnBackend(
             and self.request_window_controller is not None
         ):
             # Eager fallback for capture paths without the in-graph hook.
-            ragged = getattr(ctx, "ragged_layout", None)
             self.request_window_controller.refresh_graph_in_graph(
                 window_layout,
                 ctx.forward_batch,
                 raw_bs=ctx.raw_bs,
                 is_idle=ctx.is_idle_replay,
-                **({"ragged_layout": ragged} if ragged is not None else {}),
+                ragged_layout=ctx.ragged_layout,
             )
 
         # Generation page tables.
@@ -5545,7 +5548,7 @@ class DeepseekV4AscendAttnBackend(
             return torch.zeros_like(q)
         # The full extend and the decoder tail build separate window layouts;
         # bind the one this layer's metadata addresses before any SWA access.
-        self._activate_request_window()
+        layout = self._activate_request_window()
         # MQALayer prepass already stores K and passes save_kv_cache=False; True callers still get the write
         if save_kv_cache:
             self.store_cache(
@@ -5563,7 +5566,6 @@ class DeepseekV4AscendAttnBackend(
             out = self._forward_compressed(
                 q, layer, forward_batch, attn_sink, compress_ratio
             )
-        layout = getattr(self.forward_metadata, "request_window_layout", None)
         if layout is not None:
             # Persist the new rows in the request ring.
             local = self.token_to_kv_pool._swa_local_layer_id(layer.layer_id)
@@ -5762,9 +5764,11 @@ class DeepseekV4AscendAttnBackend(
             ) from exc
         return out
 
-    def _activate_request_window(self) -> None:
-        if self.request_window_controller is not None:
-            self.request_window_controller.activate(self.forward_metadata)
+    def _activate_request_window(self) -> Optional[NPUWindowLayout]:
+        layout = getattr(self.forward_metadata, "request_window_layout", None)
+        if layout is not None:
+            self.request_window.activate(layout)
+        return layout
 
     def get_swa_out_cache_loc(self, forward_batch: ForwardBatch) -> torch.Tensor:
         """Return the SWA KV write locations used by DeepSeek-V4 draft layers.
@@ -5779,9 +5783,8 @@ class DeepseekV4AscendAttnBackend(
         if self.request_window is not None and forward_batch.forward_mode.is_idle():
             # Idle never uses a cached live layout or commits its workspace rows.
             return self.request_window.activate_idle(out_cache_loc.numel())
-        window_layout = getattr(metadata, "request_window_layout", None)
+        window_layout = self._activate_request_window()
         if window_layout is not None:
-            self.request_window.activate(window_layout)
             return window_layout.write_loc
         tail = getattr(metadata, "late_layer_tail", None)
         if tail is not None:

@@ -58,6 +58,14 @@ class NPUWindowLayout(WindowLayout, frozen=True, kw_only=True):
     commit_dst: Optional[torch.Tensor] = None
     commit_pos: Optional[torch.Tensor] = None
 
+    def bind(self, fm) -> None:
+        # Graph refresh writes into this layout, so every metadata tensor must alias it.
+        fm.request_window_layout = self
+        fm.swa_loc = self.write_loc
+        fm.dsv41_win_sparse_indices = self.indices.unsqueeze(1)
+        fm.dsv41_win_topk_length = self.lengths.unsqueeze(1)
+        fm.swa_page_table = self.page_table
+
     def copy_(self, other: "NPUWindowLayout") -> None:
         if (
             self.size != other.size
@@ -81,31 +89,10 @@ class NPUWindowLayout(WindowLayout, frozen=True, kw_only=True):
         self.commit_pos.copy_(other.commit_pos)
 
 
-def token_live_rows(
-    forward_batch,
-    rows: int,
-    raw_bs: int,
-    page_size: int,
-    device,
-    *,
-    tokens_per_req: int = 1,
-    ragged_layout=None,
-):
-    """Per-token validity within the live request prefix; None means idle."""
-    if raw_bs <= 0 or forward_batch.positions.numel() < rows:
-        return None
-    loc = forward_batch.out_cache_loc.reshape(-1)
-    count = min(rows, loc.numel())
-    if ragged_layout is None:
-        count = min(count, raw_bs * tokens_per_req)
-    live = loc[:count] >= page_size
-    if ragged_layout is not None:
-        # The live requests form a prefix, including any empty requests.
-        end = ragged_layout.qo_indptr_device[raw_bs]
-        live &= torch.arange(count, device=device) < end
-    if count < rows:
-        live = torch.cat((live, live.new_zeros(rows - count)))
-    return live
+def _zero_pad(t: torch.Tensor, rows: int) -> torch.Tensor:
+    if t.numel() >= rows:
+        return t
+    return torch.cat((t, t.new_zeros(rows - t.numel())))
 
 
 class NPURequestWindow(RequestWindow):
@@ -220,6 +207,7 @@ class NPURequestWindow(RequestWindow):
         ragged_layout=None,
         max_rows_per_req: Optional[int] = None,
         live=None,
+        raw_bs: Optional[int] = None,
     ) -> NPUWindowLayout:
         pos = positions.reshape(-1).to(torch.int64)
         rows = int(pos.numel())
@@ -243,6 +231,12 @@ class NPURequestWindow(RequestWindow):
             owner = ragged_verify_token_rows(ragged_layout, rows).to(
                 device=device, dtype=torch.int64
             )
+            if raw_bs is not None:
+                # Ragged padding maps to owner bs, including unused bucket rows.
+                in_prefix = owner < raw_bs
+                if live_rows is not None:
+                    in_prefix &= live_rows
+                live_rows = in_prefix
             row_req = slots[owner.clamp_max(bs - 1)]
             live_req = (
                 torch.zeros(bs + 1, dtype=torch.int32, device=device).scatter_add_(
@@ -372,23 +366,14 @@ class NPURequestWindowMemory(RequestWindowMemory):
     window_cls = NPURequestWindow
 
 
-class NPURequestWindowController:
-    """Bind forward metadata to the row-style window for one attention backend."""
+class NPURequestWindowController(msgspec.Struct, kw_only=True, frozen=True):
+    """Bind eager and captured metadata without activating a different window."""
 
-    def __init__(
-        self,
-        *,
-        window: NPURequestWindow,
-        page_size: int,
-        sliding_window: int,
-        device: torch.device,
-        graph_tokens_per_req: int,
-    ) -> None:
-        self.window = window
-        self.page_size = page_size
-        self.sliding_window = sliding_window
-        self.device = device
-        self.graph_tokens_per_req = graph_tokens_per_req
+    window: NPURequestWindow
+    page_size: int
+    sliding_window: int
+    device: torch.device
+    graph_tokens_per_req: int
 
     @staticmethod
     def _request_slots(forward_batch, bs: int) -> torch.Tensor:
@@ -409,8 +394,7 @@ class NPURequestWindowController:
         floor = getattr(forward_batch, "encoder_swa_row_floor", None)
         if floor is not None:
             floor = floor.reshape(-1)[:rows].to(device=self.device, dtype=torch.int64)
-            if floor.numel() < rows:
-                floor = torch.cat([floor, floor.new_zeros(rows - floor.numel())])
+            floor = _zero_pad(floor, rows)
         return self.window.build_extend_layout(
             self._request_slots(forward_batch, forward_batch.batch_size),
             forward_batch.positions.reshape(-1)[:rows],
@@ -430,28 +414,16 @@ class NPURequestWindowController:
         ragged_layout,
         is_idle: bool = False,
     ) -> NPUWindowLayout:
-        live = (
-            None
-            if is_idle
-            else token_live_rows(
-                forward_batch,
-                rows,
-                raw_bs,
-                self.page_size,
-                self.device,
-                tokens_per_req=width,
-                ragged_layout=ragged_layout,
-            )
-        )
-        if live is None:
+        if is_idle or raw_bs <= 0 or forward_batch.positions.numel() < rows:
             req = torch.zeros(bs, dtype=torch.int64, device=self.device)
             positions = torch.zeros(rows, dtype=torch.int64, device=self.device)
             live = torch.zeros(rows, dtype=torch.bool, device=self.device)
         else:
-            req = self._request_slots(forward_batch, bs)
-            if req.numel() < bs:
-                req = torch.cat([req, req.new_zeros(bs - req.numel())])
+            req = _zero_pad(self._request_slots(forward_batch, bs), bs)
             positions = forward_batch.positions.reshape(-1)[:rows]
+            count = rows if ragged_layout is not None else min(rows, raw_bs * width)
+            loc = forward_batch.out_cache_loc.reshape(-1)[:count]
+            live = _zero_pad(loc >= self.page_size, rows)
         return self.window.build_direct_layout(
             req,
             positions,
@@ -460,56 +432,49 @@ class NPURequestWindowController:
             max_rows_per_req=width,
             window=self.sliding_window,
             live=live,
+            raw_bs=raw_bs,
         )
 
-    def init_forward(self, fm, forward_batch, *, ragged_layout=None) -> None:
-        if forward_batch.forward_mode.is_extend_without_speculative():
-            self._bind_layout(fm, self._extend_layout(forward_batch))
-        else:
-            self._init_step(fm, forward_batch, ragged_layout, graph=False)
-
-    def _init_step(self, fm, forward_batch, ragged_layout, *, graph: bool) -> None:
+    def init_forward(
+        self,
+        fm,
+        forward_batch,
+        *,
+        ragged_layout=None,
+        graph_shape: Optional[tuple[int, int]] = None,
+    ) -> None:
+        """Capture uses the backend's (token rows, maximum tokens per request)."""
         mode = forward_batch.forward_mode
-        if mode.is_decode():
-            width, ragged_layout = 1, None
-        elif mode.is_target_verify():
-            width = (
-                self.graph_tokens_per_req
-                if graph
-                else int(forward_batch.spec_info.draft_token_num)
-            )
-        else:
+        if graph_shape is None and mode.is_extend_without_speculative():
+            self._extend_layout(forward_batch).bind(fm)
             return
-        if ragged_layout is None:
-            bs = int(forward_batch.batch_size)
-            rows = bs * width
+        if not (mode.is_decode() or mode.is_target_verify()):
+            return
+        if mode.is_decode():
+            ragged_layout = None
+        bs = ragged_layout.bs if ragged_layout is not None else forward_batch.batch_size
+        if graph_shape is None:
+            width = (
+                1 if mode.is_decode() else int(forward_batch.spec_info.draft_token_num)
+            )
+            rows = (
+                ragged_layout.graph_num_tokens
+                if ragged_layout is not None
+                else bs * width
+            )
+            raw_bs = bs
         else:
-            bs = int(ragged_layout.bs)
-            rows = int(ragged_layout.graph_num_tokens)
-        padding = getattr(forward_batch, "num_padding", 0) if graph else 0
-        layout = self._step_layout(
+            rows, width = graph_shape
+            raw_bs = bs - int(getattr(forward_batch, "num_padding", 0) or 0)
+            fm._window_in_graph_mode = None
+        self._step_layout(
             forward_batch,
             bs=bs,
             rows=rows,
-            raw_bs=bs - int(padding or 0),
+            raw_bs=raw_bs,
             width=width,
             ragged_layout=ragged_layout,
-        )
-        self._bind_layout(fm, layout)
-        if graph:
-            fm._window_in_graph_mode = None
-
-    def _bind_layout(self, metadata, layout: NPUWindowLayout):
-        metadata.request_window_layout = layout
-        metadata.swa_loc = layout.write_loc
-        metadata.dsv41_win_sparse_indices = layout.indices.unsqueeze(1).contiguous()
-        metadata.dsv41_win_topk_length = layout.lengths.unsqueeze(1).contiguous()
-        metadata.swa_page_table = layout.page_table
-
-    def init_graph_metadata(
-        self, metadata, forward_batch, *, ragged_layout=None
-    ) -> None:
-        self._init_step(metadata, forward_batch, ragged_layout, graph=True)
+        ).bind(fm)
 
     def refresh_graph_in_graph(
         self,
@@ -536,8 +501,3 @@ class NPURequestWindowController:
             )
         )
         self.window.prepared = None
-
-    def activate(self, metadata) -> None:
-        layout = getattr(metadata, "request_window_layout", None)
-        if layout is not None:
-            self.window.activate(layout)
