@@ -77,6 +77,8 @@ class _Adder(PrefillAdder):
         self.rem_chunk_tokens = 0
         self.chunked_req_waits = False
         self.kv_shard_granule = 0
+        self.page_size = 1
+        self.exact_chunk_fill = False
 
     def add_chunked_req(self, req, chunk_tokens, truncation_align_size=None):
         self._admit(req)

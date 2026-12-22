@@ -998,7 +998,12 @@ class PrefillAdder:
             or is_cp_sharded_padded()
         ):
             return budget
-        return min(budget, max(self.rem_input_tokens, 0))
+        # Mixed decode can leave a partial page. Match the compute charge in
+        # _update_prefill_budget, which rounds only outside exact chunk fill.
+        remaining = max(self.rem_input_tokens, 0)
+        if not self.exact_chunk_fill:
+            remaining = remaining // self.page_size * self.page_size
+        return min(budget, remaining)
 
     @capacity_decision
     def add_chunked_req(
@@ -1136,24 +1141,15 @@ class PrefillAdder:
         request_slot_reserve = self._request_slot_reserve_for_req(
             req, extend_input_len=new_len
         )
-        if is_cp_sharded_padded():
-            storage_input_len = get_cp_sharded_padded_allocation_tokens(
-                new_len, prefix_tokens=req.prefix_len
-            )
-        else:
-            storage_input_len = self.ceil_paged_tokens(new_len)
-        # For fixed/SWA budgets (`not prices_by_demand`), re-check capacity
-        # unconditionally so per-request overhead, state slots, remaining_current,
-        # CP padding, and chunk-grid alignment cannot exceed allocatable KV.
-        # `ChainPrefillBudget` already sizes the continuation in `fit_chunk`
-        # except for any unseen `request_slot_reserve`.
-        if (
-            request_slot_reserve or not self.memory_budget.prices_by_demand
-        ) and not self.memory_budget.can_allocate_prefill(
+        # The memory budget chose this chunk (`fit_chunk`); only a request
+        # slot reserve, which it does not see, is checked again.
+        if request_slot_reserve and not self.memory_budget.can_allocate_prefill(
             state_slots=self._state_slots_for_req(req),
             request_rows=self._request_rows_for_req(req),
             paged_input=(
-                storage_input_len + self.per_req_token_overhead + request_slot_reserve
+                self._storage_tokens(new_len, prefix_tokens=req.prefix_len)
+                + self.per_req_token_overhead
+                + request_slot_reserve
             ),
             extend_input_len=new_len,
             max_new_tokens=self._swa_new_tokens(req) if not truncated else 0,

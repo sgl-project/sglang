@@ -453,6 +453,32 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
                 self.assertGreaterEqual(adder.rem_total_tokens, 0)
 
+    def test_continuation_respects_page_charge_after_mixed_decode(self):
+        # A mixed decode row can leave a non-page-aligned input budget.
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_token_allocator.available_size.return_value = 4096
+        for exact, mixed, expected in (
+            (False, 63, 128),
+            (True, 63, 129),
+            (False, 129, 0),
+        ):
+            with self.subTest(exact=exact, mixed=mixed):
+                adder = self.create_adder(
+                    page_size=64,
+                    rem_chunk_tokens=192,
+                    rem_input_tokens=192,
+                    num_mixed_decode_tokens=mixed,
+                )
+                adder.exact_chunk_fill = exact
+                req = self.create_shared_req("mixed-decode")
+                req.prefix_len = 64
+                req.full_untruncated_fill_ids = list(range(2048))
+                limit = adder.chunk_reservation_budget(req)
+                self.assertIs(adder.add_chunked_req(req, limit), req)
+                self.assertEqual(req.extend_len, expected)
+                self.assertEqual(adder.rem_input_tokens, 192 - mixed - expected)
+
     def test_a_second_unfinished_chunk_is_refused(self):
         """Only one chunked request is tracked: a request that needs a chunk
         while one is unfinished is refused and leaves the budget unchanged,
@@ -581,7 +607,9 @@ class TestPrefillAdder(CustomTestCase):
         before_total = adder.memory_budget.total_offset
         before_current = adder.memory_budget.current_offset
 
-        self.assertIs(adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req)
+        self.assertIs(
+            adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req
+        )
         self.assertTrue(adder.chunked_req_waits)
         self.assertEqual(adder.can_run_list, [])
         self.assertIsNone(req.extend_end)
@@ -602,7 +630,9 @@ class TestPrefillAdder(CustomTestCase):
         req = self.create_shared_req("tight-overhead")
         req.prefix_len = 8192
         req.full_untruncated_fill_ids = list(range(24576))
-        self.assertIs(adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req)
+        self.assertIs(
+            adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req
+        )
         self.assertEqual(req.extend_len, 6080)
         self.assertEqual(adder.memory_budget.remaining_current, 0)
         # Current main commits the unfinished rest into the total budget.
@@ -617,7 +647,9 @@ class TestPrefillAdder(CustomTestCase):
         req = self.create_shared_req("tight-current")
         req.prefix_len = 64
         req.full_untruncated_fill_ids = list(range(2048))
-        self.assertIs(adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req)
+        self.assertIs(
+            adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req
+        )
         self.assertEqual(req.extend_len, 128)
         self.assertEqual(adder.memory_budget.remaining_current, 0)
 
@@ -629,7 +661,9 @@ class TestPrefillAdder(CustomTestCase):
         req = self.create_shared_req("one-page-left")
         req.prefix_len = 64
         req.full_untruncated_fill_ids = list(range(1024))
-        self.assertIs(adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req)
+        self.assertIs(
+            adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req
+        )
         self.assertIsNone(req.extend_end)
         self.assertEqual(adder.can_run_list, [])
 
@@ -645,7 +679,9 @@ class TestPrefillAdder(CustomTestCase):
                 req = self.create_shared_req(f"sharded-overhead-{avail}")
                 req.prefix_len = 64
                 req.full_untruncated_fill_ids = list(range(2048))
-                self.assertIs(adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req)
+                self.assertIs(
+                    adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req
+                )
                 if expected_len is None:
                     self.assertIsNone(req.extend_end)
                     self.assertEqual(adder.can_run_list, [])
@@ -665,7 +701,9 @@ class TestPrefillAdder(CustomTestCase):
         req = self.create_shared_req("mamba-state")
         req.prefix_len = 64
         req.full_untruncated_fill_ids = list(range(1024))
-        self.assertIs(adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req)
+        self.assertIs(
+            adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req
+        )
         self.assertEqual(req.extend_len, 192)
         self.assertEqual(adder.memory_budget.remaining_current, 0)
 
@@ -691,7 +729,10 @@ class TestPrefillAdder(CustomTestCase):
                         "chunked", priority=0, max_new_tokens=128
                     )
                     req.full_untruncated_fill_ids = list(range(500))
-                    self.assertIs(adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req)
+                    self.assertIs(
+                        adder.add_chunked_req(req, adder.chunk_reservation_budget(req)),
+                        req,
+                    )
                     self.assertEqual(req.extend_end, expected)
                     self.assertEqual(
                         adder.can_run_list, [] if expected is None else [req]
@@ -700,6 +741,22 @@ class TestPrefillAdder(CustomTestCase):
                         self.assertEqual(adder.memory_budget.remaining_current, 0)
                     if ring:
                         self.assertEqual(adder.memory_budget.remaining_window_tokens, 0)
+
+    def test_finishing_chunk_needs_window_space_for_decode(self):
+        self.mock_tree_cache.sliding_window_size = 128
+        self.mock_token_allocator.full_available_size.return_value = 4096
+        self.mock_token_allocator.available_size.return_value = 4096
+        req = self.create_shared_req("last-chunk", max_new_tokens=8)
+        req.prefix_len = 64
+        req.full_untruncated_fill_ids = list(range(128))
+        # The last 64 prompt rows and one page fit, but decode still needs 8.
+        for window, admitted in ((128, False), (136, True)):
+            with self.subTest(window=window):
+                self.mock_token_allocator.swa_available_size.return_value = window
+                adder = self._swa_budget_adder(page_size=64, rem_chunk_tokens=512)
+                adder.add_chunked_req(req, adder.chunk_reservation_budget(req))
+                self.assertEqual(adder.can_run_list, [req] if admitted else [])
+                self.assertEqual(adder.chunked_req_waits, not admitted)
 
     def test_cp_sharded_padded_continuation_fits_tail_and_overhead(self):
         """CP padded continuations count existing prefix tail without exceeding
@@ -744,7 +801,9 @@ class TestPrefillAdder(CustomTestCase):
             req = self.create_shared_req("cp-padded")
             req.prefix_len = 50
             req.full_untruncated_fill_ids = list(range(300))
-            self.assertIs(adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req)
+            self.assertIs(
+                adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req
+            )
             self.assertEqual(req.extend_len, 78)
             self.assertEqual(adder.memory_budget.remaining_current, 0)
 

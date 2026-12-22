@@ -401,40 +401,30 @@ class PrefillBudget:
         chunk_align: int | None = None,
         per_req_token_overhead: int | None = None,
     ) -> int | None:
-        remaining_full = (
-            int(min(self.remaining_current, self.remaining_total))
-            - state_slots * self.state_slot_cost
-        )
+        # Price state and overhead before converting free pages into a cut.
+        if not self.state_slots_fit(state_slots):
+            return None
         overhead = (
             self.page_size if per_req_token_overhead is None else per_req_token_overhead
         )
-        candidate = min(extend_input_len, chunk_limit)
+        free = (
+            int(min(self.remaining_current, self.remaining_total))
+            - state_slots * self.state_slot_cost
+            - overhead
+        )
+        if free < 0:
+            return None
+        cap = free // self.page_size * self.page_size
         if is_cp_sharded_padded():
-            prefix_tokens = getattr(req, "prefix_len", 0)
-            needed = (
-                get_cp_sharded_padded_allocation_tokens(
-                    candidate, prefix_tokens=prefix_tokens
-                )
-                + overhead
-            )
-            if needed <= remaining_full:
-                return chunk_limit
-            if remaining_full < overhead:
-                return None
-            groups = (remaining_full - overhead) // self.page_size
-            tail = -(-prefix_tokens // self.page_size) * self.page_size - prefix_tokens
-            cap = groups * self.page_size + tail
-        else:
-            if self.ceil_paged_tokens(candidate) + overhead <= remaining_full:
-                return chunk_limit
-            cap = max(
-                ((remaining_full - overhead) // self.page_size) * self.page_size,
-                0,
-            )
+            # The prefix already owns the tail of its last logical CP page.
+            prefix = req.prefix_len
+            cap += self.ceil_paged_tokens(prefix) - prefix
+        if min(extend_input_len, chunk_limit) <= cap:
+            return chunk_limit
         if chunk_align:
             granule = chunk_granule(self.page_size, chunk_align)
             cap = cap // granule * granule
-        return min(chunk_limit, cap) if cap > 0 else None
+        return cap if cap > 0 else None
 
     def reserve(
         self,
@@ -652,6 +642,26 @@ class SWAPrefillBudget(PrefillBudget):
                 available_tokens - self.page_size,
             )
         return available if available > 0 else None
+
+    def fit_chunk(
+        self, req, *, extend_input_len, max_new_tokens, chunk_limit, **kwargs
+    ) -> int | None:
+        limit = super().fit_chunk(
+            req,
+            extend_input_len=extend_input_len,
+            max_new_tokens=max_new_tokens,
+            chunk_limit=chunk_limit,
+            **kwargs,
+        )
+        if limit is None or self.req_ring:
+            return limit
+        # A finishing chunk also needs the window headroom for decode.
+        needed = self.swa_tokens(
+            min(extend_input_len, limit),
+            max_new_tokens if extend_input_len <= limit else 0,
+            chunk_limit=chunk_limit,
+        )
+        return limit if needed <= self.remaining_window_tokens else None
 
     def can_allocate_prefill(
         self,
