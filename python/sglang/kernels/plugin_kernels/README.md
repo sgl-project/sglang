@@ -26,7 +26,7 @@ srt/kernel_plugins/          # SGLang's integration
 
 | Hardware | Server flag | Library |
 | --- | --- | --- |
-| `nvidia/` | `--enable-nvidia-megakernel` | [sgl-nvidia-mega](https://github.com/sgl-project/sgl-nvidia-mega) |
+| `nvidia/` | `--enable-megakernel` | [sgl-nvidia-mega](https://github.com/sgl-project/sgl-nvidia-mega) |
 | `amd/` | `--enable-amd-monokernel` | [sgl-amd-mono](https://github.com/sgl-project/sgl-amd-mono) |
 | `xpu/` | `--enable-xpu-monokernel` | [sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu) |
 
@@ -70,12 +70,11 @@ with `register(architecture=..., target=..., path=...)`. Platform defaults
 can use `find_target_registration()` to consult registration metadata before
 loading a provider.
 
-Exact matches are selected automatically and checked against the resolved
-launch settings. A platform can implement `requires_megakernel()` for
-checkpoints or launch modes that need a provider even when no entry registered.
-A platform that sets `accepts_legacy_megakernel_flag` accepts the existing
-NVIDIA flag as a deprecated explicit request. The launcher records the selection
-so a model worker can verify it against the registrations loaded at startup.
+Pass `--enable-megakernel` to select an exact match and validate it against the
+resolved launch settings. Without the flag, SGLang uses the ordinary model
+path. An explicit request fails at startup if there is no exact match. The
+launcher records the selection so a model worker can verify it against the
+registrations loaded at startup.
 Installation in an out-of-tree model worker requires the platform execution
 lifecycle.
 

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -15,12 +14,9 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     find_target_registration,
 )
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
-from sglang.srt.arg_groups.overrides import declare_resolution
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
-
-logger = logging.getLogger(__name__)
 
 
 class MegakernelSelection(msgspec.Struct, frozen=True):
@@ -40,19 +36,13 @@ def select_oot_megakernel(server_args: ServerArgs) -> None:
     """Resolve the exact registration from metadata before other settings use it."""
     from sglang.srt.platforms import current_platform
 
-    if not current_platform.is_out_of_tree():
-        return
     cfg = resolving_view(server_args)
-    requested = cfg.enable_nvidia_megakernel
-    capabilities = current_platform.capabilities
-    if requested and not (
-        capabilities.supports_megakernel and capabilities.accepts_legacy_megakernel_flag
-    ):
-        raise ValueError(
-            f"--enable-nvidia-megakernel is unsupported on {current_platform.device_name}"
-        )
-    if not capabilities.supports_megakernel:
+    if not cfg.enable_megakernel or not current_platform.is_out_of_tree():
         return
+    if not current_platform.capabilities.supports_megakernel:
+        raise ValueError(
+            f"--enable-megakernel is unsupported on {current_platform.device_name}"
+        )
 
     target = current_platform.get_megakernel_target()
     if not isinstance(target, str) or not target:
@@ -63,30 +53,20 @@ def select_oot_megakernel(server_args: ServerArgs) -> None:
     hf_config = model_config_of(server_args).hf_config
     registration = find_target_registration(hf_config.architectures, target=target)
     if registration is None:
-        if requested or current_platform.requires_megakernel(cfg, hf_config):
-            raise ValueError(
-                f"a megakernel is required but no provider is registered for "
-                f"{hf_config.architectures} on {target}"
-            )
-        return
+        raise ValueError(
+            f"--enable-megakernel: no provider is registered for "
+            f"{hf_config.architectures} on {target}"
+        )
 
     architecture, path = registration
-    if cfg.enable_amd_monokernel:
-        raise ValueError(
-            "an out-of-tree megakernel cannot be used with --enable-amd-monokernel"
-        )
+    for name in ("enable_amd_monokernel", "enable_xpu_monokernel"):
+        if getattr(cfg, name, False):
+            raise ValueError(
+                f"--enable-megakernel cannot be used with --{name.replace('_', '-')}"
+            )
     server_args._oot_megakernel_selection = MegakernelSelection(
         architecture, target, path, MEGAKERNEL_API_VERSION
     )
-    if requested:
-        logger.warning(
-            "--enable-nvidia-megakernel is deprecated on %s; the provider is selected automatically",
-            current_platform.device_name,
-        )
-        # Keep the raw input for diagnostics and prevent entry into stock CUDA dispatch.
-        declare_resolution(
-            server_args, "select_oot_megakernel", enable_nvidia_megakernel=False
-        )
 
 
 def load_selected_oot_megakernel(server_args: ServerArgs) -> MegakernelSpec | None:

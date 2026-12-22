@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SGLang's binding to the NVIDIA megakernel plugins behind --enable-nvidia-megakernel.
+"""SGLang's binding to the NVIDIA megakernel plugins behind --enable-megakernel.
 
 It checks a plugin's spec against the resolved configuration at startup, builds it
 once the model is prepared, and installs the whole-step dispatch on the model. It is
@@ -56,7 +56,12 @@ from sglang.srt.arg_groups.model_override_base import model_config_of, resolving
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd.binding import msa_serves
 from sglang.srt.kernel_plugins.nvidia.eagle_binding import EagleBinding
-from sglang.srt.kernel_plugins.nvidia.settings import ENTRY_POINT, FLAG, FLAG_SETS_ENV
+from sglang.srt.kernel_plugins.nvidia.settings import (
+    ENTRY_POINT,
+    FLAG,
+    FLAG_SETS_ENV,
+    nvidia_megakernel_requested,
+)
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
     select_verify_intermediate_state_indices,
@@ -1270,7 +1275,7 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
     listing every reason. The model processes, started after it, inherit what it sets
     for the spec (FLAG_SETS_ENV)."""
     cfg = resolving_view(server_args)
-    if not cfg.enable_nvidia_megakernel:
+    if not nvidia_megakernel_requested(cfg):
         return
     archs = model_config_of(server_args).hf_config.architectures
     if msa_serves(archs) and not cfg.enable_amd_monokernel:
@@ -1319,11 +1324,11 @@ class _InstalledMegakernel(msgspec.Struct, frozen=True):
 
 
 def megakernel_enabled() -> bool:
-    """Whether this server runs with --enable-nvidia-megakernel."""
+    """Whether this server uses the in-tree megakernel path."""
     # the model loader also runs without a server's config (tools, unit tests)
     if not get_context().is_config_namespace_published("exec"):
         return False
-    return get_exec().kernel.enable_nvidia_megakernel
+    return nvidia_megakernel_requested(get_exec().kernel)
 
 
 def _kimi_build_widths(

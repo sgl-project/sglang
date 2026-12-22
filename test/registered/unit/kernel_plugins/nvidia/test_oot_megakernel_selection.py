@@ -14,6 +14,7 @@ from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt import platforms
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.kernel_plugins import megakernel
+from sglang.srt.kernel_plugins.amd.binding import selected_monokernel
 from sglang.srt.kernel_plugins.nvidia import binding
 from sglang.srt.platforms.interface import (
     PlatformCapabilities,
@@ -36,13 +37,9 @@ class FakePlatform(SRTPlatform):
     device_name = "fake"
     capabilities = PlatformCapabilities(supports_megakernel=True)
     target = TARGET
-    required = False
 
     def get_megakernel_target(self):
         return self.target
-
-    def requires_megakernel(self, server_args, hf_config):
-        return self.required
 
 
 class TestOutOfTreeMegakernelSelection(unittest.TestCase):
@@ -90,12 +87,12 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
     def register_provider(self, path=PATH):
         registry.register(architecture=ARCH, target=TARGET, path=path)
 
-    def select(self, **options):
-        args = server_args(**options)
+    def select(self, *, enabled=True, **options):
+        args = server_args(enable_megakernel=enabled, **options)
         megakernel.select_oot_megakernel(args)
         return args
 
-    def test_automatic_selection_records_a_lazy_picklable_identity(self):
+    def test_explicit_selection_records_a_lazy_picklable_identity(self):
         registry.register(architecture=ARCH, path="unused_cuda_provider:SPEC")
         self.register_provider()
         with patch.object(registry.importlib, "import_module") as import_module:
@@ -115,49 +112,45 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not yet support installing"):
             megakernel.check_oot_megakernel_worker(child_args)
 
-    def test_architecture_default_and_foreign_target_keep_the_regular_path(self):
+    def test_disabled_flag_skips_selection_even_with_an_exact_registration(self):
+        self.register_provider()
+        with patch.object(self.platform, "get_megakernel_target") as get_target:
+            args = self.select(enabled=False)
+        get_target.assert_not_called()
+        self.assertIsNone(megakernel.get_oot_megakernel_selection(args))
+        megakernel.validate_oot_megakernel(args)
+        megakernel.check_oot_megakernel_worker(args)
+
+    def test_explicit_request_requires_an_exact_registration(self):
         registry.register(architecture=ARCH, path="unused_cuda_provider:SPEC")
         registry.register(
             architecture=ARCH, target="different", path="unused_other:SPEC"
         )
-        with patch.object(registry.importlib, "import_module") as import_module:
-            args = self.select()
-            megakernel.validate_oot_megakernel(args)
-            megakernel.check_oot_megakernel_worker(args)
-            import_module.assert_not_called()
-
-    def test_required_launch_refuses_when_the_plugin_did_not_register(self):
-        self.platform.required = True
         with self.assertRaisesRegex(
             ValueError, f"no provider is registered.*{ARCH}.*{TARGET}"
         ):
             self.select()
 
-    def test_legacy_flag_is_a_warned_explicit_request_on_opted_in_platforms(self):
-        self.platform.capabilities = PlatformCapabilities(
-            supports_megakernel=True, accepts_legacy_megakernel_flag=True
-        )
-        with self.assertRaisesRegex(ValueError, f"no provider is registered.*{TARGET}"):
-            self.select(enable_nvidia_megakernel=True)
+    def test_oot_flag_does_not_enable_nvidia_or_msa_dispatch(self):
         self.register_provider()
-        with self.assertLogs(megakernel.logger, "WARNING") as logs:
-            args = self.select(enable_nvidia_megakernel=True)
-        self.assertEqual(len(logs.records), 1)
-        self.assertIn("deprecated", logs.output[0])
-        self.assertTrue(args.enable_nvidia_megakernel)
-        self.assertFalse(resolving_view(args).enable_nvidia_megakernel)
+        args = self.select()
+        cfg = resolving_view(args)
+        self.assertTrue(cfg.enable_megakernel)
+        binding.handle_nvidia_megakernel(args)
+        self.assertIsNone(selected_monokernel(cfg))
 
-    def test_platform_without_legacy_alias_rejects_explicit_flag(self):
+    def test_platform_without_megakernel_support_rejects_explicit_flag(self):
+        self.platform.capabilities = PlatformCapabilities()
         self.register_provider()
         with self.assertRaisesRegex(ValueError, "unsupported on fake"):
-            self.select(enable_nvidia_megakernel=True)
+            self.select()
 
-    def test_in_tree_selection_leaves_the_nvidia_flag_alone(self):
+    def test_in_tree_selection_leaves_the_flag_for_nvidia_or_msa(self):
         self.platform._enum = PlatformEnum.CUDA
         self.register_provider()
-        args = self.select(enable_nvidia_megakernel=True)
+        args = self.select()
         self.assertIsNone(megakernel.get_oot_megakernel_selection(args))
-        self.assertTrue(resolving_view(args).enable_nvidia_megakernel)
+        self.assertTrue(resolving_view(args).enable_megakernel)
 
     def test_invalid_match_refuses_with_the_registry_reason(self):
         self.register_provider("provider_does_not_exist:SPEC")

@@ -1,4 +1,4 @@
-"""CPU checks of --enable-nvidia-megakernel's startup resolution."""
+"""CPU checks of --enable-megakernel's startup resolution."""
 
 import os
 import pickle
@@ -45,7 +45,7 @@ class TestMegakernelGuards(CustomTestCase):
 
     def test_launch_checks_use_resolved_settings_and_provider_support(self):
         registry.register(architecture=ARCH, path="_fakes:SPEC")
-        args = server_args(enable_nvidia_megakernel=True, speculative_algorithm=None)
+        args = server_args(enable_megakernel=True, speculative_algorithm=None)
         declare_resolution(
             args, "test", pp_size=2, enable_lora=True, speculative_algorithm="DSPARK"
         )
@@ -144,7 +144,7 @@ class TestFlagSetsEnv(CustomTestCase):
             patch.object(binding, "model_config_of", return_value=model_config),
         ):
             binding.handle_nvidia_megakernel(
-                server_args(**{"enable_nvidia_megakernel": True, **kw})
+                server_args(**{"enable_megakernel": True, **kw})
             )
 
     def test_an_unset_variable_is_set_and_logged(self):
@@ -158,7 +158,7 @@ class TestFlagSetsEnv(CustomTestCase):
         registry.register(architecture=ARCH, target=ISA, path="_fakes:REPLICATED")
         hf_config = SimpleNamespace(architectures=[ARCH])
         model_config = SimpleNamespace(hf_config=hf_config, dtype="bfloat16")
-        args = server_args(enable_nvidia_megakernel=True, base_gpu_id=1)
+        args = server_args(enable_megakernel=True, base_gpu_id=1)
 
         def device_target(gpu_id=None):
             return ISA if gpu_id == 1 else "sm_100"
@@ -204,7 +204,7 @@ class TestFlagSetsEnv(CustomTestCase):
         self.assertEqual(os.environ[REPLICATION], "0")
 
     def test_without_the_flag_nothing_is_set(self):
-        self.resolve(enable_nvidia_megakernel=False)
+        self.resolve(enable_megakernel=False)
         self.assertNotIn(REPLICATION, os.environ)
 
     def test_a_spec_that_does_not_require_it_leaves_it_unset(self):

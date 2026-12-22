@@ -118,7 +118,7 @@ class TestMegakernelDraftCapture(CustomTestCase):
         registry_patch.start()
         self.addCleanup(registry_patch.stop)
         registry.register(architecture=ARCH, path="_fakes:SPEC")
-        publish(server_args(enable_nvidia_megakernel=True), role="test")
+        publish(server_args(enable_megakernel=True), role="test")
         self.addCleanup(reset_context)
         view_patch = patch.object(
             MegakernelBinding, "forward_view", return_value=SimpleNamespace(hybrid=None)

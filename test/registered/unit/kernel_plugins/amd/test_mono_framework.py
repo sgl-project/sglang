@@ -588,7 +588,7 @@ class TestMonokernelFramework(CustomTestCase):
     def test_the_nvidia_megakernel_flag_selects_the_msa_backend(self):
         for field, backend in (
             ("enable_amd_monokernel", BACKEND),
-            ("enable_nvidia_megakernel", binding.MSA_BACKEND),
+            ("enable_megakernel", binding.MSA_BACKEND),
         ):
             with self.subTest(field=field):
                 publish(ServerArgs(model_path="dummy", **{field: True}), role="test")
