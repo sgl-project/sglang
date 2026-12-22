@@ -15,9 +15,8 @@ from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.rotary_embedding.yarn import (
     _extend_yarn_cache,
-    yarn_find_correction_range,
+    _yarn_inv_freq,
     yarn_get_mscale_simple,
-    yarn_linear_ramp_mask,
 )
 from sglang.srt.runtime_context import attention_backends
 from sglang.srt.utils import (
@@ -511,28 +510,7 @@ class YaRNScalingMRotaryEmbedding(MRotaryEmbedding):
         )
 
     def _compute_inv_freq(self, scaling_factor: float) -> torch.Tensor:
-        pos_freqs = self.base ** (
-            torch.arange(0, self.rotary_dim, 2, dtype=torch.float) / self.rotary_dim
-        )
-        inv_freq_extrapolation = 1.0 / pos_freqs
-        inv_freq_interpolation = 1.0 / (scaling_factor * pos_freqs)
-        low, high = yarn_find_correction_range(
-            self.beta_fast,
-            self.beta_slow,
-            self.rotary_dim,
-            self.base,
-            self.max_position_embeddings,
-            self.truncate,
-        )
-        inv_freq_mask = (
-            1
-            - yarn_linear_ramp_mask(low, high, self.rotary_dim // 2, dtype=torch.float)
-        ) * self.extrapolation_factor
-        inv_freq = (
-            inv_freq_interpolation * (1 - inv_freq_mask)
-            + inv_freq_extrapolation * inv_freq_mask
-        )
-        return inv_freq
+        return _yarn_inv_freq(self, scaling_factor)
 
     def _ensure_cos_sin_cache_length(self, needed_max_pos: int):
         self.cos_sin_cache, _ = _extend_yarn_cache(

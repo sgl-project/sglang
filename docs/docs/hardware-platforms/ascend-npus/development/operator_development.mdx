@@ -25,7 +25,7 @@ on Ascend hardware.
 <Note>
 The identifiers `sgl_kenel_npu_ops.h`, `KernalHelloworld`, and `retrive_*` (e.g., `retrive_index`,
 `retrive_next_token`, `retrive_next_sibling`) in this guide match the spelling used in the
-upstream [sgl-kernel-npu](https://github.com/sgl-project/sgl-kernel-npu) repository and are kept verbatim for consistency.
+upstream [SGL-Kernel-NPU](https://github.com/sgl-project/sgl-kernel-npu) repository and are kept verbatim for consistency.
 </Note>
 
 ```text
@@ -68,7 +68,7 @@ A complete Ascend C operator consists of two parts:
   data pre-processing, tiling, and kernel launch.
 
 We recommend starting with the
-[helloworld](https://github.com/sgl-project/sgl-kernel-npu/tree/main/csrc/helloworld)
+[helloworld Example Operator](https://github.com/sgl-project/sgl-kernel-npu/tree/main/csrc/helloworld)
 example, a simple operator that performs element-wise addition on two tensors.
 
 ### Step 1: Create the operator directory and files
@@ -264,7 +264,7 @@ TORCH_LIBRARY_IMPL(npu, PrivateUse1, m)
 - Optional parameters use the `Tensor?` annotation, with `c10::optional<T>`
   handling in the impl.
 - For detailed schema syntax, see the
-  [PyTorch Schema Reference](https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/native/README.md#func).
+  [PyTorch Custom Ops Schema Reference](https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/native/README.md#func).
 
 **Implementation binding rules:**
 
@@ -288,12 +288,18 @@ ascendc_library(no_workspace_kernel STATIC
 ```
 
 **For operators requiring workspace** (complex operators), add kernel source to
-`workspace_kernel` with the `-DHAVE_WORKSPACE -DHAVE_TILING` compile flags:
+`workspace_kernel`; this target is compiled with the `-DHAVE_WORKSPACE -DHAVE_TILING`
+flags:
 
 ```cmake
 ascendc_library(workspace_kernel STATIC
     # ... existing kernel files ...
     ${PROJECT_OP_SRC_BASE}/<op_name>/op_kernel/<op_name>_kernel.cpp
+)
+
+ascendc_compile_definitions(workspace_kernel PRIVATE
+    -DHAVE_WORKSPACE
+    -DHAVE_TILING
 )
 ```
 
@@ -361,7 +367,12 @@ the kernel, registering the torch op, building), and installing the
 `sgl-kernel-npu` wheel, call the operator in SGLang as follows:
 
 ```python
-import sgl_kernel_npu  # Loading the library auto-triggers libsgl_kernel_npu.so loading
+import torch
+import sgl_kernel_npu  # Importing the package triggers libsgl_kernel_npu.so loading
+
+# The helloworld kernel reads input tensors as fp16
+x = torch.randn(2048, dtype=torch.float16, device="npu")
+y = torch.randn(2048, dtype=torch.float16, device="npu")
 
 # Call the operator
 result = torch.ops.npu.helloworld(x, y)
@@ -496,7 +507,7 @@ submitting a PR.
 ## Submitting a PR
 
 1. **Fork the repo**: Fork
-   [sgl-kernel-npu](https://github.com/sgl-project/sgl-kernel-npu) on GitHub,
+   [SGL-Kernel-NPU](https://github.com/sgl-project/sgl-kernel-npu) on GitHub,
    then clone locally.
 2. **Create a branch**: Create a new branch from `main`, e.g.,
    `feature/add-my-op`.
