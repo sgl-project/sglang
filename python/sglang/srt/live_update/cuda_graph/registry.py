@@ -189,7 +189,7 @@ class GraphRegistry:
         return self._hook is not None
 
     @contextlib.contextmanager
-    def scope(self, tag: str, *, operators=()):
+    def scope(self, tag: str, *, operators=None):
         from sglang.srt.live_update.cuda_graph.forward import (
             STAGE_PREPARE,
             ForwardSites,
@@ -201,6 +201,12 @@ class GraphRegistry:
 
         self.arm()
         outer = not self._tags
+        if operators is None:
+            from sglang.srt.live_update.cuda_graph.operator_update import (
+                serving_operators,
+            )
+
+            operators = serving_operators() if outer else ()
         if not outer and operators:
             raise ValueError("register operators on the outer capture scope")
         self._tags.append(tag)
@@ -834,7 +840,16 @@ class GraphRegistry:
         previous, entry.installed = entry.installed, graph_exec
         if "replay" not in g.__dict__:
             # The closures hold the entry, which holds the graph weakly: no reference cycle through the graph.
+            raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+
             def replay():
+                if raw_stream is not None and not entry.scratch:
+                    # Query the caller's stream every time, even after an
+                    # install on a different thread. No stream object needed.
+                    driver.launch(
+                        entry.installed, raw_stream(torch.cuda.current_device())
+                    )
+                    return
                 stream = torch.cuda.current_stream()
                 for buf in entry.scratch.values():
                     # A reset or GC can follow an asynchronous replay on another stream.

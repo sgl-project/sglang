@@ -96,7 +96,13 @@ def _unique_sites(op, entries):
 
 
 def prepare_operator(
-    op: Operator, candidate, entries, *, kernel_paths=(), tolerance=None
+    op: Operator,
+    candidate,
+    entries,
+    *,
+    kernel_paths=(),
+    tolerance=None,
+    equivalent=False,
 ):
     """Return a verified local swap and launcher, or refuse the whole edit.
 
@@ -147,11 +153,19 @@ def prepare_operator(
             for layout in layouts:
                 for seed in (17, 73):
                     args = _scratch(layout, seed)
+                    reference = None
                     for fn in (op.fn, candidate):
                         left = _run_stage(fn, args, op.output, float("nan"))
                         right = _run_stage(fn, args, op.output, 0)
                         if not _same_bytes(left, right):
                             raise GraphUpdateRefused("stateful or partial stage output")
+                        if (
+                            equivalent
+                            and reference is not None
+                            and not _same_bytes(reference, left)
+                        ):
+                            raise GraphUpdateRefused("dispatch changed stage output")
+                        reference = left
                     pairs.append((args, {}))
             swap = verify_stage_swap(
                 OpSwap(op=op.key, **common), op.fn, candidate, pairs

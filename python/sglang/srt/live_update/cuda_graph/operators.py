@@ -16,7 +16,7 @@ from types import FunctionType
 
 import torch
 
-from sglang.srt.live_update.cuda_graph import driver, topology
+from sglang.srt.live_update.cuda_graph import driver
 from sglang.srt.live_update.cuda_graph.recording import (
     OpSite,
     TensorMeta,
@@ -106,7 +106,7 @@ def dense_layout(values, output):
     return tuple(layout)
 
 
-def _site(op, raw, nodes, args, frozen, result):
+def _site(op, nodes, args, frozen, result):
     if not nodes or any(driver.node_kind(n) != "kernel" for n in nodes):
         raise GraphUpdateRefused("not a local kernel chain")
     if op.output is None:
@@ -118,9 +118,18 @@ def _site(op, raw, nodes, args, frozen, result):
     if result is not None or len(nodes) != 1:
         raise GraphUpdateRefused("expected a single output-buffer launch")
     dense_layout(frozen, op.output)
-    return OpSite(
-        op.key, tuple(topology.ordered_subgraph_nodes(raw, nodes)), frozen, {}
+    return OpSite(op.key, nodes, frozen, {})
+
+
+def _frontier(stream):
+    """The immediate predecessor(s) of the next launch on this stream."""
+    cu = driver.cu
+    status, _, graph, deps, _, count = driver.ok(
+        cu.cuStreamGetCaptureInfo(cu.CUstream(stream)), "cuStreamGetCaptureInfo"
     )
+    if int(status) != int(cu.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE):
+        raise GraphUpdateRefused("lost operator capture")
+    return graph, tuple(deps or ())[:count]
 
 
 @contextmanager
@@ -155,9 +164,7 @@ def observe_operators(registry, operators):
         if threading.get_ident() != owner or not registry.observing_operators():
             return
         stream = torch.cuda.current_stream().cuda_stream
-        raw = driver.capturing_graph(stream)
-        if raw is None:
-            return
+        raw, frontier = _frontier(stream)
         op = selected[code]
         registry.begin_operator(raw, op.key)
         frame = sys._getframe(1)
@@ -180,7 +187,12 @@ def observe_operators(registry, operators):
                 ):
                     raise GraphUpdateRefused("unsupported tensor view")
             frozen = _freeze_value(args)
-            before = {int(n) for n in driver.nodes(raw)}
+            # Avoid two full graph walks per layer for single-launch stages.
+            before = (
+                {int(n) for n in driver.nodes(raw)}
+                if op.output is None
+                else (driver.node_count(raw), {int(n) for n in frontier})
+            )
             pending[id(frame)] = raw, stream, before, args, frozen
         except (GraphUpdateRefused, _Unfreezable, ValueError, KeyError) as exc:
             registry.reject_operator(raw, op.key, str(exc) or "unsupported operator")
@@ -194,14 +206,25 @@ def observe_operators(registry, operators):
         raw, stream, before, args, frozen = record
         op = selected[code]
         try:
+            graph, frontier = _frontier(stream)
             if (
                 torch.cuda.current_stream().cuda_stream != stream
-                or int(driver.capturing_graph(stream) or 0) != int(raw)
+                or int(graph) != int(raw)
                 or _freeze_value(args) != frozen
             ):
                 raise GraphUpdateRefused("capture or operator layout changed")
-            nodes = tuple(n for n in driver.nodes(raw) if int(n) not in before)
-            registry.add_operator(raw, _site(op, raw, nodes, args, frozen, result))
+            if op.output is None:
+                nodes = tuple(n for n in driver.nodes(raw) if int(n) not in before)
+            else:
+                count, prior = before
+                if (
+                    driver.node_count(raw) != count + 1
+                    or len(frontier) != 1
+                    or int(frontier[0]) in prior
+                ):
+                    raise GraphUpdateRefused("expected one new stream-local launch")
+                nodes = frontier
+            registry.add_operator(raw, _site(op, nodes, args, frozen, result))
         except (GraphUpdateRefused, _Unfreezable, ValueError) as exc:
             registry.reject_operator(raw, op.key, str(exc) or "unsupported result")
 

@@ -266,6 +266,10 @@ class GraphStep:
         self.updater.undo(receipt)
         return self._receipts.pop()
 
+    def is_latest(self, receipt: GraphReceipt) -> bool:
+        """Never compensate an earlier transaction by undoing a later one."""
+        return bool(self._receipts) and self._receipts[-1] is receipt
+
     @property
     def pending(self) -> int:
         return len(self._receipts)

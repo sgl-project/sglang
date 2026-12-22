@@ -31,8 +31,7 @@ os.environ["SGLANG_LIVE_UPDATE_CUDA_GRAPH"] = "1"
 from sglang.kernels.ops.moe import fused_moe_triton_kernels as moe  # noqa: E402
 from sglang.srt.live_update.cuda_graph import driver  # noqa: E402
 from sglang.srt.live_update.cuda_graph.operator_update import (  # noqa: E402
-    DispatchUpdate,
-    serving_edit,
+    OperatorTransaction,
 )
 from sglang.srt.live_update.cuda_graph.operators import Operator  # noqa: E402
 from sglang.srt.live_update.cuda_graph.probe import verify_stage_swap  # noqa: E402
@@ -214,13 +213,13 @@ def exercise(path, base, automatic):
     original = "preloaded" if case in CONTROLS else "baseline"
     check_dispatch(original, before, choices(base, original))
     baseline = replay(live, inputs)
+    step = GraphStep()
     if automatic:
         source, target = Path(base.__file__).read_text(), path.read_text()
-        update, verify_ms = timed(
-            lambda: DispatchUpdate.prepare(
-                base, source, target, get_registry().entries(), kernel_paths=(MOE_PATH,)
-            )
+        transaction, verify_ms = timed(
+            lambda: OperatorTransaction(step, base, PLAN, source, target)
         )
+        update = transaction.update
         warm_ms = None  # included in verification
         swap, new = update.prepared.swap, update.prepared.launch
         module = type(base)("staged")
@@ -235,13 +234,17 @@ def exercise(path, base, automatic):
     tuned = choices(module, case)
     assert swap.canary_verified and not swap.mismatches, swap.mismatches
     assert len(swap.stage_launches) == len(SHAPES)
-    step = GraphStep()
     partial = dict(swap.stage_launches)
     partial.popitem()
     incomplete = msgspec.structs.replace(swap, stage_launches=partial)
-    assert step.decide(plan=PLAN, swaps=[incomplete]).action is GraphAction.RECAPTURE
+    assert (
+        GraphStep().decide(plan=PLAN, swaps=[incomplete]).action
+        is GraphAction.RECAPTURE
+    )
 
     def apply():
+        if automatic:
+            return transaction.commit()
         decision = step.decide(plan=PLAN, swaps=[swap])
         assert decision.action in (GraphAction.PATCH, GraphAction.REINSTANTIATE), (
             decision.reasons
@@ -251,7 +254,6 @@ def exercise(path, base, automatic):
     receipt, apply_ms = timed(apply)
     try:
         if automatic:
-            update.commit(base)
             assert old.__code__ is update.target.code
             warm(old, inputs)
         after = launches(live, recorded=True)
@@ -261,10 +263,9 @@ def exercise(path, base, automatic):
         assert changed > 0
         patched = replay(live, inputs)
     finally:
+        _, undo_ms = timed(transaction.rollback if automatic else step.undo)
         if automatic:
-            update.previous.install(base, serving_edit(MOE_PATH, target, source))
             assert old.__code__ is update.previous.code
-        _, undo_ms = timed(step.undo)
     assert launches(live, recorded=True) == before
     assert replay(live, inputs) == baseline
     for graph in live:

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import CodeType
 
-from sglang.srt.live_update.cuda_graph.operator_replay import prepare_operator
+from sglang.srt.live_update.cuda_graph.operator_replay import (
+    PreparedOperator,
+    prepare_operator,
+)
 from sglang.srt.live_update.cuda_graph.operator_source import (
     DispatchEdit,
     changed_operators,
@@ -14,7 +17,7 @@ from sglang.srt.live_update.cuda_graph.operator_source import (
     staged_dispatch,
 )
 from sglang.srt.live_update.cuda_graph.operators import Operator
-from sglang.srt.live_update.cuda_graph.spec import GraphUpdateRefused
+from sglang.srt.live_update.cuda_graph.spec import GraphAction, GraphUpdateRefused
 
 
 def prepare_source(path, old, new, contracts, entries):
@@ -87,7 +90,7 @@ class DispatchUpdate:
     edit: DispatchEdit
     previous: Binding
     target: Binding
-    prepared: object
+    prepared: PreparedOperator
 
     @classmethod
     def prepare(cls, module, old, new, entries, *, kernel_paths=()):
@@ -114,11 +117,71 @@ class DispatchUpdate:
                 },
             )
             prepared = prepare_operator(
-                op, candidate, entries, kernel_paths=kernel_paths
+                op, candidate, entries, kernel_paths=kernel_paths, equivalent=True
             )
         return cls(edit, previous, target, prepared)
 
     def commit(self, module):
-        if Binding.current(module, self.edit) != self.previous:
+        current = Binding.current(module, self.edit)
+        if (
+            current.code is not self.previous.code
+            or current.kernels != self.previous.kernels
+        ):
             raise GraphUpdateRefused("operator changed after verification")
         self.target.install(module, self.edit)
+
+    def restore(self, module):
+        reverse = replace(self.edit, added=self.edit.removed, removed=self.edit.added)
+        self.previous.install(module, reverse)
+
+
+class OperatorTransaction:
+    """Rank-local source update. A distributed coordinator must vote before commit.
+
+    Use only at an idle barrier. The service can also split eager activation
+    from graph activation using DispatchUpdate and its own compensation stack.
+    """
+
+    def __init__(self, step, module, plan, old, new):
+        self.step = step
+        self.module = module
+        self.receipt = None
+        self.closed = False
+        if plan.kernel_paths and tuple(plan.kernel_paths) != (MOE_PATH,):
+            raise GraphUpdateRefused("mixed kernel edits")
+        self.update = DispatchUpdate.prepare(
+            module,
+            old,
+            new,
+            step.updater.registry.entries(),
+            kernel_paths=plan.kernel_paths,
+        )
+        self.decision = step.decide(plan=plan, swaps=[self.update.prepared.swap])
+
+    def commit(self):
+        if (
+            self.closed
+            or self.receipt is not None
+            or self.step.graph_plan is not self.decision
+        ):
+            raise GraphUpdateRefused("stale operator decision")
+        if self.decision.action not in (GraphAction.PATCH, GraphAction.REINSTANTIATE):
+            raise GraphUpdateRefused("operator requires full recapture")
+        self.update.commit(self.module)
+        try:
+            self.receipt = self.step.rebuild(
+                op_impls={MOE_KEY: self.update.prepared.launch}
+            )
+        except Exception:
+            self.closed = True
+            self.update.restore(self.module)
+            raise
+        self.receipt._keep.extend(self.update.prepared.owners.values())
+        return self.receipt
+
+    def rollback(self):
+        if self.closed or self.receipt is None or not self.step.is_latest(self.receipt):
+            raise GraphUpdateRefused("operator undo is not at the top of the stack")
+        self.step.undo()
+        self.update.restore(self.module)
+        self.closed = True
