@@ -363,6 +363,29 @@ FastHunyuan's default 1280×720×125 shape, the mask alone would require
 `--vae-config.parallel-decode-mode`, but `spatial` and `spatial_shard` should
 only be used for smaller validated shapes.
 
+### Offline action-conditioned video
+
+For ABot-World Iris, use `WASD` for movement and `IJKL` for the camera.
+Supply one string of held keys per action block. Each block
+adds 12 video frames after the initial image. Use `""` to release all keys or
+combine simultaneous keys, for example `"WD"`. The following `iris.yaml`
+generates 25 frames at 12 FPS.
+
+```yaml
+image_path: first_frame.png
+prompt: The hiker moves forward along the path, then steps to the right.
+action_sequence: ["W", "D"]
+width: 384
+height: 256
+seed: 42
+output_path: outputs
+output_file_name: iris.mp4
+```
+
+```bash
+sglang generate --model-path acvlab/ABot-World-0-5-5B-Iris --config iris.yaml
+```
+
 ## Generate
 
 `sglang generate` runs a single generation job and exits when the job finishes.

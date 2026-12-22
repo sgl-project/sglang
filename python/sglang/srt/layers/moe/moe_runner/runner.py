@@ -181,6 +181,16 @@ class MoeRunner:
             or runner_backend.is_flashinfer_cutlass()
         ):
             self.runner_core = None  # Fused path only.
+        elif runner_backend.is_flashinfer_batch_invariant():
+            if lora_enabled:
+                raise NotImplementedError(
+                    "FlashInfer batch-invariant MoE does not support LoRA on MoE experts."
+                )
+            from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
+                FlashInferBatchInvariantRunnerCore,
+            )
+
+            self.runner_core = FlashInferBatchInvariantRunnerCore(config)
         elif runner_backend.is_flashinfer_mxfp4():
             self.runner_core = None  # FlashInfer MXFP4 only supports fused path
             # Import flashinfer_cutlass here (not at module top, to avoid a circular

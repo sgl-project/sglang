@@ -2193,7 +2193,12 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
         use_routed_topk = True
 
     # Deferred outputs keep the padded width, so padded weights always finalize.
-    defer_finalize = _deferred_finalize_enabled.get() and hidden_pad == 0
+    routewise = runner_config.no_combine_rows
+    if routewise and (
+        hidden_pad != 0 or not TopKOutputChecker.format_is_standard(topk_output)
+    ):
+        raise ValueError("Routewise FP4 requires unpadded weights and standard top-k")
+    defer_finalize = (_deferred_finalize_enabled.get() or routewise) and hidden_pad == 0
     if defer_finalize:
         valid_deferred_input = (
             use_routed_topk
@@ -2297,6 +2302,15 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
                 result,
                 top_k=_routing_top_k(routing),
             )
+            if routewise:
+                ids = topk_output.topk_ids
+                route_index = result.expanded_idx_to_permuted_idx.reshape(-1)[
+                    : ids.numel()
+                ].reshape_as(ids)
+                return StandardCombineInput(
+                    hidden_states=result.gemm2_out.reshape(-1, hidden_size),
+                    route_index=route_index,
+                )
         elif finalize_in_order:
             result = _finalize_in_order(
                 result, top_k=_routing_top_k(routing), out=symm_output

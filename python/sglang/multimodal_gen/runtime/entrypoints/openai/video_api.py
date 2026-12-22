@@ -155,9 +155,13 @@ def _merge_multipart_extra_form_fields(
     extra_from_form: Dict[str, Any],
     sampling_params_cls: type[SamplingParams],
 ) -> None:
+    model_fields = get_declared_request_extra_fields(sampling_params_cls, "video")
     for key in _multipart_extra_form_keys(sampling_params_cls):
         if key in raw_form:
             extra_from_form[key] = parse_form_extra_value(raw_form[key])
+        elif key in model_fields and f"{key}[]" in raw_form:
+            # The OpenAI SDK encodes list extras as repeated name[] form fields.
+            extra_from_form[key] = raw_form.getlist(f"{key}[]")
 
 
 def _multipart_video_extras(

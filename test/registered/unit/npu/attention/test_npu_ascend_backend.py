@@ -1126,6 +1126,7 @@ class TestDcpExtendMetadata(unittest.TestCase):
         backend.is_hybrid_swa = backend.use_sliding_window_kv_pool = False
         backend.req_to_token = torch.arange(768).reshape(1, -1)
         backend.req_to_token_pool = SimpleNamespace(req_to_token=backend.req_to_token)
+        backend.token_to_kv_pool = SimpleNamespace(shard_index_k=False)
         metadata = NPUDecodeContextParallelMetadata()
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
