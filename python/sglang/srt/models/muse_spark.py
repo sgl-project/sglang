@@ -2203,7 +2203,12 @@ class MuseSparkTextForCausalLM(nn.Module):
         for layer in self.model.language_model.layers:
             layer._fused_attn_boundary.refresh_cached_weights(layer.operator_dtype)
             if layer._fused_ffn_boundary is not None:
-                layer._fused_ffn_boundary.refresh_cached_weights(layer.operator_dtype)
+                boundary = (
+                    layer._fused_ffn_boundary.func
+                    if isinstance(layer._fused_ffn_boundary, functools.partial)
+                    else layer._fused_ffn_boundary
+                )
+                boundary.refresh_cached_weights(layer.operator_dtype)
             layer.self_attn._fused_o_norm_gate.refresh_cached_weight()
             if layer.is_moe_layer:
                 layer.mlp.gate.refresh_split2()
