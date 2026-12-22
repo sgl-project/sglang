@@ -367,18 +367,23 @@ def _rowgroup_plan(
         make_fp4_mqa_plan,
     )
 
-    # On gfx950 (256 CUs), AITER's default_workgroups caps workgroups to
-    # `tiles * max(1, steps // (streams * 2))`, leaving >60-93% of CUs idle for
-    # speculative verify (L=6, H=64, page_size=64) at DCP8 local context <= 4096
-    # (<=32K total ctx). Using rows_per_wave=1, num_warps=6, workgroups=256 is
-    # bit-exact (max_diff=0.0) and cuts latency 1.4x-2.6x (-0.075..-0.197 ms/step).
+    # On gfx950 (256 CUs), for speculative verify (L=6, page_size=64, B=4..24):
+    # - H=32 with static graph max_seq_len <= 131072 (Kimi-K3.1 DCP8): AITER's
+    #   default picks rows_per_wave=6, num_warps=8 (all 6 tokens serialized in
+    #   one wave). Using rows_per_wave=1, num_warps=6, workgroups=256 is 100%
+    #   bit-exact (max_diff=0.0 across B=4..24 ragged) and cuts 3K/7K/24K latency
+    #   by -0.043..-0.068 ms/step on MI355X.
+    # - H=64 with max_seq_len <= 4096: avoids default_workgroups capping CTAs to B,
+    #   bit-exact (max_diff=0.0), -0.075..-0.197 ms/step on MI355X.
     plan_kwargs = {}
     if (
         page_size == 64
-        and heads == 64
         and max_qlen == 6
         and 4 <= num_seqs <= 24
-        and max_seq_len <= 4096
+        and (
+            (heads == 32 and max_seq_len <= 131072)
+            or (heads == 64 and max_seq_len <= 4096)
+        )
         and os.environ.get("SGLANG_ROCM_FP4_MQA_WIDE_PLAN", "1") != "0"
     ):
         plan_kwargs = dict(rows_per_wave=1, num_warps=6, workgroups=256)

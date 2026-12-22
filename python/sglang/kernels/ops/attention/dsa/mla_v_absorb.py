@@ -162,7 +162,9 @@ def qrep_bmm_covered(x: torch.Tensor, w: torch.Tensor) -> bool:
     if K == 512 and N == 128:
         return M <= _QREP_BMM_MAX_TOKENS_VC
     if K == 128 and N == 512:
-        return M <= _QREP_BMM_MAX_TOKENS_KC
+        # On MI355X cold weights: Triton wins at M<=80 (-0.028..-0.032 ms) and
+        # M=105..128 (-0.013 ms with bm=64,bn=128); torch.bmm edges M=81..104.
+        return M <= 80 or (104 < M <= _QREP_BMM_MAX_TOKENS_KC)
     return False
 
 
@@ -187,7 +189,7 @@ def mla_qrep_bmm(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> torch.T
         elif M <= 80:
             bm, bn, bk, nw = 32, 128, 128, 4
         else:
-            bm, bn, bk, nw = 64, 64, 128, 4
+            bm, bn, bk, nw = 64, 128, 128, 4
     grid = (H, triton.cdiv(M, bm), triton.cdiv(N, bn))
     _qrep_bmm_kernel[grid](
         x,
