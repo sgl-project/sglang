@@ -70,6 +70,8 @@ def _streaming_session(storage):
             token_to_kv_pool_allocator=storage.allocator,
             page_size=4,
             logical_page_size=4,
+            supports_mamba=lambda: False,
+            fences_loads_behind_forward=True,
             unlock=lambda lock: None,
             free_kv_row=lambda kv, ranges: None,
         )
@@ -89,6 +91,11 @@ def _finished_turn(storage, session_id):
         finished_len=0,
         swa_branching_seqlen=None,
         lock=None,
+        extra_key=None,
+        cache_salt=None,
+        _user_cache_salt=None,
+        media_prefix_identity=None,
+        eviction_request=None,
     )
     turn.detach_kv = lambda: setattr(turn, "kv", ReqKvInfo())
     assert storage.acquire([turn]) is not None

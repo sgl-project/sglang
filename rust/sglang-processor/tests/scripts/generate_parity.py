@@ -10,7 +10,8 @@ context carries. The tokenizer comes from SGLang's `get_tokenizer`.
 
 MiniMax cases may also supply `chat_template` for a server-side template override.
 A fixture with `"multimodal": true` is served as a multimodal model and also
-records the image and video URLs the processor receives, in order.
+records the image and video URLs the processor receives, in order. A MiniMax case
+with `with_images: true` is served the same way and records its image URLs.
 
 Run from rust/sglang-processor in a SGLang Python environment with the
 checkpoints cached:
@@ -22,7 +23,6 @@ import hashlib
 import json
 import os
 import sys
-from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -33,7 +33,6 @@ os.environ["SGLANG_DEFAULT_THINKING"] = "false"
 os.environ["SGLANG_DSV4_REASONING_EFFORT"] = ""
 os.environ["SGLANG_DSV41_REASONING_EFFORT"] = ""
 
-from sglang.srt.entrypoints.openai import chat_encoding
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
@@ -69,45 +68,33 @@ class RecordingTokenizer:
         return getattr(self.tokenizer, name)
 
 
-def serving_chat(
-    model, path, revision, config, tokenizer, tool_call_parser, is_multimodal
-):
-    """The state `OpenAIServingChat.__init__` resolves for this checkpoint, without
-    a reasoning parser."""
-    server = object.__new__(OpenAIServingChat)
-    hf_config = SimpleNamespace(
-        model_type=config.get("model_type"),
-        architectures=config.get("architectures"),
-    )
-    server.tokenizer_manager = SimpleNamespace(
+def serving_chat(model, path, config, tokenizer, server_args, is_multimodal):
+    """`OpenAIServingChat` as the server builds it for this checkpoint, without a
+    reasoning parser."""
+    tokenizer_manager = SimpleNamespace(
         tokenizer=tokenizer,
         processor=None,
+        server_args=server_args,
+        served_model_name=server_args.served_model_name,
         model_path=path,
         model_config=SimpleNamespace(
             is_multimodal=is_multimodal,
-            hf_config=hf_config,
+            hf_config=SimpleNamespace(
+                model_type=config.get("model_type"),
+                architectures=config.get("architectures"),
+            ),
             # `_validate_request` bounds `top_logprobs` by it.
             vocab_size=config.get("vocab_size")
             or config.get("text_config", {}).get("vocab_size"),
+            get_default_sampling_params=lambda: {},
         ),
+        config_value=lambda name: getattr(server_args, name),
+        request_logger=SimpleNamespace(log_requests=False),
+        create_abort_task=lambda obj: None,
     )
-    server.template_manager = TemplateManager()
-    server.template_manager.load_chat_template(server.tokenizer_manager, None, model)
-    server.tool_call_parser = tool_call_parser
-    server.reasoning_parser = None
-    server._reasoning_detector = None
-    server.is_gpt_oss = server.is_gemma4 = False
-    server.is_minimax_m3 = config.get("model_type") == "minimax_m3_vl"
-    server.chat_encoding_spec = chat_encoding.resolve_chat_encoding_spec(
-        hf_config=hf_config,
-        tokenizer=tokenizer,
-        tool_call_parser=tool_call_parser,
-    )
-    server._encoding_adapter = server._build_chat_encoding_adapter()
-    server._tokenizer_auto_adds_specials = len(tokenizer.encode("")) > 0
-    server._prompt_text_round_trip_is_lossy = server._probe_prompt_text_round_trip()
-    server._chat_template_cache = OrderedDict()
-    return server
+    template_manager = TemplateManager()
+    template_manager.load_chat_template(tokenizer_manager, None, model)
+    return OpenAIServingChat(tokenizer_manager, template_manager)
 
 
 def media_urls(items):
@@ -126,16 +113,20 @@ def generate(fixture_path):
     config = json.loads(Path(path, "config.json").read_text())
     # The server args `_validate_request` reads.
     reset_context()
-    publish(ServerArgs(model_path=path), role="tokenizer")
+    server_args = ServerArgs(
+        model_path=path,
+        tool_call_parser=fixture.get("tool_call_parser"),
+        chunked_prefill_size=4096,
+    )
+    publish(server_args, role="tokenizer")
     # SGLang's loader, whose fixes for transformers v5 the engine's tokenizer gets.
     tok = RecordingTokenizer(get_tokenizer(path, trust_remote_code=True))
     server = serving_chat(
         fixture["model"],
         path,
-        fixture["revision"],
         config,
         tok,
-        fixture.get("tool_call_parser"),
+        server_args,
         fixture.get("multimodal", False),
     )
     # What the processor reads from config.json.
@@ -158,10 +149,12 @@ def generate(fixture_path):
         "default_chat_template_kwargs",
         "known_gap",
         "chat_template",
+        "with_images",
     )
     fixture["cases"] = [{k: c[k] for k in inputs if k in c} for c in fixture["cases"]]
     for case in fixture["cases"]:
         tok.texts.clear()
+        server._chat_template_cache.clear()
         # A server-side --chat-template override keeps the checkpoint's model
         # type, but content normalization follows the replacement template.
         if "chat_template" in case and not server.is_minimax_m3:
@@ -175,6 +168,9 @@ def generate(fixture_path):
                 detect_jinja_template_content_format(template)
             )
         server.default_chat_template_kwargs = case.get("default_chat_template_kwargs")
+        server.tokenizer_manager.model_config.is_multimodal = fixture.get(
+            "multimodal", False
+        ) or case.get("with_images", False)
         try:
             request = ChatCompletionRequest(**copy.deepcopy(case["request"]))
             # Validation also rewrites tool schemas the prompt shows.
@@ -192,7 +188,7 @@ def generate(fixture_path):
             )
             ids = result.prompt_ids
         except AttributeError:
-            raise  # The stub server lacks what this model's path reads; extend it.
+            raise  # The stand-in tokenizer manager lacks what this path reads; extend it.
         except Exception as error:
             case["error"] = f"{type(error).__name__}: {error}"
             continue
@@ -213,6 +209,8 @@ def generate(fixture_path):
                 image_data=media_urls(result.image_data),
                 video_data=media_urls(result.video_data),
             )
+        elif case.get("with_images"):
+            case["image_data"] = media_urls(result.image_data)
     keys = (
         "model",
         "revision",
