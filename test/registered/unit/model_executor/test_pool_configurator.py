@@ -1587,8 +1587,6 @@ class TestDSV4LowRatioBudget(CustomTestCase):
 
     def test_npu_replay_budget_covers_workspace(self):
         """Captured workspace must fit the A5 request-window budget."""
-        import torch
-
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
         from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
             NPURequestWindowMemory,
@@ -1623,11 +1621,10 @@ class TestDSV4LowRatioBudget(CustomTestCase):
                 workspace_rows=16384,
                 kv_layout=NPUDSV4KVLayout.V41_SWA_FP8.row_layout(448, 64),
             )
-            memory = NPURequestWindowMemory(spec, device=torch.device("cpu"))
-            allocated = (
-                memory.state.nbytes + memory.tags.nbytes + memory.workspace.nbytes
+            memory = NPURequestWindowMemory(
+                spec, dtype=spec.kv_layout.row_dtype, device="cpu"
             )
-            self.assertGreaterEqual(planner.request_window_bytes, allocated)
+            self.assertGreaterEqual(planner.request_window_bytes, memory.nbytes)
 
     def test_a3_v41_c2_state_uses_padded_slots_and_ring_alignment(self):
         npu_utils = "sglang.srt.hardware_backend.npu.utils"

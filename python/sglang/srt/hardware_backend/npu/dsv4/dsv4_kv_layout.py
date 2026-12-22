@@ -38,8 +38,12 @@ class NPUKVRowLayout(msgspec.Struct, frozen=True, kw_only=True):
         if self.row_dim < 1:
             raise ValueError("row_dim must be positive")
 
+    @property
+    def bytes_per_token(self) -> int:
+        return self.row_dim * self.row_dtype.itemsize
+
     def page_bytes(self, page_size: int) -> int:
-        return page_size * self.row_dim * self.row_dtype.itemsize
+        return page_size * self.bytes_per_token
 
 
 class NPUDSV4KVLayout(str, enum.Enum):

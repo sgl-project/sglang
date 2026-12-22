@@ -6,7 +6,6 @@ from typing import Optional
 import msgspec
 import torch
 
-from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import InvariantCheckLevel
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
 from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
@@ -21,12 +20,12 @@ from sglang.srt.mem_cache.dsv41_request_window import (
     WindowLayout,
     window_layout,
 )
+from sglang.srt.mem_cache.kv.memory.request_window import RequestWindowMemory
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.speculative.ragged_verify import ragged_verify_token_rows
-from sglang.srt.utils.common import ceil_align
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.common import ceil_div
+from sglang.srt.utils.device import async_h2d, is_device_stream_capturing
 from sglang.srt.utils.invariants import expect, resolve_level
-from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 
 def npu_request_window_spec(
@@ -57,9 +56,7 @@ def npu_request_window_spec(
 class NPUWindowLayout(WindowLayout, frozen=True, kw_only=True):
     """A5 window metadata for staged prefill rows or direct ring access."""
 
-    num_reqs: int
-    group_pages_max: int
-    ring_page_table: Optional[torch.Tensor] = None
+    page_table: torch.Tensor
     # Staged writes use the workspace suffix unless requests leave gaps.
     commit_src: Optional[torch.Tensor] = None
     commit_dst: Optional[torch.Tensor] = None
@@ -69,9 +66,7 @@ class NPUWindowLayout(WindowLayout, frozen=True, kw_only=True):
         if (
             self.size != other.size
             or self.direct != other.direct
-            or (self.ring_page_table is None) != (other.ring_page_table is None)
-            or self.num_reqs != other.num_reqs
-            or self.group_pages_max != other.group_pages_max
+            or self.page_table.shape != other.page_table.shape
             or self.indices.shape != other.indices.shape
         ):
             raise ValueError("request-window graph geometry must stay fixed")
@@ -81,18 +76,13 @@ class NPUWindowLayout(WindowLayout, frozen=True, kw_only=True):
         ):
             raise ValueError("request-window commit geometry must stay fixed")
         super().copy_(other)
-        if self.ring_page_table is not None:
-            self.ring_page_table.copy_(other.ring_page_table)
+        if self.direct:
+            self.page_table.copy_(other.page_table)
+            return
         if self.commit_src is not None:
             self.commit_src.copy_(other.commit_src)
-        if not self.direct:
-            self.commit_dst.copy_(other.commit_dst)
-            self.commit_pos.copy_(other.commit_pos)
-
-
-def _row_view(t: torch.Tensor) -> torch.Tensor:
-    """View rows as uint8 bytes for FP8 gather/scatter operations."""
-    return t.view(torch.uint8).reshape(-1, t.shape[-1] * t.element_size())
+        self.commit_dst.copy_(other.commit_dst)
+        self.commit_pos.copy_(other.commit_pos)
 
 
 def token_live_rows(
@@ -122,52 +112,20 @@ def token_live_rows(
     return live
 
 
-class NPURequestWindowMemory:
-    def __init__(
-        self,
-        spec: RequestWindowSpec,
-        *,
-        device: torch.device,
-        enable_memory_saver: bool = False,
-    ):
-        self.spec = spec
-        row_dim, row_dtype = spec.kv_layout.row_dim, spec.kv_layout.row_dtype
-        state_rows = spec.state_pages * spec.page_size
-        workspace_rows = spec.workspace_pages * spec.page_size
-        # Keep the window in the KV memory-saver region so pause/resume covers it.
-        adapter = TorchMemorySaverAdapter.create(enable=enable_memory_saver)
-        with adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
-            self.state = torch.empty(
-                (spec.layers, state_rows, row_dim),
-                dtype=row_dtype,
-                device=device,
-            )
-            # Zero via uint8 view because A5 fp8 rows do not implement fill_.
-            self.state.view(torch.uint8)[:, spec.num_slots * spec.capacity :].zero_()
-            self.tags = torch.full(
-                (spec.layers, spec.tag_rows), -1, dtype=torch.int64, device=device
-            )
-            self.workspace = torch.empty(
-                (workspace_rows, row_dim),
-                dtype=row_dtype,
-                device=device,
-            )
-            self.workspace.view(torch.uint8).zero_()
-        self.view = NPURequestWindow(
-            spec, state=self.state, tags=self.tags, workspace=self.workspace
-        )
-
-    def reset_rows(self, rows) -> None:
-        indices = torch.as_tensor(rows, dtype=torch.int64, device=self.view.tags.device)
-        self.view.reset(indices)
-
-
 class NPURequestWindow(RequestWindow):
     """Device-only A5 request window with staged prefill and direct ring steps."""
 
     def __init__(self, spec: RequestWindowSpec, *, state, tags, workspace):
         super().__init__(spec, state=state, tags=tags, workspace=workspace)
-        self._ring_page_pattern: dict[torch.device, torch.Tensor] = {}
+        # Gather/scatter uses bytes. Attention consumes typed rows of the same pages.
+        width = state.kv_cache_total_dim
+        self._state_bytes = tuple(buf.view(-1, width) for buf in state.kv_buffer)
+        self._workspace_bytes = workspace.kv_buffer[0].view(-1, width)
+        self._state_rows = tuple(buf.view(state.dtype) for buf in self._state_bytes)
+        self._workspace_rows = self._workspace_bytes.view(workspace.dtype)
+        self._ring_page_pattern = torch.arange(
+            self.capacity // self.page_size, dtype=torch.int32, device=tags.device
+        )
         self._lookback_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
         self._cap_mask = (
             spec.capacity - 1 if (spec.capacity & (spec.capacity - 1)) == 0 else None
@@ -180,22 +138,6 @@ class NPURequestWindow(RequestWindow):
 
     def row_loc(self, slots, positions):
         return slots * self.capacity + self._mod_capacity(positions)
-
-    def activate(self, layout) -> None:
-        if self.layout is layout:
-            return
-        if not layout.direct and layout.size >= self.workspace.shape[0]:
-            raise RuntimeError(
-                f"request-window workspace too small: {self.workspace.shape[0]} rows "
-                f"for a layout of {layout.size} plus a scratch row"
-            )
-        self.layout = layout
-        self.prepared = None
-
-    def _is_capturing(self) -> bool:
-        return get_is_capture_mode() or (
-            self.tags.device.type == "npu" and torch.npu.is_current_stream_capturing()
-        )
 
     def build_extend_layout(
         self,
@@ -262,11 +204,11 @@ class NPURequestWindow(RequestWindow):
             commit_dst = self.row_loc(
                 row_req[keep].clamp(0, self.num_slots - 1), commit_pos
             )
-        group_pages_max = ceil_align(shared.size, self.page_size) // self.page_size
         return NPUWindowLayout(
             **msgspec.structs.asdict(shared),
-            num_reqs=bs,
-            group_pages_max=group_pages_max,
+            page_table=identity_page_table(
+                bs, ceil_div(shared.size, self.page_size), device
+            ),
             commit_src=commit_src,
             commit_dst=commit_dst,
             commit_pos=commit_pos.to(self.tags.dtype),
@@ -367,15 +309,10 @@ class NPURequestWindow(RequestWindow):
         if live_rows is not None:
             write_loc = torch.where(live_rows, write_loc, self.sink_row)
 
-        ring_pages = self.capacity // self.page_size
-        pattern = self._ring_page_pattern.get(device)
-        if pattern is None:
-            pattern = torch.arange(ring_pages, dtype=torch.int32, device=device)
-            self._ring_page_pattern[device] = pattern
         safe_slots = (
             torch.where(live_req, slots, 0) if live_req is not None else slots
         ).clamp(0, self.num_slots - 1)
-        page_table = ring_page_table(safe_slots, ring_pages, pattern=pattern)
+        pattern = self._ring_page_pattern
 
         empty = torch.empty(0, dtype=torch.int64, device=device)
         return NPUWindowLayout(
@@ -396,15 +333,15 @@ class NPURequestWindow(RequestWindow):
             ),
             size=0,
             direct=True,
-            num_reqs=bs,
-            group_pages_max=ring_pages,
-            ring_page_table=page_table,
+            page_table=ring_page_table(safe_slots, pattern.numel(), pattern=pattern),
         )
 
     def initialize_dummy_history(self) -> None:
         layout = self.layout
         self.tags.fill_(-1)
-        self.state.view(torch.uint8).zero_()
+        for buf in self.state.kv_buffer:
+            buf.zero_()
+        # Empty groups must write the zero row, not overwrite live tags in slot 0.
         if layout.history_src.numel():
             self.tags[:, layout.history_src.to(torch.int64)] = layout.history_pos
         self.prepared = None
@@ -412,8 +349,10 @@ class NPURequestWindow(RequestWindow):
     def buffer(self, layer: int) -> torch.Tensor:
         """Return the layer's ring or stage its history in the workspace."""
         if self.layout is not None and self.layout.direct:
-            return self.state[layer]
-        in_capture = self._is_capturing()
+            return self._state_rows[layer]
+        in_capture = get_is_capture_mode() or is_device_stream_capturing(
+            self.tags.device
+        )
         prepared_key = (layer, in_capture)
         if self.prepared != prepared_key:
             layout = self.layout
@@ -421,7 +360,7 @@ class NPURequestWindow(RequestWindow):
                 raise RuntimeError("request-window metadata was not activated")
             if layout.history_src.numel() == 0:
                 self.prepared = prepared_key
-                return self.workspace
+                return self._workspace_rows
             src = layout.history_src.to(torch.int64)
             if not in_capture and resolve_level() >= InvariantCheckLevel.WARN:
                 expect(
@@ -430,13 +369,13 @@ class NPURequestWindow(RequestWindow):
                     | ~layout.history_valid,
                     msg="replay or window ownership is invalid",
                 )
-            _row_view(self.workspace).index_copy_(
+            self._workspace_bytes.index_copy_(
                 0,
                 layout.history_loc.to(torch.int64),
-                _row_view(self.state[layer]).index_select(0, src),
+                self._state_bytes[layer].index_select(0, src),
             )
             self.prepared = prepared_key
-        return self.workspace
+        return self._workspace_rows
 
     def commit(self, layer: int) -> None:
         layout = self.layout
@@ -454,15 +393,19 @@ class NPURequestWindow(RequestWindow):
             self._tags_layer = layer
             return
         dst = layout.commit_dst
-        workspace = _row_view(self.workspace)
+        workspace = self._workspace_bytes
         rows = (
             workspace[layout.size - dst.numel() : layout.size]
             if layout.commit_src is None
             else workspace.index_select(0, layout.commit_src)
         )
-        _row_view(self.state[layer]).index_copy_(0, dst, rows)
+        self._state_bytes[layer].index_copy_(0, dst, rows)
         self.tags[layer].index_copy_(0, dst, layout.commit_pos)
         self.prepared = None
+
+
+class NPURequestWindowMemory(RequestWindowMemory):
+    window_cls = NPURequestWindow
 
 
 class NPURequestWindowController:
@@ -483,43 +426,34 @@ class NPURequestWindowController:
         self.device = device
         self.graph_tokens_per_req = graph_tokens_per_req
 
-    def page_table(self, layout: NPUWindowLayout) -> torch.Tensor:
-        if layout.ring_page_table is not None:
-            return layout.ring_page_table
-        return identity_page_table(
-            layout.num_reqs, layout.group_pages_max, layout.pos.device
-        )
-
-    def _extend_inputs(self, forward_batch):
-        bs = int(forward_batch.batch_size)
-        lens_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None)
-        counts_cpu = None
-        if lens_cpu is not None:
-            counts_cpu = (
-                lens_cpu.tolist() if torch.is_tensor(lens_cpu) else list(lens_cpu)
-            )
-        counts = (
-            counts_cpu
-            if counts_cpu is not None
-            else getattr(forward_batch, "extend_seq_lens", None)
-        )
-        num_rows = (
-            sum(counts_cpu)
-            if counts_cpu is not None
-            else int(forward_batch.positions.numel())
-        )
+    @staticmethod
+    def _request_slots(forward_batch, bs: int) -> torch.Tensor:
         req = getattr(forward_batch, "req_pool_indices", None)
         if req is None:
             req = forward_batch.req_pool_indices_cpu
-        req = req.reshape(-1)[:bs]
-        positions = forward_batch.positions.reshape(-1)[:num_rows].to(torch.int64)
+        return req.reshape(-1)[:bs]
+
+    def _extend_layout(self, forward_batch) -> NPUWindowLayout:
+        counts = getattr(forward_batch, "extend_seq_lens_cpu", None)
+        if counts is None:
+            counts = forward_batch.extend_seq_lens
+            rows = forward_batch.positions.numel()
+        else:
+            if torch.is_tensor(counts):
+                counts = counts.tolist()
+            rows = sum(counts)
         floor = getattr(forward_batch, "encoder_swa_row_floor", None)
         if floor is not None:
-            floor = floor.reshape(-1).to(device=self.device, dtype=torch.int64)
-            if floor.numel() < num_rows:
-                floor = torch.cat([floor, floor.new_zeros(num_rows - floor.numel())])
-            floor = floor[:num_rows]
-        return req, positions, counts, floor
+            floor = floor.reshape(-1)[:rows].to(device=self.device, dtype=torch.int64)
+            if floor.numel() < rows:
+                floor = torch.cat([floor, floor.new_zeros(rows - floor.numel())])
+        return self.window.build_extend_layout(
+            self._request_slots(forward_batch, forward_batch.batch_size),
+            forward_batch.positions.reshape(-1)[:rows],
+            counts=counts,
+            floor=floor,
+            window=self.sliding_window,
+        )
 
     def _step_layout(
         self,
@@ -550,10 +484,7 @@ class NPURequestWindowController:
             positions = torch.zeros(rows, dtype=torch.int64, device=self.device)
             live = torch.zeros(rows, dtype=torch.bool, device=self.device)
         else:
-            req = getattr(forward_batch, "req_pool_indices", None)
-            if req is None:
-                req = forward_batch.req_pool_indices_cpu
-            req = req.reshape(-1)[:bs]
+            req = self._request_slots(forward_batch, bs)
             if req.numel() < bs:
                 req = torch.cat([req, req.new_zeros(bs - req.numel())])
             positions = forward_batch.positions.reshape(-1)[:rows]
@@ -568,17 +499,8 @@ class NPURequestWindowController:
         )
 
     def init_forward(self, fm, forward_batch, *, ragged_layout=None) -> None:
-        mode = forward_batch.forward_mode
-        if mode.is_extend_without_speculative():
-            req, positions, counts, floor = self._extend_inputs(forward_batch)
-            layout = self.window.build_extend_layout(
-                req,
-                positions,
-                counts=counts,
-                floor=floor,
-                window=self.sliding_window,
-            )
-            self._bind_layout(fm, layout)
+        if forward_batch.forward_mode.is_extend_without_speculative():
+            self._bind_layout(fm, self._extend_layout(forward_batch))
         else:
             self._init_step(fm, forward_batch, ragged_layout, graph=False)
 
@@ -618,7 +540,7 @@ class NPURequestWindowController:
         metadata.swa_loc = layout.write_loc
         metadata.dsv41_win_sparse_indices = layout.indices.unsqueeze(1).contiguous()
         metadata.dsv41_win_topk_length = layout.lengths.unsqueeze(1).contiguous()
-        metadata.swa_page_table = self.page_table(layout)
+        metadata.swa_page_table = layout.page_table
 
     def init_graph_metadata(
         self, metadata, forward_batch, *, ragged_layout=None
@@ -635,7 +557,7 @@ class NPURequestWindowController:
         ragged_layout=None,
     ) -> None:
         """Refresh captured buffers; eager fallback also supplies live request bounds."""
-        bs, rows = layout.num_reqs, int(layout.pos.numel())
+        bs, rows = layout.page_table.shape[0], layout.pos.numel()
         layout.copy_(
             self._step_layout(
                 forward_batch,

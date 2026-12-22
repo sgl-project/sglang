@@ -12,6 +12,8 @@ from sglang.srt.mem_cache.kv.memory.fixed import FixedMemory
 
 
 class RequestWindowMemory:
+    window_cls = RequestWindow
+
     def __init__(
         self, spec: RequestWindowSpec, *, dtype, device, enable_memory_saver=False
     ):
@@ -49,7 +51,7 @@ class RequestWindowMemory:
             rows=spec.workspace_pages,
             **options,
         )
-        self.view = RequestWindow(
+        self.view = self.window_cls(
             spec,
             state=PackedWindowView(
                 size=spec.num_slots * spec.capacity + spec.page_size,

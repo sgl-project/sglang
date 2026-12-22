@@ -536,7 +536,8 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         )
         memory = NPURequestWindowMemory(
             spec,
-            device=torch.device(device),
+            dtype=spec.kv_layout.row_dtype,
+            device=device,
             enable_memory_saver=enable_memory_saver,
         )
         return memory.view, memory
@@ -778,23 +779,15 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
 
     def get_state_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
         """SWA KV, C4 attention state, then C4 indexer state, all SWA-page indexed."""
-        if self.request_window is not None:
-            # Export the persistent request rings; attention stages their rows
-            # through the shared workspace.
-            window = self.request_window
-            data_ptrs: List[int] = []
-            data_lens: List[int] = []
-            item_lens: List[int] = []
-            for layer in range(window.state.shape[0]):
-                buf = window.state[layer]
-                data_ptrs.append(buf.data_ptr())
-                data_lens.append(buf.nbytes)
-                item_lens.append(buf[0].nbytes * window.page_size)
-        else:
-            buffers = self.swa_kv_pool.kv_buffer
-            data_ptrs = [buf.data_ptr() for buf in buffers]
-            data_lens = [buf.nbytes for buf in buffers]
-            item_lens = [buf[0].nbytes for buf in buffers]
+        swa_pool = (
+            self.request_window.state
+            if self.request_window is not None
+            else self.swa_kv_pool
+        )
+        buffers = swa_pool.kv_buffer
+        data_ptrs = [buf.data_ptr() for buf in buffers]
+        data_lens = [buf.nbytes for buf in buffers]
+        item_lens = [buf[0].nbytes for buf in buffers]
 
         for pools in (self.compress_state_pools, self.indexer_compress_state_pools):
             for pool in pools:

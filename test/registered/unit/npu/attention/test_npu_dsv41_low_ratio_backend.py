@@ -45,8 +45,8 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
     DSV41NPUSingleKVPool,
 )
 from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
-    NPURequestWindow,
     NPURequestWindowController,
+    NPURequestWindowMemory,
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
@@ -677,17 +677,72 @@ class TestWindowIndices(CustomTestCase):
             workspace_rows=124,
             kv_layout=NPUKVRowLayout(row_dim=4, row_dtype=dtype),
         )
-        state = torch.empty((1, spec.state_pages * spec.page_size, 4), dtype=dtype)
-        workspace = torch.empty((spec.workspace_pages * spec.page_size, 4), dtype=dtype)
-        state.view(torch.uint8).zero_()
-        workspace.view(torch.uint8).zero_()
-        window = NPURequestWindow(
-            spec,
-            state=state,
-            workspace=workspace,
-            tags=torch.full((1, spec.tag_rows), -1, dtype=torch.int64),
-        )
-        return window
+        return NPURequestWindowMemory(spec, dtype=dtype, device="cpu").view
+
+    def test_packed_window_shares_rows_and_exports_only_state(self):
+        for layout, dtype, width in (
+            (NPUDSV4KVLayout.V41_SWA_FP8, torch.float8_e4m3fn, 544),
+            (NPUDSV4KVLayout.V41_BF16, torch.bfloat16, 512),
+        ):
+            pool = SimpleNamespace(
+                num_req_slots=3,
+                sliding_window=128,
+                qk_nope_head_dim=448,
+                qk_rope_head_dim=64,
+                _window_kv_layout=MagicMock(return_value=layout),
+                compress_state_pools=[],
+                indexer_compress_state_pools=[],
+            )
+            with (
+                self.subTest(layout=layout),
+                patch.object(
+                    npu_request_window._rw,
+                    "request_window_workspace_rows",
+                    return_value=256,
+                ),
+            ):
+                window, memory = DSV4NPUTokenToKVPool._build_request_window(
+                    pool,
+                    layers=2,
+                    page_size=128,
+                    dtype=torch.uint8,
+                    device="cpu",
+                    enable_memory_saver=False,
+                    draft_tokens=0,
+                )
+                pool.request_window = window
+                pages = window.state.kv_buffer
+                ptrs, sizes, items = DSV4NPUTokenToKVPool.get_state_buf_infos(pool)
+                self.assertEqual(ptrs, [p.data_ptr() for p in pages])
+                self.assertEqual(sizes, [p.nbytes for p in pages])
+                self.assertEqual(items, [128 * width * dtype.itemsize] * 2)
+                req = torch.tensor([1])
+                staged = window.build_extend_layout(
+                    req, torch.arange(128), counts=[128], window=128
+                )
+                window.activate(staged)
+                buf = window.buffer(1)
+                self.assertEqual(
+                    buf.data_ptr(), window.workspace.kv_buffer[0].data_ptr()
+                )
+                self.assertEqual(buf.shape, (256 + 128, width))
+                self.assertEqual(buf.dtype, dtype)
+                buf[128:256].view(torch.uint8).fill_(17)
+                window.commit(1)
+                window.activate(
+                    window.build_direct_layout(
+                        req, torch.tensor([128]), tokens_per_req=1, window=128
+                    )
+                )
+                ring = window.buffer(1)
+                self.assertEqual(ring.data_ptr(), ptrs[1])
+                self.assertEqual(ring.dtype, dtype)
+                self.assertTrue((ring[128:256].view(torch.uint8) == 17).all())
+                self.assertTrue((pages[0] == 0).all())
+                memory.reset_rows([1])
+                self.assertTrue((window.tags[:, 128:256] == -1).all())
+                with self.assertRaisesRegex(RuntimeError, "workspace too small"):
+                    window.activate(SimpleNamespace(size=257))
 
     def test_causal_window_is_left_clamped_and_none_padded(self):
         backend = _low_ratio_backend(window=4)
@@ -752,7 +807,7 @@ class TestWindowIndices(CustomTestCase):
                     self.assertEqual(commit_dst.unique().numel(), 18)
                     valid = layout.history_valid
                     src = layout.history_src[valid]
-                    byte_state = window.state.view(torch.uint8)[0]
+                    byte_state = window.state.kv_buffer[0].view(-1, 4)
                     width = byte_state.shape[-1]
                     history = (
                         layout.history_pos[valid].byte()[:, None].expand(-1, width)
@@ -803,7 +858,7 @@ class TestWindowIndices(CustomTestCase):
             window.commit(0)
             dst = window.row_loc(layout.req[4:], pos[4:])
             self.assertTrue(
-                torch.equal(window.state.view(torch.uint8)[0, dst], data[4:])
+                torch.equal(window.state.kv_buffer[0].view(-1, 4)[dst], data[4:])
             )
             self.assertTrue(torch.equal(window.tags[0, dst], pos[4:]))
 
@@ -828,6 +883,33 @@ class TestWindowIndices(CustomTestCase):
         second, lengths_second = backend._dsv41_window_indices(batch)
         self.assertIs(first, second)
         self.assertIs(lengths_first, lengths_second)
+
+    def test_dummy_history_skips_empty_groups(self):
+        window = self._request_window(torch.float8_e4m3fn)
+        layout = window.build_extend_layout(
+            torch.tensor([0, 1]), torch.arange(16, 18), counts=[2, 0], window=16
+        )
+        window.activate(layout)
+        window.initialize_dummy_history()
+        self.assertEqual(window.tags[0, :16].tolist(), list(range(16)))
+
+    def test_direct_pages_resolve_shared_ring_rows(self):
+        from sglang.srt.mem_cache.dsv41_request_window import direct_window_layout
+
+        window = self._request_window(torch.float8_e4m3fn)
+        req = torch.tensor([3, 1])
+        pos = torch.tensor([15, 16, 17, 1, 2, 3])
+        layout = window.build_direct_layout(req, pos, tokens_per_req=3, window=8)
+        reference = direct_window_layout(
+            req.repeat_interleave(3), pos, capacity=window.capacity, window=8
+        )
+        local = layout.indices.long()
+        pages = layout.page_table.repeat_interleave(3, dim=0)
+        physical = pages.gather(1, local.clamp_min(0) // window.page_size)
+        rows = physical * window.page_size + local % window.page_size
+        self.assertTrue(torch.equal(rows.masked_fill(local < 0, -1), reference.indices))
+        self.assertTrue(torch.equal(layout.write_loc, reference.write_loc))
+        self.assertTrue(torch.equal(layout.lengths, reference.lengths))
 
     def test_direct_layout_refresh_preserves_addresses(self):
         window = self._request_window(torch.float8_e4m3fn)
@@ -892,6 +974,11 @@ class TestWindowIndices(CustomTestCase):
             with patch.object(
                 npu_request_window, "get_is_capture_mode", return_value=False
             ):
+                with patch.object(
+                    npu_request_window, "is_device_stream_capturing", return_value=True
+                ):
+                    window.buffer(0)
+                    validate.assert_not_called()
                 window.buffer(0)
             self.assertEqual(window.prepared, (0, False))
             validate.assert_called_once()
@@ -1042,8 +1129,10 @@ class TestWindowIndices(CustomTestCase):
             fb.positions = torch.arange(10, 10 + 3 * width)
             controller.refresh_graph_in_graph(graph_layout, fb, raw_bs=3)
             self.assertTrue(graph_layout.commit_mask.all())
-            self.assertIs(fm.swa_page_table, controller.page_table(graph_layout))
-            self.assertEqual(fm.swa_page_table.shape, (3, graph_layout.group_pages_max))
+            self.assertIs(fm.swa_page_table, graph_layout.page_table)
+            self.assertEqual(
+                fm.swa_page_table.shape, (3, window.capacity // window.page_size)
+            )
             incompatible = window.build_direct_layout(
                 torch.tensor([1, 2, 3]),
                 fb.positions,
