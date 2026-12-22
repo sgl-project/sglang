@@ -111,6 +111,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_DISABLE_STATIC_WATERFILL` | Force dynamic Waterfill with runtime EP all-reduce instead of the default static local-batch path. | `false` |
 | `SGLANG_NIXL_EP_BF16_DISPATCH` | Use BF16 for NIXL-EP dispatch. | `false` |
 | `SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK` | Maximum number of dispatched tokens per GPU for NIXL-EP. | `128` |
+| `SGLANG_MOONCAKE_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK` | Maximum number of dispatched tokens per GPU for Mooncake EP (at most 1024). On Intel XPU, prefill chunks and running requests are capped at this value times `--tp`. | `128` |
 
 ## MORI Configuration
 
