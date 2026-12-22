@@ -27,10 +27,14 @@ class SailFlashKDAKernel(FlashKDAKernel):
         is_spec_decode: bool,
         query_start_loc: torch.Tensor,
         extend_seq_lens_cpu: Optional[list],
+        **kwargs,
     ) -> bool:
         if lower_bound is None or is_spec_decode:
             return True
         return not sail_kda.pla_enabled()
+
+    def _supports_stable_abi(self) -> bool:
+        return False
 
     def _launch_fused(
         self,
