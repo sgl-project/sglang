@@ -837,7 +837,9 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
                 layer, w_swapped, scales.detach().clone()
             )
 
-        _, flashinfer_backend = _get_fp4_gemm_op()
+        flashinfer_backend = getattr(layer, "fp4_gemm_backend", None)
+        if flashinfer_backend is None:
+            _, flashinfer_backend = _get_fp4_gemm_op()
         if flashinfer_backend == "trtllm":
             flashinfer_ops = _require_flashinfer()
 
@@ -966,6 +968,7 @@ def apply_nvfp4_gemm_prequantized(
         w_scale_interleaved = w_scale_interleaved.view(torch.float8_e4m3fn)
 
     fp4_gemm, flashinfer_backend = _get_fp4_gemm_op()
+    flashinfer_backend = getattr(layer, "fp4_gemm_backend", flashinfer_backend)
     if fp4_gemm is None:
         raise RuntimeError("No FP4 GEMM kernel available. Install flashinfer.")
     out = fp4_gemm(
@@ -978,7 +981,22 @@ def apply_nvfp4_gemm_prequantized(
         backend=flashinfer_backend,
     )
     out = slice_nvfp4_output(out, layer.output_size_per_partition)
-    return out + bias if bias is not None else out
+    if bias is None:
+        return out
+
+    # Wan A14B's large output projections spend a separate pass on the bias.
+    if (
+        not torch.compiler.is_compiling()
+        and out.is_cuda
+        and out.ndim == 2
+        and out.shape[1] == 5120
+        and out.shape[0] >= 4096
+        and torch.cuda.get_device_capability(out.device) == (10, 3)
+    ):
+        from sglang.kernels.ops.diffusion import add_projection_bias
+
+        return add_projection_bias(out, bias)
+    return out + bias
 
 
 def apply_nvfp4_gemm_swiglu_quant(

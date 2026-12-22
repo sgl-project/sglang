@@ -2,8 +2,11 @@
 
 import gzip
 import http.server
+import ipaddress
 import os
 import socket
+import ssl
+import subprocess
 import tempfile
 import threading
 import time
@@ -26,13 +29,27 @@ from sglang.srt.multimodal.media_io import (
     validate_remote_media_url,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 class _MediaHandler(http.server.BaseHTTPRequestHandler):
+    def do_CONNECT(self):
+        self.server.connect_targets.append((self.path, self.headers.get("Host")))
+        if self.server.tls_context is None or self.path.startswith("["):
+            self.send_error(502)
+            return
+        self.send_response_only(200)
+        self.end_headers()
+        with self.server.tls_context.wrap_socket(
+            self.connection, server_side=True
+        ) as tls:
+            _MediaHandler(tls, self.client_address, self.server)
+
     def do_GET(self):
         if self.path == "/media":
+            self.server.media_host = self.headers["Host"]
             self.server.media_hits += 1
             payload = b"remote-media"
             self.send_response(200)
@@ -142,7 +159,7 @@ class _MediaHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-class TestMediaURLSecurity(unittest.TestCase):
+class TestMediaURLSecurity(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MediaHandler)
@@ -161,6 +178,8 @@ class TestMediaURLSecurity(unittest.TestCase):
     def setUp(self):
         self.server.redirect_target_reached = False
         self.server.media_hits = 0
+        self.server.connect_targets = []
+        self.server.tls_context = None
         configure_media_url_security([], max_file_size_mb=64)
 
     def tearDown(self):
@@ -168,6 +187,108 @@ class TestMediaURLSecurity(unittest.TestCase):
 
     def _url(self, path, host="127.0.0.1"):
         return f"http://{host}:{self.port}{path}"
+
+    def test_https_proxy_uses_validated_connect_authority(self):
+        url = "https://media.test/sample.png"
+        proxy = self._url("")
+        with patch.dict(
+            os.environ, {"https_proxy": proxy, "no_proxy": "", "NO_PROXY": ""}
+        ):
+            for ip in ("93.184.216.34", "2606:4700:4700::1111"):
+                with (
+                    self.subTest(ip=ip),
+                    patch(
+                        "sglang.srt.multimodal.media_io._resolve_host_ips",
+                        return_value=[ipaddress.ip_address(ip)],
+                    ),
+                    self.assertRaisesRegex(requests.exceptions.ProxyError, "502"),
+                ):
+                    download_remote_media(url, timeout=5)
+
+        self.assertEqual(
+            self.server.connect_targets,
+            [
+                ("93.184.216.34:443", "93.184.216.34:443"),
+                ("[2606:4700:4700::1111]:443", "[2606:4700:4700::1111]:443"),
+            ],
+        )
+
+    def test_https_proxy_falls_back_to_next_approved_address(self):
+        """An IPv4-only proxy can still reach a dual-stack HTTPS origin."""
+        with tempfile.TemporaryDirectory() as directory:
+            cert = os.path.join(directory, "cert.pem")
+            key = os.path.join(directory, "key.pem")
+            subprocess.run(
+                "openssl req -x509 -newkey rsa:2048 -nodes -days 1 "
+                "-subj /CN=media.test -addext subjectAltName=DNS:media.test".split()
+                + ["-keyout", key, "-out", cert],
+                check=True,
+                capture_output=True,
+            )
+            names = []
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cert, key)
+            ctx.set_servername_callback(lambda sock, name, context: names.append(name))
+            self.server.tls_context = ctx
+            addresses = [
+                ipaddress.ip_address(ip)
+                for ip in ("2606:4700:4700::1111", "93.184.216.34")
+            ]
+            with (
+                patch.dict(
+                    os.environ,
+                    https_proxy=self._url(""),
+                    no_proxy="",
+                    NO_PROXY="",
+                    REQUESTS_CA_BUNDLE=cert,
+                ),
+                patch(
+                    "sglang.srt.multimodal.media_io._resolve_host_ips",
+                    return_value=addresses,
+                ),
+            ):
+                body = download_remote_media("https://media.test/media", timeout=5)
+
+        self.assertEqual(body, b"remote-media")
+        self.assertEqual(
+            [target for target, _ in self.server.connect_targets],
+            ["[2606:4700:4700::1111]:443", "93.184.216.34:443"],
+        )
+        self.assertEqual(names, ["media.test"])
+        self.assertEqual(self.server.media_host, "media.test")
+
+    def test_https_proxy_checks_dns_before_tunneling(self):
+        with (
+            patch.dict(
+                os.environ,
+                {"https_proxy": self._url(""), "no_proxy": "", "NO_PROXY": ""},
+            ),
+            patch(
+                "sglang.srt.multimodal.media_io._resolve_host_ips",
+                side_effect=[
+                    [ipaddress.ip_address("93.184.216.34")],
+                    [ipaddress.ip_address("127.0.0.1")],
+                ],
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "non-public IP"):
+                download_remote_media("https://media.test/sample.png", timeout=5)
+        self.assertEqual(self.server.connect_targets, [])
+
+    def test_http_proxy_forwarding_remains_blocked(self):
+        url = "http://media.test/sample.png"
+        with (
+            patch.dict(
+                os.environ,
+                {"http_proxy": self._url(""), "no_proxy": "", "NO_PROXY": ""},
+            ),
+            patch(
+                "sglang.srt.multimodal.media_io._resolve_host_ips",
+                return_value=[ipaddress.ip_address("93.184.216.34")],
+            ),
+            self.assertRaisesRegex(ValueError, "require a direct route"),
+        ):
+            download_remote_media(url, timeout=5)
 
     def test_private_ip_urls_are_blocked_by_default(self):
         for url in (
