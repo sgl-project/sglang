@@ -17,7 +17,8 @@ aiter's FlyDSL mxfp8 kernels.
   of the (power-of-two) fp32 weight scale. Returns None outside the table, for scales that
   are not powers of two, and for a not-yet-compiled kernel inside a graph capture. The
   ue8m0 activation scale rounds up to a power of two where the stock fp32 per-128 quant
-  does not, so the result is not bit-equal to the stock GEMM (rel. L2 about 2e-2).
+  does not, so the result is not bit-equal to the stock GEMM; test_dsv4_attn_proj_gfx950.py
+  bounds the o_proj output against it.
 
 gfx950 only; G / K / M outside the tables keep the caller's stock path.
 """

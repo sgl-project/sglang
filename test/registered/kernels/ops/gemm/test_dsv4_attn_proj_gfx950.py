@@ -1,6 +1,7 @@
 """gfx950 DeepSeek-V4 attention projection GEMMs: every tuned route of wqkv_a, wo_a and wo_b
 stays within fp32 summation error of the fp64 product of the operands it multiplies, the
-quant feeding wqkv_a is aiter's, and graph replays of the counter-based routes are stable."""
+quant feeding wqkv_a is aiter's, graph replays of the counter-based routes are stable, and
+the o_proj output (wo_a then wo_b) stays within a stated bound of the stock path's."""
 
 import unittest
 
@@ -10,7 +11,7 @@ from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=120, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=180, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 FP8 = torch.float8_e4m3fn
 
@@ -239,6 +240,99 @@ class TestOProjGemm(CustomTestCase):
         x = torch.zeros(100, 16384, device="cuda", dtype=torch.bfloat16)
         self.assertIsNone(self.m.wo_b_gemm(x, w, s))
         self.assertIsNone(self.m.wo_b_gemm(x[:16], w, s * 0.75))
+
+
+def _rel_l2(out: torch.Tensor, ref: torch.Tensor) -> float:
+    ref = ref.double()
+    return ((out.double() - ref).norm() / ref.norm()).item()
+
+
+@unittest.skipUnless(is_hip() and is_gfx95_supported(), "gfx950 only")
+class TestOProjAgainstStock(CustomTestCase):
+    """DEP8 o_proj (16 wo_a groups, wo_b K 16384) through this path and through the stock
+    one on the same bf16 input and fp8 weights, each against their fp64 product. wo_a
+    multiplies the same operands as stock; wo_b quantizes its activation with a ue8m0
+    scale where stock uses an fp32 one, so its output is bounded, not bit-equal."""
+
+    G, R, D = 16, 1024, 4096
+    # served DEP8 rows on a FlyDSL wo_b tile: decode / verify buckets up to 512, prefill above
+    ROWS = (1, 4, 16, 32, 64, 150, 192, 256, 384, 512, 1024, 2047, 4096, 8192)
+    # Same products, fp32 summation order and one bf16 rounding apart.
+    WO_A_REL_L2 = 2.0**-8
+    # ue8m0 makes each 1x128 scale < 2x coarser, which only pushes small codes into e4m3
+    # subnormals; CPU emulation: +0.1e-2 rel. L2 over stock (Gaussian), +0.6e-2 (log-normal).
+    WO_B_EXTRA_REL_L2 = 1e-2
+    # two independent fp8 activation roundings of ~2.7e-2 rel. L2 each are ~3.8e-2 apart.
+    PR_VS_STOCK_REL_L2 = 5e-2
+
+    @classmethod
+    def setUpClass(cls):
+        from aiter.ops.shuffle import shuffle_weight
+
+        from sglang.kernels.ops.gemm import dsv4_o_proj_gfx950 as m
+        from sglang.srt.layers.quantization import fp8_utils
+        from sglang.srt.models.deepseek_common.amd import deepseek_v4_wo_a_fp8
+
+        if not fp8_utils._use_aiter_bpreshuffle_gfx95:
+            # resolved when fp8_utils is imported; the AMD CI runner exports the flag
+            raise unittest.SkipTest(
+                "stock wo_b chain needs SGLANG_USE_AITER=1, ROCm 7.2"
+            )
+        cls.m, cls.fp8_utils, cls.wo_a_fp8 = m, fp8_utils, deepseek_v4_wo_a_fp8
+        g, r, d = cls.G, cls.R, cls.D
+        m.warmup_o_proj(torch.device("cuda"), wo_a_groups=(g,), wo_b_ks=(g * r,))
+        wa, sa = _block_fp8_weight(g * r, d, seed=11)
+        cls.wa_deq = _dequant_weight(wa, sa).view(g, r, d)
+        cls.wa, cls.wa_e8m0 = deepseek_v4_wo_a_fp8.wo_a_weight_scale_to_e8m0(
+            wa, sa, g, r
+        )
+        shuffled = cls.wa.reshape(g * r, d).clone()
+        m.shuffle_wo_a_(shuffled)
+        cls.wa_shuffled = shuffled.view(g, r, d)
+        wb, cls.wb_scale = _block_fp8_weight(m.WO_B_N, g * r, seed=12)
+        cls.wb_deq = _dequant_weight(wb, cls.wb_scale)
+        cls.wb_shuffled = shuffle_weight(wb.clone(), layout=(16, 16))
+
+    def _o_proj(self, o: torch.Tensor, ours: bool):
+        """(wo_a output, wo_b output) through this path or the stock one."""
+        t = o.shape[0]
+        oq, os_ = self.wo_a_fp8.quant_wo_a_act_mxfp8(o, 128)
+        a = self.wo_a_fp8.apply_wo_a_fp8_mxscale_prequant(
+            oq.view(t, -1),
+            os_.view(t, -1),
+            self.wa_shuffled if ours else self.wa,
+            self.wa_e8m0,
+            preshuffled=ours,
+        )
+        x = a.reshape(t, -1)
+        if ours:
+            y = self.m.wo_b_gemm(x, self.wb_shuffled, self.wb_scale)
+            self.assertIsNotNone(y, t)
+        else:
+            y = self.fp8_utils.aiter_w8a8_block_fp8_linear(
+                x, self.wb_shuffled, [128, 128], self.wb_scale
+            )
+        return a, y
+
+    def test_o_proj_output_bound(self):
+        for t in self.ROWS:
+            g = torch.Generator(device="cuda").manual_seed(t)
+            o = torch.randn(t, self.G, self.D, device="cuda", generator=g).bfloat16()
+            a_ours, y_ours = self._o_proj(o, ours=True)
+            a_stock, y_stock = self._o_proj(o, ours=False)
+            ref = torch.einsum("tgd,grd->tgr", o.double(), self.wa_deq)
+            ref = ref.reshape(t, -1) @ self.wb_deq.t()
+            err_ours, err_stock = _rel_l2(y_ours, ref), _rel_l2(y_stock, ref)
+            ours_vs_stock = _rel_l2(y_ours, y_stock)
+            wo_a_vs_stock = _rel_l2(a_ours, a_stock)
+            print(
+                f"o_proj rows {t}: rel. L2 vs fp64 ours {err_ours:.4f} stock "
+                f"{err_stock:.4f}; ours vs stock {ours_vs_stock:.4f} (wo_a "
+                f"{wo_a_vs_stock:.2e})"
+            )
+            self.assertLessEqual(wo_a_vs_stock, self.WO_A_REL_L2, t)
+            self.assertLessEqual(err_ours, err_stock + self.WO_B_EXTRA_REL_L2, t)
+            self.assertLessEqual(ours_vs_stock, self.PR_VS_STOCK_REL_L2, t)
 
 
 if __name__ == "__main__":
