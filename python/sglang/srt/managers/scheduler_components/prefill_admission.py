@@ -187,13 +187,15 @@ class _PrefillAdmission:
 class BlockConstraint(msgspec.Struct, frozen=True, kw_only=True):
     """An exact width, or a bounded extend up to an absolute input end."""
 
-    width: int
+    width: Optional[int] = None
     end: Optional[int] = None
 
     def length(self, *, prefix_len: int, remaining: int) -> int:
         if self.end is None:
+            assert self.width is not None, "An indivisible block needs a width"
             return self.width if remaining >= self.width else 0
-        return min(remaining, self.width, self.end - prefix_len)
+        length = min(remaining, self.end - prefix_len)
+        return length if self.width is None else min(length, self.width)
 
 
 class PrefillAdder:
@@ -962,7 +964,9 @@ class PrefillAdder:
         *,
         block: Optional[BlockConstraint] = None,
     ) -> PrefillOutcome:
-        assert (block is None) == (self.rem_block_tokens is None)
+        assert (block is None) == (self.rem_block_tokens is None), (
+            "A block constraint and its compute quota must be supplied together"
+        )
         if (x := self.prefill_max_requests) is not None and len(self.can_run_list) >= x:
             req.time_stats.record_admission_wait(
                 "prefill_max_requests",
@@ -1223,7 +1227,9 @@ class PrefillAdder:
         max_new_tokens = min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
         tile_tokens = input_tokens
         if block is not None:
-            assert truncation_align_size is None and self.rem_block_tokens is not None
+            assert truncation_align_size is None, (
+                "Block boundaries do not support an additional truncation alignment"
+            )
             extend_len = block.length(
                 prefix_len=prefix_len, remaining=self.rem_block_tokens
             )

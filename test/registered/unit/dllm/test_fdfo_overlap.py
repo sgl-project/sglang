@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.arg_groups.dllm_hook import handle_dllm_inference
 from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.arg_groups.overrides import _dllm_overlap_disable
 from sglang.srt.dllm.admission import DllmAdmission, block_quota
@@ -32,6 +33,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.prefill_budget import PrefillBudget
+from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, override_platform
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -50,7 +52,14 @@ class TestFdfoOverlap(CustomTestCase):
                 disable_overlap_schedule=False, pp_size=1
             )
         )
-        self.config = DllmConfig("LowConfidence", {}, 4, 15, 8, True)
+        self.config = DllmConfig(
+            algorithm="LowConfidence",
+            algorithm_config={},
+            block_size=4,
+            mask_id=15,
+            max_running_requests=8,
+            first_done_first_out_mode=True,
+        )
         self.scheduler = SchedulerDllmMixin()
         self.scheduler.dllm_config = self.config
         self.scheduler.model_config = SimpleNamespace(context_len=64)
@@ -245,6 +254,27 @@ class TestFdfoOverlap(CustomTestCase):
             req, checkpoint=False
         )
 
+    def test_resolution_keeps_dllm_on_the_block_scheduler(self):
+        args = ServerArgs(
+            model_path="dummy",
+            device="cuda",
+            dllm_algorithm="LowConfidence",
+            page_size=4,
+            pp_size=2,
+            cuda_graph_config=CudaGraphConfig(),
+            disaggregation_mode="prefill",
+            enable_mixed_chunk=True,
+        )
+        with (
+            override_platform(is_cuda=True),
+            patch.object(DllmConfig, "from_server_args", return_value=self.config),
+        ):
+            handle_dllm_inference(args)
+        config = resolved_view(args)
+        self.assertEqual(config.pp_size, 1)
+        self.assertEqual(config.disaggregation_mode, "null")
+        self.assertFalse(config.enable_mixed_chunk)
+
     def test_overlap_gate(self):
         args = dict(
             dllm_algorithm="LowConfidence",
@@ -339,7 +369,14 @@ class TestFdfoOverlap(CustomTestCase):
 
     def test_step_falls_back_to_highest_confidence_position(self):
         algo = LowConfidence(
-            DllmConfig("LowConfidence", {"threshold": 0.5}, 4, 0, 2, True)
+            DllmConfig(
+                algorithm="LowConfidence",
+                algorithm_config={"threshold": 0.5},
+                block_size=4,
+                mask_id=0,
+                max_running_requests=2,
+                first_done_first_out_mode=True,
+            )
         )
         input_ids = torch.tensor([[0, 0, 3, 4], [1, 2, 3, 4]], dtype=torch.int64)
         logits = torch.zeros((2, 4, 6))

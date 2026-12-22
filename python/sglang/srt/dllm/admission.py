@@ -38,9 +38,7 @@ class DllmAdmission:
         if not self._separate:
             return BlockConstraint(width=self._width)
         if req.is_dllm_prefill():
-            return BlockConstraint(
-                width=req.dllm_block_offset, end=req.dllm_block_offset
-            )
+            return BlockConstraint(end=req.dllm_block_offset)
         return BlockConstraint(
             width=self._width, end=len(req.full_untruncated_fill_ids)
         )

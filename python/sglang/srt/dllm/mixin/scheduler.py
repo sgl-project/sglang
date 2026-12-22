@@ -23,6 +23,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.scheduler_components.request_retirer import (
     stream_then_release,
 )
+from sglang.srt.mem_cache.allocation import reuses_block_kv
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
 from sglang.srt.runtime_context import get_exec, get_schedule
@@ -358,7 +359,7 @@ class SchedulerDllmMixin:
                 retained = [
                     req
                     for req in self.dllm_manager.get_decode_requests()
-                    if req.dllm_incomplete_ids and req.kv.holds_kv
+                    if reuses_block_kv(req)
                 ]
                 admission.add_staged_reqs(retained)
                 if adder.can_run_list:
