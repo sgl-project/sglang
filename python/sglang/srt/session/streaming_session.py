@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from array import array
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Optional
@@ -129,63 +130,64 @@ class StreamingSession:
 
         req = params.req
 
-        # [NPU] Only reuse a whole page if we can replay its suffix.
-        restore_len = None
-        if is_npu() and self.cache.page_size > 1:
-            expected_prefix_len = min(slot.kv.kv_committed_len, len(params.key))
-            aligned_prefix_len = (
-                expected_prefix_len // self.cache.page_size
-            ) * self.cache.page_size
-            rewind = aligned_prefix_len < slot.kv.kv_committed_len
-            # Replaying position 129 needs S128, not the live state at 129.
-            # A prefix probe can trim the row before admission stages the copy.
-            if (
+        # A turn can end inside a block even when the next key is aligned.
+        # Check logical history before the NPU page rewind. A partial
+        # bidirectional block, unlike a partial page, is not a valid hit.
+        hit = min(slot.kv.kv_committed_len, len(params.key))
+        block = req.prefix_match_alignment
+        page = self.cache.page_size if is_npu() else 1
+        alignment = math.lcm(block, page)
+        prefix_len = hit // alignment * alignment
+        history_len = prefix_len if block > 1 else hit
+
+        invalid_prefix = alignment > 1 and (
+            prefix_len == 0 or prefix_len < slot.kv.cache_protected_len
+        )
+        restore_checkpoint = False
+        # Explicit attention eviction keeps the live recurrent state.
+        if page > 1 and req.eviction_request is None and not invalid_prefix:
+            rewind = prefix_len < slot.kv.kv_committed_len
+            # Replaying position 129 needs S128. A probe may already have
+            # trimmed the borrowed row before admission stages the copy.
+            restore_checkpoint = (
                 slot.kv.holds_mamba
                 and (rewind or req.kv is slot.kv)
-                and self._has_mamba_checkpoint(slot.kv, aligned_prefix_len)
-            ):
-                restore_len = aligned_prefix_len
+                and self._has_mamba_checkpoint(slot.kv, prefix_len)
+            )
             # The first replayed query still needs its full left window.
             missing_window = (
                 rewind
                 and slot.kv.max_evicted_seqlen
                 and any(
-                    slot.kv.get_evicted_seqlen(pool)
-                    > max(0, aligned_prefix_len - window)
+                    slot.kv.get_evicted_seqlen(pool) > max(0, prefix_len - window)
                     for pool, window in self.cache.window_sub_pools()
                 )
             )
-            if (
-                aligned_prefix_len < slot.kv.cache_protected_len
-                or aligned_prefix_len == 0
-                or missing_window
-                or (rewind and slot.kv.holds_mamba and restore_len is None)
-            ):
-                # Release KV to avoid leak and fallback to full prefill.
-                if req.kv is slot.kv:
-                    req.detach_kv()
-                self.release_session(req.session.session_id)
-                return None
+            invalid_prefix = missing_window or (
+                rewind and slot.kv.holds_mamba and not restore_checkpoint
+            )
 
-        # token_ids = get_fill_ids()[:input_len-1] (1-token logit reserve
-        # already applied). min handles retract retry where committed_len
-        # can exceed len(token_ids) by 1.
-        prefix_len = min(slot.kv.kv_committed_len, len(params.key))
-        if restore_len is not None:
-            prefix_len = restore_len
+        if invalid_prefix:
+            if req.kv is slot.kv:
+                req.detach_kv()
+            self.release_session(req.session.session_id)
+            return None
 
-        if req.eviction_request is not None and prefix_len != slot.kv.kv_committed_len:
+        if req.eviction_request is not None and history_len != slot.kv.kv_committed_len:
             raise RuntimeError(
                 "Attention eviction cannot rewind consumed recurrent history."
             )
 
-        # Eviction keeps the live recurrent state even when it drops all KV.
-        resumes_from_checkpoint = req.eviction_request is None and (
-            restore_len is not None or self._resumes_from_checkpoint(slot.kv)
+        # An Ascend replay has already validated its checkpoint at prefix_len.
+        # Other checkpoint resumes must still match the logical history.
+        resumes_from_checkpoint = (
+            req.eviction_request is None and self._resumes_from_checkpoint(slot.kv)
         )
-        if resumes_from_checkpoint and slot.kv.mamba_last_track_seqlen != prefix_len:
-            # No checkpoint where the record ends: match the tree like a
-            # first turn.
+        if (
+            resumes_from_checkpoint
+            and not restore_checkpoint
+            and slot.kv.mamba_last_track_seqlen != history_len
+        ):
             self.release_session(req.session.session_id)
             return None
 
@@ -193,7 +195,7 @@ class StreamingSession:
         # request matches again next cycle and borrows the same record. The
         # row stays parked until `take`: a match is not admission.
         req.kv = slot.kv
-        if resumes_from_checkpoint and params.cow_mamba:
+        if (restore_checkpoint or resumes_from_checkpoint) and params.cow_mamba:
             # The turn's first forward copies it into the working slot.
             position = self.cache.req_to_token_pool.get_mamba_ping_pong_keep_idx(req)
             req.kv.mamba_cow_src_index = (
@@ -212,11 +214,10 @@ class StreamingSession:
             f"{slot.kv.cache_protected_len=}"
         )
 
-        # NPU requires page-aligned KV reuse; a rewind below the SWA eviction
-        # cursor must also land on a page boundary -- free_kv_row_segments
-        # splits dead/alive at the cursor, and a mid-page cut frees a page twice.
+        # A rewind below the SWA eviction cursor must land on a page boundary.
+        # A mid-page cut would free a page twice across the two segments.
         if self.cache.page_size > 1 and (
-            is_npu() or req.kv.max_evicted_seqlen > prefix_len
+            page > 1 or req.kv.max_evicted_seqlen > prefix_len
         ):
             prefix_len = (prefix_len // self.cache.page_size) * self.cache.page_size
             req.kv.truncate_committed(prefix_len)

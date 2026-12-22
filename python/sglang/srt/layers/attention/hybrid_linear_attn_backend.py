@@ -18,6 +18,7 @@ from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
     track_mamba_states_all_layers,
     track_mamba_states_if_needed,
 )
+from sglang.srt.configs.mamba_utils import SnapshotGrid
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
@@ -283,9 +284,9 @@ class MambaAttnBackendBase(AttentionBackend):
     @property
     def mamba_chunk_size(self) -> int:
         if self._mamba_chunk_size is None:
-            self._mamba_chunk_size = getattr(
-                self._model_runner.model_config.hf_text_config, "mamba_chunk_size", 64
-            )
+            self._mamba_chunk_size = SnapshotGrid.for_model(
+                self._model_runner.model_config
+            ).chunk_size
         return self._mamba_chunk_size
 
     def _translate_mamba_indices(self, mamba_indices: torch.Tensor) -> torch.Tensor:
