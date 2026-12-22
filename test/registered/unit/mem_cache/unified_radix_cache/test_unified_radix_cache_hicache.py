@@ -318,6 +318,7 @@ class TestUnifiedRadixCacheBatchedWriteThrough(CustomTestCase):
                     buffer_pipeline=pipeline,
                     is_write_back=write_back,
                     _defer_backups=False,
+                    _l1_only_end=None,
                 )
                 UnifiedRadixCache._apply_cache_action(cache, action)
                 queue = pipeline is None and not write_back
