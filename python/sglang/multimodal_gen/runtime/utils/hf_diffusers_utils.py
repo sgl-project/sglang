@@ -52,7 +52,10 @@ from sglang.multimodal_gen.runtime.utils.model_overlay import (
 from sglang.multimodal_gen.runtime.utils.quantization_utils import (
     normalize_flat_modelopt_quant_config,
 )
-from sglang.multimodal_gen.runtime.weights.source import resolve_weight
+from sglang.multimodal_gen.runtime.weights.source import (
+    is_metadata_only_component,
+    resolve_weight,
+)
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import check_gguf_file
 from sglang.utils import is_in_ci
@@ -60,12 +63,6 @@ from sglang.utils import is_in_ci
 logger = init_logger(__name__)
 
 
-_NON_WEIGHT_DIFFUSERS_COMPONENT_HINTS = (
-    "tokenizer",
-    "scheduler",
-    "processor",
-    "feature_extractor",
-)
 _WEIGHT_FILE_PATTERNS = (
     "*.safetensors",
     "*.bin",
@@ -144,8 +141,7 @@ def _is_weight_bearing_diffusers_component(key: str, value: Any) -> bool:
     ):
         return False
 
-    key_lower = key.lower()
-    return not any(hint in key_lower for hint in _NON_WEIGHT_DIFFUSERS_COMPONENT_HINTS)
+    return not is_metadata_only_component(key)
 
 
 def _get_declared_weight_component_dirs(model_path: str) -> list[str]:
@@ -815,13 +811,17 @@ def verify_model_config_and_directory(model_path: str) -> dict[str, Any]:
 
 
 def _resolve_remote_repo_model_index_path(
-    model_name_or_path: str, filename: str = "model_index.json"
+    model_name_or_path: str,
+    filename: str = "model_index.json",
+    revision: str | None = None,
 ) -> str:
     """Return a local path to a remote repo's ``model_index.json``"""
     try:
         # Cache-aware: no local_dir, so the selected Hub reuses its cache and
         # revalidates the remote file when online.
-        return hf_hub_download(repo_id=model_name_or_path, filename=filename)
+        return hf_hub_download(
+            repo_id=model_name_or_path, filename=filename, revision=revision
+        )
     except Exception as online_err:
         # LocalEntryNotFoundError (Hub unreachable) subclasses EntryNotFoundError.
         if isinstance(online_err, EntryNotFoundError) and not isinstance(
@@ -829,7 +829,7 @@ def _resolve_remote_repo_model_index_path(
         ):
             if filename == "model_index.json":
                 return _resolve_remote_repo_model_index_path(
-                    model_name_or_path, "modular_model_index.json"
+                    model_name_or_path, "modular_model_index.json", revision
                 )
             raise
         cached_path = None
@@ -843,7 +843,7 @@ def _resolve_remote_repo_model_index_path(
             )
             for candidate in filenames:
                 cached = try_to_load_from_cache(
-                    repo_id=model_name_or_path, filename=candidate
+                    repo_id=model_name_or_path, filename=candidate, revision=revision
                 )
                 if isinstance(cached, str) and os.path.exists(cached):
                     cached_path = cached
@@ -862,7 +862,9 @@ def _resolve_remote_repo_model_index_path(
         raise
 
 
-def _download_overlay_manifest(repo_id: str, filename: str) -> str:
+def _download_overlay_manifest(
+    repo_id: str, filename: str, revision: str | None = None
+) -> str:
     """``hf_hub_download`` for the overlay manifest that most repos lack.
 
     For a file the repo never had, ``hf_hub_download`` waits out each Hub rate
@@ -875,17 +877,21 @@ def _download_overlay_manifest(repo_id: str, filename: str) -> str:
     from huggingface_hub import is_offline_mode, try_to_load_from_cache
 
     if not envs.SGLANG_USE_MODELSCOPE.get() and not is_offline_mode():
-        cached_index = try_to_load_from_cache(repo_id, "model_index.json")
+        cached_index = try_to_load_from_cache(
+            repo_id, "model_index.json", revision=revision
+        )
         if isinstance(cached_index, str):
             snapshot = os.path.dirname(cached_index)
             if not os.path.exists(
                 os.path.join(snapshot, filename)
             ) and _verify_diffusers_model_complete(snapshot):
                 raise EntryNotFoundError(f"{filename} not found in {repo_id}")
-    return hf_hub_download(repo_id=repo_id, filename=filename)
+    return hf_hub_download(repo_id=repo_id, filename=filename, revision=revision)
 
 
-def maybe_download_model_index(model_name_or_path: str) -> dict[str, Any]:
+def maybe_download_model_index(
+    model_name_or_path: str, revision: str | None = None
+) -> dict[str, Any]:
     """
     Download and extract just the model_index.json for a Hugging Face model.
 
@@ -899,6 +905,7 @@ def maybe_download_model_index(model_name_or_path: str) -> dict[str, Any]:
         model_name_or_path,
         snapshot_download_fn=snapshot_download,
         hf_hub_download_fn=_download_overlay_manifest,
+        revision=revision,
     )
     if overlay_config is not None:
         return overlay_config
@@ -918,7 +925,9 @@ def maybe_download_model_index(model_name_or_path: str) -> dict[str, Any]:
 
     # For remote models, resolve model_index.json (Hub-first, cache fallback).
     try:
-        model_index_path = _resolve_remote_repo_model_index_path(model_name_or_path)
+        model_index_path = _resolve_remote_repo_model_index_path(
+            model_name_or_path, revision=revision
+        )
 
         # Load the model_index.json
         config = _read_model_index(model_index_path)
@@ -951,7 +960,10 @@ def maybe_download_model_index(model_name_or_path: str) -> dict[str, Any]:
         # Hub unreachable: use only the cache.
         offline = isinstance(e, LocalEntryNotFoundError)
         local_path = maybe_download_model(
-            model_name_or_path, download=not offline, skip_overlay_resolution=offline
+            model_name_or_path,
+            download=not offline,
+            skip_overlay_resolution=offline,
+            revision=revision,
         )
         config_path = os.path.join(local_path, "config.json")
         if not os.path.exists(config_path):
@@ -998,6 +1010,7 @@ def maybe_download_model(
         # return overlay model path if applicable
         overlay_model_path = maybe_resolve_overlay_model_path(
             model_name_or_path,
+            revision=revision,
             local_dir=local_dir,
             download=download,
             allow_patterns=allow_patterns,

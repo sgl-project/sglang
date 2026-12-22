@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -18,6 +20,9 @@ from sglang.multimodal_gen.configs.sample.minimax_h3 import (
     MiniMaxH3SamplingParams,
     PikaH3FlexSamplingParams,
 )
+from sglang.multimodal_gen.runtime.entrypoints.cli.generate import (
+    add_multimodal_gen_generate_args,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     VideoGenerationsRequest,
 )
@@ -27,7 +32,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
     validate_minimax_h3_checkpoint_variant,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     LAYERWISE_OFFLOAD,
     RESIDENT,
 )
@@ -564,6 +569,42 @@ def test_video_adapter_lowers_only_native_fields_and_rejects_cfg():
         )
 
 
+def test_generate_cli_request_passes_admission(tmp_path):
+    """`sglang generate` had no way to send the H3 task and target, and `--task`
+    parsed as `--task-type`, so every offline H3 run failed admission."""
+    argv = [
+        "--model-path",
+        "MiniMaxAI/MiniMax-H3",
+        "--model-variant",
+        "fl2va",
+        "--task",
+        "t2va",
+        "--target",
+        json.dumps(TARGET),
+        "--conditions",
+        "[]",
+        "--output-path",
+        str(tmp_path),
+        "--save-output",
+    ]
+    parser = argparse.ArgumentParser()
+    with patch.object(sys, "argv", ["sglang", "generate", *argv]):
+        add_multimodal_gen_generate_args(parser)
+    args, unknown = parser.parse_known_args(argv)
+    assert unknown == []
+    assert "task_type" not in vars(args)
+
+    params = MiniMaxH3SamplingParams(
+        **MiniMaxH3SamplingParams.get_cli_args(args), prompt="A cat on a beach."
+    )
+    params._video_hooks().validate_sampling_params(params)
+    canonical = params.build_request_extra()["minimax_h3_canonical_request"]
+
+    assert canonical["task"] == "t2va"
+    assert canonical["conditions"] == []
+    assert canonical["target"] == TARGET
+
+
 def test_reference_resize_mode_is_declared_as_video_request_extra():
     assert (
         "reference_resize_mode" in MiniMaxH3SamplingParams.video_request_extra_fields()
@@ -794,7 +835,7 @@ def test_high_quality_request_warns_when_bcg_suppresses_cache_dit():
     )
 
 
-def test_admission_rejects_steps_exceeding_online_adaln_gpu_plans():
+def test_admission_allows_steps_exceeding_online_adaln_gpu_plans():
     metadata = MiniMaxH3ReleaseMetadata.from_model_index(
         {
             "_minimax_h3": {
@@ -815,14 +856,11 @@ def test_admission_rejects_steps_exceeding_online_adaln_gpu_plans():
         is_warmup=False,
     )
     with patch.dict(os.environ, {"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS": "8"}):
-        with pytest.raises(
-            ValueError, match="SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS"
-        ):
-            stage.forward(batch, server_args)
+        # Longer schedules chunk AdaLN plan preparation in <= max_plans windows.
+        assert stage.forward(batch, server_args) is batch
 
         batch.num_inference_steps = 9
-        with pytest.raises(ValueError, match="9 AdaLN plans.*slab holds 8"):
-            stage.forward(batch, server_args)
+        assert stage.forward(batch, server_args) is batch
 
         batch.num_inference_steps = 8
         assert stage.forward(batch, server_args) is batch
