@@ -2473,7 +2473,8 @@ class Envs:
     # attention-TP group and all-gather the selections, instead of every rank
     # scoring every row. Identical to the replicated path under fp32 logits;
     # bf16 logits vary with the tile's row count, so picks near the selection
-    # floor can differ there.
+    # floor can differ there. Also shard SM120 ratio-1 verify candidates
+    # with static verification, deterministic top-k v2 and overlap disabled.
     SGLANG_OPT_DSV4_INDEXER_TP_SHARD = EnvBool(False)
     SGLANG_OPT_DSV4_NONPAGED_INDEXER = EnvBool(True)
     # Per-rank local query rows (after DP-attention sharding when enabled),
