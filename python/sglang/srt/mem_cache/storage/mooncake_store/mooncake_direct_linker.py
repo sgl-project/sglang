@@ -174,6 +174,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         rank_replicated = self.pool_group.rank_replicated
         self.offload_owner = not rank_replicated or tp_rank == 0
         extra_config = deepcopy(extra_config or {})
+        m31_index_mode = extra_config.pop("m31_index_mode", "private")
+        self._index_audit = None
         self.load_layer_group = max(
             1,
             int(extra_config.get("linker_load_layer_group", DEFAULT_LOAD_LAYER_GROUP)),
@@ -228,6 +230,24 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         # A page-interleaved page has one owner rank, and a load may place it
         # on another CP rank than the one that offloaded it.
         kv_sharded = any(pool.placement is not None for pool in self.pools.values())
+        if m31_index_mode != "private":
+            from .minimax_index import configure_index
+
+            self._index_audit = configure_index(
+                m31_index_mode,
+                self.pools.get(PoolName.INDEXER),
+                self.storage,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                tp_group=tp_group,
+                plain_tp=(
+                    not kv_sharded
+                    and not rank_replicated
+                    and params.pp_size == 1
+                    and params.attn_cp_size == 1
+                    and get_parallel().attn_dcp_size == 1
+                ),
+            )
         key_cp_rank = None if kv_sharded else params.attn_cp_rank
         storage_suffix = _storage_suffix(
             rank_replicated=rank_replicated,
@@ -1016,6 +1036,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 )
                 # A shard rank may own none of the pages; it still ACKs in order.
                 expanded = [transfer for transfer in expanded if transfer.keys]
+                if getattr(self, "_index_audit", None) is not None:
+                    for transfer in expanded:
+                        if transfer.name == PoolName.INDEXER:
+                            self._index_audit.record(transfer)
                 results = (
                     self.storage.batch_set_v2(expanded, extra_info) if expanded else {}
                 )

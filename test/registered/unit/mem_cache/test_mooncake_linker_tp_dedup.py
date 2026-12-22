@@ -11,6 +11,7 @@ from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     _build_dsa_device_pool_group,
 )
+from sglang.srt.mem_cache.storage.mooncake_store.minimax_index import configure_index
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
     _storage_sharing,
@@ -46,6 +47,109 @@ def _sharing(dcp_size=1, **kwargs):
     return _storage_sharing(
         pools, dcp_size=dcp_size, dcp_rank=args["tp_rank"] % dcp_size, **args
     )
+
+
+class TestMiniMaxIndexSharing(CustomTestCase):
+    @staticmethod
+    def _entry():
+        slab = torch.arange(24, dtype=torch.uint8).reshape(2, 3, 4)
+        return SimpleNamespace(
+            tp_replicated=False,
+            placement=None,
+            page_size=128,
+            objects_per_page=1,
+            dcp_sharded=False,
+            _rows=lambda indices: indices[::128].div(128, rounding_mode="floor").tolist(),
+            device_pool=SimpleNamespace(
+                slab=slab,
+                head_num=1,
+                head_dim=128,
+                layer_num=2,
+                row_bytes=4,
+                is_minimax_m3_nvfp4_index=True,
+            ),
+        )
+
+    @staticmethod
+    def _configure(entry, rank, mode, *, split=False, plain_tp=True):
+        config = SimpleNamespace(
+            master_address_for_rank=lambda r: "shared",
+            tenant_id="test",
+            standalone_storage=False,
+        )
+        storage = SimpleNamespace(config=config, config_prefix="test")
+
+        def gather(peers, local, group):
+            peers[:] = [local] * 4
+            if split:
+                peers[2] = ("other", *local[1:])
+
+        with patch.object(torch.distributed, "all_gather_object", side_effect=gather):
+            return configure_index(
+                mode,
+                entry,
+                storage,
+                tp_rank=rank,
+                tp_size=4,
+                tp_group=None,
+                plain_tp=plain_tp,
+            )
+
+    def test_one_index_writer_four_private_kv_and_draft_writers(self):
+        for rank in range(4):
+            index = self._entry()
+            self._configure(index, rank, "shared")
+            private = {PoolName.KV, PoolName.DRAFT}
+            pools = {name: self._entry() for name in private}
+            pools[PoolName.INDEXER] = index
+            suffixes, writers, shared = _storage_sharing(
+                pools,
+                rank_replicated=False,
+                tp_rank=rank,
+                tp_size=4,
+                attn_cp_rank=0,
+                pp_rank=0,
+                offload_owner=True,
+                dcp_size=1,
+                dcp_rank=0,
+            )
+            self.assertEqual(shared, {PoolName.INDEXER})
+            self.assertEqual(suffixes, {PoolName.INDEXER: "tpshared_v1_cp0_pp0"})
+            self.assertEqual(writers, private | shared if rank == 0 else private)
+
+    def test_reject_incompatible_layout_or_disjoint_masters(self):
+        entry = self._entry()
+        for kwargs in ({"plain_tp": False}, {"split": True}):
+            with self.assertRaises(ValueError):
+                self._configure(entry, 0, "shared", **kwargs)
+        entry.device_pool.head_num = 2
+        with self.assertRaises(ValueError):
+            self._configure(entry, 0, "shared")
+        self.assertFalse(entry.tp_replicated)
+
+    def test_audit_covers_all_layers_and_is_independent_of_page_location(self):
+        entry = self._entry()
+        slab = entry.device_pool.slab
+        slab[:, 2, :] = slab[:, 0, :]
+
+        def digest(page):
+            audit = self._configure(entry, 1, "audit", split=True)
+            transfer = PoolTransfer(
+                PoolName.INDEXER,
+                host_indices=torch.arange(128) + 128 * page,
+                keys=["a"],
+            )
+            with self.assertLogs(audit.__class__.__module__, level="INFO") as logs:
+                audit.record(transfer)
+                audit.record(transfer)
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn("bytes=8", logs.output[0])
+            return logs.output[0].split("digest=")[1]
+
+        self.assertEqual(digest(0), digest(2))
+        slab[-1, 2, -1] ^= 1
+        self.assertNotEqual(digest(0), digest(2))
+        self.assertFalse(entry.tp_replicated)
 
 
 class TestBroadcastGroup(CustomTestCase):
