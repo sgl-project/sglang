@@ -21,18 +21,22 @@ from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_all_layer_mla_staged_lf_page_unified,
     transfer_hicache_all_layer_staged_lf_page_unified,
 )
-from sglang.srt.utils import get_hip_version, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import (
+    get_hip_version,
+    is_cuda_alike,
+    is_hip,
+    is_npu,
+    is_sail,
+    is_xpu,
+)
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or is_npu()
-    or is_xpu()
-    or not (is_cuda() or is_hip()),
-    reason="HiCache JIT write-back tests require CUDA/ROCm.",
+    not torch.cuda.is_available() or is_npu() or is_xpu() or not is_cuda_alike(),
+    reason="HiCache JIT write-back tests require CUDA, ROCm or SAIL.",
 )
 
 DEVICE = "cuda"
@@ -527,6 +531,21 @@ def test_page_unified_mla_write_back_rejects_dst_page_out_of_range():
         )
 
 
+def _require_device_accessible_ptr():
+    from sglang.srt.mem_cache.pool_host.common import _resolve_device_accessible_ptr_fn
+
+    fn = _resolve_device_accessible_ptr_fn()
+    if fn is None:
+        message = (
+            "installed sglang-kernel has no get_device_accessible_ptr; "
+            "build it from python/sglang/kernels/aot to run this test"
+        )
+        if is_sail():
+            pytest.fail(message)
+        pytest.skip(message)
+    return fn
+
+
 @pytest.mark.skipif(
     is_hip(),
     reason="ROCm maps registered host memory at a distinct device address.",
@@ -540,16 +559,11 @@ def test_registered_mmap_kernel_ptr_table_fallback_matches_device_alias(
     from sglang.srt.mem_cache.pool_host.common import (
         HostTensorAllocator,
         _cuda_host_unregister,
-        _resolve_device_accessible_ptr_fn,
         alloc_with_host_register,
         make_kernel_ptr_table,
     )
 
-    if _resolve_device_accessible_ptr_fn() is None:
-        pytest.skip(
-            "installed sglang-kernel has no get_device_accessible_ptr; "
-            "build it from python/sglang/kernels/aot to run this test"
-        )
+    _require_device_accessible_ptr()
 
     buffer = alloc_with_host_register(
         (PAGE_SIZE * 4, 128),
@@ -571,15 +585,9 @@ def test_registered_mmap_kernel_ptr_table_fallback_matches_device_alias(
 
 def test_registered_mmap_pointer_domains_and_all_layer_transfer() -> None:
     from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
-    from sglang.srt.mem_cache.pool_host.common import _resolve_device_accessible_ptr_fn
     from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 
-    get_device_accessible_ptr = _resolve_device_accessible_ptr_fn()
-    if get_device_accessible_ptr is None:
-        pytest.skip(
-            "installed sglang-kernel has no get_device_accessible_ptr; "
-            "build it from python/sglang/kernels/aot to run this test"
-        )
+    get_device_accessible_ptr = _require_device_accessible_ptr()
 
     device_pool = MLATokenToKVPool(
         size=PAGE_SIZE * 4,
