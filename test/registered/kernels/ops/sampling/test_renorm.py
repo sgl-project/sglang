@@ -272,5 +272,27 @@ def test_top_k_renorm_probs_triton_max_top_k_past_limit_falls_back():
     )
 
 
+def test_sampling_renorm_import_does_not_load_lazy_kernel(monkeypatch):
+    """Importing sampling_renorm must not resolve a LazyImport platform kernel.
+
+    On CUDA the top-k kernel is a LazyImport of FlashInfer; a CUDA build without
+    FlashInfer must still import the sampler.
+    """
+    import importlib
+
+    import sglang.srt.layers.sampling_renorm as sampling_renorm
+    from sglang._lazy_import import LazyImport
+    from sglang.kernels.ops.sampling import renorm as platform
+
+    missing = LazyImport("sglang_test_missing_module", "top_k_renorm_probs")
+    monkeypatch.setattr(platform, "top_k_renorm_prob", missing)
+    try:
+        importlib.reload(sampling_renorm)
+        assert missing._module is None
+    finally:
+        monkeypatch.undo()
+        importlib.reload(sampling_renorm)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

@@ -27,6 +27,7 @@ import torch
 from sglang.kernels.ops.sampling import renorm as _platform
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.utils import is_hip
 
 try:
     import flashinfer.sampling as _flashinfer_sampling
@@ -104,10 +105,9 @@ def _top_p_renorm_prob(
     return _platform.top_p_renorm_prob(probs, top_p)
 
 
-# Only the Triton fallback (ROCm) takes a max_top_k bound.
-_TOP_K_TAKES_MAX = (
-    getattr(_platform.top_k_renorm_prob, "__name__", "") == "top_k_renorm_probs_triton"
-)
+# Only the ROCm Triton fallback takes a max_top_k bound. Decide by platform:
+# the CUDA entry is a LazyImport, and inspecting it would import FlashInfer here.
+_TOP_K_TAKES_MAX = is_hip()
 
 
 def _top_k_renorm_prob(
