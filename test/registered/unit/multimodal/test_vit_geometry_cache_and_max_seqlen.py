@@ -425,6 +425,32 @@ class _Qwen25VisionStub(nn.Module):
         self.dummy = nn.Parameter(torch.zeros(4), requires_grad=False)
 
 
+@pytest.mark.parametrize("backend", ["sdpa", "auto"])
+def test_qwen2_5_vl_passes_host_offsets_to_attention(monkeypatch, backend):
+    monkeypatch.setattr(
+        "sglang.srt.models.qwen2_5_vl.get_mm",
+        lambda: SimpleNamespace(mm_attention_backend=backend),
+    )
+    stub = _Qwen25VisionStub()
+    stub.enable_cg = False
+    stub.patch_embed = nn.Identity()
+    stub.patch_embed.proj = nn.Linear(4, 4, bias=False)
+    stub.merger = nn.Identity()
+    stub.fullatt_block_indexes = [1]
+    seen = []
+
+    def record_offsets(x, *, cu_seqlens, position_embeddings, forward_metadata):
+        assert forward_metadata.cu_seqlens is cu_seqlens
+        seen.append(forward_metadata.actual_seq_lengths_cpu)
+        assert seen[-1] == cu_seqlens[1:].tolist()
+        return x
+
+    stub.blocks = [record_offsets, record_offsets]
+    grid_thw = torch.tensor([[1, 16, 24], [2, 12, 16]], dtype=torch.int32)
+    Qwen2_5_VisionTransformer.forward(stub, torch.zeros(768, 4), grid_thw)
+    assert seen[0] != seen[1] == [0, 384, 576, 768]
+
+
 def test_npu_graph_runner_aba_replay_preserves_cached_cos_sin(monkeypatch):
     stub_modules = (
         {"torch_npu": types.ModuleType("torch_npu")}

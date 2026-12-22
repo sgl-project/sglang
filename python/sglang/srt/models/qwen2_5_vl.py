@@ -582,15 +582,23 @@ class Qwen2_5_VisionTransformer(nn.Module):
         x = x.reshape(seq_len, -1)
 
         # pre-compute attention metadata once for all layers (two variants)
+        # SDPA can use the host offsets without reading them back in every block.
+        use_host_offsets = get_mm().mm_attention_backend in ("sdpa", "auto")
         full_metadata = prepare_vision_attention_metadata(
             geometry.cu_seqlens,
             device=x.device,
             max_seqlen=geometry.max_full_seqlen,
+            actual_seq_lengths_cpu=(
+                list(geometry.full_layout[1:]) if use_host_offsets else None
+            ),
         )
         window_metadata = prepare_vision_attention_metadata(
             geometry.cu_window_seqlens,
             device=x.device,
             max_seqlen=geometry.max_window_seqlen,
+            actual_seq_lengths_cpu=(
+                list(geometry.cu_window_layout[1:]) if use_host_offsets else None
+            ),
         )
 
         # transformers
