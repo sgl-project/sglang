@@ -41,7 +41,8 @@ class MainTest(CustomTestCase):
             started.append(command)
             return outcomes(len(started)) if outcomes else None
 
-        with mock.patch.object(round_, "plan_scanned_backends", return_value={n: object() for n in names}), \
+        with mock.patch.object(tuner_main, "check_supported_architecture", return_value="gfx950"), \
+             mock.patch.object(round_, "plan_scanned_backends", return_value={n: object() for n in names}), \
              mock.patch.object(round_, "_run_benchmark", side_effect=fake_run), \
              mock.patch.object(tuner_main.subprocess, "run") as summarize:  # fmt: skip
             summarize.return_value.returncode = 0

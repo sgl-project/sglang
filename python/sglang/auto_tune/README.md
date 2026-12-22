@@ -220,7 +220,7 @@ A champion that won past the cap is only usable if the server's cap is raised to
 
 ### The tuner: `all_reduce_tuner.py` and one round: `round.py`
 
-Run it inside the container, on the GPUs of a node where no server is running. Three rounds of the 34 sizes above in graph mode, then the summary:
+Run it inside the container, on the GPUs of a node where no server is running. Before it scans or creates the output directory, both `all_reduce_tuner.py` and `round.py` check the GPU architecture and stop with `NotImplementedError` unless it is `gfx942` or `gfx950`. Three rounds of the 34 sizes above in graph mode, then the summary:
 
 ```bash
 cd /workspace/sglang/python
