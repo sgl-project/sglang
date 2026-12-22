@@ -558,9 +558,12 @@ class ReqToTokenPool:
         # Indices of reqs that already have a req_pool_idx and will reuse
         # their existing slot (e.g. chunked prefill continuing across chunks).
         reusing = [i for i, r in enumerate(reqs) if r.kv.holds_kv]
-        assert all(reqs[i].kv.kv_allocated_len > 0 for i in reusing), (
-            "a reused row must carry allocated KV"
-        )
+        # a streaming row can retain initialized recurrent state after its full-attention tail is evicted
+        assert all(
+            reqs[i].kv.kv_allocated_len > 0
+            or (reqs[i].kv.holds_mamba and not reqs[i].kv.mamba_needs_clear)
+            for i in reusing
+        ), "a reused row must carry allocated KV or initialized recurrent state"
 
         select_index = self.alloc_rows(len(reqs) - len(reusing))
         if select_index is None:
@@ -2037,7 +2040,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
 
         The req holds the authoritative buffer; this keeps the
         req_index_to_mamba_ping_pong_track_buffer_mapping in sync so that
-        set_mamba_track_indices_from_reqs reads correct slot indices.
+        the next device gather reads the correct slot indices.
         """
         if torch.is_tensor(value):
             req.kv.mamba_ping_pong_track_buffer[idx] = value

@@ -1475,6 +1475,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, frozen=True):
     choice: List[str] = []
     use_remaining_context: Optional[bool] = None
     ignore_stop_in_reasoning: Optional[bool] = False
+    stop_token_ids_only: Optional[bool] = False
     disable_speculative_decoding: Optional[bool] = None
 
     @classmethod
@@ -6860,7 +6861,7 @@ def encode_FinishReason(v: FinishReason) -> Any:
     raise TypeError(f"FinishReason: unsupported value {type(v).__name__}")
 
 
-_FIELDS_SamplingParams = ("max_new_tokens", "stop", "stop_token_ids", "stop_regex", "temperature", "top_p", "top_k", "min_p", "frequency_penalty", "presence_penalty", "repetition_penalty", "min_new_tokens", "n", "json_schema", "regex", "ebnf", "structural_tag", "ignore_eos", "skip_special_tokens", "spaces_between_special_tokens", "no_stop_trim", "stream_interval", "logit_bias", "sampling_seed", "custom_params", "beam_width", "watermark", "choice", "use_remaining_context", "ignore_stop_in_reasoning", "disable_speculative_decoding",)
+_FIELDS_SamplingParams = ("max_new_tokens", "stop", "stop_token_ids", "stop_regex", "temperature", "top_p", "top_k", "min_p", "frequency_penalty", "presence_penalty", "repetition_penalty", "min_new_tokens", "n", "json_schema", "regex", "ebnf", "structural_tag", "ignore_eos", "skip_special_tokens", "spaces_between_special_tokens", "no_stop_trim", "stream_interval", "logit_bias", "sampling_seed", "custom_params", "beam_width", "watermark", "choice", "use_remaining_context", "ignore_stop_in_reasoning", "stop_token_ids_only", "disable_speculative_decoding",)
 
 
 def decode_SamplingParams(value: Any) -> SamplingParams:
@@ -6927,6 +6928,8 @@ def decode_SamplingParams(value: Any) -> SamplingParams:
             kw["use_remaining_context"] = None if x is None else _expect_bool(x, expected="a boolean")
         elif key == "ignore_stop_in_reasoning":
             kw["ignore_stop_in_reasoning"] = False if x is None else _expect_bool(x, expected="a boolean")
+        elif key == "stop_token_ids_only":
+            kw["stop_token_ids_only"] = False if x is None else _expect_bool(x, expected="a boolean")
         elif key == "disable_speculative_decoding":
             kw["disable_speculative_decoding"] = None if x is None else _expect_bool(x, expected="a boolean")
         else:
@@ -6995,6 +6998,8 @@ def encode_SamplingParams(v: SamplingParams) -> Dict[str, Any]:
         d["use_remaining_context"] = v.use_remaining_context
     if v.ignore_stop_in_reasoning is not None:
         d["ignore_stop_in_reasoning"] = v.ignore_stop_in_reasoning
+    if v.stop_token_ids_only is not None:
+        d["stop_token_ids_only"] = v.stop_token_ids_only
     if v.disable_speculative_decoding is not None:
         d["disable_speculative_decoding"] = v.disable_speculative_decoding
     return d

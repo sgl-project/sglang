@@ -546,6 +546,34 @@ def is_control_broadcast_local() -> bool:
     )
 
 
+def is_pure_pd_decode() -> bool:
+    """Whether this worker is a PD decode-only server that cannot switch roles.
+
+    Returns False when runtime context has not been published (e.g. standalone
+    unit tests that instantiate models directly).
+    """
+    try:
+        disagg = get_disagg()
+    except ValueError:
+        return False
+    return disagg.disaggregation_mode == "decode" and not disagg.enable_pd_role_switch
+
+
+def should_skip_vision_tower(config: Any = None) -> bool:
+    """Whether a VLM should skip constructing and loading its vision tower.
+
+    True for ``--language-model-only`` checkpoints and pure PD decode workers
+    (which receive prefilled KV cache and never run vision encoding), while
+    keeping ``--encoder-only`` servers intact.
+    """
+    if config is not None and getattr(config, "encoder_only", False):
+        return False
+    if config is not None and getattr(config, "language_model_only", False):
+        return True
+    # shortcut: positional NCCL remote_instance loading assumes symmetric seed/client roles (Decode->Decode and Prefill->Prefill stay aligned; heterogeneous Prefill->Decode NCCL transfer is deferred to a follow-up PR)
+    return is_pure_pd_decode()
+
+
 class _FlagGroupBase(msgspec.Struct):
     """Shared flag-group behavior: typo-safe writes + transactional ``override()``.
 

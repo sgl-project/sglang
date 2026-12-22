@@ -112,8 +112,13 @@ message SamplingParams {
     (sglang.json.v1.field_json).null_policy = NULL_POLICY_RESETS_DEFAULT,
     (sglang.json.v1.field_json).default_bool = false
   ];
+  // Stop only on stop_token_ids, ignoring model/tokenizer EOS token IDs.
+  optional bool stop_token_ids_only = 31 [
+    (sglang.json.v1.field_json).null_policy = NULL_POLICY_RESETS_DEFAULT,
+    (sglang.json.v1.field_json).default_bool = false
+  ];
   // Commit one target token per iteration while retaining draft work.
-  optional bool disable_speculative_decoding = 31;
+  optional bool disable_speculative_decoding = 32;
 }
 
 message WatermarkRequestConfig {

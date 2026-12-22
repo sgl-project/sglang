@@ -1173,8 +1173,11 @@ pub struct SamplingParams {
     /// /v1/messages when thinking is active).
     #[prost(bool, optional, tag = "30")]
     pub ignore_stop_in_reasoning: ::core::option::Option<bool>,
-    /// Commit one target token per iteration while retaining draft work.
+    /// Stop only on stop_token_ids, ignoring model/tokenizer EOS token IDs.
     #[prost(bool, optional, tag = "31")]
+    pub stop_token_ids_only: ::core::option::Option<bool>,
+    /// Commit one target token per iteration while retaining draft work.
+    #[prost(bool, optional, tag = "32")]
     pub disable_speculative_decoding: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
