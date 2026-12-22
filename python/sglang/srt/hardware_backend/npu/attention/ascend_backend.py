@@ -905,12 +905,24 @@ class AscendAttnBackend(AttentionBackend):
                 seq_lens_max += self.speculative_step_id + 1
             else:
                 seq_lens_max = forward_batch.seq_lens.max()
-            self.forward_metadata.block_tables = (
-                self.req_to_token_pool.req_to_token[
-                    forward_batch.req_pool_indices, :seq_lens_max
-                ][:, :: self.page_size]
-                // self.page_size
-            )
+            if is_npu_arch35() and forward_batch.forward_mode.is_extend_without_speculative():
+                # Gather page columns directly on the A5 prefill path.
+                page_tokens = self.req_to_token_pool.req_to_token[
+                    :, :seq_lens_max:self.page_size
+                ]
+                self.forward_metadata.block_tables = (
+                    page_tokens.index_select(
+                        0, forward_batch.req_pool_indices.to(torch.int64)
+                    )
+                    // self.page_size
+                )
+            else:
+                self.forward_metadata.block_tables = (
+                    self.req_to_token_pool.req_to_token[
+                        forward_batch.req_pool_indices, :seq_lens_max
+                    ][:, :: self.page_size]
+                    // self.page_size
+                )
             if self.is_hybrid_swa:
                 self.forward_metadata.block_tables_swa = (
                     (
