@@ -238,6 +238,66 @@ class TestV41KVStore(CustomTestCase):
                     self.assert_tokens_equal(cache, ref, layout, page_size, locs)
                     self.assert_untouched_zero(cache, layout, page_size, locs)
 
+    def test_fused_store_cache_skips_negative_indices(self):
+        """Negative sentinel indices must be skipped without writing before `cache`."""
+
+        g = torch.Generator(device="cuda").manual_seed(42)
+        page_size = 64
+        num_pages = 2
+        for store_type, layouts, width in (
+            ("flashmla", (KVLayout.V4, *V41_LAYOUTS), 512),
+            ("indexer", (KVLayout.V4,), 128),
+        ):
+            for layout in layouts:
+                page_bytes = (
+                    layout.page_bytes(page_size)
+                    if store_type == "flashmla"
+                    else 132 * page_size
+                )
+                for idx_dtype in (torch.int32, torch.int64):
+                    with self.subTest(
+                        store_type=store_type, layout=layout.name, idx=idx_dtype
+                    ):
+                        x = torch.randn(
+                            4, width, generator=g, device="cuda", dtype=torch.bfloat16
+                        )
+                        buf = torch.zeros(
+                            num_pages + 1, page_bytes, dtype=torch.uint8, device="cuda"
+                        )
+                        buf[0].fill_(0xA5)
+                        cache = buf[1:]
+                        locs = torch.tensor(
+                            [-1, 5, -1, 70], dtype=idx_dtype, device="cuda"
+                        )
+                        fused_store_cache(
+                            x,
+                            cache,
+                            locs,
+                            page_size=page_size,
+                            type=store_type,
+                            layout=layout,
+                        )
+                        self.assertTrue(
+                            bool((buf[0] == 0xA5).all()),
+                            "negative index wrote before cache base address",
+                        )
+                        if store_type == "flashmla" and layout in REFERENCE:
+                            valid_mask = locs >= 0
+                            ref = reference_pages(
+                                layout,
+                                page_size,
+                                num_pages,
+                                locs[valid_mask],
+                                x[valid_mask],
+                                cache.shape[1],
+                            )
+                            self.assert_tokens_equal(
+                                cache, ref, layout, page_size, locs[valid_mask]
+                            )
+                            self.assert_untouched_zero(
+                                cache, layout, page_size, locs[valid_mask]
+                            )
+
     def test_fused_store_cache_with_rope(self):
         """The in-kernel RoPE tail equals rope_tail (bf16-rounded) before quantizing,
         so the fp4 cache holds exactly fake_quant_compressed_kv(rope_tail(x))."""
