@@ -30,6 +30,7 @@ segments with their special tokens on their own. Those are the cut points, so
 the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
+SGLANG_PROMPT_SEGMENT_CACHE_MAX_TOKENS bounds that cache.
 
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
@@ -52,11 +53,6 @@ logger = logging.getLogger(__name__)
 # overhead in encode_batch.
 _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
-
-# Per tokenizer; a text longer than the entry limit is encoded but not kept.
-# Sized on agentic traces, whose messages run to 0.9M tokens; ~350 MB when full.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 23
-_SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
 
 # Pre-tokenizers that act on each piece independently of its position in the
 # sequence. Metaspace (prepend_scheme="first") and anything unknown are not.
@@ -408,15 +404,14 @@ class _SegmentEncoder:
             )
             start += count
 
+        max_tokens = max(envs.SGLANG_PROMPT_SEGMENT_CACHE_MAX_TOKENS.get(), 0)
         with self.lock:
             for text, ids in encoded.items():
-                if (
-                    text not in self.cache
-                    and len(ids) <= _SEGMENT_CACHE_MAX_ENTRY_TOKENS
-                ):
+                # A text longer than an eighth of the budget is encoded but not kept.
+                if text not in self.cache and len(ids) <= max_tokens // 8:
                     self.cache[text] = ids
                     self.cached_tokens += len(ids)
-            while self.cached_tokens > _SEGMENT_CACHE_MAX_TOKENS:
+            while self.cached_tokens > max_tokens:
                 self.cached_tokens -= len(self.cache.popitem(last=False)[1])
         return encoded
 

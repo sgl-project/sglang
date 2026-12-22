@@ -439,11 +439,9 @@ class TestPromptSegments(_EncodeCase):
         self.assertEqual(ids, tokenizer.encode("".join(segments), **encode_kwargs))
 
     def test_the_cache_keeps_to_its_token_budget(self):
-        with (
-            unittest.mock.patch.object(ppe, "_SEGMENT_CACHE_MAX_TOKENS", 40),
-            unittest.mock.patch.object(ppe, "_SEGMENT_CACHE_MAX_ENTRY_TOKENS", 20),
-        ):
-            for i in range(30):
+        # An entry may take an eighth of the budget: 20 of these 160 tokens.
+        with envs.SGLANG_PROMPT_SEGMENT_CACHE_MAX_TOKENS.override(160):
+            for i in range(60):
                 self._assert_segments_match_encode(
                     self.tokenizer, ["<|user|>", f"turn {i} hello world"], ({},)
                 )
@@ -451,7 +449,8 @@ class TestPromptSegments(_EncodeCase):
                 self.tokenizer, ["<|user|>", "hello world " * 30], ({},)
             )
         encoder = ppe._segment_encoder_for(self.tokenizer)
-        self.assertLessEqual(encoder.cached_tokens, 40)
+        self.assertLessEqual(encoder.cached_tokens, 160)
+        self.assertLess(len(encoder.cache), 60)
         self.assertEqual(encoder.cached_tokens, sum(map(len, encoder.cache.values())))
         self.assertNotIn("hello world " * 30, encoder.cache)
 
