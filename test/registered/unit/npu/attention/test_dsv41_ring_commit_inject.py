@@ -167,10 +167,8 @@ class TestRingCommitInjectLayoutDispatch(unittest.TestCase):
         fake_pos = MagicMock()
         fake_pos.device = SimpleNamespace(type="npu")
         fake_pos.numel.return_value = bs * stride
-        fake_pos.is_contiguous.return_value = True
         fake_slots = MagicMock()
         fake_slots.numel.return_value = bs * stride
-        fake_slots.is_contiguous.return_value = True
         expected = torch.zeros(bs * stride, dtype=torch.int32)
 
         with (
