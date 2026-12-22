@@ -1034,6 +1034,8 @@ class PrefillAdder:
             ):
                 return _REJECTED[AddReqResult.OTHER]
 
+            if not self.memory_budget.valid_match():
+                return _REJECTED[AddReqResult.OTHER]
             if not self.memory_budget.prepare_state_slots(state_slots):
                 return _REJECTED[AddReqResult.NO_TOKEN]
 

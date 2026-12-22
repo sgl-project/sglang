@@ -301,6 +301,18 @@ class ReqKvInfo:
         capped at what the row holds."""
         self.kv_committed_len = min(end, self.kv_allocated_len)
 
+    def for_admission(self) -> ReqKvInfo:
+        """An independent length and window view. Slot ids stay read-only."""
+        return dataclasses.replace(
+            self,
+            window_evicted_seqlens=self.window_evicted_seqlens.copy(),
+            mamba_ping_pong_empty=(
+                None
+                if self.mamba_ping_pong_empty is None
+                else self.mamba_ping_pong_empty.copy()
+            ),
+        )
+
     def truncate(self, end: int) -> None:
         """The row keeps at most [0, end): every length past end drops to it."""
         self.kv_allocated_len = min(self.kv_allocated_len, end)

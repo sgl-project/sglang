@@ -705,6 +705,14 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
                 MatchPrefixParams(key=RadixKey(tokens), req=turn, cow_mamba=True)
             )
             self.assertEqual(match.device_prefix_len, 24)
+            self.assertIsNone(turn.kv.mamba_cow_src_index)
+            turn.prefix_len, turn.last_node = (
+                match.device_prefix_len,
+                match.last_device_node,
+            )
+            parked = case.cache.session
+            parked.offer(turn, parked.find_active_slot(turn)).accept()
+            case.cache.maybe_hand_to_session(turn)
             self.assertEqual(case.written[turn.kv.mamba_cow_src_index.item()], 24)
 
     def test_every_kept_state_holds_its_key(self):

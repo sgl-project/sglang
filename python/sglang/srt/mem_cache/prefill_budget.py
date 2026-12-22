@@ -42,6 +42,7 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_chunk_tokens,
 )
 from sglang.srt.mem_cache.allocation import retire_window
+from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
 from sglang.srt.mem_cache.capacity import reclaim_for_load_back
@@ -178,6 +179,20 @@ def _single_window_hit(
 class PrefillBudget:
     """Fixed token pool. Offsets include pending allocations and decode headroom."""
 
+    # Exists only during one reversible replacement in a prefill scan.
+    replacement = None
+
+    def valid_match(self) -> bool:
+        return self.replacement is None or self.replacement.valid()
+
+    def _returned_tokens(self, window: str | None = None) -> int:
+        if self.replacement is None:
+            return 0
+        # Classed page sharding reports the minimum across owner classes.
+        # A partial rotation cannot raise that floor for every class.
+        group = self.page_size * page_interleave_shard_size(self.allocator)
+        return self.replacement.returned_tokens(self.page_size, window) // group * group
+
     # When False, admission skips the FULL spec and passes the host hit length.
     load_back_needs_full_tokens = False
     # FULL-token conversion for fixed/split policies; joint admission preserves
@@ -262,11 +277,19 @@ class PrefillBudget:
 
     @property
     def remaining_total(self):
-        return self._available_and_evictable() - self.total_offset
+        return (
+            self._available_and_evictable()
+            + self._returned_tokens()
+            - self.total_offset
+        )
 
     @property
     def remaining_current(self):
-        return self._available_and_evictable() - self.current_offset
+        return (
+            self._available_and_evictable()
+            + self._returned_tokens()
+            - self.current_offset
+        )
 
     @property
     def remaining_window_tokens(self):
@@ -406,6 +429,27 @@ class PrefillBudget:
         which ``total_tokens`` charges and ``extend_input_len`` leaves out.
         ``decode_projection`` is given, under `projects_decodes`, for a
         request that decodes an exact length (`_future_fits`)."""
+        if (
+            self.replacement is not None
+            and decode_projection is None
+            and not host_hit_tokens
+            and not is_cp_sharded_padded()
+            and page_interleave_shard_size(self.allocator) == 1
+        ):
+            # The prefix ends at a known offset in its last page. Charge the
+            # actual page delta instead of reserving an extra alignment page.
+            start = input_tokens - extend_input_len
+            extra = total_tokens - extend_input_len - max_new_tokens - self.page_size
+            pages = self.ceil_paged_tokens(
+                input_tokens + max_new_tokens
+            ) - self.ceil_paged_tokens(start)
+            need = pages + extra + state_slots * self.state_slot_cost
+            return (
+                (True, chunk_limit)
+                if need <= min(self.remaining_current, self.remaining_total)
+                and self.state_slots_fit(state_slots)
+                else (False, None)
+            )
         return (
             (True, chunk_limit)
             if self._future_fits(total_tokens, state_slots, decode_projection)
@@ -564,6 +608,11 @@ class SWAPrefillBudget(PrefillBudget):
         if not self.req_ring:
             self.swa_offset += tokens
 
+    def _returned_tokens(self, window: str | None = None) -> int:
+        if self.all_swa and window is None:
+            (window,) = self.allocator.window_pool_names()
+        return super()._returned_tokens(window)
+
     def _window_evictable(self) -> int:
         """Evictable tokens of the static pools' one window."""
         from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
@@ -587,6 +636,9 @@ class SWAPrefillBudget(PrefillBudget):
         global_swa_available_size = self.allocator.swa_available_size()
         if is_cp_sharded_padded():
             global_swa_available_size = from_cp_sharded(global_swa_available_size)
+        if self.replacement is not None and not self.req_ring:
+            (window,) = self.allocator.window_pool_names()
+            evictable += self._returned_tokens(window)
         return global_swa_available_size + evictable - self.swa_offset
 
     def swa_tokens(
@@ -990,7 +1042,13 @@ class ChainPrefillBudget(PrefillBudget):
         if not self.windows:
             return None
         session = self.tree_cache.session
-        if (
+        pricing_private = (
+            self.replacement is not None
+            and self.replacement.req is req
+            and self.replacement.point is not None
+            and not req.shares_history
+        )
+        if not pricing_private and (
             session is None
             or session.borrowed_slot(req) is None
             or session.checkpoints_into_tree(req)
@@ -1093,6 +1151,14 @@ class ChainPrefillBudget(PrefillBudget):
         )
 
         evictable = None if empty_pool else self._evictable()
+        if not empty_pool and self.replacement is not None:
+            # The layout solver prices the real bands on every stage. Its
+            # snapshot and queued frees stay untouched until admission.
+            owner, windows, _ = self.allocator.sub_pool_roles()
+            evictable = dict(evictable)
+            evictable[owner] += self._returned_tokens()
+            for name in windows:
+                evictable[name] += self._returned_tokens(name)
         # The allocator's answer depends only on the question and its pricing
         # key (`ChainAllocator.pricing_key`), so it is priced once per memory state.
         key = (

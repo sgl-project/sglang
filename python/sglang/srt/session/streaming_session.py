@@ -6,6 +6,8 @@ from array import array
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
+import msgspec
+
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
@@ -60,6 +62,81 @@ class SessionSlot:
     tree_namespace: Optional[tuple] = None
     # Captured before trimming the row. KV truncation cannot rewind a state.
     working_depth: Optional[int] = None
+    # Set only by admission and consumed at the first row handoff.
+    pending_copy: Optional[int] = None
+
+
+class SessionOffer(msgspec.Struct, kw_only=True):
+    """A candidate's view of a parked row, valid only inside a prefill scan."""
+
+    session: StreamingSession
+    req: Req
+    slot: SessionSlot
+    original: ReqKvInfo
+    projected: ReqKvInfo
+    point: ResumePoint | None
+    shares_history: bool
+    retained_state: bool = False
+
+    def valid(self) -> bool:
+        if (
+            self.session.find_active_slot(self.req) is not self.slot
+            or self.slot.kv is not self.original
+            or self.req.kv is not self.projected
+        ):
+            return False
+        if self.point is None:
+            return self.req.last_node is not self.slot.virtual_node
+        return (
+            self.req.last_node is self.slot.virtual_node
+            and self.req.prefix_len == self.point.depth
+            and self.session.resume_point(self.slot, self.req, self.point.depth)
+            == self.point
+        )
+
+    def returned_tokens(self, page: int, window: str | None = None) -> int:
+        """Exclusive whole pages this cut returns, excluding each window's hole."""
+        kv = self.original
+        if self.req.needs_host_load_back() or kv.restore_done_event is not None:
+            # Load-back must fit before we can accept the cut.
+            return 0
+        keep = self.point.depth if self.point is not None else kv.cache_protected_len
+        start = ceil_align(max(keep, kv.cache_protected_len), page)
+        end = ceil_align(kv.kv_allocated_len, page)
+        dead = 0
+        if window is not None:
+            lo = max(start, kv.window_dead_lo(page))
+            hi = min(end, kv.get_evicted_seqlen(window))
+            dead = max(0, ceil_align(hi, page) - lo)
+        return max(0, end - start - dead)
+
+    def accept(self) -> None:
+        if not self.valid():
+            raise RuntimeError("Streaming match changed during admission")
+        slot, req = self.slot, self.req
+        if self.point is None:
+            # The fresh tree match replaces the row. Its destination slots
+            # can be retained even when their previous contents cannot.
+            if self.retained_state:
+                slot.kv.mamba_pool_idx = None
+                slot.kv.mamba_ping_pong_track_buffer = None
+                slot.kv.mamba_ping_pong_empty = None
+            self.session.release_session(req.session.session_id)
+            return
+        depth = self.point.depth
+        self.session._free_kv_aligned(
+            self.original, depth, self.original.kv_allocated_len
+        )
+        slot.kv = self.projected
+        slot.pending_copy = self.point.position
+        slot.working_depth = None
+        if slot.kv.mamba_ping_pong_track_buffer is not None:
+            self.session._storage().advance(
+                req,
+                tracking=tracking_up_to(
+                    self.session.cache.req_to_token_pool, slot.kv, depth
+                ),
+            )
 
 
 def is_virtual_node(node: Any) -> bool:
@@ -193,36 +270,59 @@ class StreamingSession:
 
         point = self.resume_point(slot, req, len(params.key))
         if point is None:
-            self.release_session(req.session.session_id)
             return None
-        prefix_len = point.depth
-        req.kv = slot.kv
-        if point.position is not None and params.cow_mamba:
-            req.kv.mamba_cow_src_index = (
-                req.kv.mamba_ping_pong_track_buffer[point.position].unsqueeze(0).clone()
-            )
-        # Under another key namespace (new media, another cache salt) a second
-        # tree path would own the session's pages twice.
-        req.shares_history = req.shares_history and (
-            tree_namespace(req) == slot.tree_namespace
-        )
-
-        if req.kv.mamba_ping_pong_track_buffer is not None:
-            self._storage().advance(
-                req,
-                tracking=tracking_up_to(
-                    self.cache.req_to_token_pool, req.kv, prefix_len
-                ),
-            )
-        self._free_tail(req.kv, prefix_len)
-
         return MatchResult(
-            device_prefix_len=prefix_len,
+            device_prefix_len=point.depth,
             last_device_node=slot.virtual_node,
             last_host_node=slot.virtual_node,
             best_match_node=slot.virtual_node,
             cache_protected_len=slot.kv.cache_protected_len,
         )
+
+    def offer(self, req: Req, slot: SessionSlot) -> SessionOffer:
+        """Price the final match, after any forced miss, without editing the slot."""
+        original = slot.kv
+        point = None
+        retain = False
+        if req.last_node is slot.virtual_node:
+            point = self.resume_point(slot, req, req.prefix_len)
+            if point is None or point.depth != req.prefix_len:
+                raise RuntimeError("The proposed streaming prefix lost its source")
+            projected = original.for_admission()
+            projected.truncate(point.depth)
+        else:
+            if req.eviction_request is not None:
+                raise ValueError("Cannot discard a non-replayable streaming prefix")
+            projected = req.kv
+            retain = (
+                original.holds_mamba
+                and not projected.holds_mamba
+                and not req.needs_host_load_back()
+            )
+            if retain:
+                projected.mamba_pool_idx = original.mamba_pool_idx
+                projected.mamba_needs_clear = projected.mamba_cow_src_index is None
+                projected.mamba_ping_pong_track_buffer = (
+                    original.mamba_ping_pong_track_buffer
+                )
+                projected.mamba_ping_pong_empty = original.mamba_ping_pong_empty
+                projected.mamba_next_track_idx = original.mamba_next_track_idx
+        offer = SessionOffer(
+            session=self,
+            req=req,
+            slot=slot,
+            original=original,
+            projected=projected,
+            point=point,
+            shares_history=req.shares_history,
+            retained_state=retain,
+        )
+        # No second tree namespace may publish these private pages.
+        req.shares_history = (
+            req.shares_history and tree_namespace(req) == slot.tree_namespace
+        )
+        req.kv = projected
+        return offer
 
     def try_cache_finished_req(self, req: Req) -> bool:
         """Park a successful turn. Return a failed or yielded loan for release."""
@@ -361,6 +461,13 @@ class StreamingSession:
         if slot is not None:
             self._storage().unpark_row(slot)
             slot.in_use = True
+            if slot.pending_copy is not None:
+                req.kv.mamba_cow_src_index = (
+                    req.kv.mamba_ping_pong_track_buffer[slot.pending_copy]
+                    .unsqueeze(0)
+                    .clone()
+                )
+                slot.pending_copy = None
             return
         session_id = req.session.session_id
         assert session_id not in self.slots, f"{session_id=} already has a slot"

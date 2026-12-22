@@ -495,7 +495,8 @@ class SchedulerDllmMixin:
                     held = sum(r.kv.holds_kv for r in adder.can_run_list)
                     if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
                         len(running_batch.reqs),
-                        num_held_rows=held + int(req.kv.holds_kv),
+                        num_held_rows=held
+                        + int(req.kv.holds_kv or scope.offer is not None),
                     ):
                         running_batch.batch_is_full = True
                     if running_batch.batch_is_full and (

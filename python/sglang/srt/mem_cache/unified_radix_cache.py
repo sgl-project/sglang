@@ -856,6 +856,16 @@ class UnifiedRadixCache(BasePrefixCache):
         result = self.session.try_match_prefix(params)
         if result is not None:
             return result
+        if self.decoder_swa_bounded_replay and self.session.will_lend_record(
+            params.req
+        ):
+            # The private row was allowed to use the entire key. A shared
+            # match still needs the bounded replay tail behind its last page.
+            end = max(
+                0, len(params.key.token_ids) - self.window_reprefill_tail_tokens()
+            )
+            if end < len(params.key):
+                params = replace(params, key=params.key[:end])
         return self._match_tree(params)
 
     def _match_tree(self, params: MatchPrefixParams) -> MatchResult:

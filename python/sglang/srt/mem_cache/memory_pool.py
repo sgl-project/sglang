@@ -1467,6 +1467,8 @@ class MambaPool:
         for sibling in self._slot_siblings:
             sibling.reset_slots(indices)
         idx64 = indices.to(torch.int64)
+        if self.replayssm_write_pos is not None:
+            self.replayssm_write_pos.index_fill_(0, idx64, 0)
         if self._should_fuse_slot_ops():
             from sglang.srt.mem_cache.mamba_slot_fused import fused_clear_conv_slots
 

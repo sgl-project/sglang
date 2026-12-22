@@ -2326,6 +2326,7 @@ class TestUnifiedRadixCacheActionRouting(CustomTestCase):
         cache.disable = False
         cache.session = mock.Mock()
         cache.session.try_match_prefix.return_value = None
+        cache.decoder_swa_bounded_replay = False
         cache.tree_core = mock.Mock()
         order = mock.Mock()
         cache.linker = order.linker

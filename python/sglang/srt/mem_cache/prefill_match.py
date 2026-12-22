@@ -13,6 +13,8 @@ import torch
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req, ReqKvInfo
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+    from sglang.srt.mem_cache.prefill_budget import PrefillBudget
+    from sglang.srt.session.streaming_session import SessionOffer
 
 
 class PrefixMatchMode(Enum):
@@ -27,8 +29,11 @@ class MatchScope(msgspec.Struct, kw_only=True):
     previous_kv: ReqKvInfo | None
     had_state_slot: bool
     retained: bool = False
+    offer: SessionOffer | None = None
 
     def keep(self) -> None:
+        if self.offer is not None:
+            self.offer.accept()
         self.retained = True
 
 
@@ -36,21 +41,39 @@ class PrefillScan(msgspec.Struct, frozen=True, kw_only=True):
     """Match candidates under the allocation policy of one prefill pass."""
 
     cache: BasePrefixCache
+    budget: PrefillBudget
     mode: PrefixMatchMode
     track_state: bool
 
     @contextmanager
     def match(self, req: Req) -> Iterator[MatchScope]:
-        previous_kv = req.kv if self.track_state else None
+        session = self.cache.session
+        slot = session.find_active_slot(req) if session is not None else None
+        previous_kv = req.kv if self.track_state or slot is not None else None
         scope = MatchScope(
             previous_kv=previous_kv,
-            had_state_slot=previous_kv is not None and previous_kv.holds_mamba,
+            had_state_slot=self.track_state and previous_kv.holds_mamba,
         )
         try:
-            req.init_next_round_input(self.cache, match_mode=self.mode)
+            if slot is not None:
+                req.kv = previous_kv.for_admission()
+            # A tree miss can still reuse the parked working destination.
+            mode = (
+                PrefixMatchMode.PREFILL_DEFERRED_SLOT if slot is not None else self.mode
+            )
+            req.init_next_round_input(self.cache, match_mode=mode)
+            if slot is not None:
+                scope.offer = session.offer(req, slot)
+                self.budget.replacement = scope.offer
             yield scope
         finally:
-            if self.track_state and not scope.retained:
+            if scope.offer is not None:
+                self.budget.replacement = None
+                if not scope.retained:
+                    req.shares_history = scope.offer.shares_history
+            if slot is not None and not scope.retained:
+                req.kv = previous_kv
+            if slot is None and self.track_state and not scope.retained:
                 self.cache.discard_prefill_match(req, scope)
 
 

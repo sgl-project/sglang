@@ -1825,7 +1825,7 @@ class TestPrefillAdder(CustomTestCase):
         self.assertIsNotNone(
             session.try_match_prefix(SimpleNamespace(req=next_turn, key=list(range(4))))
         )
-        self.assertIs(next_turn.kv, session.slots["idle"].kv)
+        self.assertFalse(next_turn.kv.holds_kv)
         self.assertFalse(storage.others_hold_rows(None))
         continuation = self.create_shared_req("continuation")
         continuation.full_untruncated_fill_ids = list(range(64))
@@ -1837,6 +1837,11 @@ class TestPrefillAdder(CustomTestCase):
         )
         self.assertEqual(again.can_run_list, [continuation])
         # Allocating the admitted turn's rows puts the row in use again.
+        next_turn.last_node, next_turn.prefix_len = (
+            session.slots["idle"].virtual_node,
+            4,
+        )
+        session.offer(next_turn, session.slots["idle"]).accept()
         session.take(next_turn)
         self.assertTrue(storage.others_hold_rows(None))
 

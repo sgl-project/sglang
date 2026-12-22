@@ -580,7 +580,9 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         if group is not None:
             group.alloc_group_begin(num_candidates)
         try:
-            yield PrefillScan(cache=self, mode=mode, track_state=slots is not None)
+            yield PrefillScan(
+                cache=self, budget=budget, mode=mode, track_state=slots is not None
+            )
         finally:
             if group is not None:
                 group.alloc_group_end()
@@ -588,12 +590,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     def discard_prefill_match(self, req: Req, scope: MatchScope) -> None:
         """Drop the staged copy and release only a destination taken by this match."""
         kv = req.kv
-        if self.is_session_owned(req):
-            # The session owns the slot across retries. Only the staged copy
-            # belongs to this match, including when it first borrowed the row.
-            kv.mamba_cow_src_index = None
-            return
         if kv is not scope.previous_kv:
+            return
+        # A retry can already hold the session's record at entry.
+        if self.is_session_owned(req):
             return
         kv.mamba_cow_src_index = None
         kv.mamba_needs_clear = False

@@ -6,7 +6,6 @@ from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
     InsertParams,
-    MatchPrefixParams,
     TreeLock,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -280,10 +279,12 @@ class StreamingSessionLockLifecycleFixtures:
 
         tokens = list(range(1, 13))
         req = self._turn(tokens, session)
-        match = cache.match_prefix(
-            MatchPrefixParams(key=RadixKey(array("q", tokens)), req=req)
-        )
-        req.last_node = match.last_device_node
+        with cache.prefill_scan(
+            SimpleNamespace(has_state_slots=False), num_candidates=1
+        ) as scan:
+            with scan.match(req) as scope:
+                self.assertEqual(req.prefix_len, 8)
+                scope.keep()
         pool.write((req.kv.req_pool_idx, slice(8, 12)), allocator.alloc(4))
         req.kv.kv_committed_len = 12
         req.kv.kv_allocated_len = 12

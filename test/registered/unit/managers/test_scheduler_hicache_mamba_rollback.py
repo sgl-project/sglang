@@ -569,12 +569,8 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
                 kv_allocated_len=128,
                 kv_committed_len=128,
                 mamba_pool_idx=borrowed_slot_idx,
-                mamba_ping_pong_track_buffer=torch.tensor([23, 24]),
-                mamba_ping_pong_empty=[False, True],
-                mamba_last_track_seqlen=128,
-                mamba_last_track_idx=0,
-                mamba_next_track_idx=1,
             ),
+            working_depth=128,
         )
         sched, req, free_mamba_slots, _ = self._build_fixture(
             trigger="no_token",
@@ -582,30 +578,23 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             active_session_slot=active_slot,
         )
 
-        def reject(req, **kwargs):
-            self.assertIs(req.kv, active_slot.kv)
-            self.assertEqual(req.kv.mamba_cow_src_index.item(), 23)
-            return PrefillOutcome(admitted=False, scan_verdict=AddReqResult.NO_TOKEN)
+        previous = req.kv
+        plan1 = sched.get_new_batch_prefill(sched.running_batch)
 
-        self.adder.add_one_req.side_effect = reject
-        # The first match borrows the row. The retry already holds it at entry.
-        for _ in range(2):
-            plan = sched.get_new_batch_prefill(sched.running_batch)
-            self.assertIsNone(plan.batch_to_run)
-            self.assertIs(req.kv, active_slot.kv)
-            self.assertIsNone(req.kv.mamba_cow_src_index)
-            self.assertIs(req.kv.mamba_pool_idx, borrowed_slot_idx)
-            self.assertEqual(req.kv.mamba_next_track_idx, 1)
-            self.assertEqual(sorted(free_mamba_slots), [10, 11, 12])
-        self.assertEqual(self.adder.add_one_req.call_count, 2)
+        self.assertIsNone(plan1.batch_to_run)
+        self.assertIs(req.kv, previous)
+        self.assertEqual(int(active_slot.kv.mamba_pool_idx.item()), 99)
+        self.assertEqual(sorted(free_mamba_slots), [10, 11, 12])
 
-        with sched.tree_cache.prefill_scan(
-            self.adder.memory_budget, num_candidates=1
-        ) as scan:
-            with scan.match(req) as match:
-                match.keep()
-        self.assertIs(req.kv, active_slot.kv)
-        self.assertEqual(req.kv.mamba_cow_src_index.item(), 23)
+        # Retry observes the original record again without acquiring it.
+        active_slot.kv.mamba_next_track_idx = 1
+        plan2 = sched.get_new_batch_prefill(sched.running_batch)
+
+        self.assertIsNone(plan2.batch_to_run)
+        self.assertEqual(active_slot.kv.mamba_next_track_idx, 1)
+        self.assertIs(req.kv, previous)
+        self.assertEqual(int(active_slot.kv.mamba_pool_idx.item()), 99)
+        self.assertEqual(sorted(free_mamba_slots), [10, 11, 12])
 
     def test_attention_only_skips_mamba_snapshot_and_rollback(self):
         sched, req, _, _ = self._build_fixture(trigger="should_defer")

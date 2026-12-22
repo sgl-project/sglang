@@ -1082,6 +1082,26 @@ class TestStreamingSessionLockLifecycle(
         self.assertNotIn("s", cache.session.slots)
         cache.sanity_check()
 
+    def test_private_miss_restores_the_shared_replay_tail(self):
+        cache, allocator, pool = build_fixture(
+            replace(self.cfg, decoder_swa_bounded_replay=True)
+        )
+        session = self._session("s")
+        first = self._admitted_turn(cache, allocator, pool, list(range(1, 9)), session)
+        cache.maybe_hand_to_session(first)
+        cache.checkpoint(first, up_to=8)
+        first.finished_reason = FINISH_LENGTH(length=0)
+        self.assertTrue(cache.session.try_cache_finished_req(first))
+        slot = cache.session.slots["s"]
+        # The new key cannot borrow the protected eight-token prefix.
+        req = self._turn(list(range(1, 8)), session)
+        req.init_next_round_input(cache)
+        self.assertLessEqual(req.prefix_len, 7 - self.cfg.sliding_window_size)
+        self.assertIs(cache.session.slots["s"], slot)
+        self.assertFalse(req.kv.holds_kv)
+        cache.session.release_session("s")
+        cache.sanity_check()
+
     def test_bounded_replay_turn_borrows_record_without_hold_back(self):
         """A short turn borrows its whole record; holding back a window would end
         the match inside the published prompt, which the slot cannot rewind."""

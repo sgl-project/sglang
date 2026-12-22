@@ -13,6 +13,13 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.common import drop_inflight_sampled_tail
 from sglang.srt.mem_cache.kv.state_storage import ResumePoint, StateStorage
+from sglang.srt.mem_cache.prefill_budget import PrefillBudget
+from sglang.srt.mem_cache.prefill_match import (
+    PendingStateInit,
+    PrefillScan,
+    PrefixMatchMode,
+    take_pending_state_init,
+)
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -60,6 +67,8 @@ class _FakeReqToTokenPool:
 class _FakeInnerCache:
     """Stands in for UnifiedRadixCache: owns the session and tries it first."""
 
+    discard_prefill_match = BasePrefixCache.discard_prefill_match
+    is_session_owned = BasePrefixCache.is_session_owned
     free_kv_row = BasePrefixCache.free_kv_row
     session_windows_cover = UnifiedRadixCache.session_windows_cover
 
@@ -157,9 +166,18 @@ class _FakeReq:
         self.multimodal_inputs = None
         self._session_mm_items = []
 
+    def needs_host_load_back(self):
+        return False
+
     def detach_kv(self):
         kv, self.kv = self.kv, ReqKvInfo()
         return kv
+
+
+def _accept(cache, req, result):
+    req.last_node = result.last_device_node
+    req.prefix_len = result.device_prefix_len
+    cache.session.offer(req, cache.session.find_active_slot(req)).accept()
 
 
 def _single_row_cache():
@@ -234,9 +252,10 @@ def test_retraction_keeps_the_append_private(outcome):
             run(a, [3])
             finish(a)
             b = append("B", [4, 5])
-            cache.session.try_match_prefix(
+            result = cache.session.try_match_prefix(
                 SimpleNamespace(req=b, key=b.origin_input_ids, cow_mamba=False)
             )
+            _accept(cache, b, result)
             run(b, [6, 8])
             if outcome in ("cancel", "pause"):
                 reason = FINISH_ABORT("client cancelled")
@@ -442,7 +461,8 @@ def test_a_turn_shares_only_under_its_sessions_tree_namespace():
         turn = _FakeReq("session-a", req_pool_idx=0, committed=4, allocated=4)
         turn.shares_history = True
         turn.cache_salt = salt
-        tree_cache.match_prefix(SimpleNamespace(req=turn, key=list(range(5))))
+        result = tree_cache.match_prefix(SimpleNamespace(req=turn, key=list(range(5))))
+        _accept(tree_cache, turn, result)
         assert turn.shares_history is publishes, salt
         assert tree_cache.session.checkpoints_into_tree(turn) is publishes, salt
 
@@ -461,10 +481,12 @@ def test_session_only_reuses_complete_denoising_blocks(committed, key_len, reusa
     )
     if not reusable:
         assert result is None
-        assert not cache.session.slots
+        assert cache.session.find_active_slot(turn) is slot
         assert not turn.kv.holds_kv
     else:
         assert result.device_prefix_len == reusable
+        assert not turn.kv.holds_kv
+        _accept(cache, turn, result)
         assert turn.kv is slot.kv
         assert slot.kv.kv_allocated_len == reusable
 
@@ -494,6 +516,134 @@ def _recurrent_slot():
     slot = SessionSlot(kv=kv, working_depth=15)
     cache.session.slots["session-a"] = slot
     return cache, slot, turn
+
+
+def _scan(cache, req, limit, *, budget=None, miss=False):
+    def prepare(tree, *, match_mode):
+        hit = tree.session.try_match_prefix(SimpleNamespace(req=req, key=range(limit)))
+        if miss:
+            req.last_node, req.prefix_len = None, 0
+        else:
+            req.last_node, req.prefix_len = hit.last_device_node, hit.device_prefix_len
+
+    req.init_next_round_input = prepare
+    return PrefillScan(
+        cache=cache,
+        mode=PrefixMatchMode.PREFILL,
+        budget=budget or SimpleNamespace(),
+        track_state=cache.mamba,
+    )
+
+
+def test_probe_rejection_and_interruption_preserve_both_sources():
+    cache, slot, turn = _recurrent_slot()
+    previous, parked = turn.kv, slot.kv
+    scan = _scan(cache, turn, 9)
+    for interrupted in (False, True):
+        try:
+            with scan.match(turn) as scope:
+                assert turn.kv is not parked
+                assert turn.kv.kv_allocated_len == 8
+                assert turn.kv.mamba_cow_src_index is None
+                assert scope.offer.valid()
+                if interrupted:
+                    raise InterruptedError
+        except InterruptedError:
+            pass
+        assert turn.kv is previous and slot.kv is parked
+        assert scan.budget.replacement is None
+        assert parked.kv_allocated_len == 15
+        assert parked.mamba_last_track_seqlen == 12
+        assert parked.mamba_prev_track_seqlen == 8
+        assert not cache.token_to_kv_pool_allocator.freed
+    with scan.match(turn) as scope:
+        scope.keep()
+    assert turn.kv is slot.kv
+    assert len(cache.token_to_kv_pool_allocator.freed) == 1
+    assert slot.pending_copy == 0
+    cache.session.take(turn)
+    copy = take_pending_state_init([turn], previous=PendingStateInit())
+    assert copy.cow_sources.tolist() == [2]
+    assert copy.cow_rows == (0,)
+    cache.session.take(turn)
+    assert take_pending_state_init([turn], previous=copy) == PendingStateInit()
+
+
+def test_stale_offer_never_trims_a_replacement_or_a_changed_match():
+    cache, slot, turn = _recurrent_slot()
+    with _scan(cache, turn, 9).match(turn) as scope:
+        turn.prefix_len = 7
+        assert not scope.offer.valid()
+        turn.prefix_len = 8
+        slot.kv.mamba_ping_pong_empty[0] = True
+        assert not scope.offer.valid()
+        slot.kv.mamba_ping_pong_empty[0] = False
+        cache.session.slots["session-a"] = SessionSlot(kv=slot.kv)
+        with pytest.raises(RuntimeError, match="changed"):
+            scope.keep()
+    assert not turn.kv.holds_kv
+    assert not cache.token_to_kv_pool_allocator.freed
+
+
+def test_zeroed_match_retains_no_copy_and_releases_only_on_accept():
+    cache, slot, turn = _recurrent_slot()
+    scan = _scan(cache, turn, 9, miss=True)
+    with scan.match(turn):
+        assert turn.kv.mamba_needs_clear
+    assert cache.session.find_active_slot(turn) is slot
+    assert not cache.token_to_kv_pool_allocator.freed
+    with scan.match(turn) as scope:
+        scope.keep()
+    assert not cache.session.slots
+    assert not turn.kv.holds_kv
+    assert turn.kv.mamba_needs_clear
+    assert turn.kv.mamba_cow_src_index is None
+    assert cache.req_to_token_pool.free_slots == [0]
+    assert len(cache.token_to_kv_pool_allocator.freed) == 1
+
+
+@pytest.mark.parametrize(
+    "held,keep,end,free,fits",
+    [
+        (384, 256, 384, 0, True),
+        (384, 256, 385, 0, False),
+        (384, 256, 385, 128, True),
+        (320, 290, 384, 0, True),
+        (320, 290, 385, 0, False),
+    ],
+)
+def test_admission_prices_only_its_own_whole_pages(held, keep, end, free, fits):
+    allocator = _FakeAllocator(page_size=128)
+    allocator.available_size = lambda: free
+    cache = _FakeInnerCache(
+        _FakeReqToTokenPool(torch.arange(512).reshape(1, 512)), allocator, 128
+    )
+    cache.evictable_size = lambda: 0
+    turn = _FakeReq("session-a", None, 0, 0)
+    slot = SessionSlot(
+        kv=ReqKvInfo(req_pool_idx=0, kv_allocated_len=held, kv_committed_len=held)
+    )
+    cache.session.slots["session-a"] = slot
+    budget = PrefillBudget(allocator, cache)
+    other = PrefillBudget(allocator, cache)
+    with _scan(cache, turn, keep, budget=budget).match(turn) as scope:
+        assert other.remaining_current == free
+        assert budget.remaining_current == free + (128 if keep == 256 else 0)
+        assert (
+            budget.check_prefill(
+                extend_input_len=end - keep,
+                total_tokens=end - keep + 128,
+                max_new_tokens=0,
+                input_tokens=end,
+                chunk_limit=None,
+            )[0]
+            is fits
+        )
+        assert not allocator.freed
+        if fits:
+            scope.keep()
+    assert budget.replacement is None
+    assert len(allocator.freed) == int(fits and keep == 256)
 
 
 def test_pd_receiver_releases_the_row_after_each_transfer():
@@ -586,6 +736,10 @@ def test_page_rewind_never_relabels_consumed_state(monkeypatch):
     slot.kv.mamba_last_track_seqlen = 14
     result = cache.session.try_match_prefix(params)
     assert result.device_prefix_len == 8
+    assert not turn.kv.holds_kv
+    _accept(cache, turn, result)
+    assert turn.kv.mamba_cow_src_index is None
+    cache.session.take(turn)
     assert turn.kv.mamba_cow_src_index.tolist() == [2]
     assert turn.kv.mamba_last_track_seqlen == 8
 
@@ -730,6 +884,7 @@ def test_session_rewind_keeps_component_cursors_page_aligned(operation, componen
         req = _FakeReq("session-a", req_pool_idx=0, committed=0, allocated=0)
         result = tree_cache.match_prefix(SimpleNamespace(req=req, key=list(range(38))))
         assert result.device_prefix_len == 32
+        _accept(tree_cache, req, result)
 
     # Rewound to floor_align(38) = 32; every cursor lands page-aligned.
     assert req.kv.kv_allocated_len == 32
