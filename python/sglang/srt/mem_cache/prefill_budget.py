@@ -19,9 +19,11 @@ Selection checks do not mutate cache state. Shared-pool load preparation
 realizes the selected reservation before a host transfer pins device rows.
 """
 
+from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from types import MappingProxyType
 from typing import (
+    TYPE_CHECKING,
     Dict,
     Hashable,
     Mapping,
@@ -58,6 +60,11 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     window_retirement,
 )
 from sglang.srt.mem_cache.kv.state_storage import StateStorage
+
+if TYPE_CHECKING:
+    from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.prefill_match import MatchScope
+    from sglang.srt.session.streaming_session import SessionMatch
 
 
 def estimate_swa_kv_tokens(
@@ -234,11 +241,11 @@ class PrefillBudget:
         self.current_offset = num_mixed_decode_tokens
         self.swa_offset = 0
 
-        self._pricing_match = None
-        self._total_window = None
+        self._pricing_match: Optional[MatchScope] = None
+        self._total_window: Optional[str] = None
 
     @contextmanager
-    def pricing_match(self, match):
+    def pricing_match(self, match: "MatchScope") -> Iterator[None]:
         """Price the candidate's tail through preemption and admission."""
         match.session_match.validate()
         previous, self._pricing_match = self._pricing_match, match
@@ -248,17 +255,19 @@ class PrefillBudget:
             self._pricing_match = previous
 
     @property
-    def _private_hit(self):
+    def _private_hit(self) -> Optional["SessionMatch"]:
         # A kept match has already returned its tail to the allocator.
         match = self._pricing_match
         return match.session_match if match is not None and not match.retained else None
 
-    def remaining_for_preemption(self, req):
+    def remaining_for_preemption(self, req: "Req") -> float:
         """Price the row and its tail together, even before a retry rematches."""
+        hit = self._private_hit
+        assert hit is None or hit.req is req, "Cannot price a different request's tail"
         remaining = self.remaining_total
         kv = req.kv
         cut = req.session_cut
-        if self._private_hit is None and cut is not None:
+        if hit is None and cut is not None:
             slot = cut.resolve(self.tree_cache.session, req)
             if slot is not None:
                 kv = slot.kv
