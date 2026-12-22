@@ -13,7 +13,7 @@ whole remaining budget and is capped here by what window ``i`` actually used.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Set
 
 import torch
 
@@ -36,8 +36,8 @@ from sglang.srt.models.unlimited_ocr_v2_support.window_params import KEY_KEEP
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import AbortReq
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.req_types import MultimodalDataItem
-    from sglang.srt.managers.schedule_batch import Req
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +89,7 @@ class EarlyEmbeddings(PrefetchedEmbeddingFunc):
     def __init__(self, *, encode: Callable[[List[MultimodalDataItem]], torch.Tensor]):
         self._encode = encode
         self._by_key: Dict[bytes, torch.Tensor] = {}
-        self._owned: Dict[str, List[bytes]] = {}
+        self._owned: Dict[str, Set[bytes]] = {}
         self._bytes = 0
         self._stream: Optional[torch.cuda.Stream] = None
 
@@ -106,6 +106,9 @@ class EarlyEmbeddings(PrefetchedEmbeddingFunc):
         if emb is None or emb.shape[0] != token_count:
             return None
         return emb
+
+    def holds_for(self, rid: Optional[str], item_key: Optional[bytes]) -> bool:
+        return item_key in self._owned.get(rid, ())
 
     def encode_ahead(
         self,
@@ -154,14 +157,14 @@ class EarlyEmbeddings(PrefetchedEmbeddingFunc):
                 "[Unlimited-OCR v2] early vision encode failed; encoding at prefill"
             )
             return
-        owned = []
+        owned = set()
         for it, emb in zip(items, embs):
             if emb.shape[0] != _token_count(it):
                 continue
             emb.record_stream(forward_stream)
             self._by_key[it.cache_key] = emb
             self._bytes += emb.numel() * emb.element_size()
-            owned.append(it.cache_key)
+            owned.add(it.cache_key)
         self._owned[rid] = owned
 
     def release(self, rid: str) -> None:
@@ -196,7 +199,10 @@ class DocPrefetch:
         self._device = device
         self._forward_stream = forward_stream
         # Vision runs on every TP rank in lockstep; it is not encoded out of step.
-        self._encode_ahead = early is not None and tp_size == 1
+        # MPS has no side stream to encode on, so its pages encode at prefill.
+        self._encode_ahead = (
+            early is not None and tp_size == 1 and torch.device(device).type != "mps"
+        )
         # Follow-ups waiting for their predecessor.
         self._parked = IndexedReqList(
             ListKind.UOCR_PARKED, abort=lambda r: self._abort(self._parked, r)
@@ -222,7 +228,7 @@ class DocPrefetch:
             return False
         if not envs.SGLANG_ENABLE_UOCR_DOC_PREFETCH.get():
             return False
-        self._parked.join([req])
+        move([req], self._parked)
         mm = req.multimodal_inputs
         if self._encode_ahead and mm is not None and mm.mm_items:
             self._early.encode_ahead(
@@ -238,7 +244,7 @@ class DocPrefetch:
         """Mark every follow-up of a finished ``req`` released, budget capped.
 
         Called from the KV-release path after the window's KV was retained; the
-        scheduler queues released windows with ``take_released``. A retracted
+        scheduler moves ``released`` windows into its queue. A retracted
         window comes through the same hook unfinished and releases nothing.
         """
         if _after(req) is None and not _is_predecessor(req):
@@ -255,11 +261,12 @@ class DocPrefetch:
             return
         for follow in follows:
             _apply_budget(follow, used)
-        move(follows, self._parked, self._released)
+        move(follows, self._released)
 
-    def take_released(self) -> List[Req]:
-        """Follow-ups released since the last call, in release order."""
-        return self._released.take()
+    @property
+    def released(self) -> IndexedReqList:
+        """Follow-ups released and not yet queued, in release order."""
+        return self._released
 
     def request_lists(self) -> Dict[ListKind, ReqList]:
         return {
@@ -268,7 +275,7 @@ class DocPrefetch:
         }
 
     def _abort(self, windows: ReqList, recv_req: AbortReq) -> None:
-        aborted = windows.take(lambda r: recv_req.matches(r.rid))
+        aborted = [r for r in windows if recv_req.matches(r.rid)]
         for r in aborted:
             self.release_early(r.rid)
         self._abort_windows(aborted, finished_reason=recv_req.finished_reason)
@@ -288,10 +295,9 @@ class DocPrefetch:
             self._early.release(rid)
 
     def reset(self) -> List[Req]:
-        """Forget everything; returns the held follow-ups for the caller to abort."""
+        """Forget everything; returns the held follow-ups for the caller to
+        abort, which takes them out of their lists."""
         held = [*self._parked, *self._released]
-        self._parked.clear()
-        self._released.clear()
         self._finished.clear()
         if self._early is not None:
             self._early.clear()

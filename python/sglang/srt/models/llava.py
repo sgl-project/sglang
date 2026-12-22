@@ -38,6 +38,7 @@ from transformers.models.llava.modeling_llava import LlavaMultiModalProjector
 # leave till last and symbol only in case circular import
 import sglang.srt.models as sgl_models
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import general_mm_embed_routine
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -50,7 +51,7 @@ from sglang.srt.multimodal.mm_utils import (
     unpad_image_shape,
 )
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.utils import add_prefix, flatten_nested_list, logger
+from sglang.srt.utils import flatten_nested_list, logger
 
 _KNOWN_BROKEN_AUTOMODEL_CONFIG = "VoxtralRealtimeTextConfig"
 _KNOWN_BROKEN_AUTOMODEL_ERROR = "Could not find VoxtralRealtimeTextModel"
@@ -116,7 +117,6 @@ class LlavaBaseForCausalLM(nn.Module):
                     )
                     if matched_anyres_max_num_patches:
                         max_num_patches = int(matched_anyres_max_num_patches.group(1))
-                    # times = math.sqrt(h * w / (max_num_patches * unit**2))
                     times = math.sqrt(
                         new_h * new_w / (max_num_patches * self.image_feature_len)
                     )
@@ -164,7 +164,7 @@ class LlavaBaseForCausalLM(nn.Module):
         if self.vision_feature_select_strategy in ["default", "patch"]:
             selected_image_feature = selected_image_feature[:, 1:]
         elif self.vision_feature_select_strategy == "full":
-            selected_image_feature = selected_image_feature
+            pass
         else:
             raise ValueError(
                 f"Unexpected select feature strategy: {self.config.vision_feature_select_strategy}"
@@ -236,7 +236,6 @@ class LlavaBaseForCausalLM(nn.Module):
 
                 if pixel_values[0].ndim == 4:
                     # llava-hd: BS, num_patch, C=3, H=336, W=336, num_patch obtained from process_images
-                    np.concatenate(pixel_values, axis=0)
                     # ndim=4
                     concat_images = torch.tensor(
                         np.concatenate(pixel_values, axis=0),
@@ -300,19 +299,6 @@ class LlavaBaseForCausalLM(nn.Module):
                                 image_feature = image_feature.view(
                                     2, 2, height, width, -1
                                 )
-
-                            # (
-                            #     num_patch_width,
-                            #     num_patch_height,
-                            # ) = get_anyres_image_grid_shape(
-                            #     image_sizes[image_idx][0],
-                            #     self.image_grid_pinpoints,
-                            #     self.vision_tower.config.image_size,
-                            # )
-
-                            # image_feature = image_feature.view(
-                            #     num_patch_height, num_patch_width, height, width, -1
-                            # )
 
                             if "unpad" in self.mm_patch_merge_type:
                                 unit = image_feature.shape[2]
@@ -751,8 +737,6 @@ class LlavaForConditionalGeneration(LlavaBaseForCausalLM):
         if not hasattr(self.config, "image_aspect_ratio"):
             self.config.image_aspect_ratio = "anyres"
         if not hasattr(self.config, "image_grid_pinpoints"):
-            # from transformers.models.llava_onevision.configuration_llava_onevision import LlavaOnevisionConfig
-            # self.config.image_grid_pinpoints = LlavaOnevisionConfig().image_grid_pinpoints
             self.config.image_grid_pinpoints = [
                 [96, 96],
                 [224, 224],
@@ -838,7 +822,7 @@ class LlavaForConditionalGeneration(LlavaBaseForCausalLM):
             if self.vision_feature_select_strategy in ["default", "patch"]:
                 selected_image_feature = selected_image_feature[:, 1:]
             elif self.vision_feature_select_strategy == "full":
-                selected_image_feature = selected_image_feature
+                pass
             else:
                 raise ValueError(
                     f"Unexpected select feature: {self.vision_feature_select_strategy}"
