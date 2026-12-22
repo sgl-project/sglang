@@ -554,6 +554,7 @@ class HiSparseSpecSwapManager:
         compressed_seq_lens: torch.Tensor,
         top_k_result: torch.Tensor,
         layer_id: int,
+        force_skip_io: bool = False,
         **plan,
     ) -> torch.Tensor:
         if not self.enabled:
@@ -580,6 +581,7 @@ class HiSparseSpecSwapManager:
             seq_lens=compressed_seq_lens,
             state=self.states[layer_id],
             num_real_reqs=coordinator.num_real_reqs,
+            skip_io=(coordinator.skip_io or force_skip_io),
             **plan,
         )
         return top_k_indices
@@ -1460,6 +1462,7 @@ class HiSparseCoordinator:
         top_k_result: torch.Tensor,
         layer_id: int,
         record_plan: bool = False,
+        force_skip_io: bool = False,
     ) -> torch.Tensor:
         """Run the full plan+IO swap-in kernel for one layer; return its slot table.
 
@@ -1483,6 +1486,7 @@ class HiSparseCoordinator:
                 compressed_seq_lens,
                 top_k_result,
                 layer_id,
+                force_skip_io=force_skip_io,
                 **plan,
             )
         if top_k_result.ndim != 2:
@@ -1494,7 +1498,7 @@ class HiSparseCoordinator:
             if self.is_dsv4_hisparse
             else load_cache_to_device_buffer_mla
         )
-        skip_io_kwargs = {} if _is_xpu else dict(skip_io=self.skip_io)
+        skip_io_kwargs = {} if _is_xpu else dict(skip_io=(self.skip_io or force_skip_io))
         swap_in_fn(
             top_k_tokens=top_k_result,
             device_buffer_tokens=self.req_device_buffer_tokens[layer_id],
@@ -1553,7 +1557,7 @@ class HiSparseCoordinator:
             page_size=1,
             block_size=self.swap_in_block_size,
             num_real_reqs=self.num_real_reqs,
-            skip_io=self.skip_io,
+            skip_io=(self.skip_io or force_skip_io),
         )
         return top_k_indices
 

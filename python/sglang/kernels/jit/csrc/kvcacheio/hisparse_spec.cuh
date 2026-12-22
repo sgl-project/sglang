@@ -430,7 +430,8 @@ template <
     bool RecordMissPlan,
     bool PassThroughDeviceLocs,
     bool LateBoundHostBase,
-    int WORKSPACE_CAPACITY>
+    int WORKSPACE_CAPACITY,
+    bool SkipIO = false>
 __global__ void load_cache_to_device_buffer_spec_gather_kernel(
     const int32_t* __restrict__ top_k_tokens,
     int32_t* __restrict__ device_buffer_tokens,
@@ -633,9 +634,11 @@ __global__ void load_cache_to_device_buffer_spec_gather_kernel(
           miss_dst_out[bid * plan_stride + copy_miss_idx] = copy_loc;
         }
       }
-      const auto src_k = host_base + copy_src_loc * host_row_bytes;
-      auto dst_k = static_cast<char*>(device_buffer_k) + static_cast<int64_t>(copy_loc) * ITEM_SIZE_BYTES;
-      transfer_item_warp<ITEM_SIZE_BYTES>(lane_id, src_k, dst_k);
+      if constexpr (!SkipIO) {
+        const auto src_k = host_base + copy_src_loc * host_row_bytes;
+        auto dst_k = static_cast<char*>(device_buffer_k) + static_cast<int64_t>(copy_loc) * ITEM_SIZE_BYTES;
+        transfer_item_warp<ITEM_SIZE_BYTES>(lane_id, src_k, dst_k);
+      }
     }
     copy_mask &= ~(static_cast<BallotMask>(1) << owner_lane);
   }
@@ -649,7 +652,8 @@ template <
     bool RecordMissPlan,
     bool USE_PDL,
     bool LateBoundHostBase,
-    int WORKSPACE_CAPACITY>
+    int WORKSPACE_CAPACITY,
+    bool SkipIO = false>
 __global__ void load_cache_to_device_buffer_spec_commit_kernel(
     const int32_t* __restrict__ top_k_tokens,
     int32_t* __restrict__ top_k_device_locs,
@@ -919,9 +923,11 @@ __global__ void load_cache_to_device_buffer_spec_commit_kernel(
             miss_dst_out[bid * plan_stride + miss_idx] = dst_loc;
           }
         }
-        const auto src_k = host_base + src_loc * host_row_bytes;
-        auto dst_k = static_cast<char*>(device_buffer_k) + static_cast<int64_t>(dst_loc) * ITEM_SIZE_BYTES;
-        transfer_item_warp<ITEM_SIZE_BYTES>(lane_id, src_k, dst_k);
+        if constexpr (!SkipIO) {
+          const auto src_k = host_base + src_loc * host_row_bytes;
+          auto dst_k = static_cast<char*>(device_buffer_k) + static_cast<int64_t>(dst_loc) * ITEM_SIZE_BYTES;
+          transfer_item_warp<ITEM_SIZE_BYTES>(lane_id, src_k, dst_k);
+        }
       }
       copy_mask &= ~(static_cast<BallotMask>(1) << owner_lane);
     }
@@ -985,7 +991,8 @@ template <
     bool USE_PDL,
     bool PassThroughDeviceLocs = false,
     bool LateBoundHostBase = false,
-    int WORKSPACE_CAPACITY = NUM_STEPS * NUM_TOP_K>
+    int WORKSPACE_CAPACITY = NUM_STEPS * NUM_TOP_K,
+    bool SkipIO = false>
 void load_cache_to_device_buffer_spec(
     tvm::ffi::TensorView top_k_tokens,
     tvm::ffi::TensorView device_buffer_tokens,
@@ -1118,7 +1125,8 @@ void load_cache_to_device_buffer_spec(
           RecordMissPlan,
           PassThroughDeviceLocs,
           LateBoundHostBase,
-          WORKSPACE_CAPACITY>,
+          WORKSPACE_CAPACITY,
+          SkipIO>,
       static_cast<const int32_t*>(top_k_tokens.data_ptr()),
       static_cast<int32_t*>(device_buffer_tokens.data_ptr()),
       static_cast<const int64_t*>(host_cache_locs.data_ptr()),
@@ -1154,7 +1162,8 @@ void load_cache_to_device_buffer_spec(
               RecordMissPlan,
               USE_PDL,
               LateBoundHostBase,
-              WORKSPACE_CAPACITY>,
+              WORKSPACE_CAPACITY,
+              SkipIO>,
           static_cast<const int32_t*>(top_k_tokens.data_ptr()),
           static_cast<int32_t*>(top_k_device_locs.data_ptr()),
           static_cast<int32_t*>(device_buffer_tokens.data_ptr()),
