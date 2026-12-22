@@ -36,7 +36,7 @@ from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
     NPURequestWindowController,
 )
 from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
-    RingPageTableCache,
+    ring_page_table,
     ring_req_positions,
     ring_row_loc,
 )
@@ -3310,8 +3310,6 @@ class DeepseekV4AscendAttnBackend(
         # High-water mark of written page-table columns per shared graph
         # buffer; see _copy_page_table_into_graph.
         self._graph_table_high_water: dict[str, int] = {}
-        # Draft-ring page table reused across steps.
-        self._draft_page_tables = RingPageTableCache()
         # The prefill graph records compressor / indexer kernels, so their
         # metadata must live in stable, capacity-sized buffers.  See
         # dsv4_prefill_graph.py for the refresh contract.
@@ -3569,66 +3567,33 @@ class DeepseekV4AscendAttnBackend(
         fm.ori_win_left = self._dsv4_sliding_window_size + block_size - 1
         fm.ori_win_right = 0
         if self._draft_swa_ring_size is not None:
-            # Both generations index the draft ring through this per-request
-            # table; the default table targets the full paged pool.
-            max_pages = (
-                int(fm.block_tables.shape[1]) + -(-block_size // self.page_size)
-                if getattr(fm, "block_tables", None) is not None
-                else None
-            )
+            # Draft ring wraps sparse indices modulo ring size, using a fixed 2-col table.
             fm.swa_page_table = self._draft_ring_page_table(
-                req_pool_indices=forward_batch.req_pool_indices,
-                logical_pages=self._draft_logical_pages(
-                    block_size,
-                    max_seq_len_host=getattr(forward_batch, "max_seq_len_host", None),
-                    max_pages=max_pages,
-                ),
+                req_pool_indices=forward_batch.req_pool_indices
             )
 
     @property
     def _draft_swa_ring_size(self) -> Optional[int]:
-        return getattr(self.token_to_kv_pool, "swa_req_ring_size", None)
+        return getattr(
+            getattr(self, "token_to_kv_pool", None), "swa_req_ring_size", None
+        )
 
-    def _seed_draft_graph_page_table(self, bs, tokens_per_req) -> None:
+    def _seed_draft_graph_page_table(self, bs) -> None:
         if not self._is_dspark_draft_worker:
             return
         if self._draft_swa_ring_size is None:
             return
-        # Seed through the same per-request ring table the replay refreshes, so
-        # capture and replay share one addressing path.
+        # Seed through the same fixed ring table the replay refreshes.
         table = self._draft_ring_page_table(
-            req_pool_indices=torch.arange(bs, device=self.device),
-            logical_pages=self._draft_logical_pages(tokens_per_req),
+            req_pool_indices=torch.arange(bs, device=self.device)
         )
         self._copy_page_table_into_graph("swa_page_table", table)
 
-    def _draft_logical_pages(
-        self,
-        block_size: int,
-        *,
-        max_seq_len_host: Optional[int] = None,
-        max_pages: Optional[int] = None,
-    ) -> int:
-        """Logical page-table width of the draft ring from host bounds only."""
-        if max_seq_len_host is not None and max_seq_len_host > 0:
-            # One page of overlap slack plus the draft block, capped by table width.
-            pages = -(
-                -(int(max_seq_len_host) + self.page_size + block_size) // self.page_size
-            )
-            return max(1, min(pages, max_pages) if max_pages else pages)
-        if max_pages is not None and max_pages > 0:
-            return int(max_pages)
-        return max(1, -(-(1 + block_size) // self.page_size))
-
-    def _draft_ring_page_table(self, *, req_pool_indices, logical_pages):
+    def _draft_ring_page_table(self, *, req_pool_indices):
         ring = self._draft_swa_ring_size
         if ring is None:
             return None
-        return self._draft_page_tables.table(
-            req_pool_indices=req_pool_indices,
-            ring_pages=ring // self.page_size,
-            logical_pages=logical_pages,
-        )
+        return ring_page_table(req_pool_indices, ring // self.page_size)
 
     def _build_dspark_sparse_metadata(
         self,
@@ -3675,6 +3640,10 @@ class DeepseekV4AscendAttnBackend(
         positions[block_row, context_lens.unsqueeze(1) + block_off] = (
             seq_lens.unsqueeze(1) + block_off
         )
+        ring = self._draft_swa_ring_size
+        if ring is not None:
+            # Wrap into the per-request ring so draft uses the same fixed ring_page_table.
+            positions = torch.where(positions >= 0, positions % ring, -1)
 
         indices = (
             positions.view(bs, 1, width)
@@ -3843,9 +3812,11 @@ class DeepseekV4AscendAttnBackend(
         max_pages = block_tables_shape[1]
 
         if getattr(self, "request_window", None) is None:
-            # Paged SWA needs a replay buffer; request windows bind bucket tables.
+            # Draft ring uses fixed ring_pages columns; paged SWA uses max_pages.
+            ring = self._draft_swa_ring_size
+            swa_pages = ring // self.page_size if ring is not None else max_pages
             self.graph_metadata["swa_page_table"] = torch.full(
-                (max_bs, max_pages), -1, dtype=torch.int32, device=device
+                (max_bs, swa_pages), -1, dtype=torch.int32, device=device
             )
 
         if self._dsv4_has_c4:
@@ -4055,7 +4026,7 @@ class DeepseekV4AscendAttnBackend(
         if self.request_window_controller is None:
             metadata.swa_page_table = self.graph_metadata["swa_page_table"][:bs, :]
         metadata.swa_loc = torch.zeros(n_tok, dtype=torch.int64, device=device)
-        self._seed_draft_graph_page_table(bs, tokens_per_req)
+        self._seed_draft_graph_page_table(bs)
         metadata.dsv4_max_input_capacity = tokens_per_req
         # C2 addresses a bank per request; C4/C128 use explicit token locations.
         metadata.dsv4_cycle_state_block_table = (
@@ -4835,18 +4806,8 @@ class DeepseekV4AscendAttnBackend(
         topk_dst[: src_len.shape[0], 0].copy_(src_len)
 
         if self._draft_swa_ring_size is not None:
-            swa_table = self.graph_metadata.get("swa_page_table")
             table = self._draft_ring_page_table(
-                req_pool_indices=ctx.forward_batch.req_pool_indices[: ctx.raw_bs],
-                logical_pages=self._draft_logical_pages(
-                    ctx.tokens_per_bs,
-                    max_seq_len_host=getattr(
-                        ctx.forward_batch, "max_seq_len_host", None
-                    ),
-                    max_pages=int(swa_table.shape[1])
-                    if swa_table is not None
-                    else None,
-                ),
+                req_pool_indices=ctx.forward_batch.req_pool_indices[: ctx.raw_bs]
             )
             self._copy_page_table_into_graph("swa_page_table", table)
 

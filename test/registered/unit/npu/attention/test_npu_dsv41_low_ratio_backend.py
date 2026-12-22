@@ -63,7 +63,7 @@ from sglang.srt.speculative.ragged_verify import RaggedVerifyMode
 class TestDraftRingLayout(CustomTestCase):
     def test_wrapped_rows_and_page_table_reuse(self):
         from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
-            RingPageTableCache,
+            ring_page_table,
             ring_req_positions,
             ring_row_loc,
         )
@@ -72,15 +72,8 @@ class TestDraftRingLayout(CustomTestCase):
         slots, pos = ring_req_positions(req, torch.tensor([7, 8, 15, 16]))
         self.assertEqual(ring_row_loc(slots, pos, 8).tolist(), [23, 16, 15, 8])
 
-        cache = RingPageTableCache()
-        table = cache.table(req_pool_indices=req, ring_pages=2, logical_pages=4)
-        self.assertEqual(table.tolist(), [[4, 5, 4, 5], [2, 3, 2, 3]])
-        # A smaller replay bucket must not expose stale columns or slot IDs.
-        smaller = cache.table(
-            req_pool_indices=req.flip(0), ring_pages=2, logical_pages=2
-        )
-        self.assertEqual(smaller.data_ptr(), table.data_ptr())
-        self.assertEqual(smaller.tolist(), [[2, 3], [4, 5]])
+        self.assertEqual(ring_page_table(req, 2).tolist(), [[4, 5], [2, 3]])
+        self.assertEqual(ring_page_table(req.flip(0), 2).tolist(), [[2, 3], [4, 5]])
 
 
 class _Ds41Stub(ModuleType):

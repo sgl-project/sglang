@@ -7,7 +7,10 @@ import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import InvariantCheckLevel
-from sglang.srt.hardware_backend.npu.dsv4.ring_layout import identity_page_table
+from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
+    identity_page_table,
+    ring_page_table,
+)
 from sglang.srt.mem_cache.dsv41_request_window import (
     _SWA_HISTORY_PRESENT,
     RequestWindow,
@@ -260,9 +263,7 @@ class NPURequestWindow(RequestWindow):
         safe_slots = (
             torch.where(live_req, slots, 0) if live_req is not None else slots
         ).clamp(0, self.num_slots - 1)
-        ring_page_table = (
-            safe_slots.to(torch.int32)[:, None] * ring_pages + pattern[None, :]
-        )
+        page_table = ring_page_table(safe_slots, ring_pages, pattern=pattern)
 
         empty = torch.empty(0, dtype=torch.int64, device=device)
         return NPUWindowLayout(
@@ -285,7 +286,7 @@ class NPURequestWindow(RequestWindow):
             direct=True,
             num_reqs=groups,
             group_pages_max=ring_pages,
-            ring_page_table=ring_page_table,
+            ring_page_table=page_table,
         )
 
     def build_layout(
