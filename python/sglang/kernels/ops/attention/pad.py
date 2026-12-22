@@ -182,9 +182,30 @@ def pad_draft_extend_query(
 ) -> torch.Tensor:
     """Pad draft extended query using Triton kernel."""
     batch_size = cu_seqlens_q.shape[0] - 1
+    if q.dim() != 3 or padded_q.dim() != 4:
+        raise ValueError(
+            "pad_draft_extend_query expects 3D q and 4D padded_q, got "
+            f"{tuple(q.shape)} and {tuple(padded_q.shape)}"
+        )
     max_seq_len_q = padded_q.shape[1]
     num_heads = padded_q.shape[2]
     head_dim = padded_q.shape[3]
+    if padded_q.shape[0] < batch_size:
+        raise ValueError(
+            f"padded_q has {padded_q.shape[0]} batch slots, need {batch_size}"
+        )
+    if q.shape[1] != num_heads or q.shape[2] != head_dim:
+        raise ValueError(
+            f"q trailing dims {tuple(q.shape[1:])} do not match padded_q "
+            f"{tuple(padded_q.shape[2:])}"
+        )
+    if seq_lens_q.numel() < batch_size or cu_seqlens_q.numel() < batch_size + 1:
+        raise ValueError(
+            f"seq_lens_q/cu_seqlens_q must cover {batch_size} sequences, got "
+            f"{seq_lens_q.numel()} and {cu_seqlens_q.numel()}"
+        )
+    if not q.is_contiguous() or not padded_q.is_contiguous():
+        raise ValueError("pad_draft_extend_query requires contiguous q and padded_q")
 
     # Launch Triton kernel with 3D grid for parallelized head and dim processing
     BLOCK_SIZE = 64
@@ -286,14 +307,36 @@ def unpad_draft_extend_output(
 ) -> torch.Tensor:
     """Unpad draft extended output using Triton kernel."""
     # raw_out: (batch_size, token_per_batch, layer.tp_q_head_num, layer.v_head_dim)
+    if raw_out.dim() != 4:
+        raise ValueError(
+            f"unpad_draft_extend_output expects 4D raw_out, got {tuple(raw_out.shape)}"
+        )
     batch_size = seq_lens_q.shape[0]
     token_per_batch = raw_out.shape[1]  # max_seq_len
     tp_q_head_num = raw_out.shape[2]  # num_heads
     v_head_dim = raw_out.shape[3]  # head_dim
     total_tokens = sum_seq_lens_q
+    if not raw_out.is_contiguous():
+        raise ValueError("unpad_draft_extend_output requires a contiguous raw_out")
+    if seq_lens_q.numel() < batch_size or cu_seqlens_q.numel() < batch_size + 1:
+        raise ValueError(
+            f"seq_lens_q/cu_seqlens_q must cover {batch_size} sequences, got "
+            f"{seq_lens_q.numel()} and {cu_seqlens_q.numel()}"
+        )
 
     # Check if we're in CUDA graph mode (buffers are pre-allocated)
     if unpad_output_buffer is not None:
+        if (
+            unpad_output_buffer.dim() != 3
+            or unpad_output_buffer.shape[0] < total_tokens
+            or unpad_output_buffer.shape[1] != tp_q_head_num
+            or unpad_output_buffer.shape[2] != v_head_dim
+        ):
+            raise ValueError(
+                f"unpad_output_buffer must have shape (>= {total_tokens}, "
+                f"{tp_q_head_num}, {v_head_dim}), got "
+                f"{tuple(unpad_output_buffer.shape)}"
+            )
         # Use pre-allocated buffer for CUDA graph compatibility
         output = unpad_output_buffer[:total_tokens, :, :].to(dtype=raw_out.dtype)
     else:
@@ -303,6 +346,8 @@ def unpad_draft_extend_output(
             dtype=raw_out.dtype,
             device=raw_out.device,
         )
+    if not output.is_contiguous():
+        raise ValueError("unpad_draft_extend_output requires contiguous output")
 
     # Launch Triton kernel with 3D grid for parallelized head and dim processing
     BLOCK_SIZE = 64

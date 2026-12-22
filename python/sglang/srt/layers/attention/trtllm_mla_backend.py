@@ -176,6 +176,47 @@ def _quantize_fp8_qkv(q, k, v, layer):
 global_cute_dsl_workspace_buffer = None
 
 
+def _unpad_output_buffer_fits(
+    buffer: torch.Tensor, total_tokens: int, raw_out: torch.Tensor
+) -> bool:
+    """Whether the persistent unpadded-output buffer can hold this call."""
+    return (
+        buffer.dim() == 3
+        and buffer.shape[0] >= total_tokens
+        and buffer.shape[1] == raw_out.shape[2]
+        and buffer.shape[2] == raw_out.shape[3]
+        and buffer.device == raw_out.device
+        and buffer.is_contiguous()
+    )
+
+
+def _draft_extend_padded_q_view(
+    buffer: Optional[torch.Tensor],
+    bs: int,
+    max_seq_len_q: int,
+    layer: RadixAttention,
+    q: torch.Tensor,
+) -> Optional[torch.Tensor]:
+    """Contiguous (bs, max_seq_len_q, H, D) prefix view of the persistent
+    padded-q buffer, or None when the buffer cannot hold this call."""
+    if (
+        buffer is None
+        or buffer.dim() != 4
+        or not buffer.is_contiguous()
+        or buffer.shape[2] != layer.tp_q_head_num
+        or buffer.shape[3] != layer.head_dim
+        or buffer.device != q.device
+        or buffer.dtype != q.dtype
+        or bs * max_seq_len_q > buffer.shape[0] * buffer.shape[1]
+    ):
+        return None
+    view = buffer.view(-1, layer.tp_q_head_num, layer.head_dim)[
+        : bs * max_seq_len_q
+    ].view(bs, max_seq_len_q, layer.tp_q_head_num, layer.head_dim)
+    view.zero_()
+    return view
+
+
 @dataclass
 class TRTLLMMLAPrefillMetadata:
     """Metadata for TRTLLM MLA prefill operations."""
@@ -1000,6 +1041,10 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         (draft_extend writes every position and does not need this).
         """
         output_buffer = self.unpad_output_buffer
+        if output_buffer is not None and not _unpad_output_buffer_fits(
+            output_buffer, sum_seq_lens_q, raw_out
+        ):
+            output_buffer = None
         if zero_uncovered:
             if output_buffer is not None:
                 output_buffer[:sum_seq_lens_q].zero_()
@@ -1799,12 +1844,14 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                         (1, 0),
                     )
 
-                    if self.padded_q_buffer is not None:
-                        padded_q = self.padded_q_buffer[
-                            :bs, :actual_max_seq_len_q, :, :
-                        ].to(dtype=q.dtype)
-                        padded_q.zero_()
-                    else:
+                    padded_q = _draft_extend_padded_q_view(
+                        self.padded_q_buffer,
+                        bs,
+                        actual_max_seq_len_q,
+                        layer,
+                        q,
+                    )
+                    if padded_q is None:
                         padded_q = torch.zeros(
                             (
                                 bs,
