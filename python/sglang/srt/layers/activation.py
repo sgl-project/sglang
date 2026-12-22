@@ -58,9 +58,9 @@ _use_aiter = use_aiter()
 # The jit act-and-mul kernel requires the per-rank hidden size to be a
 # multiple of the vector width (kMaxVecBytes/dtype: 32B on SM100+, else 16B --
 # RuntimeCheck "hidden size must be divisible by vector size" in
-# kernels/jit/csrc/elementwise/activation.cuh). Route unaligned shapes to the
-# sgl_kernel implementation (e.g. DeepSeek-V2-Lite dense 10944/8 = 1368 at
-# tp8, 1368 % 16 != 0).
+# kernels/jit/csrc/elementwise/activation.cuh). Route shapes the JIT kernel
+# cannot take to the sgl_kernel implementation, and shapes neither kernel
+# can take to the native PyTorch implementation (see _act_and_mul).
 _jit_act_max_vec_bytes: Optional[int] = None
 
 
@@ -69,6 +69,38 @@ def _jit_act_supported(out: torch.Tensor) -> bool:
     if _jit_act_max_vec_bytes is None:
         _jit_act_max_vec_bytes = current_arch().cuda.max_vec_bytes
     return out.shape[-1] % (_jit_act_max_vec_bytes // out.dtype.itemsize) == 0
+
+
+def _sgl_kernel_act_supported(input: torch.Tensor) -> bool:
+    # The sgl_kernel fallback kernels vectorize in 16-byte units and raise
+    # ValueError unless the full input row is a multiple of 16 bytes
+    # (sgl_kernel/elementwise.py). Shapes that fail both this and the JIT
+    # gate (e.g. d=2050 in bf16, d=2049 in fp32) must go to the native
+    # PyTorch implementation instead of crashing in the fallback.
+    return input.shape[-1] * input.dtype.itemsize % 16 == 0
+
+
+def _native_act_and_mul(act_fn, input: torch.Tensor, out=None) -> torch.Tensor:
+    d = input.shape[-1] // 2
+    result = act_fn(input[..., :d]) * input[..., d:]
+    if out is None:
+        return result
+    out.copy_(result)
+    return out
+
+
+def _act_and_mul(
+    jit_fn, sgl_fn, act_fn, input: torch.Tensor, out=None
+) -> torch.Tensor:
+    if out is None:
+        out = input.new_empty(*input.shape[:-1], input.shape[-1] // 2)
+    if _jit_act_supported(out):
+        jit_fn(input, out)
+    elif _sgl_kernel_act_supported(input):
+        sgl_fn(input, out)
+    else:
+        _native_act_and_mul(act_fn, input, out)
+    return out
 
 
 if _is_cuda:
@@ -89,20 +121,26 @@ if _is_cuda:
         silu_and_mul as _jit_silu_and_mul,
     )
 
-    def _act_and_mul(jit_fn, sgl_fn, input: torch.Tensor, out=None) -> torch.Tensor:
-        if out is None:
-            out = input.new_empty(*input.shape[:-1], input.shape[-1] // 2)
-        (jit_fn if _jit_act_supported(out) else sgl_fn)(input, out)
-        return out
-
     def silu_and_mul(input: torch.Tensor, out=None) -> torch.Tensor:
-        return _act_and_mul(_jit_silu_and_mul, _sgl_silu_and_mul, input, out)
+        return _act_and_mul(_jit_silu_and_mul, _sgl_silu_and_mul, F.silu, input, out)
 
     def gelu_and_mul(input: torch.Tensor, out=None) -> torch.Tensor:
-        return _act_and_mul(_jit_gelu_and_mul, _sgl_gelu_and_mul, input, out)
+        return _act_and_mul(
+            _jit_gelu_and_mul,
+            _sgl_gelu_and_mul,
+            lambda x: F.gelu(x, approximate="none"),
+            input,
+            out,
+        )
 
     def gelu_tanh_and_mul(input: torch.Tensor, out=None) -> torch.Tensor:
-        return _act_and_mul(_jit_gelu_tanh_and_mul, _sgl_gelu_tanh_and_mul, input, out)
+        return _act_and_mul(
+            _jit_gelu_tanh_and_mul,
+            _sgl_gelu_tanh_and_mul,
+            lambda x: F.gelu(x, approximate="tanh"),
+            input,
+            out,
+        )
 
 elif _is_xpu:
     from sgl_kernel import gelu_and_mul, gelu_tanh_and_mul, silu_and_mul

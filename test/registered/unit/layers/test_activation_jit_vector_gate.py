@@ -2,9 +2,10 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
+import torch.nn.functional as F
 
 from sglang.kernels.arch._cuda import CudaArch
 from sglang.srt.layers import activation
@@ -54,6 +55,62 @@ class TestJitActVectorGate(CustomTestCase):
                 self.assertEqual(
                     self._supported(capability, hidden_size, dtype), expected
                 )
+
+
+class TestActAndMulRouting(CustomTestCase):
+    def _route(self, jit_supported, x, act_fn=F.silu):
+        jit_fn, sgl_fn = Mock(), Mock()
+        out = torch.empty(x.shape[:-1] + (x.shape[-1] // 2,), dtype=x.dtype)
+        with patch.object(
+            activation, "_jit_act_supported", return_value=jit_supported
+        ):
+            result = activation._act_and_mul(jit_fn, sgl_fn, act_fn, x, out)
+        self.assertIs(result, out)
+        return jit_fn, sgl_fn, out
+
+    def test_jit_supported_shape_uses_jit_kernel(self):
+        x = torch.randn(2, 2736, dtype=torch.bfloat16)
+        jit_fn, sgl_fn, _ = self._route(True, x)
+        jit_fn.assert_called_once()
+        sgl_fn.assert_not_called()
+
+    def test_jit_unsupported_but_sgl_aligned_shape_uses_sgl_kernel(self):
+        # d=1364 in bf16: not a whole number of 32-byte JIT vectors on
+        # SM100+, but the 2728-wide input row is a multiple of 16 bytes.
+        x = torch.randn(2, 2728, dtype=torch.bfloat16)
+        jit_fn, sgl_fn, _ = self._route(False, x)
+        jit_fn.assert_not_called()
+        sgl_fn.assert_called_once()
+
+    def test_shape_neither_kernel_can_take_falls_back_to_native(self):
+        # d=2050 in bf16 / d=2049 in fp32: the input row is not a multiple
+        # of 16 bytes, so sgl_kernel would raise ValueError; the native
+        # implementation must fill the provided out buffer instead.
+        for dtype, d in [(torch.bfloat16, 2050), (torch.float32, 2049)]:
+            with self.subTest(dtype=dtype, d=d):
+                x = torch.randn(2, 2 * d, dtype=dtype)
+                jit_fn, sgl_fn, out = self._route(False, x)
+                jit_fn.assert_not_called()
+                sgl_fn.assert_not_called()
+                expected = F.silu(x[..., :d]) * x[..., d:]
+                torch.testing.assert_close(out, expected)
+
+    def test_native_fallback_supports_gelu_variants(self):
+        x = torch.randn(2, 4098)
+        for approximate in ("none", "tanh"):
+            with self.subTest(approximate=approximate):
+                _, sgl_fn, out = self._route(
+                    False,
+                    x,
+                    lambda t, approximate=approximate: F.gelu(
+                        t, approximate=approximate
+                    ),
+                )
+                sgl_fn.assert_not_called()
+                expected = (
+                    F.gelu(x[..., :2049], approximate=approximate) * x[..., 2049:]
+                )
+                torch.testing.assert_close(out, expected)
 
 
 if __name__ == "__main__":
