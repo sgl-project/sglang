@@ -8,7 +8,9 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.environ import envs
-from sglang.srt.eplb.fused_transfer_plan import plan
+from sglang.srt.eplb.flash_rebalance_plan import build_rebalance_plan
+
+__all__ = ["try_flash_rebalance"]
 
 logger = logging.getLogger(__name__)
 
@@ -158,40 +160,34 @@ def _run_chunk(weights, old, new, layer_ids, rank, ppn, ready, *, changed=None):
     # depth=2 OOMs on any rank.
     pipeline = world > ppn and len(layers) > 1
     plans = [
-        plan(old_row, new_row, rank, capacity, ppn) for _, old_row, new_row in changed
+        build_rebalance_plan(old_row, new_row, rank, capacity, ppn)
+        for _, old_row, new_row in changed
     ]
     max_rows = max(len(p.src) + sum(p.recv_counts) for p in plans)
     width = packed_row_width(_storage_rows(weights[layers[0]]))
-    depth = 2 if pipeline else 1
     workspace = None
     indices = None
-    try:
-        indices = [_indices(p, ready.device) for p in plans]
-        workspace = torch.empty(
-            (depth, max_rows, width), dtype=torch.int32, device=ready.device
-        )
-    except torch.cuda.OutOfMemoryError:
-        ready.zero_()
-    dist.all_reduce(ready, op=dist.ReduceOp.MIN)
-    if not ready.item():
-        if depth == 2:
-            workspace = None
-            pipeline = False
-            depth = 1
-            ready.fill_(1)
-            try:
-                if indices is None:
-                    indices = [_indices(p, ready.device) for p in plans]
-                workspace = torch.empty(
-                    (1, max_rows, width), dtype=torch.int32, device=ready.device
-                )
-            except torch.cuda.OutOfMemoryError:
-                ready.zero_()
-            dist.all_reduce(ready, op=dist.ReduceOp.MIN)
-            if not ready.item():
-                return False
-        else:
-            return False
+    depth = 1
+    for candidate_depth in (2, 1) if pipeline else (1,):
+        workspace = None
+        ready.fill_(1)
+        try:
+            if indices is None:
+                indices = [_indices(p, ready.device) for p in plans]
+            workspace = torch.empty(
+                (candidate_depth, max_rows, width),
+                dtype=torch.int32,
+                device=ready.device,
+            )
+        except torch.cuda.OutOfMemoryError:
+            ready.zero_()
+        dist.all_reduce(ready, op=dist.ReduceOp.MIN)
+        if ready.item():
+            depth = candidate_depth
+            pipeline = depth == 2
+            break
+    else:
+        return False
 
     def install(requests, rows, recv, dst, back):
         for request in requests:
@@ -251,7 +247,7 @@ def _changed_layer_maps(old, new, layer_ids):
     return changed
 
 
-def try_fused_transfer(
+def try_flash_rebalance(
     weights,
     before,
     after,

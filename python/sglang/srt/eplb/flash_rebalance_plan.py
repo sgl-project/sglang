@@ -1,11 +1,13 @@
-"""Reproduce upstream EPLB's replica owner selection and deduplicated receives."""
+"""FlashRebalance transfer planner: replica owner selection and deduplicated receives."""
 
 from collections import defaultdict
 from dataclasses import dataclass
 
+__all__ = ["FlashRebalancePlan", "build_rebalance_plan"]
+
 
 @dataclass
-class Plan:
+class FlashRebalancePlan:
     send_counts: list
     recv_counts: list
     src: list
@@ -13,7 +15,7 @@ class Plan:
     dst: list
 
 
-def partition(sources, destinations):
+def _partition(sources, destinations):
     """Split destinations in rank order like the upstream _ChunkUtils."""
     if not destinations:
         return
@@ -25,7 +27,7 @@ def partition(sources, destinations):
             i += 1
 
 
-def plan(old, new, rank, capacity, ppn):
+def build_rebalance_plan(old, new, rank, capacity, ppn):
     """Choose a single source per logical expert per new rank. Also stage local moves."""
     world = len(old) // capacity
     owners = defaultdict(dict)
@@ -57,7 +59,7 @@ def plan(old, new, rank, capacity, ppn):
         # scalable units (SU)) to prefer closer replicas and reduce network hops.
         for node, to in requests.items():
             sources = list(owners[expert]) if node == -1 else by_node[node]
-            for src, dst in partition(sources, to):
+            for src, dst in _partition(sources, to):
                 edges[src, dst].append((expert, owners[expert][src], dest[dst]))
 
     send_counts, recv_counts, src, incoming, dst = [], [], [], [], []
@@ -73,4 +75,4 @@ def plan(old, new, rank, capacity, ppn):
                 incoming.append(start)
                 dst.append(slot)
             start += 1
-    return Plan(send_counts, recv_counts, src, incoming, dst)
+    return FlashRebalancePlan(send_counts, recv_counts, src, incoming, dst)

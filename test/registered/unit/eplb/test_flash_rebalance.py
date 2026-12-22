@@ -10,8 +10,8 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
-from sglang.srt.eplb import expert_location_updater, fused_transfer
-from sglang.srt.eplb.fused_transfer_plan import plan
+from sglang.srt.eplb import expert_location_updater, flash_rebalance
+from sglang.srt.eplb.flash_rebalance_plan import build_rebalance_plan
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -21,32 +21,36 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 @contextmanager
 def _mock_nccl(world, gather):
     with (
-        patch.object(fused_transfer.dist, "is_available", return_value=True),
-        patch.object(fused_transfer.dist, "is_initialized", return_value=True),
-        patch.object(fused_transfer.dist, "get_world_size", return_value=world),
-        patch.object(fused_transfer.dist, "get_backend", return_value="nccl"),
-        patch.object(fused_transfer.dist, "get_rank", return_value=0),
-        patch.object(fused_transfer.dist, "all_gather_into_tensor", side_effect=gather),
+        patch.object(flash_rebalance.dist, "is_available", return_value=True),
+        patch.object(flash_rebalance.dist, "is_initialized", return_value=True),
+        patch.object(flash_rebalance.dist, "get_world_size", return_value=world),
+        patch.object(flash_rebalance.dist, "get_backend", return_value="nccl"),
+        patch.object(flash_rebalance.dist, "get_rank", return_value=0),
+        patch.object(
+            flash_rebalance.dist, "all_gather_into_tensor", side_effect=gather
+        ),
         patch.object(torch.cuda, "is_available", return_value=True),
         patch.object(torch.cuda, "current_device", return_value=0),
         patch.object(torch, "device", return_value=torch.device("cpu")),
         patch.object(torch.version, "hip", None),
-        patch.object(fused_transfer.importlib.util, "find_spec", return_value=object()),
+        patch.object(
+            flash_rebalance.importlib.util, "find_spec", return_value=object()
+        ),
     ):
         yield
 
 
-class TestFusedTransfer(CustomTestCase):
+class TestFlashRebalance(CustomTestCase):
     def test_replica_and_free_rider(self):
         # Two ranks per node. Expert 0 lives on ranks 0 and 2. Rank 3
         # must receive it only once from rank 2 and install two copies.
         old = [0, 1, 2, 3, 4, 5, 6, 7, 0, 8, 9, 10, 11, 12, 13, 14]
         new = [13, 1, 2, 3, 4, 5, 6, 7, 14, 8, 9, 10, 11, 12, 0, 0]
-        p = plan(old, new, 3, 4, 2)
+        p = build_rebalance_plan(old, new, 3, 4, 2)
         self.assertEqual(p.recv_counts, [0, 0, 1, 0])
         self.assertEqual(p.incoming, [0, 0])
         self.assertEqual(p.dst, [2, 3])
-        self.assertEqual(plan(old, new, 2, 4, 2).src, [0])
+        self.assertEqual(build_rebalance_plan(old, new, 2, 4, 2).src, [0])
 
     def test_rank_pairs(self):
         rng = random.Random(37)
@@ -59,7 +63,10 @@ class TestFusedTransfer(CustomTestCase):
                     after = before.copy()
                     if i:
                         rng.shuffle(after)
-                    plans = [plan(before, after, r, 4, ppn) for r in range(world)]
+                    plans = [
+                        build_rebalance_plan(before, after, r, 4, ppn)
+                        for r in range(world)
+                    ]
                     for rank, p in enumerate(plans):
                         stream = []
                         for peer, other in enumerate(plans):
@@ -91,7 +98,9 @@ class TestFusedTransfer(CustomTestCase):
         rng.shuffle(before)
         rng.shuffle(after)
 
-        plans = [plan(before, after, r, capacity, ppn) for r in range(world)]
+        plans = [
+            build_rebalance_plan(before, after, r, capacity, ppn) for r in range(world)
+        ]
         for rank, p in enumerate(plans):
             stream = []
             for peer, other in enumerate(plans):
@@ -107,7 +116,7 @@ class TestFusedTransfer(CustomTestCase):
                 slots[dst] = stream[src]
             self.assertEqual(slots, after[rank * capacity : (rank + 1) * capacity])
 
-        # Verify try_fused_transfer accepts 4x8 EP32 and pipelines multi-layer chunks.
+        # Verify try_flash_rebalance accepts 4x8 EP32 and pipelines multi-layer chunks.
         old_t = torch.tensor([before, before], dtype=torch.int64)
         new_t = torch.tensor([after, after], dtype=torch.int64)
         before_meta = SimpleNamespace(
@@ -130,13 +139,13 @@ class TestFusedTransfer(CustomTestCase):
 
         with (
             _mock_nccl(world, lambda out, local: out.copy_(local.repeat(world))),
-            patch.object(fused_transfer.dist, "all_reduce"),
-            patch.object(fused_transfer, "_exchange", exchange),
-            patch.object(fused_transfer, "_indices", return_value=(None,) * 3),
+            patch.object(flash_rebalance.dist, "all_reduce"),
+            patch.object(flash_rebalance, "_exchange", exchange),
+            patch.object(flash_rebalance, "_indices", return_value=(None,) * 3),
             patch("sglang.kernels.ops.moe.eplb_copy_rows.eplb_copy_rows", copy),
         ):
             self.assertTrue(
-                fused_transfer.try_fused_transfer(
+                flash_rebalance.try_flash_rebalance(
                     weights, before_meta, after_meta, [0, 1], nnodes, 0
                 )
             )
@@ -180,13 +189,13 @@ class TestFusedTransfer(CustomTestCase):
 
         with (
             patch.object(torch, "empty", side_effect=no_double_buffer),
-            patch.object(fused_transfer.dist, "all_reduce"),
-            patch.object(fused_transfer, "_exchange", exchange),
-            patch.object(fused_transfer, "_indices", return_value=(None,) * 3),
+            patch.object(flash_rebalance.dist, "all_reduce"),
+            patch.object(flash_rebalance, "_exchange", exchange),
+            patch.object(flash_rebalance, "_indices", return_value=(None,) * 3),
             patch("sglang.kernels.ops.moe.eplb_copy_rows.eplb_copy_rows", copy),
         ):
             self.assertTrue(
-                fused_transfer._run_chunk(
+                flash_rebalance._run_chunk(
                     weights, old, new, [0, 1], 0, world // nnodes, torch.ones(1)
                 )
             )
@@ -213,7 +222,7 @@ class TestFusedTransfer(CustomTestCase):
             for rank in range(16)
             for slot in reversed(range(capacity))
         ]
-        plans = [plan(before, after, r, capacity, 8) for r in range(16)]
+        plans = [build_rebalance_plan(before, after, r, capacity, 8) for r in range(16)]
         for rank, p in enumerate(plans):
             peer = rank ^ 8
             self.assertEqual(sum(p.send_counts), capacity)
@@ -244,13 +253,13 @@ class TestFusedTransfer(CustomTestCase):
             events.append("install" if install else "pack")
 
         with (
-            patch.object(fused_transfer.dist, "all_reduce"),
-            patch.object(fused_transfer, "_exchange", exchange),
-            patch.object(fused_transfer, "_indices", return_value=(None,) * 3),
+            patch.object(flash_rebalance.dist, "all_reduce"),
+            patch.object(flash_rebalance, "_exchange", exchange),
+            patch.object(flash_rebalance, "_indices", return_value=(None,) * 3),
             patch("sglang.kernels.ops.moe.eplb_copy_rows.eplb_copy_rows", copy),
         ):
             self.assertTrue(
-                fused_transfer._run_chunk(
+                flash_rebalance._run_chunk(
                     weights, old, new, range(5), 0, 8, torch.ones(1)
                 )
             )
@@ -266,15 +275,15 @@ class TestFusedTransfer(CustomTestCase):
         weights = {0: [torch.empty(2, 1024, dtype=torch.int32)]}
         with (
             patch.object(
-                fused_transfer.dist,
+                flash_rebalance.dist,
                 "all_reduce",
                 side_effect=lambda ready, op: ready.zero_(),
             ),
-            patch.object(fused_transfer, "_indices", return_value=(None,) * 3),
-            patch.object(fused_transfer, "_exchange") as exchange,
+            patch.object(flash_rebalance, "_indices", return_value=(None,) * 3),
+            patch.object(flash_rebalance, "_exchange") as exchange,
         ):
             self.assertFalse(
-                fused_transfer._run_chunk(
+                flash_rebalance._run_chunk(
                     weights, old, old.flip(1), [0], 0, 8, torch.ones(1)
                 )
             )
@@ -307,13 +316,13 @@ class TestFusedTransfer(CustomTestCase):
                 self.subTest(world=world),
                 _mock_nccl(world, lambda out, local: out.copy_(local.repeat(world))),
                 patch.object(torch, "empty", side_effect=limited_empty),
-                patch.object(fused_transfer, "_indices", return_value=(None,) * 3),
-                patch.object(fused_transfer.dist, "all_reduce") as vote,
-                patch.object(fused_transfer, "_exchange") as exchange,
+                patch.object(flash_rebalance, "_indices", return_value=(None,) * 3),
+                patch.object(flash_rebalance.dist, "all_reduce") as vote,
+                patch.object(flash_rebalance, "_exchange") as exchange,
                 patch("sglang.kernels.ops.moe.eplb_copy_rows.eplb_copy_rows") as copy,
             ):
                 self.assertFalse(
-                    fused_transfer.try_fused_transfer(
+                    flash_rebalance.try_flash_rebalance(
                         weights, before, after, [0, 1], world // 8, 0
                     )
                 )
@@ -325,7 +334,7 @@ class TestFusedTransfer(CustomTestCase):
         matrix = torch.zeros((4, 32, 32), dtype=torch.int32)
 
         def fmt(t):
-            return fused_transfer._wire_format([t], 4, t.device)
+            return flash_rebalance._wire_format([t], 4, t.device)
 
         self.assertIsNotNone(fmt(matrix))
         self.assertIsNotNone(fmt(matrix.mT))
@@ -338,7 +347,7 @@ class TestFusedTransfer(CustomTestCase):
         self.assertIsNotNone(fmt(torch.empty((4,), dtype=torch.int64)))
         self.assertIsNone(fmt(torch.empty((4, 11), dtype=torch.uint8)))
         self.assertIsNone(
-            fused_transfer._wire_format([matrix, matrix], 4, matrix.device)
+            flash_rebalance._wire_format([matrix, matrix], 4, matrix.device)
         )
 
     def test_localized_domain_layout(self):
@@ -360,10 +369,10 @@ class TestFusedTransfer(CustomTestCase):
         scale_b = torch.zeros((cap, 16, 32), dtype=torch.int32).mT
 
         tensors = [contig_loc, padded_loc, scale_a, scale_b]
-        fmt = fused_transfer._wire_format(tensors, cap, contig_loc.device)
+        fmt = flash_rebalance._wire_format(tensors, cap, contig_loc.device)
         self.assertIsNotNone(fmt)
         self.assertEqual(len(fmt), 6)
-        rows = fused_transfer._storage_rows(tensors)
+        rows = flash_rebalance._storage_rows(tensors)
         self.assertEqual(len(rows), 6)
         self.assertEqual(rows[0].data_ptr(), contig_loc[:, 0].data_ptr())
         self.assertEqual(rows[1].data_ptr(), contig_loc[:, 1].data_ptr())
@@ -375,7 +384,7 @@ class TestFusedTransfer(CustomTestCase):
             (cap, 2, 64, bank_bytes // 64),
             (bank_bytes, (cap - 1) * bank_bytes, bank_bytes // 64, 1),
         )
-        self.assertIsNone(fused_transfer._wire_format([bad_loc], cap, bad_loc.device))
+        self.assertIsNone(flash_rebalance._wire_format([bad_loc], cap, bad_loc.device))
 
     def test_metrics_on_one_rank_selects_stock_on_both(self):
         meta = SimpleNamespace(
@@ -395,7 +404,7 @@ class TestFusedTransfer(CustomTestCase):
             patch.object(
                 expert_location_updater, "update_expert_weights_single_layer"
             ) as stock,
-            patch.object(fused_transfer, "_exchange") as exchange,
+            patch.object(flash_rebalance, "_exchange") as exchange,
         ):
             tensors = {0: [torch.zeros((4, 32, 32), dtype=torch.int32)]}
             for log_here in (True, False):
@@ -424,16 +433,16 @@ class TestFusedTransfer(CustomTestCase):
 
         with (
             _mock_nccl(2, gather),
-            patch.object(fused_transfer, "_run_chunk") as move,
+            patch.object(flash_rebalance, "_run_chunk") as move,
         ):
             tensors = {0: [torch.zeros((4, 32, 32), dtype=torch.int32)]}
             for field in (0, 2):
                 self.assertFalse(
-                    fused_transfer.try_fused_transfer(tensors, meta, meta, [0], 1, 0)
+                    flash_rebalance.try_flash_rebalance(tensors, meta, meta, [0], 1, 0)
                 )
             field = 1
             with self.assertRaisesRegex(RuntimeError, "disagree"):
-                fused_transfer.try_fused_transfer(tensors, meta, meta, [0], 1, 0)
+                flash_rebalance.try_flash_rebalance(tensors, meta, meta, [0], 1, 0)
             move.assert_not_called()
 
     def test_auto_detection_runtime_gates(self):
@@ -457,19 +466,19 @@ class TestFusedTransfer(CustomTestCase):
         for name, cfg, nnodes, layers in cases:
             with (
                 self.subTest(case=name),
-                patch.object(fused_transfer.dist, "is_available", return_value=True),
+                patch.object(flash_rebalance.dist, "is_available", return_value=True),
                 patch.object(
-                    fused_transfer.dist,
+                    flash_rebalance.dist,
                     "is_initialized",
                     return_value=cfg.get("dist_init", True),
                 ),
                 patch.object(
-                    fused_transfer.dist,
+                    flash_rebalance.dist,
                     "get_world_size",
                     return_value=cfg.get("world", 8),
                 ),
                 patch.object(
-                    fused_transfer.dist,
+                    flash_rebalance.dist,
                     "get_backend",
                     return_value=cfg.get("backend", "nccl"),
                 ),
@@ -478,14 +487,14 @@ class TestFusedTransfer(CustomTestCase):
                 ),
                 patch.object(torch.version, "hip", cfg.get("hip", None)),
                 patch.object(
-                    fused_transfer.importlib.util,
+                    flash_rebalance.importlib.util,
                     "find_spec",
                     return_value=cfg.get("triton", object()),
                 ),
-                patch.object(fused_transfer.dist, "all_gather_into_tensor") as gather,
+                patch.object(flash_rebalance.dist, "all_gather_into_tensor") as gather,
             ):
                 self.assertFalse(
-                    fused_transfer.try_fused_transfer(
+                    flash_rebalance.try_flash_rebalance(
                         tensors, meta, meta, layers, nnodes, 0
                     )
                 )
@@ -512,10 +521,10 @@ class TestFusedTransfer(CustomTestCase):
 
         with (
             _mock_nccl(2, gather),
-            patch.object(fused_transfer, "_run_chunk") as move,
+            patch.object(flash_rebalance, "_run_chunk") as move,
         ):
             self.assertFalse(
-                fused_transfer.try_fused_transfer(tensors, before, after, [0], 1, 0)
+                flash_rebalance.try_flash_rebalance(tensors, before, after, [0], 1, 0)
             )
             self.assertEqual(votes, [0])
             move.assert_not_called()
@@ -528,11 +537,11 @@ class TestFusedTransfer(CustomTestCase):
         )
         tensors = {0: [torch.zeros((4, 32, 32), dtype=torch.int32)]}
 
-        # Static EP automatically invokes try_fused_transfer without any env var.
+        # Static EP automatically invokes try_flash_rebalance without any env var.
         with (
             patch.object(ElasticEPStateManager, "instance", return_value=None),
             patch.object(
-                fused_transfer, "try_fused_transfer", return_value=True
+                flash_rebalance, "try_flash_rebalance", return_value=True
             ) as fused_call,
             patch.object(
                 expert_location_updater, "update_expert_weights_single_layer"
@@ -545,11 +554,11 @@ class TestFusedTransfer(CustomTestCase):
             fused_call.assert_called_once()
             stock.assert_not_called()
 
-        # Elastic EP bypasses try_fused_transfer completely.
+        # Elastic EP bypasses try_flash_rebalance completely.
         with (
             patch.object(ElasticEPStateManager, "instance", return_value=object()),
             patch.object(
-                fused_transfer, "try_fused_transfer", return_value=True
+                flash_rebalance, "try_flash_rebalance", return_value=True
             ) as fused_call,
             patch.object(
                 expert_location_updater.torch.distributed,
@@ -603,7 +612,7 @@ class TestFusedTransfer(CustomTestCase):
                 ),
             ),
             patch.object(
-                fused_transfer, "try_fused_transfer", return_value=False
+                flash_rebalance, "try_flash_rebalance", return_value=False
             ) as fused_call,
             patch.object(
                 expert_location_updater.torch.distributed,
@@ -633,7 +642,7 @@ class TestFusedTransfer(CustomTestCase):
                 ),
             ),
             patch.object(
-                fused_transfer, "try_fused_transfer", return_value=True
+                flash_rebalance, "try_flash_rebalance", return_value=True
             ) as fused_call,
             patch.object(
                 expert_location_updater, "update_expert_weights_single_layer"
@@ -659,15 +668,15 @@ class TestFusedTransfer(CustomTestCase):
 
         with (
             _mock_nccl(2, gather_mismatch),
-            patch.object(fused_transfer, "_run_chunk") as move,
+            patch.object(flash_rebalance, "_run_chunk") as move,
         ):
             self.assertFalse(
-                fused_transfer.try_fused_transfer(
+                flash_rebalance.try_flash_rebalance(
                     tensors, meta, meta, [0], 1, 0, enabled=False
                 )
             )
             self.assertFalse(
-                fused_transfer.try_fused_transfer(
+                flash_rebalance.try_flash_rebalance(
                     tensors, meta, meta, [0], 1, 0, enabled=True
                 )
             )
@@ -687,21 +696,21 @@ class TestFusedTransfer(CustomTestCase):
             1: [torch.zeros((4, 32, 32), dtype=torch.int32)],
         }
         with (
-            patch.object(fused_transfer.dist, "is_available", return_value=True),
-            patch.object(fused_transfer.dist, "is_initialized", return_value=True),
-            patch.object(fused_transfer.dist, "get_backend", return_value="nccl"),
-            patch.object(fused_transfer.dist, "get_world_size", return_value=4),
+            patch.object(flash_rebalance.dist, "is_available", return_value=True),
+            patch.object(flash_rebalance.dist, "is_initialized", return_value=True),
+            patch.object(flash_rebalance.dist, "get_backend", return_value="nccl"),
+            patch.object(flash_rebalance.dist, "get_world_size", return_value=4),
             patch.object(torch.cuda, "is_available", return_value=True),
             patch.object(torch.version, "hip", None),
             patch.object(
-                fused_transfer.importlib.util, "find_spec", return_value=object()
+                flash_rebalance.importlib.util, "find_spec", return_value=object()
             ),
-            patch.object(fused_transfer.dist, "all_gather_into_tensor") as gather,
-            patch.object(fused_transfer, "_run_chunk") as move,
+            patch.object(flash_rebalance.dist, "all_gather_into_tensor") as gather,
+            patch.object(flash_rebalance, "_run_chunk") as move,
         ):
             for rank, layers in ((0, [0]), (1, [0]), (2, [1]), (3, [1])):
                 self.assertFalse(
-                    fused_transfer.try_fused_transfer(
+                    flash_rebalance.try_flash_rebalance(
                         tensors, meta, meta, layers, 1, rank
                     )
                 )
@@ -728,10 +737,10 @@ class TestFusedTransfer(CustomTestCase):
         with (
             envs.SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE.override(1),
             _mock_nccl(2, gather),
-            patch.object(fused_transfer, "_run_chunk") as move,
+            patch.object(flash_rebalance, "_run_chunk") as move,
         ):
             self.assertFalse(
-                fused_transfer.try_fused_transfer(tensors, meta, meta, [0], 1, 0)
+                flash_rebalance.try_flash_rebalance(tensors, meta, meta, [0], 1, 0)
             )
             self.assertEqual(votes, [0])
             move.assert_not_called()

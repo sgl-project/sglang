@@ -5,7 +5,7 @@ import unittest
 import torch
 
 from sglang.kernels.ops.moe.eplb_copy_rows import eplb_copy_rows, packed_row_width
-from sglang.srt.eplb import fused_transfer
+from sglang.srt.eplb import flash_rebalance
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -61,7 +61,7 @@ class TestEplbCopyRows(CustomTestCase):
 
         originals = [w_loc, mn_scale, tail_scale, scalar]
         expected = [t.clone() for t in originals]
-        rows = fused_transfer._storage_rows(originals)
+        rows = flash_rebalance._storage_rows(originals)
         self.assertEqual(len(rows), 5)
 
         send = torch.empty(

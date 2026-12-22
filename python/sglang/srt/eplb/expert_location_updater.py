@@ -171,9 +171,9 @@ def _update_expert_weights_raw(
         )
 
     if ElasticEPStateManager.instance() is None:
-        from sglang.srt.eplb.fused_transfer import try_fused_transfer
+        from sglang.srt.eplb.flash_rebalance import try_flash_rebalance
 
-        if try_fused_transfer(
+        if try_flash_rebalance(
             routed_experts_weights_of_layer,
             old_expert_location_metadata,
             new_expert_location_metadata,
