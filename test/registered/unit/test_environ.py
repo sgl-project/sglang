@@ -200,6 +200,73 @@ class TestEnvField(unittest.TestCase):
                 self.assertTrue(field.is_set())
 
 
+class TestKernelSelection(unittest.TestCase):
+    def test_default_and_inverted_switches(self):
+        with (
+            envs.SGLANG_KERNEL_OVERRIDES.override(""),
+            envs.SGLANG_DISABLE_GFX115_KERNELS.override(""),
+            envs.SGLANG_USE_TLX_GEMM.override(""),
+        ):
+            self.assertTrue(envs.kernel_enabled("gfx115_kernels"))
+            self.assertFalse(envs.kernel_enabled("tlx_gemm"))
+            with envs.SGLANG_DISABLE_GFX115_KERNELS.override("yes"):
+                self.assertFalse(envs.kernel_enabled("gfx115_kernels"))
+            with envs.SGLANG_USE_TLX_GEMM.override("on"):
+                self.assertTrue(envs.kernel_enabled("tlx_gemm"))
+
+    def test_overrides_are_per_kernel_and_scoped(self):
+        with (
+            envs.SGLANG_AITER_UNIFIED_DRAFT_EXTEND.override(True),
+            envs.SGLANG_DISABLE_GFX115_KERNELS.override(True),
+            envs.SGLANG_USE_TLX_GEMM.override(False),
+            envs.SGLANG_KERNEL_OVERRIDES.override(
+                "aiter_unified_draft_extend=0, tlx_gemm=1"
+            ),
+        ):
+            self.assertFalse(envs.kernel_enabled("aiter_unified_draft_extend"))
+            self.assertFalse(envs.kernel_enabled("gfx115_kernels"))
+            self.assertTrue(envs.kernel_enabled("tlx_gemm"))
+            with envs.override_kernel("tlx_gemm", False):
+                self.assertFalse(envs.kernel_enabled("tlx_gemm"))
+                self.assertFalse(envs.kernel_enabled("aiter_unified_draft_extend"))
+            self.assertTrue(envs.kernel_enabled("tlx_gemm"))
+
+    def test_invalid_override_restores_previous_selection(self):
+        with envs.override_kernel("gfx115_kernels", False):
+            for invalid in ("typo=1", "tlx_gemm=2", "tlx_gemm=0,tlx_gemm=1"):
+                with self.assertRaisesRegex(ValueError, "SGLANG_KERNEL_OVERRIDES"):
+                    with envs.SGLANG_KERNEL_OVERRIDES.override(invalid):
+                        validate_env_values()
+                self.assertFalse(envs.kernel_enabled("gfx115_kernels"))
+
+    def test_legacy_switches_still_validate_and_export(self):
+        name = "SGLANG_DISABLE_GFX115_KERNELS"
+        self.assertNotIn(name, vars(type(envs)))
+        with envs.SGLANG_DISABLE_GFX115_KERNELS.override("bad"):
+            with self.assertRaisesRegex(ValueError, name):
+                validate_env_values()
+        with envs.SGLANG_DISABLE_GFX115_KERNELS.override("yes"):
+            self.assertEqual(environ_module.exportable_env_vars()[name], "yes")
+
+    def test_legacy_and_dispatch_reads_share_freeze_and_invalidation(self):
+        with (
+            patch.object(environ_module, "_frozen_reads", {}),
+            envs.SGLANG_KERNEL_OVERRIDES.override(""),
+            envs.SGLANG_DISABLE_GFX115_KERNELS.override(""),
+        ):
+            self.assertTrue(envs.kernel_enabled("gfx115_kernels"))
+            os.environ["SGLANG_DISABLE_GFX115_KERNELS"] = "1"
+            self.assertFalse(envs.SGLANG_DISABLE_GFX115_KERNELS.get())
+            self.assertTrue(envs.kernel_enabled("gfx115_kernels"))
+            with envs.SGLANG_DISABLE_GFX115_KERNELS.override(None):
+                self.assertIsNone(envs.SGLANG_DISABLE_GFX115_KERNELS.get())
+                self.assertTrue(envs.kernel_enabled("gfx115_kernels"))
+            self.assertFalse(envs.kernel_enabled("gfx115_kernels"))
+            with envs.override_kernel("gfx115_kernels", True):
+                self.assertTrue(envs.kernel_enabled("gfx115_kernels"))
+            self.assertFalse(envs.kernel_enabled("gfx115_kernels"))
+
+
 class TestDeprecatedEnvRegistry(unittest.TestCase):
     def _apply(self, old_name, deprecation):
         with warnings.catch_warnings(record=True) as caught:
