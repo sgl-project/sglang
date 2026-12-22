@@ -249,6 +249,23 @@ def _prepare_inputs(x, ids, weights, capacity, is_arch35):
 def run_mega_moe(
     x: torch.Tensor, config: MoeRunnerConfig, state: _MegaMoEState
 ) -> torch.Tensor:
+    if state.chunk_starts is not None:
+        from dataclasses import replace
+
+        result = x.new_empty(x.shape)
+        for start in state.chunk_starts:
+            window = slice(start, start + state.chunk_starts.step)
+            chunk = replace(
+                state,
+                topk_ids=state.topk_ids[window],
+                topk_weights=state.topk_weights[window],
+                chunk_starts=None,
+            )
+            output = run_mega_moe(x[window], config, chunk)
+            if output.shape[0]:
+                result[window].copy_(output)
+        return result
+
     mega_moe, _ = _mega_moe_ops()
 
     from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
