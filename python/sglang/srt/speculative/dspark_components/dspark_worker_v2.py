@@ -505,6 +505,25 @@ class DSparkWorkerV2(BaseSpecWorker):
             dp_moe_sync=self._draft_requires_dp_sync,
             acceptance_estimator=self._acceptance_estimator,
         )
+        self._init_verify()
+        self._need_mamba_verify_commit = False
+
+        self._observers = DsparkStepObservers(
+            planner=self._verify_planner,
+            gamma=self.gamma,
+            verify_num_draft_tokens=self.verify_num_draft_tokens,
+            tp_rank=get_parallel().tp_rank,
+            device=self.device,
+            simulate_acc_len=self._simulate_acc_len,
+        )
+
+        if self._is_pd_prefill and not self._draft_is_moe:
+            with draft_model_scope():
+                self.draft_model.prune_to_ctx_kv_injection()
+        self._publish_draft_weight_update_restriction()
+        self._bind_runtime()
+
+    def _init_verify(self) -> None:
         self._verify_epilogue = None
         # Counter-based draws from the server seed: every TP rank draws the same coins,
         # so no accept broadcast is needed.
@@ -515,16 +534,19 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
         self._target_is_ergo = target_model_type(self.target_worker) == "ergo"
+        parallel = get_parallel()
         static_mode = (
-            self._verify_planner.mode_value == "static"
-            and not get_parallel().attn_dp_enabled
-            and get_parallel().pp_size == 1
+            self._verify_planner.mode_value == "static" and parallel.pp_size == 1
         )
-        dsv41_static = static_mode and target_is_dsv41 and self._draft_is_moe
+        non_dp_static = static_mode and not parallel.attn_dp_enabled
+        # A DP rank may replay a larger bucket (even when idle). Only the
+        # local live rows can commit KV, Engram and future-map state.
+        accept_only = _is_npu and static_mode and parallel.attn_dp_enabled
+        dsv41_static = non_dp_static and target_is_dsv41 and self._draft_is_moe
         from sglang.srt.models.dspark_mla import MLADSparkModel
 
         self._enable_ring_static_epilogue = (
-            static_mode
+            non_dp_static
             and not dsv41_static
             and is_cuda()
             and get_spec().speculative_dflash_draft_kv_ring
@@ -539,13 +561,13 @@ class DSparkWorkerV2(BaseSpecWorker):
         # The KV pools do not exist yet; alloc_memory_pool checks that the draft
         # really folds once they do.
         self._static_epilogue_needs_draft_fold = (
-            static_mode
+            non_dp_static
             and not dsv41_static
             and not self._enable_ring_static_epilogue
             and getattr(self.draft_model, "folds_static_verify_commit", False)
         )
         static_epilogue_supported = (
-            (static_mode and _is_npu)
+            (_is_npu and static_mode)
             or dsv41_static
             or self._static_epilogue_needs_draft_fold
             or self._enable_ring_static_epilogue
@@ -568,12 +590,15 @@ class DSparkWorkerV2(BaseSpecWorker):
                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
                 post_fold=(
                     static_epilogue_supported
+                    and not accept_only
                     and (
                         envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD.get()
                         or self._enable_ring_static_epilogue
                     )
                 ),
-                commit_ctx=CommitInjectCtx(
+                commit_ctx=None
+                if accept_only
+                else CommitInjectCtx(
                     draft_model=self.draft_model,
                     block_pos_offsets=self._block_pos_offsets,
                     resolve_pool=lambda: self.draft_model_runner.token_to_kv_pool,
@@ -629,23 +654,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             rejection_noise=self._rejection_noise,
             split_accept_group=self._split_accept_group,
         )
-
-        self._need_mamba_verify_commit = False
-
-        self._observers = DsparkStepObservers(
-            planner=self._verify_planner,
-            gamma=self.gamma,
-            verify_num_draft_tokens=self.verify_num_draft_tokens,
-            tp_rank=get_parallel().tp_rank,
-            device=self.device,
-            simulate_acc_len=self._simulate_acc_len,
-        )
-
-        if self._is_pd_prefill and not self._draft_is_moe:
-            with draft_model_scope():
-                self.draft_model.prune_to_ctx_kv_injection()
-        self._publish_draft_weight_update_restriction()
-        self._bind_runtime()
 
     def _publish_draft_weight_update_restriction(self):
         from sglang.srt.model_executor.model_runner_components.weight_updater import (
@@ -1324,22 +1332,11 @@ class DSparkWorkerV2(BaseSpecWorker):
             HostVerifyTree.from_block(verify_ids_2d) if verify.needs_host_tree else None
         )
 
-        fold_eligible = (
-            self._verify_executor.verify_epilogue is not None
-            and proposal.folded
-            # The epilogue's in-graph accept is greedy (AcceptGreedy);
-            # sampling batches must take the eager accept path even when the
-            # draft proposal itself folded.
-            and sampling_info.facts.all_greedy
-            # A live grammar forces the eager path: the folded epilogue accepts inside
-            # the cuda graph off its own buffers, where the mask below never lands.
-            and not facts.edits_logits
-            # The graph accept is greedy: a sampled simulated bonus stays in the graph
-            # only when the epilogue draws it there (SGLANG_DSPARK_SIMULATE_FOLD).
-            and (
-                simulate_bonus_sampling_info is None
-                or self._verify_executor.verify_epilogue.simulate_fold
-            )
+        fold_eligible = self._greedy_graph_eligible(
+            proposal_folded=proposal.folded,
+            sampling_info=sampling_info,
+            edits_logits=facts.edits_logits,
+            simulate_bonus_sampling_info=simulate_bonus_sampling_info,
         )
         self._verify_executor.begin_simulated_step()
         if fold_eligible and self._verify_executor.verify_epilogue.simulate_fold:
@@ -1366,6 +1363,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             else:
                 if (
                     self._verify_epilogue is not None
+                    and self._verify_epilogue.commit_ctx is not None
                     and self._verify_planner.mode_value == "static"
                 ):
                     self._verify_epilogue.begin_static_step(bs, fold_eligible)
@@ -1535,6 +1533,29 @@ class DSparkWorkerV2(BaseSpecWorker):
             next_draft_input=next_draft_input,
             speculative_num_draft_tokens=int(self.verify_num_draft_tokens),
             new_seq_lens=accept.new_seq_lens,
+        )
+
+    def _greedy_graph_eligible(
+        self,
+        *,
+        proposal_folded: bool,
+        sampling_info: SamplingBatchInfo,
+        edits_logits: bool,
+        simulate_bonus_sampling_info,
+    ) -> bool:
+        epilogue = self._verify_executor.verify_epilogue
+        return (
+            epilogue is not None
+            # Static verify reads [anchor, drafts...] from target input_ids.
+            # Compact verify still needs the draft graph to fill draft_tokens_buf.
+            and (
+                proposal_folded
+                or (_is_npu and self._verify_planner.mode_value == "static")
+            )
+            and sampling_info.facts.all_greedy
+            # Grammar masks and other logits edits run after graph replay.
+            and not edits_logits
+            and (simulate_bonus_sampling_info is None or epilogue.simulate_fold)
         )
 
     def _future_relay_in_graph(self, *, run_compact: bool, folded_accept: bool):
