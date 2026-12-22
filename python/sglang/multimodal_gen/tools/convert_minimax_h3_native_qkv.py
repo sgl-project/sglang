@@ -32,7 +32,6 @@ from pathlib import Path
 import numpy as np
 
 _QKV_SUFFIX = ".attn.qkv_proj.weight"
-_COPY_CHUNK_BYTES = 1 << 24
 
 
 def _read_header(path: Path) -> tuple[dict, int]:
@@ -68,26 +67,18 @@ def _qkv_spans(
     return sorted(spans)
 
 
-def _copy(src, dst, count: int) -> None:
-    while count:
-        chunk = src.read(min(_COPY_CHUNK_BYTES, count))
-        if not chunk:
-            raise ValueError("unexpected end of file")
-        dst.write(chunk)
-        count -= len(chunk)
-
-
 def convert_shard(source: Path, target: Path, heads: int, head_dim: int) -> int:
-    """Copy one shard with native QKV rows; returns how many tensors changed."""
+    """Copy one shard, then rewrite its QKV rows in place; returns how many changed."""
     header, data_start = _read_header(source)
+    # check every QKV tensor before copying anything
     spans = _qkv_spans(header, data_start, heads, head_dim, source)
-    with source.open("rb") as src, target.open("wb") as dst:
-        position = 0
+    shutil.copyfile(source, target)
+    with target.open("r+b") as f:
         for begin, end, _ in spans:
-            _copy(src, dst, begin - position)
-            dst.write(_native_qkv_rows(src.read(end - begin), heads))
-            position = end
-        _copy(src, dst, source.stat().st_size - position)
+            f.seek(begin)
+            rows = _native_qkv_rows(f.read(end - begin), heads)
+            f.seek(begin)
+            f.write(rows)
     return len(spans)
 
 

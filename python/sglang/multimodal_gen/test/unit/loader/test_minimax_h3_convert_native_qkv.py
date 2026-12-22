@@ -60,8 +60,13 @@ def _write_model(root):
 def test_converts_qkv_rows_and_nothing_else(tmp_path):
     model, out = tmp_path / "FL2VA", tmp_path / "native"
     shards = _write_model(model)
+    originals = {p.name: p.read_bytes() for p in model.rglob("*.safetensors")}
 
     assert convert.main([str(model), str(out)]) == 0
+
+    # the rows are rewritten in the copy, never in the source
+    for path in model.rglob("*.safetensors"):
+        assert path.read_bytes() == originals[path.name]
 
     for index, tensors in enumerate(shards):
         name = f"model-{index}.safetensors"
