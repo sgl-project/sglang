@@ -2678,31 +2678,6 @@ class TestHiSparseDsaBackendPolicy(CustomTestCase):
             self._validate_hisparse_with_spec("NGRAM")
 
 
-class TestFa3Fp8Fallback(CustomTestCase):
-    def test_e5m2_fallback_respects_split_backends(self):
-        from sglang.srt.arg_groups.model_override_base import (
-            attention_backends_of,
-            resolved_view,
-        )
-
-        for prefill, decode, expected in (
-            ("fa3", None, ("triton", "flashinfer")),
-            (None, "fa3", ("flashinfer", "triton")),
-            ("fa3", "fa3", ("triton", "triton")),
-        ):
-            with self.subTest(prefill=prefill, decode=decode):
-                args = ServerArgs(
-                    model_path="dummy",
-                    kv_cache_dtype="fp8_e5m2",
-                    attention_backend="flashinfer",
-                    prefill_attention_backend=prefill,
-                    decode_attention_backend=decode,
-                )
-                args._model_config = MagicMock()
-                handle_attention_backend_compatibility(args)
-                self.assertEqual(attention_backends_of(resolved_view(args)), expected)
-
-
 class TestFa4PageSizeAutoForce(CustomTestCase):
     """FA4 requires page_size 128 for non-MLA models on SM100. The auto-force
     must trigger for `--attention-backend fa4` (combined) too, not only for the

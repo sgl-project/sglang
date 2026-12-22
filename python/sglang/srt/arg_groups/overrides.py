@@ -1718,23 +1718,13 @@ def _cutedsl_prefill_backend_fill(view: Any) -> dict:
 
 @register_post_process
 def _attention_backend_fa3_fp8_fallback(view: Any) -> dict:
-    if view.kv_cache_dtype != "fp8_e5m2":
-        return {}
-    overrides = {
-        field: "triton"
-        for field in (
-            "attention_backend",
-            "prefill_attention_backend",
-            "decode_attention_backend",
-        )
-        if getattr(view, field) == "fa3"
-    }
-    if overrides:
+    if view.attention_backend == "fa3" and view.kv_cache_dtype == "fp8_e5m2":
         logger.warning(
-            "FlashAttention3 does not support fp8_e5m2. Using triton for %s.",
-            ", ".join(overrides),
+            "FlashAttention3 only supports fp8_e4m3 if using FP8; "
+            "Setting attention backend to triton."
         )
-    return overrides
+        return {"attention_backend": "triton"}
+    return {}
 
 
 @register_post_process
