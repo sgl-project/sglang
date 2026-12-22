@@ -24,7 +24,7 @@ class TestDenseLoRAPrefillGraph(CustomTestCase):
         device, dtype = torch.device("cuda"), torch.float16
         capacity, num_requests, rank, width = 1024, 64, 32, 64
         ranks, scalings = [0, 16, 32], [0.0, 0.5, 1.0]
-        backend = TritonLoRABackend(max_loras_per_batch=3, device=device)
+        backend = TritonLoRABackend(max_device_loras=3, device=device)
         backend.init_prefill_cuda_graph_batch_info(
             capacity, max_num_requests=num_requests
         )
@@ -62,6 +62,7 @@ class TestDenseLoRAPrefillGraph(CustomTestCase):
                         lengths, device=device, dtype=torch.int32
                     ),
                     return_logprob=False,
+                    is_prefill_only=False,
                 ),
                 weight_indices=adapters,
                 lora_ranks=ranks,

@@ -268,8 +268,10 @@ class HybridWindowAttentionH3MetadataBuilder(AttentionMetadataBuilder):
 
 
 def _rocm_window_kernel() -> Callable[..., Any]:
-    """AITER fmha v3 varlen for the window passes. They gather K/V
-    (cu_q != cu_k), which AITerImpl's self-attention varlen does not take."""
+    """Bind AITER directly so contiguous windows can write into an out slice.
+
+    AITerImpl.forward_varlen supports asymmetric Q/K lengths but not out=.
+    """
     import aiter
 
     from sglang.multimodal_gen.runtime.layers.attention.backends.aiter import (
@@ -307,7 +309,6 @@ def _fa_varlen(
             causal=False,
             out=out,
         )
-        attn_out = attn_out[0] if isinstance(attn_out, tuple) else attn_out
     else:
         attn_out = flash_attn_varlen_func(
             q,
@@ -322,7 +323,7 @@ def _fa_varlen(
             ver=_flash_attn_backend.fa_ver,
             out=out,
         )
-        attn_out = attn_out[0] if isinstance(attn_out, tuple) else attn_out
+    attn_out = attn_out[0] if isinstance(attn_out, tuple) else attn_out
     if out is not None and attn_out.data_ptr() != out.data_ptr():
         out.copy_(attn_out)
         return out

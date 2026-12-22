@@ -231,9 +231,7 @@ class RocmPlatform(Platform):
             except ImportError:
                 logger.info(
                     "Cannot use FlashAttention backend because the "
-                    "flash_attn package is not found. "
-                    "Make sure that flash_attn was built and installed "
-                    "(on by default)."
+                    "flash_attn package is not found."
                 )
                 target_backend = AttentionBackendEnum.TORCH_SDPA
 
@@ -548,7 +546,7 @@ class RocmPlatform(Platform):
             # the native BF16 Conv3d decode is wanted. It keeps the original Conv3d weight, so
             # the VAE runs one F.conv3d instead of the temporal unfold. It is off by default
             # because it was only validated on Wan2.2 T2V 832x480 decode.
-            if os.environ.get("SGLANG_ROCM_VAE_NATIVE_CONV3D") == "1":
+            if envs.SGLANG_ROCM_VAE_NATIVE_CONV3D:
                 weight_3d = child.weight.data.contiguous()
                 child.register_buffer("_weight_3d", weight_3d)
 
