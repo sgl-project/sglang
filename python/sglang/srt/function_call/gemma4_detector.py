@@ -2,6 +2,7 @@ import json
 import logging
 import math
 import re
+from enum import Enum, auto
 from typing import List, Optional
 
 import regex
@@ -22,57 +23,71 @@ TOOL_CALL_END = "<tool_call|>"
 STRING_DELIM = '<|"|>'
 _VALUE_BOUNDARY = re.compile(r":|" + re.escape(STRING_DELIM))
 
-# Only consider a shortened opener on its own line, never inline examples.
 _TOOL_START = regex.compile(
-    regex.escape(TOOL_CALL_START) + r"|^<call:([\w.-]+)\{", regex.M
+    regex.escape(TOOL_CALL_START) + r"|^(?P<short><)call:(?P<name>[\w.-]+)\{",
+    regex.MULTILINE,
 )
+
+
+class _ShortCall(Enum):
+    INCOMPLETE = auto()
+    LITERAL = auto()
+    CONFIRMED = auto()
+
+
+def _classify_short_call(text: str, args_start: int) -> _ShortCall:
+    end = text.find(TOOL_CALL_END, args_start)
+    body = text[args_start:] if end == -1 else text[args_start:end]
+    if TOOL_CALL_START in body:
+        return _ShortCall.LITERAL
+
+    brace = _find_matching_brace(body) if "}" in body else -1
+    if end == -1:
+        if brace == -1 or TOOL_CALL_END.startswith(body[brace + 1 :]):
+            return _ShortCall.INCOMPLETE
+        return _ShortCall.LITERAL
+
+    if brace == -1 or brace != len(body) - 1:
+        return _ShortCall.LITERAL
+
+    args = body[:brace]
+    if args.strip() and not _parse_gemma4_args(args):
+        return _ShortCall.LITERAL
+    return _ShortCall.CONFIRMED
 
 
 def _next_tool_start(
     text: str,
     tools: List[Tool],
-    pos: int = 0,
+    pos: int,
     *,
     streaming: bool = False,
     line_start: bool = True,
-) -> tuple[int, int]:
-    """Return the marker position and width. Width zero holds a partial suffix."""
+) -> tuple[int, Optional[int]]:
     if text.find("<", pos) == -1:
-        return len(text), 0
+        return len(text), None
+
     for match in _TOOL_START.finditer(text, pos, partial=streaming):
         start = match.start()
-        # A chunk boundary is not necessarily the start of a line.
         inline = start == 0 and not line_start
         if match.partial:
             if inline and not TOOL_CALL_START.startswith(text):
                 continue
-            return start, 0
-        if match[1] is None:
-            return start, len(TOOL_CALL_START)
-        if inline:
-            continue
-        if not any(tool.function.name == match[1] for tool in tools):
+            return start, None
+
+        name = match["name"]
+        if name is None:
+            return match.span()
+        if inline or not any(tool.function.name == name for tool in tools):
             continue
 
-        # A short opener is ordinary text until the native closer confirms it.
-        body, closed, _ = text[match.end() :].partition(TOOL_CALL_END)
-        if TOOL_CALL_START in body:
-            continue
-        parsed = _extract_arguments(body, block_closed=False) if "}" in body else None
-        if not closed:
-            if streaming and (
-                parsed is None or TOOL_CALL_END.startswith(body[parsed[1] :])
-            ):
-                return start, 0
-            continue
-        if parsed is None or parsed[1] != len(body):
-            continue
-        args, _ = parsed
-        # Do not turn an unparsable body into a zero-argument call.
-        if args.strip() and not _parse_gemma4_args(args):
-            continue
-        return start, 1  # Leave call:name{...} for the native parser.
-    return len(text), 0
+        status = _classify_short_call(text, match.end())
+        if status is _ShortCall.CONFIRMED:
+            return match.span("short")
+        if streaming and status is _ShortCall.INCOMPLETE:
+            return start, None
+
+    return len(text), None
 
 
 def _skip_delimited_string(text: str, pos: int) -> int:
@@ -337,13 +352,13 @@ class Gemma4Detector(BaseFormatDetector):
         results = []
         search_from = 0
         while True:
-            start, width = _next_tool_start(text, tools, search_from)
-            if not width:
+            start, body_start = _next_tool_start(text, tools, search_from)
+            if body_start is None:
                 normal_text.append(text[search_from:])
                 break
             normal_text.append(text[search_from:start])
             end = text.find(TOOL_CALL_END, start)
-            inner = text[start + width : end if end != -1 else None].lstrip(" \n\t")
+            inner = text[body_start : end if end != -1 else None].lstrip(" \n\t")
             # Only "call:..." (or its unclosed prefix) opens a block;
             # otherwise the marker is literal text.
             is_tool_call = inner.startswith("call:") or (
@@ -417,7 +432,6 @@ class Gemma4Detector(BaseFormatDetector):
         segments = [StreamingParseResult()]
 
         def append_text(text: str) -> None:
-            # Text following a call must be sent after its deltas.
             if segments[-1].calls:
                 segments.append(StreamingParseResult())
             segments[-1].normal_text += text
@@ -429,7 +443,7 @@ class Gemma4Detector(BaseFormatDetector):
                     break
 
                 if not self.is_inside_tool_call:
-                    start, width = _next_tool_start(
+                    start, body_start = _next_tool_start(
                         self._buffer,
                         tools,
                         self.parsed_pos,
@@ -438,10 +452,10 @@ class Gemma4Detector(BaseFormatDetector):
                     )
                     if start > self.parsed_pos:
                         append_text(self._buffer[self.parsed_pos : start])
-                    self.parsed_pos = start
-                    if not width:
+                    if body_start is None:
+                        self.parsed_pos = start
                         break
-                    self.parsed_pos += width
+                    self.parsed_pos = body_start
                     self.is_inside_tool_call = True
                     self.call_parsed_in_block = False
                     continue
