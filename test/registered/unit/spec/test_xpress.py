@@ -36,6 +36,8 @@ def _bare_xpress_model():
     model.own_lm_head = None
     model._checkpoint_loaded = False
     model.use_hc = False
+    model._ora_precision = None
+    model.mask_embedding = None
     return model
 
 

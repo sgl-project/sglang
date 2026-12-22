@@ -312,6 +312,7 @@ class _XPressDraftSampler:
     def prepare_step(self, *, bs: int, sampling_info: SamplingBatchInfo) -> None:
         pass
 
+    @in_draft_model_scope
     def __call__(self, hidden_states, input_ids, req_pool_indices=None):
         b = self.block_size
         n = hidden_states.shape[0] // b
