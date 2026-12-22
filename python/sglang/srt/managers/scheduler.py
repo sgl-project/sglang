@@ -5760,6 +5760,7 @@ class Scheduler(
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.get_max_running_requests(),
             prefill_max_requests=get_schedule().prefill_max_requests,
+            max_prefill_mm_patch_tokens=get_schedule().max_prefill_mm_patch_tokens,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,

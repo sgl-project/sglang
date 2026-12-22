@@ -511,6 +511,30 @@ def media_kv_namespace_identities(
     return all_identities[:num_leading] or None
 
 
+def compute_image_patch_tokens(mm_items: List[MultimodalDataItem]) -> List[int]:
+    """Return post-alignment raw ViT patch counts for all image items."""
+    patch_tokens = []
+    for item in mm_items:
+        if not item.is_image():
+            continue
+
+        grid_thw = item.model_specific_data.get("image_grid_thw")
+        if grid_thw is None:
+            grid_thw = item.model_specific_data.get("image_grid_hws")
+        if grid_thw is None:
+            continue
+
+        if isinstance(grid_thw, torch.Tensor):
+            grid_thw = grid_thw.detach().cpu().numpy()
+        else:
+            grid_thw = np.asarray(grid_thw)
+        if grid_thw.ndim == 1:
+            grid_thw = grid_thw.reshape(1, -1)
+        patch_tokens.extend(np.prod(grid_thw, axis=-1, dtype=np.int64).tolist())
+
+    return [int(value) for value in patch_tokens]
+
+
 class MultimodalProcessorOutput(
     msgspec.Struct, kw_only=True, dict=True, array_like=True, weakref=True
 ):
@@ -563,6 +587,7 @@ class MultimodalProcessorOutput(
     shm_model_specific_data: ClassVar[bool] = False
 
     causal_media_prefix: bool = False
+    image_patch_tokens: Optional[List[int]] = None
 
     def map_object_fields(
         self, transform: Callable[[list], list]
@@ -797,6 +822,7 @@ class MultimodalInputs:
 
     has_causal_image_positions: bool = True
     causal_media_prefix: bool = False
+    image_patch_tokens: Optional[List[int]] = None
 
     # LLaVA models: the start position of each padded image
     image_offsets: Optional[List[int]] = None
@@ -927,6 +953,7 @@ class MultimodalInputs:
             "vision_position_ids",
             "media_nums_per_sample",
             "visible_frame_counts",
+            "image_patch_tokens",
         ]
         for arg in optional_args:
             val = getattr(obj, arg, None)
@@ -947,6 +974,11 @@ class MultimodalInputs:
 
     def contains_mm_input(self) -> bool:
         return any(True for item in self.mm_items if item.is_valid())
+
+    def total_image_patch_tokens(self) -> int:
+        if self.image_patch_tokens is None:
+            self.image_patch_tokens = compute_image_patch_tokens(self.mm_items)
+        return sum(self.image_patch_tokens)
 
     def compute_mm_token_counts(self) -> Tuple[int, int, int]:
         """Count prompt tokens consumed by each modality (image, audio, video).
@@ -970,6 +1002,7 @@ class MultimodalInputs:
     def merge(self, other: MultimodalInputs):
         self.has_causal_image_positions &= other.has_causal_image_positions
         self.causal_media_prefix &= other.causal_media_prefix
+        self.image_patch_tokens = None  # Recompute from the merged items on demand.
 
         if other.image_offsets is not None:
             self.image_offsets = (self.image_offsets or []) + other.image_offsets

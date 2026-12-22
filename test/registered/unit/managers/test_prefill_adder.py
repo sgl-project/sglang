@@ -13,7 +13,12 @@ from sglang.srt.disaggregation.prefill import (
     max_bootstrap_input_len,
 )
 from sglang.srt.managers.req import Req, ReqKvInfo, RetractionAction
-from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
+from sglang.srt.managers.req_types import (
+    FINISH_ABORT,
+    FINISH_LENGTH,
+    MultimodalDataItem,
+    MultimodalInputs,
+)
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler_components.prefill_admission import (
@@ -43,6 +48,7 @@ from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.model_executor import encoder_swa_replay
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.req_time_stats import RequestStage, SchedulerReqTimeStats
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -218,6 +224,34 @@ class TestPrefillAdder(CustomTestCase):
         defaults.update(kwargs)
         defaults["token_to_kv_pool_allocator"].page_size = defaults["page_size"]
         return PrefillAdder(**defaults)
+
+    def test_mm_patch_budget_defers_request_until_next_batch(self):
+        self.mock_token_allocator.available_size.return_value = 8192
+        self.mock_tree_cache.supports_mamba.return_value = False
+        requests = []
+        for rid in range(3):
+            req = self.create_mock_req(rid, 0, 1)
+            req.origin_input_ids = req.full_untruncated_fill_ids = list(range(32))
+            req.multimodal_inputs = MultimodalInputs(
+                mm_items=[
+                    MultimodalDataItem(
+                        modality=Modality.IMAGE,
+                        model_specific_data={"image_grid_thw": [[1, 8, 8]]},
+                    )
+                ]
+            )
+            requests.append(req)
+
+        adder = self.create_adder(max_prefill_mm_patch_tokens=128)
+        for req in requests[:2]:
+            _add_req(adder, req)
+        self.assertEqual(adder.can_run_list, requests[:2])
+        self.assertEqual(_add_req(adder, requests[2]), AddReqResult.OTHER)
+        self.assertEqual(adder.can_run_list, requests[:2])
+
+        next_adder = self.create_adder(max_prefill_mm_patch_tokens=128)
+        _add_req(next_adder, requests[2])
+        self.assertEqual(next_adder.can_run_list, requests[2:])
 
     def test_max_requests_trace_does_not_change_admission(self):
         for tracing_enable in (False, True):
