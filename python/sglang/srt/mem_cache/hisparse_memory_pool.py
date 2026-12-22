@@ -237,6 +237,22 @@ class HiSparseMHAMainPool(HiSparseDevicePoolMappingMixin, MHATokenToKVPool):
 
 
 class HiSparseHiCacheBuffer:
+    @staticmethod
+    def workspace_bytes(
+        *, rows: int, context: int, layers: int, top_k: int, buffer_tokens: int
+    ) -> int:
+        # Match the resident tensors below, including the dummy request row
+        # supplied by ReqToTokenPool and the extra column in the swap buffers.
+        return (
+            8 * rows * context  # host_locs
+            + 8 * rows  # protected_lens
+            + 8 * layers * rows * (buffer_tokens + 1)  # temp_locs and residency
+            + 2 * buffer_tokens * (layers * rows + 1)  # lru and _lru_init
+            + 4 * rows * top_k  # result
+            + 4  # num_real_reqs
+            + 16 * layers  # host_bindings
+        )
+
     @torch.inference_mode(False)
     def __init__(
         self,
