@@ -15,6 +15,7 @@ from transformers import (
     Qwen3_5Config,
 )
 
+from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
 from sglang.srt.configs.model_config import (
     ModelConfig,
     get_hybrid_layer_ids,
@@ -23,9 +24,11 @@ from sglang.srt.configs.model_config import (
     is_layer_types_hybrid_swa_model,
     load_decision_config,
     register_model_config_factory,
+    resolve_spec_hidden_size,
 )
 from sglang.srt.configs.nemotron_labs_diffusion import NemotronLabsDiffusionConfig
 from sglang.srt.configs.olmo3 import Olmo3Config
+from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
 from sglang.srt.configs.unlimited_ocr_v2 import (
     MAX_PAGE_PROMPT_TOKENS,
     UocrDocumentConfig,
@@ -155,6 +158,62 @@ class TestDraftModelConfig(CustomTestCase):
                     config._derive_hybrid_model()
                 self.assertEqual(config.is_hybrid_swa, hybrid)
                 self.assertEqual(config.is_layer_types_hybrid_swa, layer_types_hybrid)
+
+    def test_qwen4_exp_spec_hidden_size_keeps_hc_width(self):
+        """Qwen4-Exp's MTP draft consumes the hc-flattened target stream,
+        so spec_hidden_size must stay hidden_size * hc_mult; hy_v4 collapses
+        first for its draft but hands pipeline stages the flattened streams."""
+        hidden_size, hc_mult = 2560, 4
+        self.assertEqual(Qwen4ExpTextConfig(hc_count=hc_mult).hc_mult, hc_mult)
+        for arch in ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP"):
+            hf_config = SimpleNamespace(architectures=[arch])
+            self.assertEqual(
+                resolve_spec_hidden_size(
+                    hf_config=hf_config, hidden_size=hidden_size, hc_mult=hc_mult
+                ),
+                (hidden_size * hc_mult, hidden_size * hc_mult),
+            )
+        for arch in ("HYV4ForCausalLM", "HYV4VLForConditionalGeneration"):
+            hy_v4 = SimpleNamespace(architectures=[arch])
+            self.assertEqual(
+                resolve_spec_hidden_size(
+                    hf_config=hy_v4, hidden_size=hidden_size, hc_mult=hc_mult
+                ),
+                (hidden_size, hidden_size * hc_mult),
+            )
+
+    def test_native_ling_dspark_draft_drops_inherited_quantization(self):
+        for arch in ("LingV3ForCausalLMDSparkMLA", "DSparkDraftModel"):
+            with self.subTest(arch=arch):
+                config = object.__new__(ModelConfig)
+                config.is_draft_model = True
+                config.speculative_algorithm = "DSPARK"
+                config.is_draft_quantization_explicit = False
+                config.quantization = "fp8"
+                text = BailingHybridConfig(num_hidden_layers=42, layer_group_size=6)
+                original = text.to_dict()
+                config.hf_text_config = text
+                config.hf_config = SimpleNamespace(
+                    architectures=["BailingMoeV3VLForConditionalGeneration"],
+                    text_config=text,
+                    quantization_config={"quant_method": "fp8"},
+                    dspark_bundle_format="namespaced_safetensors",
+                    dspark_bundle_version=1,
+                    dspark_config={
+                        "architectures": [arch],
+                        "attention_type": "mla",
+                        "num_hidden_layers": 2,
+                    },
+                )
+                config._config_draft_model()
+                self.assertEqual(text.to_dict(), original)
+                self.assertEqual(config.hf_config.architectures, [arch])
+                native = arch == "LingV3ForCausalLMDSparkMLA"
+                self.assertEqual(config.quantization, None if native else "fp8")
+                self.assertEqual(
+                    config.hf_config.quantization_config,
+                    None if native else {"quant_method": "fp8"},
+                )
 
 
 class TestExternalModelConfig(CustomTestCase):
