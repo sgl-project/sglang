@@ -495,6 +495,8 @@ class OutputBatch:
     error: str | None = None
     # the client cancelled the request; error tells which one
     cancelled: bool = False
+    # original dynamic-batch indices that survived compaction
+    active_request_indices: list[int] | None = None
     # the scheduler dropped the request after its deadline; error tells which one
     deadline_expired: bool = False
     # the workers cannot serve another request after this error: the HTTP
