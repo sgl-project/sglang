@@ -154,6 +154,19 @@ class RadixKey:
             routing_spans,
         )
 
+    @classmethod
+    def prefix_hash_key_from_req(cls, req: Req, token_ids: array[int]) -> tuple:
+        """Hashable prefix key for exact in-batch prefix deduplication.
+        Keep in sync with ``from_req`` and ``child_key_at`` namespacing."""
+        if is_mm_page_proof_namespace(req.cache_salt):
+            token_ids = req.cache_key_token_ids(token_ids)
+        return (
+            tuple(token_ids),
+            req.extra_key,
+            req.cache_salt or None,
+            req.media_prefix_identity.slice(0, len(token_ids)).boundaries,
+        )
+
     def _raw_len(self) -> int:
         n = len(self.token_ids)
         if self.limit is not None and self.limit < n:

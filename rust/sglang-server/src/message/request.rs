@@ -181,6 +181,7 @@ pub fn into_requests(
         routing_key,
         priority,
         require_reasoning,
+        initial_reasoning_state,
         max_thinking_tokens,
         kv_hints,
         extra_key,
@@ -210,6 +211,13 @@ pub fn into_requests(
         // accepts it.
         routed_experts_start_len: _,
     } = req;
+    if let Some(state) = initial_reasoning_state.as_deref()
+        && !matches!(state, "closed" | "open" | "self_opened")
+    {
+        return Err(Error::Validation(format!(
+            "invalid initial_reasoning_state {state:?}; expected 'closed', 'open', or 'self_opened'"
+        )));
+    }
     // Python's `SessionParams(**obj.session_params)`: an object with these
     // fields only, and never alongside the top-level `session_id`.
     let session_params = session_params
@@ -624,6 +632,7 @@ pub fn into_requests(
                 routing_key: routing_key.clone(),
                 priority,
                 require_reasoning: require_reasoning.unwrap_or(false),
+                initial_reasoning_state: initial_reasoning_state.clone(),
                 prompt_token_ids: return_prompt_token_ids.then(PromptTokenIdsSlot::default),
                 kv_hints,
                 mm: pack_mm(image_data, video_data, audio_data),
@@ -890,6 +899,7 @@ pub struct GenerateRequest {
     pub routing_key: Option<String>,
     pub priority: Option<i64>,
     pub require_reasoning: bool,
+    pub initial_reasoning_state: Option<String>,
     /// Set when the request asked for its prompt ids
     /// (`return_prompt_token_ids`): where intake leaves the final ids, which
     /// its core call reports on every frame.
@@ -1609,6 +1619,32 @@ mod tests {
             serde_json::from_str::<api_v1::GenerateRequest>(body).unwrap(),
             policy,
         )
+    }
+
+    #[test]
+    fn stop_token_ids_only_forwarded_through_into_requests() {
+        let (mut parsed, _) = requests(
+            r#"{"text":"hi","sampling_params":{"stop_token_ids":[99],"stop_token_ids_only":true}}"#,
+        )
+        .unwrap();
+        assert!(parsed[0].sampling_params.stop_token_ids_only);
+        assert_eq!(
+            parsed[0].sampling_params.stop_token_ids.as_deref(),
+            Some(&[99][..])
+        );
+        parsed[0].sampling_params.normalize(false, 1024).unwrap();
+        for bad in [
+            r#"{"text":"hi","sampling_params":{"stop_token_ids_only":true}}"#,
+            r#"{"text":"hi","sampling_params":{"stop_token_ids":[99],"stop_token_ids_only":true,"ignore_eos":true}}"#,
+        ] {
+            let (mut reqs, _) = requests(bad).unwrap();
+            let err = reqs[0]
+                .sampling_params
+                .normalize(false, 1024)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("stop_token_ids_only"), "{err}");
+        }
     }
 
     #[test]
