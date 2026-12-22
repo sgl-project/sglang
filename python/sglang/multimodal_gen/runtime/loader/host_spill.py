@@ -16,11 +16,15 @@ import hashlib
 import os
 import shutil
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
 import torch
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+    host_copies_are_redundant,
+    host_copies_would_not_fit,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -32,21 +36,54 @@ MIN_SPILL_BYTES = 64 << 20
 SPILL_DISK_RESERVE_BYTES = 2 << 30
 
 
-def checkpoint_fingerprint(weight_dirs: Iterable[str]) -> str:
-    """Identity of a checkpoint on disk: each shard's path, size and mtime."""
-    digest = hashlib.sha1()
+def _checkpoint_files(
+    weight_dirs: Iterable[str],
+) -> Iterator[tuple[Path, os.stat_result]]:
     for weight_dir in sorted(str(d) for d in weight_dirs):
         root = Path(weight_dir)
         files = [root] if root.is_file() else sorted(root.glob("*.safetensors"))
         for path in files:
             try:
-                stat = path.stat()
+                yield path, path.stat()
             except OSError:
                 continue
-            digest.update(
-                f"{path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}\n".encode()
-            )
+
+
+def checkpoint_fingerprint(weight_dirs: Iterable[str]) -> str:
+    """Identity of a checkpoint on disk: each shard's path, size and mtime."""
+    digest = hashlib.sha1()
+    for path, stat in _checkpoint_files(weight_dirs):
+        digest.update(f"{path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}\n".encode())
     return digest.hexdigest()[:20]
+
+
+def checkpoint_bytes(weight_dirs: Iterable[str]) -> int:
+    return sum(stat.st_size for _, stat in _checkpoint_files(weight_dirs))
+
+
+def should_spill_transformed_weights(weight_dirs: Iterable[str]) -> bool:
+    """Whether fused and reordered weights should get file-backed homes.
+
+    Always on a shared host/device pool. On a discrete GPU the checkpoint's
+    other weights stream from their file mapping, and an anonymous copy only
+    competes with the page cache they stream from once the host cannot keep
+    the whole checkpoint in memory; it then also cannot be dropped under
+    pressure (11.2 GiB for the MiniMax-H3 DiT's reordered q/k/v). Spill exactly
+    then, and keep the faster anonymous copy when the checkpoint fits.
+    """
+    if host_copies_are_redundant():
+        return True
+    weight_dirs = list(weight_dirs)
+    total = checkpoint_bytes(weight_dirs)
+    if not host_copies_would_not_fit(total):
+        return False
+    logger.info(
+        "Host memory cannot hold this %.1f GiB checkpoint; fused and reordered "
+        "weights go to file mappings under %s instead of anonymous memory.",
+        total / 2**30,
+        envs.SGLANG_DIFFUSION_HOST_SPILL_DIR,
+    )
+    return True
 
 
 class HostSpill:
