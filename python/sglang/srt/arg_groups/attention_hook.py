@@ -27,7 +27,6 @@ from sglang.srt.arg_groups.overrides import (
     _deterministic_sampling_backend,
     _fa4_page_constraint,
     _hybrid_swa_memory_backend_disable,
-    _intel_xpu_page_constraint,
     _mla_backend_page_constraints,
     _mla_kv_cache_dtype_checks,
     declare_resolution,
@@ -257,8 +256,6 @@ def handle_attention_backend_compatibility(server_args: Any):
     # XPU platforms backends
     if cfg.dcp_size > 1 and get_platform().is_xpu:
         _check_xpu_dcp(server_args, model_config)
-
-    run_post_process_pass(server_args, _intel_xpu_page_constraint)
 
     run_post_process_pass(server_args, _deterministic_aiter_prefill_page_size)
 

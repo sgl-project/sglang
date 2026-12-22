@@ -1,3 +1,6 @@
+import json
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -7,12 +10,14 @@ from sglang.srt.arg_groups.model_override_base import ResolvedView
 from sglang.srt.arg_groups.overrides import (
     _intel_xpu_page_constraint,
     _mamba_radix_cache_resolution,
+    resolution_result,
 )
 from sglang.srt.runtime_context import override_platform
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 
 def _view(**fields):
@@ -163,6 +168,36 @@ class TestIntelXpuMambaPageSize(CustomTestCase):
             ),
             {},
         )
+
+    def test_full_resolution_gives_no_buffer_hybrid_page_size_one(self):
+        # The page constraint must see the resolved Mamba strategy; snapping
+        # to 128 first trips validate_mamba_no_buffer during resolution.
+        with tempfile.TemporaryDirectory() as model_dir:
+            with open(os.path.join(model_dir, "config.json"), "w") as f:
+                json.dump(
+                    {"architectures": ["Lfm2ForCausalLM"], "model_type": "lfm2"}, f
+                )
+            with (
+                override_platform(is_xpu=True, is_cuda=False, is_hip=False),
+                patch.object(
+                    overrides_module, "xpu_has_xmx_support", return_value=True
+                ),
+                patch(
+                    "sglang.srt.utils.device.get_xpu_memory_capacity",
+                    return_value=24 * 1024,
+                ),
+            ):
+                server_args = ServerArgs(
+                    model_path=model_dir,
+                    device="xpu",
+                    attention_backend="intel_xpu",
+                    skip_tokenizer_init=True,
+                )
+                server_args.resolve_once()
+        self.assertEqual(
+            resolution_result(server_args, "mamba_radix_cache_strategy"), "no_buffer"
+        )
+        self.assertEqual(resolution_result(server_args, "page_size"), 1)
 
 
 if __name__ == "__main__":

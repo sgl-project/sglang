@@ -300,9 +300,15 @@ def run_resolution_pipeline(server_args: Any) -> None:
     # Platform fallbacks must settle before Mamba chooses its cache strategy.
     from sglang.srt.arg_groups.model_hook import handle_mamba_radix_cache
     from sglang.srt.arg_groups.model_override_base import model_config_of
-    from sglang.srt.arg_groups.overrides import _sparse_head_overlap_disable
+    from sglang.srt.arg_groups.overrides import (
+        _intel_xpu_page_constraint,
+        _sparse_head_overlap_disable,
+    )
 
     handle_mamba_radix_cache(server_args, model_config_of(server_args).hf_config)
+    # The Intel XPU page size depends on the Mamba strategy chosen above: a
+    # no_buffer hybrid needs page_size 1 instead of the paged default of 128.
+    run_post_process_pass(server_args, _intel_xpu_page_constraint)
     run_post_process_pass(server_args, _sparse_head_overlap_disable)
     # Must run after the attention backend is resolved so the trtllm_mla
     # default (auto-selected for DeepseekV3ForCausalLM on sm100) is visible.
