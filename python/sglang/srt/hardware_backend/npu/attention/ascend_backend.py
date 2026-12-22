@@ -47,6 +47,7 @@ from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     NPUDecodeContextParallelMetadata,
     build_dcp_extend_gather_plan,
+    dcp_packed_kv_lens,
 )
 from sglang.srt.hardware_backend.npu.kv_capability import DSA_KV_QUANT_BLOCK_SIZE
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
@@ -68,7 +69,11 @@ from sglang.srt.layers.attention.dsa.utils import (
 )
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
-from sglang.srt.layers.dcp.layout import get_dcp_chain_spec_lens, get_dcp_lens
+from sglang.srt.layers.dcp.layout import (
+    DcpPackedReadPlan,
+    get_dcp_chain_spec_lens,
+    get_dcp_lens,
+)
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -582,6 +587,9 @@ class AscendAttnBackend(AttentionBackend):
                 model_runner.token_to_kv_pool.full_to_swa_index_mapping
             )
             self.sliding_window_size = model_runner.sliding_window_size
+            self.configured_sliding_window_size = (
+                model_runner.model_config.sliding_window_size
+            )
         self.use_sliding_window_kv_pool = (
             isinstance(self.token_to_kv_pool, SWAKVPool)
             and self.token_to_kv_pool.swa_layer_nums > 0
@@ -1116,6 +1124,10 @@ class AscendAttnBackend(AttentionBackend):
                     interleave_size=1,
                     device=self.device,
                 )
+                if isinstance(dcp_metadata.extend_gather_plan, DcpPackedReadPlan):
+                    dcp_packed_kv_lens(
+                        forward_batch, dcp_metadata.extend_gather_plan, self.device
+                    )
 
         if (
             self.use_mla
@@ -1770,7 +1782,24 @@ class AscendAttnBackend(AttentionBackend):
             topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
         seq_lengths_kv = dcp_metadata.dcp_kv_indptr[1:]
         sparse_mode = 3
-        if dsa_token_shard_plan is not None:
+        # Token sharding slices only the query and its top-k; the gathered KV
+        # stays full-width, so a packed read still owns the KV length and causal
+        # mode. In particular, plan.rows includes any rank-padding rows that the
+        # position-ordered dcp_kv_indptr does not.
+        gather_plan = dcp_metadata.extend_gather_plan
+        if isinstance(gather_plan, DcpPackedReadPlan):
+            # C1: the buffer is the all-gather's own rank-major output, so a
+            # row's index no longer says anything about its position -- and
+            # both conventions below are about position. The top-k was remapped
+            # to rows by the model, the whole buffer is one request, and the
+            # operator's causal crop has to go: sparse_mode 3 aligns query i to
+            # key K - Q + i, which is meaningless once the keys are permuted.
+            # Causality is not lost, it moves upstream to the indexer.
+            seq_lengths_kv = dcp_packed_kv_lens(
+                forward_batch, gather_plan, q_nope.device
+            )
+            sparse_mode = 0
+        elif dsa_token_shard_plan is not None:
             if dcp_metadata.extend_crop_free:
                 # Full per-request KV lengths, no crop: no request's start moves.
                 sparse_mode = 0
@@ -4767,23 +4796,37 @@ class AscendAttnBackend(AttentionBackend):
                         )
                     block_size = self.page_size
 
-                    if sinks is not None:
-                        mask = self.fia_mask
-                    else:
-                        max_model_len = block_tables.shape[-1] * block_size
-                        mask = self.ascend_attn_mask_builder.get_swa_mask(
-                            self.forward_metadata.seq_lens,
-                            max_model_len,
-                            layer.sliding_window_size,
-                        )
+                    pre_tokens = layer.sliding_window_size
+                    if sinks is None:
+                        if (
+                            pre_tokens != self.sliding_window_size
+                            or pre_tokens + 1 != self.configured_sliding_window_size
+                        ):
+                            pre_tokens -= 1
 
-                    attn_out, _ = fused_infer_attention_score_v2(
-                        q.view(
+                        use_swa_mask = (
+                            block_tables.shape[1] * block_size > pre_tokens + 1
+                        )
+                        use_tnd = use_swa_mask
+                    else:
+                        use_swa_mask = pre_tokens != -1
+                        use_tnd = False
+
+                    batch_size = len(self.forward_metadata.seq_lens)
+                    if use_tnd:
+                        query = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+                        q_lens = list(range(1, batch_size + 1))
+                    else:
+                        query = q.view(
                             forward_batch.batch_size,
                             -1,
                             layer.tp_q_head_num,
                             layer.qk_head_dim,
-                        ),
+                        )
+                        q_lens = [1] * batch_size
+
+                    attn_out, _ = fused_infer_attention_score_v2(
+                        query,
                         k_cache.view(
                             -1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim
                         ),
@@ -4792,15 +4835,15 @@ class AscendAttnBackend(AttentionBackend):
                         ),
                         num_query_heads=layer.tp_q_head_num,
                         num_key_value_heads=layer.tp_k_head_num,
-                        input_layout="BSND",
+                        input_layout="TND" if use_tnd else "BSND",
                         block_size=block_size,
-                        atten_mask=(mask if layer.sliding_window_size != -1 else None),
-                        sparse_mode=4 if layer.sliding_window_size != -1 else 0,
+                        atten_mask=self.fia_mask if use_swa_mask else None,
+                        sparse_mode=4 if use_swa_mask else 0,
                         softmax_scale=layer.scaling,
                         block_table=block_tables,
-                        actual_seq_qlen=[1] * len(self.forward_metadata.seq_lens),
+                        actual_seq_qlen=q_lens,
                         actual_seq_kvlen=actual_seq_len_kv,
-                        pre_tokens=layer.sliding_window_size,
+                        pre_tokens=pre_tokens,
                         next_tokens=0,
                         learnable_sink=sinks,
                     )

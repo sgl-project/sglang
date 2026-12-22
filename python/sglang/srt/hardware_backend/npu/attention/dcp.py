@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import torch
+
 from sglang.srt.layers.dcp.comm import (
     cp_lse_ag_out_rs_mla_npu,
     dcp_a2a_lse_reduce,
@@ -12,6 +14,68 @@ from sglang.srt.runtime_context import get_parallel
 def get_mla_dcp_backend(backend):
     """Find the full-attention backend behind TBO and hybrid dispatchers."""
     return getattr(backend, "full_attn_backend", backend)
+
+
+def is_modelslim_dynamic_int8(proj) -> bool:
+    from sglang.srt.layers.quantization.modelslim.schemes import ModelSlimW8A8Int8
+
+    scheme = getattr(proj, "scheme", None)
+    return isinstance(scheme, ModelSlimW8A8Int8) and scheme.is_dynamic
+
+
+def is_modelslim_mxfp8(proj) -> bool:
+    from sglang.srt.layers.quantization.modelslim.schemes import ModelSlimMXFP8Scheme
+
+    return isinstance(getattr(proj, "scheme", None), ModelSlimMXFP8Scheme)
+
+
+def can_replicate_q_with_mla_preprocess(m) -> bool:
+    """Check whether MLA preprocessing can use replicated Q for this layer."""
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    if not m.has_q_b_proj:
+        return False
+    q_b = m.q_b_proj
+    if is_modelslim_mxfp8(q_b):
+        return True
+    qkv_a = m.fused_qkv_a_proj_with_mqa
+    if isinstance(q_b.quant_method, UnquantizedLinearMethod):
+        return (
+            q_b.weight.dtype in (torch.bfloat16, torch.float16)
+            and qkv_a.weight.dtype == q_b.weight.dtype
+        )
+    return is_modelslim_dynamic_int8(qkv_a) and is_modelslim_dynamic_int8(q_b)
+
+
+def gather_modelslim_q_proj(proj, group) -> torch.nn.Module:
+    """Gather a ModelSlim projection and its quantization scales."""
+    from sglang.srt.hardware_backend.npu.utils import npu_format_cast
+
+    replica = torch.nn.Module()
+    replica.input_size = proj.input_size
+    replica.scheme = proj.scheme
+    replica.quant_method = proj.quant_method
+    if is_modelslim_mxfp8(proj):
+        # Gather output rows as bytes, then restore the transposed matmul views.
+        weight = proj.weight.data.T.view(torch.uint8)
+        scale = proj.weight_scale_inv.data.transpose(0, 1)
+        weight = group.all_gather(weight, dim=0).view(proj.weight.dtype).T
+        scale = group.all_gather(scale, dim=0).transpose(0, 1)
+        replica.register_buffer("weight", weight, persistent=False)
+        replica.register_buffer("weight_scale_inv", scale, persistent=False)
+        return replica
+
+    # ProcessGroupHCCL restores ND before gathering the [in, out] weights.
+    # clone() clears the 3-D storage descriptor left by the gather's reshape.
+    weight = group.all_gather(proj.weight.data, dim=1).clone()
+    scale = group.all_gather(proj.weight_scale.data, dim=0)
+    replica.register_buffer("weight", npu_format_cast(weight), persistent=False)
+    replica.register_buffer("weight_scale", scale, persistent=False)
+    # Only the scale can alias its shard. QuantMatmulWeightNz rejects column
+    # slices of the packed INT8 weight.
+    n = proj.output_size_per_partition
+    proj.weight_scale.data = scale.narrow(0, group.rank_in_group * n, n)
+    return replica
 
 
 def forward_mla_attention_npu(

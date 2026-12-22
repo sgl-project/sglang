@@ -7,6 +7,7 @@ covered by the operator-library tests.
 
 from __future__ import annotations
 
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -46,9 +47,11 @@ try:
         get_dcp_chain_spec_lens,
         get_dcp_lens,
         localize_dcp_indices,
+        plan_dcp_packed_read,
         remap_dcp_sparse_indices,
     )
     from sglang.srt.layers.dcp.metadata import DecodeContextParallelMetadata
+    from sglang.srt.model_executor import model_runner as mr
     from sglang.srt.model_executor.forward_context import (
         ForwardContext,
         forward_context,
@@ -108,6 +111,94 @@ class TestNpuDcpExtendMetadata(CustomTestCase):
             )
         self.assertIsNone(metadata)
 
+    def test_packed_fp8_store_skips_split_kv_gather(self):
+        backend = SimpleNamespace(
+            is_draft_worker=False,
+            token_to_kv_pool=SimpleNamespace(dsa_kv_cache_store_fp8=True),
+        )
+        with forward_context(ForwardContext(attn_backend=backend)):
+            metadata = mla_npu.prepare_dcp_extend_metadata_npu(
+                SimpleNamespace(use_dsa=True),
+                kv_cache_dtype=torch.bfloat16,
+                seq_lens_sum=4,
+                extend_prefix_lens_cpu=[0],
+            )
+        self.assertIsNone(metadata)
+
+    def test_rope_free_cache_skips_split_kv_gather(self):
+        backend = SimpleNamespace(is_draft_worker=False)
+        model = SimpleNamespace(
+            use_dsa=True, config=SimpleNamespace(qk_rope_head_dim=0)
+        )
+        with forward_context(ForwardContext(attn_backend=backend)):
+            metadata = mla_npu.prepare_dcp_extend_metadata_npu(
+                model,
+                kv_cache_dtype=torch.bfloat16,
+                seq_lens_sum=4,
+                extend_prefix_lens_cpu=[0],
+            )
+        self.assertIsNone(metadata)
+
+
+class TestNpuDcpPackedForward(CustomTestCase):
+    def test_partial_page_run_pads_the_actual_rank_lengths(self):
+        plan = plan_dcp_packed_read(257, 1, 2, interleave_size=128)
+        for rank, actual in enumerate((129, 128)):
+            with self.subTest(rank=rank):
+                local = torch.arange(1, actual + 1)
+                padded = mla_npu._pad_dcp_packed_send(local, plan, rank)
+                self.assertEqual(padded.shape, (129,))
+                self.assertTrue(torch.equal(padded[:actual], local))
+                self.assertEqual(padded[actual:].tolist(), [0] * (129 - actual))
+
+    def test_packed_attention_receives_rows_and_index_sharing_keeps_positions(self):
+        backend = SimpleNamespace(is_draft_worker=False)
+        model = SimpleNamespace(
+            layer_id=0,
+            next_skip_topk=True,
+            num_local_heads=1,
+            v_head_dim=2,
+            w_vc=torch.empty(1),
+            o_proj=lambda x: (x, None),
+        )
+        plan = plan_dcp_packed_read(32, 1, 2, interleave_size=2)._replace(chunks=1)
+        metadata = mla_npu.NPUDecodeContextParallelMetadata(extend_gather_plan=plan)
+        batch = SimpleNamespace(attn_dcp_metadata=metadata)
+        positions = torch.tensor([[2, 4, 32, -1]], dtype=torch.int32)
+        kv = torch.zeros(1, 1, 2)
+        with (
+            forward_context(ForwardContext(attn_backend=backend)),
+            patch.object(mla_npu, "get_dsa_token_shard_plan", return_value=None),
+            patch.object(mla_npu, "_dcp_gather_prefetcher_get"),
+            patch.object(mla_npu, "forward_mla_attention_npu", return_value=kv) as attn,
+            patch.object(mla_npu, "batch_matmul_transpose", return_value=kv),
+        ):
+            for _ in range(2):
+                _, shared = mla_npu.forward_dsa_core_npu(
+                    model, kv, kv, kv, kv, positions, batch, None, None, False
+                )
+                self.assertIs(shared, positions)
+        first, second = [call.kwargs["topk_indices"] for call in attn.call_args_list]
+        self.assertEqual(first.tolist(), [[16, 2, 32, -1]])
+        self.assertIs(first, second)
+
+    def test_blocking_hccl_wait_disables_prefetch(self):
+        npu = SimpleNamespace(Stream=MagicMock())
+        for environment, expected in (
+            ({}, True),
+            ({"TORCH_HCCL_BLOCKING_WAIT": "1"}, False),
+            ({"TORCH_HCCL_BLOCKING_WAIT": "YES"}, False),
+            ({"HCCL_BLOCKING_WAIT": "t"}, False),
+            ({"TORCH_HCCL_BLOCKING_WAIT": "0", "HCCL_BLOCKING_WAIT": "1"}, True),
+        ):
+            with (
+                self.subTest(environment=environment),
+                patch.dict(os.environ, environment, clear=True),
+                patch.object(torch, "npu", npu, create=True),
+                patch.object(mla_npu, "is_tbo_enabled", return_value=False),
+            ):
+                self.assertEqual(mla_npu._DcpGatherPrefetcher().prefetch, expected)
+
 
 class _Mode:
     def __init__(self, target_verify: bool):
@@ -133,6 +224,180 @@ class _FakeGroup:
             output.copy_(input_tensor.flip(0))
         else:
             output.copy_(input_tensor)
+
+
+class TestNpuDcpReplicatedQ(CustomTestCase):
+    def setUp(self):
+        from sglang.srt.layers.quantization.modelslim.schemes import ModelSlimW8A8Int8
+
+        super().setUp()
+
+        def all_gather(x, dim):
+            # torch.cat would hide a non-contiguous input to the collective.
+            self.assertTrue(x.is_contiguous())
+            shards = [x + 32, x] if self.group.rank_in_group else [x, x + 32]
+            return torch.cat(shards, dim)
+
+        self.group = MagicMock(world_size=2, rank_in_group=0)
+        self.group.all_gather.side_effect = all_gather
+        self.proj = SimpleNamespace(
+            scheme=ModelSlimW8A8Int8(
+                {"q.weight": "W8A8_DYNAMIC", "q.weight_scale": "W8A8_DYNAMIC"}, "q"
+            ),
+            quant_method=object(),
+            input_size=4,
+            output_size_per_partition=6,
+            weight=torch.arange(24, dtype=torch.int8).view(4, 6),
+            weight_scale=torch.arange(6, dtype=torch.bfloat16) + 1,
+        )
+        self.layer = SimpleNamespace(
+            supports_dcp_replicated_q_proj=True,
+            has_q_b_proj=True,
+            q_b_proj=self.proj,
+            w_kc=torch.arange(12, dtype=torch.bfloat16).view(2, 3, 2).transpose(1, 2),
+            w_scale=1.0,
+            w_kc_qrep=None,
+        )
+        self.hf_config = SimpleNamespace(architectures=["DeepseekV3ForCausalLM"])
+        self.model = SimpleNamespace(modules=MagicMock(return_value=[self.layer]))
+
+    def _prepare(self, draft=False, mlapo=False):
+        runner = SimpleNamespace(
+            model=self.model,
+            model_config=SimpleNamespace(hf_config=self.hf_config),
+            is_draft_worker=draft,
+        )
+        parallel = SimpleNamespace(dcp_group=self.group)
+        with (
+            patch.object(mr, "_is_npu", True),
+            patch.object(mr, "get_parallel", return_value=parallel),
+            patch(
+                "sglang.srt.hardware_backend.npu.attention.mla_preprocess.is_mla_preprocess_enabled",
+                return_value=mlapo,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.npu_format_cast",
+                side_effect=lambda x, *args: x,
+            ),
+        ):
+            mr.ModelRunner._prepare_replicated_q_proj(runner)
+
+    def test_modelslim_q_and_absorb_weights(self):
+        self.group.rank_in_group = 1
+        weight = self.proj.weight.clone()
+        scale = self.proj.weight_scale.clone()
+        kc = self.layer.w_kc.detach()
+        self._prepare()
+        replica = self.layer.q_b_proj_qrep
+        self.assertEqual(replica.input_size, self.proj.input_size)
+        self.assertIs(replica.quant_method, self.proj.quant_method)
+        self.assertIs(replica.scheme, self.proj.scheme)
+        torch.testing.assert_close(replica.weight, torch.cat([weight + 32, weight], 1))
+        self.assertNotEqual(
+            self.proj.weight.untyped_storage().data_ptr(),
+            replica.weight.untyped_storage().data_ptr(),
+        )
+        torch.testing.assert_close(replica.weight_scale, torch.cat([scale + 32, scale]))
+        self.assertEqual(
+            self.proj.weight_scale.data_ptr(),
+            replica.weight_scale.chunk(2)[1].data_ptr(),
+        )
+        self.assertEqual(self.layer.w_kc.data_ptr(), kc.data_ptr())
+        torch.testing.assert_close(self.layer.w_kc_qrep, torch.cat([kc + 32, kc]))
+
+    def test_modelslim_mxfp8_preserves_weight_and_paired_scale_layout(self):
+        from sglang.srt.layers.quantization.modelslim.schemes import (
+            ModelSlimMXFP8Scheme,
+        )
+
+        self.hf_config = SimpleNamespace(
+            architectures=["KimiK31ForConditionalGeneration"], index_topk=2048
+        )
+        weight = torch.arange(6 * 128).to(torch.uint8).view(6, 128)
+        scale = torch.arange(24, dtype=torch.uint8).view(6, 4)
+        self.proj.input_size = 128
+        self.proj.scheme = ModelSlimMXFP8Scheme()
+        self.proj.weight = weight.view(torch.float8_e4m3fn)
+        self.proj.weight_scale = scale
+        self.proj.scheme.process_weights_after_loading(self.proj)
+
+        for mlapo in (False, True):
+            with self.subTest(mlapo=mlapo):
+                self.layer.q_b_proj_qrep = None
+                self._prepare(mlapo=mlapo)
+                replica = self.layer.q_b_proj_qrep
+                self.assertEqual(replica.weight.dtype, torch.float8_e4m3fn)
+                torch.testing.assert_close(
+                    replica.weight.view(torch.uint8),
+                    torch.cat([weight, weight + 32]).T,
+                    check_stride=True,
+                )
+                torch.testing.assert_close(
+                    replica.weight_scale_inv,
+                    torch.cat([scale, scale + 32]).view(12, 2, 2).transpose(0, 1),
+                    check_stride=True,
+                )
+
+    def test_mla_preprocess_skips_only_mismatched_int8_layer(self):
+        self.hf_config.index_topk = 2048
+        skipped = SimpleNamespace(**vars(self.layer))
+        skipped.fused_qkv_a_proj_with_mqa = SimpleNamespace(scheme=None)
+        self.layer.fused_qkv_a_proj_with_mqa = SimpleNamespace(scheme=self.proj.scheme)
+        self.model.modules.return_value = [skipped, self.layer]
+
+        self._prepare(mlapo=True)
+        self.assertIsNone(skipped.w_kc_qrep)
+        self.assertEqual(self.group.all_gather.call_count, 3)  # Q, scale, and KC
+        self.assertIsNotNone(self.layer.q_b_proj_qrep)
+        self.assertIsNotNone(self.layer.w_kc_qrep)
+
+    def test_unquantized_projection_storage(self):
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        for rank, name, dtype, mlapo, prolog in (
+            (0, "q_b_proj", torch.bfloat16, False, False),
+            (1, "q_proj", torch.float16, False, False),
+            (0, "q_b_proj", torch.bfloat16, True, False),
+            (1, "q_b_proj", torch.float16, True, False),
+            (1, "q_b_proj", torch.bfloat16, True, True),
+        ):
+            with self.subTest(rank=rank, name=name, mlapo=mlapo, prolog=prolog):
+                self.group.rank_in_group = rank
+                self.layer.has_q_b_proj = name == "q_b_proj"
+                self.hf_config.index_topk = 2048 if mlapo else None
+                self.layer.rotary_emb = object()
+                self.layer.quant_config = None
+                self.layer.fused_qkv_a_proj_with_mqa = torch.nn.Linear(
+                    4, 8, dtype=dtype
+                )
+                proj = torch.nn.Linear(4, 6, bias=False, dtype=dtype)
+                proj.quant_method = UnquantizedLinearMethod()
+                setattr(self.layer, name, proj)
+                local = proj.weight.detach()
+                self.layer.q_b_proj_qrep_weight = None
+                with patch(
+                    "sglang.srt.hardware_backend.npu.attention.mla_preprocess.is_npu_arch35",
+                    return_value=prolog,
+                ):
+                    self._prepare(mlapo=mlapo)
+                shards = self.layer.q_b_proj_qrep_weight.chunk(2)
+                torch.testing.assert_close(shards[rank], local)
+                torch.testing.assert_close(shards[1 - rank], local + 32)
+                expected = local if prolog else shards[rank]
+                self.assertEqual(proj.weight.data_ptr(), expected.data_ptr())
+
+    def test_unsupported_layers_skip_replication(self):
+        self._prepare(draft=True)
+        self._prepare(mlapo=True)
+        self.model.modules.assert_not_called()
+        for obj, field, value in (
+            (self.proj, "scheme", None),
+            (self.proj.scheme, "is_dynamic", False),
+        ):
+            with self.subTest(field=field), patch.object(obj, field, value):
+                self._prepare()
+                self.assertIsNone(self.layer.w_kc_qrep)
+        self.group.all_gather.assert_not_called()
 
 
 class TestNpuDcpLengths(CustomTestCase):
