@@ -318,17 +318,19 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             self.adder.can_run_list.append(req)
             return PrefillOutcome(admitted=True, scan_verdict=AddReqResult.NO_TOKEN)
 
-        # Stop at the handoff to batch construction.
-        class Admitted(Exception):
-            pass
-
         self.adder.add_one_req.side_effect = admit_last
         self.adder.batch_is_full_after_no_token.return_value = False
-        sched.invariant_checker = Mock()
-        sched.invariant_checker.check_admitted.side_effect = Admitted
-        with self.assertRaises(Admitted):
-            sched.get_new_batch_prefill(sched.running_batch)
-        sched.invariant_checker.check_admitted.assert_called_once_with([req])
+        with sched.tree_cache.prefill_scan(
+            self.adder.memory_budget, num_candidates=1
+        ) as scan:
+            sched._scan_waiting_queue(
+                self.adder,
+                sched.running_batch,
+                scan,
+                waiting_held_rows=0,
+                running_loras=None,
+            )
+        self.assertEqual(self.adder.can_run_list, [req])
         self.assertFalse(sched.prefill_admission_no_token)
         self.assertFalse(sched.running_batch.batch_is_full)
         self.assertEqual(slots, [11, 12])
