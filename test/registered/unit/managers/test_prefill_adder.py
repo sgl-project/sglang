@@ -46,7 +46,7 @@ from sglang.srt.mem_cache.prefill_budget import (
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.observability.req_time_stats import RequestStage
+from sglang.srt.observability.req_time_stats import RequestStage, SchedulerReqTimeStats
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
@@ -185,7 +185,7 @@ class TestPrefillAdder(CustomTestCase):
         req.sampling_params = SimpleNamespace(
             max_new_tokens=max_new_tokens, ignore_eos=False
         )
-        req.time_stats = SimpleNamespace(wait_queue_entry_time=wait_time)
+        req.time_stats = SchedulerReqTimeStats(wait_queue_entry_time=wait_time)
         req.arrival_processed_tokens = 0
         req.retracted_stain = False
         req.host_hit_length = 0
@@ -200,6 +200,7 @@ class TestPrefillAdder(CustomTestCase):
         req.finished.return_value = False
         req.needs_host_load_back.return_value = False
         req.beam_group = None
+        req.eviction_request = None
         req.last_node = MagicMock()
         return req
 
@@ -220,6 +221,76 @@ class TestPrefillAdder(CustomTestCase):
         defaults.update(kwargs)
         defaults["token_to_kv_pool_allocator"].page_size = defaults["page_size"]
         return PrefillAdder(**defaults)
+
+    def test_max_requests_trace_does_not_change_admission(self):
+        for tracing_enable in (False, True):
+            with self.subTest(tracing_enable=tracing_enable):
+                adder = self.create_adder(
+                    self.create_running_batch(), prefill_max_requests=1
+                )
+                chosen = object()
+                adder.can_run_list.append(chosen)
+                ctx = SimpleNamespace(
+                    tracing_enable=tracing_enable,
+                    trace_event=MagicMock(),
+                )
+                req = SimpleNamespace(time_stats=SchedulerReqTimeStats(trace_ctx=ctx))
+                for _ in range(2):
+                    self.assertEqual(
+                        adder.add_one_req(req, False, None), AddReqResult.OTHER
+                    )
+                self.assertEqual(adder.can_run_list, [chosen])
+                expected = int(tracing_enable)
+                self.assertEqual(ctx.trace_event.call_count, expected)
+                if expected:
+                    args = ctx.trace_event.call_args.args
+                    self.assertEqual(args[0], "try_schedule")
+                    self.assertEqual(args[1], 4)
+                    self.assertEqual(
+                        args[3],
+                        {
+                            "reason": "prefill_max_requests",
+                            "selected_requests": 1,
+                            "max_requests": 1,
+                        },
+                    )
+
+    def test_input_budget_trace_preserves_rejected_request(self):
+        adder = self.create_adder(self.create_running_batch(), rem_input_tokens=10)
+        adder.can_run_list.append(object())
+        req = self.create_mock_req("waiting", 0, 4)
+        req.full_untruncated_fill_ids = [1] * 12
+        ctx = SimpleNamespace(
+            tracing_enable=True,
+            trace_event=MagicMock(),
+        )
+        req.time_stats.trace_ctx = ctx
+        with patch.object(adder, "_check_prefill_budget", return_value=(True, None)):
+            for _ in range(2):
+                verdict = adder._select_prefill_admission(
+                    req,
+                    total_tokens=17,
+                    host_hit_length=0,
+                    window_host_hit_lengths={},
+                    truncation_align_size=None,
+                )
+                self.assertEqual(verdict, AddReqResult.OTHER)
+        self.assertEqual(adder.rem_input_tokens, 10)
+        self.assertIsNone(req.extend_end)
+        self.assertEqual(len(adder.can_run_list), 1)
+        ctx.trace_event.assert_called_once()
+        args = ctx.trace_event.call_args.args
+        self.assertEqual(args[0], "try_schedule")
+        self.assertEqual(args[1], 4)
+        self.assertEqual(
+            args[3],
+            {
+                "reason": "prefill_input_budget",
+                "input_tokens": 12,
+                "remaining_input_tokens": 10,
+                "selected_requests": 1,
+            },
+        )
 
     def create_shared_adder(self, *, num_mixed_decode_tokens=0, total_bytes=2048):
         self.mock_tree_cache.supports_mamba.return_value = False
@@ -1714,6 +1785,7 @@ class TestPrefillAdder(CustomTestCase):
             finished_reason=FINISH_LENGTH(length=0),
             finished_len=0,
             swa_branching_seqlen=None,
+            eviction_request=None,
         )
         turn.detach_kv = lambda: setattr(turn, "kv", ReqKvInfo())
         self.assertIsNotNone(storage.requests.alloc([turn]))
@@ -1735,7 +1807,11 @@ class TestPrefillAdder(CustomTestCase):
         # BUG REGRESSION. Matching the session's next turn, before admission,
         # must not mark the row in use, or the continuation and turn deadlock.
         next_turn = SimpleNamespace(
-            session=turn.session, kv=ReqKvInfo(), to_finish=None, shares_history=False
+            session=turn.session,
+            kv=ReqKvInfo(),
+            to_finish=None,
+            shares_history=False,
+            eviction_request=None,
         )
         self.assertIsNotNone(
             session.try_match_prefix(SimpleNamespace(req=next_turn, key=list(range(4))))
