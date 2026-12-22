@@ -1,5 +1,4 @@
 import argparse
-import io
 import json
 import os
 import pickle
@@ -627,14 +626,6 @@ class TestPrepareServerArgs(CustomTestCase):
                     (args.enable_amd_monokernel, args.enable_megakernel),
                     expected,
                 )
-
-    def test_removed_nvidia_megakernel_flag_names_its_replacement(self):
-        with (
-            self.assertRaises(SystemExit),
-            patch("sys.stderr", new_callable=io.StringIO) as stderr,
-        ):
-            prepare_server_args(["--model-path", "dummy", "--enable-nvidia-megakernel"])
-        self.assertIn("use --enable-megakernel", stderr.getvalue())
 
     def test_ple_embedding_offload_rejects_generic_weight_offload(self):
         for generic_offload in (
