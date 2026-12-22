@@ -457,6 +457,9 @@ def forward_dsa_prepare_npu(
         and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
     )
     partial, replicate = _dcp_q_mode(m, forward_batch)
+    # Set by the alt-stream NoPE overlap branch below; when True the
+    # indexer already ran inside it and must not run again.
+    _alt_overlap_did_indexer = False
     if mla_preprocess_used:
         (
             q_pe,
@@ -471,9 +474,6 @@ def forward_dsa_prepare_npu(
         ) = npu_mla_preprocess(
             m, hidden_states, positions, forward_batch, zero_allocator
         )
-    _alt_overlap_did_indexer = False
-    if mla_preprocess_used:
-        pass
     elif (
         is_npu_arch35()
         and m.alt_stream is not None
