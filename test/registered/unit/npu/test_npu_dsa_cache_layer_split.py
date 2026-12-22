@@ -1,7 +1,5 @@
 """Unit tests for the layer-sharded NPU MLA KV cache pool."""
 
-import sys
-import types
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace

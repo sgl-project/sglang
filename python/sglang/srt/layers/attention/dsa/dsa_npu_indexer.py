@@ -53,7 +53,6 @@ if is_npu():
     from sglang.srt.hardware_backend.npu.attention.dsa_index_k import (
         score_sharded_index_k,
     )
-
     from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
         _get_float4_e2m1fn_x2_dtype,
     )
