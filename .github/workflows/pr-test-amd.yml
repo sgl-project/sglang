@@ -175,12 +175,35 @@ jobs:
       jit_kernel: ${{ steps.filter.outputs.jit_kernel || steps.run-mode.outputs.run_all_tests }}
       multimodal_gen: ${{ steps.filter.outputs.multimodal_gen || steps.run-mode.outputs.run_all_tests }}
       vlm: ${{ steps.filter.outputs.vlm }}
+      disagg_runners: ${{ steps.disagg-runners.outputs.runners }}
       continue_on_error: ${{ steps.set-continue-on-error.outputs.continue_on_error }}
       # Keep rocm10 on the twice-daily cadence. The 04:00 UTC schedules run
       # rocm724 on Saturday and rocm720 on Sunday. Dispatch/call inputs select one version
       # or all three, while a pull_request falls through to the rocm10 default.
       rocm_versions: ${{ inputs.rocm_version == 'all' && '["rocm10","rocm724","rocm720"]' || inputs.rocm_version && format('["{0}"]', inputs.rocm_version) || github.event.schedule == '0 4 * * 6' && '["rocm724"]' || github.event.schedule == '0 4 * * 0' && '["rocm720"]' || '["rocm10"]' }}
     steps:
+      # The MI35x and MI325 fabric pools share the disaggregation job. A PR run
+      # takes one of them by run id; the daily rocm10 schedules run on both, so
+      # each pool has a main baseline. runner_arch is empty in those two events.
+      - name: Pick disaggregation runners
+        id: disagg-runners
+        env:
+          AMD_ARCH: ${{ inputs.runner_arch }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          mi35x='"linux-mi35x-gpu-8.fabric"'
+          mi325='"linux-mi325-gpu-8.fabric"'
+          runners=$mi35x
+          if [[ "$AMD_ARCH" == "mi325" ]]; then
+            runners=$mi325
+          elif [[ -z "$AMD_ARCH" && "$SCHEDULE" == "0 1,13 * * *" ]]; then
+            runners="$mi35x,$mi325"
+          elif [[ -z "$AMD_ARCH" && "$GITHUB_EVENT_NAME" == "pull_request" ]] && (( GITHUB_RUN_ID % 2 == 0 )); then
+            runners=$mi325
+          fi
+          echo "runners=[$runners]" >> $GITHUB_OUTPUT
+          echo "Disaggregation runners: $runners"
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -1290,7 +1313,7 @@ jobs:
       fail-fast: false
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
-        runner: [linux-mi35x-gpu-8.fabric]
+        runner: ${{ fromJson(needs.check-changes.outputs.disagg_runners) }}
 
     runs-on: ${{matrix.runner}}
 
@@ -1336,7 +1359,11 @@ jobs:
           echo "=== 5. Detect RDMA Devices for test environment ==="
           if [ -d "/sys/class/infiniband" ]; then
             # RDMA_DEVS=$(ls /sys/class/infiniband | paste -sd "," -)
+            # MI325 nodes have no rdma0, and their bnxt_re NICs do not open in the CI image.
             RDMA_DEVS=rdma0
+            if [ ! -e /sys/class/infiniband/rdma0 ]; then
+              RDMA_DEVS=$(ls /sys/class/infiniband | grep -m1 '^mlx5_' || echo rdma0)
+            fi
             echo "Detected RDMA Devices: $RDMA_DEVS"
             echo "SGLANG_TEST_RDMA_DEVICE=$RDMA_DEVS" >> $GITHUB_ENV
           else
@@ -1413,11 +1440,16 @@ jobs:
           # rocm10, segfault on rocm720). Register through ibv_reg_mr instead.
           # UCX >= 1.24 (NIXL backend) registers ROCm memory through dmabuf by default
           # and fails the same way; UCX_ROCM_COPY_DMABUF=no switches it to ibv_reg_mr.
+          # On mlx5 (MI325) ibv_reg_mr rejects GPU memory (EINVAL) and dmabuf works.
+          # Name the NIC there, or the tests pick the bnxt_re ones.
+          RDMA_ENV=(-e MOONCAKE_DISABLE_HIP_DMABUF=1 -e UCX_ROCM_COPY_DMABUF=no)
+          if [[ "$SGLANG_TEST_RDMA_DEVICE" == mlx5_* ]]; then
+            RDMA_ENV=(-e SGLANG_CI_RDMA_ALL_DEVICES="$SGLANG_TEST_RDMA_DEVICE")
+          fi
           bash scripts/ci/amd/amd_ci_exec.sh \
             -e SGLANG_TEST_RDMA_DEVICE="${{ env.SGLANG_TEST_RDMA_DEVICE }}" \
             -e MC_LOG_LEVEL=TRACE \
-            -e MOONCAKE_DISABLE_HIP_DMABUF=1 \
-            -e UCX_ROCM_COPY_DMABUF=no \
+            "${RDMA_ENV[@]}" \
             -e GLOG_logtostderr=1 \
             -w "/sglang-checkout/test" python3 run_suite.py --hw amd --suite base-b-disaggregation-test-large-8-gpu-amd-mi35x --timeout-per-file 1800 ${{ needs.check-changes.outputs.continue_on_error == 'true' && '--continue-on-error' || '' }}
 
