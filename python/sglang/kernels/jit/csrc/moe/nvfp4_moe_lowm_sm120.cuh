@@ -337,11 +337,15 @@ __global__ void __launch_bounds__(kThreads) down_kernel(
   bool const active = unit < r.slots * kDownNTiles;
   int const n_tile = unit % kDownNTiles;
   int const slot = active ? unit / kDownNTiles : 0;
-  int const expert = r.expert[slot];
-  int const count = r.count[slot];
-  const uint32_t* w = weight + expert * kDownExpertWords + n_tile * kTileWords;
-  const uint8_t* s = scales + static_cast<int64_t>(expert) * kDownKTiles * kHidden + n_tile * kTileN;
+  int expert = 0;
+  int count = 0;
+  const uint32_t* w = nullptr;
+  const uint8_t* s = nullptr;
   if (active) {
+    expert = r.expert[slot];
+    count = r.count[slot];
+    w = weight + expert * kDownExpertWords + n_tile * kTileWords;
+    s = scales + static_cast<int64_t>(expert) * kDownKTiles * kHidden + n_tile * kTileN;
     for (int kt = lane >> 2; kt < kDownKTiles; kt += 8) {
       prefetch_l2(w + static_cast<int64_t>(kt) * kDownNTiles * kTileWords + (lane & 3) * 32);
       if ((lane & 3) == 0) prefetch_l2(s + kt * kHidden);
