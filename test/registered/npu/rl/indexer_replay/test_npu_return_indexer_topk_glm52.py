@@ -19,7 +19,7 @@ from sglang.test.test_utils import (
 )
 
 register_npu_ci(est_time=400, suite="nightly-test-2-npu-a3", nightly=True)
-register_npu_ci(est_time=400, suite="extra-b-test-2-npu-a3")
+register_npu_ci(est_time=400, suite="extra-b-test-2-npu-a3", nightly=True)
 
 
 NUM_INDEXER_LAYERS = 6
