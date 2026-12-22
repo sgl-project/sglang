@@ -13,7 +13,6 @@ __all__ = [
     "stage_local_draft_weight_mapper",
     "needs_fp8_byte_gather",
     "engram_signed_root",
-    "gather_engram_cp_indices",
     "supports_engram_host_uva",
     "make_engram_offload_backend",
 ]
@@ -36,27 +35,6 @@ def stage_local_draft_weight_mapper():
 def needs_fp8_byte_gather() -> bool:
     # Ascend 950 implements neither FP8 indexing nor the E8M0 cast.
     return is_npu_arch35()
-
-
-def gather_engram_cp_indices(
-    indices: torch.Tensor, tp_group
-) -> tuple[torch.Tensor, slice]:
-    """Gather eager prefill IDs in TP order and locate this rank's unpadded rows."""
-    # CP shards and idle DP peers can have different row counts. HCCL needs
-    # equal-sized inputs, so exchange sizes before the device collective.
-    local_rows = indices.shape[0]
-    sizes = [0] * tp_group.world_size
-    torch.distributed.all_gather_object(sizes, local_rows, group=tp_group.cpu_group)
-    rows = max(sizes)
-    if rows == 0:
-        return indices, slice(0, 0)
-
-    padded = indices.new_zeros((rows, *indices.shape[1:]))
-    padded[:local_rows].copy_(indices)
-    ids = indices.new_empty((tp_group.world_size * rows, *indices.shape[1:]))
-    tp_group.all_gather_into_tensor(ids, padded)
-    start = rows * tp_group.rank_in_group
-    return ids, slice(start, start + local_rows)
 
 
 def supports_engram_host_uva() -> bool:

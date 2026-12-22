@@ -1803,33 +1803,10 @@ class EngramEmbedding(nn.Module):
                 mxfp4=self.mxfp4,
             )
             return out
-        parallel = get_parallel()
-        if (
-            forward_batch is not None
-            and parallel.attn_cp_size > 1
-            and parallel.attn_dp_size > 1
-            and (model_ops := _get_model_ops()) is not None
-        ):
-            # All TP shards must look up the same IDs, including idle DP peers.
-            # Only eager prefill can exchange the physical row counts on the host.
-            if forward_batch.is_extend_in_batch:
-                ids, local = model_ops.gather_engram_cp_indices(
-                    indices, parallel.tp_group
-                )
-                return self._lookup(ids)[local].contiguous()
-            # The fixed-size DP buffer handles both replicated and sharded rows.
-            cp_shard_counts = None
-            if cp_all_tokens:
-                metadata = forward_batch.attn_cp_metadata
-                cp_shard_counts = (
-                    metadata.per_rank_logical_token or metadata.per_rank_actual_token
-                )
-            return self._dp_global_buffer_lookup(
-                indices, forward_batch, cp_shard_counts=cp_shard_counts
-            )
         if cp_all_tokens and self.tp_size > 1:
             # Prefill CP: gather the hash ids over the CP group first so every
             # TP rank looks up the same indices, then keep this rank's slice.
+            parallel = get_parallel()
             local_rows = indices.shape[0]
             all_indices = indices.new_empty(
                 (parallel.attn_cp_size * local_rows, *indices.shape[1:])
@@ -1837,7 +1814,7 @@ class EngramEmbedding(nn.Module):
             attn_cp_all_gather_into_tensor(all_indices, indices.contiguous())
             start = parallel.attn_cp_rank * local_rows
             return self._lookup(all_indices)[start : start + local_rows]
-        if self.tp_size > 1 and parallel.attn_dp_size > 1:
+        if self.tp_size > 1 and get_parallel().attn_dp_size > 1:
             return self._dp_sharded_lookup(indices, forward_batch)
         return self._lookup(indices)
 
@@ -2039,11 +2016,7 @@ class EngramEmbedding(nn.Module):
         return list(sizes)
 
     def _dp_global_buffer_lookup(
-        self,
-        indices: torch.Tensor,
-        forward_batch: ForwardBatch,
-        *,
-        cp_shard_counts=None,
+        self, indices: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
         """Look up every DP rank's indices in the global DP buffer and reduce them."""
         rows = get_global_dp_buffer_len()
@@ -2051,9 +2024,7 @@ class EngramEmbedding(nn.Module):
             (rows, *indices.shape[1:]), dtype=indices.dtype, device=indices.device
         )
         # The MAX_LEN gather may zero its local input in place, hence the clone.
-        dp_gather_replicate(
-            ids_global, indices.clone(), forward_batch, cp_shard_counts=cp_shard_counts
-        )
+        dp_gather_replicate(ids_global, indices.clone(), forward_batch)
         if rows == 0:
             return self.new_rows(indices)
         values = self._owned_rows(ids_global).view(rows, -1)
@@ -2076,12 +2047,7 @@ class EngramEmbedding(nn.Module):
             else:
                 dp_reduce_scatter_tensor(local, values)
         else:
-            dp_scatter(
-                local,
-                self._reduce_owned_rows(values),
-                forward_batch,
-                cp_shard_counts=cp_shard_counts,
-            )
+            dp_scatter(local, self._reduce_owned_rows(values), forward_batch)
         return local.view(*indices.shape, self.dim)
 
 
