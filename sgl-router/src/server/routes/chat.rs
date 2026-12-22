@@ -455,7 +455,7 @@ impl<'a> ModelRouting<'a> {
         headers: &HeaderMap,
         excluded: &[WorkerId],
     ) -> Result<SelectedWorkers, ApiError> {
-        match self {
+        let mut selected = match self {
             Self::Legacy(policy) => {
                 // Find healthy workers: the prefill pool in PD mode, otherwise the plain pool.
                 let resolver = PdPoolResolver::new(Arc::clone(&ctx.registry)).excluding(excluded);
@@ -470,12 +470,92 @@ impl<'a> ModelRouting<'a> {
                     &candidates,
                     &resolver,
                 )
-                .await
+                .await?
             }
             Self::Reorg(resolver) => {
-                reorg::select_workers(ctx, resolver, request, headers, excluded).await
+                reorg::select_workers(ctx, resolver, request, headers, excluded).await?
+            }
+        };
+        if request.media.images > 0 {
+            resolve_compatible_pd_workers(ctx, request, &mut selected, excluded);
+        }
+        Ok(selected)
+    }
+}
+
+/// Re-select a healthy, admitted, compatible PD pair (respecting circuit
+/// breakers, `bootstrap_port`, `version_group`, and `excluded`) for both HTTP
+/// and gRPC routes when the chosen prefill and decode workers report
+/// conflicting `mm_processor_fingerprint`s on an image request.
+fn resolve_compatible_pd_workers(
+    ctx: &AppContext,
+    request: &PreparedRequest,
+    workers: &mut SelectedWorkers,
+    excluded: &[WorkerId],
+) {
+    let Some(chosen_decode) = workers.decode.as_ref() else {
+        return;
+    };
+    if !decode_image_sizes::pd_mm_fingerprints_conflict(&workers.prefill, chosen_decode) {
+        return;
+    }
+    let resolver = PdPoolResolver::new(Arc::clone(&ctx.registry)).excluding(excluded);
+    // 1. Keep prefill, find a healthy compatible decode peer in the same version group.
+    if let Ok(peers) = resolver.decode_peers(&request.model, &workers.prefill) {
+        if let Some(compat_decode) = peers
+            .into_iter()
+            .filter(|d| !decode_image_sizes::pd_mm_fingerprints_conflict(&workers.prefill, d))
+            .min_by_key(|d| d.router_inflight_load())
+        {
+            workers.decode = Some(compat_decode);
+            return;
+        }
+    }
+    // 2. Keep decode, find a healthy compatible prefill in the same version group.
+    let Ok(prefills) = resolver.prefill_candidates(&request.model) else {
+        return;
+    };
+    if let Some(compat_prefill) = prefills
+        .iter()
+        .filter(|p| {
+            p.mode() == WorkerMode::Prefill
+                && p.bootstrap_port().is_some()
+                && p.version_group() == chosen_decode.version_group()
+                && !decode_image_sizes::pd_mm_fingerprints_conflict(p, chosen_decode)
+        })
+        .min_by_key(|p| p.router_inflight_load())
+    {
+        workers.prefill = Arc::clone(compat_prefill);
+        return;
+    }
+    // 3. 2P2D fallback: pick the least-loaded compatible (prefill, decode) pair
+    //    across all healthy admitted prefills and their version-matched decode peers.
+    let mut best_pair: Option<(usize, Arc<Worker>, Arc<Worker>)> = None;
+    for p in &prefills {
+        if p.mode() != WorkerMode::Prefill || p.bootstrap_port().is_none() {
+            continue;
+        }
+        let Ok(peers) = resolver.decode_peers(&request.model, p) else {
+            continue;
+        };
+        for d in peers {
+            if decode_image_sizes::pd_mm_fingerprints_conflict(p, &d) {
+                continue;
+            }
+            let load = p
+                .router_inflight_load()
+                .saturating_add(d.router_inflight_load());
+            if best_pair
+                .as_ref()
+                .is_none_or(|(best_load, _, _)| load < *best_load)
+            {
+                best_pair = Some((load, Arc::clone(p), d));
             }
         }
+    }
+    if let Some((_, p, d)) = best_pair {
+        workers.prefill = p;
+        workers.decode = Some(d);
     }
 }
 
