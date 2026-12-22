@@ -352,6 +352,23 @@ class TestDecisionCheckpointConfig(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "protocol-v4 declaration"):
                 load_decision_config(checkpoint, None)
 
+    def test_v2_checkpoint_rejects_empty_code_and_boolean_temperature(self):
+        """Reject an unusable answer label or a JSON boolean acting as a number."""
+        for override, message in (
+            ({"codes": [""] + self._answer_codes()[1:]}, "uppercase answer codes"),
+            ({"temperature": True}, "temperature must be positive"),
+        ):
+            with self.subTest(field=next(iter(override))), TemporaryDirectory() as path:
+                self._checkpoint(
+                    path,
+                    format_version=2,
+                    attention_mode="noncausal_full_attention",
+                    **override,
+                )
+                self._joint_config(path)
+                with self.assertRaisesRegex(ValueError, message):
+                    load_decision_config(path, None)
+
     def test_v2_checkpoint_requires_exactly_255_codes(self):
         with TemporaryDirectory() as checkpoint:
             self._checkpoint(

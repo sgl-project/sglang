@@ -146,6 +146,7 @@ class TestEmbeddingTruncationManager(unittest.IsolatedAsyncioTestCase):
         self.manager.is_generation = False
         self.manager.is_single_token_read = False
         self.manager.model_config = SimpleNamespace(
+            decision_config=None,
             joint_head_config=None,
             pointer_head=None,
             hf_config=SimpleNamespace(architectures=[]),

@@ -499,7 +499,7 @@ def load_decision_config(model_path: str, revision: Optional[str]) -> Optional[d
         )
     temperature = config.get("temperature")
     if (
-        not isinstance(temperature, (int, float))
+        type(temperature) not in (int, float)
         or not math.isfinite(temperature)
         or temperature <= 0
     ):
@@ -514,7 +514,10 @@ def load_decision_config(model_path: str, revision: Optional[str]) -> Optional[d
             len(codes) != 255
             or len(set(codes)) != 255
             or len(set(token_ids)) != 255
-            or any(not set(code) <= set(string.ascii_uppercase) for code in codes)
+            or any(
+                not code or not set(code) <= set(string.ascii_uppercase)
+                for code in codes
+            )
         ):
             raise ValueError(
                 "decision_config.json format_version 2 requires 255 unique "
