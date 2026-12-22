@@ -548,7 +548,9 @@ def hot_reload_forward(
         # candidate layer forward again.
         raise ValueError("eager_fallback=True cannot cover a prefill layer candidate")
     if prefill_graphs and candidate_buckets is not None:
-        raise ValueError("candidate_buckets cannot be combined with prefill_graphs=True")
+        raise ValueError(
+            "candidate_buckets cannot be combined with prefill_graphs=True"
+        )
     if isinstance(candidate_buckets, str):
         candidate_buckets = json.loads(candidate_buckets)
     runner = scheduler.tp_worker.model_runner
@@ -637,8 +639,23 @@ def hot_reload_forward(
         decode_bs=swap_decode_bs,
     )
     if grid is not None:
-        _all_ranks(scheduler, lambda: grid.check(scheduler, runner, reduced=True))
         slot.candidate_grid = grid
+        try:
+            _all_ranks(scheduler, lambda: grid.check(scheduler, runner, reduced=True))
+        except Exception:
+            slot.candidate_grid = None
+            _swap(
+                scheduler,
+                runner,
+                slot,
+                slot.original,
+                ORIGINAL,
+                layer_forward=slot.original_layer_forward,
+                prefill_graphs=slot.active_prefill_graphs,
+                decode_bs=None,
+                rollback=False,
+            )
+            raise
     calls = _every_rank(scheduler, dict(slot.calls))
     return _report(
         scheduler,

@@ -497,6 +497,62 @@ def shapes_rank_main(rank, root):
         dist.destroy_process_group()
 
 
+def candidate_buckets_rank_main(rank, root):
+    """candidate_buckets recaptures only the candidate at a strict subset,
+    restores the original at the full launch grid, and rolls back to the full
+    grid if the post-swap binding check fails."""
+    root = Path(root)
+    join(rank, root)
+    case = unittest.TestCase()
+    x = torch.tensor([[2.0]])
+
+    class _StubGrid:
+        def __init__(self, scheduler, runner, requested):
+            self.full_buckets = tuple(GRAPH_CONFIG.decode.bs)
+            self.buckets = tuple(requested)
+            self.fail_reduced = False
+
+        def check(self, scheduler, runner, *, reduced: bool) -> None:
+            expected = list(self.buckets if reduced else self.full_buckets)
+            if reduced and self.fail_reduced:
+                raise RuntimeError("reduced grid check failed")
+            if runner.decode_cuda_graph_capture_bs != expected:
+                raise RuntimeError(
+                    f"expected {expected}, got {runner.decode_cuda_graph_capture_bs}"
+                )
+
+    try:
+        with contextlib.ExitStack() as stack:
+            enter_patches(stack)
+            load = _loader(root, rank)
+            runner, scheduler = engine()
+
+            with patch.object(fhr, "CandidateGrid", _StubGrid):
+                out = load(scheduler, "plain", candidate_buckets=[2, 8])
+                assert out["decode_bs"] == [2, 8], out
+                assert runner.replay(x).item() == 7
+                back = json.loads(fhr.restore_forward(scheduler))
+                assert back["decode_bs"] == [1, 2, 4, 8], back
+                assert runner.replay(x).item() == 6
+
+                # A failed post-swap check must restore original at the full grid.
+                def _make_failing_grid(sched, run, requested):
+                    grid = _StubGrid(sched, run, requested)
+                    grid.fail_reduced = True
+                    return grid
+
+                with patch.object(fhr, "CandidateGrid", side_effect=_make_failing_grid):
+                    with case.assertRaisesRegex(
+                        RuntimeError, "reduced grid check failed"
+                    ):
+                        load(scheduler, "plain", candidate_buckets=[2, 8])
+                assert runner.replay(x).item() == 6
+                assert runner.decode_cuda_graph_capture_bs == [1, 2, 4, 8]
+                assert runner.forward_hot_reload_slot.candidate_grid is None
+    finally:
+        dist.destroy_process_group()
+
+
 def prefill_rank_main(rank, root):
     """Swaps, rollbacks and restores that bind the prefill layer forward too:
     the outer forward maps x to 3x (candidate 3x + 1), the layer to 5x (+ 10)."""
@@ -608,6 +664,9 @@ class TestForwardHotReload(unittest.TestCase):
 
     def test_recapture_shapes_hold_for_every_later_swap(self):
         self._on_two_ranks(shapes_rank_main)
+
+    def test_candidate_buckets_swaps_restores_and_rolls_back_on_check_failure(self):
+        self._on_two_ranks(candidate_buckets_rank_main)
 
     def test_prefill_layer_forward_swaps_with_the_outer_one(self):
         self._on_two_ranks(prefill_rank_main)
