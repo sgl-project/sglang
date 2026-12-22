@@ -2242,7 +2242,9 @@ def cutedsl_moe_max_num_tokens() -> int:
 
     Every input is a published leaf (``spec``, ``schedule``, ``exec.graph``), so
     this follows a post-publish override. Max over the prefill bound, the
-    piecewise-prefill capture, and the decode/verify bound.
+    piecewise-prefill capture, and the decode/verify bound. The prefill bound
+    covers the buffer ceiling too: ``max_prefill_tokens`` is an admission budget
+    that a single chunk of up to ``chunked_prefill_size`` may exceed.
     """
     from sglang.srt.model_executor.cuda_graph_config import Backend
 
@@ -2250,7 +2252,9 @@ def cutedsl_moe_max_num_tokens() -> int:
     num_tokens_per_req = (
         (spec.speculative_num_draft_tokens or 1) if spec.speculative_algorithm else 1
     )
-    prefill_tokens = get_schedule().max_prefill_tokens
+    prefill_tokens = max(
+        get_schedule().max_prefill_tokens or 0, max_prefill_buffer_tokens()
+    )
     cg_config = get_exec().graph.cuda_graph_config
     if cg_config is not None and cg_config.prefill.backend == Backend.TC_PIECEWISE:
         prefill_tokens = max(prefill_tokens, cg_config.prefill.max_bs or 0)

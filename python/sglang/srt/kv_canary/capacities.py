@@ -104,7 +104,11 @@ class CanaryLaunchCapacities:
             if chunked_prefill_size is not None and chunked_prefill_size >= 0
             else math.inf
         )
-        max_extend_tokens_per_forward = min(max_prefill_tokens, chunked_limit)
+        # The chunk caps a forward's new tokens, and one request may take a whole
+        # chunk even when --max-prefill-tokens is set below it.
+        max_extend_tokens_per_forward = (
+            chunked_limit if chunked_limit != math.inf else max_prefill_tokens
+        )
 
         write_entry_capacity = max(
             max_bs * num_tokens_per_req, max_extend_tokens_per_forward

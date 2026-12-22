@@ -216,6 +216,66 @@ class TestPrefillAdder(CustomTestCase):
         defaults["token_to_kv_pool_allocator"].page_size = defaults["page_size"]
         return PrefillAdder(**defaults)
 
+    def test_max_prefill_tokens_is_an_admission_budget(self):
+        """--max-prefill-tokens 1024 with --chunked-prefill-size 4096 admits a full
+        4096-token chunk, then defers the next request: the budget gates admission,
+        it does not cap one chunk."""
+        self.mock_token_allocator = self.create_token_allocator(
+            full_available_size=100_000, available_size=100_000
+        )
+        adder = self.create_adder(
+            self.create_running_batch(), rem_input_tokens=1024, rem_chunk_tokens=4096
+        )
+        long_req = self.create_mock_req("long", priority=0, max_new_tokens=1)
+        long_req.origin_input_ids = long_req.full_untruncated_fill_ids = list(
+            range(6000)
+        )
+        adder.add_one_req(long_req, has_chunked_req=False, truncation_align_size=None)
+        self.assertEqual(adder.can_run_list, [long_req])
+        self.assertIs(adder.new_chunked_req, long_req)
+        self.assertEqual(long_req.extend_len, 4096)
+        self.assertIsNot(adder.budget_state(), AddReqResult.CONTINUE)
+
+        short = self.create_mock_req("short", priority=0, max_new_tokens=1)
+        short.origin_input_ids = short.full_untruncated_fill_ids = list(range(16))
+        adder.add_one_req(short, has_chunked_req=True, truncation_align_size=None)
+        self.assertEqual(adder.can_run_list, [long_req])
+
+    def test_mixed_rows_reserved_only_for_a_mixable_running_batch(self):
+        """With --enable-mixed-chunk and an input budget of 1, a running batch the
+        mixed step cannot take (logprobs, beam rows) reserves no decode row, so a
+        waiting prompt still gets a standalone prefill; a mixable batch keeps it."""
+        from sglang.srt.managers.scheduler import _running_batch_mixable
+
+        self.mock_token_allocator = self.create_token_allocator(
+            full_available_size=100_000, available_size=100_000
+        )
+        for case, logprob, beam, expected in (
+            ("mixable", False, None, AddReqResult.OTHER),
+            ("logprob", True, None, AddReqResult.CONTINUE),
+            (
+                "beam",
+                False,
+                SimpleNamespace(decode_slot_budget=lambda: None),
+                AddReqResult.CONTINUE,
+            ),
+        ):
+            with self.subTest(case=case):
+                decoding = self.create_mock_req(
+                    "decoding", priority=0, max_new_tokens=8, output_len=1
+                )
+                decoding.beam_group = beam
+                running = self.create_running_batch([decoding])
+                running.return_logprob = logprob
+                mixed = 1 if _running_batch_mixable(running) else 0
+                adder = self.create_adder(
+                    running,
+                    rem_input_tokens=1,
+                    rem_chunk_tokens=4096,
+                    num_mixed_decode_tokens=mixed,
+                )
+                self.assertIs(adder.budget_state(), expected)
+
     def test_max_requests_trace_does_not_change_admission(self):
         for tracing_enable in (False, True):
             with self.subTest(tracing_enable=tracing_enable):

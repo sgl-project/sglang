@@ -62,6 +62,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
     get_spec,
+    max_prefill_buffer_tokens,
 )
 from sglang.srt.utils import empty_context, get_free_cpu_memory, log_info_on_rank0
 from sglang.srt.utils.patch_torch import monkey_patch_torch_compile
@@ -1079,6 +1080,17 @@ def register_fake_ops(tp_size: int):
     _CPU_COMPILE_FAKE_OPS_REGISTERED = True
 
 
+def _dynamic_prefill_token_bound(capture_num_tokens) -> int:
+    """Largest token count the dynamic prefill graph serves. max_prefill_tokens is
+    an admission budget; one chunk may exceed it up to the prefill buffer ceiling."""
+    return max(
+        int(get_schedule().max_prefill_tokens or 0),
+        max_prefill_buffer_tokens(),
+        capture_num_tokens[-1] if capture_num_tokens else 0,
+        1,
+    )
+
+
 class CPUGraphRunner:
     """CPU torch.compile runner for decode and prefill buckets.
 
@@ -1313,11 +1325,8 @@ class CPUGraphRunner:
         self.prefill_dynamic_graph: Optional[Callable] = None
         self.prefill_dynamic_graph_bs1: Optional[Callable] = None
         self.prefill_dynamic_batch_template: Optional[ForwardBatch] = None
-        configured_prefill_max_tokens = get_schedule().max_prefill_tokens
-        self.dynamic_prefill_max_tokens = max(
-            int(configured_prefill_max_tokens or 0),
-            self.capture_num_tokens[-1] if self.capture_num_tokens else 0,
-            1,
+        self.dynamic_prefill_max_tokens = _dynamic_prefill_token_bound(
+            self.capture_num_tokens
         )
         if self.capture_num_tokens:
             self.prefill_max_num_tokens = self.capture_num_tokens[-1]

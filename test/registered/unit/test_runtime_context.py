@@ -1623,6 +1623,32 @@ class TestDerivedPredicatesAgreeAcrossTiers(_IsolatedServerArgs):
             get_context().set_server_args(args)
             self.assertEqual(max_prefill_buffer_tokens(), 4096)
 
+    def test_cutedsl_moe_tokens_cover_a_chunk_above_the_admission_budget(self):
+        """An explicit --max-prefill-tokens below --chunked-prefill-size still
+        admits a full chunk, so the MoE buffer bound (MegaMoE with no env
+        override, no piecewise capture) covers the chunk, not just the budget."""
+        from sglang.srt.runtime_context import (
+            cutedsl_moe_max_num_tokens,
+            max_prefill_buffer_tokens,
+        )
+
+        for chunked, max_prefill, expected in (
+            (4096, 1024, None),
+            (1024, 4096, 4096),
+            (-1, 2048, 2048),
+        ):
+            with self.subTest(chunked=chunked, max_prefill=max_prefill):
+                get_context().set_server_args(
+                    _FakeResolvedArgs(
+                        chunked_prefill_size=chunked, max_prefill_tokens=max_prefill
+                    )
+                )
+                tokens = cutedsl_moe_max_num_tokens()
+                self.assertGreaterEqual(tokens, max(chunked, max_prefill))
+                self.assertGreaterEqual(tokens, max_prefill_buffer_tokens())
+                if expected is not None:
+                    self.assertEqual(tokens, expected)
+
     def test_activation_reserve_matches_the_member(self):
         from types import SimpleNamespace
 

@@ -41,6 +41,7 @@ from sglang.srt.model_executor.forward_context import (
     get_forward_context,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.runtime_context import get_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import get_cpu_ids_by_node, kill_process_tree
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -800,6 +801,26 @@ class TestCPUGraph(CustomTestCase):
             forward_batch.extend_start_loc,
             max_value=4,
         )
+
+    def test_dynamic_prefill_serves_a_chunk_above_the_admission_budget(self):
+        """--max-prefill-tokens 1024 with --chunked-prefill-size 4096 still admits
+        a 4096-token chunk; the dynamic fallback above the last static bucket
+        takes it at bs 1 and bs 2 instead of dropping to eager."""
+        with get_context().override_server_args(
+            chunked_prefill_size=4096, max_prefill_tokens=1024
+        ):
+            bound = cpu_graph_runner_module._dynamic_prefill_token_bound(
+                [128, 256, 390]
+            )
+        self.assertGreaterEqual(bound, 4096)
+        runner = _make_cpu_graph_runner()
+        runner.dynamic_prefill_max_tokens = bound
+        runner.prefill_dynamic_graph = object()
+        runner.prefill_dynamic_graph_bs1 = object()
+        for bs in (1, 2):
+            with self.subTest(bs=bs):
+                batch = _make_cpu_prefill_forward_batch(num_tokens=4096, batch_size=bs)
+                self.assertTrue(runner._can_run_prefill_graph(batch))
 
     def test_dynamic_decode_axes_use_request_pool_bound(self):
         runner = CPUGraphRunner.__new__(CPUGraphRunner)
