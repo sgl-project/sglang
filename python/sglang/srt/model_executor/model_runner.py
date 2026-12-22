@@ -59,7 +59,7 @@ from sglang.srt.elastic_ep.elastic_ep import (
     clear_recover_cohort,
     cohort_vote_via_store,
     detect_rank_change,
-    get_healthy_expert_location_src_rank,
+    gather_recovered_expert_mapping,
     get_scale_cohort,
     join_faulted_rank_process_groups,
     join_process_groups,
@@ -1376,21 +1376,20 @@ class ModelRunner:
 
     def post_capture_elastic_ep_recover(self):
         join_faulted_rank_process_groups()
+        self._restore_recovered_expert_location()
 
-        global_ep_rank = get_parallel().tp_rank + get_parallel().ep_join_rank_offset
-        broadcast_global_expert_location_metadata(
-            model_config=self.model_config,
-            moe_ep_rank=global_ep_rank,
-            src_rank=get_healthy_expert_location_src_rank(
-                invoked_in_elastic_ep_rejoin_path=True
-            ),
-        )
-        set_global_expert_distribution_recorder(
-            ExpertDistributionRecorder.init_new(
-                get_global_expert_location_metadata(),
-                rank=global_ep_rank,
+    def _restore_recovered_expert_location(self) -> None:
+        metadata = get_global_expert_location_metadata()
+        rank = self._elastic_global_rank()
+        merged = gather_recovered_expert_mapping(metadata, rank)
+        metadata.adopt_scaled_in_place(
+            ExpertLocationMetadata.init_by_mapping(
+                self.model_config, merged, moe_ep_rank=rank
             )
         )
+        # Reuse the gatherers whose GPU counters the captured graph writes.
+        self._reinit_expert_distribution_recorder(keep_gatherers=True)
+        self._rearm_eplb_after_elastic_scale()
 
         ElasticEPStateManager.instance().reset()
 
@@ -3109,17 +3108,9 @@ class ModelRunner:
 
     def _finalize_recovered_ep_ranks(self, ranks_to_recover: list[int]) -> None:
         self.forward_pass_id = 0
-        if self.eplb_manager is not None:
-            self.eplb_manager.reset_generator()
-        # Collective, not _lowest_survivor: the rejoining rank elects over WORLD too.
-        src_rank = get_healthy_expert_location_src_rank(
-            invoked_in_elastic_ep_rejoin_path=False
-        )
-        self._broadcast_expert_location(src_rank)
-        self._reinit_expert_distribution_recorder()
-        ElasticEPStateManager.instance().reset()
+        self._restore_recovered_expert_location()
         reset_barriers_after_failure()
-        if self._elastic_global_rank() == src_rank:
+        if self._elastic_global_rank() == _lowest_survivor(set(ranks_to_recover)):
             update = make_ft_recovery_update(ranks_to_recover)
             if update is not None:
                 self._pending_elastic_scale_update = update

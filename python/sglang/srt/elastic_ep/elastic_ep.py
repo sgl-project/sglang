@@ -22,6 +22,7 @@ from sglang.srt.utils import is_cpu, is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.eplb.eplb_manager import EPLBManager
+    from sglang.srt.eplb.expert_location import ExpertLocationMetadata
 
 logger = logging.getLogger(__name__)
 
@@ -1416,24 +1417,14 @@ def join_faulted_rank_process_groups() -> None:
     _refresh_ep_members()
 
 
-def get_healthy_expert_location_src_rank(
-    *, invoked_in_elastic_ep_rejoin_path: bool
-) -> int:
-    world_group = get_parallel().world_group
-    # NOTE: do not key off the launch-time `ep_join_mode` here.
-    # A rank that was started as a rejoin rank may later act as a healthy
-    # rank in a subsequent recovery cycle.
-    local_rejoin_flag = bool(invoked_in_elastic_ep_rejoin_path)
-    gathered_rejoin_flags = world_group.all_gather_object(local_rejoin_flag)
-
-    for rank_in_group, is_rejoin_rank in enumerate(gathered_rejoin_flags):
-        if not is_rejoin_rank:
-            return world_group.ranks[rank_in_group]
-
-    raise RuntimeError(
-        "No healthy rank found for broadcasting expert location metadata. "
-        "All ranks are marked as elastic_ep_rejoin."
-    )
+def gather_recovered_expert_mapping(
+    metadata: ExpertLocationMetadata, rank: int
+) -> torch.Tensor:
+    # A survivor's map has placeholders for failed ranks. Each rank owns
+    # the only reliable mapping for the weights in its local slots.
+    mapping = metadata.physical_to_logical_map_cpu
+    local = mapping.chunk(metadata.ep_size, dim=1)[rank].contiguous()
+    return torch.cat(get_parallel().world_group.all_gather_object(local), dim=1)
 
 
 def maybe_rebalance_after_rank_fault(*, eplb_manager: EPLBManager) -> bool:
