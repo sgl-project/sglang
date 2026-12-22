@@ -40,6 +40,7 @@ from sglang.srt.arg_groups.model_override_base import (
     _invoke_provider,
     _register_for,
     attention_backends_of,
+    decode_state_free_radix_of,
     ep_offset_joiner_of,
     flashinfer_fa2_serves_head_dims,
     get_default_attn_backend,
@@ -1975,15 +1976,24 @@ def _intel_xpu_pages_by_default(view: Any) -> bool:
     )
 
 
+def _intel_xpu_mamba_no_buffer(view: Any) -> bool:
+    # State-free decode caches only KV, so no_buffer's page limit does not apply.
+    if view.page_size is not None or decode_state_free_radix_of(view):
+        return False
+    # Mamba resolves after this snap, so predict its pick from the unsnapped view.
+    resolved = _mamba_radix_cache_resolution(view)
+    uses = view.uses_mamba_radix_cache or resolved.get("uses_mamba_radix_cache", False)
+    strategy = resolved.get(
+        "mamba_radix_cache_strategy", view.mamba_radix_cache_strategy
+    )
+    return uses and strategy == "no_buffer"
+
+
 @register_post_process
 def _intel_xpu_page_constraint(view: Any) -> dict:
     prefill_backend, decode_backend = attention_backends_of(view)
     if "intel_xpu" in (prefill_backend, decode_backend):
-        mamba_no_buffer = (
-            view.page_size is None
-            and view.uses_mamba_radix_cache
-            and view.mamba_radix_cache_strategy == "no_buffer"
-        )
+        mamba_no_buffer = _intel_xpu_mamba_no_buffer(view)
         if use_mla_backend(view):
             # sgl_kernel's mla_decode accepts only these; it has no page_size 1 path.
             supported_page_sizes = [16, 32, 64, 128]
