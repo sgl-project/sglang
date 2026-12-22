@@ -3,6 +3,7 @@
 
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import UUID
 
 import pytest
 
@@ -18,7 +19,7 @@ def _topology(monkeypatch, near, far="SYS"):
     for i, j, kind in near:
         paths[i][j] = paths[j][i] = kind
     peers = [[i != j for j in range(4)] for i in range(4)]
-    monkeypatch.setattr(placement, "query_gpu_topology", lambda n: (paths, peers))
+    monkeypatch.setattr(placement, "query_gpu_topology", lambda _: (paths, peers))
     return peers
 
 
@@ -148,11 +149,22 @@ def test_hybrid_sp_uses_ulysses_pairs_and_ring_neighbors():
     }
 
 
-def test_restricted_cpu_set_does_not_hide_cross_numa_paths(monkeypatch):
+def test_topology_preserves_group_order_with_restricted_cpu_set(monkeypatch):
+    from cuda.bindings import driver
+
+    monkeypatch.setattr(cuda, "nvml_available", True)
+    ok = driver.CUresult.CUDA_SUCCESS
+    monkeypatch.setattr(driver, "cuInit", lambda flags: (ok,))
+    monkeypatch.setattr(driver, "cuDeviceGet", lambda i: (ok, i))
+    monkeypatch.setattr(driver, "cuDeviceGetUuid", lambda d: (ok, UUID(int=d)))
+    monkeypatch.setattr(
+        driver, "cuDeviceCanAccessPeer", lambda a, b: (ok, (a, b) != (2, 5))
+    )
+
     nvml = cuda_topology.nvml
     monkeypatch.setattr(nvml, "nvmlInit", lambda: None)
     monkeypatch.setattr(nvml, "nvmlShutdown", lambda: None)
-    monkeypatch.setattr(nvml, "nvmlDeviceGetHandleByUUID", lambda u: int(u[4:]))
+    monkeypatch.setattr(nvml, "nvmlDeviceGetHandleByUUID", lambda u: UUID(u[4:]).int)
     monkeypatch.setattr(nvml, "nvmlDeviceGetNvLinkState", lambda h, i: False)
     monkeypatch.setattr(
         nvml, "nvmlDeviceGetPciInfo", lambda h: SimpleNamespace(busId=h)
@@ -165,8 +177,15 @@ def test_restricted_cpu_set_does_not_hide_cross_numa_paths(monkeypatch):
     monkeypatch.setattr(
         nvml, "nvmlDeviceGetMemoryAffinity", lambda h, size, scope: [1 << (h // 2)]
     )
-    assert cuda_topology._link_matrix([0, 1, 2]) == [
-        ["X", "NODE", "SYS"],
-        ["NODE", "X", "SYS"],
-        ["SYS", "SYS", "X"],
+    # Only 5 and 4 share a NUMA node. Peer access fails only from 2 to 5.
+    paths, peers = cuda_topology.query_gpu_topology([5, 2, 4])
+    assert paths == [
+        ["X", "SYS", "NODE"],
+        ["SYS", "X", "SYS"],
+        ["NODE", "SYS", "X"],
+    ]
+    assert peers == [
+        [False, False, True],
+        [False, False, True],
+        [True, True, False],
     ]

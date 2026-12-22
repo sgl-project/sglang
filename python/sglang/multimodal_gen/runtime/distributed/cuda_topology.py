@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GPU links and peer access in the launcher's visible CUDA device order."""
+"""GPU links and peer access for visible CUDA devices."""
 
 import uuid
 from collections import Counter
+from collections.abc import Sequence
 from itertools import combinations
 
 from sglang.multimodal_gen.runtime.platforms import cuda
@@ -87,11 +88,13 @@ def _memory_affinity(handle) -> int:
         return 0
 
 
-def query_gpu_topology(num_gpus: int) -> tuple[list[list[int | str]], list[list[bool]]]:
-    """Probe link classes and bidirectional peer access without creating contexts."""
+def query_gpu_topology(
+    ordinals: Sequence[int],
+) -> tuple[list[list[int | str]], list[list[bool]]]:
+    """Probe links and bidirectional peer access in the supplied CUDA ordinal order."""
     if not cuda.nvml_available:
         raise ValueError(
-            "--enable-topology-aware-placement requires NVIDIA GPUs with NVML support"
+            "GPU topology discovery requires NVIDIA GPUs with NVML support"
         )
 
     from cuda.bindings import driver
@@ -104,10 +107,11 @@ def query_gpu_topology(num_gpus: int) -> tuple[list[list[int | str]], list[list[
 
     # CUDA ordinals can differ from NVML indices under Slurm or device masking.
     checked(driver.cuInit, 0)
-    devices = [checked(driver.cuDeviceGet, i) for i in range(num_gpus)]
+    devices = [checked(driver.cuDeviceGet, i) for i in ordinals]
+    num_gpus = len(devices)
     uuids = [uuid.UUID(bytes=checked(driver.cuDeviceGetUuid, d).bytes) for d in devices]
     if len(set(uuids)) != num_gpus:
-        raise ValueError("GPU placement requires distinct physical GPUs")
+        raise ValueError("GPU topology discovery requires distinct physical GPUs")
     try:
         paths = _link_matrix(uuids)
     except nvml.NVMLError as exc:

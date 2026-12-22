@@ -64,7 +64,7 @@ def plan_gpu_placement(server_args: "ServerArgs") -> tuple[int, ...]:
     if n == 1 or server_args.dp_size == n:
         return original
 
-    paths, peers = query_gpu_topology(n)
+    paths, peers = query_gpu_topology(original)
     links = {}
     for i, j in combinations(original, 2):
         links[i, j] = links[j, i] = _link_priority(paths[i][j], peers[i][j])
