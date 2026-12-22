@@ -495,7 +495,7 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
 
     @staticmethod
     def _sanitize_structural_format(structural_format):
-        """Recursively replace missing json_schema fields with an empty schema."""
+        """Normalize missing schemas and validate JSON constraints before compilation."""
         if not isinstance(structural_format, dict):
             return
 
@@ -504,22 +504,38 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
             if structural_format.get("json_schema") is None:
                 structural_format["json_schema"] = {}
 
-        if fmt_type == "tag":
+        if (
+            fmt_type == "json_schema"
+            and structural_format.get("style", "json") == "json"
+        ):
+            validate_xgrammar_json_schema(structural_format["json_schema"])
+        elif fmt_type in {"tag", "optional", "plus", "star", "repeat"}:
             XGrammarGrammarBackend._sanitize_structural_format(
                 structural_format.get("content")
             )
         elif fmt_type in {"sequence", "or"}:
             for element in structural_format.get("elements", []):
                 XGrammarGrammarBackend._sanitize_structural_format(element)
-        elif fmt_type in {"triggered_tags", "tags_with_separator"}:
-            for tag in structural_format.get("tags", []):
+        elif fmt_type in {
+            "triggered_tags",
+            "token_triggered_tags",
+            "tags_with_separator",
+        }:
+            for tag in structural_format.get("tags") or []:
                 XGrammarGrammarBackend._sanitize_structural_format(tag)
+        elif fmt_type in {"dispatch", "token_dispatch"} and isinstance(
+            structural_format.get("rules"), list
+        ):
+            for rule in structural_format["rules"]:
+                if isinstance(rule, list) and len(rule) == 2:
+                    XGrammarGrammarBackend._sanitize_structural_format(rule[1])
 
     @staticmethod
     def _sanitize_structural_tag_structures(structural_tag: Dict) -> None:
         for structure in structural_tag.get("structures", []):
             if structure.get("schema") is None:
                 structure["schema"] = {}
+            validate_xgrammar_json_schema(structure["schema"])
 
     def _from_context(
         self, ctx: CompiledGrammar, key_string: str, grammar_stats: GrammarStats
@@ -679,7 +695,11 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                     structural_tag["format"] = format_dict
                     key_string = json.dumps(structural_tag)
                 ctx = self.grammar_compiler.compile_structural_tag(key_string)
-        except (RuntimeError, json.decoder.JSONDecodeError) as e:
+        except (
+            RuntimeError,
+            UnsupportedJSONSchemaFeature,
+            json.decoder.JSONDecodeError,
+        ) as e:
             logger.error(f"Hit invalid structural_tag: {key_string=}, {e=}")
             return InvalidGrammarObject(str(e))
         return self._from_context(
