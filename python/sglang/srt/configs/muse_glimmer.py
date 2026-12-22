@@ -13,7 +13,6 @@
 # ==============================================================================
 
 import math
-import math
 from typing import Any, Dict, List, Optional
 
 from transformers import PretrainedConfig
@@ -60,7 +59,10 @@ class MuseGlimmerVisionConfig(PretrainedConfig):
         pool_factor = (
             math.isqrt(video_compression_ratio) if video_compression_ratio >= 1 else 0
         )
-        if video_compression_ratio < 1 or pool_factor * pool_factor != video_compression_ratio:
+        if (
+            video_compression_ratio < 1
+            or pool_factor * pool_factor != video_compression_ratio
+        ):
             raise ValueError(
                 "`video_compression_ratio` must be a positive perfect square "
                 f"(e.g. 1, 4, 16), got {video_compression_ratio}."
