@@ -47,12 +47,41 @@ class TestIntelXpuMambaPageSize(CustomTestCase):
         ):
             return _mamba_radix_cache_resolution(_view(**fields))
 
-    def _page(self, *, mla=False, **fields):
+    def _page(self, *, mla=False, arch="LlamaForCausalLM", **fields):
         with (
             override_platform(is_xpu=True, is_cuda=False, is_hip=False),
             patch.object(overrides_module, "use_mla_backend", return_value=mla),
+            patch.object(
+                overrides_module, "model_config_of", return_value=_model(arch)
+            ),
+            patch.object(overrides_module, "xpu_has_xmx_support", return_value=True),
         ):
             return _intel_xpu_page_constraint(_view(**fields))
+
+    def test_auto_no_buffer_arch_gets_page_size_one_before_mamba_resolves(self):
+        """An auto-strategy no_buffer hybrid on intel_xpu must not snap to page 128
+        before the Mamba strategy resolves; that page size fails no_buffer validation."""
+        for arch in ("Lfm2ForCausalLM", "Lfm2VlForConditionalGeneration"):
+            with self.subTest(arch=arch):
+                self.assertEqual(self._page(arch=arch), {"page_size": 1})
+                self.assertEqual(
+                    self._strategy(arch, page_size=1)["mamba_radix_cache_strategy"],
+                    "no_buffer",
+                )
+
+    def test_explicit_no_buffer_gets_page_size_one_before_mamba_resolves(self):
+        self.assertEqual(
+            self._page(
+                arch="Qwen3_5ForConditionalGeneration",
+                mamba_radix_cache_strategy="no_buffer",
+            ),
+            {"page_size": 1},
+        )
+
+    def test_auto_extra_buffer_arch_keeps_page_size_128(self):
+        self.assertEqual(
+            self._page(arch="Qwen3_5ForConditionalGeneration"), {"page_size": 128}
+        )
 
     def test_extra_buffer_when_intel_xpu_will_page(self):
         for arch in (
