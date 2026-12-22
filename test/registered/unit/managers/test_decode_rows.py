@@ -67,7 +67,10 @@ class TestDecodeRows(CustomTestCase):
         )
         for target, value in (
             (f"{POOL}.get_exec", exec_ns),
-            (f"{POOL}.get_spec", SimpleNamespace(speculative_algorithm=None)),
+            (
+                f"{POOL}.get_spec",
+                SimpleNamespace(speculative_algorithm=None, speculative_dice=False),
+            ),
             (f"{POOL}.num_watermark_fields", 0),
         ):
             p = patch(target, lambda value=value: value)

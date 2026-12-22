@@ -353,6 +353,64 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             # stash on that instead.
             algo.handle_server_args(server_args)
 
+    if cfg.speculative_dice:
+        _resolve_dice_coefficients(server_args)
+        _check_dice(resolved_view(server_args))
+
+
+def _resolve_dice_coefficients(server_args: ServerArgs) -> None:
+    """Unset --speculative-dice-alpha / -sigma take the drafter's built-in values."""
+    from sglang.srt.speculative.dice_coefficients import (
+        DEFAULT_COEFFICIENTS,
+        dice_coefficients,
+    )
+
+    cfg = resolving_view(server_args)
+    # An MTP / NEXTN head ships inside the target checkpoint.
+    builtin = dice_coefficients(cfg.speculative_draft_model_path or cfg.model_path)
+    alpha, sigma = builtin or DEFAULT_COEFFICIENTS
+    if cfg.speculative_dice_alpha is not None:
+        alpha = cfg.speculative_dice_alpha
+    if cfg.speculative_dice_sigma is not None:
+        sigma = cfg.speculative_dice_sigma
+    logger.info(
+        "DICE alpha=%s sigma=%s (%s).",
+        alpha,
+        sigma,
+        "built-in for this drafter" if builtin else "no built-in values",
+    )
+    declare_resolution(
+        server_args,
+        "handle_speculative_decoding",
+        speculative_dice_alpha=alpha,
+        speculative_dice_sigma=sigma,
+    )
+
+
+def _check_dice(cfg) -> None:
+    """DICE runs on the EAGLE tree path and its sampled CUDA verify."""
+    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
+        raise ValueError("--speculative-dice only supports EAGLE / EAGLE3 / NEXTN.")
+    if cfg.speculative_eagle_topk is None or cfg.speculative_eagle_topk <= 1:
+        raise ValueError("--speculative-dice requires --speculative-eagle-topk > 1.")
+    if cfg.speculative_use_rejection_sampling or cfg.enable_multi_layer_eagle:
+        raise ValueError(
+            "--speculative-dice does not support rejection sampling or multi-layer "
+            "EAGLE."
+        )
+    if cfg.device != "cuda" or get_platform().is_hip:
+        raise ValueError("--speculative-dice only supports CUDA.")
+    # The captured post-verify graphs sample without seeds.
+    if envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.get():
+        raise ValueError(
+            "--speculative-dice does not support "
+            "SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH."
+        )
+    if cfg.speculative_dice_alpha <= 0 or cfg.speculative_dice_sigma <= 0:
+        raise ValueError(
+            "--speculative-dice-alpha and --speculative-dice-sigma must be positive."
+        )
+
 
 def _handle_dflash(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)

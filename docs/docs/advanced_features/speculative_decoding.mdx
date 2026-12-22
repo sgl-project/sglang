@@ -15,6 +15,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
   - [EAGLE-2 Decoding via Frequency-Ranked Speculative Sampling](#eagle-2-decoding-via-frequency-ranked-speculative-sampling)
   - [EAGLE-3 Decoding](#eagle-3-decoding)
 - [Block verification](#block-verification)
+- [DICE: draw-informed draft trees](#dice-draw-informed-draft-trees)
 - [Multi Token Prediction](#multi-token-prediction)
 - [UNO decoding](#uno-decoding)
 - [DFlash Decoding](#dflash-decoding)
@@ -457,6 +458,26 @@ Greedy requests keep their existing verification behavior.
 
 Block verification adds vocabulary reductions during verification. Benchmark your
 model and workload to measure the effect on latency and throughput.
+
+## DICE: draw-informed draft trees
+
+When a request samples, the token the target commits at a tree node depends on both the target's distribution and the sampling randomness. An EAGLE tree keeps each node's most likely draft tokens, so it covers only the first. With a sampling seed, SGLang draws the target's token as the Gumbel-max of its logits under noise hashed from the seed, the position and the token id, so the randomness is known before the tree is drafted. **DICE** (Draw-Informed Candidate Selection, [arXiv:2611.27891](https://arxiv.org/abs/2611.27891)) ranks each node's children with that noise, `softmax((alpha * d + T * g) / sigma)` for draft logits `d`, noise `g` and request temperature `T`, so the tree keeps the tokens this draw is likely to commit. Verification commits the seeded sampler's token at every node and follows the tree as greedy verification does. Outputs therefore follow the target model's distribution for any tree, `alpha` and `sigma`; only the acceptance length moves.
+
+DICE is **not a separate `--speculative-algorithm`** and needs no draft training. Add `--speculative-dice` to an EAGLE, EAGLE3 or NEXTN server whose `--speculative-eagle-topk` is greater than 1:
+
+```bash Command
+python3 -m sglang.launch_server \
+    --model-path meta-llama/Llama-3.1-8B-Instruct \
+    --speculative-algorithm EAGLE3 \
+    --speculative-draft-model-path lmsys/SGLang-EAGLE3-Llama-3.1-8B-Instruct-SpecForge \
+    --speculative-num-steps 5 \
+    --speculative-eagle-topk 8 \
+    --speculative-num-draft-tokens 32 \
+    --speculative-dice \
+    --attention-backend fa3
+```
+
+`alpha` and `sigma` describe how far the target's logits are from the draft's (see the [paper](https://arxiv.org/abs/2611.27891) for details). Drafters listed in [`dice_coefficients.py`](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/speculative/dice_coefficients.py) load fitted values automatically, keyed by the draft model path (the target path for MTP heads); other drafters use `alpha = sigma = 2`. `--speculative-dice-alpha` and `--speculative-dice-sigma` override them, and the server logs the values it uses at startup.
 
 ## Multi Token Prediction
 

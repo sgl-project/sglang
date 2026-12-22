@@ -26,6 +26,7 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
     maybe_build_dsv4_verify_bundle,
 )
+from sglang.srt.layers.sampler import multinomial_with_seed
 from sglang.srt.layers.sampling_renorm import (
     min_p_renorm_prob,
     request_top_p_renorm,
@@ -799,6 +800,59 @@ def _sharded_sampling_applies(
     )
 
 
+def _verify_target_probs(
+    next_token_logits: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
+    draft_token_num: int,
+) -> torch.Tensor:
+    """[bs * draft_token_num, vocab] target probs after temperature and filters."""
+    target_probs = sampling_softmax(
+        next_token_logits,
+        temperatures=sampling_info.temperatures,
+        rows_per_request=draft_token_num,
+    )
+    maybe_detect_nan(target_probs, "v2 verify: target_probs after softmax")
+    target_probs = _apply_joint_top_k_top_p(
+        target_probs,
+        sampling_info,
+        draft_token_num,
+        top_k_renorm_prob,
+        top_p_renorm_prob,
+    )
+    if sampling_info.facts.need_min_p:
+        target_probs = min_p_renorm_prob(
+            target_probs,
+            torch.repeat_interleave(sampling_info.min_ps, draft_token_num, dim=0),
+        )
+    return target_probs
+
+
+def _broadcast_verify_outputs(
+    *,
+    verify_out: Optional[torch.Tensor],
+    predict: torch.Tensor,
+    accept_index: torch.Tensor,
+    num_correct_drafts: torch.Tensor,
+) -> None:
+    """Rank 0's verify result on every TP rank: float non-determinism in the
+    softmax and top-k/top-p filters may sample different tokens per rank."""
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+    from sglang.srt.runtime_context import get_parallel
+
+    tp_group = (
+        get_parallel().attn_tp_group
+        if is_dp_attention_enabled()
+        else get_parallel().tp_group
+    )
+    if tp_group.world_size > 1:
+        if verify_out is not None:
+            tp_group.broadcast(verify_out, src=0)
+        else:
+            tp_group.broadcast(predict, src=0)
+            tp_group.broadcast(accept_index, src=0)
+            tp_group.broadcast(num_correct_drafts, src=0)
+
+
 def eagle_sample(
     verify_input: EagleVerifyInput,
     batch: ScheduleBatch,
@@ -903,9 +957,19 @@ def _tree_accept(
         is_xpu=_is_xpu,
         use_rejection_sampling=use_rejection_sampling,
     )
-    sparse = not greedy and _can_use_sparse_uno_tree_target_sampling(
-        uno_target_max_top_k,
-        sampling_info,
+    # DICE drafted the tree with this batch's seeded noise.
+    dice_verify = (
+        not greedy
+        and get_spec().speculative_dice
+        and sampling_info.sampling_seeds is not None
+    )
+    sparse = (
+        not greedy
+        and not dice_verify
+        and _can_use_sparse_uno_tree_target_sampling(
+            uno_target_max_top_k,
+            sampling_info,
+        )
     )
     sharded_predict = None
     if vocab_shard is not None:
@@ -1064,18 +1128,40 @@ def _tree_accept(
                 target_predict=target_predict,
             )
 
-        tp_group = (
-            get_parallel().attn_tp_group
-            if is_dp_attention_enabled()
-            else get_parallel().tp_group
+        _broadcast_verify_outputs(
+            verify_out=verify_out,
+            predict=predict,
+            accept_index=accept_index,
+            num_correct_drafts=num_correct_drafts,
         )
-        if tp_group.world_size > 1:
-            if verify_out is not None:
-                tp_group.broadcast(verify_out, src=0)
-            else:
-                tp_group.broadcast(predict, src=0)
-                tp_group.broadcast(accept_index, src=0)
-                tp_group.broadcast(num_correct_drafts, src=0)
+    elif dice_verify:
+        # The non-speculative seeded sampler's token at every node, keyed by the
+        # node's position, then the greedy walk.
+        target_predict = multinomial_with_seed(
+            _verify_target_probs(
+                next_token_logits, sampling_info, verify_input.draft_token_num
+            ).log_(),
+            torch.repeat_interleave(
+                sampling_info.sampling_seeds, verify_input.draft_token_num
+            ),
+            verify_input.positions,
+        ).reshape(bs, verify_input.draft_token_num)
+        predict, accept_index, num_correct_drafts = verify_tree_greedy_func(
+            predicts=predict,
+            accept_index=accept_index,
+            accept_token_num=num_correct_drafts,
+            candidates=candidates,
+            retrieve_index=verify_input.retrieve_index,
+            retrieve_next_token=verify_input.retrieve_next_token,
+            retrieve_next_sibling=verify_input.retrieve_next_sibling,
+            target_predict=target_predict,
+        )
+        _broadcast_verify_outputs(
+            verify_out=verify_out,
+            predict=predict,
+            accept_index=accept_index,
+            num_correct_drafts=num_correct_drafts,
+        )
     else:
         if use_rejection_sampling:
             sampling_fn = chain_speculative_sampling_triton
@@ -1084,27 +1170,9 @@ def _tree_accept(
         else:
             sampling_fn = tree_speculative_sampling_target_only
 
-        target_probs = sampling_softmax(
-            next_token_logits,
-            temperatures=sampling_info.temperatures,
-            rows_per_request=verify_input.draft_token_num,
-        )  # (bs * num_draft_tokens, vocab_size)
-        maybe_detect_nan(target_probs, "v2 verify: target_probs after softmax")
-        target_probs = _apply_joint_top_k_top_p(
-            target_probs,
-            sampling_info,
-            verify_input.draft_token_num,
-            top_k_renorm_prob,
-            top_p_renorm_prob,
-        )
-        if sampling_info.facts.need_min_p:
-            target_probs = min_p_renorm_prob(
-                target_probs,
-                torch.repeat_interleave(
-                    sampling_info.min_ps, verify_input.draft_token_num, dim=0
-                ),
-            )
-        target_probs = target_probs.reshape(bs, verify_input.draft_token_num, -1)
+        target_probs = _verify_target_probs(
+            next_token_logits, sampling_info, verify_input.draft_token_num
+        ).reshape(bs, verify_input.draft_token_num, -1)
         if not use_rejection_sampling and multi_cta_verify_sampling.applies(
             target_probs
         ):
@@ -1159,22 +1227,12 @@ def _tree_accept(
             coins_for_final_sampling,
         )
 
-        # Sync sampling results across TP ranks: different GPUs may
-        # produce slightly different target_probs due to floating-point
-        # non-determinism in softmax/top_k/top_p, causing different
-        # sampled tokens. Broadcast from rank 0 to ensure consistency.
-        tp_group = (
-            get_parallel().attn_tp_group
-            if is_dp_attention_enabled()
-            else get_parallel().tp_group
+        _broadcast_verify_outputs(
+            verify_out=verify_out,
+            predict=predict,
+            accept_index=accept_index,
+            num_correct_drafts=num_correct_drafts,
         )
-        if tp_group.world_size > 1:
-            if verify_out is not None:
-                tp_group.broadcast(verify_out, src=0)
-            else:
-                tp_group.broadcast(predict, src=0)
-                tp_group.broadcast(accept_index, src=0)
-                tp_group.broadcast(num_correct_drafts, src=0)
 
     if SIMULATE_ACC_LEN > 0 and accept_lens is None:
         # Do simulation. The helper builds (and returns) a replacement
