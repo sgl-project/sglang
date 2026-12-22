@@ -426,9 +426,10 @@ class WeightUpdater:
             post_load_weights(model)
         DefaultModelLoader.postprocess_weights(model, torch.device(self.device))
         err = _unpaired_weight_halves_error(model)
+        # Tensor and distributed refits may load multiple buckets per session.
+        # Other weights can have been written even if a fused pair is incomplete.
+        self._refresh_npu_conv_weights(model)
         if err is None:
-            # Tensor and distributed refits may load multiple buckets per session.
-            self._refresh_npu_conv_weights(model)
             model._weights_invalid_error = None
         return err
 

@@ -81,6 +81,28 @@ class TestNpuConvWeightRefit(CustomTestCase):
             self.updater.end_weight_update(run_post_load=False)
         self._check_new_weights()
 
+    def test_session_refreshes_when_a_fused_pair_is_incomplete(self):
+        self.model.discard_pending_weight_halves = Mock(
+            return_value=["example.fused_weight"]
+        )
+        self.model._weights_invalid_error = "previous update failed"
+        with (
+            patch.object(
+                weight_updater,
+                "torch",
+                SimpleNamespace(device=lambda _: torch.device("cpu")),
+            ),
+            patch.object(
+                weight_updater.DefaultModelLoader,
+                "postprocess_weights",
+                side_effect=self._replace_storage,
+            ),
+        ):
+            err = self.updater.end_weight_update(run_post_load=False)
+        self.assertIn("example.fused_weight", err)
+        self.assertEqual(self.model._weights_invalid_error, "previous update failed")
+        self._check_new_weights()
+
     def test_kda_refreshes_qkv_conv_with_bf16_cache(self):
         self.model.qkv_conv1d = self.model.conv1d
         del self.model.conv1d
