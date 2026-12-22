@@ -9,7 +9,9 @@ Regression for #56522:
    by captured CUDA graphs when recapture_cuda_graph=False.
 """
 
+import sys
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -19,6 +21,9 @@ from sglang.srt.layers.quantization import halops_mxfp8
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import Mxfp8DenseGemmBackend
 from sglang.srt.layers.quantization.halops_mxfp8 import swizzle_scale_to_sfatom
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    WeightUpdater,
+)
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -29,9 +34,7 @@ register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-s
 def _dequant_mxfp8(qweight: torch.Tensor, scale_u8: torch.Tensor) -> torch.Tensor:
     n, k = qweight.shape
     scale_fp32 = (scale_u8.to(torch.int32) << 23).view(torch.float32)
-    return (
-        qweight.float().view(n, k // 32, 32) * scale_fp32.unsqueeze(-1)
-    ).view(n, k)
+    return (qweight.float().view(n, k // 32, 32) * scale_fp32.unsqueeze(-1)).view(n, k)
 
 
 def _make_online_mxfp8_layer(
@@ -65,6 +68,66 @@ def _make_online_mxfp8_layer(
     )
     layer = layer.cuda()
     return layer, method, sentinel_loader
+
+
+class TestOnlineMxfp8ReloadGuards(CustomTestCase):
+    def test_filtered_disk_reload_rejected_before_restore(self):
+        config = SimpleNamespace(
+            model_path="original",
+            quantization="mxfp8",
+            _is_already_quantized=lambda: False,
+        )
+        updater = SimpleNamespace(model_config=config, weight_scope=mock.MagicMock())
+        with mock.patch.object(
+            DefaultModelLoader, "restore_weights_before_loading"
+        ) as restore:
+            ok, error = WeightUpdater.update_weights_from_disk(
+                updater,
+                "new",
+                "auto",
+                weight_name_filter=lambda name: name == "a.weight",
+            )
+        self.assertFalse(ok)
+        self.assertIn("weight_name_filter", error)
+        restore.assert_not_called()
+        self.assertEqual(config.model_path, "original")
+
+    def test_deep_gemm_fallback_reuses_swizzled_scale(self):
+        method = SimpleNamespace(
+            use_mxfp8=True, mxfp8_dense_backend=Mxfp8DenseGemmBackend.DEEP_GEMM
+        )
+        layer = nn.Module()
+        layer.weight = nn.Parameter(torch.zeros(48, 128), requires_grad=False)
+        scales = torch.full((48, 4), 127, dtype=torch.uint8)
+        with (
+            mock.patch(
+                "sglang.srt.layers.quantization.fp8.get_platform",
+                return_value=SimpleNamespace(is_blackwell=True),
+            ),
+            mock.patch(
+                "sglang.srt.layers.quantization.fp8.is_flashinfer_available",
+                return_value=True,
+            ),
+            mock.patch.dict(
+                sys.modules,
+                {
+                    "flashinfer": SimpleNamespace(
+                        block_scale_interleave=lambda x: x.flatten().clone()
+                    ),
+                    "sglang.srt.layers.deep_gemm_wrapper.configurer": SimpleNamespace(
+                        DEEPGEMM_SCALE_UE8M0=False
+                    ),
+                },
+            ),
+        ):
+            process = Fp8LinearMethod._process_mxfp8_linear_weight_scale
+            process(method, layer, scales)
+            original = layer.weight_scale_inv_swizzled
+            ptr = original.data_ptr()
+            process(method, layer, scales + 1)
+            self.assertIs(layer.weight_scale_inv_swizzled, original)
+            self.assertEqual(original.data_ptr(), ptr)
+            torch.testing.assert_close(original, (scales + 1).flatten())
 
 
 class TestFp8OnlineMxfp8HotReload(CustomTestCase):
@@ -108,9 +171,7 @@ class TestFp8OnlineMxfp8HotReload(CustomTestCase):
                 self.assertEqual(layer.weight.dtype, params_dtype)
 
                 w2 = (
-                    torch.randn((128, 256), generator=g, device="cuda").to(
-                        params_dtype
-                    )
+                    torch.randn((128, 256), generator=g, device="cuda").to(params_dtype)
                     * 3.0
                 )
                 layer.weight.data.copy_(w2)
@@ -183,13 +244,17 @@ class TestFp8OnlineMxfp8HotReload(CustomTestCase):
             self.assertEqual(weight.dtype, torch.bfloat16)
             val = float(weight[0, 0].item())
             scale_byte = 127 if val > 0 else 128
-            scale = torch.full((n, k // 32), scale_byte, dtype=torch.uint8, device=device)
+            scale = torch.full(
+                (n, k // 32), scale_byte, dtype=torch.uint8, device=device
+            )
             qw = torch.full((n, k), val, dtype=torch.float8_e4m3fn, device=device)
             return qw, swizzle_scale_to_sfatom(scale), scale
 
         with (
             mock.patch.object(halops_mxfp8, "weight_supported", return_value=True),
-            mock.patch.object(halops_mxfp8, "quantize_weight", side_effect=fake_quantize),
+            mock.patch.object(
+                halops_mxfp8, "quantize_weight", side_effect=fake_quantize
+            ),
         ):
             layer.weight.data.fill_(1.0)
             DefaultModelLoader.postprocess_weights(layer, device)

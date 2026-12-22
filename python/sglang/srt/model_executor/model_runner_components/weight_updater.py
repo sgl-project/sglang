@@ -229,6 +229,18 @@ class WeightUpdater:
     ) -> tuple[bool, str]:
         """Update engine weights in-place from the disk."""
         assert_weight_cache_inactive("update_weights_from_disk")
+        # Restore allocates empty source weights for every online MXFP8 layer.
+        # A checkpoint filter can omit even part of a fused layer. Reject before
+        # mutation, using the same model config across pipeline stages.
+        if (
+            weight_name_filter is not None
+            and getattr(self.model_config, "quantization", None) == "mxfp8"
+            and not self.model_config._is_already_quantized()
+        ):
+            return (
+                False,
+                "Online MXFP8 requires a full disk reload without weight_name_filter.",
+            )
         error = _unsupported_derived_weight_cache_error(self.get_model())
         if error is not None:
             return False, error

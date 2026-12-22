@@ -839,6 +839,14 @@ class Fp8LinearMethod(LinearMethodBase):
             params_dtype=params_dtype,
         )
 
+    def restore_weights_before_loading(self, layer: Module) -> None:
+        if (
+            self.use_mxfp8
+            and not self.is_checkpoint_fp8_serialized
+            and not self.convert_mxfp8_to_block
+        ):
+            self._restore_online_mxfp8_weight(layer)
+
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
         # Per layer, not on self: a DCP q_b_proj replica shares this method.
         layer.small_m_w8a16 = False
@@ -1274,7 +1282,6 @@ class Fp8LinearMethod(LinearMethodBase):
             n, k = layer.weight.shape
             if scale_u8 is None:
                 scale_u8 = layer.weight_scale_inv.data
-            layer.weight_scale_inv_swizzled = None
             if n % 64 != 0 or k % 128 != 0:
                 if not (get_platform().is_blackwell and is_flashinfer_available()):
                     raise RuntimeError(
@@ -1289,6 +1296,8 @@ class Fp8LinearMethod(LinearMethodBase):
                     "weight_scale_inv_swizzled",
                     block_scale_interleave(scale_u8.contiguous()).contiguous(),
                 )
+            else:
+                layer.weight_scale_inv_swizzled = None
             if DEEPGEMM_SCALE_UE8M0:
                 # Pre-packed; GEMM must be called with disable_ue8m0_cast=True.
                 scale_packed = pack_mxfp8_weight_scale_for_deepgemm(scale_u8, n, k)
@@ -1319,13 +1328,8 @@ class Fp8LinearMethod(LinearMethodBase):
                     swizzle_scale_to_sfatom(scale_u8.contiguous().view(torch.uint8)),
                 )
 
-    def restore_weights_before_loading(self, layer: Module) -> None:
-        if not (
-            self.use_mxfp8
-            and not self.is_checkpoint_fp8_serialized
-            and not self.convert_mxfp8_to_block
-        ):
-            return
+    @staticmethod
+    def _restore_online_mxfp8_weight(layer: Module) -> None:
         if not hasattr(layer, "weight") or layer.weight is None:
             return
         orig_dtype = getattr(layer, "orig_dtype", None)
@@ -2771,6 +2775,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 prepare_mxfp8_moe_weights_for_flashinfer_megamoe,
             )
 
+            if not self.quant_config.is_checkpoint_fp8_serialized:
+                # Online MXFP8: quantize to the canonical per-32 UE8M0 layout that
+                # serialized MXFP8 checkpoints carry; FlashInfer re-lays it out.
+                self._process_mxfp8_moe_weights(layer, quantize=True)
             prepare_mxfp8_moe_weights_for_flashinfer_megamoe(layer)
             return
         elif self.use_mxfp8:
@@ -3087,8 +3095,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         def _quantize_canonical(weight: torch.Tensor):
             """MXFP8 with the canonical row-major per-32 UE8M0 scale kept as-is.
 
-            MegaMoE derives its own scale layout from ``w13_weight_scale_inv`` in
-            ``build_mega_moe_experts_weights``, so no runner-specific packing here.
+            MegaMoE (``build_mega_moe_experts_weights``) and FlashInfer MegaMoE
+            (``prepare_mxfp8_moe_weights_for_flashinfer_megamoe``) derive their
+            own scale layouts from ``w13_weight_scale_inv``, so no runner-specific
+            packing here.
             """
             weight = weight.contiguous()
             num_experts, m, k = weight.shape
@@ -3136,7 +3146,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             return _pack_moe_scale_for_deepgemm(scale_fp32)
 
         if quantize:
-            if get_moe_a2a_backend().is_megamoe():
+            if (
+                get_moe_a2a_backend().is_megamoe()
+                or get_moe_a2a_backend().is_flashinfer_megamoe()
+            ):
                 w13_q, w13_s = _quantize_canonical(layer.w13_weight.data)
                 w2_q, w2_s = _quantize_canonical(layer.w2_weight.data)
             elif _is_hip or _is_xpu:
