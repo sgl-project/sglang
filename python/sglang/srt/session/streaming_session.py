@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
@@ -96,7 +97,7 @@ class StreamingSession:
 
     def find_active_slot(self, req: Optional[Req]) -> Optional[SessionSlot]:
         """A pre-aborted request leaves the previous turn's record untouched."""
-        if not _is_streaming(req) or req.to_finish is not None:
+        if not _is_streaming(req) or isinstance(req.to_finish, FINISH_ABORT):
             return None
         slot = self.slots.get(req.session.session_id)
         return slot if slot is not None and slot.kv.holds_kv else None
@@ -197,14 +198,11 @@ class StreamingSession:
         if not _is_streaming(req):
             return False
 
-        from sglang.srt.managers.req_types import FINISH_ABORT
-
         slot = self.borrowed_slot(req)
         if slot is None:
             # An invalid append may have run its one-token abort stub.
-            assert (
-                isinstance(req.finished_reason, FINISH_ABORT)
-                or req.to_finish is not None
+            assert isinstance(req.finished_reason, FINISH_ABORT) or isinstance(
+                req.to_finish, FINISH_ABORT
             )
             return False
         if req.finished_reason is None or isinstance(req.finished_reason, FINISH_ABORT):
@@ -286,11 +284,14 @@ class StreamingSession:
     def take(self, req: Req) -> None:
         """A streaming turn's row allocation: the first turn's record and tree
         lock move to a new slot it borrows; a later turn unparks its slot's row."""
-        if not _is_streaming(req) or req.to_finish is not None:
+        if not _is_streaming(req):
             return
         slot = self.borrowed_slot(req)
         if slot is not None:
+            # An allocated loan stays active until retirement, even on abort.
             self._storage().unpark_row(slot)
+            return
+        if isinstance(req.to_finish, FINISH_ABORT):
             return
         session_id = req.session.session_id
         assert session_id not in self.slots, f"{session_id=} already has a slot"
