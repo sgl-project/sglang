@@ -9,11 +9,15 @@ from unittest.mock import MagicMock, patch
 import torch
 from test_declared_parts import _build
 
+from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+    GDNReplaySSMDispatcher,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
     MambaAttnBackendBase,
 )
+from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
 from sglang.srt.layers.attention.linear.utils import (
     request_scratch_rows,
     select_verify_intermediate_state_indices,
@@ -85,6 +89,10 @@ class _Forward:
         backend.token_to_kv_pool = pool
         backend.state_pool = alloc.state.pool
         backend.accept_count = None
+        backend.replayssm_dispatcher = GDNReplaySSMDispatcher
+        backend.commit_replayssm_after_verify = (
+            KDAAttnBackend.commit_replayssm_after_verify
+        )
         backend._state_ids = self.reader.state_ids(self.req.state_sub_pool)
         backend._request_ids = self.reader.request_ids()
         backend._fused_state_indices_ok = False
@@ -170,6 +178,31 @@ class _Forward:
             self.track_physical.tolist()
         )
         return fresh
+
+
+def _post_verify_slot(graphs, batch, verify_input):
+    with patch.object(eagle_post_verify_graphs, "mambaish_config", return_value=True):
+        inputs = eagle_post_verify_graphs._post_verify_inputs(
+            batch, verify_input, graphs._verify_state_slots(batch)
+        )
+    slot = SimpleNamespace(
+        staged={name: t.clone() for name, t in inputs.items()},
+        forward_mode=batch.forward_mode,
+        tree_cache=batch.tree_cache,
+        tokens_per_request=_DRAFT_TOKENS,
+    )
+    return slot
+
+
+def _update_mamba_state(f, slots):
+    f.hybrid.update_mamba_state_after_mtp_verify(
+        last_correct_step_indices=torch.tensor([1, 0, -1]),
+        mamba_track_indices=None,
+        mamba_steps_to_track=None,
+        model=None,
+        req_pool_indices=torch.tensor([1, 2, 0]),
+        state_slots=slots,
+    )
 
 
 class TestLateReadsUseTheForwardSlots(CustomTestCase):
@@ -473,18 +506,7 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                 retrieve_next_token=torch.zeros((2, 2), dtype=torch.int64),
                 retrieve_next_sibling=torch.zeros((2, 2), dtype=torch.int64),
             )
-            with patch.object(
-                eagle_post_verify_graphs, "mambaish_config", return_value=True
-            ):
-                inputs = eagle_post_verify_graphs._post_verify_inputs(
-                    batch, verify_input, graphs._verify_state_slots(batch)
-                )
-            slot = SimpleNamespace(
-                staged={name: t.clone() for name, t in inputs.items()},
-                forward_mode=batch.forward_mode,
-                tree_cache=batch.tree_cache,
-                tokens_per_request=_DRAFT_TOKENS,
-            )
+            slot = _post_verify_slot(graphs, batch, verify_input)
             f.reuse_rows()
             steps = (torch.tensor([1, 0]), torch.tensor([0, -1]))
             outputs = (None, torch.tensor([2, 1]), torch.tensor([[0, 1], [2, -1]]))
@@ -907,14 +929,7 @@ class TestVerifyScratchSource(CustomTestCase):
             patch.object(HybridLinearAttnBackend, "_update_ple_state_after_mtp_verify"),
             _scatter_sources() as seen,
         ):
-            f.hybrid.update_mamba_state_after_mtp_verify(
-                last_correct_step_indices=torch.tensor([1, 0, -1]),
-                mamba_track_indices=None,
-                mamba_steps_to_track=None,
-                model=None,
-                req_pool_indices=torch.tensor([1, 2, 0]),
-                state_slots=slots,
-            )
+            _update_mamba_state(f, slots)
         self._assert_sources(seen, [7, 4, _PADDING_UNIT])
 
     def test_post_verify_commit(self):
@@ -932,18 +947,7 @@ class TestVerifyScratchSource(CustomTestCase):
             retrieve_next_token=torch.zeros((3, 2), dtype=torch.int64),
             retrieve_next_sibling=torch.zeros((3, 2), dtype=torch.int64),
         )
-        with patch.object(
-            eagle_post_verify_graphs, "mambaish_config", return_value=True
-        ):
-            inputs = eagle_post_verify_graphs._post_verify_inputs(
-                batch, verify_input, graphs._verify_state_slots(batch)
-            )
-        slot = SimpleNamespace(
-            staged={name: t.clone() for name, t in inputs.items()},
-            forward_mode=batch.forward_mode,
-            tree_cache=batch.tree_cache,
-            tokens_per_request=_DRAFT_TOKENS,
-        )
+        slot = _post_verify_slot(graphs, batch, verify_input)
         self._move_after_the_forward(f)
         _replay_verify_graph(f, (2,))
         self.assertEqual(f.backend.forward_metadata.request_units[0].item(), 4)
@@ -965,7 +969,8 @@ class TestVerifyScratchSource(CustomTestCase):
         branches = {
             "circular": (
                 dict(replayssm_spec_fold=False, replayssm_is_kda=False),
-                kernels + "gdn_replayssm_spec_decode.commit_gdn_replayssm_after_verify",
+                kernels
+                + "gdn_replayssm_spec_decode.GDNReplaySSMDispatcher.commit_after_verify",
                 "replay_indices",
             ),
             "fold": (
@@ -1006,7 +1011,8 @@ class TestVerifyScratchSource(CustomTestCase):
         branches = {
             "gdn": (
                 False,
-                kernels + "gdn_replayssm_spec_decode.commit_gdn_replayssm_after_verify",
+                kernels
+                + "gdn_replayssm_spec_decode.GDNReplaySSMDispatcher.commit_after_verify",
                 "replay_indices",
             ),
             "kda": (
@@ -1030,14 +1036,7 @@ class TestVerifyScratchSource(CustomTestCase):
                         HybridLinearAttnBackend, "_update_ple_state_after_mtp_verify"
                     ),
                 ):
-                    f.hybrid.update_mamba_state_after_mtp_verify(
-                        last_correct_step_indices=torch.tensor([1, 0, -1]),
-                        mamba_track_indices=None,
-                        mamba_steps_to_track=None,
-                        model=None,
-                        req_pool_indices=torch.tensor([1, 2, 0]),
-                        state_slots=slots,
-                    )
+                    _update_mamba_state(f, slots)
                 kwargs = commit.call_args.kwargs
                 self.assertEqual(
                     kwargs["src_indices_raw"].tolist(), [7, 4, _PADDING_UNIT]
