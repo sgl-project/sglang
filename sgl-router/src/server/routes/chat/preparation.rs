@@ -310,7 +310,6 @@ pub(super) struct PreparedRequest {
     forwarding_booked: bool,
     parsed_body: Option<Value>,
     engine_body: Option<EngineBody>,
-    prefetched_media: Option<PrefetchedMedia>,
     /// Per-model vision token computation profile resolved from `TokenizerRegistry`.
     vision_profile: Option<Arc<VisionProfile>>,
     sampling_defaults: Vec<(SamplingField, Number)>,
@@ -410,10 +409,13 @@ impl Preprocessor {
             || (path == CHAT_PATH
                 && fields.media.images > 0
                 && vision_profile.supports_exact_computation());
-        let parsed_body = needs_body_parse
-            .then(|| serde_json::from_slice(&body))
-            .transpose()
-            .map_err(|_| invalid_request())?;
+        let parsed_body = if needs_tokens {
+            Some(serde_json::from_slice(&body).map_err(|_| invalid_request())?)
+        } else if needs_body_parse {
+            serde_json::from_slice(&body).ok()
+        } else {
+            None
+        };
         let tokens = if needs_tokens {
             parsed_body.as_ref().and_then(|parsed_body| {
                 request_tokens_for_worker(&self.tokenizers, &model, parsed_body, mistral_common)
@@ -475,7 +477,6 @@ impl Preprocessor {
             input_ids_forwarding: forwarding,
             forwarding_booked: false,
             engine_body: None,
-            prefetched_media: None,
             vision_profile: Some(vision_profile),
             parsed_body,
             sampling_defaults,
@@ -595,7 +596,6 @@ impl Preprocessor {
             input_ids_forwarding: None,
             forwarding_booked: false,
             engine_body: None,
-            prefetched_media: None,
             vision_profile: None,
             parsed_body: Some(value),
             sampling_defaults: Vec::new(),
@@ -740,7 +740,6 @@ impl Preprocessor {
             input_ids_forwarding: None,
             forwarding_booked: false,
             engine_body: None,
-            prefetched_media: None,
             vision_profile: None,
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
@@ -799,7 +798,6 @@ impl PreparedRequest {
             input_ids_forwarding: None,
             forwarding_booked: false,
             engine_body: None,
-            prefetched_media: None,
             vision_profile: None,
             parsed_body: None,
             sampling_defaults: Vec::new(),
@@ -974,7 +972,6 @@ impl PreparedRequest {
                 })?;
                 self.apply_image_token_estimate(image_est);
                 self.engine_body = Some(EngineBody { bytes, policy });
-                self.prefetched_media = Some(media);
                 self.parsed_body = Some(value);
             }
             None => {
@@ -2302,36 +2299,30 @@ fn caller_input_ids_visual_deltas(
         let exact_delta = est.exact_tokens.saturating_sub(est.exact_image_count);
         return Some((load_delta, exact_delta));
     }
-    if est.per_image.len() != est.image_count || runs.len() > est.image_count {
+    // Bound total DP cells to prevent client-controlled memory/CPU DoS.
+    const MAX_CALLER_ID_ALIGNMENT_CELLS: usize = 65_536;
+    if est.per_image.len() != est.image_count
+        || runs.len() > est.image_count
+        || runs.len().saturating_mul(est.image_count.saturating_add(1))
+            > MAX_CALLER_ID_ALIGNMENT_CELLS
+    {
         return None;
     }
-    let width = est.image_count + 1;
-    let mut memo: Vec<Option<Option<(usize, usize)>>> = vec![None; runs.len() * width];
 
-    #[allow(clippy::too_many_arguments)]
-    fn solve(
-        runs: &[usize],
-        per_image: &[(usize, bool)],
-        run_idx: usize,
-        img_idx: usize,
-        width: usize,
-        memo: &mut [Option<Option<(usize, usize)>>],
-    ) -> Option<(usize, usize)> {
-        if run_idx == runs.len() {
-            return (img_idx == per_image.len()).then_some((0, 0));
-        }
-        if img_idx >= per_image.len() {
-            return None;
-        }
-        let key = run_idx * width + img_idx;
-        if let Some(cached) = memo[key] {
-            return cached;
-        }
-        let run = runs[run_idx];
-        let (tokens, is_exact) = per_image[img_idx];
-        let result = if run == 1 {
-            solve(runs, per_image, run_idx + 1, img_idx + 1, width, memo).map(
-                |(rest_load, rest_exact)| {
+    // Iterative bottom-up DP (O(image_count) space, zero recursion) from the
+    // last run back to run 0. `next_row[i]` holds `(load_delta, exact_delta)`
+    // for matching `runs[run_idx + 1..]` against `per_image[i..]`.
+    let n = est.image_count;
+    let mut next_row: Vec<Option<(usize, usize)>> = vec![None; n + 1];
+    next_row[n] = Some((0, 0));
+    let mut curr_row: Vec<Option<(usize, usize)>> = vec![None; n + 1];
+
+    for &run in runs.iter().rev() {
+        curr_row.fill(None);
+        for img_idx in 0..n {
+            let (tokens, is_exact) = est.per_image[img_idx];
+            curr_row[img_idx] = if run == 1 {
+                next_row[img_idx + 1].map(|(rest_load, rest_exact)| {
                     let d = tokens.saturating_sub(1);
                     (
                         rest_load.saturating_add(d),
@@ -2341,24 +2332,24 @@ fn caller_input_ids_visual_deltas(
                             rest_exact
                         },
                     )
-                },
-            )
-        } else {
-            let matches_expanded = !is_exact || (run <= tokens && tokens.saturating_sub(run) <= 2);
-            let as_expanded = if matches_expanded {
-                solve(runs, per_image, run_idx + 1, img_idx + 1, width, memo)
+                })
             } else {
-                None
-            };
-            as_expanded.or_else(|| {
-                if img_idx + run > per_image.len() {
-                    return None;
-                }
-                solve(runs, per_image, run_idx + 1, img_idx + run, width, memo).map(
-                    |(rest_load, rest_exact)| {
+                let matches_expanded =
+                    !is_exact || (run <= tokens && tokens.saturating_sub(run) <= 2);
+                let as_expanded = if matches_expanded {
+                    next_row[img_idx + 1]
+                } else {
+                    None
+                };
+                as_expanded.or_else(|| {
+                    let end = img_idx.checked_add(run)?;
+                    if end > n {
+                        return None;
+                    }
+                    next_row[end].map(|(rest_load, rest_exact)| {
                         let mut load = rest_load;
                         let mut exact_sum = rest_exact;
-                        for &(t, exact) in &per_image[img_idx..img_idx + run] {
+                        for &(t, exact) in &est.per_image[img_idx..end] {
                             let d = t.saturating_sub(1);
                             load = load.saturating_add(d);
                             if exact {
@@ -2366,15 +2357,14 @@ fn caller_input_ids_visual_deltas(
                             }
                         }
                         (load, exact_sum)
-                    },
-                )
-            })
-        };
-        memo[key] = Some(result);
-        result
+                    })
+                })
+            };
+        }
+        std::mem::swap(&mut next_row, &mut curr_row);
     }
 
-    solve(runs, &est.per_image, 0, 0, width, &mut memo)
+    next_row[0]
 }
 
 #[cfg(test)]
@@ -4006,5 +3996,10 @@ mod tests {
             caller_input_ids_visual_deltas(&[200, 1], &heuristic_first).unwrap();
         assert_eq!(206 + load_d, 2799);
         assert_eq!(206 + exact_d, 2799);
+
+        // Oversized client-controlled runs/images fail closed immediately without OOM or stack overflow.
+        let huge_runs = vec![2usize; 10_000];
+        let huge_est = make_est(vec![(10, true); 10_000]);
+        assert_eq!(caller_input_ids_visual_deltas(&huge_runs, &huge_est), None);
     }
 }

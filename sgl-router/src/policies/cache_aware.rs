@@ -64,7 +64,7 @@ impl CacheAwarePolicy {
                 matched_prefix_blocks,
             );
             let remembered = !signal.media_winners.is_empty();
-            if !self.passes_cache_gate(input_tokens, matched_prefix_tokens, remembered) {
+            if !self.passes_cache_gate(prefix_tokens, matched_prefix_tokens, remembered) {
                 continue;
             }
             candidates.push(CacheCandidate {

@@ -244,7 +244,8 @@ fn parse_png(bytes: &[u8]) -> Option<(u32, u32)> {
                 return None;
             }
         } else if matches!(chunk_type, b"iTXt" | b"tEXt" | b"zTXt")
-            && bytes[data_start..data_end].starts_with(b"XML:com.adobe.xmp\0")
+            && (bytes[data_start..data_end].starts_with(b"XML:com.adobe.xmp\0")
+                || bytes[data_start..data_end].starts_with(b"Raw profile type exif\0"))
         {
             return None;
         } else if chunk_type == b"IEND" {

@@ -226,13 +226,14 @@ impl CacheAwarePolicy {
     ) -> Vec<Candidate<'e>> {
         let config = &self.config;
         let input = request.input_tokens;
+        let prefix_tokens = request.prefix_query_tokens.unwrap_or(input);
         let mut candidates: Vec<_> = engines
             .iter()
             .filter_map(|engine| {
                 let uncached_tokens = *uncached.get(engine.url.as_str())?;
                 let matched = input.saturating_sub(uncached_tokens);
                 config
-                    .is_cache_hit(input, matched, media_winners.contains(&engine.url))
+                    .is_cache_hit(prefix_tokens, matched, media_winners.contains(&engine.url))
                     .then_some(Candidate {
                         engine,
                         uncached_tokens,
