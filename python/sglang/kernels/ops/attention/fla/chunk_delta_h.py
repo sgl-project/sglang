@@ -20,6 +20,24 @@ from sglang.kernels.ops.attention.fla.utils import (
     is_nvidia_hopper,
 )
 
+def _is_gfx950() -> bool:
+    if not (torch.cuda.is_available() and torch.version.hip is not None):
+        return False
+    try:
+        gcn = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "") or ""
+        return "gfx950" in gcn or "gfx95" in gcn
+    except Exception:
+        return False
+
+_IS_GFX950_ENV_CUSTOM = any(
+    k in os.environ
+    for k in (
+        "SGLANG_GDN_CHUNK_H_BV",
+        "SGLANG_GDN_CHUNK_H_NUM_WARPS",
+        "SGLANG_GDN_CHUNK_H_NUM_STAGES",
+    )
+)
+
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8, 16]
 CHUNK_SIZE = 64
 GDN_CHUNK_H_BV = int(os.getenv("SGLANG_GDN_CHUNK_H_BV", "32"))
@@ -393,6 +411,57 @@ def chunk_gated_delta_rule_fwd_h(
 
     def grid(meta):
         return (N * H, triton.cdiv(V, meta["BV"]))
+
+    use_gfx950_fast = (
+        not _IS_GFX950_ENV_CUSTOM
+        and _is_gfx950()
+        and K <= 128
+        and V <= 128
+        and V % 16 == 0
+        and BT == 64
+    )
+    if use_gfx950_fast:
+        # MI355X verified (2004966): BV=16 for N*H<=24 doubles CTA count (96 vs 48 on 256 CUs,
+        # -24.05ms @ 24K_1seq, -15.09ms @ 16K, -7.07ms @ 8K, -3.51ms @ 4K); BV=32 for N*H>24
+        # (-3.54ms @ 24K_4seqs), both with num_warps=4, num_stages=4, matrix_instr_nonkdim=16.
+        bv_fast = 16 if (N * H <= 24) else 32
+        chunk_gated_delta_rule_fwd_kernel_h_blockdim64.fn[(N * H, triton.cdiv(V, bv_fast))](
+            k=k,
+            v=u,
+            w=w,
+            v_new=v_new,
+            g=g,
+            gk=gk,
+            h=h,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            stride_init_state=(initial_state.stride(0) if initial_state is not None else 0),
+            cu_seqlens=cu_seqlens,
+            chunk_offsets=chunk_offsets,
+            track_state=track_state,
+            track_chunk_idx=track_chunk_idx,
+            stride_track_state=(track_state.stride(0) if track_state is not None else 0),
+            T=T,
+            H=H,
+            Hg=Hg,
+            K=K,
+            V=V,
+            BT=BT,
+            BV=bv_fast,
+            USE_G=g is not None,
+            USE_GK=gk is not None,
+            USE_INITIAL_STATE=initial_state is not None,
+            INPLACE_UPDATE=inplace_update,
+            SAVE_NEW_VALUE=save_new_value,
+            IS_VARLEN=cu_seqlens is not None,
+            NT_BUCKET=_chunk_count_bucket(NT),
+            USE_EXP2=use_exp2,
+            TRACK_STATE=track_state is not None,
+            num_warps=4,
+            num_stages=4,
+            matrix_instr_nonkdim=16,
+        )
+        return h, v_new
 
     chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
         k=k,
