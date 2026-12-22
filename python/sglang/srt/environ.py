@@ -1274,6 +1274,8 @@ class Envs:
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_STREAM = EnvBool(True)
     # Kimi-K3 gfx950 prefill: all-to-all o_proj input onto row shards with full weight (+176 MB/layer)
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_O_PROJ = EnvBool(False)
+    # First eligible layer (zero-based) for row-sharded o_proj full weight. Set identically on every TP rank.
+    SGLANG_ROCM_K3_ROW_SHARDED_O_PROJ_START_LAYER = EnvInt(0)
     # Kimi-K3 gfx950 prefill: overlap o_proj GEMM and reduce-scatter across N row chunks (0/1 disables)
     SGLANG_ROCM_K3_O_PROJ_RS_CHUNKS = EnvInt(3)
     # Replicate BF16 shared experts for Kimi-K3 prefill on gfx950. Decode

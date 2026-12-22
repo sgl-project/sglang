@@ -1503,6 +1503,8 @@ def prepare_hip_paths(layer) -> None:
     if (
         getattr(layer.self_attn.o_proj, "row_shards", None) is not None
         and envs.SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_O_PROJ.get()
+        and layer.mlp.layer_idx
+        >= envs.SGLANG_ROCM_K3_ROW_SHARDED_O_PROJ_START_LAYER.get()
     ):
         from sglang.srt.models.kimi_k3_amd.row_shard_o_proj import gather_full_o_proj
 

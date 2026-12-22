@@ -2678,21 +2678,28 @@ class UnifiedRadixCache(BasePrefixCache):
     # ---- HiCache: Backup / LoadBack ----
 
     def backup_node_for_write_back(self, node_id: NodeId) -> bool:
-        """Synchronously back up one node (Full KV plus any unbacked component
-        state) and drain the ack -- the deferred-demote shape the eviction
-        loop runs for leaves, reusable by component evictors ahead of an
-        internal-state tombstone. Returns True once the backup is committed.
+        """Back up one node (Full KV plus any unbacked component state) and
+        drain or stream-fence the ack -- matching ``_demote_backed_up`` so
+        Mamba/SWA evictions avoid blocking the scheduler CPU thread when
+        stream-fenced write-back is safe. Returns True once committed.
         """
         # An auxiliary backup may already cover this node under another ack.
         # Finish it before building a new transfer and claiming ack ownership.
+        can_fence = self._can_fence_write_back_on_streams()
         if self.ongoing_write_through:
-            self.writing_check(write_back=True)
+            if can_fence:
+                self._fence_write_back_on_streams()
+            else:
+                self.writing_check(write_back=True)
         written = self._execute_and_commit_kv_backup(
             BackupKV(node_ids=[node_id]), write_back=True
         )
         if written is None:
             return False
-        self.writing_check(write_back=True)
+        if can_fence:
+            self._fence_write_back_on_streams()
+        else:
+            self.writing_check(write_back=True)
         return True
 
     def buffer_backup_pending(self, node_id: NodeId) -> bool:

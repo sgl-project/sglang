@@ -1378,7 +1378,7 @@ class MambaPoolHost(HostKVCache):
         # buffer must be pinned so the device can address it.
         row_bytes = state.stride(0) * state.element_size()
         return (
-            _is_cuda
+            (_is_cuda or _is_hip)
             and state.is_cuda
             and state.is_contiguous()
             and host_buf.is_contiguous()

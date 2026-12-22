@@ -3945,8 +3945,25 @@ class DFlashWorkerV2(BaseSpecWorker):
                 and batch.extend_lens is not None
                 and is_gfx95_supported()
                 and not get_parallel().attn_dp_enabled
-                and get_exec().graph.cuda_graph_config.prefill.backend
-                == Backend.DISABLED
+                and (
+                    get_exec().graph.cuda_graph_config.prefill.backend
+                    == Backend.DISABLED
+                    or (
+                        batch.input_ids is not None
+                        and (
+                            _pf_max_tok := (
+                                get_exec().graph.cuda_graph_config.prefill.max_bs
+                                or (
+                                    max(get_exec().graph.cuda_graph_config.prefill.bs)
+                                    if get_exec().graph.cuda_graph_config.prefill.bs
+                                    else None
+                                )
+                            )
+                        )
+                        is not None
+                        and batch.input_ids.shape[0] > _pf_max_tok
+                    )
+                )
                 and "KimiK31ForConditionalGeneration"
                 in self.model_runner.model_config.hf_config.architectures
             ):
