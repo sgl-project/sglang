@@ -272,18 +272,16 @@ def _preload_tensor_names(files: list[str], use_safetensors: bool) -> Collection
 
 
 def _preload_may_have_routed_weights(path: str, cfg: Any) -> bool:
-    from sglang.srt.configs.load_config import LoadConfig
+    from sglang.srt.configs.load_config import LoadConfig, LoadFormat
     from sglang.srt.model_loader.loader import DefaultModelLoader
 
     # Use the loader's shard selection. An adapter index can omit routed weights.
+    load_config = LoadConfig(load_format=cfg.load_format, download_dir=cfg.download_dir)
     # Adapters load as auto: LoRAAdapter.initialize_weights maps mistral, and
     # PreshardedModelLoader resets presharded before adapters load.
-    load_format = (
-        "auto" if cfg.load_format in ("mistral", "presharded") else cfg.load_format
-    )
-    loader = DefaultModelLoader(
-        LoadConfig(load_format=load_format, download_dir=cfg.download_dir)
-    )
+    if load_config.load_format in (LoadFormat.MISTRAL, LoadFormat.PRESHARDED):
+        load_config.load_format = LoadFormat.AUTO
+    loader = DefaultModelLoader(load_config)
     try:
         # Only the file set matters here; staggering by TP rank needs the parallel
         # config, which is published after server args resolve.

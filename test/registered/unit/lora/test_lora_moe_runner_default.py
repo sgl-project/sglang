@@ -311,20 +311,22 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
             lora_paths=[self.moe_adapter],
         )
 
-    def test_presharded_preload_reads_adapter_files_as_auto(self):
-        """--load-format presharded must not stop the runner probe on adapter files."""
+    def test_presharded_and_mistral_preload_read_adapter_files_as_auto(self):
+        """Presharded and Mistral load formats (any case) must probe PEFT adapter files."""
         import torch
         from safetensors.torch import save_file
 
         adapter = Path(self.moe_adapter)
         shared = "mlp.shared_experts.gate_proj.lora_A.weight"
         save_file({shared: torch.ones(2, 4)}, adapter / "adapter_model.safetensors")
-        self.assert_runner(
-            None,
-            quantization="fp8",
-            load_format="presharded",
-            lora_paths=[self.moe_adapter],
-        )
+        for load_format in ("presharded", "MISTRAL"):
+            with self.subTest(load_format=load_format):
+                self.assert_runner(
+                    None,
+                    quantization="fp8",
+                    load_format=load_format,
+                    lora_paths=[self.moe_adapter],
+                )
 
     def test_staggered_weight_file_order_does_not_need_parallel_config(self):
         """SGLANG_SORT_WEIGHT_FILES > 0 must not make the runner probe read the TP rank."""
