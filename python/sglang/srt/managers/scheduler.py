@@ -1980,6 +1980,9 @@ class Scheduler(
     def init_disaggregation(self):
         self.mm_receiver = None
         self.disagg_prefill_bootstrap_queue = None
+        # TP-consistent sliding window for disagg-prefill L3 prefetch admission.
+        self._pd_prefetch_reserved: dict[str, int] = {}
+        self._pd_prefetch_pending_rids: set[str] = set()
         self.disagg_prefill_transfer_queue = IndexedReqList(
             ListKind.PD_SENDING, abort=self._abort_prefill_transfer
         )
@@ -4594,6 +4597,101 @@ class Scheduler(
         for tokenized_req in recv_req:
             self.handle_generate_request(tokenized_req)
 
+    def _pd_prefetch_window_budget(self) -> tuple[int, int]:
+        """Return (total_window_tokens, bootstrap_subcap_tokens) for disagg-prefill
+        bounded L3 prefetch admission, or (0, 0) when inactive."""
+        if (
+            self.disaggregation_mode != DisaggregationMode.PREFILL
+            or not self.enable_hicache_storage
+            or self.enable_unified_cache_external_linker
+            or get_parallel().pp_size > 1
+            or self.disagg_prefill_bootstrap_queue is None
+        ):
+            return 0, 0
+        cc = getattr(self.tree_cache, "cache_controller", None)
+        host_pool = getattr(cc, "mem_pool_host", None)
+        host_size = int(getattr(host_pool, "size", 0) or 0)
+        if host_size <= 0:
+            return 0, 0
+        window_tokens = int(host_size * 0.75)
+        bootstrap_subcap = int(window_tokens * 0.35)
+        return window_tokens, bootstrap_subcap
+
+    def _pd_prefetch_page_round(self, n_tokens: int) -> int:
+        page_size = max(1, int(getattr(self.tree_cache, "page_size", 1) or 1))
+        return (max(0, int(n_tokens)) // page_size) * page_size
+
+    def _pd_prefetch_actual_need(self, req: Req) -> int:
+        fill_ids = getattr(req, "full_untruncated_fill_ids", None)
+        total_len = len(fill_ids) if fill_ids is not None else len(req.origin_input_ids)
+        return self._pd_prefetch_page_round(total_len - int(getattr(req, "prefix_len", 0) or 0))
+
+    def _release_pd_prefetch_reservation(self, rid: str) -> None:
+        self._pd_prefetch_reserved.pop(rid, None)
+        self._pd_prefetch_pending_rids.discard(rid)
+
+    def _drain_pd_prefetch_window(self) -> None:
+        """Issue deferred disagg-prefill L3 prefetches in queue order while
+        keeping reserved host-residency tokens within the L2 sliding window."""
+        window_tokens, bootstrap_subcap = self._pd_prefetch_window_budget()
+        if window_tokens <= 0:
+            return
+
+        waiting_rids = {r.rid for r in self.waiting_queue}
+        boot_queue = self.disagg_prefill_bootstrap_queue.queue
+        live_rids = waiting_rids | {r.rid for r in boot_queue}
+        # Guaranteed release on every exit path (admission, abort, timeout, retraction).
+        if self._pd_prefetch_reserved:
+            stale = [rid for rid in self._pd_prefetch_reserved if rid not in live_rids]
+            for rid in stale:
+                self._pd_prefetch_reserved.pop(rid, None)
+        if self._pd_prefetch_pending_rids:
+            self._pd_prefetch_pending_rids.intersection_update(live_rids)
+        if not self._pd_prefetch_pending_rids:
+            return
+
+        used = sum(self._pd_prefetch_reserved.values())
+        waiting_used = sum(
+            self._pd_prefetch_reserved.get(r.rid, 0) for r in self.waiting_queue
+        )
+        waiting_blocked = False
+        for req in self.waiting_queue:
+            if req.rid not in self._pd_prefetch_pending_rids:
+                continue
+            est = self._pd_prefetch_page_round(len(req.origin_input_ids))
+            if waiting_used == 0 or used + est <= window_tokens:
+                self._pd_prefetch_pending_rids.discard(req.rid)
+                self._prefetch_kvcache(req)
+                actual = self._pd_prefetch_actual_need(req)
+                if actual > 0:
+                    self._pd_prefetch_reserved[req.rid] = actual
+                    used += actual
+                    waiting_used += actual
+            else:
+                waiting_blocked = True
+                break
+
+        if waiting_blocked or bootstrap_subcap <= 0:
+            return
+
+        boot_used = sum(
+            self._pd_prefetch_reserved.get(r.rid, 0) for r in boot_queue
+        )
+        for req in boot_queue:
+            if req.rid not in self._pd_prefetch_pending_rids:
+                continue
+            est = self._pd_prefetch_page_round(len(req.origin_input_ids))
+            if used + est <= window_tokens and boot_used + est <= bootstrap_subcap:
+                self._pd_prefetch_pending_rids.discard(req.rid)
+                self._prefetch_kvcache(req)
+                actual = self._pd_prefetch_actual_need(req)
+                if actual > 0:
+                    self._pd_prefetch_reserved[req.rid] = actual
+                    used += actual
+                    boot_used += actual
+            else:
+                break
+
     def _prefetch_kvcache(self, req: Req, storage_hit_end: Optional[int] = None):
         if (
             self.enable_unified_cache_external_linker
@@ -4687,6 +4785,12 @@ class Scheduler(
                 req.storage_prefetch_retry_attempts,
             )
         self._prefetch_kvcache(req, storage_hit_end)
+        if self._pd_prefetch_window_budget()[0] > 0:
+            actual = self._pd_prefetch_actual_need(req)
+            if actual > 0:
+                self._pd_prefetch_reserved[req.rid] = actual
+            else:
+                self._pd_prefetch_reserved.pop(req.rid, None)
 
     def _prefetch_after_device_hit_loss(self, req: Req) -> bool:
         """Re-query an L3 range newly exposed by queue-time device eviction."""
@@ -4738,6 +4842,7 @@ class Scheduler(
             req.storage_prefetch_retry_attempts = 0
             req.storage_prefetch_last_match_len = None
             req.staged_prefetch_plan = None
+            self._release_pd_prefetch_reservation(req.rid)
         if self.disaggregation_mode == DisaggregationMode.NULL:
             if self._abort_on_queued_limit(req):
                 return
@@ -4751,11 +4856,15 @@ class Scheduler(
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
-            self._prefetch_kvcache(req)
             self.disagg_prefill_bootstrap_queue.add(
                 req, self.model_config.num_key_value_heads
             )
             req.time_stats.set_prefill_bootstrap_queue_entry_time()
+            if self._pd_prefetch_window_budget()[0] > 0:
+                self._pd_prefetch_pending_rids.add(req.rid)
+                self._drain_pd_prefetch_window()
+            else:
+                self._prefetch_kvcache(req)
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
             self.disagg_decode_prealloc_queue.add(req, is_retracted=is_retracted)
             if not is_retracted:
@@ -5163,8 +5272,10 @@ class Scheduler(
             self.tree_cache.check_hicache_events()
             # Keep _pending_preload_consumer_index strictly TP-rank-deterministic:
             # only clear it synchronously in get_new_batch_prefill when consumed.
-            if self.enable_hicache_storage and should_retry_storage_prefetch:
-                self._process_storage_prefetch_retries()
+            if self.enable_hicache_storage:
+                self._drain_pd_prefetch_window()
+                if should_retry_storage_prefetch:
+                    self._process_storage_prefetch_retries()
 
     @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
     def get_next_batch_to_run(
@@ -5925,6 +6036,10 @@ class Scheduler(
                 or self.enable_lmcache
                 or self.enable_unified_cache_external_linker
             ):
+                if req.rid in self._pd_prefetch_pending_rids:
+                    if bounded_active:
+                        self.schedule_planner.mark_admission_skipped(req)
+                    continue
                 prefetch_done = self.tree_cache.check_prefetch_progress(
                     req.cache_request_handle
                 )
@@ -6065,6 +6180,10 @@ class Scheduler(
             [req for req in admitted if req is not new_chunked_req],
             self.prefill_launched_reqs,
         )
+        if self._pd_prefetch_reserved or self._pd_prefetch_pending_rids:
+            for req in can_run_list:
+                self._release_pd_prefetch_reservation(req.rid)
+            self._drain_pd_prefetch_window()
         if adder.preempt_list:
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
