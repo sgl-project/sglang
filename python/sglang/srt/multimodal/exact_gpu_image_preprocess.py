@@ -561,6 +561,26 @@ class ExactGpuGlm5NextImageProcessor(glm5_next.Glm5NextImageProcessor):
 class ExactGpuPaddleOCRVLImageProcessor(paddleocr_vl.PaddleOCRVLImageProcessor):
     """PaddleOCRVLImageProcessor whose CUDA results equal its CPU results."""
 
+    _exact_fast_cache: Optional[tuple] = None
+
+    def preprocess(self, images, *args, **kwargs) -> BatchFeature:
+        fast = _try_fast_cuda_tensor_preprocess(
+            self,
+            images,
+            args,
+            kwargs,
+            config_signature=(
+                _common_config_signature(self),
+                _size_signature(self.size),
+            ),
+            canvas_of=_paddleocr_vl_canvas,
+            reads_size=True,
+            navit=True,
+        )
+        if fast is not None:
+            return fast
+        return super().preprocess(images, *args, **kwargs)
+
     def _preprocess(self, images: list[torch.Tensor], *args, **kwargs) -> BatchFeature:
         return _preprocess(
             self,

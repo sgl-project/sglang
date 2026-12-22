@@ -178,6 +178,26 @@ class TestExactGpuImagePreprocess(CustomTestCase):
                         exact(batch, device="cuda", **options),
                     )
 
+    def test_decoded_cuda_tensors_equal_hf_cpu_output(self):
+        """CUDA uint8 lists without a resample override skip HF's preparation."""
+        images = [
+            torch.from_numpy(_natural_image(*size)).permute(2, 0, 1).contiguous()
+            for size in ((37, 53), (333, 777), (1080, 1920))
+        ]
+        for name, (hf_class, config) in _CONFIGS.items():
+            with self.subTest(config=name):
+                exact = _exact_image_processor(name)
+                actual = exact(
+                    [image.cuda() for image in images],
+                    device="cuda",
+                    return_tensors="pt",
+                )
+                self.assertIsNotNone(exact._exact_fast_cache)
+                self._assert_same_features(
+                    hf_class(**config)(images, device="cpu", return_tensors="pt"),
+                    actual,
+                )
+
     def test_resample_without_exact_kernel_keeps_hf_cuda_path(self):
         image = Image.fromarray(_natural_image(301, 457))
         for name in ("qwen3.6", "glm-5.3-flash", "paddleocr-vl"):

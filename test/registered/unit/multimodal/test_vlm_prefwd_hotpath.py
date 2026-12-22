@@ -39,6 +39,9 @@ from transformers.models.glm5_next.image_processing_glm5_next import (
     Glm5NextImageProcessor,
 )
 from transformers.models.glm46v.image_processing_glm46v import Glm46VImageProcessor
+from transformers.models.paddleocr_vl.image_processing_paddleocr_vl import (
+    PaddleOCRVLImageProcessor,
+)
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import GenerateReqInput
@@ -1412,6 +1415,7 @@ class TestPoolRecycleAndExactGpuWrapper(CustomTestCase):
             Glm4vImageProcessor,
             Glm46VImageProcessor,
             Glm5NextImageProcessor,
+            PaddleOCRVLImageProcessor,
         ):
             with self.subTest(cls=cls.__name__):
                 shared = SimpleNamespace(image_processor=cls())
