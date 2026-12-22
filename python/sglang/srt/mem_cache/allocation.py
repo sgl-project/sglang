@@ -8,7 +8,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.memory.allocator import batch_scan_width
+from sglang.kernels.ops.memory.allocator import append_in_page, batch_scan_width
 from sglang.kernels.ops.memory.common import (
     get_last_loc_triton,
     get_last_loc_triton_safe,
@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.common import (
     evict_from_tree_cache,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+from sglang.srt.mem_cache.kv.requests import RequestTable
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import attention_backends, get_parallel, get_schedule
@@ -150,6 +151,11 @@ def get_last_loc(
     req_pool_indices_tensor: torch.Tensor,
     prefix_lens_tensor: torch.Tensor,
 ) -> torch.Tensor:
+    if req_to_token.device.type == "cpu":
+        return get_last_loc_torch(
+            req_to_token, req_pool_indices_tensor, prefix_lens_tensor
+        )
+
     prefill_backend, decode_backend = attention_backends()
     uses_triton_dispatch = prefill_backend not in (
         "ascend",
@@ -779,10 +785,26 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
     seq_lens_gpu = batch.seq_lens
     bs = seq_lens_gpu.shape[0]
 
+    page_size = _alloc_page_size(batch)
     fused_write = False
-    if _alloc_page_size(batch) == 1:
+    if page_size == 1:
         # Non-paged allocation
         out_cache_loc = alloc_token_slots(batch.tree_cache, bs * token_per_req)
+    elif (
+        _is_cuda
+        and token_per_req == 1
+        and not batch.model_config.is_encoder_decoder
+        and type(batch.req_to_token_pool) is RequestTable
+        and batch.tree_cache.token_to_kv_pool_allocator.stage_capacity is None
+        and not get_parallel().dcp_enabled
+        and not (batch.seq_lens_cpu % page_size == 0).any().item()
+    ):
+        # No new virtual page or window binding. Auxiliary slots and logical
+        # ownership still advance in the common tail below.
+        out_cache_loc = append_in_page(
+            batch.req_to_token_pool.req_to_token, batch.req_pool_indices, seq_lens_gpu
+        )
+        fused_write = True
     else:
         # Paged allocation
         fused_write = (
@@ -895,6 +917,31 @@ def _device_type(batch: ScheduleBatch) -> str:
     return torch.device(batch.device).type
 
 
+def _assign_req_to_token_pool_torch(
+    req_pool_indices: torch.Tensor,
+    req_to_token: torch.Tensor,
+    start_offset: torch.Tensor,
+    end_offset: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    batch_size: int,
+):
+    starts = start_offset.reshape(-1)[:batch_size].long()
+    rows = req_pool_indices.reshape(-1)[:batch_size].long()
+    lengths = end_offset.reshape(-1)[:batch_size].long() - starts
+    if (lengths < 0).any():
+        raise ValueError("Host KV index update has an end offset before its start.")
+    total = int(lengths.sum())
+    if total != out_cache_loc.numel():
+        raise ValueError("Host KV index update does not match the allocated slots.")
+
+    # Each request writes its slice of out_cache_loc to table[row, start:end].
+    slot_offsets = lengths.cumsum(0) - lengths
+    columns = (starts - slot_offsets).repeat_interleave(lengths, output_size=total)
+    columns += torch.arange(total, device=req_to_token.device)
+    rows = rows.repeat_interleave(lengths, output_size=total)
+    req_to_token[rows, columns] = out_cache_loc.reshape(-1).to(req_to_token.dtype)
+
+
 def assign_req_to_token_pool_func(
     req_pool_indices: torch.Tensor,
     req_to_token: torch.Tensor,
@@ -911,6 +958,17 @@ def assign_req_to_token_pool_func(
             end_offset,
             out_cache_loc,
             req_to_token.shape[1],
+        )
+        return
+    if req_to_token.device.type == "cpu":
+        # External platforms may keep the request table and its indices on the host.
+        _assign_req_to_token_pool_torch(
+            req_pool_indices,
+            req_to_token,
+            start_offset,
+            end_offset,
+            out_cache_loc,
+            batch_size,
         )
         return
     assign_req_to_token_pool[(batch_size,)](
