@@ -21,16 +21,16 @@ The allowed types and the scope and hardware rules: https://docs.sglang.io/docs/
 
 ## Checklist
 
-- [ ] Format your code according to the [Format code with pre-commit](https://docs.sglang.io/developer_guide/contribution_guide.html#format-code-with-pre-commit).
-- [ ] Add unit tests according to the [Run and add unit tests](https://docs.sglang.io/developer_guide/contribution_guide.html#run-and-add-unit-tests).
-- [ ] Update documentation according to [Write documentations](https://docs.sglang.io/developer_guide/contribution_guide.html#write-documentations).
-- [ ] Provide accuracy and speed benchmark results according to [Test the accuracy](https://docs.sglang.io/developer_guide/contribution_guide.html#test-the-accuracy) and [Benchmark the speed](https://docs.sglang.io/developer_guide/contribution_guide.html#benchmark-the-speed).
-- [ ] Follow the SGLang code style [guidance](https://docs.sglang.io/developer_guide/contribution_guide.html#code-style-guidance).
+- [ ] Format your code according to the [Format code with pre-commit](https://docs.sglang.io/docs/developer_guide/contribution_guide#format-code-with-pre-commit).
+- [ ] Add unit tests according to the [Run and add unit tests](https://docs.sglang.io/docs/developer_guide/contribution_guide#run-and-add-unit-tests).
+- [ ] Update documentation according to [Write documentation](https://docs.sglang.io/docs/developer_guide/contribution_guide#write-documentation).
+- [ ] Provide accuracy and speed benchmark results according to [Test the accuracy](https://docs.sglang.io/docs/developer_guide/contribution_guide#test-the-accuracy) and [Benchmark the speed](https://docs.sglang.io/docs/developer_guide/contribution_guide#benchmark-the-speed).
+- [ ] Follow the SGLang code style [guidance](https://docs.sglang.io/docs/developer_guide/contribution_guide#code-style-guidance).
 
 ## Review and Merge Process
 
 1. Ping Merge Oncalls to start the process. See the [PR Merge Process](https://github.com/sgl-project/sglang/blob/main/.github/MAINTAINER.md#pull-request-merge-process).
 2. Get approvals from [CODEOWNERS](https://github.com/sgl-project/sglang/blob/main/.github/CODEOWNERS) and other reviewers.
-3. Trigger CI tests with [comments](https://docs.sglang.io/developer_guide/contribution_guide.html#how-to-trigger-ci-tests) or contact authorized users to do so.
+3. Trigger CI tests with [comments](https://docs.sglang.io/docs/developer_guide/contribution_guide#how-to-trigger-ci-tests) or contact authorized users to do so.
    - Common commands include `/tag-and-rerun-ci`, `/approve-ci`, `/rerun-failed-ci`
 4. After green CI and required approvals, ask Merge Oncalls or people with Write permission to merge the PR.
