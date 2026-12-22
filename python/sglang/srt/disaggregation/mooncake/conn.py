@@ -821,7 +821,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if now - getattr(self, "_last_slow_xfer_log", 0.0) >= 2.0:
                     self._last_slow_xfer_log = now
                     logger.warning(
-                        "[PD_SLOW_XFER] kind=PAGE_ROW_STAGED dt=%.3fs pages=%d runs=1 entries=1 wqes=1 bytes=%d peer=%s",
+                        "[PD_SLOW_XFER] kind=PAGE_ROW_STAGED dt=%.3fs pages=%d ranges=1 bytes=%d peer=%s",
                         dt,
                         num_pages,
                         local_bytes,
@@ -3536,6 +3536,30 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
                             target_rank_registration_info
                         )
+                        dst_pr_bytes = sum(
+                            target_rank_registration_info.dst_kv_item_lens or ()
+                        )
+                        dst_pr_entries = len(
+                            target_rank_registration_info.dst_kv_item_lens or ()
+                        )
+                        if (
+                            self.is_page_row_staging_enabled()
+                            and self.kv_buffer_tensors.get("has_index_k", False)
+                            and StateType.MINIMAX_INDEX_K in self.kv_args.state_types
+                        ):
+                            _idx_i = self.kv_args.state_types.index(
+                                StateType.MINIMAX_INDEX_K
+                            )
+                            if _idx_i < len(
+                                target_rank_registration_info.dst_state_item_lens or ()
+                            ):
+                                _dst_idx_lens = (
+                                    target_rank_registration_info.dst_state_item_lens[
+                                        _idx_i
+                                    ]
+                                )
+                                dst_pr_bytes += sum(_dst_idx_lens)
+                                dst_pr_entries += len(_dst_idx_lens)
                         page_row_staged_peer = (
                             self.is_page_row_staging_enabled()
                             and staging_strategy is not None
@@ -3543,6 +3567,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             and self.attn_tp_size
                             == target_rank_registration_info.dst_attn_tp_size
                             and target_rank_registration_info.staging_total_size > 0
+                            and dst_pr_bytes
+                            == int(self.kv_buffer_tensors["bytes_per_page"])
+                            and dst_pr_entries
+                            == len(self.kv_buffer_tensors["entry_ptrs"])
                         )
                         if (
                             len(kv_chunk.prefill_kv_indices) == 0
