@@ -175,6 +175,8 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     "return_output_ids",
     # Rust-server generation bypasses the TokenizerManager that records.
     "speculative_token_map_record",
+    # Rust-server chat does not yet accept forwarded prompt token IDs.
+    "accept_forwarded_prompt_token_ids",
 )
 
 
