@@ -501,6 +501,10 @@ class MambaMixer2(torch.nn.Module):
             )
         elif conv1d_weight.dim() == 2:
             conv_weights = conv1d_weight
+        else:
+            raise ValueError(
+                f"Expected 2D or 3D conv1d weight, got {conv1d_weight.dim()}D"
+            )
 
         # - get hidden_states, B and C after depthwise convolution.
         split_hidden_states_B_C_fn = lambda hidden_states_B_C: torch.split(

@@ -313,7 +313,11 @@ class NemotronHMoE(nn.Module):
             scoring_func="sigmoid",
             correction_bias=self.gate.e_score_correction_bias,
             routed_scaling_factor=self.routed_scaling_factor,
-            apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
+            apply_routed_scaling_factor_on_output=(
+                True
+                if _is_cpu
+                else self.experts.should_fuse_routed_scaling_factor_in_topk
+            ),
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
@@ -525,13 +529,6 @@ class NemotronHMoE(nn.Module):
             hidden_states,
             forward_batch=forward_batch,
         )
-        # TODO: fuse routed factor scaling into kernel
-        if (
-            _is_cpu
-            and self.routed_scaling_factor is not None
-            and not self.experts.should_fuse_routed_scaling_factor_in_topk
-        ):
-            final_hidden_states *= self.routed_scaling_factor
 
         if self.use_latent_moe:
             final_hidden_states = self._apply_latent_projection(

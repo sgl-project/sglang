@@ -51,23 +51,6 @@ inline void copy_mul_stub(scalar_t* __restrict__ out, const input_t* __restrict_
   }
 }
 
-template <typename scalar_t, typename input_t>
-inline void
-copy_mul_nt_stub(scalar_t* __restrict__ out, const input_t* __restrict__ input, float weight, int64_t size) {
-  if constexpr (std::is_same_v<scalar_t, at::BFloat16> && std::is_same_v<input_t, float>) {
-    if (size == 32) {
-      __m512 wv = _mm512_set1_ps(weight);
-      __m512 x0 = _mm512_mul_ps(_mm512_loadu_ps(input), wv);
-      __m512 x1 = _mm512_mul_ps(_mm512_loadu_ps(input + 16), wv);
-      __m512i res = (__m512i)_mm512_cvtne2ps_pbh(x1, x0);
-      _mm512_stream_si512(reinterpret_cast<__m512i*>(out), res);
-      return;
-    }
-  }
-  // Fallback in case BLOCK_N is not 32
-  copy_mul_stub(out, input, weight, size);
-}
-
 // acc from [topk, K] to [K]
 template <typename scalar_t>
 inline void sum_stub(scalar_t* __restrict__ out, const scalar_t* __restrict__ input, int64_t topk, int64_t K) {
@@ -175,27 +158,6 @@ inline void gelu_and_mul_stub(
     auto [y0, y1] = load_float_vec2(input2 + d);
     x0 = fast_gelu(x0) * y0;
     x1 = fast_gelu(x1) * y1;
-    bVec out_vec = convert_from_float_ext<scalar_t>(x0, x1);
-    out_vec.store(out + d);
-  }
-}
-
-template <typename scalar_t, typename input_t>
-inline void relu2_stub(scalar_t* __restrict__ out, const input_t* __restrict__ input, int64_t size) {
-  static_assert(
-      std::is_same_v<input_t, float> || std::is_same_v<input_t, scalar_t>,
-      "relu2_stub only supports input_t == float or input_t == scalar_t");
-  using bVec = at::vec::Vectorized<scalar_t>;
-  using fVec = at::vec::Vectorized<float>;
-  const fVec zero = fVec(0.f);
-
-#pragma GCC unroll 4
-  for (int64_t d = 0; d < size; d += bVec::size()) {
-    auto [x0, x1] = load_float_vec2(input + d);
-    x0 = at::vec::maximum(x0, zero);
-    x1 = at::vec::maximum(x1, zero);
-    x0 = x0 * x0;
-    x1 = x1 * x1;
     bVec out_vec = convert_from_float_ext<scalar_t>(x0, x1);
     out_vec.store(out + d);
   }

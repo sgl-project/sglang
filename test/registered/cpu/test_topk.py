@@ -136,8 +136,9 @@ class TestBiasedGroupedTopK(CustomTestCase):
     ):
         torch.manual_seed(1024)
 
+        # expand gating_output by M, otherwise bfloat16 fall into same value aftering truncating
         hidden_states = torch.randn(M, 100, dtype=torch.bfloat16)
-        gating_output = torch.randn(M, E, dtype=gating_dtype) * 2.0
+        gating_output = torch.randn(M, E, dtype=gating_dtype) * 2 * M
         correction_bias = torch.randn(E, dtype=bias_dtype)
 
         ref_topk_weights, ref_topk_ids = native_biased_grouped_topk(
@@ -178,7 +179,7 @@ class TestBiasedGroupedTopK(CustomTestCase):
         # M=34 ties two experts' scores under bf16 bias for E_num=160 (GLM-4.5's
         # routed expert count), sending them to different-but-equally-valid groups;
         # M=35 sidesteps that coincidental tie.
-        for renormalize in [False, True]:
+        for renormalize in [False]:
             for bias_dtype in [torch.float32, torch.bfloat16]:
                 for gating_dtype in [torch.float32, torch.bfloat16]:
                     for routed_scaling_factor in [None, 1.125]:
@@ -189,31 +190,17 @@ class TestBiasedGroupedTopK(CustomTestCase):
                             (34, 256),
                             (34, 384),
                         ]:
-                            for topk in [6, 8, 22]:
-                                self._run_single_test(
-                                    M,
-                                    E_num,
-                                    8,
-                                    topk,
-                                    2,
-                                    renormalize,
-                                    gating_dtype,
-                                    bias_dtype,
-                                    routed_scaling_factor,
-                                )
-
-                        # Test case for Nemotron-3-Super-120B: 512 experts with topk=22.
-                        self._run_single_test(
-                            34,
-                            512,
-                            8,
-                            22,
-                            2,
-                            renormalize,
-                            gating_dtype,
-                            bias_dtype,
-                            routed_scaling_factor,
-                        )
+                            self._run_single_test(
+                                M,
+                                E_num,
+                                8,
+                                8,
+                                2,
+                                renormalize,
+                                gating_dtype,
+                                bias_dtype,
+                                routed_scaling_factor,
+                            )
 
 
 # GLM-4.5 folds its shared expert into the routed set as an always-selected

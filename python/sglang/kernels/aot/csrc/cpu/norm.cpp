@@ -915,14 +915,21 @@ at::Tensor mamba_gated_rmsnorm_cpu(
     using bVec = at::vec::Vectorized<scalar_t>;
     using fVec = at::vec::Vectorized<float>;
     constexpr int64_t kVecSize = bVec::size();
+    constexpr int64_t kStackBufSize = 4096;
     const scalar_t* in_ptr = input.data_ptr<scalar_t>();
     const scalar_t* g_ptr = gate.data_ptr<scalar_t>();
     const scalar_t* w_ptr = w.data_ptr<scalar_t>();
     scalar_t* out_ptr = output.data_ptr<scalar_t>();
-    const fVec one(1.f);
+
+    const int num_threads = at::get_num_threads();
+    at::Tensor scratch = group_size > kStackBufSize
+                             ? at::empty({num_threads, group_size}, input.options().dtype(at::kFloat))
+                             : at::Tensor();
+    float* scratch_ptr = scratch.defined() ? scratch.data_ptr<float>() : nullptr;
 
     at::parallel_for(0, M * ngroups, 0, [&](int64_t begin, int64_t end) {
-      std::vector<float> buf(group_size);
+      alignas(64) float stack_buf[kStackBufSize];
+      float* __restrict__ buf = scratch_ptr != nullptr ? scratch_ptr + at::get_thread_num() * group_size : stack_buf;
       for (int64_t i = begin; i < end; ++i) {
         const int64_t m = i / ngroups;
         const int64_t off = (i % ngroups) * group_size;
@@ -938,10 +945,10 @@ at::Tensor mamba_gated_rmsnorm_cpu(
         for (; d <= group_size - kVecSize; d += kVecSize) {
           auto [x0, x1] = at::vec::convert_to_float<scalar_t>(bVec::loadu(x + d));
           auto [g0, g1] = at::vec::convert_to_float<scalar_t>(bVec::loadu(g + d));
-          x0 = x0 * (g0 / (one + g0.neg().exp_u20()));
-          x1 = x1 * (g1 / (one + g1.neg().exp_u20()));
-          x0.store(buf.data() + d);
-          x1.store(buf.data() + d + fVec::size());
+          x0 = x0 * fast_silu(g0);
+          x1 = x1 * fast_silu(g1);
+          x0.store(buf + d);
+          x1.store(buf + d + fVec::size());
           acc = at::vec::fmadd(x0, x0, acc);
           acc = at::vec::fmadd(x1, x1, acc);
         }
@@ -959,8 +966,8 @@ at::Tensor mamba_gated_rmsnorm_cpu(
         d = 0;
         for (; d <= group_size - kVecSize; d += kVecSize) {
           auto [w0, w1] = at::vec::convert_to_float<scalar_t>(bVec::loadu(wp + d));
-          fVec v0 = fVec::loadu(buf.data() + d) * vrs * w0;
-          fVec v1 = fVec::loadu(buf.data() + d + fVec::size()) * vrs * w1;
+          fVec v0 = fVec::loadu(buf + d) * vrs * w0;
+          fVec v1 = fVec::loadu(buf + d + fVec::size()) * vrs * w1;
           convert_from_float_ext<scalar_t>(v0, v1).store(y + d);
         }
         for (; d < group_size; ++d) {

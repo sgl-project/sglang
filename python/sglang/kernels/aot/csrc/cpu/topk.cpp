@@ -504,8 +504,8 @@ void biased_grouped_topk_kernel_impl(
     alignas(64) float scores2[NUM_EXPERTS];
 
     using elem_t = std::pair<float, int32_t>;
-    alignas(64) elem_t queue[NUM_EXPERTS];
-    alignas(64) elem_t queue2[NUM_EXPERTS];
+    std::vector<elem_t> queue(num_groups);
+    std::vector<elem_t> queue2(topk_group * num_experts_per_group);
 
     for (int64_t i = begin; i < end; ++i) {
       // do sigmoid to get scores
@@ -513,36 +513,39 @@ void biased_grouped_topk_kernel_impl(
       apply_bias<param_t, NUM_EXPERTS>(scores2, scores, bias);
 
       for (int64_t g = 0; g < num_groups; ++g) {
-        float top1 = -std::numeric_limits<float>::infinity();
-        float top2 = -std::numeric_limits<float>::infinity();
-        int32_t top1_idx = -1;
-        int32_t top2_idx = -1;
+        // find the max
+        float gmax = at::vec::reduce_all<float>(
+            [](Vec& x, Vec& y) { return at::vec::maximum(x, y); },
+            scores2 + g * num_experts_per_group,
+            num_experts_per_group);
 
+        // find position of first max,
+        // note that we may have multiple max values.
+        int first_max_idx = -1;
         for (int64_t e = 0; e < num_experts_per_group; ++e) {
-          int32_t expert_idx = g * num_experts_per_group + e;
-          float v = scores2[expert_idx];
-
-          if (v > top1 || (v == top1 && (top1_idx < 0 || expert_idx < top1_idx))) {
-            top2 = top1;
-            top2_idx = top1_idx;
-            top1 = v;
-            top1_idx = expert_idx;
-          } else if (v > top2 || (v == top2 && (top2_idx < 0 || expert_idx < top2_idx))) {
-            top2 = v;
-            top2_idx = expert_idx;
+          if (scores2[g * num_experts_per_group + e] == gmax) {
+            first_max_idx = g * num_experts_per_group + e;
+            break;
           }
         }
 
-        queue[g] = {top1 + top2, g};
+        // find the 2nd max
+        scores2[first_max_idx] = -std::numeric_limits<float>::infinity();
+        float gmax2 = at::vec::reduce_all<float>(
+            [](Vec& x, Vec& y) { return at::vec::maximum(x, y); },
+            scores2 + g * num_experts_per_group,
+            num_experts_per_group);
+        // restore scores for choice
+        scores2[first_max_idx] = gmax;
+
+        queue[g] = {gmax + gmax2, g};
       }
 
       // find group topk
-      std::partial_sort(queue, queue + topk_group, queue + num_groups, [](const elem_t& x, const elem_t& y) -> bool {
-        if (x.first != y.first) {
-          return x.first > y.first;
-        }
-        return x.second < y.second;
-      });
+      std::partial_sort(
+          queue.begin(), queue.begin() + topk_group, queue.end(), [](const elem_t& x, const elem_t& y) -> bool {
+            return x.first > y.first;
+          });
 
       for (int64_t g = 0; g < topk_group; ++g) {
         int32_t group_idx = queue[g].second;
@@ -552,16 +555,9 @@ void biased_grouped_topk_kernel_impl(
         }
       }
 
-      // find global topk
       std::partial_sort(
-          queue2,
-          queue2 + routed_count,
-          queue2 + topk_group * num_experts_per_group,
-          [](const elem_t& x, const elem_t& y) -> bool {
-            if (x.first != y.first) {
-              return x.first > y.first;
-            }
-            return x.second < y.second;
+          queue2.begin(), queue2.begin() + routed_count, queue2.end(), [](const elem_t& x, const elem_t& y) -> bool {
+            return x.first > y.first;
           });
 
       for (int64_t j = 0; j < routed_count; ++j) {
@@ -978,9 +974,6 @@ std::tuple<at::Tensor, at::Tensor> biased_grouped_topk_cpu(
         break;
       case 384:
         LAUNCH_BIASED_GROUPED_TOPK_KERNEL(384);
-        break;
-      case 512:
-        LAUNCH_BIASED_GROUPED_TOPK_KERNEL(512);
         break;
       default:
         TORCH_CHECK(false, "Unexpected num_experts: ", num_experts);
