@@ -280,7 +280,7 @@ def bootstrap_http_server_process(
         load_plugins()
         apply_plugin_hooks()
 
-        from sglang.multimodal_gen.runtime import launch_server
+        from sglang.multimodal_gen.runtime.entrypoints import launch_server
 
         materialized = server_args.materialize()
 
