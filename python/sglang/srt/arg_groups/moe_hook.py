@@ -993,12 +993,17 @@ def deepep_v2_max_dispatch_tokens_per_rank(server_args: Any = None) -> int:
     capacity = getattr(record, "_deepep_v2_max_dispatch_tokens_per_rank", None)
     if capacity is not None:
         return capacity
-    prefill_tokens = required_deepep_v2_prefill_tokens_per_rank(server_args)
+    mode = resolved_view(server_args).disaggregation_mode
+    prefill_tokens = (
+        0
+        if mode == "decode"
+        else required_deepep_v2_prefill_tokens_per_rank(server_args)
+    )
     graph_bs, tokens_per_req = _decode_graph_dispatch_tokens_per_rank(server_args)
     capacity = max(prefill_tokens, graph_bs * tokens_per_req)
     # Eager decode can exceed both a small prefill chunk and the largest
     # captured graph. Preserve the old default for decode-capable ranks.
-    if resolved_view(server_args).disaggregation_mode != "prefill":
+    if mode != "prefill":
         capacity = max(capacity, 128)
     record._deepep_v2_max_dispatch_tokens_per_rank = capacity
     return capacity

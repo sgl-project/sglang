@@ -5083,6 +5083,24 @@ class TestDeepEPv2Args(CustomTestCase):
         with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128):
             validate_deepep_v2_dispatch_token_budget(args)
 
+    def test_unset_decode_capacity_ignores_unused_prefill_budget(self):
+        for graph_bs, expected in ((64, 128), (256, 256)):
+            with self.subTest(graph_bs=graph_bs), _without_deepep_v2_capacity_env():
+                args = self._args(
+                    chunked_prefill_size=16384,
+                    max_prefill_tokens=16384,
+                    tp_size=8,
+                    ep_size=8,
+                    attn_dp_size=1,
+                    disaggregation_mode="decode",
+                )
+                args._model_config.hf_config.architectures = ["ErgoForCausalLM"]
+                args.cuda_graph_config.decode.max_bs = graph_bs
+                validate_deepep_v2_dispatch_token_budget(args)
+                self.assertEqual(
+                    moe_hook.deepep_v2_max_dispatch_tokens_per_rank(args), expected
+                )
+
     def test_decode_graph_capacity_boundaries(self):
         for max_bs, raises in ((128, False), (129, True)):
             args = self._args(
