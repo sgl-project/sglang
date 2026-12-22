@@ -46,6 +46,7 @@ def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None) 
     back to the platform default, with a warning when ``algo_label`` names the
     caller.
     """
+
     def _platform_fallback() -> str:
         # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
         if is_cpu():

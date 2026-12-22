@@ -255,9 +255,7 @@ class TestFractionalQ4IntelAMX(CustomTestCase):
                 for m in (1, 5, 64):
                     x = torch.randn(m, k, dtype=dtype)
                     b = bias.to(dtype) if use_bias else None
-                    ref = x.float() @ weight.t() + (
-                        b.float() if b is not None else 0.0
-                    )
+                    ref = x.float() @ weight.t() + (b.float() if b is not None else 0.0)
                     got = amx.apply(layer, x, b).float()
                     # Per-token int8 activations bound the error to ~1% of the output scale.
                     err = (got - ref).abs().max() / ref.abs().max()
@@ -284,9 +282,7 @@ class TestFractionalQ4IntelAMX(CustomTestCase):
                     b = bias if use_bias else None
                     for m in (1, 5, 64):
                         x = torch.randn(m, k, dtype=dtype)
-                        ref = x.float() @ ref_weight.t() + (
-                            b if b is not None else 0.0
-                        )
+                        ref = x.float() @ ref_weight.t() + (b if b is not None else 0.0)
                         got = torch.ops.sgl_kernel.int4_scaled_mm_cpu(
                             x,
                             layer.weight_packed,

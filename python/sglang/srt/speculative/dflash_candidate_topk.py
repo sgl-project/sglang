@@ -102,9 +102,7 @@ def _project_candidate_logits(
         if use_bf16_dispatch:
             return bf16_gemm_dispatch(h, weight[:num_org], None)
         if use_intel_amx_backend(lm_head):
-            logits = torch.ops.sgl_kernel.weight_packed_linear(
-                h, weight, None, True
-            )
+            logits = torch.ops.sgl_kernel.weight_packed_linear(h, weight, None, True)
             if logits.shape[-1] > num_org:
                 logits[:, num_org:] = float("-inf")
             return logits

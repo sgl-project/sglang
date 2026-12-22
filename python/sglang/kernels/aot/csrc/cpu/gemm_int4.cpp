@@ -387,8 +387,8 @@ inline void tinygemm_kernel_int4_w4a8_small_m(
 #endif
 
 template <typename scalar_t>
-inline void compute_row_group_sums(
-    float* __restrict__ sums, const scalar_t* __restrict__ row, int64_t K, int64_t group_size) {
+inline void
+compute_row_group_sums(float* __restrict__ sums, const scalar_t* __restrict__ row, int64_t K, int64_t group_size) {
   using bVec = at::vec::Vectorized<scalar_t>;
   using fVec = at::vec::Vectorized<float>;
   constexpr int64_t kVecSize = bVec::size();
