@@ -1,8 +1,5 @@
 from typing import Optional, Tuple
 
-import sglang.kernels.tilelang_hip_preload  # noqa: F401
-
-# isort: split
 import tilelang
 import tilelang.language as T
 import torch
