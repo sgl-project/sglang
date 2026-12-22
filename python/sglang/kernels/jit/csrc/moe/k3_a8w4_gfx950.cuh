@@ -2306,34 +2306,25 @@ __global__ __launch_bounds__(256, 2) void fused_decode_unified_nw4_kernel(const 
 
   u32x4 a_ring[2];
   u32x4 b_ring[2][2][2];
-  u32 s_ring[2][2];
 
   auto issue_a = [&](int aslot, int slab) { a_ring[aslot] = ld_b128(a_rsrc, st_voff, to_sgpr((u32)slab * kKStep)); };
   auto stage_a = [&](int aslot) {
     if (st_live) *reinterpret_cast<u32x4*>(a_lds + aslot * SLAB_BYTES + st_lds_off) = a_ring[aslot];
-  };
-  auto wait_b = [&](auto bs_tag, auto n_tag) {
-    constexpr int BS = decltype(bs_tag)::value, N = decltype(n_tag)::value;
-#pragma unroll
-    for (int tt = 0; tt < 2; ++tt) {
-      guard<N>(b_ring[BS][tt][0]);
-      guard<N>(b_ring[BS][tt][1]);
-      guard<N>(s_ring[BS][tt]);
-    }
   };
 
   if (!is_s3) {
     const int ntile0 = wave * 6;
     const u32 b_base = to_sgpr((u32)ntile0 * kTileStride);
     const u32 s_base = to_sgpr((u32)ntile0 * kScStride);
-    auto issue_b = [&](int bslot, int slab, int sub) {
+    u32 s_saved[6];
+    auto issue_b = [&](int bslot, int slab, int sub, bool load_s) {
       const u32 bcur = b_base + to_sgpr((u32)slab * kTileBytes + (u32)(sub * 2) * kTileStride);
       const u32 scur = s_base + to_sgpr((u32)(slab >> 1) * 256u + (u32)(sub * 2) * kScStride);
 #pragma unroll
       for (int tt = 0; tt < 2; ++tt) {
         b_ring[bslot][tt][0] = ld_b128_nt(w13_rsrc, b_lane, to_sgpr(bcur + (u32)tt * kTileStride));
         b_ring[bslot][tt][1] = ld_b128_nt(w13_rsrc, b_lane, to_sgpr(bcur + (u32)tt * kTileStride + kGuStride));
-        s_ring[bslot][tt] = ld_b32_nt(w13s_rsrc, s_lane, to_sgpr(scur + (u32)tt * kScStride));
+        if (load_s) s_saved[sub * 2 + tt] = ld_b32_nt(w13s_rsrc, s_lane, to_sgpr(scur + (u32)tt * kScStride));
       }
     };
 
@@ -2342,17 +2333,18 @@ __global__ __launch_bounds__(256, 2) void fused_decode_unified_nw4_kernel(const 
     for (int t = 0; t < 6; ++t) acc[t][0] = acc[t][1] = (f32x4){0.f, 0.f, 0.f, 0.f};
 
     issue_a(0, 0);
-    issue_b(0, 0, 0);
+    issue_b(0, 0, 0, true);
     guard<B1_OPS>(a_ring[0]);
     stage_a(0);
     __syncthreads();
     issue_a(1, 1);
-    issue_b(1, 0, 1);
+    issue_b(1, 0, 1, true);
 
     u32 asc = 0;
     auto step = [&](auto s_tag, auto q_tag, int s) {
       constexpr int S = decltype(s_tag)::value, Q = decltype(q_tag)::value;
       constexpr int BS0 = S, BS1 = S ^ 1;
+      constexpr bool EVEN = (S == 0), NEXT_EVEN = (S == 1);
       if constexpr (Q == 0) asc = as_lds[((s >> 2) * BM + lrow) * 4 + lgrp];
       const uint8_t* slab = a_lds + S * SLAB_BYTES;
       const u32x4 a_lo = *reinterpret_cast<const u32x4*>(slab + a_slab_off(lrow, lgrp));
@@ -2360,31 +2352,49 @@ __global__ __launch_bounds__(256, 2) void fused_decode_unified_nw4_kernel(const 
       const int next_s = (s + 1 < KS1) ? (s + 1) : (KS1 - 1);
       const int next2_s = (s + 2 < KS1) ? (s + 2) : (KS1 - 1);
 
-      wait_b(std::integral_constant<int, BS0>{}, std::integral_constant<int, B1_OPS + 1>{});
+      constexpr int W0 = 1 + (EVEN ? 6 : 4);
 #pragma unroll
       for (int tt = 0; tt < 2; ++tt) {
-        acc[0 + tt][0] = mfma_a8w4<S * 2 + 0, Q>(b_ring[BS0][tt][0], a_lo, a_hi, acc[0 + tt][0], s_ring[BS0][tt], asc);
-        acc[0 + tt][1] = mfma_a8w4<S * 2 + 1, Q>(b_ring[BS0][tt][1], a_lo, a_hi, acc[0 + tt][1], s_ring[BS0][tt], asc);
+        guard<W0>(b_ring[BS0][tt][0]);
+        guard<W0>(b_ring[BS0][tt][1]);
+        if constexpr (EVEN) guard<W0>(s_saved[tt]);
       }
-      issue_b(BS0, s, 2);
+#pragma unroll
+      for (int tt = 0; tt < 2; ++tt) {
+        acc[0 + tt][0] = mfma_a8w4<S * 2 + 0, Q>(b_ring[BS0][tt][0], a_lo, a_hi, acc[0 + tt][0], s_saved[tt], asc);
+        acc[0 + tt][1] = mfma_a8w4<S * 2 + 1, Q>(b_ring[BS0][tt][1], a_lo, a_hi, acc[0 + tt][1], s_saved[tt], asc);
+      }
+      issue_b(BS0, s, 2, EVEN);
 
-      wait_b(std::integral_constant<int, BS1>{}, std::integral_constant<int, B1_OPS>{});
+      constexpr int W1 = EVEN ? 6 : 4;
 #pragma unroll
       for (int tt = 0; tt < 2; ++tt) {
-        acc[2 + tt][0] = mfma_a8w4<S * 2 + 0, Q>(b_ring[BS1][tt][0], a_lo, a_hi, acc[2 + tt][0], s_ring[BS1][tt], asc);
-        acc[2 + tt][1] = mfma_a8w4<S * 2 + 1, Q>(b_ring[BS1][tt][1], a_lo, a_hi, acc[2 + tt][1], s_ring[BS1][tt], asc);
+        guard<W1>(b_ring[BS1][tt][0]);
+        guard<W1>(b_ring[BS1][tt][1]);
+        if constexpr (EVEN) guard<W1>(s_saved[2 + tt]);
       }
-      issue_b(BS1, next_s, 0);
+#pragma unroll
+      for (int tt = 0; tt < 2; ++tt) {
+        acc[2 + tt][0] = mfma_a8w4<S * 2 + 0, Q>(b_ring[BS1][tt][0], a_lo, a_hi, acc[2 + tt][0], s_saved[2 + tt], asc);
+        acc[2 + tt][1] = mfma_a8w4<S * 2 + 1, Q>(b_ring[BS1][tt][1], a_lo, a_hi, acc[2 + tt][1], s_saved[2 + tt], asc);
+      }
+      issue_b(BS1, next_s, 0, NEXT_EVEN);
 
       stage_a(S ^ 1);
-      wait_b(std::integral_constant<int, BS0>{}, std::integral_constant<int, B1_OPS>{});
+      constexpr int W2 = NEXT_EVEN ? 6 : 4;
 #pragma unroll
       for (int tt = 0; tt < 2; ++tt) {
-        acc[4 + tt][0] = mfma_a8w4<S * 2 + 0, Q>(b_ring[BS0][tt][0], a_lo, a_hi, acc[4 + tt][0], s_ring[BS0][tt], asc);
-        acc[4 + tt][1] = mfma_a8w4<S * 2 + 1, Q>(b_ring[BS0][tt][1], a_lo, a_hi, acc[4 + tt][1], s_ring[BS0][tt], asc);
+        guard<W2>(b_ring[BS0][tt][0]);
+        guard<W2>(b_ring[BS0][tt][1]);
+        if constexpr (EVEN) guard<W2>(s_saved[4 + tt]);
+      }
+#pragma unroll
+      for (int tt = 0; tt < 2; ++tt) {
+        acc[4 + tt][0] = mfma_a8w4<S * 2 + 0, Q>(b_ring[BS0][tt][0], a_lo, a_hi, acc[4 + tt][0], s_saved[4 + tt], asc);
+        acc[4 + tt][1] = mfma_a8w4<S * 2 + 1, Q>(b_ring[BS0][tt][1], a_lo, a_hi, acc[4 + tt][1], s_saved[4 + tt], asc);
       }
       issue_a(S, next2_s);
-      issue_b(BS0, next_s, 1);
+      issue_b(BS0, next_s, 1, NEXT_EVEN);
       lds_barrier();
     };
     for (int s = 0; s < KS1; s += 4) {
@@ -2401,8 +2411,9 @@ __global__ __launch_bounds__(256, 2) void fused_decode_unified_nw4_kernel(const 
       for (int tt = 0; tt < 2; ++tt) {
         guard<0>(b_ring[sl][tt][0]);
         guard<0>(b_ring[sl][tt][1]);
-        guard<0>(s_ring[sl][tt]);
       }
+#pragma unroll
+    for (int t = 0; t < 6; ++t) guard<0>(s_saved[t]);
 
     uint8_t* inter_lds = lds;
     uint8_t* inter_sc_bytes = lds + 6144;
@@ -2492,14 +2503,15 @@ __global__ __launch_bounds__(256, 2) void fused_decode_unified_nw4_kernel(const 
     const int ntile0 = part * 8 + wave * 2;
     const u32 b_base = to_sgpr((u32)ntile0 * kTileStride);
     const u32 s_base = to_sgpr((u32)ntile0 * kScStride);
-    auto issue_b = [&](int bslot, int slab) {
+    u32 s_pair[2][2];
+    auto issue_b = [&](int bslot, int slab, int pslot, bool load_s) {
       const u32 bcur = b_base + to_sgpr((u32)slab * kTileBytes);
       const u32 scur = s_base + to_sgpr((u32)(slab >> 1) * 256u);
 #pragma unroll
       for (int tt = 0; tt < 2; ++tt) {
         b_ring[bslot][tt][0] = ld_b128_nt(w13_rsrc, b_lane, to_sgpr(bcur + (u32)tt * kTileStride));
         b_ring[bslot][tt][1] = ld_b128_nt(w13_rsrc, b_lane, to_sgpr(bcur + (u32)tt * kTileStride + kGuStride));
-        s_ring[bslot][tt] = ld_b32_nt(w13s_rsrc, s_lane, to_sgpr(scur + (u32)tt * kScStride));
+        if (load_s) s_pair[pslot][tt] = ld_b32_nt(w13s_rsrc, s_lane, to_sgpr(scur + (u32)tt * kScStride));
       }
     };
 
@@ -2507,38 +2519,45 @@ __global__ __launch_bounds__(256, 2) void fused_decode_unified_nw4_kernel(const 
     acc[0][0] = acc[0][1] = acc[1][0] = acc[1][1] = (f32x4){0.f, 0.f, 0.f, 0.f};
 
     issue_a(0, 0);
-    issue_b(0, 0);
+    issue_b(0, 0, 0, true);
     issue_a(1, 1);
-    issue_b(1, 1);
-    guard<B1_OPS + SLAB_OPS>(a_ring[0]);
+    issue_b(1, 1, 0, false);
+    guard<6 + 5>(a_ring[0]);
     stage_a(0);
     __syncthreads();
 
     u32 asc = 0;
-    auto step = [&](auto s_tag, auto q_tag, int s) {
-      constexpr int S = decltype(s_tag)::value, Q = decltype(q_tag)::value;
-      wait_b(s_tag, std::integral_constant<int, SLAB_OPS>{});
+    auto step = [&](auto s_tag, auto q_tag, auto p_tag, int s) {
+      constexpr int S = decltype(s_tag)::value, Q = decltype(q_tag)::value, P = decltype(p_tag)::value;
+      constexpr bool EVEN = (S == 0);
+      constexpr int W = EVEN ? 5 : 7;
+#pragma unroll
+      for (int tt = 0; tt < 2; ++tt) {
+        guard<W>(b_ring[S][tt][0]);
+        guard<W>(b_ring[S][tt][1]);
+        if constexpr (EVEN) guard<W>(s_pair[P][tt]);
+      }
       if constexpr (Q == 0) asc = as_lds[((s >> 2) * BM + lrow) * 4 + lgrp];
       const uint8_t* slab = a_lds + S * SLAB_BYTES;
       const u32x4 a_lo = *reinterpret_cast<const u32x4*>(slab + a_slab_off(lrow, lgrp));
       const u32x4 a_hi = *reinterpret_cast<const u32x4*>(slab + a_slab_off(lrow, lgrp + 4));
 #pragma unroll
       for (int tt = 0; tt < 2; ++tt) {
-        acc[tt][0] = mfma_a8w4<S * 2 + 0, Q>(b_ring[S][tt][0], a_lo, a_hi, acc[tt][0], s_ring[S][tt], asc);
-        acc[tt][1] = mfma_a8w4<S * 2 + 1, Q>(b_ring[S][tt][1], a_lo, a_hi, acc[tt][1], s_ring[S][tt], asc);
+        acc[tt][0] = mfma_a8w4<S * 2 + 0, Q>(b_ring[S][tt][0], a_lo, a_hi, acc[tt][0], s_pair[P][tt], asc);
+        acc[tt][1] = mfma_a8w4<S * 2 + 1, Q>(b_ring[S][tt][1], a_lo, a_hi, acc[tt][1], s_pair[P][tt], asc);
       }
-      guard<B1_OPS>(a_ring[S ^ 1]);
+      guard<EVEN ? 4 : 6>(a_ring[S ^ 1]);
       stage_a(S ^ 1);
       const int next = (s + 2 < KS1) ? (s + 2) : (KS1 - 1);
       issue_a(S, next);
-      issue_b(S, next);
+      issue_b(S, next, P ^ 1, EVEN);
       lds_barrier();
     };
     for (int s = 0; s < KS1; s += 4) {
-      step(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, s);
-      step(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, s + 1);
-      step(std::integral_constant<int, 0>{}, std::integral_constant<int, 2>{}, s + 2);
-      step(std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{}, s + 3);
+      step(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, s);
+      step(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{}, s + 1);
+      step(std::integral_constant<int, 0>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{}, s + 2);
+      step(std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{}, s + 3);
     }
     guard<0>(a_ring[0]);
     guard<0>(a_ring[1]);
@@ -2548,7 +2567,7 @@ __global__ __launch_bounds__(256, 2) void fused_decode_unified_nw4_kernel(const 
       for (int tt = 0; tt < 2; ++tt) {
         guard<0>(b_ring[sl][tt][0]);
         guard<0>(b_ring[sl][tt][1]);
-        guard<0>(s_ring[sl][tt]);
+        guard<0>(s_pair[sl][tt]);
       }
 
     uint8_t* inter_lds = lds;

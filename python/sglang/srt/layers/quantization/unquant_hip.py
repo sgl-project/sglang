@@ -23,9 +23,9 @@ _HIPBLASLT_ROWS = {
     **dict.fromkeys(
         ((6016, 7168), (6144, 7168), (7168, 3584), (7168, 1536)), (257, 512)
     ),
-    # Kimi-K3.1 replicated shared gate_up (20480, 7168): at M=2048/3072 (16K/24K prefill),
-    # native hipBLASLt (torch.mm) beats AITER's hipbsolgemm by -35.8/-104.4 us/L (-1.86/-5.43 ms/52L on MI355X 2004987).
-    (20480, 7168): (1536, 3072),
+    # Kimi-K3.1 replicated shared gate_up (20480, 7168): at M=2048 native hipBLASLt wins;
+    # at M=3072 (24K prefill), kimi_k31_bf16_tuned_gemm.csv hipblaslt(18678) beats F.linear by -42.1us/L (-3.87ms/92L on MI355X 2005119).
+    (20480, 7168): (1536, 2560),
     # Muse Spark TP4 QKV + output gate projection: 0.74-0.86x at 136-256 rows on MI355X, level from 320.
     (4608, 8192): (129, 256),
 }

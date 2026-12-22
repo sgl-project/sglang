@@ -369,7 +369,7 @@ class AiterRunnerCore(MoeRunnerCore):
             and runner_input.hidden_states.stride(-1) == 1
             and runner_input.hidden_states.stride(0) % 8 == 0
             and runner_input.output_dtype in (None, torch.bfloat16)
-            and 36 <= runner_input.hidden_states.shape[0] <= 640
+            and 18 <= runner_input.hidden_states.shape[0] <= 640
             and runner_input.hidden_states.shape[1] == 3584
             and runner_input.topk_ids.shape[1] == 16
             and quant_info.w13_weight.shape[0] <= 1024
