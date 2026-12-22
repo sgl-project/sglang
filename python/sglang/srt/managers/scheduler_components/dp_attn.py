@@ -177,11 +177,19 @@ class MLPSyncBatchInfo:
     is_shutting_down: bool = False
     # This rank's listener drain state (see DPDrainColumn).
     drain_state: int = 0
+    # The last step id this rank holds (see DPStepCounter).
+    last_step_id: int = 0
+    # This rank's interpreter is due a full collection (see DPFullGCVote).
+    full_gc_vote: bool = False
+    # This rank holds the start of a profiler decode window (see DPProfilerDecodeHold).
+    profiler_decode_hold: bool = False
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
     any_health_check: bool = False
     any_shutting_down: bool = False
+    any_full_gc_vote: bool = False
+    any_profiler_decode_hold: bool = False
     sync_wait_seconds: float = 0.0
     global_num_tokens: list[int] = None
     global_num_tokens_for_logprob: list[int] = None
@@ -208,6 +216,9 @@ class MLPSyncBatchInfo:
                 self.attention_pairs,
                 int(self.is_shutting_down),
                 self.drain_state,
+                self.last_step_id,
+                int(self.full_gc_vote),
+                int(self.profiler_decode_hold),
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -231,6 +242,9 @@ class MLPSyncBatchInfo:
                 0,  # attention_pairs
                 0,  # is_shutting_down
                 DRAIN_STATE_NO_LISTENER,  # drain_state
+                0,  # last_step_id
+                0,  # full_gc_vote
+                1,  # profiler_decode_hold: an absent slot holds the start.
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -249,6 +263,7 @@ class MLPSyncBatchInfo:
         self.global_attention_pairs = [self.attention_pairs]
         self.any_health_check = self.is_health_check
         self.any_shutting_down = self.is_shutting_down
+        self.any_full_gc_vote = self.full_gc_vote
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
                 self.tp0_info_cpu[:, 5].tolist()
@@ -318,7 +333,8 @@ class MLPSyncBatchInfo:
         # tensor is its own stream sync. Copy the whole tensor, not the
         # `[:, 0, :]` slice -- that slice is non-contiguous once
         # attn_tp * attn_cp > 1, adding a gather kernel inside the wait.
-        tp0_info_cpu = global_info_tensor.cpu()[:, 0, :]
+        global_info_cpu = global_info_tensor.cpu()
+        tp0_info_cpu = global_info_cpu[:, 0, :]
         self.tp0_info_cpu = tp0_info_cpu
         # Post-normalisation, so a stale retired row cannot hold the cohort in DRAIN.
         departure_observe(int(tp0_info_cpu[:, -1].sum()) == 0)
@@ -338,6 +354,9 @@ class MLPSyncBatchInfo:
         self.any_health_check = bool(tp0_info_cpu[:, 9].max())
         self.global_attention_pairs = tp0_info_cpu[:, 10].tolist()
         self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
+        # Every rank's vote, not only each DP group's leading rank's.
+        self.any_full_gc_vote = bool(global_info_cpu[..., 14].max())
+        self.any_profiler_decode_hold = bool(global_info_cpu[..., 15].max())
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
@@ -376,6 +395,7 @@ def _update_gather_batch(
     if envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get():
         # Fresh counts have not yet been adjusted by the coordination plan.
         batch.dp_spec_prefill_coordination_applied = False
+        batch.dp_spec_prefill_coordination_prefills = None
         info = mlp_sync_info.tp0_info_cpu
         batch.dp_spec_prefill_coordination_metadata = (
             mlp_sync_info.global_num_tokens,
@@ -422,6 +442,18 @@ def _local_decode_cuda_graph_vote(
         local_batch is None
         or local_batch.forward_mode.is_decode_or_idle()
         or local_batch.forward_mode.is_prebuilt()
+    )
+
+
+def _has_bidir_prefill_reqs(batch: ScheduleBatch) -> bool:
+    if not batch.has_bidir_reqs:
+        return False
+    decoding = batch.decoding_reqs
+    if not decoding:
+        return True
+    decoding_ids = {id(req) for req in decoding}
+    return any(
+        req.bidir_prefix_len >= 0 and id(req) not in decoding_ids for req in batch.reqs
     )
 
 
@@ -481,7 +513,14 @@ def _local_prefill_cuda_graph_vote(
         num_tokens = local_batch.batch_size()
         input_embeds = None
         replace_embeds = None
-        prefix_lens = None
+        # Converted rows carry their context as prefix. A runner whose captured
+        # MHA companion refuses prefixes must vote eager here, not split from
+        # its peers at forward time; no other check reads them on this path.
+        prefix_lens = (
+            local_batch.decode_to_extend_prefix_lens()
+            if prefill_graph_runner.captured_mha_companion
+            else None
+        )
         return_logprob = False
     else:
         return False
@@ -522,6 +561,8 @@ def _local_prefill_cuda_graph_vote(
             and local_batch.seq_lens_cpu.numel() > 0
             else None
         ),
+        has_bidir_blocks=mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+        and _has_bidir_prefill_reqs(local_batch),
     )
 
 
@@ -597,6 +638,31 @@ class DPDrainColumn:
         self.rows: Optional[list[int]] = None
 
 
+class DPFullGCVote:
+    """Carries a rank's due full collection through the MLP-sync gather. Every
+    rank collects after a gather in which any rank voted, so the ranks pause
+    together instead of each stalling the others' next gather."""
+
+    __slots__ = ("local", "any")
+
+    def __init__(self, local: bool) -> None:
+        self.local = local
+        self.any = local
+
+
+class DPProfilerDecodeHold:
+    """Carries whether a rank holds the start of a by-stage decode profiler
+    window through the MLP-sync gather. ``any`` is set on gathers that number
+    their step (see DPStepCounter), so every rank starts the window on the
+    same step instead of stalling the others' captured steps."""
+
+    __slots__ = ("local", "any")
+
+    def __init__(self, local: bool) -> None:
+        self.local = local
+        self.any: Optional[bool] = None
+
+
 class DPShutdownVoteSent:
     """Whether a gather has carried this rank's own shutdown vote (the adapter is frozen)."""
 
@@ -604,6 +670,23 @@ class DPShutdownVoteSent:
 
     def __init__(self) -> None:
         self.value = False
+
+
+class DPStepCounter:
+    """Numbers the steps that every attention-DP rank launches together.
+
+    Each rank sends ``last``, the id of the last such step it launched, through
+    the MLP-sync gather. A gather that launches a step on every rank numbers
+    it one past the largest value gathered: every rank reads the same rows, so
+    all of them give the step the same id, and a rank whose count is behind
+    (a replacement process that rejoined its slot after a fault) catches up
+    at that step.
+    """
+
+    __slots__ = ("last",)
+
+    def __init__(self) -> None:
+        self.last = 0
 
 
 def _fence_world_gather(model_runner: ModelRunner) -> None:
@@ -631,6 +714,9 @@ def prepare_mlp_sync_batch_raw(
     sync_wait_carry: Optional[DPSyncWaitCarry] = None,
     shutdown_vote: Optional[DPShutdownVote] = None,
     drain_column: Optional[DPDrainColumn] = None,
+    step_counter: Optional[DPStepCounter] = None,
+    full_gc_vote: Optional[DPFullGCVote] = None,
+    profiler_decode_hold: Optional[DPProfilerDecodeHold] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -753,6 +839,11 @@ def prepare_mlp_sync_batch_raw(
         attention_pairs=_local_attention_pairs(local_batch),
         is_shutting_down=shutdown_vote is not None and shutdown_vote.local,
         drain_state=drain_column.local if drain_column is not None else 0,
+        last_step_id=step_counter.last if step_counter is not None else 0,
+        full_gc_vote=full_gc_vote is not None and full_gc_vote.local,
+        profiler_decode_hold=(
+            profiler_decode_hold is not None and profiler_decode_hold.local
+        ),
     )
 
     if num_dp_ranks == 1:
@@ -771,6 +862,8 @@ def prepare_mlp_sync_batch_raw(
         shutdown_vote.any = mlp_sync_info.any_shutting_down
     if drain_column is not None and metadata_ready:
         drain_column.rows = mlp_sync_info.tp0_info_cpu[:, 12].tolist()
+    if full_gc_vote is not None and metadata_ready:
+        full_gc_vote.any = mlp_sync_info.any_full_gc_vote
     if metadata_ready:
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
             tbo_preparer.compute_output(
@@ -791,6 +884,27 @@ def prepare_mlp_sync_batch_raw(
         elif local_batch.forward_mode.is_prebuilt():
             # NOTE: for prebuilt batch, we add an inner idle batch to run MLP sync
             batch_to_gather = local_batch.inner_idle_batch = get_idle_batch()
+
+    # Only a gather across attention-DP ranks numbers the step it launches.
+    # PP and the elastic WORLD gather stay unnumbered: whether their ranks
+    # always read the same rows is unverified.
+    dp_step_id = None
+    if (
+        need_idle_batch
+        and not skip_all_gather
+        and not use_world_group
+        and step_counter is not None
+        and parallel.attn_dp_size > 1
+        and parallel.pp_size == 1
+    ):
+        dp_step_id = int(mlp_sync_info.tp0_info_cpu[:, 13].max()) + 1
+        step_counter.last = dp_step_id
+        if profiler_decode_hold is not None:
+            profiler_decode_hold.any = mlp_sync_info.any_profiler_decode_hold
+    # On `local_batch`, as `recv_skipper_forward_mode` below. Rebound at every
+    # gather: a running batch object outlives its step.
+    if local_batch is not None:
+        local_batch.dp_step_id = dp_step_id
 
     if batch_to_gather is not None:
         _update_gather_batch(
@@ -855,10 +969,21 @@ class SchedulerDPAttnAdapter:
     # iteration (see DPDrainColumn).
     get_drain_state: Callable[[], int] = lambda: 0
     on_drain_rows: Optional[Callable[[list[int]], None]] = None
+    # Whether this rank is due a full collection, and the collection that runs
+    # after a gather in which any rank voted (see DPFullGCVote).
+    get_full_gc_vote: Callable[[], bool] = lambda: False
+    on_full_gc_vote: Optional[Callable[[], object]] = None
+    # Whether this rank holds a profiler decode window's start, and what to do
+    # with the step id and every rank's hold on numbered steps.
+    get_profiler_decode_hold: Callable[[Optional[ScheduleBatch]], bool] = lambda batch: (
+        False
+    )
+    on_profiler_decode_hold: Optional[Callable[[int, bool], None]] = None
     # Set once a gather carried this rank's own shutdown vote.
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
     )
+    step_counter: DPStepCounter = field(default_factory=DPStepCounter, init=False)
 
     def shutdown_vote_pending(self) -> bool:
         """This rank honored a ShutdownReq that no MLP-sync gather has carried yet.
@@ -891,6 +1016,8 @@ class SchedulerDPAttnAdapter:
 
         shutdown_vote = DPShutdownVote(self.get_shutting_down())
         drain_column = DPDrainColumn(self.get_drain_state())
+        full_gc_vote = DPFullGCVote(self.get_full_gc_vote())
+        decode_hold = DPProfilerDecodeHold(self.get_profiler_decode_hold(local_batch))
         batch = prepare_mlp_sync_batch_raw(
             local_batch,
             model_runner=self.model_runner,
@@ -903,9 +1030,16 @@ class SchedulerDPAttnAdapter:
             sync_wait_carry=self.sync_wait_carry,
             shutdown_vote=shutdown_vote,
             drain_column=drain_column,
+            step_counter=self.step_counter,
+            full_gc_vote=full_gc_vote,
+            profiler_decode_hold=decode_hold,
         )
+        if decode_hold.any is not None and self.on_profiler_decode_hold is not None:
+            self.on_profiler_decode_hold(batch.dp_step_id, decode_hold.any)
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)
+        if full_gc_vote.any and self.on_full_gc_vote is not None:
+            self.on_full_gc_vote()
         if shutdown_vote.local:
             self.shutdown_vote_sent.value = True
         if (

@@ -26,7 +26,7 @@ from sglang.srt.runtime_context import get_platform
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=14, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-large")
 
 
 class TestFlashinferBmmPrequantContract(unittest.TestCase):
@@ -84,6 +84,28 @@ class TestFlashinferBmmBiasEpilogueGate(unittest.TestCase):
             with self.subTest(rows=rows):
                 self.assertIs(self._uses_epilogue(rows), uses_epilogue)
 
+    def test_scaled_mm_opt_in_adds_small_batch_bias_after_matmul(self):
+        matmul_output = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.bfloat16)
+        bias = torch.tensor([1, -2, 3], dtype=torch.bfloat16)
+        with (
+            patch.object(fp8_utils, "flashinfer_bmm_fp8", create=True) as bmm,
+            patch.object(torch, "_scaled_mm", return_value=matmul_output) as scaled_mm,
+        ):
+            actual = fp8_utils.apply_fp8_linear_bmm_flashinfer(
+                input=torch.empty((2, 4), dtype=torch.float8_e4m3fn),
+                weight=torch.empty((4, 3), dtype=torch.float8_e4m3fn),
+                weight_scale=torch.tensor([0.01]),
+                input_scale=torch.tensor([0.02]),
+                bias=bias,
+                pre_quant_output_dtype=torch.bfloat16,
+                use_torch_scaled_mm=True,
+            )
+
+        bmm.assert_not_called()
+        scaled_mm.assert_called_once()
+        self.assertIsNone(scaled_mm.call_args.kwargs["bias"])
+        torch.testing.assert_close(actual, matmul_output + bias, atol=0, rtol=0)
+
     def _uses_epilogue(self, rows):
         output = torch.zeros((rows, 3), dtype=torch.bfloat16)
         with (
@@ -123,6 +145,9 @@ class TestMxfp8MoeScaleLayout(CustomTestCase):
                 return False
 
             def is_flashinfer_trtllm_routed(self):
+                return False
+
+            def is_flashinfer_prims_ts(self):
                 return False
 
             def is_deep_gemm(self):
@@ -579,6 +604,8 @@ class TestSailDeepGemmPrequantOutputDtype(CustomTestCase):
     FP8_DTYPE = torch.float8_e4m3fn
 
     def _run(self, output_dtype):
+        from sglang.srt.hardware_backend.sail.quantization import fp8 as sail_fp8
+
         M, K, N = 4, 128, 64
         qinput = torch.zeros(M, K, dtype=self.FP8_DTYPE, device="cpu")
         # apply_fp8_linear takes the weight as [K, N] and hands its transpose to
@@ -591,13 +618,18 @@ class TestSailDeepGemmPrequantOutputDtype(CustomTestCase):
         gemm_calls = []
 
         def fake_gemm_nt_f8f8bf16(a, a_scale, b, b_scale, out):
+            torch.testing.assert_close(a_scale, input_scale.expand(M, 1))
             gemm_calls.append((a, b, out))
             out.fill_(1.0)
 
         with (
-            patch.object(fp8_utils, "_is_sail", True),
+            patch.object(
+                fp8_utils,
+                "_sail_channelwise_fp8_linear",
+                sail_fp8.try_channelwise_fp8_linear,
+            ),
             patch.object(fp8_utils.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
-            patch.object(fp8_utils, "get_device_sm", lambda: 90),
+            patch.object(sail_fp8, "get_device_sm", return_value=90),
             patch.object(
                 fp8_utils,
                 "get_platform",

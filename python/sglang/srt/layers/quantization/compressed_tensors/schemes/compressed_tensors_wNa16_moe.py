@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 import torch
 from compressed_tensors import CompressionFormat
 
-from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.gpu.quantization.gptq_kernels import (
     gptq_marlin_moe_repack,
 )
@@ -28,7 +27,7 @@ from sglang.srt.layers.quantization.marlin_utils import (
 )
 from sglang.srt.layers.quantization.utils import replace_parameter
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from compressed_tensors.quantization import QuantizationArgs
@@ -48,10 +47,8 @@ __all__ = [
     "NPUCompressedTensorsW4A16Int4DynamicMoE",
 ]
 
-_is_hip = is_hip()
-_is_cuda = is_cuda()
 
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 
 if _use_aiter:
     pass
@@ -391,9 +388,12 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
         )
         replace_tensor("w2_weight_packed", marlin_w2_qweight)
         # Repack scales
+        # w13 K is hidden_size (same formula as w2 below); the packed weight's
+        # shape[2] is the *output* dim and must never be used as size_k here.
         marlin_w13_scales = marlin_moe_permute_scales(
             layer.w13_weight_scale,
-            layer.w13_weight_packed.shape[2],
+            layer.w13_weight_scale.shape[1]
+            * (self.group_size if self.group_size != -1 else self.packed_factor),
             layer.w13_weight_scale.shape[2],
             self.group_size,
         )
@@ -522,6 +522,9 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
             clamp_limit=self.moe_runner_config.swiglu_limit,
             activation=activation,
             workspace=layer.workspace,
+            apply_router_weight_on_input=(
+                self.moe_runner_config.apply_router_weight_on_input
+            ),
         )
         return StandardCombineInput(hidden_states=output)
 
@@ -537,8 +540,6 @@ class CompressedTensorsWNA16TritonMoE(CompressedTensorsWNA16MoE):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if getattr(layer, "is_triton_converted", False):
             return
-
-        num_experts = layer.w13_weight_packed.shape[0]
 
         # Convert w13 weights: [E, K//8, N] int32 -> [E, N, K//2] uint8
         w13 = layer.w13_weight_packed.data

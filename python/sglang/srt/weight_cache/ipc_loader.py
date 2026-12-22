@@ -15,6 +15,7 @@ import threading
 import time
 from typing import List, Optional
 
+import msgspec
 import torch
 import torch.nn as nn
 
@@ -24,63 +25,39 @@ from sglang.srt.model_loader.loader import (
     _initialize_model,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_exec, get_parallel
 
+from .config import build_load_spec, path_checkpoint_id
+from .coordinator import RankMessage, sync_ranks, sync_result
 from .protocol import (
     PROTOCOL_VERSION,
-    CacheConfig,
     check_ipc_quant_support,
-    compute_env_stamp,
-    get_quant_method_name,
     get_socket_path,
     handshake_with_daemon,
-    hash_quant_config,
+    load_spec_mismatches,
     recv_msg,
+    resolve_cache_quantization,
     send_msg,
 )
 from .transport import (
     AUTO_BACKEND,
     TORCH_IPC_BACKEND,
+    VMM_FD_BACKEND,
     WeightCacheTransportBackend,
+    check_hip_vmm_support,
     check_served_transport,
     get_client_transport_backend,
 )
+from .utils import daemon_alive, load_format_identity, resolve_load_group
 
 logger = logging.getLogger(__name__)
+
 
 # How often the client polls the serving daemon's PID for liveness.
 _DAEMON_LIVENESS_POLL_INTERVAL = 5.0
 
 
-def _daemon_alive(pid: int) -> bool:
-    """Whether the daemon process ``pid`` is still running.
-
-    A zombie counts as exited. Where nothing reaps exited processes (e.g. a
-    container whose PID 1 does not), a killed daemon stays a zombie, and
-    signal 0 still succeeds on a zombie.
-    """
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True  # exists but owned by another user
-    try:
-        with open(f"/proc/{pid}/stat", "rb") as f:
-            proc_stat = f.read()
-    except FileNotFoundError:
-        # Exited since the signal check, unless there is no procfs at all.
-        return not os.path.exists("/proc/self/stat")
-    except OSError:
-        return True  # unreadable: the signal check decides
-    # The command name is in parentheses and may contain spaces and
-    # parentheses itself, so the state is the first field after the last ")".
-    fields = proc_stat[proc_stat.rfind(b")") + 1 :].split()
-    return not fields or fields[0] not in (b"Z", b"X")
-
-
-# Transport backends of loaded models, kept until the process exits. For
-# vmm_fd, a mapping keeps the daemon's memory alive, but the imported tensors
+# Keep transport backends that may have produced tensors until process exit.
+# For vmm_fd, a mapping keeps the daemon's memory alive, but the imported tensors
 # sit on non-owning storages and a parameter or view can outlive the model
 # object, so a loaded model's mappings must never be unmapped while this process
 # runs. Keeping the backends here keeps the owner of those mappings reachable;
@@ -104,14 +81,13 @@ class WeightCacheModelLoader(BaseModelLoader):
     error rather than a silent fallback, so a broken IPC path never masquerades
     as a healthy (but slow, disk-loaded) server:
 
-    - socket file missing            -> fall back to disk load
+    - socket missing on all ranks    -> fall back to disk load
+    - only some ranks find a daemon  -> raise before mapping any weights
     - connection refused             -> raise (daemon crashed after binding)
-    - CacheConfig mismatch           -> raise (do NOT disk-load on a shared GPU
+    - config mismatch                -> raise (do NOT disk-load on a shared GPU
                                         holding a different config's weights;
                                         also surfaces fingerprint drift bugs)
     - any protocol / transfer error  -> raise
-
-    See _fetch_from_cache for the authoritative fallback-vs-raise contract.
     """
 
     def __init__(
@@ -147,17 +123,9 @@ class WeightCacheModelLoader(BaseModelLoader):
         self.preloaded_weights_bytes = 0
         tic = time.perf_counter()
 
-        # Hard-gate unsupported quant methods before touching the daemon, so an
-        # unsupported model fails explicitly instead of silently disk-loading
-        # (client mode) or serving wrong-numerics IPC weights. Checked here so
-        # it applies regardless of whether the daemon is reachable.
-        quant_method, engine_quant_config = self._resolve_engine_quant(model_config)
-        check_ipc_quant_support(quant_method, engine_quant_config, where="client")
-
-        # Try to fetch state from daemon
-        cache_data = self._fetch_from_cache(model_config, device_config)
-
-        if cache_data is None:
+        group = resolve_load_group(self.load_config.load_group)
+        prepared = self._prepare_load(group, model_config, device_config)
+        if prepared is None:
             if self.weight_cache_mode == "daemon":
                 raise RuntimeError(
                     f"[WeightCacheModelLoader] Weight cache daemon not available at "
@@ -168,50 +136,138 @@ class WeightCacheModelLoader(BaseModelLoader):
                     f"running and the config matches."
                 )
             logger.warning(
-                "[WeightCacheModelLoader] Weight cache not available or config "
-                "mismatch, falling back to disk load"
+                "[WeightCacheModelLoader] No rank found a daemon, loading from disk"
             )
             return self._fallback_load(model_config, device_config)
 
+        cache_data, preloaded_bytes, quant_config = prepared
+        # Constructors can use collectives. All peers must have finished
+        # fetching and checking metadata before any starts construction.
         try:
-            entries = cache_data["entries"]
-            # Older daemons omit this field; missing metadata means no correction.
-            preloaded_weights_bytes = cache_data.get("preloaded_weights_bytes", 0)
-            if preloaded_weights_bytes is None:
-                preloaded_weights_bytes = 0
-            if (
-                isinstance(preloaded_weights_bytes, bool)
-                or not isinstance(preloaded_weights_bytes, int)
-                or preloaded_weights_bytes < 0
-            ):
-                raise RuntimeError(
-                    "[WeightCacheModelLoader] Daemon returned invalid weight-memory "
-                    f"metadata: {preloaded_weights_bytes=}"
-                )
-            logger.info(
-                f"[WeightCacheModelLoader] Fetched {len(entries)} tensors from daemon "
-                f"(transport={self._transport_backend.name}) "
-                f"in {time.perf_counter() - tic:.2f}s"
-            )
+            from sglang.srt.model_loader.utils import set_default_torch_dtype
 
-            from sglang.srt.model_loader.loader import (
-                _get_quantization_config,
-            )
-
-            quant_config = _get_quantization_config(model_config, self.load_config)
-
-            model = self._load_zero_copy_mode(
-                model_config,
-                device_config,
-                entries,
-                quant_config,
-            )
+            with set_default_torch_dtype(model_config.dtype), torch.device("meta"):
+                model = _initialize_model(model_config, self.load_config, quant_config)
         except BaseException:
-            # Drop whatever the transport mapped for the failed load. A model
-            # that did load keeps its mappings until the process exits.
             self._transport_backend.close()
             raise
-        self.preloaded_weights_bytes = preloaded_weights_bytes
+
+        with sync_result(group=group):
+            model = self._install_from_cache(model, cache_data, tic)
+        self.preloaded_weights_bytes = preloaded_bytes
+        return model
+
+    def _prepare_load(self, group, model_config, device_config):
+        """Choose a publication before requesting handles, then prepare the local model."""
+        collective = group is not None and group.world_size > 1
+        spec, publication = None, None
+        try:
+            # Check quantization even on a miss. Keep the single-rank fast path
+            # on its original connection, with the handshake before spec creation.
+            method, config = resolve_cache_quantization(model_config)
+            check_ipc_quant_support(
+                method,
+                config,
+                where="client",
+                model_config=model_config,
+                device=getattr(device_config, "device", None),
+            )
+            if collective:
+                spec, publication, backend = self._query_publication(
+                    model_config, device_config
+                )
+                if publication is None and self.weight_cache_mode == "daemon":
+                    raise RuntimeError(f"Required daemon missing at {self.socket_path}")
+                agree = msgspec.msgpack.encode(
+                    (
+                        spec.digest(include_rank=False) if spec is not None else None,
+                        publication,
+                        backend,
+                        self.weight_cache_mode,
+                        load_format_identity(self._fallback_load_format),
+                    )
+                )
+        except Exception as exc:
+            if collective:
+                sync_ranks(group=group, message=RankMessage(error=repr(exc)))
+            raise
+        if collective:
+            sync_ranks(group=group, message=RankMessage(agree=agree))
+            if publication is None:
+                return None
+
+        previous = self._transport_backend
+        try:
+            with sync_result(group=group):
+                result = self._fetch_from_cache(
+                    model_config, device_config, spec=spec, publication=publication
+                )
+                if result is None:
+                    if publication is not None:
+                        raise RuntimeError(
+                            "Weight cache daemon disappeared after lookup"
+                        )
+                    return None
+                return self._prepare_install(model_config, result)
+        except BaseException:
+            # An earlier successful load can still own the previous mappings.
+            if self._transport_backend is not previous:
+                self._transport_backend.close()
+            raise
+
+    def _query_publication(self, model_config, device_config):
+        sock = self._connect_to_daemon(device_config)
+        if sock is None:
+            return None, None, None
+        # Each daemon serves one connection at a time. Holding the socket
+        # across a collective could deadlock two engines loading concurrently.
+        with sock:
+            backend = handshake_with_daemon(sock)
+            send_msg(sock, {"type": "query_config"})
+            reply = recv_msg(sock)
+        publication = reply.get("publication_id")
+        if (
+            reply.get("status") != "ok"
+            or not isinstance(publication, str)
+            or not publication
+        ):
+            raise RuntimeError(
+                "Multi-rank loading requires a daemon with a publication ID"
+            )
+        # Only fingerprint a hit. The disk loader can support checkpoint
+        # layouts that the IPC fingerprint cannot describe.
+        spec = self._build_spec(model_config, device_config)
+        mismatches = load_spec_mismatches(reply["config"], msgspec.to_builtins(spec))
+        if mismatches:
+            raise RuntimeError(f"Daemon config mismatch: {mismatches}")
+        check_served_transport(self.weight_cache_transport, backend)
+        check_hip_vmm_support(backend, spec.quant_method)
+        return spec, publication, backend
+
+    def _prepare_install(self, model_config, cache_data):
+        from sglang.srt.model_loader.loader import _get_quantization_config
+
+        # Older daemons omit this field. No correction is needed in that case.
+        nbytes = cache_data.get("preloaded_weights_bytes")
+        if nbytes is None:
+            nbytes = 0
+        if type(nbytes) is not int or nbytes < 0:
+            raise RuntimeError(
+                "[WeightCacheModelLoader] Daemon returned invalid weight-memory "
+                f"metadata: preloaded_weights_bytes={nbytes!r}"
+            )
+        if not isinstance(cache_data.get("entries"), dict):
+            raise RuntimeError("Invalid weight cache entries")
+        quant_config = _get_quantization_config(model_config, self.load_config)
+        return cache_data, nbytes, quant_config
+
+    def _install_from_cache(self, model, cache_data, tic):
+        try:
+            self._bind_entries(model, cache_data["entries"])
+        except BaseException:
+            if self._transport_backend not in _LOADED_MODEL_TRANSPORTS:
+                self._transport_backend.close()
+            raise
 
         # Skip _post_load_weights: the daemon already ran
         # process_weights_after_loading on the weights before exporting
@@ -269,7 +325,7 @@ class WeightCacheModelLoader(BaseModelLoader):
         def _watch() -> None:
             while True:
                 time.sleep(_DAEMON_LIVENESS_POLL_INTERVAL)
-                if not _daemon_alive(daemon_pid):
+                if not daemon_alive(daemon_pid):
                     if not fatal:
                         logger.warning(
                             f"[WeightCacheModelLoader] Weight cache daemon "
@@ -294,20 +350,6 @@ class WeightCacheModelLoader(BaseModelLoader):
             f"[WeightCacheModelLoader] Started daemon-liveness watchdog for "
             f"pid={daemon_pid}"
         )
-
-    def _resolve_engine_quant(self, model_config):
-        """Return (quant_method, quant_config) matching the daemon's fingerprint.
-
-        Shared by the IPC allowlist gate and the CacheConfig fingerprint so the
-        two can never drift apart. ModelConfig always exposes
-        hf_config/quantization directly; quantization_config is the only
-        genuinely-optional attribute.
-        """
-        quant_config = getattr(model_config.hf_config, "quantization_config", None)
-        quant_method = get_quant_method_name(model_config.quantization)
-        if not quant_method and quant_config is not None:
-            quant_method = get_quant_method_name(quant_config)
-        return quant_method, quant_config
 
     @staticmethod
     def _rebuild_stale_views(model):
@@ -340,7 +382,7 @@ class WeightCacheModelLoader(BaseModelLoader):
             )
 
     @staticmethod
-    def _set_module_tensor(model, name, tensor, is_param=True):
+    def _set_module_tensor(model, name, tensor, is_param=True, *, aiter_shuffled=False):
         """Replace or register a parameter/buffer in the model by its full dotted name.
 
         This is necessary because setting param.data on a meta-device tensor
@@ -362,6 +404,8 @@ class WeightCacheModelLoader(BaseModelLoader):
             # be treated as read-only, and SGLang is inference-only, so autograd
             # must never write into it.
             new_param = nn.Parameter(tensor, requires_grad=False)
+            if aiter_shuffled:
+                new_param.is_shuffled = True
             setattr(obj, leaf_name, new_param)
         else:
             # register_buffer raises KeyError if the name already exists as a
@@ -374,33 +418,8 @@ class WeightCacheModelLoader(BaseModelLoader):
                 delattr(obj, leaf_name)
             obj.register_buffer(leaf_name, tensor)
 
-    def _load_zero_copy_mode(
-        self,
-        model_config,
-        device_config,
-        entries,
-        quant_config,
-    ) -> nn.Module:
-        """Zero-copy load: use the daemon's tensors as the model's weights.
-
-        The model is initialized on the meta device (no memory allocation),
-        then each parameter and buffer is replaced with, or registered as, the
-        tensor imported through the selected transport. The engine and daemon
-        share the same physical GPU memory.
-        """
-        from sglang.srt.model_loader.utils import set_default_torch_dtype
-
-        # Initialize model on meta device to avoid any GPU/CPU memory allocation.
-        # This creates the model structure with the correct parameter shapes/dtypes
-        # but without allocating actual storage.
-        with set_default_torch_dtype(model_config.dtype):
-            with torch.device("meta"):
-                model = _initialize_model(
-                    model_config,
-                    self.load_config,
-                    quant_config,
-                )
-
+    def _bind_entries(self, model: nn.Module, entries) -> nn.Module:
+        """Bind the daemon's tensors to a meta model and check every parameter and buffer."""
         # Build lookup dicts of existing parameter/buffer names in the
         # meta-device model. Post-quantization parameters (e.g. weight_scale
         # from FP8) are created by process_weights_after_loading, which the
@@ -423,6 +442,11 @@ class WeightCacheModelLoader(BaseModelLoader):
         mismatched = []
         new_params_count = 0
         map_tic = time.perf_counter()
+
+        # Importing can expose a tensor to the exception traceback or model
+        # hooks even if installation subsequently fails.
+        if entries:
+            _LOADED_MODEL_TRANSPORTS.append(self._transport_backend)
 
         # Iterate over ALL daemon entries (not just model params/buffers).
         # This ensures post-quantization parameters (weight_scale, etc.)
@@ -449,7 +473,13 @@ class WeightCacheModelLoader(BaseModelLoader):
                     continue
 
             # Replace or register the tensor in the model
-            self._set_module_tensor(model, name, imported_tensor, is_param=is_param)
+            self._set_module_tensor(
+                model,
+                name,
+                imported_tensor,
+                is_param=is_param,
+                aiter_shuffled=entry.get("aiter_shuffled") is True,
+            )
             imported_refs.append(imported_tensor)
             imported_count += 1
 
@@ -515,7 +545,6 @@ class WeightCacheModelLoader(BaseModelLoader):
         # can outlive the model object, so the mappings are not released with
         # the model: they stay until the process exits.
         model._weight_cache_transport_backend = self._transport_backend
-        _LOADED_MODEL_TRANSPORTS.append(self._transport_backend)
 
         logger.info(
             f"[WeightCacheModelLoader] Zero-copy: mapped {imported_count} tensors "
@@ -524,13 +553,8 @@ class WeightCacheModelLoader(BaseModelLoader):
 
         return model
 
-    def _fetch_from_cache(self, model_config, device_config) -> Optional[dict]:
-        """Connect to daemon, validate config, fetch IPC handles.
-
-        Returns the daemon response dict on success, None if the daemon is
-        genuinely absent (socket file doesn't exist). Raises on all other
-        failures so they are never silently swallowed as a disk-load fallback.
-        """
+    def _connect_to_daemon(self, device_config):
+        """Return None only for an absent socket. All other errors are fatal."""
         import socket as socket_mod
 
         if self.socket_path is None:
@@ -576,84 +600,82 @@ class WeightCacheModelLoader(BaseModelLoader):
                 f"{self.socket_path}: {e}"
             ) from e
 
+        return sock
+
+    def _build_spec(self, model_config, device_config):
+        return build_load_spec(
+            model_config,
+            checkpoint_id=path_checkpoint_id(),
+            device=device_config.device,
+            draft_model_idx=self.load_config.draft_model_idx,
+        )
+
+    def _fetch_from_cache(
+        self, model_config, device_config, *, spec=None, publication=None
+    ) -> Optional[dict]:
+        sock = self._connect_to_daemon(device_config)
+        if sock is None:
+            return None
         try:
-            handshake_with_daemon(sock)
-
-            # Build engine's config fingerprint
-            parallel = get_parallel()
-            tp_size = parallel.tp_size
-            tp_rank = parallel.tp_rank
-
-            pp_size = parallel.pp_size
-            pp_rank = parallel.pp_rank
-
-            ep_size = parallel.moe_ep_size
-            # The configured width, as the daemon states it: the MoE
-            # communicator is wider when it aliases attention CP.
-            moe_dp_size = parallel.moe_dp_size
-            moe_dp_rank = parallel.moe_dp_rank
-            moe_ep_rank = parallel.moe_ep_rank
-
-            quant_method, quant_config = self._resolve_engine_quant(model_config)
-
-            engine_config = CacheConfig(
-                model_path=model_config.model_path,
-                model_arch=(
-                    model_config.hf_config.architectures[0]
-                    if model_config.hf_config.architectures
-                    else ""
-                ),
-                tp_size=tp_size,
-                tp_rank=tp_rank,
-                pp_size=pp_size,
-                pp_rank=pp_rank,
-                dp_size=parallel.dp_size,
-                ep_size=ep_size,
-                moe_dp_size=moe_dp_size,
-                moe_dp_rank=moe_dp_rank,
-                moe_ep_rank=moe_ep_rank,
-                attn_dp_size=parallel.attn_dp_size,
-                enable_dp_lm_head=parallel.enable_dp_lm_head,
-                attn_cp_size=parallel.attn_cp_size,
-                moe_dense_tp_size=parallel.moe_dense_tp_size,
-                moe_a2a_backend=get_exec().moe.moe_a2a_backend,
-                quant_method=quant_method,
-                quant_config_hash=hash_quant_config(quant_config),
-                dtype=str(model_config.dtype),
-                revision=model_config.revision or "",
-                **compute_env_stamp(),
+            announced_transport = handshake_with_daemon(
+                sock, expected_publication=publication
             )
+            if spec is None:
+                spec = self._build_spec(model_config, device_config)
 
             logger.info(
                 f"[WeightCacheModelLoader] Requesting weights from daemon at "
                 f"{self.socket_path} with config: "
-                f"model={engine_config.model_path}, "
-                f"arch={engine_config.model_arch}, "
-                f"tp={engine_config.tp_size}/{engine_config.tp_rank}, "
-                f"quant={engine_config.quant_method}, "
-                f"dtype={engine_config.dtype}"
+                f"model={spec.checkpoint_id}, "
+                f"arch={spec.model_arch}, "
+                f"tp={spec.tp_size}/{spec.tp_rank}, "
+                f"quant={spec.quant_method}, "
+                f"dtype={spec.dtype}"
             )
 
+            engine_config = msgspec.to_builtins(spec)
             send_msg(
                 sock,
                 {
                     "type": "fetch_state",
                     "protocol_version": PROTOCOL_VERSION,
-                    "config": engine_config.to_dict(),
+                    "config": engine_config,
                 },
             )
             result = recv_msg(sock)
 
-            if result.get("status") != "ok":
-                daemon_config = result.get("daemon_config", {})
+            status = result.get("status")
+            if status not in ("ok", "mismatch"):
                 raise RuntimeError(
-                    f"[WeightCacheModelLoader] Daemon config mismatch!\n"
-                    f"  Engine config: {engine_config.to_dict()}\n"
-                    f"  Daemon config: {daemon_config}"
+                    f"[WeightCacheModelLoader] Daemon error: {result.get('message')}"
+                )
+            # An "ok" reply carries the daemon's spec too: check it before mapping.
+            config_key = "daemon_config" if status == "mismatch" else "config"
+            mismatches = load_spec_mismatches(result.get(config_key, {}), engine_config)
+            if status == "mismatch" or mismatches:
+                raise RuntimeError(
+                    f"[WeightCacheModelLoader] Daemon config mismatch, "
+                    f"field: (daemon, engine): {mismatches}"
                 )
 
             backend_name = result.get("transport_backend", TORCH_IPC_BACKEND)
             check_served_transport(self.weight_cache_transport, backend_name)
+            if announced_transport is not None and announced_transport != backend_name:
+                raise RuntimeError(
+                    f"Weight cache daemon announced {announced_transport!r} "
+                    f"but served {backend_name!r}."
+                )
+            if (
+                announced_transport is None
+                and backend_name == VMM_FD_BACKEND
+                and not spec.quant_method
+                and current_platform.is_rocm()
+            ):
+                raise RuntimeError(
+                    "HIP vmm_fd requires a daemon that advertises its transport "
+                    "to verify the unquantized weight layout. Upgrade the daemon."
+                )
+            check_hip_vmm_support(backend_name, spec.quant_method)
             self._transport_backend = get_client_transport_backend(backend_name)
             result = self._transport_backend.recv_fetch_state_response(sock, result)
             return result
@@ -678,6 +700,7 @@ class WeightCacheModelLoader(BaseModelLoader):
             download_dir=self.load_config.download_dir,
             model_loader_extra_config=self.load_config.model_loader_extra_config,
             tp_rank=self.load_config.tp_rank,
+            load_group=self.load_config.load_group,
         )
         loader_cls = self._fallback_loader_cls or DefaultModelLoader
         fallback = loader_cls(fallback_config)
