@@ -23,10 +23,10 @@ def _qwen4_ngram_hash_kernel(
     NGRAM_HEADS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    output_idx = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    output_idx = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = output_idx < num_outputs
     token_idx = output_idx // NGRAM_HEADS
-    head_idx = output_idx % NGRAM_HEADS
+    head_idx = (output_idx % NGRAM_HEADS).to(tl.int32)
     context_base = token_idx * NGRAM_SIZE
 
     token_0 = tl.load(contexts_ptr + context_base, mask=mask, other=0)
@@ -37,19 +37,18 @@ def _qwen4_ngram_hash_kernel(
     multiplier_2 = tl.load(multipliers_ptr + 2)
 
     # Only the final position of each three-token context is materialized.
-    previous_1 = tl.where(token_1 == eos_token_id, eos_token_id, token_1)
-    previous_2 = tl.where(
-        (token_0 == eos_token_id) | (token_1 == eos_token_id),
-        eos_token_id,
-        token_0,
-    )
-    mixed = (token_2 * multiplier_0) ^ (previous_1 * multiplier_1)
+    # Older tokens behind an EOS boundary collapse to eos_token_id.
+    previous_2 = tl.where(token_1 == eos_token_id, eos_token_id, token_0)
+    mixed = (token_2 * multiplier_0) ^ (token_1 * multiplier_1)
     mixed_3 = mixed ^ (previous_2 * multiplier_2)
     mixed = tl.where(head_idx < HEADS_PER_NGRAM, mixed, mixed_3)
 
     vocab_size = tl.load(vocab_sizes_ptr + head_idx, mask=mask, other=1)
     offset = tl.load(offsets_ptr + head_idx, mask=mask, other=0)
-    tl.store(output_ptr + output_idx, mixed % vocab_size + offset, mask=mask)
+    # Match torch.remainder semantics when int64 hash products wrap negative.
+    rem = mixed % vocab_size
+    rem = tl.where(rem < 0, rem + vocab_size, rem)
+    tl.store(output_ptr + output_idx, rem + offset, mask=mask)
 
 
 def can_fuse_qwen4_ngram_hash(
@@ -69,12 +68,15 @@ def can_fuse_qwen4_ngram_hash(
         and multipliers.is_cuda
         and multipliers.dtype == torch.long
         and multipliers.numel() == _QWEN4_NGRAM_SIZE
+        and multipliers.is_contiguous()
         and vocab_sizes.is_cuda
         and vocab_sizes.dtype == torch.long
         and vocab_sizes.numel() == _QWEN4_NGRAM_HEADS
+        and vocab_sizes.is_contiguous()
         and offsets.is_cuda
         and offsets.dtype == torch.long
         and offsets.numel() == _QWEN4_NGRAM_HEADS
+        and offsets.is_contiguous()
     )
 
 
@@ -96,7 +98,9 @@ def fused_qwen4_ngram_hash(
     )
     num_outputs = output.numel()
     if num_outputs:
-        block_size = 256
+        # 128 keeps one 64-bit modulo per thread (4 warps) for decode, verify,
+        # and chunked prefill up to 4096 tokens; 256 reduces CTA count above that.
+        block_size = 128 if num_outputs <= 65536 else 256
         _qwen4_ngram_hash_kernel[(triton.cdiv(num_outputs, block_size),)](
             contexts,
             multipliers,
