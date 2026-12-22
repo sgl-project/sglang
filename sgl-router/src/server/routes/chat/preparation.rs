@@ -303,6 +303,7 @@ pub(super) struct PreparedRequest {
     /// Turns the engine's `/generate` response back into the OpenAI one.
     pub(super) responder: Option<Responder>,
     pub(super) prefill_metadata: PrefillMetadata,
+    pub(super) decode_image_sizes: super::decode_image_sizes::DecodeImageSizeCache,
 }
 
 struct EngineBody {
@@ -431,6 +432,7 @@ impl Preprocessor {
                 },
                 ..PrefillMetadata::default()
             },
+            decode_image_sizes: super::decode_image_sizes::DecodeImageSizeCache::default(),
         })
     }
 
@@ -539,6 +541,7 @@ impl Preprocessor {
             sampling_defaults: Vec::new(),
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
+            decode_image_sizes: super::decode_image_sizes::DecodeImageSizeCache::default(),
         })
     }
 
@@ -670,6 +673,7 @@ impl Preprocessor {
             parsed_body: None,
             cache_namespace: CacheNamespace::default(),
             sampling_defaults,
+            decode_image_sizes: super::decode_image_sizes::DecodeImageSizeCache::default(),
         })
     }
 }
@@ -725,6 +729,7 @@ impl PreparedRequest {
             sampling_defaults: Vec::new(),
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
+            decode_image_sizes: super::decode_image_sizes::DecodeImageSizeCache::default(),
         }
     }
 

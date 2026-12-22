@@ -949,6 +949,8 @@ async fn register_one(
         grpc_port: info.grpc_port,
         supports_inline_system: info.supports_inline_system,
         prefill_answers_alone: info.prefill_answers_alone,
+        supports_pd_decode_image_sizes: info.supports_pd_decode_image_sizes,
+        mm_processor_fingerprint: info.mm_processor_fingerprint,
         media_url_policy: info.media_url_policy,
         server_info_missing: info.server_info_missing,
     };

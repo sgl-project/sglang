@@ -89,6 +89,12 @@ pub struct ServerInfo {
     /// Whether a prefill engine answers a request for at most one token with
     /// no decode; `false` when `/server_info` predates the field or did not answer.
     pub prefill_answers_alone: bool,
+    /// Whether a PD decode engine accepts metadata-only `sglang-image-size://`
+    /// URIs in place of full image payloads; `false` when absent.
+    pub supports_pd_decode_image_sizes: bool,
+    /// Multimodal preprocessing fingerprint reported by `/server_info`, used to
+    /// verify P/D preprocess configuration parity before stripping decode images.
+    pub mm_processor_fingerprint: Option<String>,
     pub media_url_policy: Option<crate::workers::worker::MediaUrlPolicy>,
     pub server_info_missing: bool,
 }
@@ -225,6 +231,8 @@ impl WorkerIntrospector {
             }),
             supports_inline_system: parsed.supports_inline_system,
             prefill_answers_alone: parsed.prefill_answers_alone,
+            supports_pd_decode_image_sizes: parsed.supports_pd_decode_image_sizes,
+            mm_processor_fingerprint: parsed.mm_processor_fingerprint,
             media_url_policy: parsed.allow_private_media_hosts.map(|allow_private| {
                 crate::workers::worker::MediaUrlPolicy {
                     allowed_domains: parsed.allowed_media_domains.unwrap_or_default(),
@@ -587,6 +595,12 @@ struct ServerInfoBody {
     /// Set by engines that answer a hostless one-token PD prefill request.
     #[serde(default)]
     prefill_answers_alone: bool,
+    /// Set by PD decode engines that accept `sglang-image-size://` URIs.
+    #[serde(default)]
+    supports_pd_decode_image_sizes: bool,
+    /// Multimodal preprocessing fingerprint from `TokenizerManager`.
+    #[serde(default)]
+    mm_processor_fingerprint: Option<String>,
     #[serde(default)]
     allowed_media_domains: Option<Vec<String>>,
     #[serde(default)]
@@ -1126,6 +1140,35 @@ mod tests {
             let (url, _shutdown) = spawn_fake_worker(body).await;
             let info = fast_introspector().fetch(&url).await;
             assert_eq!(info.prefill_answers_alone, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_reads_supports_pd_decode_image_sizes() {
+        for (body, want) in [
+            (json!({"supports_pd_decode_image_sizes": true}), true),
+            (json!({"supports_pd_decode_image_sizes": false}), false),
+            (json!({}), false),
+        ] {
+            let (url, _shutdown) = spawn_fake_worker(body).await;
+            let info = fast_introspector().fetch(&url).await;
+            assert_eq!(info.supports_pd_decode_image_sizes, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_reads_mm_processor_fingerprint() {
+        for (body, want) in [
+            (
+                json!({"mm_processor_fingerprint": "abc123"}),
+                Some("abc123"),
+            ),
+            (json!({"mm_processor_fingerprint": null}), None),
+            (json!({}), None),
+        ] {
+            let (url, _shutdown) = spawn_fake_worker(body).await;
+            let info = fast_introspector().fetch(&url).await;
+            assert_eq!(info.mm_processor_fingerprint.as_deref(), want);
         }
     }
 
