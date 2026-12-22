@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import httpx
+import safetensors.torch
 import torch
 from huggingface_hub.errors import GatedRepoError
 
@@ -40,6 +41,61 @@ def _touch(folder, name):
     return path
 
 
+class TestFilterSafetensorsFilesByWeightName(CustomTestCase):
+    def test_keeps_mixed_shards_and_preserves_order_and_values(self):
+        with tempfile.TemporaryDirectory() as folder:
+            files = []
+            contents = [
+                {"main.weight": torch.tensor([1.0])},
+                {"draft.weight": torch.tensor([2.0])},
+                {
+                    "main.bias": torch.tensor([3.0]),
+                    "draft.bias": torch.tensor([4.0]),
+                },
+            ]
+            for i, tensors in enumerate(contents):
+                path = os.path.join(folder, f"part-{i}.safetensors")
+                safetensors.torch.save_file(tensors, path)
+                files.append(path)
+
+            for role, expected_files in (
+                ("main", [files[0], files[2]]),
+                ("draft", [files[1], files[2]]),
+            ):
+                with self.subTest(role=role):
+                    selected = weight_utils.filter_safetensors_files_by_weight_name(
+                        files, lambda name: not name.startswith(role + ".")
+                    )
+                    self.assertEqual(selected, expected_files)
+                    loaded = {
+                        name: tensor
+                        for path in selected
+                        for name, tensor in safetensors.torch.load_file(path).items()
+                        if name.startswith(role + ".")
+                    }
+                    expected = {
+                        name: tensor
+                        for tensors in contents
+                        for name, tensor in tensors.items()
+                        if name.startswith(role + ".")
+                    }
+                    self.assertEqual(loaded.keys(), expected.keys())
+                    for name in loaded:
+                        torch.testing.assert_close(loaded[name], expected[name])
+
+    def test_empty_selection_keeps_files_for_model_validation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "model.safetensors")
+            safetensors.torch.save_file({"weight": torch.ones(1)}, path)
+            files = [path]
+            self.assertEqual(
+                weight_utils.filter_safetensors_files_by_weight_name(
+                    files, lambda _: True
+                ),
+                files,
+            )
+
+
 class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -48,8 +104,7 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def test_missing_shard_raises(self):
-        # Index lists two shards, only one on disk (interrupted download).
+    def _write_two_shard_index(self):
         _write_index(
             self.folder,
             {
@@ -57,6 +112,18 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
                 "w2": "model-00002-of-00002.safetensors",
             },
         )
+
+    def _filter_transformer(self, files, folder):
+        return filter_duplicate_safetensors_files(
+            hf_weights_files=files,
+            hf_folder=folder,
+            index_file=os.path.join(self.folder, INDEX_NAME),
+            allow_patterns=["transformer/*.safetensors"],
+        )
+
+    def test_missing_shard_raises(self):
+        # Index lists two shards, only one on disk (interrupted download).
+        self._write_two_shard_index()
         present = _touch(self.folder, "model-00001-of-00002.safetensors")
 
         with self.assertRaises(RuntimeError) as cm:
@@ -69,13 +136,7 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
 
     def test_complete_checkpoint_filters_non_indexed(self):
         # All indexed shards present; a non-indexed duplicate is still filtered out.
-        _write_index(
-            self.folder,
-            {
-                "w1": "model-00001-of-00002.safetensors",
-                "w2": "model-00002-of-00002.safetensors",
-            },
-        )
+        self._write_two_shard_index()
         shard1 = _touch(self.folder, "model-00001-of-00002.safetensors")
         shard2 = _touch(self.folder, "model-00002-of-00002.safetensors")
         extra = _touch(self.folder, "consolidated.safetensors")
@@ -105,12 +166,7 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
         for folder in (self.folder, "s3://bucket/model"):
             with self.subTest(folder=folder):
                 transformer = os.path.join(folder, shard)
-                result = filter_duplicate_safetensors_files(
-                    hf_weights_files=[transformer],
-                    hf_folder=folder,
-                    index_file=os.path.join(self.folder, INDEX_NAME),
-                    allow_patterns=["transformer/*.safetensors"],
-                )
+                result = self._filter_transformer([transformer], folder)
                 self.assertEqual(result, [transformer])
 
     def test_missing_shard_inside_allow_patterns_raises(self):
@@ -132,12 +188,7 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
                     RuntimeError, r"model-00002-of-00002\.safetensors"
                 ),
             ):
-                filter_duplicate_safetensors_files(
-                    hf_weights_files=[os.path.join(folder, shard)],
-                    hf_folder=folder,
-                    index_file=os.path.join(self.folder, INDEX_NAME),
-                    allow_patterns=["transformer/*.safetensors"],
-                )
+                self._filter_transformer([os.path.join(folder, shard)], folder)
 
     def test_local_index_allows_subset_of_existing_shards(self):
         _write_index(
