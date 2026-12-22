@@ -16,6 +16,7 @@ maybe_stub_sgl_kernel()
 from sglang.srt.arg_groups import nemotron_shortcut_hook  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.layers.attention import sdsa_backend  # noqa: E402
+from sglang.srt.layers.attention.linear import gdp_backend  # noqa: E402
 from sglang.srt.layers.attention.trtllm_mha_backend import (  # noqa: E402
     TRTLLMHAAttnBackend,
 )
@@ -239,6 +240,32 @@ class TestSdsaAttnBackendInit(CustomTestCase):
         # Top-k slots index one-token pages of a single KV head.
         with self.assertRaises(NotImplementedError):
             self._init(_runner(num_kv_heads=2))
+
+
+class TestGdpStateRounding(CustomTestCase):
+    def _config(self, ssm_dtype, prefill_backend="cake", stochastic=True, rounds=0):
+        mamba = SimpleNamespace(
+            enable_mamba_cache_stochastic_rounding=stochastic,
+            mamba_cache_philox_rounds=rounds,
+        )
+        with patch.object(
+            gdp_backend, "get_exec", return_value=SimpleNamespace(mamba=mamba)
+        ):
+            return gdp_backend._state_rounding_config(
+                ssm_dtype=ssm_dtype, prefill_backend=prefill_backend
+            )
+
+    def test_fp16_state_rounds_stochastically_on_cake_only(self):
+        self.assertEqual(self._config(torch.float16), (True, 10))
+        # An FP32 pool takes no seed; the kernels reject one.
+        self.assertEqual(self._config(torch.float32), (False, 10))
+        # cuDNN prefill reads and writes FP32 state only.
+        with self.assertRaises(NotImplementedError):
+            self._config(torch.float16, prefill_backend="cudnn")
+        with self.assertRaises(NotImplementedError):
+            self._config(torch.bfloat16)
+        with self.assertRaises(ValueError):
+            self._config(torch.float16, rounds=4)
 
 
 _PER_TOKEN = envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.name
