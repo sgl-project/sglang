@@ -33,6 +33,16 @@ class Args(ctypes.Structure):
     ]
 
 
+class WideArgs(Args):
+    _pack_ = 4
+    _fields_ = [
+        ("nb", ctypes.c_int32),
+        ("inv", ctypes.c_int32),
+        ("pad", ctypes.c_int32),
+        ("tmp", ctypes.c_void_p),
+    ]
+
+
 def _ok(t, shape, device):
     return (
         tuple(t.shape) == shape
@@ -59,7 +69,7 @@ def try_lmhead_linear(x, weight, out=None):
         and not torch.compiler.is_compiling()
     ):
         return None
-    co, name, rows, per_cu = entry
+    co, name, rows, per_cu, *wide = entry
     fn = _fns.get(co)
     if fn is False:
         return None
@@ -86,11 +96,14 @@ def try_lmhead_linear(x, weight, out=None):
             return None
     if out is None:
         out = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
-    args = Args(x.data_ptr(), weight.data_ptr(), out.data_ptr(), M)
-    fn.launch(
-        fn.cus * per_cu if per_cu else (N + rows - 1) // rows,
-        args,
-        torch.cuda.current_stream().cuda_stream,
-        block=_BLOCK,
-    )
+    ptrs = x.data_ptr(), weight.data_ptr(), out.data_ptr()
+    if wide:
+        grid, block, tmp_bytes = wide
+        tmp = torch.empty(tmp_bytes, dtype=torch.uint8, device=x.device)
+        args = WideArgs(*ptrs, M, 1, 65537, 0, tmp.data_ptr() or None)
+    else:
+        grid = fn.cus * per_cu if per_cu else (N + rows - 1) // rows
+        block = _BLOCK
+        args = Args(*ptrs, M)
+    fn.launch(grid, args, torch.cuda.current_stream().cuda_stream, block=block)
     return out

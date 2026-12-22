@@ -52,7 +52,7 @@ class TestLmHeadGfx942(CustomTestCase):
     def test_bit_identical_to_default(self):
         for (n, k), table in L.SHAPES.items():
             w = _w(n, k)
-            for m in range(1, 18):
+            for m in sorted({*range(1, 18), *table, max(table) + 1}):
                 for kind in ("randn", "range"):
                     x = _x(m, k, kind)
                     ref = torch.matmul(x, w.T)
