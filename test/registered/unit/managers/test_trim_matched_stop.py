@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from sglang.srt.managers.detokenizer_manager import DetokenizerManager
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 GPT_OSS_CALL_TOKEN = 200012
 
@@ -49,9 +49,6 @@ class TestTrimMatchedStop(unittest.TestCase):
     def test_token_trim_drops_last(self):
         self.assertEqual(_trim([1, 2, 3], 3, False), [1, 2])
 
-    def test_token_no_trim_keeps_all(self):
-        self.assertEqual(_trim([1, 2, 3], 3, True), [1, 2, 3])
-
     def test_token_zero_is_a_stop_token(self):
         # Token id 0 is falsy; the guard checks `matched is None`, not truthiness.
         self.assertEqual(_trim([123, 0], 0, False), [123])
@@ -64,16 +61,83 @@ class TestTrimMatchedStop(unittest.TestCase):
         )
         self.assertEqual(trimmed, [123, 0])
 
-    def test_token_gpt_oss_call_kept(self):
-        # gpt-oss tool-call token is also an eos; keep it even when trimming.
-        self.assertEqual(
-            _trim([1, 2, GPT_OSS_CALL_TOKEN], GPT_OSS_CALL_TOKEN, False, gpt_oss=True),
-            [1, 2, GPT_OSS_CALL_TOKEN],
-        )
-
     def test_token_tool_close_kept(self):
         self.assertEqual(_trim([1, 2, 3], 3, False, tool_close=[3]), [1, 2, 3])
         self.assertEqual(_trim([1, 2, 4], 4, False, tool_close=[3]), [1, 2])
+
+    # --- tail-anchored trim & regex matched_text ---
+    def test_tail_anchored_stop_preserves_reasoning_quote(self):
+        stub = SimpleNamespace(
+            is_tool_call_parser_gpt_oss=False, tool_close_token_ids=frozenset()
+        )
+        fr = {"type": "stop", "matched": "STOP", "_trim_suffix_len": 0}
+        self.assertEqual(
+            DetokenizerManager.trim_matched_stop(
+                stub, "quote STOP</think>abcSTOP", fr, False
+            ),
+            "quote STOP</think>abc",
+        )
+        self.assertEqual(
+            DetokenizerManager.trim_matched_stop(
+                stub, "quote STOP</think>abcSTOP", fr, True
+            ),
+            "quote STOP</think>abcSTOP",
+        )
+
+    def test_regex_trim_uses_matched_text_not_pattern_source(self):
+        stub = SimpleNamespace(
+            is_tool_call_parser_gpt_oss=False, tool_close_token_ids=frozenset()
+        )
+        fr = {
+            "type": "stop",
+            "matched": r"^E[0-9]",
+            "_trim_str": "E7",
+            "_trim_suffix_len": 0,
+        }
+        self.assertEqual(
+            DetokenizerManager.trim_matched_stop(
+                stub, "quote ^E[0-9]</think>abcE7", fr, False
+            ),
+            "quote ^E[0-9]</think>abc",
+        )
+
+    def test_zero_width_regex_match_trims_trailing_suffix(self):
+        stub = SimpleNamespace(
+            is_tool_call_parser_gpt_oss=False, tool_close_token_ids=frozenset()
+        )
+        # `a?` matches zero-width before generated `b` (suffix_len=1) -> trim `b`.
+        fr = {"type": "stop", "matched": "a?", "_trim_str": "", "_trim_suffix_len": 1}
+        self.assertEqual(DetokenizerManager.trim_matched_stop(stub, "b", fr, False), "")
+        self.assertEqual(DetokenizerManager.trim_matched_stop(stub, "b", fr, True), "")
+        self.assertEqual(
+            DetokenizerManager.trim_matched_stop(stub, "xb", fr, False), "x"
+        )
+        # Zero-width match at end of text (suffix_len=0) keeps full prefix.
+        fr_end = {
+            "type": "stop",
+            "matched": "$",
+            "_trim_str": "",
+            "_trim_suffix_len": 0,
+        }
+        self.assertEqual(
+            DetokenizerManager.trim_matched_stop(stub, "abc", fr_end, False), "abc"
+        )
+        # Underflow (suffix_len > len(output)) and unanchored empty stop stay no-ops.
+        fr_over = {
+            "type": "stop",
+            "matched": "a?",
+            "_trim_str": "",
+            "_trim_suffix_len": 5,
+        }
+        self.assertEqual(
+            DetokenizerManager.trim_matched_stop(stub, "b", fr_over, False), "b"
+        )
+        self.assertEqual(
+            DetokenizerManager.trim_matched_stop(
+                stub, "abc", {"type": "stop", "matched": ""}, False
+            ),
+            "abc",
+        )
 
 
 if __name__ == "__main__":

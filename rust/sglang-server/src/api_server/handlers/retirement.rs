@@ -455,6 +455,7 @@ mod tests {
             CoreConfig {
                 response_capacity: 2,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: disaggregation_mode != DisaggregationMode::Null,
                 mm_limits: Default::default(),

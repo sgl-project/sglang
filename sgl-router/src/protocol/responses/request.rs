@@ -294,6 +294,7 @@ impl PendingAssistant {
 
 fn convert_items(items: Vec<Value>, messages: &mut Vec<Value>) -> Result<(), String> {
     let mut pending = PendingAssistant::default();
+    let mut remaining_reasoning_bytes = super::MAX_TOTAL_REASONING_STATE_BYTES;
     for (i, item) in items.into_iter().enumerate() {
         let Value::Object(mut obj) = item else {
             return Err(format!("input[{i}] must be an object"));
@@ -402,7 +403,7 @@ fn convert_items(items: Vec<Value>, messages: &mut Vec<Value>) -> Result<(), Str
                 if pending.content.is_some() && pending.tool_calls.is_empty() {
                     pending.flush(messages);
                 }
-                let text = reasoning_text(&obj);
+                let text = reasoning_text(&obj, i, &mut remaining_reasoning_bytes)?;
                 if !text.is_empty() {
                     match &mut pending.reasoning {
                         Some(r) => {
@@ -482,7 +483,11 @@ fn coalesce_system(messages: &mut Vec<Value>) {
 /// `summary[].text`, else `content[].text`, else the trace packed into
 /// `encrypted_content` by an earlier reply (a `store: false` client may
 /// replay only the blob). The engine reads them in the same order.
-fn reasoning_text(obj: &Map<String, Value>) -> String {
+fn reasoning_text(
+    obj: &Map<String, Value>,
+    i: usize,
+    remaining_bytes: &mut usize,
+) -> Result<String, String> {
     let join = |key: &str| -> String {
         obj.get(key)
             .and_then(Value::as_array)
@@ -499,13 +504,31 @@ fn reasoning_text(obj: &Map<String, Value>) -> String {
     for key in ["summary", "content"] {
         let text = join(key);
         if !text.is_empty() {
-            return text;
+            return Ok(text);
         }
     }
-    obj.get("encrypted_content")
-        .and_then(Value::as_str)
-        .and_then(super::decode_reasoning_state)
-        .unwrap_or_default()
+    let Some(blob) = obj.get("encrypted_content").and_then(Value::as_str) else {
+        return Ok(String::new());
+    };
+    match super::decode_reasoning_state_with_budget(
+        blob,
+        super::MAX_REASONING_STATE_BYTES,
+        remaining_bytes,
+    ) {
+        Ok(text) => Ok(text.unwrap_or_default()),
+        Err(super::ReasoningStateLimitError::Encoded) => Err(format!(
+            "input[{i}]: `encrypted_content` exceeds the {} MiB encoded size limit",
+            super::MAX_REASONING_STATE_B64_CHARS / (1024 * 1024)
+        )),
+        Err(super::ReasoningStateLimitError::Item) => Err(format!(
+            "input[{i}]: `encrypted_content` exceeds the {} MiB decoded size limit",
+            super::MAX_REASONING_STATE_BYTES / (1024 * 1024)
+        )),
+        Err(super::ReasoningStateLimitError::Total) => Err(format!(
+            "input[{i}]: total decoded `encrypted_content` exceeds the {} MiB request limit",
+            super::MAX_TOTAL_REASONING_STATE_BYTES / (1024 * 1024)
+        )),
+    }
 }
 
 /// Content as plain text, for assistant turns and tool outputs.
@@ -1048,6 +1071,82 @@ mod tests {
         ]}));
         assert_eq!(c["messages"][1]["reasoning_content"], "s\npacked");
         assert_eq!(c["messages"][1]["content"], "A");
+    }
+
+    #[test]
+    fn oversized_encrypted_reasoning_is_rejected() {
+        let oversized = crate::protocol::responses::encode_reasoning_state(
+            &"x".repeat(crate::protocol::responses::MAX_REASONING_STATE_BYTES + 1),
+        );
+        let err = to_chat(
+            json!({"model": "m", "input": [
+                {"role": "user", "content": "q"},
+                {"type": "reasoning", "summary": [], "content": [],
+                 "encrypted_content": oversized},
+                {"role": "assistant", "content": "A"},
+            ]}),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("input[1]"), "{err}");
+        assert!(err.contains("4 MiB decoded size limit"), "{err}");
+
+        let huge_b64 = format!(
+            "sglang-reasoning-v1.{}",
+            "A".repeat(crate::protocol::responses::MAX_REASONING_STATE_B64_CHARS + 1)
+        );
+        let err = to_chat(
+            json!({"model": "m", "input": [
+                {"role": "user", "content": "q"},
+                {"type": "reasoning", "summary": [], "content": [],
+                 "encrypted_content": huge_b64},
+            ]}),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("input[1]"), "{err}");
+        assert!(err.contains("8 MiB encoded size limit"), "{err}");
+    }
+
+    #[test]
+    fn multi_item_encrypted_reasoning_respects_cumulative_budget() {
+        use crate::protocol::responses::{
+            encode_reasoning_state, MAX_REASONING_STATE_BYTES, MAX_TOTAL_REASONING_STATE_BYTES,
+        };
+        let chunk = encode_reasoning_state(&"r".repeat(MAX_REASONING_STATE_BYTES));
+        let one_more = encode_reasoning_state("z");
+        let max_chunks = MAX_TOTAL_REASONING_STATE_BYTES / MAX_REASONING_STATE_BYTES;
+
+        // Exactly filling the request budget succeeds.
+        let mut exact_items = vec![json!({"role": "user", "content": "q"})];
+        for _ in 0..max_chunks {
+            exact_items.push(json!({
+                "type": "reasoning", "summary": [], "content": [],
+                "encrypted_content": chunk,
+            }));
+        }
+        exact_items.push(json!({"role": "assistant", "content": "A"}));
+        let ok = to_chat(json!({"model": "m", "input": exact_items.clone()}), false).unwrap();
+        let expected_len = max_chunks * MAX_REASONING_STATE_BYTES + (max_chunks - 1);
+        assert_eq!(
+            ok.chat["messages"][1]["reasoning_content"]
+                .as_str()
+                .unwrap()
+                .len(),
+            expected_len
+        );
+
+        // One extra byte past the cumulative budget is rejected.
+        let mut over_items = exact_items;
+        over_items.insert(
+            over_items.len() - 1,
+            json!({
+                "type": "reasoning", "summary": [], "content": [],
+                "encrypted_content": one_more,
+            }),
+        );
+        let err = to_chat(json!({"model": "m", "input": over_items}), false).unwrap_err();
+        assert!(err.contains("total decoded `encrypted_content`"), "{err}");
     }
 
     #[test]
