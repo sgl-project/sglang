@@ -16,7 +16,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 for job in "$@"; do
     [[ "$job" =~ ^[0-9]+$ ]] || { echo "[reap] skip non-numeric job id: $job" >&2; continue; }
     nodelist=$(scontrol show job "$job" 2>/dev/null | tr ' ' '\n' | sed -n 's/^NodeList=//p')
-    nodes=$(python3 "$SCRIPT_DIR/expand_hostlist.py" "$nodelist" 2>/dev/null) || nodes=""
+    nodes=$(python3 "$SCRIPT_DIR/expand_hostlist.py" "$nodelist") || true
     if [[ -z "$nodes" ]]; then
         echo "[reap] job $job: no nodes resolved from NodeList='${nodelist}'" >&2
         continue
@@ -25,7 +25,7 @@ for job in "$@"; do
     for node in $nodes; do
         (
             out=$(timeout 60 ssh -o BatchMode=yes -o ConnectTimeout=10 -n "$node" \
-                "docker ps -aq --filter label=spur_job_id=$job | xargs -r docker rm -f" 2>&1)
+                "ids=\$(docker ps -aq --filter label=spur_job_id=$job) || exit; [ -z \"\$ids\" ] || docker rm -f \$ids" 2>&1)
             rc=$?
             echo "[reap] job $job node $node rc=$rc removed: $(echo "$out" | tr '\n' ' ')" >&2
         ) &
