@@ -2026,7 +2026,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             max_seq_len_q=metadata.max_seq_len_q,
             is_ragged_verify=metadata.is_ragged_verify,
             page_size=self.page_size,
-            kv_dtype=self.data_type,
+            kv_dtype=self._layer_kv_dtype(layer),
             out_dtype=None if uses_native_fp4 else self.q_data_type,
             is_xqa_impl=self.is_xqa_impl,
             is_nvfp4_kvcache=self.is_nvfp4_kvcache,

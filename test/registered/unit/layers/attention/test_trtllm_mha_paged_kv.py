@@ -865,6 +865,24 @@ class TestTRTLLMHAVerifyView(CustomTestCase):
                     self.assertFalse(view.uses_native_fp4)
                     self.assertEqual(view.kv_dtype, kv_dtype)
 
+        # --kv-cache-dtype-skip-layers keeps this layer's K/V in the model dtype,
+        # so the launch keeps Q unquantized and takes unit K/V scales.
+        backend._model_dtype_kv_layer_ids = frozenset({layer.layer_id})
+        with patch.object(
+            backend,
+            "_run_fixed_q_len_decode",
+            side_effect=lambda query, *args, **kwargs: query,
+        ) as launch:
+            backend.forward_extend(
+                q, None, None, layer, forward_batch, save_kv_cache=False
+            )
+        view = backend.verify_view(layer, forward_batch)
+        kwargs = launch.call_args.kwargs
+        self.assertNotEqual(launch.call_args.args[0].dtype, torch.float8_e4m3fn)
+        self.assertEqual(view.kv_dtype, backend.q_data_type)
+        self.assertEqual(kwargs["bmm1_scale"], view.bmm1_scale)
+        self.assertEqual(kwargs["bmm2_scale"], view.bmm2_scale)
+
         # An ENCODER_ONLY layer's target verify runs single-token rows instead.
         encoder_layer = SimpleNamespace(
             **{**vars(layer), "attn_type": AttentionType.ENCODER_ONLY}
