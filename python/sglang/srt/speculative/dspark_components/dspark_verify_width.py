@@ -316,7 +316,11 @@ class VerifyWidthController:
                 attn_backend=attn_backend,
                 graph_runner=graph_runner,
                 epilogue=epilogue,
-                capture_bs=tuple(sorted(getattr(graph_runner, "capture_bs", ()) or ())),
+                capture_bs=(
+                    ()
+                    if graph_runner is None
+                    else tuple(sorted(graph_runner.capture_bs))
+                ),
             )
             self.runtimes[width] = runtime
             after = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
