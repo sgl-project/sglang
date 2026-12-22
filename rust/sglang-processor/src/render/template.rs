@@ -10,9 +10,9 @@ use dynamo_renderer::{PromptFormatter, RenderedPrompt};
 use serde_json::{Value, json};
 
 use super::models::{
-    BorrowedTemplateRequest, ModelReasoningHooks, TokenizationKwargMode, continues_final_message,
-    engine_message, normalize_tools, parse_tool_arguments, prints_unlike_python,
-    split_jinja_continuation, tool_model_dump, validate_jinja_kwargs,
+    BorrowedTemplateRequest, ModelEffort, ModelReasoningHooks, TokenizationKwargMode,
+    continues_final_message, engine_message, normalize_tools, parse_tool_arguments,
+    prints_unlike_python, split_jinja_continuation, tool_model_dump, validate_jinja_kwargs,
 };
 use super::{
     ChatFormatter, PreparedChat, RenderError, TemplateArgsRequest, TemplateError,
@@ -177,21 +177,23 @@ fn resolve_template_reasoning_args(
             kwargs.entry(key.into()).or_insert(thinking.into());
         }
     }
-    // `_prepare_reasoning_effort`: keep explicit non-null kwargs effort so
-    // server `defaults` do not overwrite it; pop explicit null.
-    let kwargs_effort = match kwargs.get("reasoning_effort") {
-        Some(value) if !value.is_null() => Some(value.clone()),
-        Some(_) => {
-            kwargs.remove("reasoning_effort");
-            None
+    if hooks.moves_kwargs_effort_to_request() {
+        // `_prepare_reasoning_effort`: keep explicit non-null kwargs effort so
+        // server `defaults` do not overwrite it; pop explicit null.
+        let kwargs_effort = match kwargs.get("reasoning_effort") {
+            Some(value) if !value.is_null() => Some(value.clone()),
+            Some(_) => {
+                kwargs.remove("reasoning_effort");
+                None
+            }
+            None => None,
+        };
+        hooks.validate_kwargs_effort(kwargs_effort.as_ref())?;
+        if let Some(value) = kwargs_effort {
+            effort = Some(value);
         }
-        None => None,
-    };
-    hooks.validate_kwargs_effort(kwargs_effort.as_ref())?;
-    if let Some(value) = kwargs_effort {
-        effort = Some(value);
     }
-    hooks.normalize_kwargs(&mut kwargs, &mut effort, body);
+    hooks.before_defaults(&mut kwargs, &mut effort, body);
     if !defaults.is_empty() {
         for (key, value) in defaults {
             kwargs.entry(key.clone()).or_insert_with(|| value.clone());
@@ -203,7 +205,7 @@ fn resolve_template_reasoning_args(
                 .cloned();
         }
     }
-    hooks.normalize_kwargs(&mut kwargs, &mut effort, body);
+    hooks.after_defaults(&mut kwargs, &mut effort, body)?;
     Ok((kwargs, effort))
 }
 
@@ -213,6 +215,7 @@ pub struct JinjaTemplate {
     context: String,
     special_tokens: HashMap<String, Value>,
     content_parts: Option<bool>,
+    effort: ModelEffort,
     model_hooks: ModelReasoningHooks,
 }
 
@@ -223,6 +226,10 @@ impl JinjaTemplate {
         content_parts: Option<bool>,
         model_type: Option<&str>,
     ) -> Self {
+        let effort = config["chat_template"]
+            .as_str()
+            .map(ModelEffort::detect)
+            .unwrap_or_default();
         Self {
             context,
             special_tokens: [
@@ -244,8 +251,14 @@ impl JinjaTemplate {
             })
             .collect(),
             content_parts,
+            effort,
             model_hooks: ModelReasoningHooks::from_model_type(model_type),
         }
+    }
+
+    pub(super) fn configure_reasoning_parser(&mut self, parser: Option<&str>) {
+        self.model_hooks
+            .configure_template_parser(parser, self.effort);
     }
 
     pub(super) fn render(
@@ -260,6 +273,7 @@ impl JinjaTemplate {
         };
         let hooks = self.model_hooks;
         let (mut kwargs, effort) = template_reasoning_args(body, defaults, hooks)?;
+        self.effort.apply(effort.as_ref(), &mut kwargs);
         if let Some(effort) = effort {
             kwargs.entry("reasoning_effort".into()).or_insert(effort);
         }
@@ -687,7 +701,7 @@ impl ChatFormatter {
     fn render_template_parts(
         &self,
         request: &CreateChatCompletionRequest,
-        kwargs: HashMap<String, Value>,
+        mut kwargs: HashMap<String, Value>,
         effort: Option<Value>,
         continuing: bool,
         tools: Option<&Value>,
@@ -725,6 +739,12 @@ impl ChatFormatter {
             )?,
         }
         .unzip();
+        if let ChatFormatter::HuggingFace {
+            jinja: Some(jinja), ..
+        } = self
+        {
+            jinja.effort.apply(effort.as_ref(), &mut kwargs);
+        }
         let tools = self.uses_jinja_tools().then_some(tools);
         let request = TemplateArgsRequest {
             request,

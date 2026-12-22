@@ -13,7 +13,8 @@ use dynamo_protocols::types::{
 use dynamo_renderer::OAIChatLikeRequest;
 use serde_json::Value;
 
-use super::thinking::{ThinkingPolicy, fixed_checkpoint_policy, legacy_template_toggle};
+use super::models::ModelEffort;
+use super::thinking::{DetectedReasoningMode, ThinkingPolicy, detect_legacy_reasoning_mode};
 use super::{OneOrMany, TemplateError, requested_thinking};
 
 mod builtins;
@@ -115,11 +116,14 @@ enum PrefixPolicy {
         default_enabled: bool,
     },
     Effort,
+    Hunyuan {
+        default_enabled: bool,
+    },
     MiniMax,
 }
 
 impl PrefixPolicy {
-    fn for_parser(parser: &str, checkpoint: Option<&str>) -> Self {
+    fn for_parser(parser: &str, detected: Option<DetectedReasoningMode>) -> Self {
         // `reasoning_parser.py`: these detectors think internally and never
         // require the opener from `_apply_conversation_template`.
         match parser {
@@ -130,18 +134,18 @@ impl PrefixPolicy {
                 return Self::Never;
             }
             "minimax-m3" => return Self::MiniMax,
-            // `serving_chat.py::_get_reasoning_from_request`: Hunyuan ignores
-            // checkpoint toggle defaults and uses effort/no_think rules; fail closed.
-            "hunyuan" => return Self::Always,
+            _ if super::models::hunyuan::is_parser(parser) => {
+                return Self::Hunyuan {
+                    default_enabled: detected
+                        .is_some_and(|mode| mode.effort == ModelEffort::Hunyuan),
+                };
+            }
             _ => {}
         }
-        if let Some(source) = checkpoint {
-            match fixed_checkpoint_policy(source) {
-                Some(ThinkingPolicy::Always) => return Self::Always,
-                Some(ThinkingPolicy::ReasoningEffort) => return Self::Effort,
-                _ => {}
-            }
-            match legacy_template_toggle(source) {
+        if let Some(mode) = detected {
+            match mode.policy {
+                ThinkingPolicy::Always => return Self::Always,
+                ThinkingPolicy::ReasoningEffort => return Self::Effort,
                 ThinkingPolicy::TemplateToggle {
                     key,
                     default_enabled,
@@ -151,7 +155,9 @@ impl PrefixPolicy {
                         default_enabled,
                     };
                 }
-                ThinkingPolicy::Always => return Self::Always,
+                ThinkingPolicy::Unknown if mode.effort == ModelEffort::Hunyuan => {
+                    return Self::Never;
+                }
                 _ => {}
             }
         }
@@ -192,8 +198,13 @@ impl LegacyFormatter {
     }
 
     pub(super) fn configure_reasoning(&mut self, parser: &str, checkpoint: Option<&str>) {
-        self.reasoning = PrefixPolicy::for_parser(parser, checkpoint);
+        let detected = checkpoint.map(detect_legacy_reasoning_mode);
+        self.reasoning = PrefixPolicy::for_parser(parser, detected);
         self.has_reasoning_parser = true;
+        self.model_hooks.configure_template_parser(
+            Some(parser),
+            detected.map_or(ModelEffort::Default, |mode| mode.effort),
+        );
     }
 
     pub(super) fn may_append_reasoning_prefix(
@@ -221,6 +232,9 @@ impl LegacyFormatter {
                 default_enabled: false,
             } => kwargs.get(key) == Some(&Value::Bool(true)),
             PrefixPolicy::Effort => effort.is_some_and(|value| value != "none"),
+            PrefixPolicy::Hunyuan { default_enabled } => effort.map_or(default_enabled, |value| {
+                !matches!(value.as_str(), Some("none" | "no_think"))
+            }),
             PrefixPolicy::MiniMax => kwargs
                 .get("thinking_mode")
                 .is_some_and(|value| value == "enabled"),
@@ -1774,14 +1788,38 @@ mod tests {
         assert!(rt_ckpt.may_append_reasoning_prefix(&empty, None));
         assert!(!rt_ckpt.may_append_reasoning_prefix(&enable_false, None));
 
-        // `hunyuan` fails closed BEFORE checkpoint `default(false)` toggles so
-        // Hunyuan effort-driven reasoning is never silently omitted on legacy templates.
+        // `hunyuan` uses effort/no_think rules rather than checkpoint `enable_thinking`
+        // toggles: disabled by default without a Hunyuan checkpoint template, enabled by
+        // default with one, and toggled by `reasoning_effort` (`none`/`no_think` disable).
         let hunyuan_toggle_false =
             legacy_with("hunyuan", Some("{{ enable_thinking | default(false) }}"));
-        assert!(hunyuan_toggle_false.may_append_reasoning_prefix(&empty, None));
-        assert!(hunyuan_toggle_false.may_append_reasoning_prefix(&enable_false, None));
+        assert!(!hunyuan_toggle_false.may_append_reasoning_prefix(&empty, None));
+        assert!(!hunyuan_toggle_false.may_append_reasoning_prefix(&enable_false, None));
+        assert!(
+            hunyuan_toggle_false
+                .may_append_reasoning_prefix(&empty, Some(&Value::String("high".into())))
+        );
+        assert!(
+            !hunyuan_toggle_false
+                .may_append_reasoning_prefix(&empty, Some(&Value::String("no_think".into())))
+        );
         let hunyuan_plain = legacy_with("hunyuan", None);
-        assert!(hunyuan_plain.may_append_reasoning_prefix(&empty, None));
+        assert!(!hunyuan_plain.may_append_reasoning_prefix(&empty, None));
+        assert!(
+            hunyuan_plain.may_append_reasoning_prefix(&empty, Some(&Value::String("low".into())))
+        );
+        let hunyuan_ckpt = legacy_with(
+            "hunyuan",
+            Some("{% set reasoning_mode_token = 'no_think' %}{{ reasoning_effort }}"),
+        );
+        assert!(hunyuan_ckpt.may_append_reasoning_prefix(&empty, None));
+        assert!(
+            !hunyuan_ckpt.may_append_reasoning_prefix(&empty, Some(&Value::String("none".into())))
+        );
+        assert!(
+            !hunyuan_ckpt
+                .may_append_reasoning_prefix(&empty, Some(&Value::String("no_think".into())))
+        );
 
         // Sanity-check representative existing policies.
         let qwen3 = legacy_with("qwen3", Some("{{ enable_thinking | default(true) }}"));

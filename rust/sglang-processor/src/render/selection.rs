@@ -201,10 +201,16 @@ pub fn select_chat_formatter(
         Ok((mut formatter, template_source)) => {
             match &mut formatter {
                 ChatFormatter::HuggingFace {
-                    response_template_parser: flag,
+                    jinja,
+                    response_template_parser,
                     ..
+                } => {
+                    if let Some(jinja) = jinja {
+                        jinja.configure_reasoning_parser(parser);
+                    }
+                    *response_template_parser = response_template;
                 }
-                | ChatFormatter::Beam {
+                ChatFormatter::Beam {
                     response_template_parser: flag,
                     ..
                 }
