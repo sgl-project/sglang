@@ -110,6 +110,21 @@ class ForwardingClassTest(CustomTestCase):
         plan, _, _, _ = backend_plan(AiterScan(None, (), (), (), ()), sglang, "FP")
         self.assertEqual(plan, {})
 
+    def test_a_gfx1250_helper_is_not_planned(self):
+        for name in (
+            "DpxHierAllReduce",
+            "HierRingSimpleAllReduce",
+            "RingSimpleAllReduce",
+        ):
+            with self.subTest(name=name):
+                source = self.SOURCE.replace("RoutingCommunicator", name)
+                with tempfile.TemporaryDirectory() as tmp:
+                    sglang = self.scan(tmp, source)
+                plan, _, _, _ = backend_plan(
+                    AiterScan(None, (), (), (), ()), sglang, "FP"
+                )
+                self.assertEqual(plan, {})
+
     def test_the_csv_row_is_planned(self):
         with tempfile.TemporaryDirectory() as tmp:
             sglang = self.scan(tmp)
