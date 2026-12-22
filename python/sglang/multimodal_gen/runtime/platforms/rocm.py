@@ -282,6 +282,24 @@ class RocmPlatform(Platform):
                     count,
                 )
 
+        try:
+            from sglang.multimodal_gen.runtime.models.vaes.chunked_sdpa import (
+                install_chunked_attention,
+            )
+
+            count = install_chunked_attention(vae)
+            if count > 0:
+                logger.info(
+                    "Replaced %d VAE attention processors with chunked math SDPA "
+                    "for large single-head attention",
+                    count,
+                )
+        except Exception:
+            logger.warning(
+                "Failed to install chunked VAE attention; using the default processor.",
+                exc_info=True,
+            )
+
         if is_gfx1250_supported():
             try:
                 from sglang.multimodal_gen.runtime.models.vaes.wan_vae_cuda_opt import (
