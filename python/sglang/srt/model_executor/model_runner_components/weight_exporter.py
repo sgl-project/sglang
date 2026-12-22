@@ -5,12 +5,12 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 import torch
-import torch.distributed as dist
 
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import init_custom_process_group
-from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.device import is_npu, is_xpu
 from sglang.srt.utils.network import NetworkAddress
+from sglang.srt.utils.process_group import sync_new_process_group
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +69,10 @@ class WeightExporter:
         group_name = f"{group_name}_{group_port}_{self.tp_rank}"
         backend = "hccl" if backend == "nccl" and is_npu() else backend
         device_type = "cuda" if not is_npu() else "npu"
+        if is_xpu():
+            # The client side picks xccl too; see RemoteInstanceConnector.build_group.
+            backend = "xccl" if backend == "nccl" else backend
+            device_type = "xpu"
 
         logger.info(
             f"init custom process group: tp_rank={self.tp_rank}, gpu_id={self.gpu_id}, master_address={master_address}, master_port={group_port}, "
@@ -88,7 +92,10 @@ class WeightExporter:
                 group_name=group_name,
                 device_id=torch.device(device_type, self.gpu_id),
             )
-            dist.barrier(group=self._weights_send_group[group_name])
+            sync_new_process_group(
+                self._weights_send_group[group_name],
+                torch.device(device_type, self.gpu_id),
+            )
             success = True
             message = f"Succeeded to init group through {na.to_host_port_str()} group."
         except Exception as e:
