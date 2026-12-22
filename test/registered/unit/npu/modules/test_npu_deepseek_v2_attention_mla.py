@@ -6,6 +6,8 @@ stubbed NPU/kernel boundaries.
 """
 
 import unittest
+from functools import partial
+from itertools import product
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -25,6 +27,9 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (  # noqa: E402
 )
 from sglang.srt.hardware_backend.npu.modules import (  # noqa: E402
     deepseek_v2_attention_mla_npu as mod,
+)
+from sglang.srt.layers.dcp.metadata import (  # noqa: E402
+    DecodeContextParallelMetadata,
 )
 
 _TOKENS = 2
@@ -265,6 +270,23 @@ class TestInterleavedRope(CustomTestCase):
 
 
 class TestPrepareDcpExtendMetadata(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(
+            patch.object(
+                mod.forward_context,
+                "get_attn_backend",
+                return_value=SimpleNamespace(page_size=16),
+            )
+        )
+        self.enterContext(
+            patch.object(
+                mod,
+                "get_mla_dcp_backend",
+                return_value=SimpleNamespace(is_draft_worker=False),
+            )
+        )
+
     def _m(self, use_dsa=True):
         return SimpleNamespace(
             use_dsa=use_dsa,
@@ -317,10 +339,11 @@ class TestPrepareDcpExtendMetadata(CustomTestCase):
             patch.object(mod, "dcp_extend_gathers_kv", return_value=True),
             patch.object(mod.runtime_context, "get_parallel", return_value=parallel),
             patch.object(mod.forward_context, "get_attn_backend", return_value=backend),
+            patch.object(mod, "get_dsa_index_topk", return_value=2048),
             patch.object(
                 mod,
                 "prepare_decode_context_parallel_metadata",
-                return_value=NPUDecodeContextParallelMetadata(),
+                return_value=DecodeContextParallelMetadata(),
             ),
         ):
             out = mod.prepare_dcp_extend_metadata_npu(self._m(), torch.bfloat16, 8, [4])
@@ -421,6 +444,181 @@ class TestForwardMhaCore(CustomTestCase):
 
         self.assertTrue(torch.equal(m.o_proj.last_input, gate))
         self.assertEqual(tuple(out.shape), (_TOKENS, 6))
+
+
+class TestDcpQProjection(CustomTestCase):
+    def test_mlaprolog_unquantized_packs_local_and_full_heads(self):
+        from sglang.srt.hardware_backend.npu.attention import mla_preprocess as mla
+
+        weight = torch.arange(2 * _HEAD_DIM * _Q_LORA, dtype=_DTYPE).view(-1, _Q_LORA)
+        decode = SimpleNamespace(disaggregation_mode="decode")
+        with (
+            patch.object(mod, "get_disagg", return_value=decode),
+            patch.object(mla, "get_disagg", return_value=decode),
+            patch.object(mla, "is_npu_arch35", return_value=True),
+            patch.object(mla, "npu_format_cast", side_effect=lambda x: x),
+            patch.object(
+                mla.NPUFusedMLAPreprocess, "forward", return_value=(None,) * 8
+            ),
+        ):
+            for replicate in (False, True):
+                m = _module(
+                    use_dsa=True,
+                    dcp_size=2,
+                    quant_config=None,
+                    rotary_emb=SimpleNamespace(),
+                    q_b_proj_qrep=None,
+                    q_b_proj_qrep_weight=weight if replicate else None,
+                    w_kc=_zeros(1, _KV_LORA, _NOPE).transpose(1, 2),
+                    w_kc_qrep=_zeros(2, _NOPE, _KV_LORA) if replicate else None,
+                )
+                m.kv_a_layernorm.hidden_size = _KV_LORA
+                for proj in (m.fused_qkv_a_proj_with_mqa, m.q_b_proj):
+                    proj.input_size = _Q_LORA
+                    proj.quant_method = object()
+                m.fused_qkv_a_proj_with_mqa.weight = _zeros(
+                    _Q_LORA + _KV_LORA + _ROPE, _Q_LORA
+                )
+                m.q_b_proj.weight = weight[:_HEAD_DIM].clone()
+                mod.npu_mla_preprocess(m, None, None, None, None)
+                prep = m.mla_preprocess
+                self.assertEqual(prep.weight_quant_mode, 0)
+                self.assertEqual(m.w_kc.untyped_storage().nbytes(), 0)
+                self.assertGreater(prep.w_kc.untyped_storage().nbytes(), 0)
+                prep.mlaprolog_preprocess_weight()
+                self.assertIsNone(m.q_b_proj_qrep_weight)
+                self.assertIsNone(prep.q_b_proj_qrep_weight)
+                self.assertEqual(prep.qkv_a_proj.weight.untyped_storage().nbytes(), 0)
+                expected = weight if replicate else weight[:_HEAD_DIM]
+                torch.testing.assert_close(prep.q_b_proj_weight, expected.T)
+
+    def test_mlaprolog_reuses_replicated_weights_across_idle_and_decode(self):
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA as MLA
+
+        m = _module(
+            use_dsa=True,
+            skip_topk=True,
+            indexer=None,
+            quant_config=None,
+            dcp_size=2,
+            q_b_proj_qrep=_Proj(2 * _HEAD_DIM),
+            q_b_proj_qrep_weight=None,
+            w_kc_qrep=_zeros(2, _NOPE, _KV_LORA),
+        )
+        m.is_dcp_q_replicate_phase = partial(MLA.is_dcp_q_replicate_phase, m)
+        backend = _dcp_backend()
+        backend.uses_dcp_partial_attention = lambda fb: not fb.forward_mode.is_idle()
+        batch = _forward_batch(npu_dsa_token_shard_plan=None)
+        with (
+            patch.object(mod, "is_mla_preprocess_enabled", return_value=True),
+            patch.object(mod, "get_disagg") as disagg,
+            patch.object(mod.forward_context, "get_attn_backend", return_value=backend),
+            patch.object(mod, "NPUFusedMLAPreprocess") as init,
+            patch.object(mod.dcp_comm, "all_gather_q_for_mla_decode") as gather,
+            mod.runtime_context.get_parallel().override(dcp_replicate_q_proj=True),
+        ):
+            disagg.return_value.disaggregation_mode = "decode"
+            prolog = init.return_value
+            prolog.uses_mlaprolog.return_value = True
+            prolog.weight_quant_mode = 2
+            prolog.forward.return_value = (None,) * 5 + (batch, None, None)
+            modes = (
+                ForwardMode.IDLE,
+                ForwardMode.DECODE,
+                ForwardMode.IDLE,
+                ForwardMode.TARGET_VERIFY,
+            )
+            for mode in modes:
+                batch.forward_mode = mode
+                mod.forward_dsa_prepare_npu(m, None, None, batch, None, False)
+            gather.assert_not_called()
+            init.assert_called_once()
+            self.assertEqual(prolog.forward.call_count, len(modes))
+            replica = init.call_args.args
+            self.assertIs(replica[3], m.q_b_proj_qrep)
+            self.assertIs(replica[4], m.w_kc_qrep)
+            self.assertEqual(replica[7], 2)
+
+    def test_replication_matches_gathered_queries(self):
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA as MLA
+
+        x = torch.eye(_TOKENS, _Q_LORA, dtype=_DTYPE)
+        weight = torch.arange(2 * _HEAD_DIM * _Q_LORA, dtype=_DTYPE).view(-1, _Q_LORA)
+        kc = torch.eye(_NOPE, _KV_LORA, dtype=_DTYPE)
+        kv = _zeros(_TOKENS, _KV_LORA + _ROPE)
+
+        def local(x):
+            return x @ weight[:_HEAD_DIM].T, None
+
+        m = _module(
+            dcp_size=2,
+            skip_topk=True,
+            q_b_proj_qrep=None,
+            w_kc=kc.unsqueeze(0),
+            kv_a_proj_with_mqa=lambda x: (kv, None),
+            fused_qkv_a_proj_with_mqa=lambda x: (torch.cat([x, kv], dim=1), None),
+        )
+        m.is_dcp_q_replicate_phase = partial(MLA.is_dcp_q_replicate_phase, m)
+        m.q_b_proj_replicated_forward = partial(MLA.q_b_proj_replicated_forward, m)
+
+        # Reference: project one head per rank and gather the peer's packed Q.
+        q = torch.stack([x @ shard.T for shard in weight.chunk(2)], dim=1)
+        nope, pe = q.split([_NOPE, _ROPE], dim=-1)
+        expected = torch.stack([nope[:, 0] @ kc, nope[:, 1] @ (2 * kc)], dim=1)
+        peer = torch.cat([pe[:, 1], expected[:, 1]], dim=-1).unsqueeze(0)
+        group = MagicMock(world_size=2)
+        group.all_gather.side_effect = lambda x, dim: torch.cat([x, peer], dim=dim)
+        backend = SimpleNamespace(uses_dcp_partial_attention=MagicMock())
+        # Keep replicas loaded in the disabled case to isolate the runtime flag.
+        cases = (
+            (ForwardMode.DECODE, "replicate"),
+            (ForwardMode.TARGET_VERIFY, "replicate"),
+            (ForwardMode.DECODE, "disabled"),
+            (ForwardMode.TARGET_VERIFY, "unprepared"),
+            (ForwardMode.EXTEND, "prefill"),
+        )
+        for dsa, (mode, case) in product((False, True), cases):
+            # Without a gathered prefix, DSA prefill still needs a Q all-gather.
+            partial_attention = dsa or case != "prefill"
+            backend.uses_dcp_partial_attention.return_value = partial_attention
+            prepared = case != "unprepared"
+            m.q_b_proj_qrep_weight = weight if prepared else None
+            m.w_kc_qrep = torch.stack([kc, 2 * kc]) if prepared else None
+            m.use_dsa = dsa
+            m.q_lora_rank = _Q_LORA if dsa else None
+            m.q_proj = None if dsa else local
+            m.q_b_proj = local if dsa else None
+            prepare = (
+                mod.forward_dsa_prepare_npu if dsa else mod.forward_mla_prepare_npu
+            )
+            batch = _forward_batch(forward_mode=mode, npu_dsa_token_shard_plan=None)
+            group.all_gather.reset_mock()
+            with (
+                self.subTest(dsa=dsa, mode=mode, case=case),
+                mod.runtime_context.get_parallel().override(
+                    dcp_group=group, dcp_replicate_q_proj=case != "disabled"
+                ),
+                patch.object(
+                    mod.forward_context, "get_attn_backend", return_value=backend
+                ),
+                patch.object(mod, "is_mla_preprocess_enabled", return_value=False),
+                patch.object(mod, "dsa_use_prefill_cp", return_value=False),
+                patch.object(
+                    mod,
+                    "batch_matmul_transpose",
+                    lambda q, w, **kw: torch.einsum("thd,hdv->thv", q, w),
+                ),
+            ):
+                result = prepare(m, torch.arange(_TOKENS), x, batch, None, False)
+                self.assertEqual(
+                    group.all_gather.call_count,
+                    int(partial_attention and case != "replicate"),
+                )
+                heads = pe.size(1) if partial_attention else m.num_local_heads
+                torch.testing.assert_close(result[0], pe[:, :heads])
+                torch.testing.assert_close(result[2], expected[:, :heads])
 
 
 class TestForwardMlaPrepare(CustomTestCase):
@@ -751,7 +949,8 @@ class TestDcpGatherExtendKv(CustomTestCase):
 
 class TestForwardDsaCore(CustomTestCase):
     def _run(self, m, *, gathers_kv=False, topk: Any = "topk"):
-        metadata = SimpleNamespace()
+        # None selects the piecewise _dcp_gather_extend_kv_npu path.
+        metadata = SimpleNamespace(extend_gather_plan=None)
 
         def _run_attention(*args, **kwargs):
             return _zeros(_TOKENS, _HEADS, _KV_LORA)

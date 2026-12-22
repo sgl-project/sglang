@@ -9,12 +9,15 @@ must also copy to the CPU like the eager path.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
 )
+from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.logprob_test_utils import coverage_cases, finalized
 from sglang.test.test_utils import CustomTestCase
@@ -142,6 +145,34 @@ class TestLogprobChunkStitching(CustomTestCase):
 
     def test_token_ids_logprobs_stitching(self):
         self._sweep(with_token_ids=True)
+
+    def test_one_tensor_per_request_is_copied_to_the_host_with_the_batch(self):
+        """Position-logprob tensors copy to host with the batch; empty rows stay []."""
+        first = torch.tensor([[-1.0, -2.0], [-3.0, -4.0]])
+        none = []
+        last = torch.tensor([[-5.0, -6.0]])
+        output = LogitsProcessorOutput(
+            next_token_logits=None,
+            input_token_ids_logprobs_val=[first, none, last],
+        )
+        result = GenerationBatchResult(
+            logits_output=output,
+            next_token_ids=torch.tensor([0, 0, 0]),
+            copy_done=Mock(),
+        )
+
+        with patch(
+            "sglang.srt.managers.utils._async_d2h",
+            side_effect=lambda tensor: tensor.clone(),
+        ):
+            result.copy_to_cpu(return_logprob=True)
+
+        host_first, host_none, host_last = output.input_token_ids_logprobs_val
+        self.assertIsNot(host_first, first)
+        self.assertIsNot(host_last, last)
+        self.assertEqual(host_first.tolist(), [[-1.0, -2.0], [-3.0, -4.0]])
+        self.assertEqual(host_last.tolist(), [[-5.0, -6.0]])
+        self.assertIs(host_none, none)
 
 
 if __name__ == "__main__":
