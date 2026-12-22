@@ -444,9 +444,9 @@ async def lifespan(fast_api_app: FastAPI):
 
             tool_server = NativeToolServer()
 
-    # web_search_options on /v1/chat/completions serves any tool-calling model,
-    # so it runs the configured backend directly instead of the harmony tool
-    # server, and owns that client's lifetime.
+    # Built-in web tools on /v1/chat/completions and /v1/responses serve any
+    # tool-calling model, so they run the configured backend directly instead of
+    # the harmony tool server, and this lifespan owns that client's lifetime.
     from sglang.srt.entrypoints.search.backend import create_web_search_backend
 
     web_search_backend = create_web_search_backend()
@@ -462,6 +462,9 @@ async def lifespan(fast_api_app: FastAPI):
             _global_state.template_manager,
             enable_prompt_tokens_details=True,
             tool_server=tool_server,
+        )
+        fast_api_app.state.openai_serving_responses.web_search_backend = (
+            web_search_backend
         )
     except Exception as e:
         # Optional endpoint; a load failure (e.g. the gpt-oss harmony vocab
@@ -505,6 +508,10 @@ async def lifespan(fast_api_app: FastAPI):
             # One client's close must not leave the other's socket open.
             if web_search_backend is not None:
                 await web_search_backend.close()
+        if get_spec().speculative_token_map_record:
+            await asyncio.to_thread(
+                _global_state.tokenizer_manager.finish_token_map_record
+            )
         if warmup_thread is not None:
             warmup_thread.join()
         if metrics_renderer is not None:
@@ -576,6 +583,7 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
     get_serving,
+    get_spec,
     publish,
 )
 
@@ -2867,6 +2875,8 @@ def _mark_server_up(server_args: ServerArgs):
     ):
         kill_process_tree(os.getpid())
         return
+    if get_spec().speculative_token_map_record:
+        _global_state.tokenizer_manager.start_token_map_record_dumps()
     _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
 
