@@ -11,8 +11,13 @@ import tqdm
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.entrypoints.warmups.unlimited_ocr_v2 import unlimited_ocr_v2_warmup
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.mem_cache.capacity import shares_memory
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand, largest_fitting_chunk
+from sglang.srt.runtime_context import get_memory
+from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
+    from sglang.srt.disaggregation.decode import DecodePreallocQueue
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
 logger = logging.getLogger(__file__)
@@ -151,6 +156,49 @@ def _positive_int(value: Any) -> Optional[int]:
     if isinstance(value, int) and not isinstance(value, bool) and value > 0:
         return value
     return None
+
+
+def decode_warmup_input_limit(queue: DecodePreallocQueue) -> int:
+    """Bound PD probes by what an empty decode queue can preallocate."""
+    allocator = queue.token_to_kv_pool_allocator
+    page_size = allocator.page_size
+    reserve = queue.num_reserved_decode_tokens
+    available = max(0, queue.max_total_num_tokens - reserve)
+    limit = available // page_size * page_size
+    shared = shares_memory(allocator)
+    uses_tail = queue._uses_swa_tail_prealloc()
+    if not shared and not uses_tail:
+        return limit
+
+    window_reserve = 0 if uses_tail and get_memory().disable_radix_cache else reserve
+
+    def fits(page_end: int) -> bool:
+        # The first token of a page needs the most window pages. The limit
+        # must also cover shorter, unaligned probes such as the 80-token extend.
+        tails = queue._window_tails(page_end - page_size + 1)
+        windows = {
+            name: ceil_align(tail, page_size) + window_reserve
+            for name, tail in tails.items()
+        }
+        if not shared:
+            return all(tokens <= allocator.size_swa for tokens in windows.values())
+
+        demand = KVDemand(
+            full_tokens=page_end + reserve,
+            window_tokens=windows,
+            state_slots=(
+                allocator.state.fresh_request_slots(queue.req_to_token_pool)
+                if allocator.state is not None
+                and queue.req_to_token_pool.holds_state_slots
+                else 0
+            ),
+            request_rows=int(bool(allocator.request_allocators)),
+        )
+        return allocator.prealloc_ceiling_fits(demand)
+
+    if limit == 0 or fits(limit):
+        return limit
+    return largest_fitting_chunk(fits, limit, page_size)
 
 
 def _max_warmup_input_len(tm: Any, max_new_tokens: int = 1) -> Optional[int]:

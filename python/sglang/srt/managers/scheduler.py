@@ -477,7 +477,7 @@ from sglang.srt.utils import (
     suppress_other_loggers,
     triton_load_watch,
 )
-from sglang.srt.utils.common import TypeBasedDispatcher, ceil_align
+from sglang.srt.utils.common import TypeBasedDispatcher
 from sglang.srt.utils.device import is_confidential_compute, is_npu
 from sglang.srt.utils.foundry_adapter import activate_foundry, get_foundry_adapter
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
@@ -2337,42 +2337,9 @@ class Scheduler(
         if self.disagg_prefill_bootstrap_queue is not None:
             return self.disagg_prefill_bootstrap_queue.max_input_len
         if (queue := self.disagg_decode_prealloc_queue) is not None:
-            allocator = queue.token_to_kv_pool_allocator
-            page_size = allocator.page_size
-            # Decode charges whole prompt pages plus its per-request reserve.
-            available = queue.max_total_num_tokens - queue.num_reserved_decode_tokens
-            limit = max(0, available // page_size * page_size)
-            uses_swa = getattr(queue, "_uses_swa_tail_prealloc", None)
-            if (
-                callable(uses_swa)
-                and uses_swa()
-                and not getattr(allocator, "pools_share_memory", False)
-            ):
-                window_names = allocator.window_pool_names()
-                if window_names:
-                    window_reserved = (
-                        0
-                        if get_memory().disable_radix_cache
-                        else queue.num_reserved_decode_tokens
-                    )
-                    swa_available = allocator.size_swa - window_reserved
-                    swa_limit = max(0, swa_available // page_size * page_size)
-                    retained = queue._storage().retained_window_lengths()
-                    keep_insert_boundary = queue._keep_insert_boundary()
-                    for name in window_names:
-                        window = retained.get(name)
-                        if window is None or window <= 0:
-                            limit = min(limit, swa_limit)
-                            break
-                        max_tail = (
-                            max(window, page_size) + page_size
-                            if keep_insert_boundary
-                            else window + page_size - 1
-                        )
-                        if swa_limit < ceil_align(max_tail, page_size):
-                            limit = min(limit, swa_limit)
-                            break
-            return limit
+            from sglang.srt.entrypoints.warmup import decode_warmup_input_limit
+
+            return decode_warmup_input_limit(queue)
         return None
 
     def get_init_info(self) -> Dict[str, Any]:
