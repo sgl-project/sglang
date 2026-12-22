@@ -1253,11 +1253,24 @@ def pre_permute_standard_to_deep_gemm(
     # SM120's DeepGEMM grouped GEMM consumes standard-layout activations only.
     # Feeding it the shared masked/swizzled layout does not raise -- it silently
     # returns wrong results (GSM8K 0.96 -> 0.06, measured on 4x RTX 6000D).
-    sm120_input = deep_gemm_sm120.maybe_pre_permute(
-        hidden_states, topk_ids, topk_weights, quant_info, runner_config, running_state
-    )
-    if sm120_input is not None:
-        return sm120_input
+    # Never fall through to the masked/swizzled layout on SM120 when pre_quant
+    # is supplied; reject explicitly instead of silently corrupting outputs.
+    if pre_quant is None:
+        sm120_input = deep_gemm_sm120.maybe_pre_permute(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            quant_info,
+            runner_config,
+            running_state,
+        )
+        if sm120_input is not None:
+            return sm120_input
+    elif deep_gemm_sm120._eligible(hidden_states, quant_info, runner_config):
+        raise ValueError(
+            "pre_permute_standard_to_deep_gemm does not support pre-quantized FP8 "
+            "activations on the SM120 contiguous DeepGEMM path; dispatch BF16 instead."
+        )
 
     hidden_states_shape = hidden_states.shape
     hidden_states_dtype = hidden_states.dtype
@@ -1347,6 +1360,11 @@ def pre_permute_standard_to_deep_gemm(
         else torch.float8_e4m3fn
     )
     if output_dtype == torch.bfloat16:
+        if pre_quant is not None:
+            raise ValueError(
+                "pre_permute_standard_to_deep_gemm received pre-quantized FP8 "
+                "activations for a BF16 weight layer."
+            )
         packed_input_source = hidden_states
         packed_input_source_scale = None
         packed_input = torch.empty(
@@ -1364,7 +1382,41 @@ def pre_permute_standard_to_deep_gemm(
 
         block_k = quant_info.block_shape[1] if quant_info.block_shape else 128
         if pre_quant is not None:
+            if not (isinstance(pre_quant, tuple) and len(pre_quant) == 2):
+                raise TypeError(
+                    "pre_permute_standard_to_deep_gemm expects hidden_states_pre_quant "
+                    f"to be a (q, scale) 2-tuple, got {type(pre_quant).__name__}."
+                )
+            if quant_info.use_mxfp8:
+                raise ValueError(
+                    "pre_permute_standard_to_deep_gemm does not support FP8 block-128 "
+                    "pre_quant for MXFP8 layers."
+                )
             packed_input_source, packed_input_source_scale = pre_quant
+            if packed_input_source.dtype != torch.float8_e4m3fn:
+                raise TypeError(
+                    "pre_permute_standard_to_deep_gemm requires float8_e4m3fn "
+                    f"pre_quant activations, got {packed_input_source.dtype}."
+                )
+            if (
+                deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+                and packed_input_source_scale.dtype != torch.int32
+            ):
+                raise ValueError(
+                    "pre_permute_standard_to_deep_gemm requires packed int32 UE8M0 "
+                    "scales when DEEPGEMM_SCALE_UE8M0 is enabled, got "
+                    f"{packed_input_source_scale.dtype}."
+                )
+            if not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0:
+                if block_k != 128 or (
+                    packed_input_source_scale.ndim != 2
+                    or packed_input_source_scale.shape[1] != k // block_k
+                ):
+                    raise ValueError(
+                        "pre_permute_standard_to_deep_gemm pre_quant scale shape "
+                        f"{tuple(packed_input_source_scale.shape)} is incompatible with "
+                        f"block_k={block_k}, hidden_size={k}."
+                    )
         else:
             packed_input_source, packed_input_source_scale = (
                 sglang_per_token_group_quant_fp8(

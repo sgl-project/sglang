@@ -34,6 +34,7 @@ from sglang.srt.layers.moe.kt_ep_wrapper import (
     KTEPWrapperMethod,
     create_kt_config_from_server_args,
 )
+from sglang.srt.layers.moe.symm_ep.dispatcher import SymmEPDispatcher
 from sglang.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
 from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatcher
 from sglang.srt.layers.moe.token_dispatcher.base import BaseDispatcher
@@ -315,6 +316,57 @@ def create_moe_dispatcher(
             num_local_experts=moe_runner_config.num_local_experts,
             hidden_size=moe_runner_config.hidden_size,
             moe_runner_config=moe_runner_config,
+        )
+    elif a2a_backend.is_symm_ep():
+        parallel = get_parallel()
+        ep_group = parallel.moe_ep_group
+        if ep_group is None or not (2 <= ep_group.world_size <= 32):
+            ep_world_size = None if ep_group is None else ep_group.world_size
+            raise ValueError(
+                f"SymmEP requires 2 <= moe_ep_size <= 32, got {ep_world_size}."
+            )
+        if parallel.moe_tp_size != 1:
+            raise ValueError(
+                "SymmEP does not yet support moe_tp_size > 1 (e.g., TP4/EP2); "
+                f"got moe_tp_size={parallel.moe_tp_size}, "
+                f"moe_ep_size={ep_group.world_size}, tp_size={parallel.tp_size}."
+            )
+        if moe_runner_config.num_fused_shared_experts > 0:
+            raise ValueError(
+                "SymmEP does not support fused shared experts "
+                f"(num_fused_shared_experts={moe_runner_config.num_fused_shared_experts})."
+            )
+        if (
+            moe_runner_config.num_local_experts * ep_group.world_size
+            != moe_runner_config.num_experts
+        ):
+            raise ValueError(
+                "SymmEP requires uniform expert partitioning without redundant or "
+                "fused shared experts: "
+                f"num_local_experts ({moe_runner_config.num_local_experts}) * "
+                f"ep_size ({ep_group.world_size}) != "
+                f"num_experts ({moe_runner_config.num_experts})."
+            )
+        if (
+            quant_method is not None or moe_runner_config.runner_backend is not None
+        ) and (
+            moe_runner_config.runner_backend is None
+            or not (
+                moe_runner_config.runner_backend.is_triton()
+                or moe_runner_config.runner_backend.is_deep_gemm()
+            )
+        ):
+            raise ValueError(
+                "SymmEP (--moe-a2a-backend symm_ep) requires the 'triton' or "
+                "'deep_gemm' MoE runner, got "
+                f"{moe_runner_config.runner_backend!r} "
+                f"(quant_method={type(quant_method).__name__})."
+            )
+        return SymmEPDispatcher(
+            group=ep_group.cpu_group,
+            device=ep_group.device,
+            moe_runner_config=moe_runner_config,
+            max_tokens_per_rank=envs.SGLANG_SYMM_EP_MAX_TOKENS_PER_RANK.get(),
         )
     else:
         raise NotImplementedError(f"Unsupported a2a backend: {a2a_backend}")
@@ -2000,9 +2052,15 @@ class FusedMoE(torch.nn.Module):
             hidden_states, topk_output, pre_quant_input
         )
 
-        combine_input = self.run_moe_core(
-            dispatch_output=dispatch_output,
-        )
+        try:
+            combine_input = self.run_moe_core(
+                dispatch_output=dispatch_output,
+            )
+        except Exception:
+            abort = getattr(self.dispatcher, "abort_active_dispatch", None)
+            if abort is not None:
+                abort()
+            raise
 
         if self._dwdp_bound:
             dwdp_mgr.record_compute_and_prefetch_next(self.layer_id)
@@ -2035,8 +2093,10 @@ class FusedMoE(torch.nn.Module):
             return dispatch_output._replace(hidden_states_scale=pre_quant_input.scale)
         if (
             pre_quant_input is not None
+            and isinstance(self.dispatcher, StandardDispatcher)
             and dispatch_output.format.is_standard()
             and dispatch_output.hidden_states_scale is None
+            and dispatch_output.hidden_states_pre_quant is None
         ):
             # Dropping an Mxfp8RoutedInputPreQuant here would leave its side
             # stream unjoined under CUDA-graph capture.
@@ -2060,8 +2120,14 @@ class FusedMoE(torch.nn.Module):
             hidden_states, topk_output, pre_quant_input
         )
 
-        with flashinfer_trtllm_deferred_finalize_context():
-            combine_input = self.run_moe_core(dispatch_output=dispatch_output)
+        try:
+            with flashinfer_trtllm_deferred_finalize_context():
+                combine_input = self.run_moe_core(dispatch_output=dispatch_output)
+        except Exception:
+            abort = getattr(self.dispatcher, "abort_active_dispatch", None)
+            if abort is not None:
+                abort()
+            raise
 
         return self.dispatcher.combine(combine_input=combine_input)
 

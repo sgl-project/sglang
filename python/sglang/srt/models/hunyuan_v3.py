@@ -28,7 +28,10 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
-from sglang.srt.layers.moe import post_experts_all_reduce
+from sglang.srt.layers.moe import (
+    post_experts_all_reduce,
+    post_experts_output_is_complete,
+)
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.qk_norm import apply_qk_norm
@@ -56,6 +59,7 @@ class HYV3FeedForward(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
         reduce_results: bool = True,
         prefix: str = "",
+        parallel_group: str = "tp",
     ) -> None:
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
@@ -64,6 +68,7 @@ class HYV3FeedForward(nn.Module):
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.gate_up_proj",
+            parallel_group=parallel_group,
         )
         self.down_proj = RowParallelLinear(
             intermediate_size,
@@ -72,6 +77,7 @@ class HYV3FeedForward(nn.Module):
             quant_config=quant_config,
             reduce_results=reduce_results,
             prefix=f"{prefix}.down_proj",
+            parallel_group=parallel_group,
         )
         if hidden_act != "silu":
             raise ValueError(
@@ -139,6 +145,11 @@ class HYV3MoEFused(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.shared_mlp",
                 reduce_results=False,
+                parallel_group=(
+                    "replicated"
+                    if post_experts_output_is_complete(is_tp_path=True)
+                    else "tp"
+                ),
             )
         else:
             self.shared_mlp = None

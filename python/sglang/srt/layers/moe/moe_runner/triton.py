@@ -33,6 +33,8 @@ class TritonRunnerInput(RunnerInput):
     sorted_token_ids: torch.Tensor
     expert_ids: torch.Tensor
     num_tokens_post_padded: torch.Tensor
+    a1_q: Optional[torch.Tensor] = None
+    a1_scale: Optional[torch.Tensor] = None
 
     @property
     def runner_backend(self) -> MoeRunnerBackend:
@@ -135,6 +137,38 @@ class TritonRunnerCore(MoeRunnerCore):
             or self.config.num_experts != self.config.num_local_experts
         )
 
+        if runner_input.a1_q is not None:
+            if hooks is not None:
+                raise ValueError(
+                    "TritonRunnerCore cannot combine pre-quantized FP8 activations "
+                    "(hidden_states_pre_quant) with MoE LoRA hooks."
+                )
+            if self.config.apply_router_weight_on_input:
+                raise ValueError(
+                    "TritonRunnerCore cannot combine pre-quantized FP8 activations "
+                    "(hidden_states_pre_quant) with apply_router_weight_on_input=True."
+                )
+            if (
+                not quant_info.use_fp8_w8a8
+                or quant_info.use_mxfp8
+                or quant_info.block_shape is None
+                or len(quant_info.block_shape) != 2
+                or quant_info.block_shape[1] != 128
+            ):
+                raise ValueError(
+                    "TritonRunnerCore received pre-quantized FP8 activations "
+                    "for a non-block128-FP8 layer."
+                )
+            if runner_input.a1_scale is None:
+                raise ValueError(
+                    "TritonRunnerCore received pre-quantized a1_q without a1_scale."
+                )
+            a1_q = runner_input.a1_q
+            a1_scale = runner_input.a1_scale
+        else:
+            a1_q = None
+            a1_scale = quant_info.a13_scale
+
         out = _fused_moe_kernel_sequence(
             runner_input.hidden_states,
             quant_info.w13_weight,
@@ -159,7 +193,7 @@ class TritonRunnerCore(MoeRunnerCore):
             w2_scale=quant_info.w2_scale,
             w1_zp=quant_info.w13_zp,
             w2_zp=quant_info.w2_zp,
-            a1_scale=quant_info.a13_scale,
+            a1_scale=a1_scale,
             a2_scale=quant_info.a2_scale,
             block_shape=quant_info.block_shape,
             activation=self.config.activation,
@@ -174,6 +208,8 @@ class TritonRunnerCore(MoeRunnerCore):
             filter_expert=filter_expert,
             hooks=hooks,
             swiglu_limit=self.config.swiglu_limit,
+            gate_up_interleaved=self.config.gate_up_interleaved,
+            a1_q=a1_q,
             fuse_swiglu_interleaved=quant_info.fuse_swiglu_interleaved,
             w2_block_shape=quant_info.w2_block_shape,
             paged_expert_info=self.config.paged_expert_info,
@@ -392,6 +428,17 @@ def pre_permute_standard_to_triton(
     running_state["down_moe_use_tma"] = down_moe_use_tma
     running_state["up_moe_use_tma"] = up_moe_use_tma
 
+    pre_quant = dispatch_output.hidden_states_pre_quant
+    if pre_quant is not None:
+        if not (isinstance(pre_quant, tuple) and len(pre_quant) == 2):
+            raise TypeError(
+                "pre_permute_standard_to_triton expects hidden_states_pre_quant "
+                f"to be a (q, scale) 2-tuple, got {type(pre_quant).__name__}."
+            )
+        a1_q, a1_scale = pre_quant
+    else:
+        a1_q, a1_scale = None, None
+
     return TritonRunnerInput(
         hidden_states=hidden_states,
         topk_weights=topk_output.topk_weights,
@@ -399,6 +446,8 @@ def pre_permute_standard_to_triton(
         sorted_token_ids=sorted_token_ids,
         expert_ids=expert_ids,
         num_tokens_post_padded=num_tokens_post_padded,
+        a1_q=a1_q,
+        a1_scale=a1_scale,
     )
 
 

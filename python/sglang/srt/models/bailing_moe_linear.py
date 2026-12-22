@@ -37,6 +37,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ep_moe.layer import DeepEPMoE, get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
+from sglang.srt.layers.moe.utils import post_experts_output_is_complete
 from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_utils import (
@@ -118,6 +119,7 @@ class BailingMLP(nn.Module):
         reduce_results=True,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
+        parallel_group: str = "tp",
     ) -> None:
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
@@ -126,6 +128,7 @@ class BailingMLP(nn.Module):
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.gate_up_proj",
+            parallel_group=parallel_group,
         )
         self.down_proj = RowParallelLinear(
             intermediate_size,
@@ -134,6 +137,7 @@ class BailingMLP(nn.Module):
             quant_config=quant_config,
             reduce_results=reduce_results,
             prefix=f"{prefix}.down_proj",
+            parallel_group=parallel_group,
         )
         self.act_fn = SiluAndMul()
 
@@ -231,6 +235,11 @@ class BailingMoE(nn.Module):
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
                 quant_config=quant_config,
+                parallel_group=(
+                    "replicated"
+                    if post_experts_output_is_complete(is_tp_path=True)
+                    else "tp"
+                ),
             )
 
     def forward(

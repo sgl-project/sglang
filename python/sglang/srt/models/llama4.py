@@ -43,7 +43,10 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
-from sglang.srt.layers.moe.utils import RoutingMethodType
+from sglang.srt.layers.moe.utils import (
+    RoutingMethodType,
+    post_experts_output_is_complete,
+)
 from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -133,6 +136,11 @@ class Llama4MoE(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("shared_expert", prefix),
             reduce_results=False,  # We need to do scatter before reduce
+            parallel_group=(
+                "replicated"
+                if post_experts_output_is_complete(is_tp_path=True)
+                else "tp"
+            ),
         )
 
     def forward(

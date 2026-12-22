@@ -183,14 +183,15 @@ class DpPaddingMode(IntEnum):
     ) -> DpPaddingMode:
         gather_width = dp_gather_width()
 
-        # (trangdough) pplx-kernels a2a is a symmetric collective: every EP rank
-        # must dispatch the same number of tokens or the device-side handshake
-        # deadlocks (idle DP ranks with 0 tokens never signal their peers).
-        # Force MAX_LEN so all ranks are padded to equal token counts.
+        # (trangdough) pplx-kernels a2a and symm_ep are symmetric collectives:
+        # every EP rank must dispatch the same number of tokens or the
+        # device-side handshake deadlocks (idle DP ranks with 0 tokens never
+        # signal their peers). Force MAX_LEN so all ranks are padded to equal
+        # token counts across both decode and prefill.
         from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 
         moe_a2a_backend = get_moe_a2a_backend()
-        if moe_a2a_backend.is_pplx():
+        if moe_a2a_backend.is_pplx() or moe_a2a_backend.is_symm_ep():
             return DpPaddingMode.MAX_LEN
 
         if moe_a2a_backend.is_deepep_v2() and envs.SGLANG_DEEPEP_V2_FORCE_MAX_LEN.get():
@@ -1613,6 +1614,7 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             moe_a2a_backend.is_flashinfer()
             or moe_a2a_backend.is_mori_epv2()
             or moe_a2a_backend.is_flashinfer_megamoe()
+            or moe_a2a_backend.is_symm_ep()
             or (moe_a2a_backend.is_mori() and envs.SGLANG_MORI_RECV_BOUND.get())
             or lm_head_vp_spans_replicas()
         ):

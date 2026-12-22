@@ -484,6 +484,7 @@ class MiniMaxM3MoE(nn.Module):
                 get_moe_a2a_backend().is_deepep()
                 or get_moe_a2a_backend().is_ascend_ops()
                 or get_moe_a2a_backend().is_megamoe()
+                or get_moe_a2a_backend().is_symm_ep()
             )
             self.shared_experts = MiniMaxM3MLP(
                 config=config,
