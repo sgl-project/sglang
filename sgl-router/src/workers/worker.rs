@@ -599,8 +599,9 @@ impl Worker {
         self.bootstrap_port
     }
 
-    /// Continue `prev`'s identity on re-registration: its load counters (which
-    /// in-flight guards still hold), its breaker unless the config changed, and its
+    /// Continue `prev`'s identity on re-registration: its load counters and
+    /// DP-rank tracking (which in-flight guards still hold, when the DP rank
+    /// count is unchanged), its breaker unless the config changed, and its
     /// grace clock unless it joined a new pool.
     pub(crate) fn inherit(&mut self, prev: &Worker) {
         if (&prev.model_ids, prev.mode()) == (&self.model_ids, self.mode()) {
@@ -613,10 +614,12 @@ impl Worker {
         self.slots = Arc::clone(&prev.slots);
         self.last_prefill_spill = Arc::clone(&prev.last_prefill_spill);
         // Per-rank counters too, while the engine has as many ranks: rank
-        // guards still in flight release into these arrays.
+        // guards still in flight release into these arrays, and carrying the
+        // turn cursor forward keeps round-robin continuity across upserts.
         if prev.dp_ranks() == self.dp_ranks() {
             self.dp_rank_inflight = Arc::clone(&prev.dp_rank_inflight);
             self.dp_rank_slots = Arc::clone(&prev.dp_rank_slots);
+            self.dp_rank_turn = AtomicUsize::new(prev.dp_rank_turn.load(Ordering::Relaxed));
         }
     }
 
@@ -1208,5 +1211,72 @@ mod tests {
             4
         );
         drop((r1, ua, ub, pending));
+    }
+
+    fn worker_with_dp_ranks(dp_ranks: u32) -> Worker {
+        let profile = EngineProfile {
+            dp_ranks,
+            ..WireProtocol::default().into()
+        };
+        Worker::with_cb_config(
+            WorkerSpec {
+                id: WorkerId("w".into()),
+                url: "http://x".into(),
+                mode: WorkerMode::Decode,
+                model_ids: vec![ModelId("m".into())],
+                ..Default::default()
+            },
+            None,
+            profile,
+        )
+    }
+
+    #[test]
+    fn inherit_preserves_dp_rank_tracking_when_rank_count_matches() {
+        let prev = worker_with_dp_ranks(4);
+        let cutoff = Instant::now() - Duration::from_secs(1);
+        let g1 = prev.dp_rank_guard(1);
+        let g2 = prev.dp_rank_timestamped_guard(2);
+        let t0 = prev.next_dp_rank_turn();
+        assert_eq!(prev.next_dp_rank_turn(), t0.wrapping_add(1));
+        assert!(prev.try_prefill_spill(cutoff));
+        std::thread::sleep(Duration::from_millis(2));
+        let snap = Instant::now();
+
+        let mut next = worker_with_dp_ranks(4);
+        next.inherit(&prev);
+
+        assert_eq!(next.dp_ranks(), 4);
+        assert_eq!(next.dp_rank_inflight(1), 1);
+        assert_eq!(next.dp_rank_inflight(2), 1);
+        assert_eq!(next.dp_rank_dispatched_since(2, cutoff), 1);
+        assert_eq!(next.next_dp_rank_turn(), t0.wrapping_add(2));
+        assert!(!next.try_prefill_spill(cutoff));
+
+        drop(g1);
+        drop(g2);
+        assert_eq!(next.dp_rank_inflight(1), 0);
+        assert_eq!(next.dp_rank_inflight(2), 0);
+        assert_eq!(next.dp_rank_dispatched_since(2, cutoff), 0);
+        assert_eq!(next.dp_rank_completed_since(2, snap), 1);
+    }
+
+    #[test]
+    fn inherit_resets_dp_rank_tracking_when_rank_count_changes() {
+        let prev = worker_with_dp_ranks(2);
+        let _load = prev.load_guard();
+        let _rank = prev.dp_rank_guard(0);
+
+        let mut next = worker_with_dp_ranks(4);
+        let next_initial_turn = next.dp_rank_turn.load(Ordering::Relaxed);
+        prev.dp_rank_turn
+            .store(next_initial_turn.wrapping_add(10), Ordering::Relaxed);
+        next.inherit(&prev);
+
+        assert_eq!(next.dp_ranks(), 4);
+        assert_eq!(next.router_inflight_load(), 1);
+        assert_eq!(next.dp_rank_inflight(0), 0);
+        assert_eq!(next.dp_rank_inflight(3), 0);
+        assert_eq!(next.next_dp_rank_turn(), next_initial_turn);
     }
 }
