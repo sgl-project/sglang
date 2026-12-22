@@ -1490,6 +1490,20 @@ def _launch_gdn_exact_fold(
     )
 
 
+def prepare_gdn_replayssm_verify(
+    scale, checkpoint_state, is_flush, launch_mode, rawv_cache, rawk_cache, beta_cache
+):
+    """Normalize the public verify contract before either backend executes."""
+    if scale is None:
+        scale = checkpoint_state.shape[-1] ** -0.5
+    if is_flush.dtype != torch.int8:
+        is_flush = is_flush.to(torch.int8)
+    if launch_mode in ("both", "flush"):
+        if rawv_cache is None or rawk_cache is None or beta_cache is None:
+            raise ValueError("raw replay buffers are required for exact-fold launch")
+    return scale, is_flush
+
+
 def gdn_replayssm_spec_decode(
     q: torch.Tensor,  # [total_tokens, H, K]  post-conv
     k: torch.Tensor,  # [total_tokens, H, K]  post-conv
@@ -1548,8 +1562,16 @@ def gdn_replayssm_spec_decode(
     low parts and splits its products into high and low parts; no effect on
     an fp32 checkpoint or without the low-part rings.
     """
-    if scale is None:
-        scale = checkpoint_state.shape[-1] ** -0.5
+    scale, is_flush = prepare_gdn_replayssm_verify(
+        scale,
+        checkpoint_state,
+        is_flush,
+        launch_mode,
+        rawv_cache,
+        rawk_cache,
+        beta_cache,
+    )
+
     batch_size = query_start_loc.shape[0] - 1
     # At the Qwen3.5 MTP shape, one wide V tile avoids duplicating q/k and gate
     # work across two programs on gfx950.
@@ -1562,12 +1584,8 @@ def gdn_replayssm_spec_decode(
         and v.shape[-1] == 128
     ):
         block_v, num_stages = 128, 1
-    if is_flush.dtype != torch.int8:
-        is_flush = is_flush.to(torch.int8)
 
     if launch_mode in ("both", "flush"):
-        if rawv_cache is None or rawk_cache is None or beta_cache is None:
-            raise ValueError("raw replay buffers are required for exact-fold launch")
         # Must precede the flush-output launch: it reads the folded checkpoint.
         _launch_gdn_exact_fold(
             checkpoint_state,
@@ -1855,6 +1873,7 @@ def commit_gdn_replayssm_after_verify(
     mamba_steps_to_track: torch.Tensor | None = None,
     src_indices_raw: torch.Tensor | None = None,
     null_block_id: int = -1,
+    conv_raw_indices: bool = False,
 ) -> None:
     """Commit one verify step of the compact GDN ring.
 
@@ -1909,6 +1928,7 @@ def commit_gdn_replayssm_after_verify(
             state_batch_indices,
             last_correct_step_indices,
             src_indices_raw,
+            raw_indices=conv_raw_indices,
         )
         if mamba_track_indices is not None:
             fused_conv_window_scatter_with_mask(
@@ -1917,4 +1937,14 @@ def commit_gdn_replayssm_after_verify(
                 mamba_track_indices,
                 mamba_steps_to_track,
                 src_indices_raw,
+                raw_indices=conv_raw_indices,
             )
+
+
+class GDNReplaySSMDispatcher:
+    """Backend-owned ReplaySSM entries; the shared implementation is the default."""
+
+    verify = staticmethod(gdn_replayssm_spec_decode)
+    commit_spec = staticmethod(commit_gdn_replayssm_spec)
+    commit_circular = staticmethod(commit_gdn_replayssm_circular)
+    commit_after_verify = staticmethod(commit_gdn_replayssm_after_verify)

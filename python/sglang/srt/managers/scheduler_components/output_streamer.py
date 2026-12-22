@@ -188,6 +188,9 @@ class SchedulerOutputStreamer:
             image_tokens=image_tokens,
             audio_tokens=audio_tokens,
             video_tokens=video_tokens,
+            spec_target_only_ct=(
+                0 if self.spec_algorithm.is_none() else req.spec_target_only_ct
+            ),
             # Embedding outputs carry no time stats. Generation time stats
             # are recorded for every request, so the finished row reports
             # them whether or not Prometheus metrics are enabled. With
@@ -222,6 +225,7 @@ class SchedulerOutputStreamer:
                 num_draft_tokens=get_spec().speculative_num_draft_tokens,
                 completion_tokens=completion_tokens,
                 verify_ct=req.spec_verify_ct,
+                target_only_ct=req.spec_target_only_ct,
                 num_correct_drafts=req.spec_num_correct_drafts,
                 num_cap_tokens=req.spec_num_cap_tokens,
                 num_block_accept_tokens=req.spec_num_block_accept_tokens,

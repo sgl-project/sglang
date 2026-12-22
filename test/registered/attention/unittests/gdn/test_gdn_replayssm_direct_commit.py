@@ -461,8 +461,8 @@ class TestGDNReplaySSMDirectCommit(CustomTestCase):
             backend._replayssm_compensated_history = compensated
             with patch(
                 "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode."
-                "gdn_replayssm_spec_decode",
-                verify_fp32_out,
+                "GDNReplaySSMDispatcher.verify",
+                staticmethod(verify_fp32_out),
             ):
                 _verify(backend, layers, batch, inputs)
             num, den = 0.0, 0.0

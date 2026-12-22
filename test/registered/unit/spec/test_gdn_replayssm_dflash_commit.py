@@ -14,6 +14,9 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+    GDNReplaySSMDispatcher,
+)
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.configs.mamba_utils import (
     Mamba2CacheParams,
@@ -38,7 +41,7 @@ register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 _KERNELS = "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode"
 _BACKEND = "sglang.srt.layers.attention.hybrid_linear_attn_backend"
 _LINEAR_UTILS = "sglang.srt.layers.attention.linear.utils"
-_GDN_COMMIT = f"{_KERNELS}.commit_gdn_replayssm_after_verify"
+_GDN_COMMIT = f"{_KERNELS}.GDNReplaySSMDispatcher.commit_after_verify"
 DRAFT_TOKENS = 8
 
 
@@ -98,6 +101,7 @@ def _hybrid_backend(mamba_pool, spec_state, cache_indices, track_slots=None):
     hybrid = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
     hybrid.linear_attn_backend = SimpleNamespace(
         state_pool=mamba_pool,
+        replayssm_dispatcher=GDNReplaySSMDispatcher,
         forward_state_slots=forward_state_slots,
         # The ring rows the verify resolved; on static pools, the request rows.
         request_units=None,
@@ -227,6 +231,9 @@ class TestGDNReplaySSMGenericCommit(CustomTestCase):
         pool.get_speculative_mamba2_params_all_layers = lambda: spec_state
         router = target_worker.model_runner.token_to_kv_pool.layer_router
         router.part_view.return_value = pool
+        target_worker.model_runner.attn_backend.replayssm_dispatcher = (
+            GDNReplaySSMDispatcher
+        )
         # The smallest batch with enough request states, and one request fewer.
         value_heads = spec_state.temporal.shape[2]
         lazy_from = -(-REPLAYSSM_LAZY_FOLD_MIN_STATES // value_heads)
@@ -251,12 +258,7 @@ class TestGDNReplaySSMGenericCommit(CustomTestCase):
                     "sglang.srt.speculative.spec_utils.mambaish_config",
                     return_value={"some": "config"},
                 ),
-                patch(f"{_KERNELS}.commit_gdn_replayssm_spec") as advance,
-                patch(f"{_KERNELS}.commit_gdn_replayssm_circular"),
-                patch(
-                    "sglang.kernels.ops.mamba.mamba_state_scatter_triton."
-                    "fused_conv_window_scatter_with_mask"
-                ),
+                patch(_GDN_COMMIT) as commit,
                 patch(f"{_BACKEND}.commit_ple_states_after_verify"),
             ):
                 commit_mamba_states_after_verify(
@@ -269,7 +271,7 @@ class TestGDNReplaySSMGenericCommit(CustomTestCase):
                 )
 
                 self.assertIs(
-                    advance.call_args.kwargs["fold_every_commit"],
+                    commit.call_args.kwargs["fold_every_commit"],
                     not (lazy_fold and num_requests == lazy_from),
                 )
 

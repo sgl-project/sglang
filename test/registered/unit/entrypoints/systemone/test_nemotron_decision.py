@@ -791,7 +791,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
                 "rating": {
                     "type": "score",
                     "instructions": "Rate the match.",
-                    "criteria": ["low", "high"],
+                    "criteria": [1 << 80, "high"],
                 },
                 "present": {"type": "noul", "instructions": "Is Paris present?"},
             },
@@ -837,7 +837,8 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             with self.subTest(question=question_id):
                 self.assertAlmostEqual(answers[question_id]["x_label_mass"], mass)
 
-        request.questions["rating"].criteria[0] = 1 << 80
+        self.assertEqual(answers["rating"]["legend"]["0"], 1 << 80)
+        request.questions["rating"].criteria[1] = "\ud800"
         adapted, processed = handler._convert_to_internal_request(request)
         with self.assertRaisesRegex(
             ValueError, "question 'rating': a level cannot be returned in the legend"
