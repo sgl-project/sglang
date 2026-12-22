@@ -2431,6 +2431,11 @@ class Envs:
     # ... also while DSpark captures the target's aux hidden states; the captured
     # layers are all-gathered for the draft.
     SGLANG_DSV4_TOKEN_PARALLEL_DSPARK = EnvBool(False)
+    # ... and layers [0, N) of the token-parallel region hold a second, unsharded copy
+    # of their experts, so their MoE runs on the rank's own rows with no gather and no
+    # reduce-scatter. Costs one layer's experts per rank per layer (7.2 GB for
+    # DeepSeek-V4.1-Flash); 0 is off.
+    SGLANG_DSV4_TOKEN_PARALLEL_LOCAL_MOE_LAYERS = EnvInt(0)
     # Decoder SWA bounded replay: eager prefill steps with up to this many tail rows
     # run the tail layers from CUDA graphs (buckets of 128 rows); 0 keeps them eager.
     SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS = EnvInt(2048)
