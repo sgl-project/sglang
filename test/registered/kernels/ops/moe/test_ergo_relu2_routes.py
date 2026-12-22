@@ -8,6 +8,7 @@ evaluation: ranks that do not start at expert 0, local and remote ids in one bat
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -99,6 +100,57 @@ class TestErgoFinalizeLocalIds(CustomTestCase):
         self.assertTrue(
             torch.equal(ErgoMoEFeedForward._local_expert_ids(layer, ids), ids.int())
         )
+
+    @unittest.skipUnless(is_gfx95_supported(), "needs gfx950")
+    def test_token_major_finalize(self):
+        from sglang.kernels.ops.moe import ep_moe_kernels as ep
+        from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
+        from sglang.srt.models import ergo
+
+        torch.manual_seed(137)
+        first, end = 64, 96
+        scales = torch.randn(256, H, device="cuda")
+        layer = SimpleNamespace(
+            allreduce_ep=True,
+            first_local_expert_id=first,
+            end_local_expert_id=end,
+            expert_output_norm=SimpleNamespace(scale=scales),
+            rms_norm_eps=EPS,
+        )
+        # Cover empty, decode, verify and all column split widths on a nonzero rank.
+        for n in (0, 1, 9, 64, 128, 256):
+            ids = torch.rand(n, 256, device="cuda").topk(TOPK).indices.int()
+            weights = torch.rand(n, TOPK, device="cuda")
+            if n:
+                ids[0] = torch.tensor([63, 64, 65, 83, 95, 96, 127, 255], device="cuda")
+            if n > 1:
+                ids[-1].fill_(-1)
+                ids[-2].fill_(first)
+                weights[-2].zero_()
+            local = torch.where((ids >= first) & (ids < end), ids - first, -1)
+            rows = torch.randn(n, TOPK, H, device="cuda", dtype=torch.bfloat16)
+            rows.masked_fill_((local < 0).unsqueeze(-1), float("nan"))
+            ref = ep.expert_rmsnorm_weighted_sum(
+                rows.clone(), local, weights, scales[first:end], EPS
+            )
+            for global_ids in (True, False):
+                layer.keeps_global_expert_ids = global_ids
+                topk = SimpleNamespace(
+                    topk_ids=ids if global_ids else local, topk_weights=weights
+                )
+                with (
+                    self.subTest(n=n, global_ids=global_ids),
+                    patch.object(
+                        ergo, "finalize_local_routes", wraps=ergo.finalize_local_routes
+                    ) as fused,
+                ):
+                    got = ergo.ErgoMoEFeedForward._finalize_routes(
+                        layer,
+                        SimpleNamespace(topk_output=topk),
+                        StandardCombineInput(rows),
+                    )
+                    fused.assert_called_once()
+                    torch.testing.assert_close(got.hidden_states, ref, atol=0, rtol=0)
 
 
 @unittest.skipUnless(is_hip() and is_gfx95_supported(), "needs gfx950 (MI350X/MI355X)")

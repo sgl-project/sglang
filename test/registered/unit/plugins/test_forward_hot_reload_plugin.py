@@ -18,7 +18,7 @@ from importlib.metadata import EntryPoint
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import create_autospec, patch
+from unittest.mock import Mock, create_autospec, patch
 
 import torch
 import torch.distributed as dist
@@ -28,7 +28,12 @@ from sglang.test.test_utils import CustomTestCase, fork_ranks, maybe_stub_sgl_ke
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers.io_struct import RpcReqInput, RpcReqOutput  # noqa: E402
+from sglang.srt.managers.io_struct import (  # noqa: E402
+    RpcReqInput,
+    RpcReqOutput,
+    msgpack_decode,
+    msgpack_encode,
+)
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.model_executor.model_runner import ModelRunner  # noqa: E402
 from sglang.srt.plugins import GENERAL_PLUGINS_GROUP, load_plugins  # noqa: E402
@@ -98,6 +103,7 @@ def _scheduler(graph: _DecodeGraph, tp_group):
     runner.model = graph.model
     runner.eager_runner = None
     runner.prefill_cuda_graph_runner = None
+    runner.decode_cuda_graph_capture_bs = []
     runner.recapture_decode_cuda_graph.side_effect = graph.capture
     scheduler = create_autospec(Scheduler, instance=True)
     scheduler.tp_group = tp_group
@@ -141,8 +147,11 @@ def _candidate(directory: str) -> dict:
 
 
 def _rpc(scheduler, method: str, **parameters) -> RpcReqOutput:
-    """Deliver an RPC to one scheduler, as Engine.collective_rpc does to each."""
-    request = RpcReqInput(method=method, parameters=parameters)
+    """Deliver an RPC to one scheduler, as Engine.collective_rpc does to each,
+    through the MessagePack IPC that multimodal models use."""
+    request = msgpack_decode(
+        msgpack_encode(RpcReqInput(method=method, parameters=parameters))
+    )
     return Scheduler.handle_rpc_request(scheduler, request)
 
 
@@ -184,6 +193,20 @@ def _refused_reloads(rank: int, directory: str) -> None:
         assert graph.replay() == 7
 
 
+def _recapture_shapes(rank: int, directory: str) -> None:
+    config = SimpleNamespace(decode=SimpleNamespace(bs=[1, 2]))
+    with (
+        _tp_rank(rank=rank, directory=directory) as (scheduler, graph),
+        patch(
+            f"{PLUGIN_PACKAGE}.forward_hot_reload._graph_config", return_value=config
+        ),
+    ):
+        out = _rpc(scheduler, "plugin_set_recapture_shapes", decode_bs=json.dumps([2]))
+        assert out.success, out.message
+        assert graph.replay() == 6
+        assert config.decode.bs == [1, 2]
+
+
 class TestForwardHotReloadPlugin(CustomTestCase):
     def _run_on_two_ranks(self, body) -> None:
         with TemporaryDirectory() as directory, _plugin_loaded():
@@ -199,6 +222,69 @@ class TestForwardHotReloadPlugin(CustomTestCase):
         """A file that does not match its pinned hash, or a capture rejected on one
         rank, leaves every rank on the original forward and able to reload again."""
         self._run_on_two_ranks(_refused_reloads)
+
+    def test_recapture_shapes_rpc_recaptures_the_original_on_every_rank(self):
+        """plugin_set_recapture_shapes reaches the plugin through
+        Scheduler.handle_rpc_request, recaptures the original forward and leaves
+        the configured batch sizes as they were."""
+        self._run_on_two_ranks(_recapture_shapes)
+
+    def test_control_calls_cross_the_messagepack_ipc(self):
+        """A multimodal model carries RPCs over MessagePack, which takes only
+        scalar parameters: every control call the plugin sends decodes as sent."""
+        sent = []
+
+        class Engine:
+            def collective_rpc(self, method, **parameters):
+                sent.append(RpcReqInput(method=method, parameters=parameters))
+                (Path(parameters["status_dir"]) / "rank-0.json").write_text("{}")
+
+        with TemporaryDirectory() as directory, _plugin_loaded():
+            import sglang_forward_hot_reload as plugin
+
+            path = Path(directory) / "candidate.py"
+            path.write_text(CANDIDATE)
+            plugin.hot_reload_forward(Engine(), str(path), prefill_graphs=True)
+            plugin.restore_forward(Engine())
+            plugin.set_recapture_shapes(
+                Engine(), decode_bs=[8, 1], prefill_tokens=[256]
+            )
+        self.assertEqual(len(sent), 3)
+        for request in sent:
+            self.assertEqual(msgpack_decode(msgpack_encode(request)), request)
+
+    def test_prefill_recapture_calls_the_model_runner_of_this_tree(self):
+        """The prefill recapture calls ModelRunner and release_decode_cuda_graph by
+        the names and keywords this tree has."""
+        with _plugin_loaded():
+            from sglang_forward_hot_reload import prefill_recapture
+
+            runner = create_autospec(ModelRunner, instance=True)
+            runner.eager_runner = object()
+            decode = runner.decode_cuda_graph_runner = object()
+            old = SimpleNamespace(prefill_backend_name="breakable", backend=Mock())
+            runner.prefill_cuda_graph_runner = old
+            runner.init_prefill_cuda_graph.side_effect = lambda: setattr(
+                runner,
+                "prefill_cuda_graph_runner",
+                SimpleNamespace(prefill_backend_name="breakable"),
+            )
+            with (
+                patch(
+                    "sglang.srt.model_executor.model_runner_components."
+                    "cuda_graph_setup.release_decode_cuda_graph",
+                    autospec=True,
+                ) as release,
+                patch("torch.cuda.synchronize"),
+            ):
+                prefill_recapture.recapture_prefill_and_decode(
+                    runner, expected_backend="breakable"
+                )
+            release.assert_called_once_with(
+                decode_runner=decode, eager_runner=runner.eager_runner
+            )
+            old.backend.cleanup.assert_called_once_with()
+            runner.recapture_decode_cuda_graph.assert_called_once_with()
 
 
 if __name__ == "__main__":
