@@ -266,8 +266,11 @@ class TestDecodeHiCacheRestoreGate(CustomTestCase):
         super().setUp()
         _run_as_single_rank(self)
 
-    def test_gate_folds_restore_outcome_into_terminal_poll_only(self):
-        cases = [
+    def test_gate_folds_restore_outcome_into_poll(self):
+        # Published destination without deferred KV release: non-terminal RDMA
+        # states stay non-terminal until RDMA completes so pages are not freed
+        # while remote writes are in flight.
+        cases_no_deferred = [
             (KVPoll.Success, HiCacheRestoreResult.READY, KVPoll.Success),
             (KVPoll.Success, HiCacheRestoreResult.PENDING, KVPoll.Transferring),
             (KVPoll.Success, HiCacheRestoreResult.FAILED, KVPoll.Failed),
@@ -277,12 +280,46 @@ class TestDecodeHiCacheRestoreGate(CustomTestCase):
                 HiCacheRestoreResult.FAILED,
                 KVPoll.WaitingForInput,
             ),
+            (
+                KVPoll.Bootstrapping,
+                HiCacheRestoreResult.FAILED,
+                KVPoll.Bootstrapping,
+            ),
+            (KVPoll.Transferring, HiCacheRestoreResult.READY, KVPoll.Transferring),
             (KVPoll.Failed, HiCacheRestoreResult.PENDING, KVPoll.Failed),
         ]
-        for poll, status, expected in cases:
-            with self.subTest(poll=poll, status=status):
-                gated = HiCacheRestoreGatedKVReceiver(_gated_decode_req(poll, status))
+        for poll, status, expected in cases_no_deferred:
+            with self.subTest(mode="no_deferred", poll=poll, status=status):
+                gated = HiCacheRestoreGatedKVReceiver(
+                    _gated_decode_req(poll, status),
+                    enable_deferred_kv_release=False,
+                )
                 self.assertEqual(gated.poll(), expected)
+
+        # With deferred KV release enabled on both queue and manager, or while
+        # destination is still unpublished, FAILED surfaces immediately.
+        for poll in (
+            KVPoll.Bootstrapping,
+            KVPoll.WaitingForInput,
+            KVPoll.Transferring,
+        ):
+            with self.subTest(mode="deferred_enabled", poll=poll):
+                req = _gated_decode_req(poll, HiCacheRestoreResult.FAILED)
+                req.kv_receiver.kv_mgr = SimpleNamespace(
+                    enable_deferred_decode_kv_release=True
+                )
+                gated = HiCacheRestoreGatedKVReceiver(
+                    req, enable_deferred_kv_release=True
+                )
+                self.assertEqual(gated.poll(), KVPoll.Failed)
+
+            with self.subTest(mode="unpublished", poll=poll):
+                req = _gated_decode_req(poll, HiCacheRestoreResult.FAILED)
+                req.awaiting_publish = True
+                gated = HiCacheRestoreGatedKVReceiver(
+                    req, enable_deferred_kv_release=False
+                )
+                self.assertEqual(gated.poll(), KVPoll.Failed)
 
     @patch("sglang.srt.disaggregation.decode.prepare_abort")
     def test_move_transferred_branches_on_reduced_poll_only(self, mock_prepare_abort):
@@ -300,6 +337,7 @@ class TestDecodeHiCacheRestoreGate(CustomTestCase):
             queue.metadata_buffers.clear_slot = lambda idx: (
                 queue.metadata_buffers.bootstrap_room.__setitem__(idx, 0)
             )
+            queue._process_hicache_local_restores = MagicMock()
             queue._clean_hicache_prefetch_resources = MagicMock()
             queue._commit_transfer_to_req = MagicMock()
             queue._record_transfer_failure = MagicMock()
@@ -341,8 +379,29 @@ class TestDecodeHiCacheRestoreGate(CustomTestCase):
         )
         mock_prepare_abort.assert_called_once()
 
+        # Without deferred KV release, a published transferring request waits
+        # for RDMA to terminate before releasing pages.
         mock_prepare_abort.reset_mock()
         decode_req = _gated_decode_req(KVPoll.Transferring, HiCacheRestoreResult.FAILED)
+        queue = make_queue(decode_req, peer_poll=KVPoll.Success)
+        self.assertEqual(queue.move_transferred(IndexedReqList(ListKind.WAITING)), [])
+        self.assertEqual(list(queue.queue.items()), [decode_req])
+        mock_prepare_abort.assert_not_called()
+        queue.request_retirer.release.assert_not_called()
+
+        # When unpublished (awaiting_publish=True), FAILED aborts immediately.
+        mock_prepare_abort.reset_mock()
+        decode_req = _gated_decode_req(KVPoll.Transferring, HiCacheRestoreResult.FAILED)
+        decode_req.awaiting_publish = True
+        queue = make_queue(decode_req, peer_poll=KVPoll.Success)
+        self.assertEqual(queue.move_transferred(IndexedReqList(ListKind.WAITING)), [])
+        self.assertEqual(list(queue.queue.items()), [])
+        queue._commit_transfer_to_req.assert_not_called()
+        queue._record_transfer_failure.assert_called_once_with("HiCache restore failed")
+        mock_prepare_abort.assert_called_once()
+
+        mock_prepare_abort.reset_mock()
+        decode_req = _gated_decode_req(KVPoll.Success, HiCacheRestoreResult.PENDING)
         queue = make_queue(decode_req, peer_poll=KVPoll.Success)
         self.assertEqual(queue.move_transferred(IndexedReqList(ListKind.WAITING)), [])
         self.assertEqual(list(queue.queue.items()), [decode_req])

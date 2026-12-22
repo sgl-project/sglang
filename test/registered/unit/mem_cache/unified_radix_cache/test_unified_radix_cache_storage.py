@@ -1597,7 +1597,8 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
             match = DecodeHiCachePreallocMixin._build_decode_prefix_match(
                 decode, req, result
             )
-            self.assertEqual(match.l3_storage_hit_length, len(stored))
+            self.assertEqual(match.available_l3_storage_hit_length, len(stored))
+            self.assertEqual(match.l3_storage_hit_length, promised)
             DecodeHiCachePreallocMixin._start_hicache_prefetch(decode, req, match)
             self.assertEqual(match.decode_prefix_len, promised)
             if promised:
