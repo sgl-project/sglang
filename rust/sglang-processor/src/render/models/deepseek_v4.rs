@@ -48,7 +48,16 @@ pub struct DeepSeekTokenizer {
     full: Arc<Tokenizer>,
     plain: Tokenizer,
     #[cfg(feature = "tokenizer")]
-    fast_plain: Option<Arc<fastokens::Tokenizer>>,
+    fast_plain: FastPlain,
+}
+
+// Keep the checkpoint format for fastokens. Canonicalizing for tokenizers
+// 1.x can rewrite ByteLevel into different pipeline components.
+#[cfg(feature = "tokenizer")]
+#[derive(Clone)]
+enum FastPlain {
+    Checkpoint(Arc<str>),
+    Enabled(Arc<fastokens::Tokenizer>),
 }
 
 impl DeepSeekTokenizer {
@@ -77,21 +86,23 @@ impl DeepSeekTokenizer {
             full: Arc::new(full),
             plain,
             #[cfg(feature = "tokenizer")]
-            fast_plain: None,
+            fast_plain: FastPlain::Checkpoint(Arc::from(tokenizer_json)),
         })
     }
 
     #[cfg(feature = "tokenizer")]
     pub(in crate::render) fn enable_fastokens(&mut self) -> Result<(), String> {
-        // Serialize the recipe's plain tokenizer so the fast encoder sees the
-        // same BPE model and no added vocabulary.
-        let plain = self.plain.to_string(false).map_err(|e| e.to_string())?;
-        let spec = serde_json::from_str(&plain).map_err(|e| e.to_string())?;
+        let FastPlain::Checkpoint(json) = &self.fast_plain else {
+            return Ok(());
+        };
+        let mut spec: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        // Match the plain recipe tokenizer even for non-special added tokens.
+        spec["added_tokens"] = json!([]);
         if !crate::tokenizer::bpe_covers_input(&spec) {
             return Err("fastokens needs an UNK token or full byte coverage for BPE".into());
         }
         let fast = fastokens::Tokenizer::from_json(spec).map_err(|e| e.to_string())?;
-        self.fast_plain = Some(Arc::new(fast));
+        self.fast_plain = FastPlain::Enabled(Arc::new(fast));
         Ok(())
     }
 
@@ -113,7 +124,7 @@ impl DeepSeekTokenizer {
         for segment in segments {
             #[cfg(feature = "tokenizer")]
             if !segment.allow_special
-                && let Some(fast) = &self.fast_plain
+                && let FastPlain::Enabled(fast) = &self.fast_plain
                 && let Ok(encoded) = fast.encode_with_special_tokens(segment.text, false)
             {
                 ids.extend(encoded);
@@ -623,6 +634,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fastokens_preserves_byte_level_plain_text() {
+        let spec = json!({
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false,
+                              "trim_offsets": true, "use_regex": true},
+            "model": {
+                "type": "BPE", "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "Ġ": 1, "a": 2}, "merges": []
+            },
+            "added_tokens": [{
+                "id": 3, "content": " a", "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": false
+            }]
+        });
+        let mut tokenizer = DeepSeekTokenizer::from_json(&spec.to_string()).unwrap();
+        let prompt = RenderedPrompt::segmented(vec![RenderedSegment::new(" a", false)]);
+        assert_eq!(tokenizer.encode(&prompt).unwrap(), [1, 2]);
+        tokenizer.enable_fastokens().unwrap();
+        tokenizer.enable_fastokens().unwrap();
+        assert_eq!(tokenizer.encode(&prompt).unwrap(), [1, 2]);
+    }
+
+    #[test]
     fn fastokens_keeps_recipe_segment_boundaries() {
         // "ab" is added vocabulary. The ordinary segment must still split it
         // into two base tokens, even when the user types the control spelling.
@@ -646,7 +679,7 @@ mod tests {
         assert_eq!(reference, [3, 1, 2, 3]);
 
         tokenizer.enable_fastokens().unwrap();
-        assert!(tokenizer.fast_plain.is_some());
+        assert!(matches!(tokenizer.fast_plain, FastPlain::Enabled(_)));
         assert_eq!(tokenizer.encode(&prompt).unwrap(), reference);
     }
 }
