@@ -719,9 +719,270 @@ inline bool fused_combine_resident_ok(int dev_id, int64_t total_blocks) {
   return total_blocks <= static_cast<int64_t>(ncu) * static_cast<int64_t>(bpsm);
 }
 
+template <bool kDcpRemap, bool kFast32>
+__global__ __launch_bounds__(64, 7) void sparse_mla_prefill_1w_kernel(const Params p) {
+  // Zero-barrier 1-wave-per-query prefill kernel (64 threads/CTA, 252 regs, 0 spills,
+  // 21,120 B LDS -> bpsm=7 = 7 waves/CU). Eliminates all cross-wave s_red LDS reductions
+  // and s_barrier stalls (which cost ~21 ms/24L in the 4-wave kernel) and overlaps QK(0..15)
+  // with DMA of keys 16..31 via s_waitcnt vmcnt(16).
+  __shared__ __attribute__((aligned(16))) uint8_t s_kv[kLdsTileBytes];
+
+  int t;
+  {
+    const int T = static_cast<int>(gridDim.x);
+    const int q = T / kXcds;
+    const int b = static_cast<int>(blockIdx.x);
+    t = b < q * kXcds ? (b % kXcds) * q + b / kXcds : b;
+  }
+  const int l = threadIdx.x;
+  const int n = l & 15;
+  const int g = l >> 4;
+  const bool head_ok = n < p.H;
+
+  const int dcp_kv_start = kDcpRemap ? __builtin_amdgcn_readfirstlane(p.dcp_kv_start[t]) : 0;
+  const int dcp_slot_base = kDcpRemap ? __builtin_amdgcn_readfirstlane(p.dcp_slot_base[t]) : 0;
+
+  i32x8 qn_fp8[4];
+  uint32_t scale_q[4];
+  bf16x8 qr[2];
+  const bf16x8 zero8 = {};
+  {
+    const i32x4 z4 = {0, 0, 0, 0};
+    const int src0 = (((g >> 1) << 4) | n) << 2;
+    const int src1 = (((2 + (g >> 1)) << 4) | n) << 2;
+    const bool take_hi = (g & 1) != 0;
+#pragma unroll
+    for (int wg = 0; wg < 4; ++wg) {
+      const __bf16* qnp = p.q_nope + t * p.sqn_t + n * p.sqn_h + wg * 128 + g * 32;
+      i32x4 x0 = z4, x1 = z4, x2 = z4, x3 = z4;
+      if (head_ok) {
+        const i32x4* src = reinterpret_cast<const i32x4*>(qnp);
+        x0 = src[0];
+        x1 = src[1];
+        x2 = src[2];
+        x3 = src[3];
+      }
+      i32x8 q_raw;
+      quant32_bf16_to_mxfp8(x0, x1, x2, x3, q_raw, scale_q[wg]);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int lo0 = __builtin_amdgcn_ds_bpermute(src0, q_raw[i]);
+        const int hi0 = __builtin_amdgcn_ds_bpermute(src0, q_raw[4 + i]);
+        qn_fp8[wg][i] = take_hi ? hi0 : lo0;
+        const int lo1 = __builtin_amdgcn_ds_bpermute(src1, q_raw[i]);
+        const int hi1 = __builtin_amdgcn_ds_bpermute(src1, q_raw[4 + i]);
+        qn_fp8[wg][4 + i] = take_hi ? hi1 : lo1;
+      }
+    }
+    qr[0] = head_ok ? *reinterpret_cast<const bf16x8*>(p.q_rope + t * p.sqr_t + n * p.sqr_h + g * 8) : zero8;
+    qr[1] = head_ok ? *reinterpret_cast<const bf16x8*>(p.q_rope + t * p.sqr_t + n * p.sqr_h + 32 + g * 8) : zero8;
+  }
+
+  const uint32_t kv_bytes_u32 = kFast32 ? static_cast<uint32_t>(p.kv_rows * kRow) : 0u;
+  const uint32_t kv_rows_u32 = kFast32 ? static_cast<uint32_t>(p.kv_rows) : 0u;
+  const __amdgpu_buffer_rsrc_t rsrc_kv32 =
+      __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(p.kv), 0, kv_bytes_u32, kBufferConfig);
+  const __amdgpu_buffer_rsrc_t rsrc_none =
+      __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(p.kv), 0, 0, kBufferConfig);
+  const uint32_t lds_kv0 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&s_kv[0]));
+  const uint32_t voff_lane = static_cast<uint32_t>(l * 16);
+
+  float m_i = -INFINITY;
+  float l_i = 0.0f;
+  floatx4 acc[32];
+#pragma unroll
+  for (int i = 0; i < 32; ++i)
+    acc[i] = floatx4{0, 0, 0, 0};
+
+  const int v_j = n >> 1;
+  const int v_key = v_j < 4 ? g * 4 + v_j : 16 + g * 4 + (v_j - 4);
+  const int v_off_base = v_key * kRow + (v_key >= 16 ? kHalfPad : 0) + (n & 1) * 8;
+  const int32_t* idx_row = p.idx + static_cast<int64_t>(t) * p.topk;
+  const int ntiles = (p.topk + kKeys - 1) / kKeys;
+
+  auto fetch_id = [&](int tile_j) -> int {
+    const int k = tile_j * kKeys + (l & 31);
+    int v = (tile_j < ntiles && k < p.topk) ? idx_row[k] : -1;
+    if constexpr (kDcpRemap) {
+      if (v >= 0) {
+        const int pos = v - dcp_kv_start;
+        v = (pos >= 0) ? ((pos & p.dcp_mask) * p.dcp_num_slots + dcp_slot_base + (pos >> p.dcp_shift)) : INT_MAX;
+      }
+    }
+    return v;
+  };
+
+  auto dma_row = [&](int id, uint32_t dst) {
+    if constexpr (kFast32) {
+      const uint32_t id_u = static_cast<uint32_t>(id);
+      const uint32_t soff = (id_u < kv_rows_u32) ? (id_u * static_cast<uint32_t>(kRow)) : kv_bytes_u32;
+      asm volatile(
+          "s_mov_b32 m0, %1\n\t"
+          "buffer_load_dwordx4 %0, %2, %3 offen lds"
+          :: "v"(voff_lane), "s"(dst), "s"(rsrc_kv32), "s"(soff)
+          : "memory");
+    } else {
+      const bool ok = (id >= 0) && (static_cast<int64_t>(id) < p.kv_rows);
+      const __amdgpu_buffer_rsrc_t rsrc_row = ok
+          ? __builtin_amdgcn_make_buffer_rsrc(
+                const_cast<uint8_t*>(p.kv + static_cast<int64_t>(id) * kRow), 0, kRow, kBufferConfig)
+          : rsrc_none;
+      const uint32_t zero_s = 0u;
+      asm volatile(
+          "s_mov_b32 m0, %1\n\t"
+          "buffer_load_dwordx4 %0, %2, %3 offen lds"
+          :: "v"(voff_lane), "s"(dst), "s"(rsrc_row), "s"(zero_s)
+          : "memory");
+    }
+  };
+
+  int cur_id = fetch_id(0);
+
+  for (int j = 0; j < ntiles; ++j) {
+    const int id_lane = cur_id;
+    const int nxt_id = fetch_id(j + 1);
+    const uint32_t vmask32 = static_cast<uint32_t>(__builtin_amdgcn_ballot_w64(id_lane >= 0));
+    if (vmask32 == 0u) {
+      cur_id = nxt_id;
+      continue;
+    }
+
+    if (l < kRowChunks) {
+      const uint32_t base0 = __builtin_amdgcn_readfirstlane(lds_kv0);
+#pragma unroll
+      for (int r = 0; r < 16; ++r) {
+        dma_row(
+            __builtin_amdgcn_readlane(id_lane, r),
+            __builtin_amdgcn_readfirstlane(base0 + static_cast<uint32_t>(r * kRow)));
+      }
+      const uint32_t base1 = __builtin_amdgcn_readfirstlane(base0 + static_cast<uint32_t>(16 * kRow + kHalfPad));
+#pragma unroll
+      for (int r = 0; r < 16; ++r) {
+        dma_row(
+            __builtin_amdgcn_readlane(id_lane, 16 + r),
+            __builtin_amdgcn_readfirstlane(base1 + static_cast<uint32_t>(r * kRow)));
+      }
+    }
+
+    const uint8_t* kvs = s_kv;
+    floatx4 s0 = {0, 0, 0, 0}, s1 = {0, 0, 0, 0};
+
+    // Half-tile QK overlap: compute keys 0..15 as soon as first 16 DMAs land (vmcnt(16)),
+    // hiding keys 16..31 DMA latency while keeping regs <= 252 (bpsm = 7).
+    asm volatile("s_waitcnt vmcnt(16)" ::: "memory");
+    const uint8_t* kh = kvs;
+    for (int h = 0; h < 2; ++h) {
+      if (h == 1) {
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        kh = kvs + 16 * kRow + kHalfPad;
+      }
+      floatx4 sh = {0, 0, 0, 0};
+#pragma unroll
+      for (int wg = 0; wg < 4; ++wg) {
+        const uint8_t* rh = kh + n * kRow + wg * 128 + g * 16;
+        const i32x4 a0 = *reinterpret_cast<const i32x4*>(rh);
+        const i32x4 a1 = *reinterpret_cast<const i32x4*>(rh + 64);
+        floatx4 ch = mfma_fp8_scale(
+            __builtin_shufflevector(a0, a1, 0, 1, 2, 3, 4, 5, 6, 7), qn_fp8[wg], floatx4{0, 0, 0, 0}, 127u, scale_q[wg]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+          sh[i] = fmaf(ch[i], *reinterpret_cast<const float*>(kh + (g * 4 + i) * kRow + kScaleOff + 4 * wg), sh[i]);
+      }
+      const uint8_t* rph = kh + n * kRow + kRopeOff + g * 16;
+      sh = mfma(*reinterpret_cast<const bf16x8*>(rph), qr[0], sh);
+      sh = mfma(*reinterpret_cast<const bf16x8*>(rph + 64), qr[1], sh);
+      if (h == 0)
+        s0 = sh;
+      else
+        s1 = sh;
+    }
+
+    float sv[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      sv[i] = ((vmask32 >> (g * 4 + i)) & 1u) ? (s0[i] * p.qk_scale) : -INFINITY;
+      sv[4 + i] = ((vmask32 >> (16 + g * 4 + i)) & 1u) ? (s1[i] * p.qk_scale) : -INFINITY;
+    }
+    float mloc =
+        fmaxf(fmaxf(fmaxf(sv[0], sv[1]), fmaxf(sv[2], sv[3])), fmaxf(fmaxf(sv[4], sv[5]), fmaxf(sv[6], sv[7])));
+    mloc = xmax16(xmax32(mloc));
+    if (__builtin_amdgcn_ballot_w64(mloc > m_i + 8.0f) != 0) {
+      const float m_new = fmaxf(m_i, mloc);
+      const float alpha = __builtin_amdgcn_exp2f(m_i - (m_new == -INFINITY ? 0.0f : m_new));
+      l_i *= alpha;
+#pragma unroll
+      for (int nb = 0; nb < 32; ++nb)
+        acc[nb] *= alpha;
+      m_i = m_new;
+    }
+    const float m_use = m_i == -INFINITY ? 0.0f : m_i;
+    float pv_p[8];
+    float psum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      pv_p[i] = __builtin_amdgcn_exp2f(sv[i] - m_use);
+      pv_p[4 + i] = __builtin_amdgcn_exp2f(sv[4 + i] - m_use);
+      psum += pv_p[i] + pv_p[4 + i];
+    }
+    l_i += psum;
+
+#pragma unroll
+    for (int wg = 0; wg < 4; ++wg) {
+      bf16x8 pb;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        pb[i] = static_cast<__bf16>(pv_p[i] * *reinterpret_cast<const float*>(kvs + (g * 4 + i) * kRow + kScaleOff + 4 * wg));
+        pb[4 + i] = static_cast<__bf16>(
+            pv_p[4 + i] * *reinterpret_cast<const float*>(kvs + (16 + g * 4 + i) * kRow + kHalfPad + kScaleOff + 4 * wg));
+      }
+      const int v_off = v_off_base + wg * 128;
+      intx2 v_cur = __builtin_amdgcn_ds_read_tr8_b64_v2i32((lds_intx2*)(kvs + v_off));
+#pragma unroll
+      for (int nb = 0; nb < 8; ++nb) {
+        intx2 v_nxt;
+        if (nb + 1 < 8)
+          v_nxt = __builtin_amdgcn_ds_read_tr8_b64_v2i32((lds_intx2*)(kvs + v_off + (nb + 1) * 16));
+        acc[wg * 8 + nb] = mfma(cvt_fp8x8(v_cur), pb, acc[wg * 8 + nb]);
+        if (nb + 1 < 8) v_cur = v_nxt;
+      }
+    }
+    cur_id = nxt_id;
+  }
+
+  const float l_tot = xsum16(xsum32(l_i));
+  const float inv_l = l_tot > 0.0f ? 1.0f / l_tot : 0.0f;
+  if (head_ok) {
+    __bf16* op = p.out + (static_cast<int64_t>(t) * p.H + n) * kDv + g * 4;
+#pragma unroll
+    for (int nb = 0; nb < 32; ++nb) {
+      const floatx4 v = acc[nb] * inv_l;
+      op[nb * 16 + 0] = static_cast<__bf16>(v[0]);
+      op[nb * 16 + 1] = static_cast<__bf16>(v[1]);
+      op[nb * 16 + 2] = static_cast<__bf16>(v[2]);
+      op[nb * 16 + 3] = static_cast<__bf16>(v[3]);
+    }
+    if (p.store_lse && g == 0) {
+      constexpr float kLn2 = 0.69314718055994530942f;
+      p.lse[static_cast<int64_t>(t) * p.H + n] = l_tot > 0.0f ? (m_i + __builtin_amdgcn_logf(l_tot)) * kLn2 : -INFINITY;
+    }
+  }
+}
+
 template <bool kSplit, bool kFusedCombine, bool kDcpRemap>
-inline void launch_prefill_dispatch(dim3 grid, DLDevice dev, const Params& p, bool fast32, bool use_fp8) {
+inline void launch_prefill_dispatch(dim3 grid, DLDevice dev, const Params& p, bool fast32, int64_t use_fp8_mode) {
   using namespace host;
+  const bool use_fp8 = (use_fp8_mode & 1) != 0;
+  const bool use_1w = (!kSplit) && use_fp8 && ((use_fp8_mode & 2) != 0) && (grid.x >= 1024);
+  if constexpr (!kSplit) {
+    if (use_1w) {
+      if (fast32) {
+        LaunchKernel(grid, 64, dev)(sparse_mla_prefill_1w_kernel<kDcpRemap, true>, p);
+      } else {
+        LaunchKernel(grid, 64, dev)(sparse_mla_prefill_1w_kernel<kDcpRemap, false>, p);
+      }
+      return;
+    }
+  }
   if (use_fp8) {
     if (fast32) {
       LaunchKernel(grid, kThreads, dev)(sparse_mla_prefill_kernel<kSplit, kFusedCombine, kDcpRemap, true, true>, p);
@@ -805,7 +1066,7 @@ struct SparseMlaPrefillGfx950Kernel {
     p.qk_scale = static_cast<float>(sm_scale * 1.4426950408889634);
     p.store_lse = static_cast<int>(store_lse);
     k::launch_prefill_dispatch<false, false, false>(
-        dim3(static_cast<uint32_t>(T)), q_nope.device(), p, p.kv_rows <= k::kMaxFast32Rows, use_fp8 != 0);
+        dim3(static_cast<uint32_t>(T)), q_nope.device(), p, p.kv_rows <= k::kMaxFast32Rows, use_fp8);
   }
 
   // The same attention with each row's key tiles split over `splits` CTAs, then combined
@@ -991,7 +1252,7 @@ struct SparseMlaPrefillGfx950Kernel {
     p.dcp_shift = static_cast<int>(dcp_shift);
     p.dcp_num_slots = static_cast<int>(dcp_num_slots);
     k::launch_prefill_dispatch<false, false, true>(
-        dim3(static_cast<uint32_t>(T)), q_nope.device(), p, p.kv_rows <= k::kMaxFast32Rows, use_fp8 != 0);
+        dim3(static_cast<uint32_t>(T)), q_nope.device(), p, p.kv_rows <= k::kMaxFast32Rows, use_fp8);
   }
 
   static void run_split_dcp_remap(

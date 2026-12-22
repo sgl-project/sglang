@@ -18,7 +18,9 @@ _SPLIT_SCRATCH: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
 
 def _use_fp8() -> int:
-    return 0 if os.environ.get("SGLANG_ROCM_SPARSE_MLA_PREFILL_FP8", "1") == "0" else 1
+    if os.environ.get("SGLANG_ROCM_SPARSE_MLA_PREFILL_FP8", "1") == "0":
+        return 0
+    return 1 if os.environ.get("SGLANG_ROCM_SPARSE_MLA_PREFILL_1W", "1") == "0" else 3
 
 
 def _get_split_scratch(
