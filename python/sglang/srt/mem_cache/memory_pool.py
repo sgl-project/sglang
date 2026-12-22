@@ -5502,11 +5502,16 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         for owner, tokens_for in self._post_capture_owners:
             owner.finalize(tokens_for(final_num_tokens))
         self.size = int(final_num_tokens)
+        final_rows = self.size + self.page_size
+        self.kv_buffer = [
+            buf[:final_rows] if buf.shape[0] > final_rows else buf
+            for buf in self.kv_buffer
+        ]
 
     def get_post_capture_buffer_spans(self) -> dict[int, int]:
         return {
             ptr: span
-            for owner in self._post_capture_owners
+            for owner, _ in self._post_capture_owners
             for ptr, span in owner.get_final_buffer_spans().items()
         }
 
