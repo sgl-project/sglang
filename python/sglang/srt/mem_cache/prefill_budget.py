@@ -314,18 +314,30 @@ class PrefillBudget:
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
 
-    def prepare_load_back(self, **kwargs) -> bool:
-        if self._prepare_load_back(**kwargs):
-            return True
-        if self._replacement_load is not None:
-            # The transfer cannot borrow the parked pages. Rematch at most
-            # the resident prefix next pass, including its state validators.
-            # Retrying the same deeper host hit can never free those pages.
-            req = self.replacement.req
-            req.load_back_limit = req.prefix_len
-        return False
+    def limit_replacement_load(self) -> bool:
+        """Exclude an unaffordable transfer from the next prefix probe.
 
-    def _prepare_load_back(
+        Before acceptance the parked row cannot fund a load. This applies
+        even when the loader cannot quote its allocations and the initial
+        capacity check fails before transfer preparation.
+        """
+        offer = self.replacement
+        if offer is None or offer.point is not None:
+            return False
+        req = offer.req
+        if not req.needs_host_load_back() or (
+            offer.load is not None and offer.load.is_empty()
+        ):
+            return False
+        # A state-only hit can have the same length as the resident KV.
+        # No device boundary is proven in that case.
+        limit = req.prefix_len if req.host_hit_length else 0
+        if req.load_back_limit is not None and limit >= req.load_back_limit:
+            return False
+        req.load_back_limit = limit
+        return True
+
+    def prepare_load_back(
         self,
         *,
         full_tokens: int,
@@ -720,8 +732,8 @@ class SWAPrefillBudget(PrefillBudget):
             (window,) = self.allocator.window_pool_names()
         return super()._returned_tokens(window)
 
-    def _prepare_load_back(self, **kwargs) -> bool:
-        if not super()._prepare_load_back(**kwargs):
+    def prepare_load_back(self, **kwargs) -> bool:
+        if not super().prepare_load_back(**kwargs):
             return False
         load = self._replacement_load
         if load is None or self.req_ring:
@@ -1929,7 +1941,7 @@ class ChainPrefillBudget(PrefillBudget):
             request_rows + self.pending_request_rows if self.has_request_rows else 0,
         )
 
-    def _prepare_load_back(self, **kwargs) -> bool:
+    def prepare_load_back(self, **kwargs) -> bool:
         if self._replacement_load is not None and self._replacement_load.is_empty():
             return True
         return (

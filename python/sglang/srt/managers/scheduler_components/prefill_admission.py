@@ -975,18 +975,30 @@ class PrefillAdder:
             )
         return requests
 
-    def _defer_staged_for_capacity_if_idle(self, req: Req, *, pool: str) -> None:
-        # Running work, counted prefills (including continuing chunks) and KV
-        # awaiting a decode transfer can release capacity. Only idle budget
-        # failures should force recomputation.
-        if (
+    def _capacity_refusal(
+        self,
+        req: Req,
+        *,
+        pool: str | None = None,
+        verdict: AddReqResult = AddReqResult.NO_TOKEN,
+    ) -> PrefillOutcome:
+        """Keep a useful match through transient pressure. When waiting
+        cannot release anything, exclude a restore the parked row prevents."""
+        busy = (
             self.counted_reqs
             or (self.running_batch is not None and self.running_batch.reqs)
             or self.kv_awaiting_transfer
-        ):
-            return
-        if self.tree_cache.buffer_pipeline is not None:
-            self.tree_cache.buffer_pipeline.defer_staged_admission(req, pool)
+        )
+        if not busy or verdict is AddReqResult.UNSCHEDULABLE:
+            if self.memory_budget.limit_replacement_load():
+                verdict = AddReqResult.NO_TOKEN
+            if (
+                pool
+                and verdict is AddReqResult.NO_TOKEN
+                and self.tree_cache.buffer_pipeline is not None
+            ):
+                self.tree_cache.buffer_pipeline.defer_staged_admission(req, pool)
+        return _REJECTED[verdict]
 
     @staticmethod
     def release_request_slot(tree_cache, waiting_queue) -> bool:
@@ -1030,7 +1042,7 @@ class PrefillAdder:
         )
         if not self.memory_budget.state_slots_fit(state_slots):
             self.memory_budget.defer_for_state_slots(req)
-            return _REJECTED[AddReqResult.NO_TOKEN]
+            return self._capacity_refusal(req)
 
         # The temporary pin excludes this prefix from the evictable budget.
         # Selection itself neither allocates slots nor materializes host hits.
@@ -1046,8 +1058,10 @@ class PrefillAdder:
                 has_chunked_req=has_chunked_req,
             )
             if isinstance(admission, AddReqResult):
-                if admission is AddReqResult.NO_TOKEN:
-                    self._defer_staged_for_capacity_if_idle(req, pool="prefill_budget")
+                if admission in (AddReqResult.NO_TOKEN, AddReqResult.UNSCHEDULABLE):
+                    return self._capacity_refusal(
+                        req, pool="prefill_budget", verdict=admission
+                    )
                 return _REJECTED[admission]
 
             # A rejected candidate must not report prefillable or queue H2D.
@@ -1065,7 +1079,7 @@ class PrefillAdder:
             if not self.memory_budget.valid_match():
                 return _REJECTED[AddReqResult.OTHER]
             if not self.memory_budget.prepare_state_slots(state_slots):
-                return _REJECTED[AddReqResult.NO_TOKEN]
+                return self._capacity_refusal(req)
 
             # Reserve sharded scratch before any load-back is queued: a load
             # must be consumed by this batch, whose prefix gather waits on it.
@@ -1105,10 +1119,7 @@ class PrefillAdder:
                         chunk_limit=admission.chunk_limit,
                     )
                     if not self.memory_budget.prepare_load_back(**load_budget):
-                        self._defer_staged_for_capacity_if_idle(
-                            req, pool="load_back_budget"
-                        )
-                        return _REJECTED[AddReqResult.NO_TOKEN]
+                        return self._capacity_refusal(req, pool="load_back_budget")
                     promised_host_hit = req.host_hit_length
                     with self.memory_budget.load_back_scope(**load_budget):
                         loaded = self.tree_cache.init_load_back(

@@ -1842,6 +1842,50 @@ class TestPrefillAdder(CustomTestCase):
         finally:
             budget.replacement = None
 
+    def test_unpriced_restore_cannot_wait_for_its_own_parked_pages(self):
+        cache = self.mock_tree_cache
+        cache.supports_mamba.return_value = False
+        cache.page_size = cache.logical_page_size = 128
+        cache.replacement_load.return_value = None
+        self.mock_token_allocator.available_size.return_value = 256
+        session = cache.session = StreamingSession(cache)
+        slot = session.slots["parked"] = SessionSlot(
+            kv=ReqKvInfo(req_pool_idx=1, kv_allocated_len=512, kv_committed_len=512)
+        )
+        req = Req("next", "", array("q", range(512)), SamplingParams(max_new_tokens=1))
+        req.session = SimpleNamespace(streaming=True, session_id="parked")
+        keys = []
+
+        def lookup(params):
+            keys.append(len(params.key))
+            hit = min(len(params.key) // 128, 1) * 128
+            return MatchResult(0, 0, 0, 0, host_hit_length=hit)
+
+        cache.match_prefix.side_effect = lookup
+        for busy, retry in ((True, False), (False, False), (False, True)):
+            adder = self.create_adder(page_size=128)
+            adder.kv_awaiting_transfer = busy
+            scan = PrefillScan(
+                cache=cache,
+                budget=adder.memory_budget,
+                mode=PrefixMatchMode.PREFILL,
+                track_state=False,
+            )
+            with scan.match(req) as scope:
+                outcome = adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
+                self.assertEqual(outcome.admitted, retry)
+                self.assertIs(session.slots["parked"], slot)
+                cache.free_kv_row.assert_not_called()
+                if retry:
+                    scope.keep()
+                else:
+                    self.assertIs(outcome.scan_verdict, AddReqResult.NO_TOKEN)
+        self.assertEqual(keys, [511, 511, 0])
+        cache.init_load_back.assert_not_called()
+        cache.free_kv_row.assert_called_once_with(slot.kv, [(0, 512)])
+
     def test_host_only_state_restore_reuses_the_working_destination(self):
         for anchor, host in ((128, 0), (128, 8), (128, 24), (0, 128)):
             with self.subTest(anchor=anchor, host=host):
