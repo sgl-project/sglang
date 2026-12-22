@@ -87,6 +87,7 @@ def _xpress_latent_kernel(
     H: tl.constexpr,
     BP: tl.constexpr,
     HT: tl.constexpr,
+    KT: tl.constexpr,
     DO_MLP: tl.constexpr,
 ):
     """The latent stage of one Jacobi pass for one block, fused end to end.
@@ -117,6 +118,7 @@ def _xpress_latent_kernel(
         H: MLP hidden size.
         BP: B rounded up to a power of two (tile size).
         HT: MLP hidden tile size.
+        KT: token embedding projection reduction tile size.
         DO_MLP: whether to run the SwiGLU MLP here. False stops after the mixer
             and hands its output back, so the caller can run the SwiGLU as
             cuBLAS GEMMs instead -- see the comment at the MLP loop for why
@@ -133,18 +135,34 @@ def _xpress_latent_kernel(
         mask=mask_b[:, None],
         other=0.0,
     ).to(tl.float32)
-    wlat = tl.load(wlat_ptr + offs_r[:, None] * R + offs_r[None, :])
+    if KT == R:
+        wlat = tl.load(wlat_ptr + offs_r[:, None] * R + offs_r[None, :])
 
     prev = tl.load(blk_ptr + n * B + offs_b - 1, mask=mask_b & (offs_b >= 1), other=0)
     anchor = tl.load(anchor_ptr + n * anchor_stride)
     prev = tl.where(offs_b == 0, anchor, prev)
 
-    lat = tl.load(
-        w1_ptr + prev[:, None] * R + offs_r[None, :],
-        mask=mask_b[:, None],
-        other=0.0,
-    )
-    x = xh + tl.dot(lat, wlat, out_dtype=tl.float32)
+    if KT == R:
+        lat = tl.load(
+            w1_ptr + prev[:, None] * R + offs_r[None, :],
+            mask=mask_b[:, None],
+            other=0.0,
+        )
+        projected = tl.dot(lat, wlat, out_dtype=tl.float32)
+    else:
+        # A full rank-by-rank BF16 weight tile alone can exceed SM120's
+        # per-block shared memory. Reduce over smaller K tiles instead.
+        projected = tl.zeros([BP, R], dtype=tl.float32)
+        for k0 in range(0, R, KT):
+            offs_k = k0 + tl.arange(0, KT)
+            lat = tl.load(
+                w1_ptr + prev[:, None] * R + offs_k[None, :],
+                mask=mask_b[:, None],
+                other=0.0,
+            )
+            wlat = tl.load(wlat_ptr + offs_k[:, None] * R + offs_r[None, :])
+            projected = tl.dot(lat, wlat, projected)
+    x = xh + projected
 
     u = tl.zeros([BP, R], dtype=tl.float32)
     for j in tl.static_range(B):
@@ -188,6 +206,11 @@ def _xpress_latent_kernel(
     )
 
 
+# Cache the launch configuration that fits each device and shape. CUDA Graph
+# capture reuses the configuration selected by the eager warm-up.
+_LATENT_LAUNCH_CONFIGS = {}
+
+
 def xpress_latent_pass(
     blk,
     anchor,
@@ -209,31 +232,60 @@ def xpress_latent_pass(
     N, B = blk.shape
     R = xh.shape[-1]
     H = wg_t.shape[-1]
-    _xpress_latent_kernel[(N,)](
-        blk,
-        anchor,
-        xh,
-        lat_out,
-        w1_weight,
-        wlat_t,
-        mix_kjc,
-        wg_t,
-        wu_t,
-        wd_t,
-        anchor.stride(0),
-        B=B,
-        R=R,
-        H=H,
-        BP=triton.next_power_of_2(B),
-        HT=64,
-        DO_MLP=do_mlp,
-        num_warps=8,
-        # 3 stages, measured: one pass at bs=1 drops 76.7us -> 61.0us, because the
-        # weight loads (wlat, wg, wu, wd: ~940KB per program) then overlap with the
-        # dots instead of each one exposing its full latency. 4+ stages do not
-        # compile -- the tiles already use most of the shared memory.
-        num_stages=3,
-    )
+    anchor_stride = anchor.stride(0)
+    key = (xh.device.index, B, R, H, xh.dtype, anchor_stride, do_mlp)
+    cached = _LATENT_LAUNCH_CONFIGS.get(key)
+    if cached is not None:
+        configs = (cached,)
+    else:
+        # Keep the original three-stage fast path on GPUs with enough SMEM.
+        # At rank 256 it can require about 202 KiB on SM120, where only
+        # about 99 KiB is available. Start with smaller tiles on these GPUs.
+        max_shared = triton.runtime.driver.active.utils.get_device_properties(
+            xh.device.index
+        )["max_shared_mem"]
+        small_tiles = (
+            (min(R, 64), 64, 1),
+            (min(R, 64), 32, 1),
+            (min(R, 32), 16, 1),
+        )
+        configs = (
+            small_tiles
+            if R >= 256 and max_shared < 208 * 1024
+            else ((R, 64, 3), *small_tiles)
+        )
+
+    for kt, ht, stages in configs:
+        try:
+            _xpress_latent_kernel[(N,)](
+                blk,
+                anchor,
+                xh,
+                lat_out,
+                w1_weight,
+                wlat_t,
+                mix_kjc,
+                wg_t,
+                wu_t,
+                wd_t,
+                anchor_stride,
+                B=B,
+                R=R,
+                H=H,
+                BP=triton.next_power_of_2(B),
+                HT=ht,
+                KT=kt,
+                DO_MLP=do_mlp,
+                num_warps=8,
+                num_stages=stages,
+            )
+        except triton.runtime.errors.OutOfResources:
+            if (kt, ht, stages) == configs[-1]:
+                raise
+            continue
+        if cached is None:
+            _LATENT_LAUNCH_CONFIGS[key] = (kt, ht, stages)
+        return
 
 
 @triton.jit

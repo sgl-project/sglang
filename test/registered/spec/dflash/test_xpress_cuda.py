@@ -18,20 +18,20 @@ register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
 
 
 @torch.inference_mode()
-def _check_fused_jacobi_matches_reference(topc):
+def _check_fused_jacobi_matches_reference(topc, block_size, rank):
     torch.manual_seed(17)
-    head = XPressRefinerHead(61, 32, 8, rank=32, mlp_hidden=64, topc=topc).to(
-        device="cuda", dtype=torch.bfloat16
-    )
+    head = XPressRefinerHead(
+        61, 32, block_size, rank=rank, mlp_hidden=2 * rank, topc=topc
+    ).to(device="cuda", dtype=torch.bfloat16)
     head.fold_from_raw_(torch.randn_like(head.mix_L) * 0.1)
     head.build_fused_buffers()
     assert ("w2_t" in head._fused_buf) == (topc == 0)
-    base = torch.randn(2, 8, 61, device="cuda", dtype=torch.bfloat16)
-    hidden = torch.randn(2, 8, 32, device="cuda", dtype=torch.bfloat16)
+    base = torch.randn(2, block_size, 61, device="cuda", dtype=torch.bfloat16)
+    hidden = torch.randn(2, block_size, 32, device="cuda", dtype=torch.bfloat16)
     anchor = torch.randint(0, 61, (2,), device="cuda")
     block = torch.cat([anchor[:, None], base[:, 1:].argmax(dim=-1)], dim=1)
     candidates = (
-        radix_topk(base[:, 1:].reshape(-1, 61), topc)[1].view(2, 7, topc)
+        radix_topk(base[:, 1:].reshape(-1, 61), topc)[1].view(2, block_size - 1, topc)
         if topc
         else None
     )
@@ -139,9 +139,12 @@ def _check_graph_replays_each_blocks_strided_anchor(topc):
 )
 class TestXPressCuda(CustomTestCase):
     def test_fused_jacobi_matches_reference(self):
-        for topc in (0, 8):
-            with self.subTest(topc=topc):
-                _check_fused_jacobi_matches_reference(topc)
+        # Exercise the production-sized latent mixer and MLP with nonzero
+        # weights as well as the smaller reference case.
+        for block_size, rank in ((8, 32), (16, 256)):
+            for topc in (0, 8):
+                with self.subTest(topc=topc, block_size=block_size, rank=rank):
+                    _check_fused_jacobi_matches_reference(topc, block_size, rank)
 
     def test_graph_replays_each_blocks_strided_anchor(self):
         for topc in (0, 512):
