@@ -10,6 +10,7 @@ import torch
 from sglang.srt.mem_cache.allocation import alloc_tracking_slots
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.kv.track_slots import (
+    EMPTY_TRACKING,
     StateTrackMetadata,
     resolve_request_track_slots,
 )
@@ -18,6 +19,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     mamba_track_grid,
 )
+from sglang.srt.speculative.verify_progress import max_decode_span
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -63,7 +65,7 @@ def needs_verify_progress(
     )
 
 
-def decode_tracking_needs_sync(batch: ScheduleBatch, *, max_span: int | None) -> bool:
+def decode_tracking_needs_sync(batch: ScheduleBatch) -> bool:
     """Settle before another launch if both steps could write a checkpoint.
 
     The keep slot and one pending write occupy both positions. Two launches
@@ -76,14 +78,17 @@ def decode_tracking_needs_sync(batch: ScheduleBatch, *, max_span: int | None) ->
     ):
         return False
     interval = mamba_track_grid(batch.tree_cache.page_size)
+    max_span = max_decode_span(batch.spec_algorithm)
     return max_span is None or 2 * max_span > interval
 
 
-def prepare_decode_tracking(batch: ScheduleBatch) -> None:
+def prepare_decode_tracking(
+    batch: ScheduleBatch,
+) -> tuple[DecodeTracking | None, StateTrackMetadata]:
     """Bind this decode's device writes and freeze the host evidence for completion."""
     config = get_exec().mamba
     if not config.enable_mamba_decode_tracking:
-        return
+        return None, EMPTY_TRACKING
 
     interval = mamba_track_grid(batch.tree_cache.page_size)
     remainders = batch.seq_lens_cpu % interval
@@ -106,7 +111,7 @@ def prepare_decode_tracking(batch: ScheduleBatch) -> None:
         positions = ()
         indices = torch.empty((0,), dtype=torch.int64, device=batch.device)
 
-    batch.decode_tracking = DecodeTracking(
+    plan = DecodeTracking(
         positions,
         DecodeBoundaries(
             mask=tuple(mask.tolist()),
@@ -114,7 +119,7 @@ def prepare_decode_tracking(batch: ScheduleBatch) -> None:
             lazy=lazy,
         ),
     )
-    batch.state_track_metadata = StateTrackMetadata(
+    return plan, StateTrackMetadata(
         indices=indices,
         mask=mask.pin_memory().to(device=batch.device, non_blocking=True),
     )
@@ -162,15 +167,14 @@ def _reserve_boundary_slots(
     return track_mask_cpu
 
 
-def prepare_mixed_tracking(prefill: ScheduleBatch, running: ScheduleBatch) -> None:
+def prepare_mixed_tracking(
+    prefill: StateTrackMetadata, running: ScheduleBatch
+) -> StateTrackMetadata:
     """Keep the prefill rows' checkpoint destinations and append an untracked tail."""
-    prefill.decode_tracking = None
-    if prefill.state_track_metadata.indices is None:
-        return
+    if prefill.indices is None:
+        return prefill
     _cancel_boundary_slots(running)
-    prefill.state_track_metadata = prefill.state_track_metadata.with_untracked_tail(
-        running.batch_size()
-    )
+    return prefill.with_untracked_tail(running.batch_size())
 
 
 def _cancel_boundary_slots(batch: ScheduleBatch) -> None:
@@ -192,15 +196,24 @@ def _cancel_boundary_slots(batch: ScheduleBatch) -> None:
         )
 
 
-def prepare_verify_tracking(batch: ScheduleBatch, *, max_span: int | None) -> None:
+def verify_tracking_for_launch(batch: ScheduleBatch) -> DecodeTracking | None:
+    """Only resolve the draft bound for a pool that can write checkpoints."""
+    if not get_exec().mamba.enable_mamba_extra_buffer or not _pool_tracks_decode_state(
+        batch
+    ):
+        return None
+    return prepare_verify_tracking(
+        batch, max_span=max_decode_span(batch.spec_algorithm)
+    )
+
+
+def prepare_verify_tracking(
+    batch: ScheduleBatch, *, max_span: int | None
+) -> DecodeTracking:
     """Bind logical positions before forward isolation snapshots the batch."""
-    config = get_exec().mamba
-    if not config.enable_mamba_extra_buffer or not _pool_tracks_decode_state(batch):
-        return
-    if config.enable_mamba_extra_buffer_lazy:
+    if get_exec().mamba.enable_mamba_extra_buffer_lazy:
         interval = mamba_track_grid(batch.tree_cache.page_size)
-        batch.decode_tracking = plan_verify_tracking(batch, interval, max_span)
-        return
+        return plan_verify_tracking(batch, interval, max_span)
 
     positions = []
     for req in batch.reqs:
@@ -208,7 +221,7 @@ def prepare_verify_tracking(batch: ScheduleBatch, *, max_span: int | None) -> No
         if position is None or (batch.has_bidir_reqs and req.bidir_prefix_len >= 0):
             position = -1
         positions.append(position)
-    batch.decode_tracking = DecodeTracking(tuple(positions))
+    return DecodeTracking(tuple(positions))
 
 
 def plan_verify_tracking(

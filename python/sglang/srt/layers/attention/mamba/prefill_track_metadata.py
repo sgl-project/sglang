@@ -47,7 +47,7 @@ def encode_track_seqlen(
 def build_prefill_track_metadata(
     checkpoints: "PrefillCheckpoints",
     reqs: list["Req"],
-    device: torch.device,
+    device: torch.device | str,
     *,
     indices: torch.Tensor,
 ) -> StateTrackMetadata:

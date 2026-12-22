@@ -540,7 +540,7 @@ class TestVerifyTrackIndexReuse(unittest.TestCase):
             patch.object(spec_utils, "_VERIFY_TRACK_INDICES", reuse),
         ):
             if plan is None:
-                prepare_verify_tracking(batch, max_span=4)
+                batch.decode_tracking = prepare_verify_tracking(batch, max_span=4)
             else:
                 batch.decode_tracking = plan
             spec_utils.prepare_mamba_track_for_verify(batch)

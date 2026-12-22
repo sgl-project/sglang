@@ -642,13 +642,15 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
         ):
             for mode in (ForwardMode.IDLE, ForwardMode.EXTEND, ForwardMode.DECODE):
                 batch.forward_mode = mode
-                for tracks in (False, True):
-                    with self.subTest(mode=mode, tracks=tracks):
-                        state.tracks_decode_state = tracks
-                        self.assertEqual(
-                            Scheduler.should_process_last_batch_early(sched, batch),
-                            tracks,
-                        )
+                for sync in (False, True):
+                    sched.require_mlp_sync = sync
+                    for tracks in (False, True):
+                        with self.subTest(mode=mode, tracks=tracks, sync=sync):
+                            state.tracks_decode_state = tracks
+                            self.assertEqual(
+                                Scheduler.should_process_last_batch_early(sched, batch),
+                                tracks,
+                            )
 
     def test_overlap_uses_the_largest_possible_verify(self):
         sched = SimpleNamespace(require_mlp_sync=False, is_mixed_chunk=False)

@@ -1498,6 +1498,11 @@ class SchedulerBatchResultProcessor:
         # states the loop below observes. Beam + spec is rejected at admission.
         reqs_still_in_batch = self._reqs_still_in_batch(batch, still_in_batch_rows)
         num_uncommitted_tokens = 0
+        verify_result = (
+            result
+            if is_spec and needs_verify_progress(self.tree_cache, batch)
+            else None
+        )
         if not is_spec and logits_output is not None:
             self.beam_coordinator.commit_decode(reqs_still_in_batch, batch.forward_iter)
 
@@ -1515,7 +1520,7 @@ class SchedulerBatchResultProcessor:
                 self._handle_finish_state_updated_req(
                     req,
                     batch,
-                    result,
+                    verify_result,
                     i,
                     logits_output,
                     len(output_ids[i]),
@@ -1528,7 +1533,7 @@ class SchedulerBatchResultProcessor:
             if req.beam_group is not None:
                 req.time_stats.set_last_decode_finish_time()
                 self._handle_finish_state_updated_req(
-                    req, batch, result, i, logits_output, release_ops=release_ops
+                    req, batch, verify_result, i, logits_output, release_ops=release_ops
                 )
                 continue
 
@@ -1569,7 +1574,7 @@ class SchedulerBatchResultProcessor:
             self._handle_finish_state_updated_req(
                 req,
                 batch,
-                result,
+                verify_result,
                 i,
                 logits_output,
                 new_accept_len,
@@ -1909,7 +1914,7 @@ class SchedulerBatchResultProcessor:
         self,
         req: Req,
         batch: ScheduleBatch,
-        result: GenerationBatchResult,
+        verify_result: Optional[GenerationBatchResult],
         i: int,
         logits_output: LogitsProcessorOutput,
         num_new_tokens: int = 1,
@@ -1920,20 +1925,24 @@ class SchedulerBatchResultProcessor:
         """Settle a row whose finish state is up to date. ``output_emitted`` is
         set for a row emit_decode_output already streamed: its completion time
         and customized info were taken there."""
-        checkpoint = settle_decode_tracking(
-            self.tree_cache,
-            req,
-            batch,
-            i,
-            verify=(
-                VerifyProgress.from_result(req, result, i)
-                if result.num_correct_drafts_per_req_cpu is not None
-                and needs_verify_progress(self.tree_cache, batch)
-                else None
-            ),
-        )
+        finished = req.finished()
+        # Live rows without tracking have nothing to settle. Finished rows
+        # still need the cache's publication decision.
+        checkpoint = False
+        if finished or batch.decode_tracking is not None or verify_result is not None:
+            checkpoint = settle_decode_tracking(
+                self.tree_cache,
+                req,
+                batch,
+                i,
+                verify=(
+                    VerifyProgress.from_result(req, verify_result, i)
+                    if verify_result is not None
+                    else None
+                ),
+            )
 
-        if req.finished():
+        if finished:
             # isinstance narrowing: create_worker may also return plain
             # TpModelWorker-based drafts, which carry no spec-worker hooks.
             if isinstance(self.draft_worker, BaseSpecWorker):

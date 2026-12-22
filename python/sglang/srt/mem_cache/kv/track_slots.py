@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -44,11 +45,14 @@ class StateTrackMetadata(msgspec.Struct, frozen=True):
 
 
 def upload_track_metadata(
-    values: list[int] | list[bool], *, dtype: torch.dtype, device: torch.device
+    values: list[int] | list[bool], *, dtype: torch.dtype, device: torch.device | str
 ) -> torch.Tensor:
     """Enqueue tracking inputs even on platforms without pinned host memory."""
     host = torch.tensor(values, dtype=dtype, pin_memory=is_pin_memory_available(device))
     return host.to(device, non_blocking=True)
+
+
+EMPTY_TRACKING = StateTrackMetadata()
 
 
 def _gather_mamba_track_indices(
@@ -85,7 +89,7 @@ def resolve_request_track_slots(
     pool,
     req_pool_indices: torch.Tensor,
     reqs: list[Req],
-    track_positions: list[int | None] | tuple[int, ...] | None = None,
+    track_positions: Sequence[int | None] | None = None,
 ) -> RequestTrackSlots:
     """A verify plan can override a position only while its request owns a buffer."""
     if track_positions is None:

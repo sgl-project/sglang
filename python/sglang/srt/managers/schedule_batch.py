@@ -78,8 +78,13 @@ from sglang.srt.mem_cache.decode_tracking import (
     DecodeTracking,
     prepare_decode_tracking,
     prepare_mixed_tracking,
+    verify_tracking_for_launch,
 )
-from sglang.srt.mem_cache.kv.track_slots import StateTrackMetadata, resolve_track_slots
+from sglang.srt.mem_cache.kv.track_slots import (
+    EMPTY_TRACKING,
+    StateTrackMetadata,
+    resolve_track_slots,
+)
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.prefill_checkpoint import prepare_prefill_checkpoints
 from sglang.srt.mem_cache.prefill_match import PendingStateInit, take_pending_state_init
@@ -109,8 +114,6 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 
 logger = logging.getLogger(__name__)
-
-_EMPTY_TRACKING = StateTrackMetadata()
 
 
 def get_batch_return_hidden_states_mode(reqs: List[Req]) -> CaptureHiddenMode:
@@ -512,7 +515,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     out_cache_loc_dsv4: Optional[Any] = None
 
     # The forward inputs and the result's launch evidence have separate lifetimes.
-    state_track_metadata: StateTrackMetadata = _EMPTY_TRACKING
+    state_track_metadata: StateTrackMetadata = EMPTY_TRACKING
     decode_tracking: DecodeTracking | None = None
     pending_state_init: PendingStateInit = PendingStateInit()
 
@@ -1181,7 +1184,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             merged_seq_lens_cpu = None
         out_cache_loc = torch.cat([self.out_cache_loc, running_out_cache_loc])
 
-        prepare_mixed_tracking(self, running_batch)
+        self.decode_tracking = None
+        self.state_track_metadata = prepare_mixed_tracking(
+            self.state_track_metadata, running_batch
+        )
         self._merge_rows(running_batch)
         self.out_cache_loc = out_cache_loc
         if merged_seq_lens_cpu is not None:
@@ -1327,6 +1333,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # Spec decoding owns decode preparation (allocation, seq-lens bookkeeping).
             from sglang.srt.speculative.spec_utils import spec_prepare_for_decode
 
+            self.decode_tracking = verify_tracking_for_launch(self)
             spec_prepare_for_decode(self)
             return
 
@@ -1365,7 +1372,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 self.req_pool_indices_cpu,
             )
 
-        prepare_decode_tracking(self)
+        self.decode_tracking, self.state_track_metadata = prepare_decode_tracking(self)
 
     def filter_batch(
         self,
@@ -1451,7 +1458,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             )
 
     def _clear_tracking(self) -> None:
-        self.state_track_metadata = _EMPTY_TRACKING
+        self.state_track_metadata = EMPTY_TRACKING
         self.decode_tracking = None
 
     def merge_batch(self, other: ScheduleBatch):

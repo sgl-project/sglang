@@ -41,19 +41,17 @@ from sglang.srt.layers.attention.linear.utils import (
 )
 from sglang.srt.layers.cp.base import disable_cp_strategy
 from sglang.srt.mem_cache.decode_tracking import (
-    prepare_verify_tracking,
     resolve_verify_track_indices,
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import STATE_PART
-from sglang.srt.mem_cache.kv.track_slots import StateTrackMetadata
+from sglang.srt.mem_cache.kv.track_slots import EMPTY_TRACKING, StateTrackMetadata
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_spec,
     mamba_track_grid,
 )
-from sglang.srt.speculative.verify_progress import max_decode_span
 from sglang.srt.utils import (
     is_cuda,
     is_npu,
@@ -1032,7 +1030,7 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
         return
     # An idle DP rank can run verify with only padding rows and no plan.
     if not batch.token_to_kv_pool_allocator.state.tracks_decode_state or not batch.reqs:
-        batch.state_track_metadata = StateTrackMetadata()
+        batch.state_track_metadata = EMPTY_TRACKING
         return
     plan = batch.decode_tracking
     assert plan is not None and len(plan.positions) == len(batch.reqs), (
@@ -1403,7 +1401,6 @@ def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
     """eagle/ngram share a stateless free function; dflash keeps stateful
     prep on its draft input -- the dispatcher routes.
     """
-    prepare_verify_tracking(batch, max_span=max_decode_span(batch.spec_algorithm))
     if batch.spec_algorithm.uses_block_verify():
         batch.spec_info.prepare_for_decode(batch)
     elif batch.spec_algorithm.is_uno():

@@ -270,12 +270,16 @@ class TestMambaDecodeTrackingPolicy(unittest.TestCase):
         ):
             # A non-boundary pass should not even inspect the per-row prefix.
             req.bidir_prefix_len = MagicMock()
-            prepare_decode_tracking(batch)
+            batch.decode_tracking, batch.state_track_metadata = prepare_decode_tracking(
+                batch
+            )
             self.assertEqual(batch.decode_tracking.boundaries.mask, (False,))
             batch.seq_lens_cpu.fill_(TRACK_INTERVAL)
             for prefix, expected in ((1, False), (-1, True)):
                 req.bidir_prefix_len = prefix
-                prepare_decode_tracking(batch)
+                batch.decode_tracking, batch.state_track_metadata = (
+                    prepare_decode_tracking(batch)
+                )
                 self.assertEqual(batch.decode_tracking.boundaries.mask, (expected,))
 
     def test_prefill_extra_buffer_remains_enabled_when_decode_tracking_is_disabled(
