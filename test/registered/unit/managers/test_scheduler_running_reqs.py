@@ -496,7 +496,9 @@ class TestPendingPrefillAdmission(CustomTestCase):
         )
         kwargs.update(
             is_generation=generation,
-            model_config=SimpleNamespace(self_opened_think_start_ids=[]),
+            model_config=SimpleNamespace(
+                self_opened_think_start_ids=[], think_end_ids=None
+            ),
             token_to_kv_pool_allocator=s.token_to_kv_pool_allocator,
             tree_cache=s.tree_cache,
             req_to_token_pool=s.req_to_token_pool,
