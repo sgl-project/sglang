@@ -12,6 +12,7 @@ from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
+    _arm64_int8_process_weight_after_loading,
 )
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
@@ -260,6 +261,8 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if _is_cpu_amx_available:
             _amx_process_weight_after_loading(layer, ["w13_weight", "w2_weight"])
+        elif _is_cpu_arm64:
+            _arm64_int8_process_weight_after_loading(layer, ["w13_weight", "w2_weight"])
         else:
             layer.w13_weight = Parameter(layer.w13_weight, requires_grad=False)
             layer.w2_weight = Parameter(layer.w2_weight, requires_grad=False)
@@ -340,8 +343,9 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
                 None,  # w3 bias
                 None,  # alpha
                 None,  # limit
-                True,  # is_vnni
+                use_intel_amx_backend(layer),  # is_vnni
                 self.moe_runner_config.activation,  # activation
+                packed_b=getattr(layer, "use_arm64_packed_int8", False),
             )
             return StandardCombineInput(hidden_states=output)
 

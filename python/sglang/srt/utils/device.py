@@ -71,6 +71,7 @@ __all__ = [
     "is_sm121",
     "is_amx_tile_supported",
     "cpu_has_amx_support",
+    "host_cpu_has_i8mm",
     "use_intel_amx_backend",
     "xpu_has_xmx_support",
     "is_flashinfer_available",
@@ -405,6 +406,21 @@ except:
 
 def cpu_has_amx_support():
     return is_amx_tile_supported and _is_intel_amx_backend_available()
+
+
+@lru_cache(maxsize=1)
+def host_cpu_has_i8mm() -> bool:
+    """Whether the host CPU reports FEAT_I8MM."""
+    if not _IS_HOST_CPU_ARM64:
+        return False
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith(("Features", "flags")):
+                    return "i8mm" in line.split(":", 1)[1].split()
+    except OSError:
+        return False
+    return False
 
 
 def use_intel_amx_backend(layer):
