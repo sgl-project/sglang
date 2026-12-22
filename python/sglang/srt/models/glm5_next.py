@@ -26,6 +26,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import (
     model_forward_stages,
 )
 from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
+from sglang.srt.configs.mamba_utils import mamba2_state_dtype
 from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.distributed.utils import divide
 from sglang.srt.environ import envs
@@ -98,6 +99,7 @@ from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
     prepare_mm_inputs,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -138,6 +140,7 @@ from sglang.srt.models.glm_ocr import (
     GlmOcrVisionPatchEmbed,
     GlmOcrVisionPatchMerger,
 )
+from sglang.srt.models.utils import configure_eagle3_capture
 from sglang.srt.multimodal.mm_utils import (
     run_dp_presharded_mrope_vision_model,
     run_dp_sharded_mrope_vision_model,
@@ -153,6 +156,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     linear_attn_parallel_group,
     linear_attn_tp_size,
+    should_skip_vision_tower,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
@@ -188,7 +192,10 @@ _MHC_FUSED_BOUNDARY_MAX_TOKENS = 16
 # Measured at 8 and 16 KDA heads per rank: on H200 the fused decode kernel wins
 # below this many (token, head) blocks and the unfused packed chain streams the
 # fp32 state faster from here on; on B200 the fused kernel wins up to 256 tokens.
+# Per-device tables in kernels/ops/attention/configs/kda_fused_decode override it
+# per state dtype.
 _KDA_FUSED_DECODE_MAX_BLOCKS_SM90 = 2048
+
 
 # The fused input projection runs qkv_proj, f_a_proj and g_a_proj (with b_proj) as
 # one GEMM, so they switch to FP8 together.
@@ -383,7 +390,7 @@ class _KdaFp8LinearMethod(Fp8LinearMethod):
         return out.view(*x.shape[:-1], weight.shape[1])
 
 
-@torch.compile
+@torch.compile(disable=is_npu())
 def swiglu_clamped(y: torch.Tensor, limit: float):
     gate, up = torch.chunk(y, 2, dim=-1)
     gate = torch.clamp(gate, max=limit)
@@ -898,7 +905,13 @@ class Glm5NextLinearAttention(nn.Module):
             float(self.o_norm.eps),
         )
         self._kda_fused_decode_max_tokens = (
-            _KDA_FUSED_DECODE_MAX_BLOCKS_SM90 // self.local_num_heads
+            kda_fused_decode.max_fused_blocks(
+                # The KDA pool's KimiLinearCacheParams take their dtype from here too.
+                state_dtype=mamba2_state_dtype(None).temporal,
+                device=torch.cuda.current_device(),
+                default=_KDA_FUSED_DECODE_MAX_BLOCKS_SM90,
+            )
+            // self.local_num_heads
             if _device_sm // 10 == 9
             else math.inf
         )
@@ -1673,6 +1686,9 @@ class Glm5NextModel(nn.Module):
 
 
 class Glm5NextForConditionalGeneration(nn.Module):
+    supports_pd_decode_metadata_only_mm_inputs = True
+    vision_weight_prefixes = ("visual.",)
+
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={
             "model.visual": "visual",
@@ -1783,7 +1799,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
         self.visual = None
-        if not self.language_only:
+        if not self.language_only and not should_skip_vision_tower(config):
             self.visual = Glm5NextVisionModel(
                 config.vision_config,
                 quant_config=quant_config,
@@ -1999,13 +2015,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         if not self.pp_group.is_last_rank:
             return
 
-        if layer_ids is None:
-            self.capture_aux_hidden_states = True
-            num_layers = self.config.num_hidden_layers
-            self.model.layers_to_capture = [2, num_layers // 2, num_layers - 3]
-        else:
-            self.capture_aux_hidden_states = True
-            self.model.layers_to_capture = [val + 1 for val in layer_ids]
+        configure_eagle3_capture(self, layer_ids)
 
     def set_dflash_layers_to_capture(self, layer_ids: List[int]):
         if not self.pp_group.is_last_rank:
@@ -2025,6 +2035,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         return pad_mm_tokens(input_ids, mm_inputs)
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        require_vision_tower(self.visual, type(self).__name__)
         pixel_values = torch.cat([item.feature for item in items], dim=0).type(
             self.visual.dtype
         )
@@ -2040,6 +2051,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         return image_embeds
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        require_vision_tower(self.visual, type(self).__name__)
         pixel_values = torch.cat([item.feature for item in items], dim=0).type(
             self.visual.dtype
         )
@@ -2238,7 +2250,9 @@ class Glm5NextForConditionalGeneration(nn.Module):
             is_visual_weight = "visual" in name
             if getattr(self, "encoder_only", False) and not is_visual_weight:
                 continue
-            if getattr(self, "language_only", False) and is_visual_weight:
+            if is_visual_weight and (
+                getattr(self, "language_only", False) or self.visual is None
+            ):
                 continue
 
             if "language_model." in name:
