@@ -176,12 +176,57 @@ def _o_proj_on_row_shard(
     """All-to-all of the TP-local input (rank j sends its heads of rank i's rows
     to rank i), the heads concatenated in rank order, then the full-K GEMM."""
     from sglang.srt.models.kimi_k3 import _k3_bf16_gemm
+    from sglang.srt.models.kimi_k3_amd.moe import _eager_side_stream
 
     group = get_parallel().tp_group
     world = group.world_size
     rows = -(-num_tokens // world)
     if x.shape[0] < rows * world:
         x = torch.nn.functional.pad(x, (0, 0, 0, rows * world - x.shape[0]))
+    side_stream = _eager_side_stream()
+    r0 = ((rows // 2) // 64) * 64
+    if (
+        side_stream is not None
+        and rows >= 512
+        and 64 <= r0 < rows
+        and get_bool_env_var("SGLANG_ROCM_K3_OVERLAP_ROW_OPROJ_A2A", "true")
+    ):
+        main = torch.cuda.current_stream(x.device)
+        k_tp = x.shape[1]
+        x_3d = x.view(world, rows, k_tp)
+        out = x.new_empty((rows, full_weight.shape[0]))
+        x0 = x_3d[:, :r0, :].contiguous()
+        ex0 = torch.empty_like(x0)
+        ex1 = x.new_empty((world, rows - r0, k_tp))
+        ev_x0 = torch.cuda.Event()
+        ev_x0.record(main)
+        with torch.cuda.stream(side_stream):
+            side_stream.wait_event(ev_x0)
+            torch.distributed.all_to_all_single(
+                ex0.view(-1, k_tp), x0.view(-1, k_tp), group=group.device_group
+            )
+            ev_ex0 = torch.cuda.Event()
+            ev_ex0.record(side_stream)
+        # Prepare chunk 1 on main while side_stream runs chunk 0's all-to-all.
+        x1 = x_3d[:, r0:, :].contiguous()
+        ev_x1 = torch.cuda.Event()
+        ev_x1.record(main)
+        with torch.cuda.stream(side_stream):
+            side_stream.wait_event(ev_x1)
+            torch.distributed.all_to_all_single(
+                ex1.view(-1, k_tp), x1.view(-1, k_tp), group=group.device_group
+            )
+            ev_ex1 = torch.cuda.Event()
+            ev_ex1.record(side_stream)
+        # Run chunk 0's GEMM on main while side_stream runs chunk 1's all-to-all.
+        main.wait_event(ev_ex0)
+        heads0 = ex0.transpose(0, 1).reshape(r0, -1)
+        _k3_bf16_gemm(heads0, full_weight, out=out[:r0])
+        main.wait_event(ev_ex1)
+        heads1 = ex1.transpose(0, 1).reshape(rows - r0, -1)
+        _k3_bf16_gemm(heads1, full_weight, out=out[r0:])
+        del x0, x1, ex0, ex1, heads0, heads1
+        return out
     exchanged = torch.empty_like(x)
     torch.distributed.all_to_all_single(
         exchanged, x.contiguous(), group=group.device_group

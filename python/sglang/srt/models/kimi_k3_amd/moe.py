@@ -695,8 +695,12 @@ class KimiK3MoEHip:
 
         shared_act: Optional[torch.Tensor] = None
         if replicated_shared:
+            # On MI355X (2004857), bf16 output beats fp32 on large replicated
+            # shared gate_up (rows>1024, i.e. 16K/24K prefill: -2.06/-4.90ms/91L,
+            # cos=0.999995), while fp32 edges smaller rows<=1024.
+            gu_out_dtype = None if rows > 1024 else torch.float32
             shared_gate_up = _k3_bf16_gemm(
-                normed, self._prefill_shared_gu_w, out_dtype=torch.float32
+                normed, self._prefill_shared_gu_w, out_dtype=gu_out_dtype
             )
             shared_act = moe.shared_experts.act_fn(shared_gate_up)
 
@@ -805,8 +809,10 @@ class KimiK3MoEHip:
         shared_act: Optional[torch.Tensor] = None
         if replicated_shared:
             # Hide the packed all-gather under the replicated shared gate_up + SiTU.
+            # bf16 output beats fp32 for rows>1024 (-2.06/-4.90ms/91L at 16K/24K, cos=0.999995).
+            gu_out_dtype = None if rows > 1024 else torch.float32
             shared_gate_up = _k3_bf16_gemm(
-                normed, self._prefill_shared_gu_w, out_dtype=torch.float32
+                normed, self._prefill_shared_gu_w, out_dtype=gu_out_dtype
             )
             shared_act = moe.shared_experts.act_fn(shared_gate_up)
 
