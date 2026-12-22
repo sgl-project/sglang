@@ -10,6 +10,7 @@ Attention query tiling changes temporary storage, never the visible key set.
 
 from __future__ import annotations
 
+import os
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from numbers import Integral
@@ -18,6 +19,7 @@ from typing import Callable, Sequence
 import torch
 import torch.nn.functional as F
 
+from .modeling_yue2 import _apply_rotary
 from .protocol import CODEC_OFFSET, CODEC_SIZE, CONTEXT, MUSIC_END, chunk_ranges
 
 
@@ -127,7 +129,51 @@ class CachedNAR:
         self.cos, self.sin = model.model.rotary_emb(positions)
         local = torch.arange(self.nar_length, device=self.device).clamp(max=model.config.max_latent_frames - 1)
         self.pos_emb = model.latent_pos_embed(local)[None]
-        self.cache = []
+
+        # NOTE (yiakwy) : fuse QKV GEMM and gate/up GEMM
+        # The fused cache is shared by every chunk and by the serving fast path (nar_fast).
+        self.fused = None
+        need_fused = (
+            os.environ.get("SGLANG_YUE2_FUSED_NAR", "0") == "1"
+            or os.environ.get("SGLANG_YUE2_GATED_MLP", "0") == "1"
+        )
+
+        if need_fused:
+            try:
+                from .nar_fast import model_fused_nar_weights
+
+                self.fused = model_fused_nar_weights(model)
+            except Exception:
+                self.fused = None
+
+        self.fused_qkv = (
+            self.fused is not None
+            and os.environ.get("SGLANG_YUE2_FUSED_NAR", "0") == "1"
+        )
+
+        self.fused_mlp = self.fused_qkv
+
+        self.gated_mlp = False
+        if self.fused is not None and os.environ.get("SGLANG_YUE2_GATED_MLP", "0") == "1":
+            try:
+                from .triton_gated_mlp import available as gated_mlp_available
+
+                self.gated_mlp = gated_mlp_available()
+            except Exception:
+                self.gated_mlp = False
+        
+        self.triton_norm_rope = False
+        if self.fused_qkv and os.environ.get("SGLANG_YUE2_TRITON_NORM_ROPE", "1") == "1":
+            try:
+                from .triton_norm_rope import available as triton_norm_rope_available
+
+                self.triton_norm_rope = triton_norm_rope_available()
+            except Exception:
+                self.triton_norm_rope = False
+        
+        # Persistent [visible AR | NAR] K/V buffers.
+        self.keys = []
+        self.values = []
         self._prefill()
 
     def _attention(self, q, k, v, causal=False):
@@ -140,14 +186,19 @@ class CachedNAR:
         positions = torch.arange(self.ar_length, device=self.device)[None]
         cos, sin = backbone.rotary_emb(positions)
         x = backbone.embed_tokens(ids)
+        total = self.visible_length + self.nar_length
         for layer in backbone.layers:
             q, k, v = layer.self_attn.project_qkv(layer.input_layernorm(x), cos, sin)
-            # Clone only for restricted visibility; a slice would retain the
-            # storage of invisible codec tokens for every layer.
-            cached = (k[0, :self.visible_length], v[0, :self.visible_length])
-            if self.visible_length != self.ar_length:
-                cached = tuple(t.clone() for t in cached)
-            self.cache.append(cached)
+            shape = (total, *k.shape[2:])
+            
+            # NOTE (yiakwy) : avoid COPY BY selector [:]
+            kb = torch.empty(shape, device=self.device, dtype=k.dtype)
+            vb = torch.empty(shape, device=self.device, dtype=v.dtype)
+            kb[:self.visible_length].copy_(k[0, :self.visible_length])
+            vb[:self.visible_length].copy_(v[0, :self.visible_length])
+            
+            self.keys.append(kb)
+            self.values.append(vb)
             h = self._attention(q[0], k[0], v[0], causal=True)
             x = x + layer.self_attn.o_proj(h.flatten(1)[None])
             x = x + layer.mlp(layer.post_attention_layernorm(x))
@@ -162,12 +213,74 @@ class CachedNAR:
         x = model.vae2llm(x_nar[None])
         x = x + model.time_embedder(shifted.expand(self.nar_length))[None]
         x = x + self.pos_emb
-        for layer, (ar_k, ar_v) in zip(model.model.layers, self.cache):
-            q, k, v = layer.nar_self_attn.project_qkv(layer.nar_input_layernorm(x), self.cos, self.sin)
-            k, v = torch.cat((ar_k, k[0])), torch.cat((ar_v, v[0]))
-            h = self._attention(q[0], k, v)
-            x = x + layer.nar_self_attn.o_proj(h.flatten(1)[None])
-            x = x + layer.nar_mlp(layer.nar_pre_mlp_layernorm(x))
+        
+        config = model.config
+        hidden = config.hidden_size
+        heads, kv_heads, head_dim = (
+            config.num_attention_heads, config.num_key_value_heads, config.head_dim
+        )
+        
+        q_width, kv_width = heads * head_dim, kv_heads * head_dim
+        rc, rs = self.cos.unsqueeze(2), self.sin.unsqueeze(2)
+        
+        for index, layer in enumerate(model.model.layers):
+            attn = layer.nar_self_attn
+            ln_nar = layer.nar_input_layernorm(x)
+            gate_up_w = None
+            
+            if self.fused is not None:
+                gate_up_w = self.fused[index][1]
+            
+            if self.fused_qkv:
+                qkv_w, _ = self.fused[index]
+                qkv = F.linear(ln_nar.view(-1, hidden), qkv_w).view(1, self.nar_length, -1)
+                
+                if self.triton_norm_rope:
+                    from .triton_norm_rope import fused_qk_norm_rope_
+
+                    fused_qk_norm_rope_(
+                        qkv[0], attn.q_norm.weight, attn.k_norm.weight,
+                        self.cos[0], self.sin[0], heads, kv_heads, head_dim,
+                        config.rms_norm_eps,
+                    )
+                    
+                    q, k, v = torch.split(qkv, (q_width, kv_width, kv_width), dim=-1)
+                    q = q.view(1, self.nar_length, heads, head_dim)
+                    k = k.view(1, self.nar_length, kv_heads, head_dim)
+                    v = v.view(1, self.nar_length, kv_heads, head_dim)
+                else:
+                    q, k, v = torch.split(qkv, (q_width, kv_width, kv_width), dim=-1)
+                    q = _apply_rotary(attn.q_norm(q.view(1, self.nar_length, heads, head_dim)),
+                                      rc, rs)
+                    k = _apply_rotary(attn.k_norm(k.view(1, self.nar_length, kv_heads, head_dim)),
+                                      rc, rs)
+                    v = v.view(1, self.nar_length, kv_heads, head_dim)
+            else:
+                q, k, v = attn.project_qkv(ln_nar, self.cos, self.sin)
+            
+            start = self.visible_length
+            end = start + self.nar_length
+            
+            kb, vb = self.keys[index], self.values[index]
+            kb[start:end].copy_(k[0])
+            vb[start:end].copy_(v[0])
+            
+            h = self._attention(q[0], kb[:end], vb[:end])
+            x = x + attn.o_proj(h.flatten(1)[None])
+            ln_mlp = layer.nar_pre_mlp_layernorm(x)
+            if self.gated_mlp:
+                from .triton_gated_mlp import gated_silu_mul
+
+                gated = gated_silu_mul(ln_mlp.view(-1, hidden), gate_up_w)
+                mlp = layer.nar_mlp.down_proj(gated)
+            elif self.fused_mlp:
+                gate_up = F.linear(ln_mlp.view(-1, hidden), gate_up_w)
+                gate, up = gate_up.chunk(2, dim=-1)
+                mlp = layer.nar_mlp.down_proj(F.silu(gate) * up)
+            else:
+                mlp = layer.nar_mlp(ln_mlp)
+            
+            x = x + mlp
         return model.llm2vae(model.model.norm(x))[0, 1:-1]
 
     @torch.inference_mode()
@@ -202,7 +315,8 @@ class CachedNAR:
         return result
 
     def close(self):
-        self.cache.clear()
+        self.keys.clear()
+        self.values.clear()
         self.cos = self.sin = self.pos_emb = None
 
 

@@ -1,0 +1,4 @@
+source: ROCm/rocm-systems rocm-7.2.4
+commit: 97f5574fe2fdc7bef44fb01545347912ee9f1779
+patch:  hsa-async-events-poll-backoff.patch
+built:  2026-12-03T07:28:55+08:00

@@ -1,0 +1,54 @@
+From 2ac2b0f52c15664f32048f0f683f5057c5bbfc14 Mon Sep 17 00:00:00 2001
+From: Sean Whalen <44679+seanthegeek@users.noreply.github.com>
+Date: Fri, 12 Jun 2026 19:24:47 -0400
+Subject: [PATCH] hsa-runtime: nap in AsyncEventsLoop's no-interrupt polling mode
+
+On platforms whose thunk exposes no interrupt-backed signal events, the
+HSA runtime falls back to polling: PrepareInterrupt() returns false, the
+async-events loop sets polling=true, and the inner loop re-scans signal
+values in userspace.  In that mode the loop had no sleep, so each
+AsyncEventsLoop thread monopolized a CPU core for the whole lifetime of
+its async-events context.
+
+WSL2/librocdxg is the visible case: /dev/dxg implements no KFD events, so
+every signal forces polling.  Any process that merely touched the GPU
+then burns ~2 host cores while completely idle.
+
+Nap between scans with an escalating backoff (20us doubling to a 2ms cap)
+that resets to the floor whenever an event is processed.  Interrupt-backed
+platforms are unaffected; they take the WaitForInterrupt() path.
+
+Upstream: https://github.com/ROCm/rocm-systems/pull/7898
+Issue:    https://github.com/ROCm/librocdxg/issues/60
+
+diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/runtime.cpp b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/runtime.cpp
+index 41b6f75..b034090 100644
+--- a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/runtime.cpp
++++ b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/runtime.cpp
+@@ -1842,6 +1842,13 @@ void Runtime::AsyncEventsLoop(void* _eventsInfo) {
+       bool finish = false;
+       bool polling = false;
+       bool init_age = true;
++      // WSL2/dxg exposes no interrupt-backed signal events, so this loop's
++      // fallback polls the signal values.  Nap between scans with an
++      // escalating backoff instead of burning a CPU core per async-events
++      // thread while the server is idle.  Resets on every processed event.
++      constexpr int kPollNapFloorUs = 20;
++      constexpr int kPollNapCeilingUs = 2000;
++      int poll_nap_us = kPollNapFloorUs;
+ 
+       // Mark all signals with a waiting tag
+       // @note: Waiting tag must be marked before the signal state check on CPU to
+@@ -1894,6 +1901,12 @@ void Runtime::AsyncEventsLoop(void* _eventsInfo) {
+         if (interrupt_wait) {
+           WaitForInterrupt();
+           init_age = false;
++        } else if (polling && !finish) {
++          // No interrupt-backed event: throttle the memory-polling fallback.
++          // 20us doubling to 2ms keeps idle cost near zero while preserving
++          // low observation latency for waits that complete promptly.
++          os::uSleep(poll_nap_us);
++          poll_nap_us = std::min(poll_nap_us * 2, kPollNapCeilingUs);
+         }
+       }
+     }
