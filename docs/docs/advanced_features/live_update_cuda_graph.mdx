@@ -365,6 +365,12 @@ coverage and unchanged launch settings. Triton MoE warmup compiles recorded
 specializations without running the candidate; it never replaces the
 per-sample eager and replay checks.
 
+To exercise small-batch dispatch, tile changes, autotuning and expert
+selection on one GPU, run `python test/manual/live_update/bench_moe_dispatch.py`
+and repeat with `--controls`. These tests explicitly record the operator.
+They compare launches and outputs with recapture and a fresh process, not
+automatic service decisions. `apply_ms` excludes warmup and verification.
+
 ## Verify a complete graph
 
 For a deterministic single-rank test, supply a `ReplayCheck` for **each affected
