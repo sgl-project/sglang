@@ -433,9 +433,16 @@ class StreamingSession:
         req.swa_branching_seqlen = None
         # A PD receiver binds fresh transfer destinations before it gets a
         # batch. Only the sender can resume a private prefill checkpoint.
-        if (
+        receiver = (
             get_context().is_config_namespace_published("disagg")
             and get_disagg().disaggregation_mode == "decode"
+        )
+        # No later key can restore a missing state. Keeping this row would
+        # pin its tree prefix against the very replay that needs those pages.
+        if receiver or (
+            req.eviction_request is None
+            and slot.kv.holds_mamba
+            and self.resume_point(slot, req, slot.kv.kv_committed_len) is None
         ):
             self.release_session(req.session.session_id)
         else:

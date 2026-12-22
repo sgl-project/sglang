@@ -192,7 +192,7 @@ def _finished_turn(tree_cache, req):
     tree_cache.maybe_hand_to_session(req)
     req.finished_reason = FINISH_LENGTH(length=0)
     assert tree_cache.session.try_cache_finished_req(req)
-    return tree_cache.session.slots[req.session.session_id]
+    return tree_cache.session.slots.get(req.session.session_id)
 
 
 @pytest.mark.parametrize("outcome", ["retry", "abort", "cancel", "pause"])
@@ -705,6 +705,10 @@ def test_replay_ring_needs_a_complete_working_state(decode_steps):
     cache.session.slots.clear()
     previous = _FakeReq("session-a", 0, 5, 5)
     previous.decode_batch_idx = decode_steps
+    previous.kv.protect_prefix(4)
+    previous.lock = lock = object()
+    unlocked = []
+    cache.unlock = unlocked.append
     previous.kv.mamba_pool_idx = torch.tensor(1)
     state = cache.token_to_kv_pool_allocator.state
     state.pool = SimpleNamespace(
@@ -715,8 +719,14 @@ def test_replay_ring_needs_a_complete_working_state(decode_steps):
     publish(ServerArgs(model_path="dummy"), role="scheduler")
     try:
         parked = _finished_turn(cache, previous)
-        point = cache.session.resume_point(parked, turn, 5)
-        assert point == (None if decode_steps else ResumePoint(5))
+        if decode_steps:
+            assert parked is None
+            assert unlocked == [lock]
+            assert cache.req_to_token_pool.free_slots == [0]
+            assert cache.token_to_kv_pool_allocator.freed[0].tolist() == [4]
+        else:
+            assert cache.session.resume_point(parked, turn, 5) == ResumePoint(5)
+            assert not unlocked
     finally:
         reset_context()
 
