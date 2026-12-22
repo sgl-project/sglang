@@ -187,6 +187,7 @@ class TestTokenizerManagerEventLoop(CustomTestCase):
 
         for is_fast in (False, True):
             with self.subTest(is_fast=is_fast):
+                calls.clear()
 
                 class CustomTokenizer:
                     def __call__(self, texts, **kwargs):
@@ -202,10 +203,21 @@ class TestTokenizerManagerEventLoop(CustomTestCase):
                 if hasattr(manager, "init_tokenizer_executor"):
                     manager.init_tokenizer_executor()
                     self.addCleanup(manager._tokenizer_executor.shutdown, wait=True)
+                # Short strings always run inline. Exercise both encode() and
+                # the cross-encoder call on inputs eligible for offloading.
                 self.assertEqual(
-                    asyncio.run(manager._tokenize_texts("hello")), ([1], None, None)
+                    asyncio.run(manager._tokenize_texts("hello".ljust(257))),
+                    ([1], None, None),
                 )
-        self.assertEqual(calls, [loop_thread, loop_thread])
+                self.assertEqual(
+                    asyncio.run(
+                        manager._tokenize_texts(
+                            [["query", "document"]], is_cross_encoder=True
+                        )
+                    ),
+                    ([1], None, None),
+                )
+                self.assertEqual(calls, [loop_thread, loop_thread])
 
     @unittest.skipUnless(
         hasattr(TokenizerManager, "init_tokenizer_executor"),
