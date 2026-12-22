@@ -125,11 +125,6 @@ export const config = (() => {
       return '# MI30x GPUs Speculative Decoding: Work In Progress';
     }
 
-    // MI300X/MI325X MXFP4: Work In Progress (only MI355X with gfx950 supports MXFP4)
-    if ((hardware === 'mi300x' || hardware === 'mi325x') && quantization === 'mxfp4') {
-      return '# MI300X/MI325X GPUs with MXFP4 quantization: Work In Progress';
-    }
-
     // AMD MI30x requires SGLANG_USE_AITER=0 due to YaRN RoPE precision issues
     if (hardware === 'mi300x' || hardware === 'mi325x' || hardware === 'mi355x') {
       cmd += 'SGLANG_USE_AITER=0 ';

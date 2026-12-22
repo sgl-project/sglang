@@ -12,7 +12,13 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.aiter import use_aiter
-from sglang.srt.utils.device import get_device_sm, is_cpu, is_mps, is_sail
+from sglang.srt.utils.device import (
+    get_device_sm,
+    is_cpu,
+    is_gfx942_supported,
+    is_mps,
+    is_sail,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +92,7 @@ def _gpt_oss_overrides(server_args: Any, hf_config: Any) -> dict:
             logger.warning(
                 "Detected SAIL and GPT-OSS MXFP4 format, enabling DeepGEMM MoE kernel."
             )
-        elif use_aiter() and is_mxfp4_quant_format:
+        elif use_aiter() and is_mxfp4_quant_format and not is_gfx942_supported():
             overrides["moe_runner_backend"] = "auto"
             logger.warning(
                 "Detected ROCm and MXFP4 quantization format for GPT-OSS model, enabling aiter MXFP4 MOE kernel."
