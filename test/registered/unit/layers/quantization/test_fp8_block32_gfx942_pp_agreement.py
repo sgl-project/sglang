@@ -4,7 +4,7 @@ Only PP stages that instantiate a group32 FP8 linear set the rejection locally.
 Rank 0 builds one through the production weight-loading path and rank 1 holds a
 plain Linear; after the startup collective both must reject. Without it, rank 1
 would accept an update that rank 0 rejects and the stages would serve different
-weights. The mocked cases are in test_fp8_block32_bf16_gfx942.py.
+weights.
 """
 
 import unittest

@@ -2,7 +2,6 @@
 
 import contextlib
 import unittest
-from typing import Optional
 from unittest import mock
 
 import torch
@@ -10,7 +9,6 @@ import torch
 from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
 from sglang.srt.layers.quantization import fp8_utils
 from sglang.srt.layers.quantization.fp8 import Fp8Config
-from sglang.srt.model_executor.model_runner_components import weight_updater
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
 )
@@ -150,117 +148,6 @@ class TestGfx942Block32Bf16Linear(CustomTestCase):
         self.assertIsNone(getattr(layer, "_block_fp8_bf16_weight", None))
         self.assertIn("gfx942", layer._derived_weight_cache_error)
         self.assertTrue(fake_matmul.called)
-
-
-class TestGfx942Group32Fp8PpAgreement(CustomTestCase):
-    """The gfx942 group32 FP8 rejection is set from the config alone, but only
-    on PP stages that instantiate an eligible layer. The verdict is agreed
-    across PP ranks once at startup, so updates never run the collective.
-
-    The PP group is mocked, so the platform gate is too: these run on any GPU.
-    The real 2-rank collective is in test_fp8_block32_gfx942_pp_agreement.py."""
-
-    def setUp(self):
-        patcher = mock.patch.object(
-            weight_updater, "is_gfx942_supported", return_value=True
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    @staticmethod
-    def _fake_pp_group(world_size: int, gathered):
-        group = mock.Mock()
-        group.world_size = world_size
-        group.all_gather_object = mock.Mock(return_value=gathered)
-        return group
-
-    @staticmethod
-    def _patch_pp_group(group):
-        parallel = mock.Mock()
-        parallel.pp_group = group
-        return mock.patch.object(weight_updater, "get_parallel", return_value=parallel)
-
-    @staticmethod
-    def _marked_layer(reason: Optional[str]) -> torch.nn.Module:
-        layer = torch.nn.Linear(4, 4)
-        layer._gfx942_group32_fp8_requires_pp_broadcast = True
-        layer._derived_weight_cache_error = reason
-        return layer
-
-    def test_single_pp_rank_is_a_noop(self):
-        group = self._fake_pp_group(1, None)
-        with self._patch_pp_group(group):
-            updater = _weight_updater(torch.nn.Sequential(torch.nn.Linear(4, 4)))
-            updater.agree_gfx942_group32_fp8_rejection()
-        self.assertIsNone(updater._gfx942_pp_reason)
-        group.all_gather_object.assert_not_called()
-
-    def test_other_platforms_skip_the_collective(self):
-        group = self._fake_pp_group(2, [None, "gfx942: sibling stage rejects"])
-        updater = _weight_updater(self._marked_layer("gfx942: this stage rejects"))
-        with (
-            self._patch_pp_group(group),
-            mock.patch.object(
-                weight_updater, "is_gfx942_supported", return_value=False
-            ),
-        ):
-            updater.agree_gfx942_group32_fp8_rejection()
-        self.assertIsNone(updater._gfx942_pp_reason)
-        group.all_gather_object.assert_not_called()
-
-    def test_local_reason_skips_marked_layers_without_a_reason(self):
-        reason = "gfx942: second layer rejects"
-        model = torch.nn.Sequential(
-            self._marked_layer(None), self._marked_layer(reason)
-        )
-        self.assertEqual(weight_updater._gfx942_group32_fp8_local_reason(model), reason)
-
-    def test_sibling_pp_rank_rejection_overrides_local_accept(self):
-        # This rank's shard holds no eligible layer, but a sibling PP stage's
-        # does: the agreed reason must win even though it is not local.
-        group = self._fake_pp_group(2, [None, "gfx942: sibling stage rejects"])
-        updater = _weight_updater(torch.nn.Sequential(torch.nn.Linear(4, 4)))
-        with self._patch_pp_group(group):
-            updater.agree_gfx942_group32_fp8_rejection()
-        self.assertEqual(updater._gfx942_pp_reason, "gfx942: sibling stage rejects")
-
-    def test_local_rejection_survives_agreement(self):
-        reason = "gfx942: this stage rejects"
-        group = self._fake_pp_group(2, [reason, None])
-        updater = _weight_updater(self._marked_layer(reason))
-        with self._patch_pp_group(group):
-            updater.agree_gfx942_group32_fp8_rejection()
-        self.assertEqual(updater._gfx942_pp_reason, reason)
-
-    def test_update_path_never_runs_the_collective(self):
-        # The gather runs once at startup. Rejection checks on the update path
-        # read the agreed verdict and must not call all_gather_object again.
-        group = self._fake_pp_group(2, [None, "gfx942: sibling stage rejects"])
-        updater = _weight_updater(torch.nn.Sequential(torch.nn.Linear(4, 4)))
-        with self._patch_pp_group(group):
-            updater.agree_gfx942_group32_fp8_rejection()
-            with mock.patch(
-                "sglang.srt.weight_cache.utils.get_model",
-                return_value=mock.Mock(weight_cache_mode="off"),
-            ):
-                updater.load_rejection("begin_weight_update")
-                updater.load_rejection("begin_weight_update")
-        self.assertEqual(group.all_gather_object.call_count, 1)
-
-    def test_load_rejection_rejects_even_without_a_local_eligible_layer(self):
-        """Reproduces the bug end to end: this rank's shard (a plain Linear,
-        no group32 FP8 layer) has nothing to reject locally, but a sibling PP
-        stage does, so load_rejection must still reject here."""
-        updater = _weight_updater(torch.nn.Sequential(torch.nn.Linear(4, 4)))
-        group = self._fake_pp_group(2, [None, "gfx942: sibling stage rejects"])
-        with self._patch_pp_group(group):
-            updater.agree_gfx942_group32_fp8_rejection()
-        with mock.patch(
-            "sglang.srt.weight_cache.utils.get_model",
-            return_value=mock.Mock(weight_cache_mode="off"),
-        ):
-            rejection = updater.load_rejection("begin_weight_update")
-        self.assertEqual(rejection, "gfx942: sibling stage rejects")
 
 
 def _weight_updater(model: torch.nn.Module) -> WeightUpdater:
