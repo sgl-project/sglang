@@ -14,11 +14,10 @@ from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import (
 )
 from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported
 
-# gfx942 microbench (MI325X, MiniMax-M3 128-col/64-rotary head): the per-head cache
-# kernel is faster below ~2560 tokens; the tiled kernel's flat cost only wins on large
-# prefill chunks above it (1.01x at 2560, 1.2x at 3072, 1.6x at 4096, 3.1x at 8192), so
-# decode- and small-prefill-sized batches keep the per-head kernel.
-_GFX942_TILED_MIN_TOKENS = 2560
+# GPU time on MI325X (graph replay, TP1/2/4 head counts, bf16 and fp8 caches): the
+# per-head kernel is faster on small batches, the tiled one from 128 tokens on. Timing
+# eager calls instead hides this, as the launch costs more than either kernel there.
+_GFX942_TILED_MIN_TOKENS = 128
 
 
 @triton.jit
