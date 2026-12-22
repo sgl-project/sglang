@@ -35,6 +35,7 @@ from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     _check_clamped_relu2_backend,
     route_logit_space,
 )
+from sglang.srt.runtime_context import override_platform  # noqa: E402
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
@@ -206,7 +207,7 @@ class TestSdsaIndexKeySidecar(CustomTestCase):
 
 
 class TestSdsaAttnBackendInit(CustomTestCase):
-    def _init(self, runner):
+    def _init(self, runner, *, sm90=False):
         def base_init(backend, model_runner):
             backend.data_type = model_runner.kv_cache_dtype
 
@@ -216,8 +217,9 @@ class TestSdsaAttnBackendInit(CustomTestCase):
                 f"{_MODULE}.get_parallel",
                 return_value=SimpleNamespace(attn_tp_size=1),
             ),
+            override_platform(is_sm90=sm90),
         ):
-            sdsa_backend.SdsaAttnBackend(runner)
+            return sdsa_backend.SdsaAttnBackend(runner)
 
     def test_kv_cache_dtypes(self):
         self._init(_runner(kv_dtype=torch.float8_e4m3fn))
@@ -225,6 +227,13 @@ class TestSdsaAttnBackendInit(CustomTestCase):
         for kv_dtype in (torch.float8_e5m2, torch.uint8):
             with self.assertRaises(NotImplementedError):
                 self._init(_runner(kv_dtype=kv_dtype))
+
+    def test_hopper_attends_on_fa4_over_a_bf16_cache(self):
+        self.assertTrue(self._init(_runner(), sm90=True).fa4_core)
+        self.assertFalse(self._init(_runner()).fa4_core)
+        # FA4 on SM90 dequantizes FP8 K/V only for non-paged caches.
+        with self.assertRaises(NotImplementedError):
+            self._init(_runner(kv_dtype=torch.float8_e4m3fn), sm90=True)
 
     def test_more_than_one_kv_head_per_rank_is_rejected(self):
         # Top-k slots index one-token pages of a single KV head.
