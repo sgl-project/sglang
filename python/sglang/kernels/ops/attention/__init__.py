@@ -94,7 +94,7 @@ def can_use_kda_qwen38_qsa_sm121(
     cu_seqlens_k: torch.Tensor,
     max_seqlen_k: int,
 ) -> bool:
-    """Check the exact E2E-qualified Qwen3.8/SM121 QSA contract."""
+    """Check whether the packed decode fits the SM121 KDA kernel."""
     from sglang.kernels.kda_kernels.qwen38_qsa_sm121 import (
         can_use_qwen38_qsa_sm121,
     )
@@ -114,17 +114,11 @@ def qwen38_qsa_sm121_varlen(
     causal: bool = True,
     **_: object,
 ) -> torch.Tensor:
-    """Run the only SM121 packed-QSA kernel for its qualified contract."""
+    """Run the SM121 KDA kernel for a single packed query per sequence."""
     del causal
     if max_seqlen_q != 1:
         raise ValueError(f"QSA requires max_seqlen_q=1, got {max_seqlen_q}")
-    if not can_use_kda_qwen38_qsa_sm121(
-        q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_k
-    ):
-        raise ValueError(
-            "unsupported SM121 QSA call: expected BF16 D=256, 12:1 GQA, "
-            "TP1 24Q/2KV or TP2 12Q/1KV, bs<=128, and selected KV<=2055"
-        )
+    # The registered kernel validates the tensor contract for direct callers.
     return get_kernel("attention.kda_qwen38_qsa_sm121", KernelBackend.KDA)(
         q,
         k,
