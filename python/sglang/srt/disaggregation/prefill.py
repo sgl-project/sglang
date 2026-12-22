@@ -1144,16 +1144,21 @@ class SchedulerDisaggregationPrefillMixin:
             self.last_batch = batch
             self.invariant_checker.run(CheckPhase.BUSY, batch)
 
-    def _supports_result_wait_polling(self: Scheduler) -> bool:
+    def _supports_result_wait_polling(
+        self: Scheduler, *, allow_dflash: bool = False
+    ) -> bool:
         """Whether the overlap loop can wait for a result without blocking.
 
         The wait runs only collectives within one attention-DP shard, so shards may
         leave it on different passes; attention CP peers sit outside the shard.
         """
         parallel = get_parallel()
+        spec_ok = self.spec_algorithm.is_none() or (
+            allow_dflash and self.spec_algorithm.is_dflash_family()
+        )
         return (
             parallel.attn_cp_size == 1
-            and self.spec_algorithm.is_none()
+            and spec_ok
             and self.is_generation
             and self.dllm_config is None
         )
@@ -1176,11 +1181,11 @@ class SchedulerDisaggregationPrefillMixin:
         """Check support once on entry to the prefill overlap loop."""
         if not envs.SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING.get():
             return False
-        enabled = self._supports_result_wait_polling()
+        enabled = self._supports_result_wait_polling(allow_dflash=True)
         if not enabled:
             logger.warning(
                 "Polling KV transfers while a forward result is pending requires "
-                "attention CP=1 and non-speculative autoregressive generation; "
+                "attention CP=1 and non-speculative (or dflash-family) autoregressive generation; "
                 "finished transfers retire between forwards."
             )
         return enabled
@@ -1189,11 +1194,11 @@ class SchedulerDisaggregationPrefillMixin:
         """Check support once on entry to the prefill overlap loop."""
         if not envs.SGLANG_DISAGG_PREFILL_POLL_HICACHE_WHILE_WAITING.get():
             return False
-        enabled = self._supports_result_wait_polling()
+        enabled = self._supports_result_wait_polling(allow_dflash=True)
         if not enabled:
             logger.warning(
                 "Polling HiCache while a forward result is pending requires "
-                "attention CP=1 and non-speculative autoregressive generation; "
+                "attention CP=1 and non-speculative (or dflash-family) autoregressive generation; "
                 "HiCache events drain between forwards."
             )
         return enabled
@@ -1206,10 +1211,14 @@ class SchedulerDisaggregationPrefillMixin:
         return ev is None or envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get()
 
     def _yield_gil_if_needed(self: Scheduler) -> None:
-        if self.dp_tp_group.world_size == 1:
-            # No collective parks this thread at shard size 1. A bounded sleep lets
-            # bootstrap, transfer and cache workers reacquire the GIL.
-            time.sleep(PREFILL_INPUT_POLL_INTERVAL_S)
+        # Yield briefly between wait polls so bootstrap, RDMA transfer, and
+        # Mooncake HiCache threads win the GIL and TP>1 does not spin tight
+        # gloo all_reduces across a multi-hundred-millisecond prefill forward.
+        time.sleep(
+            PREFILL_INPUT_POLL_INTERVAL_S
+            if self.dp_tp_group.world_size == 1
+            else 0.0005
+        )
 
     @torch.no_grad()
     def event_loop_overlap_disagg_prefill(self: Scheduler) -> None:
