@@ -12,7 +12,12 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from sglang.srt.utils import is_gfx95_supported, is_sm90_supported
+from sglang.srt.utils import (
+    get_device_sm,
+    is_cuda,
+    is_gfx95_supported,
+    is_sm90_supported,
+)
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 try:
@@ -251,6 +256,95 @@ def test_sm90_verify_launch_is_bit_exact(
     out_default, states_default = run(lambda *args, **kwargs: (32, 1))
 
     assert _select_recurrent_launch_config(N, H, HV, K, V, False, True) == (4, 1)
+    assert torch.equal(out_tuned, out_default)
+    assert torch.equal(states_tuned, states_default)
+
+
+_requires_sm80 = pytest.mark.skipif(
+    not (is_cuda() and torch.version.hip is None and get_device_sm() == 80),
+    reason="requires SM80",
+)
+
+
+@_requires_sm80
+def test_sm80_launch_config_is_narrow():
+    # target_verify: n * hv <= 64 -> BV=4, 64 < n * hv <= 256 -> BV=8, > 256 -> BV=32
+    assert _select_recurrent_launch_config(1, 2, 6, 128, 128, False, True) == (4, 1)
+    assert _select_recurrent_launch_config(4, 4, 16, 128, 128, False, True) == (4, 1)
+    assert _select_recurrent_launch_config(8, 4, 16, 128, 128, False, True) == (8, 1)
+    assert _select_recurrent_launch_config(8, 8, 32, 128, 128, False, True) == (8, 1)
+    assert _select_recurrent_launch_config(16, 8, 32, 128, 128, False, True) == (32, 1)
+    # decode (target_verify=False): n * hv <= 256 -> BV=8, > 256 -> BV=32
+    assert _select_recurrent_launch_config(1, 2, 6, 128, 128, False, False) == (8, 1)
+    assert _select_recurrent_launch_config(8, 8, 32, 128, 128, False, False) == (8, 1)
+    assert _select_recurrent_launch_config(16, 8, 32, 128, 128, False, False) == (32, 1)
+    # KDA and non-128 shapes stay on default BV=32
+    assert _select_recurrent_launch_config(1, 2, 6, 128, 128, True, True) == (32, 1)
+    assert _select_recurrent_launch_config(1, 2, 6, 64, 64, False, True) == (32, 1)
+
+
+@_requires_sm80
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+@pytest.mark.parametrize("N,H,HV", [(1, 2, 6), (4, 4, 16), (4, 8, 32)])
+@pytest.mark.parametrize(
+    "T,target_verify,tree",
+    [(8, True, False), (8, True, True), (1, False, False)],
+)
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_sm80_launch_is_bit_exact(
+    N: int,
+    H: int,
+    HV: int,
+    T: int,
+    target_verify: bool,
+    tree: bool,
+    state_dtype,
+    monkeypatch,
+):
+    """The tuned SM80 GDN launch matches the BV=32 launch bit for bit."""
+    K = V = 128
+    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
+        N, T, H, HV, K, V
+    )
+    state = state.to(state_dtype)
+    retrieve_parent_token = None
+    if tree:
+        steps = torch.arange(T, device="cuda")
+        retrieve_parent_token = (torch.rand(N, T, device="cuda") * steps).long()
+        retrieve_parent_token[:, 0] = -1
+
+    def run(launch_config):
+        monkeypatch.setattr(
+            recurrent_module, "_select_recurrent_launch_config", launch_config
+        )
+        st = state.clone()
+        buf = (
+            torch.zeros(N, T, HV, V, K, dtype=state_dtype, device="cuda")
+            if target_verify
+            else None
+        )
+        out = run_fused_mtp(
+            A_log,
+            dt_bias,
+            q,
+            k,
+            v,
+            a,
+            b,
+            st,
+            indices,
+            cu_seqlens,
+            disable_state_update=target_verify,
+            intermediate_states_buffer=buf,
+            intermediate_state_indices=indices if target_verify else None,
+            cache_steps=T if target_verify else 0,
+            retrieve_parent_token=retrieve_parent_token,
+        )
+        return out, (buf if target_verify else st)
+
+    out_tuned, states_tuned = run(_select_recurrent_launch_config)
+    out_default, states_default = run(lambda *args, **kwargs: (32, 1))
+
     assert torch.equal(out_tuned, out_default)
     assert torch.equal(states_tuned, states_default)
 
