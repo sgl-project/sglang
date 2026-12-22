@@ -128,11 +128,14 @@ export const AgentX = ({ data: input }) => {
   const kvTransform = (blocks, source, target, cellKv, router) => {
     if (source === target) return blocks;
     const mc = data.kvMooncake;
-    const sourceUsesStore = source === "mooncake" || blocks.some((b) =>
-      b.kind === "worker" && (b.args || []).some((a) => a[0] === "--hicache-storage-backend" && a[1] === "mooncake"));
+    const backends = new Set(blocks.flatMap((b) => (b.kind === "worker" ? (b.args || []) : [])
+      .filter((a) => a[0] === "--hicache-storage-backend" && a.length > 1).map((a) => a[1])));
+    const sourceUsesStore = source === "mooncake" || backends.has("mooncake");
+    // Processes of the measured HiCache L3 backend (Mooncake store, NIXL DRAM L3 pools) go with its tier.
+    const drop = new Set([...(sourceUsesStore ? ["mooncake-master", "mooncake-store"] : []), ...(backends.has("nixl_dram") ? ["nixl-dram-l3"] : [])]);
     const out = [];
     for (const b0 of blocks) {
-      if (sourceUsesStore && (b0.kind === "mooncake-master" || b0.kind === "mooncake-store")) continue;
+      if (drop.has(b0.kind)) continue;
       const b = { ...b0, args: (b0.args || []).map((a) => [...a]), env: { ...(b0.env || {}) } };
       if (b.kind === "worker") {
         b.args = b.args.filter((a) => !isKvFlag(a[0]));
@@ -271,6 +274,7 @@ export const AgentX = ({ data: input }) => {
     nats: "NATS (Dynamo KV-event plane)",
     "mooncake-master": "Mooncake master",
     "mooncake-store": "Mooncake store",
+    "nixl-dram-l3": "NIXL DRAM L3 pool",
     "dynamo-frontend": "Dynamo frontend (OpenAI API)",
     "sgl-router": "SGLang router (OpenAI API)",
     nginx: "nginx (optional frontend load balancer)",
@@ -311,6 +315,13 @@ export const AgentX = ({ data: input }) => {
         ? `Start on ${b.count_nodes || 1} separate node(s) that run no worker${per}. They add that node's host memory to the store.`
         : `Start on each of the ${b.count_nodes || 1} ${b.placement === "prefill" ? "prefill" : "decode"} node(s)${per}.`;
     }
+    if (b.kind === "nixl-dram-l3") {
+      // One pool per NUMA node of each decode node (InfX #5799); exceptions name the node that differs.
+      const numa = (b.placement || "").replace(/^numa/, "");
+      return [`Start one on each ${b.on || "decode"} node, bound to NUMA node ${numa}, before the workers (${b.count_nodes || 1} in all).`,
+        ...(b.exceptions || []).map((e) => (e.skip ? `Not on ${e.where}.` : `On ${e.where}, use ${e.args.map((a) => a.join(" ")).join(" ")}.`)),
+        "It serves that NUMA node's host memory to the workers' HiCache L3 tier over NVLink."].join(" ");
+    }
     if (b.kind === "dynamo-frontend") return (b.count > 1 ? `SA ran ${b.count} frontends on separate nodes behind nginx (previous tab, port 8180 each, nginx on 8000). One frontend on port 8000 also works.` : "Start once. Clients connect to port 8000.") + " It finds the workers through etcd, so it can start before them.";
     if (b.kind === "nginx") return "Optional scale-out in front of the frontends (next tab): hashes each session onto one frontend and listens on port 8000, with nginx.conf (below) in the working directory.";
     if (b.kind === "sgl-router") return "Start once after the workers. Clients connect to port 8000.";
@@ -323,6 +334,7 @@ export const AgentX = ({ data: input }) => {
     "nixl-libfabric": <><code style={S.code}>SGLANG_DISAGGREGATION_NIXL_BACKEND=LIBFABRIC</code> reflects SemiAnalysis's AWS-EFA B300 cluster. On InfiniBand, leave it unset to use NIXL's default UCX backend.</>,
     "ib-devices": <>Set <code style={S.code}>IB_DEVICES</code> to your node's RDMA NICs (comma-separated, e.g. <code style={S.code}>mlx5_0,mlx5_1</code>).</>,
     "mooncake-segment": <><code style={S.code}>MOONCAKE_GLOBAL_SEGMENT_SIZE</code> is the host DRAM each worker process contributes to the Mooncake store. Size it to your host memory.</>,
+    "nixl-dram-registry": <>The NIXL DRAM L3 pools register in <code style={S.code}>/path/to/shared/nixl-dram-registry</code> (<code style={S.code}>--registry-dir</code>), and the workers find them there (<code style={S.code}>nixl_dram_registry_dir</code>): create it on a filesystem every node sees. <code style={S.code}>nixl_dram_expected_services</code> in the workers' config is the number of pools the deployment starts.</>,
     "engram-group-store": <><code style={S.code}>group_store</code> in <code style={S.code}>--engram-config</code> must be an empty directory that every worker of the Engram group can see (a shared filesystem across nodes), new for each deployment. SemiAnalysis used a fresh directory under its job log mount. Replace <code style={S.code}>/path/to/shared/engram-group-store</code>.</>,
     "sgl-router": <>The router command here is the recorded router flags translated to <code style={S.code}>sgl-router</code>, as the AgentX test harness launches it. Its <code style={S.code}>cache_aware</code> policy learns prefixes only from the workers' KV events, so the workers that hold the cache add <code style={S.code}>--kv-events-config</code> and <code style={S.code}>--load-publish-endpoint auto</code>.</>,
   });
@@ -339,6 +351,7 @@ export const AgentX = ({ data: input }) => {
       text.includes("$IB_DEVICES") && "ib-devices",
       blocks.some((b) => b.kind === "sgl-router") && "sgl-router",
       text.includes("/path/to/shared/engram-group-store") && "engram-group-store",
+      text.includes("/path/to/shared/nixl-dram-registry") && "nixl-dram-registry",
     ].filter(Boolean);
   };
   const PLACEHOLDERS = {
@@ -373,6 +386,8 @@ export const AgentX = ({ data: input }) => {
     .replace(/\s*·\s*decode\s+/g, "-d-")
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
+  // Hardware ids are lower-case page ids ("gb300", "vr_nvl72"); show the page's label when it has one.
+  const hwName = (h) => (data.hardware.find((x) => x.id === h) || {}).label || h.toUpperCase();
   const ckptSlug = (k) => k.split("/").pop().toLowerCase();
   const cellSlugs = (() => {
     const out = {};
@@ -398,6 +413,7 @@ export const AgentX = ({ data: input }) => {
     : t.block.kind === "worker" ? (t.block.role === "agg" ? "worker" : t.block.role)
     : t.block.kind === "dynamo-sidecar" ? (t.block.role === "agg" ? "sidecar" : `${t.block.role}-sidecar`)
     : t.block.kind === "mooncake-store" && t.block.placement && t.block.placement !== "decode" ? `mooncake-store-${t.block.placement}`
+    : t.block.kind === "nixl-dram-l3" ? `nixl-dram-l3-${t.block.placement}`
     : { "dynamo-frontend": "frontend", "sgl-router": "router" }[t.block.kind] || t.block.kind);
 
   // Provenance: values shared by every point of a deployment live once in cell.prov, and GitHub
@@ -516,6 +532,7 @@ export const AgentX = ({ data: input }) => {
   const blockTitle = (b) => (b.kind === "worker" ? ROLE_TITLE[b.role]
     : b.kind === "dynamo-sidecar" ? `${ROLE_TITLE[b.role]} (Dynamo sidecar)`
     : b.kind === "mooncake-store" && b.placement === "infra" ? "Mooncake store (own node)"
+    : b.kind === "nixl-dram-l3" ? `NIXL DRAM L3 pool (NUMA ${(b.placement || "").replace(/^numa/, "")})`
     : KIND_TITLE[b.kind] || b.kind);
   const allText = blocks.map((b, i) => `# ${blockTitle(b)}\n${blockText[i]}`).join("\n\n");
   const usedPlaceholders = [...new Set((allText + JSON.stringify(fileIds.map((f) => data.files[f]))).match(/\$[A-Z][A-Z0-9_]*/g) || [])]
@@ -528,6 +545,7 @@ export const AgentX = ({ data: input }) => {
     const base = b.kind === "worker" ? { agg: "Worker", prefill: "Prefill", decode: "Decode" }[b.role]
       : b.kind === "dynamo-sidecar" ? { agg: "Sidecar", prefill: "Prefill sidecar", decode: "Decode sidecar" }[b.role]
       : b.kind === "mooncake-store" && b.placement === "infra" ? "Store node"
+      : b.kind === "nixl-dram-l3" ? `L3 pool NUMA ${(b.placement || "").replace(/^numa/, "")}`
       : { etcd: "etcd", nats: "NATS", "mooncake-master": "Mooncake master", "mooncake-store": "Mooncake store", "dynamo-frontend": "Frontend", "sgl-router": "Router", nginx: "nginx (optional)" }[b.kind] || b.kind;
     const n = b.kind === "worker" || b.kind === "dynamo-sidecar" ? b.workers : b.count;
     return n > 1 ? `${base} ×${n}` : base;
@@ -982,10 +1000,10 @@ export const AgentX = ({ data: input }) => {
             )}
             {kv !== point.kv && kv === "none" && <li>KV offload: removed, so only the GPU KV cache is used.</li>}
             {kv !== point.kv && kv === "hicache" && (
-              <li>KV offload: HiCache settings from the verified <code style={S.code}>{cell.kv.hicache.donor}</code> launch{cell.kv.hicache.donorRef === "main" ? " on InferenceX main" : ""} ({cell.kv.hicache.donorHardware.toUpperCase()}), applied to the workers that hold the prefix cache ({blocks.some((b) => b.role === "prefill") ? "prefill" : "aggregated"}).</li>
+              <li>KV offload: HiCache settings from the verified <code style={S.code}>{cell.kv.hicache.donor}</code> launch{cell.kv.hicache.donorRef === "main" ? " on InferenceX main" : ""} ({hwName(cell.kv.hicache.donorHardware)}), applied to the workers that hold the prefix cache ({blocks.some((b) => b.role === "prefill") ? "prefill" : "aggregated"}).</li>
             )}
             {kv !== point.kv && kv === "mooncake" && (
-              <li>KV offload: Mooncake external-linker flags, store-client environment and <code style={S.code}>mooncake_master</code> from the verified <code style={S.code}>{data.kvMooncake.donor}</code> launch ({data.kvMooncake.donorHardware.toUpperCase()}). Its optional standalone Mooncake stores are not included.</li>
+              <li>KV offload: Mooncake external-linker flags, store-client environment and <code style={S.code}>mooncake_master</code> from the verified <code style={S.code}>{data.kvMooncake.donor}</code> launch ({hwName(data.kvMooncake.donorHardware)}). Its optional standalone Mooncake stores are not included.</li>
             )}
           </ul>
         )}
