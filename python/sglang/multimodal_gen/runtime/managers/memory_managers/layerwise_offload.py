@@ -1258,7 +1258,7 @@ class LayerwiseOffloadManager:
             return
 
         if self._synchronous_mps:
-            self._named_parameters = dict(self.model.named_parameters())
+            self._named_parameters = {}
             self._named_buffers = dict(self.model.named_buffers())
             self._initialize_mps_cpu_weights()
             return
@@ -1438,20 +1438,23 @@ class LayerwiseOffloadManager:
         return hosting, pinned_bytes
 
     def _initialize_layer_weights(self) -> None:
-        self._named_parameters = dict(self.model.named_parameters())
+        self._named_parameters = {}
         self._named_buffers = dict(self.model.named_buffers())
 
         # 1. collect and group layer parameters by dtype. Keep buffers resident:
         # shared buffers such as RoPE caches may be referenced by many layers.
         layer_groups: Dict[int, Dict[torch.dtype, List[Tuple[str, torch.Tensor]]]] = {}
-        for name, tensor in self._named_parameters.items():
+        for name, tensor in self.model.named_parameters():
             layer_idx = self._match_layer_idx(name)
             if layer_idx is None or layer_idx >= self.num_layers:
                 continue
-            # Prepared-kernel caches retain their weight tensors. A streamed
-            # parameter must opt out or every prefetched layer remains alive
-            # after its post-hook releases it.
-            setattr(tensor, "_sglang_layerwise_offloaded", True)
+            if layer_idx not in self._permanent_set:
+                # Prepared-kernel caches and FP8 weight promotion retain or
+                # replace weight tensors. Host-backed layers must opt out so
+                # released layers are freed and stay attached to the manager;
+                # permanent resident layers never leave the device.
+                setattr(tensor, "_sglang_layerwise_offloaded", True)
+                self._named_parameters[name] = tensor
             self._has_dtensor_weights = self._has_dtensor_weights or isinstance(
                 tensor, DTensor
             )
@@ -1736,7 +1739,7 @@ class LayerwiseOffloadManager:
 
     @torch.compiler.disable
     def _initialize_mps_cpu_weights(self) -> None:
-        for name, tensor in self._named_parameters.items():
+        for name, tensor in self.model.named_parameters():
             layer_idx = self._match_layer_idx(name)
             if layer_idx is None or layer_idx >= self.num_layers:
                 continue
@@ -1749,6 +1752,7 @@ class LayerwiseOffloadManager:
                 self._permanent_parameter_names.add(name)
                 self._gpu_layers.add(layer_idx)
                 continue
+            self._named_parameters[name] = tensor
             local_tensor = self._to_local_tensor(tensor).detach()
             cpu_tensor = (
                 local_tensor

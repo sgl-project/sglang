@@ -18,7 +18,7 @@ from setproctitle import setproctitle
 
 from sglang.multimodal_gen.runtime.warmup.request_builder import lighten_warmup_req
 
-from sglang.multimodal_gen.runtime.utils.logging_utils import (  # isort: skip
+from sglang.multimodal_gen.runtime.observability.logging import (  # isort: skip
     globally_suppress_loggers,
 )
 
@@ -82,7 +82,10 @@ from sglang.multimodal_gen.runtime.managers.request_cancel import raise_if_cance
 from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
     RequestCancelledError,
 )
-from sglang.multimodal_gen.runtime.managers.request_gc import request_gc
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_gc import (
+    request_gc,
+)
+from sglang.multimodal_gen.runtime.observability.logging import configure_logger
 from sglang.multimodal_gen.runtime.observability.metrics import (
     DiffusionMetrics,
     init_metrics,
@@ -127,10 +130,7 @@ from sglang.multimodal_gen.runtime.utils.device_errors import (
     is_out_of_memory_error,
     is_unrecoverable_device_error,
 )
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    configure_logger,
-    init_logger,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.numerics_policy import apply_numerics_policy
 from sglang.multimodal_gen.runtime.utils.process import kill_itself_when_parent_died
 from sglang.srt.environ import third_party_cache_defaults

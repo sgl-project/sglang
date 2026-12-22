@@ -24,6 +24,9 @@ from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
 from sglang.multimodal_gen.runtime.entrypoints.post_training.utils import (
     _maybe_serialize,
 )
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    async_scheduler_client,
+)
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
@@ -32,7 +35,6 @@ from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutDitTrajectory,
     RolloutTrajectoryData,
 )
-from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 

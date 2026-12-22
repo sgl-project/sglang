@@ -221,9 +221,9 @@ pub struct GenerateExt(pub Vec<u8>);
 
 /// `process(input_ids, images, videos, audios) -> (input_ids, payload)`, called
 /// with the GIL on each MM worker: the Python processor's expanded ids and its
-/// pickled `MultimodalProcessorOutput`. A `ValueError` is the client's (400).
-/// The payload rides the ring as the zero-padded i64 feature of one opaque item
-/// (`pickle.loads` ignores the padding), so it lives exactly as long as its request.
+/// MessagePack metadata and aligned tensor buffers. A `ValueError` is the client's (400).
+/// The ring stores the payload as the zero-padded i64 feature of one opaque item.
+/// The header gives the byte lengths, excluding padding.
 struct PythonMmProcessor {
     process: Py<PyAny>,
 }

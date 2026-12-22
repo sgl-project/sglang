@@ -5,11 +5,11 @@ import logging
 import unittest
 import weakref
 
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
+from sglang.multimodal_gen.runtime.observability.logging import (
     _sanitize_for_logging,
     globally_suppress_loggers,
-    init_logger,
 )
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.test.test_utils import CustomTestCase
 
 
