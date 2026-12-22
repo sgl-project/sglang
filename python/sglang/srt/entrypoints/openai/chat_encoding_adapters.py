@@ -95,6 +95,11 @@ class ChatWireResponse(Protocol):
         """Response headers, read once the first engine event was observed."""
         ...
 
+    def usage_headers(self, usage: Optional[UsageInfo]) -> dict[str, str]:
+        """Response headers for a body whose usage spans several generations,
+        as a web-search answer's does; the observed ones for one generation."""
+        ...
+
     def check_abort(
         self, finish_reason: dict[str, Any], *, stream_started: bool
     ) -> None:
@@ -162,6 +167,9 @@ class OpenAIChatWire:
         return None
 
     def headers(self):
+        return {}
+
+    def usage_headers(self, usage):
         return {}
 
     def check_abort(self, finish_reason, *, stream_started):

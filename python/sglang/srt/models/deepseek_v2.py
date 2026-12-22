@@ -218,7 +218,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_xpu,
     is_wint4afp8_or_wint4a16_config,
 )
-from sglang.srt.models.utils import is_non_idle_and_non_empty
+from sglang.srt.models.utils import configure_dflash_capture, is_non_idle_and_non_empty
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 from sglang.srt.runtime_context import (
     LoRABatchLayout,
@@ -780,6 +780,7 @@ class DeepseekV2MoE(nn.Module):
         is_deepseek_v4: bool = False,
         vl_correction_bias: bool = False,
         reduce_results: bool = True,
+        serves_fused_mxfp4: bool = True,
     ):
         super().__init__()
         self.moe_a2a_backend = get_moe_a2a_backend()
@@ -887,6 +888,7 @@ class DeepseekV2MoE(nn.Module):
                 config, "routing_method_type", RoutingMethodType.DeepSeekV3
             ),
             swiglu_limit=getattr(config, "swiglu_limit", None),
+            serves_fused_mxfp4=serves_fused_mxfp4,
             prefix=add_prefix("experts", prefix),
             uses_expert_location=uses_expert_location,
             # Not Qwen3.5-specific: any block-FP8 FusedMoE layer may defer finalize.
@@ -941,8 +943,9 @@ class DeepseekV2MoE(nn.Module):
                     and (not get_moe_runner_backend().is_flashinfer_trtllm())
                     else None
                 ),
+                is_fp4_experts=getattr(quant_config, "is_fp4_experts", False),
             )
-            # DSV4 override: ungrouped sqrtsoftplus + fp4 expert layout flag.
+            # DSV4 override: ungrouped sqrtsoftplus.
             if is_deepseek_v4:
                 topk_kwargs.update(
                     use_grouped_topk=False,
@@ -953,7 +956,6 @@ class DeepseekV2MoE(nn.Module):
                     fused_gate_packed_ids=(
                         getattr(config, "model_type", None) == "deepseek_v41"
                     ),
-                    is_fp4_experts=getattr(quant_config, "is_fp4_experts", False),
                     # aiter's topk_gating folds the factor regardless; the flag makes
                     # the other routes (e.g. the vision routing fallback) fold too.
                     apply_routed_scaling_factor_on_output=(
@@ -1020,6 +1022,7 @@ class DeepseekV2MoE(nn.Module):
                 or get_moe_a2a_backend().is_flashinfer_megamoe()
                 or get_moe_a2a_backend().is_deepep_v2()
                 or get_moe_a2a_backend().is_ascend_ops()
+                or get_moe_a2a_backend().is_mscclpp()
                 or should_use_flashinfer_cutlass_moe_fp4_allgather()
                 or envs.SGLANG_SHARED_EXPERT_TP1.get()
             )
@@ -1260,7 +1263,7 @@ class DeepseekV2MoE(nn.Module):
         if use_vision_topk and _is_hip:
             use_vision_topk = _hip_moe.batch_has_images(forward_batch)
         if not self._enable_a2a_moe:
-            if self._can_dual_stream_graph(hidden_states):
+            if not skip_shared_experts and self._can_dual_stream_graph(hidden_states):
                 fwd = get_forward()
                 if leave_output_sum:
                     routed, shared = dsv4_flashinfer_moe_dual_stream_outputs(
@@ -1282,7 +1285,8 @@ class DeepseekV2MoE(nn.Module):
                     fwd.mlp_reduce_scatter,
                 )
             elif (
-                self.alt_stream is not None
+                not skip_shared_experts
+                and self.alt_stream is not None
                 and self.num_fused_shared_experts == 0
                 and hidden_states.shape[0] > 0
                 and get_is_capture_mode()
@@ -2460,6 +2464,7 @@ class DeepseekV2AttentionMLA(
         attn_type: AttentionType = AttentionType.DECODER,
         sliding_window_size: int = -1,
         enable_flashindexer: bool = False,
+        is_nope_layer: bool = False,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -2631,6 +2636,7 @@ class DeepseekV2AttentionMLA(
             quant_config=quant_config,
             attn_type=attn_type,
             prefix=add_prefix("attn_mqa", prefix),
+            is_nope_layer=is_nope_layer,
         )
         # use num_local_heads * dcp_world_size because q_nope, q_rope is all gathered from dcp ranks
         if self.dcp_size > 1:
@@ -4028,13 +4034,7 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         if not self.pp_group.is_last_rank:
             return
 
-        if layer_ids is None:
-            raise ValueError(
-                "DFLASH requires explicit layer_ids for aux hidden capture."
-            )
-
-        self.capture_aux_hidden_states = True
-        self.model.layers_to_capture = [val + 1 for val in layer_ids]
+        configure_dflash_capture(self, layer_ids)
 
     def prepare_context_parallel_metadata_for_dcp(
         self,
