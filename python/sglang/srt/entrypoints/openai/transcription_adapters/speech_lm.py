@@ -24,13 +24,14 @@ from sglang.srt.entrypoints.openai.transcription_adapters.base import (
     TranscriptionPrompt,
     register_transcription_adapter,
 )
+from sglang.srt.entrypoints.openai.transcription_adapters.whisper import (
+    ISO639_1_SUPPORTED_LANGS,
+    normalize_language_to_code,
+)
 
 
 def _language_code(language: Optional[str]) -> Optional[str]:
     """ISO 639-1 code for a language code or English name; ``None`` if unknown."""
-    # Lazy import: the Whisper processor imports this package.
-    from sglang.srt.multimodal.processors.whisper import normalize_language_to_code
-
     try:
         return normalize_language_to_code(language)
     except ValueError:
@@ -38,8 +39,6 @@ def _language_code(language: Optional[str]) -> Optional[str]:
 
 
 def _language_name(code: Optional[str]) -> str:
-    from sglang.srt.multimodal.processors.whisper import ISO639_1_SUPPORTED_LANGS
-
     return ISO639_1_SUPPORTED_LANGS.get(code, "") if code else ""
 
 

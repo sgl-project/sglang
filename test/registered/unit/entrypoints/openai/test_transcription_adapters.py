@@ -13,9 +13,14 @@ Covers the pieces that are easy to regress and cheap to check on CPU:
   for any request language, the migrated adapters keep the exact instruction
   their processors used before, decoder-prefix models (Whisper, Qwen3-ASR,
   MiMo-V2-ASR) keep the prompt in the processor, and LFM3 keeps its own text.
+* ``render_transcription_prompt``: the audio keeps its position, a template that
+  drops structured audio falls back to the inline form, and a prompt without
+  audio the loader can find is an error.
 """
 
+import re
 import unittest
+from types import SimpleNamespace
 
 from sglang.srt.entrypoints.openai.protocol import TranscriptionRequest
 from sglang.srt.entrypoints.openai.transcription_adapters import (
@@ -33,6 +38,7 @@ from sglang.srt.entrypoints.openai.transcription_adapters import (
     resolve_adapter,
 )
 from sglang.srt.entrypoints.openai.transcription_adapters.base import _ADAPTER_REGISTRY
+from sglang.srt.multimodal.transcription_prompt import render_transcription_prompt
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -272,6 +278,74 @@ class TestChunkSeparator(CustomTestCase):
         for (left, right), separator in cases:
             with self.subTest(left=left, right=right):
                 self.assertEqual(adapter.chunk_separator(left, right), separator)
+
+
+AUDIO = "<|audio|>"
+# dots.note.omni style: the processor names the pad, the loader matches the span.
+SPAN = "<|start|><|pad|><|end|>"
+
+
+def _render(prompt, *, parts_template=None, audio_token=AUDIO, audio_regex=None):
+    """Render with stand-in chat templates: an audio part becomes ``SPAN`` when
+    the loader matches a span, else the audio token."""
+    placeholder = SPAN if audio_regex is not None else AUDIO
+
+    def parts(messages, **_):
+        content = messages[-1]["content"]
+        return "".join(
+            placeholder if part["type"] == "audio" else part["text"] for part in content
+        )
+
+    def text(messages, **_):
+        return "".join(f"[{m['role']}]{m['content']}" for m in messages)
+
+    return render_transcription_prompt(
+        prompt,
+        processor=SimpleNamespace(apply_chat_template=parts_template or parts),
+        tokenizer=SimpleNamespace(apply_chat_template=text),
+        mm_tokens=SimpleNamespace(
+            audio_token=audio_token, audio_token_regex=audio_regex
+        ),
+    )
+
+
+class TestRenderTranscriptionPrompt(CustomTestCase):
+    def test_parts_keep_the_audio_position(self):
+        # Gemma 4 reads its instruction before the audio; putting the audio first
+        # raised LibriSpeech test-other WER from ~14 to 23-37. The span the loader
+        # matches counts as the one placeholder, so the parts render is kept.
+        span = re.compile(re.escape(SPAN))
+        for audio_first, expected in ((True, SPAN + "Go."), (False, "Go." + SPAN)):
+            with self.subTest(audio_first=audio_first):
+                prompt = TranscriptionPrompt(
+                    "Go.", audio_first=audio_first, content_format="parts"
+                )
+                self.assertEqual(
+                    _render(prompt, audio_token="<|pad|>", audio_regex=span), expected
+                )
+
+    def test_text_inlines_the_audio_token(self):
+        prompt = TranscriptionPrompt("Go.", system="Be terse.")
+        self.assertEqual(_render(prompt), f"[system]Be terse.[user]{AUDIO}Go.")
+
+    def test_template_that_drops_audio_falls_back_to_inline_text(self):
+        prompt = TranscriptionPrompt("Go.", content_format="parts")
+        drops_audio = lambda messages, **_: "Go."  # noqa: E731
+        self.assertEqual(
+            _render(prompt, parts_template=drops_audio), f"[user]{AUDIO}Go."
+        )
+
+    def test_prompt_without_audio_the_loader_finds_is_an_error(self):
+        # Either case would send the request to generation without its audio.
+        span = re.compile(re.escape(SPAN))
+        for audio_token, audio_regex in ((None, None), ("<|pad|>", span)):
+            with self.subTest(audio_token=audio_token):
+                with self.assertRaises(ValueError):
+                    _render(
+                        TranscriptionPrompt("Go."),
+                        audio_token=audio_token,
+                        audio_regex=audio_regex,
+                    )
 
 
 if __name__ == "__main__":
