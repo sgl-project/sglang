@@ -1823,8 +1823,9 @@ class HiCacheController:
         )
         operation.all_hash_values = page_hashes
 
-        for start in range(0, len(page_hashes), STORAGE_BATCH_SIZE):
-            batch_hashes = page_hashes[start : start + STORAGE_BATCH_SIZE]
+        batch_size = self._storage_batch_size()
+        for start in range(0, len(page_hashes), batch_size):
+            batch_hashes = page_hashes[start : start + batch_size]
             extra_info = HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
             hit_page_num = self.storage_backend.batch_exists(batch_hashes, extra_info)
             hash_value.extend(batch_hashes[:hit_page_num])
@@ -1946,11 +1947,12 @@ class HiCacheController:
     def _page_backup(self, operation):
         # Backup batch by batch
         prefix_keys = operation.prefix_keys
-        for i in range(0, len(operation.hash_value), STORAGE_BATCH_SIZE):
+        batch_size = self._storage_batch_size()
+        for i in range(0, len(operation.hash_value), batch_size):
             if self.storage_stop_event.is_set():
                 # Stopping: no new backend writes; the ack carries what completed.
                 break
-            batch_hashes = operation.hash_value[i : i + STORAGE_BATCH_SIZE]
+            batch_hashes = operation.hash_value[i : i + batch_size]
             batch_host_indices = operation.host_indices[
                 i * self.page_size : (i + len(batch_hashes)) * self.page_size
             ]

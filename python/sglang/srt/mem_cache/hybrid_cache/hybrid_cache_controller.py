@@ -2127,11 +2127,12 @@ class HybridCacheController(BaseHiCacheController):
     def _page_backup_kv_with_trace(self, operation):
         """Write the main KV pool with hybrid RPC context."""
         prefix_keys = operation.prefix_keys
-        for start in range(0, len(operation.hash_value), STORAGE_BATCH_SIZE):
+        batch_size = self._storage_batch_size()
+        for start in range(0, len(operation.hash_value), batch_size):
             if self.storage_stop_event.is_set():
                 # Stopping: no new backend writes; the ack carries what completed.
                 break
-            batch_hashes = operation.hash_value[start : start + STORAGE_BATCH_SIZE]
+            batch_hashes = operation.hash_value[start : start + batch_size]
             batch_host_indices = operation.host_indices[
                 start * self.page_size : (start + len(batch_hashes)) * self.page_size
             ]
