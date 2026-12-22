@@ -876,6 +876,18 @@ class Envs:
     SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD = EnvInt(8192)
     SGLANG_MAX_KV_CHUNK_CAPACITY = EnvInt(128 * 1024)
     SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS = EnvBool(True)
+    # Hybrid SWA prefix cache: tokens between interior resume points published
+    # inside each checkpointed prompt span (a multiple of the page size); a later
+    # prompt that diverges inside a chunk resumes from the nearest one. 0 = off.
+    SGLANG_SWA_RESUME_POINT_INTERVAL = EnvInt(0)
+    # An unpublished (optimistic) request keeps only the window behind each
+    # interior resume point, freeing the rows between them, instead of every
+    # row from a floor up: every point stays publishable at points x window rows.
+    SGLANG_SWA_RETAIN_WINDOWS_ONLY = EnvBool(False)
+    # An optimistic (unpublished) prefill chunk inserts its interior resume points
+    # into the device tree at once, with their L3 backup deferred to the request's
+    # publishing insert, instead of keeping their window rows request-owned.
+    SGLANG_SWA_UNPUBLISHED_TREE_POINTS = EnvBool(False)
     # Decode batches between SWA out-of-window evictions.
     SGLANG_SWA_EVICTION_INTERVAL = EnvInt(128)
     # The tree-core registry falls back to Python for:
