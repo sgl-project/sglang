@@ -1708,7 +1708,6 @@ class OpenAIServingResponses(OpenAIServingChat):
         elif (
             self.reasoning_parser == "muse"
             and self.tool_call_parser in (None, "muse")
-            and muse.EOM in final_output
             and not (request.chat_template_kwargs or {}).get("force_nonempty_content")
         ):
             return self._muse_output_items(
@@ -1779,6 +1778,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                     ):
                         item.phase = "commentary"
                     last_text = item.content[0]
+                elif calls:
+                    # As in the stream, text ahead of a call is not final.
+                    for earlier in items:
+                        if isinstance(earlier, ResponseOutputMessage):
+                            earlier.phase = "commentary"
                 items.append(item)
         # Logprobs cover the entire generation. Return them once.
         if last_text is not None:
@@ -3793,6 +3797,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                             for message in messages:
                                 part = reasoning_parser_obj.parse_stream_chunk(message)
                                 yield (*part, [], False, True)
+                                muse.end_message()
                         reasoning_chunk, delta = (
                             reasoning_parser_obj.parse_stream_chunk(delta)
                         )
@@ -4132,6 +4137,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                     for ev in _emit_tool_calls(opening):
                         yield ev
                 if ended:
+                    for ev in _close_reasoning_item():
+                        yield ev
                     for ev in _close_message_item():
                         yield ev
         except Exception as e:

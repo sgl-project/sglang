@@ -2745,6 +2745,11 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
         *messages, tail = text.split(EOM)
         return [message + EOM for message in messages], tail
 
+    def end_message(self) -> None:
+        """Forget the last message, for callers that return each one separately."""
+        self._saw_reasoning_block = False
+        self.is_commentary = False
+
     def parse_streaming_increment(self, new_text: str) -> StreamingParseResult:
         self._buffer += new_text
         reasoning, normal = self._consume(
