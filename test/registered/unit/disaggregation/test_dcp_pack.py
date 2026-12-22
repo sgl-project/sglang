@@ -40,6 +40,53 @@ def _plan(*, src, dst, page_size, dcp_size, dcp_rank, **kwargs):
 
 
 class TestDcpCollapsedDraftPlan(CustomTestCase):
+    def test_windowed_collapsed_draft_writes_each_owned_row_once(self):
+        # One source page was already sent. The 6 + 6 + 1 token windows
+        # start on ranks 2, 0, 2, and only rank 2 owns the final token.
+        page_size, dcp_size, row_bytes = 2, 4, 8
+        offset, count = 1, 13
+        src_pages = np.array([5, 2, 6, 1, 7, 3, 4])
+        dst_pages = [3, 1]
+        src = np.arange(8 * page_size * row_bytes, dtype=np.uint8).reshape(
+            -1, row_bytes
+        )
+        windows = dcp_pack_windows(offset, count, page_size=page_size, max_tokens=6)
+        self.assertEqual([n for _, _, n in windows], [6, 6, 1])
+
+        # Build the reference in logical token order, independently of both
+        # the target plan and the window boundaries. Unwritten rows stay 0xff.
+        span = page_size * dcp_size
+        logical = np.full((len(dst_pages) * span, row_bytes), 0xFF, dtype=np.uint8)
+        start = offset * page_size
+        payload = src.reshape(-1, page_size, row_bytes)[src_pages]
+        logical[start : start + count] = payload.reshape(-1, row_bytes)[:count]
+        for rank in range(dcp_size):
+            with self.subTest(rank=rank):
+                expected = np.full((4 * page_size, row_bytes), 0xFF, dtype=np.uint8)
+                expected_pages = expected.reshape(-1, page_size, row_bytes)
+                expected_pages[dst_pages] = logical[rank::dcp_size].reshape(
+                    -1, page_size, row_bytes
+                )
+                actual = np.full_like(expected, 0xFF)
+                writes = np.zeros(len(actual), dtype=np.int32)
+                for pages, page_offset, tokens in windows:
+                    plan = _plan(
+                        src=src_pages[pages],
+                        dst=dst_pages,
+                        page_size=page_size,
+                        dcp_size=dcp_size,
+                        dcp_rank=rank,
+                        src_page_offset=page_offset,
+                        decode_prefix_len=span,
+                        num_kv_tokens=tokens,
+                        draft_rows_collapsed=True,
+                    )
+                    dst = plan.draft_dst_token_indices
+                    actual[dst] = src[plan.draft_src_token_indices]
+                    np.add.at(writes, dst, 1)
+                np.testing.assert_array_equal(actual, expected)
+                np.testing.assert_array_equal(writes, expected[:, 0] != 0xFF)
+
     def test_collapsed_draft_takes_the_target_rows(self):
         plan = _plan(
             src=[5, 2, 11, 4],
