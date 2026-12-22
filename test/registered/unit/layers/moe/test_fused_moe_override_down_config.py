@@ -5,11 +5,15 @@ the server pairs that up config with the `_down` config file. When the override
 dropped the down config, the tuner timed a pairing that serving never runs.
 """
 
+import contextlib
 import importlib.util
+import sys
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest import mock
+
+import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -261,6 +265,141 @@ class TestHy4FlashTunerModelConfig(CustomTestCase):
 
         self.assertEqual(mc["hidden_size"], 3072)
         self.assertEqual(mc["shard_intermediate_size"], 768)
+
+
+def _load_tuner_sep_module():
+    repo_root = Path(__file__).resolve().parents[5]
+    tuner_dir = repo_root / "benchmark/kernels/fused_moe_triton"
+    module_path = tuner_dir / "tuning_fused_moe_triton_sep.py"
+
+    ray_stub = ModuleType("ray")
+    ray_stub.is_initialized = lambda: False
+    ray_exp_stub = ModuleType("ray.experimental")
+    tqdm_ray_stub = ModuleType("ray.experimental.tqdm_ray")
+    tqdm_ray_stub.tqdm = lambda it, **_kwargs: it
+    stub_modules = {
+        "ray": ray_stub,
+        "ray.experimental": ray_exp_stub,
+        "ray.experimental.tqdm_ray": tqdm_ray_stub,
+    }
+
+    dummy_dev = SimpleNamespace(
+        manual_seed_all=lambda _: None, device=contextlib.nullcontext
+    )
+    spec = importlib.util.spec_from_file_location("_fused_moe_tuner_sep", module_path)
+    module = importlib.util.module_from_spec(spec)
+    with (
+        mock.patch.dict(sys.modules, stub_modules),
+        mock.patch.object(sys, "path", [str(tuner_dir), *sys.path]),
+        mock.patch("sglang.srt.utils.get_device_module", return_value=dummy_dev),
+    ):
+        spec.loader.exec_module(module)
+    return module
+
+
+class TestSepTunerSplitBlockSpace(CustomTestCase):
+    def _make_candidates(self):
+        return [
+            {
+                "BLOCK_SIZE_M": 16,
+                "BLOCK_SIZE_N": 64,
+                "BLOCK_SIZE_K": bk,
+                "GROUP_SIZE_M": 1,
+                "num_warps": 4,
+                "num_stages": 3,
+            }
+            for bk in (64, 128, 256)
+        ]
+
+    def _run_tune(self, sep, *, block_shape, w2_block_shape, enable_up_tma):
+        calls = []
+
+        def fake_bench(config, *_args, **kwargs):
+            bk = config["BLOCK_SIZE_K"]
+            calls.append((bk, kwargs["tune_round"], kwargs["enable_up_tma"]))
+            up_no_tma = 10.0 if bk == 128 else 20.0
+            up_tma = 12.0 if kwargs["enable_up_tma"] else float("inf")
+            if kwargs["tune_round"] == "up":
+                return up_no_tma, up_tma, float("inf"), float("inf")
+            return up_no_tma, up_tma, 30.0, 15.0
+
+        dummy_dev = SimpleNamespace(
+            manual_seed_all=lambda _: None, device=contextlib.nullcontext
+        )
+        with (
+            mock.patch.object(sep.torch, "set_default_device"),
+            mock.patch.object(sep, "get_device", return_value="cpu"),
+            mock.patch.object(sep, "device_module", dummy_dev),
+            mock.patch.object(sep, "set_global_server_args_for_scheduler"),
+            mock.patch.object(sep, "load_topk_ids", return_value=None),
+            mock.patch.object(sep, "tqdm", side_effect=lambda it, **_kw: it),
+            mock.patch.object(sep, "benchmark_config", side_effect=fake_bench),
+        ):
+            worker = sep.BenchmarkWorker(0, None)
+            result = worker.tune(
+                16,
+                512,
+                384,
+                1536,
+                16,
+                torch.bfloat16,
+                True,
+                False,
+                False,
+                False,
+                block_shape,
+                self._make_candidates(),
+                "/tmp/topk",
+                ep_size=1,
+                enable_up_tma=enable_up_tma,
+                is_gated=True,
+                w2_block_shape=w2_block_shape,
+            )
+        return result, calls
+
+    def test_unsplit_model_leaves_search_space_unchanged(self):
+        sep = _load_tuner_sep_module()
+        _, calls = self._run_tune(
+            sep,
+            block_shape=[128, 128],
+            w2_block_shape=None,
+            enable_up_tma=False,
+        )
+        self.assertEqual(
+            calls,
+            [(64, "both", False), (128, "both", False), (256, "both", False)],
+        )
+
+    def test_split_block_single_round_keeps_up_k128_and_caps_down_k64(self):
+        sep = _load_tuner_sep_module()
+        (up_cfg, down_cfg, _, _), calls = self._run_tune(
+            sep,
+            block_shape=[64, 128],
+            w2_block_shape=[128, 64],
+            enable_up_tma=False,
+        )
+        self.assertEqual(calls, [(64, "both", False), (128, "up", False)])
+        self.assertEqual(up_cfg["BLOCK_SIZE_K"], 128)
+        self.assertNotIn("USE_TMA", up_cfg)
+        self.assertEqual(down_cfg["BLOCK_SIZE_K"], 64)
+        self.assertTrue(down_cfg["USE_TMA"])
+
+    def test_split_block_two_round_searches_down_k64_and_up_k128(self):
+        sep = _load_tuner_sep_module()
+        (up_cfg, down_cfg, _, _), calls = self._run_tune(
+            sep,
+            block_shape=[64, 128],
+            w2_block_shape=[128, 64],
+            enable_up_tma=True,
+        )
+        self.assertEqual(
+            calls,
+            [(64, "down", True), (64, "up", True), (128, "up", True)],
+        )
+        self.assertEqual(up_cfg["BLOCK_SIZE_K"], 128)
+        self.assertFalse(up_cfg["USE_TMA"])
+        self.assertEqual(down_cfg["BLOCK_SIZE_K"], 64)
+        self.assertTrue(down_cfg["USE_TMA"])
 
 
 if __name__ == "__main__":

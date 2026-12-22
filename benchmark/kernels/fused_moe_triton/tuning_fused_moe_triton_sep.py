@@ -351,7 +351,7 @@ def benchmark_config(
 
     # For "up" round, c_sorted must match what down TMA decided at runtime
     if tune_round == "up":
-        c_sorted = down_use_tma_map.get(config["BLOCK_SIZE_M"], False)
+        c_sorted = (down_use_tma_map or {}).get(config["BLOCK_SIZE_M"], False)
     else:
         c_sorted = False
 
@@ -384,7 +384,7 @@ def benchmark_config(
             inner_iter=inner_iter,
         )
         up_kernels.append(kernel0)
-        if enable_up_tma or tune_round == "up":
+        if enable_up_tma:
             kernel0_tma = KernelWrapper(
                 A=hidden_states,
                 B=w1,
@@ -707,7 +707,11 @@ class BenchmarkWorker:
                 if _is_xpu or _is_hip
                 else nullcontext()
             ):
-                for config in tqdm(down_space):
+                for config in tqdm(up_space):
+                    tune_down = (
+                        w2_block_shape is None
+                        or w2_block_shape[1] % config["BLOCK_SIZE_K"] == 0
+                    )
                     try:
                         kt0_no_tma, kt0_tma, kt1_no_tma, kt1_tma = benchmark_config(
                             config,
@@ -727,7 +731,7 @@ class BenchmarkWorker:
                             is_gated=is_gated,
                             num_iters=100,
                             enable_up_tma=False,
-                            tune_round="both",
+                            tune_round="both" if tune_down else "up",
                             w2_block_shape=w2_block_shape,
                         )
                     except triton.runtime.autotuner.OutOfResources:
@@ -736,10 +740,11 @@ class BenchmarkWorker:
                         config,
                         (kt0_no_tma, kt0_tma, kt1_no_tma, kt1_tma),
                     )
-                    trace1.update(
-                        config,
-                        (kt0_no_tma, kt0_tma, kt1_no_tma, kt1_tma),
-                    )
+                    if tune_down:
+                        trace1.update(
+                            config,
+                            (kt0_no_tma, kt0_tma, kt1_no_tma, kt1_tma),
+                        )
         else:
             # Two-round coupled tuning: first tune down to determine c_sorted,
             # then tune up with the correct c_sorted that matches runtime.
