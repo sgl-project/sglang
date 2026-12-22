@@ -5,6 +5,7 @@ from contextlib import contextmanager, nullcontext
 import torch
 
 from sglang.srt.distributed.parallel_state import get_dp_lane_group
+from sglang.srt.environ import envs
 from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
@@ -21,6 +22,7 @@ from sglang.srt.layers.dp_attention import (
     get_is_extend_in_batch,
     get_local_dp_buffer_len,
     get_tbo_persistent_buffer,
+    world_dp_gather_enabled,
 )
 from sglang.srt.layers.layer_boundary.exit import select_dp_return
 from sglang.srt.layers.layer_boundary.ops import (
@@ -40,7 +42,7 @@ from sglang.srt.models.deepseek_common.amd.routed_mxfp8_gather import (
     gather_routed_mxfp8_varlen,
     routed_mxfp8_gather_applies,
 )
-from sglang.srt.runtime_context import get_forward, get_parallel
+from sglang.srt.runtime_context import get_flags, get_forward, get_parallel
 from sglang.srt.utils import get_bool_env_var, is_hip
 
 _is_hip = is_hip()
@@ -108,6 +110,34 @@ def _attn_tp_all_gather_chunks(
     )
 
 
+def _gather_shared_input(gathered, hidden_states, forward_batch, leader_lane):
+    # The legacy path can clear nonleader rows. The shared expert reads the
+    # original tensor concurrently, so only modify our communication copy.
+    local = hidden_states.clone(memory_format=torch.contiguous_format)
+    if (
+        leader_lane
+        and hidden_states.ndim == 2
+        and 0 < hidden_states.shape[0] <= 16
+        and hidden_states.shape[1] == 5120
+        and gathered.shape == (4 * hidden_states.shape[0], 5120)
+        and gathered.dtype == torch.bfloat16
+        and get_flags().dp.scoped_gather_slot is None
+        and not world_dp_gather_enabled()
+    ):
+        # Re-establish the old source on every replay, including padded rows.
+        # Never infer replication from the batch used to capture the graph.
+        get_parallel().attn_tp_group.broadcast(local, src=0)
+        if envs.SGLANG_DSV41_MOE_CHECK_REPLICAS.get():
+            # Diagnostic runs only. Capture device operations, no host reads.
+            torch._assert_async(
+                (torch.isfinite(local) & (local == hidden_states)).all(),
+                "DeepSeek MoE input differs from attention TP leader or is nonfinite",
+            )
+        dp_gather_replicate(gathered, local, forward_batch, attn_tp_replicated=True)
+    else:
+        dp_gather_replicate(gathered, local, forward_batch)
+
+
 class MoeRowTransport(ComputeTransport):
     def __init__(
         self,
@@ -122,6 +152,7 @@ class MoeRowTransport(ComputeTransport):
         use_cp=None,
         moe_gather=None,
         attn_scatter=None,
+        leader_lane: bool = False,
     ):
         self.moe_a2a_backend = get_moe_a2a_backend()
         _use_cp = is_cp_active(forward_batch) if use_cp is None else use_cp
@@ -197,8 +228,9 @@ class MoeRowTransport(ComputeTransport):
             compute = torch.cuda.current_stream()
             comm.wait_stream(compute)
             with torch.cuda.stream(comm):
-                # The fallback gather can zero nonleader inputs.
-                dp_gather_replicate(gathered, hidden_states.clone(), forward_batch)
+                _gather_shared_input(
+                    gathered, hidden_states, forward_batch, leader_lane
+                )
             _shared_local = moe._forward_shared_experts(hidden_states)
             compute.wait_stream(comm)
             hidden_states = gathered
