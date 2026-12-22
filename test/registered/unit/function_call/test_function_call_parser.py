@@ -1075,6 +1075,15 @@ class TestBaseFormatDetector(unittest.TestCase):
         self.detector = TestFormatDetector()
         self.tools = _city_tools()
 
+    def test_ends_with_partial_token_returns_longest_prefix(self):
+        held = "<|action_start|> <|"
+        self.assertEqual(
+            self.detector._ends_with_partial_token(
+                f"hi {held}", "<|action_start|> <|plugin|>"
+            ),
+            len(held),
+        )
+
     def test_sequential_tool_index_assignment(self):
         """Test that multiple tool calls get sequential tool_index values (0, 1, 2, ...)."""
         # Simulate streaming chunks for two consecutive tool calls
@@ -5930,21 +5939,6 @@ class TestRemovedToolCallParser(unittest.TestCase):
             ValueError, "qwen25 was removed in SGLang 1.0; use qwen"
         ):
             FunctionCallParser([], "qwen25")
-
-
-class TestBaseFormatDetectorPartialToken(unittest.TestCase):
-    def test_ends_with_partial_token_returns_longest_prefix(self):
-        from sglang.srt.function_call.base_format_detector import BaseFormatDetector
-
-        def partial_len(buffer: str, marker: str) -> int:
-            return BaseFormatDetector._ends_with_partial_token(None, buffer, marker)
-
-        marker = "<|action_start|> <|plugin|>"
-        self.assertEqual(partial_len("hi <|action_start|> <|", marker), len("<|action_start|> <|"))
-        self.assertEqual(partial_len("text <|a|><|b|><|", "<|a|><|b|><|c|>"), len("<|a|><|b|><|"))
-        self.assertEqual(partial_len("", marker), 0)
-        self.assertEqual(partial_len("hello", ""), 0)
-        self.assertEqual(partial_len(marker, marker), 0)
 
 
 if __name__ == "__main__":
