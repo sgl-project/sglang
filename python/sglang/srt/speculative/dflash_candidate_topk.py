@@ -69,11 +69,36 @@ def _project_candidate_logits(
                 return lmhead_fp32(h.contiguous(), w, out_dtype=weight.dtype)
         # Tuned bf16 dispatch (kernel chosen by GEMM shape); bf16 CUDA only.
         backend = get_bf16_gemm_backend()
-        if (
+        use_bf16_dispatch = (
             (backend.is_cutedsl() or backend.is_gemv())
             and h.is_cuda
             and weight.dtype == torch.bfloat16
-        ):
+        )
+        # ParallelLMHead pads odd vocabs to a 64-row multiple; slicing weight[:num_org]
+        # drops alignment and triggers cuBLAS align-1 fallback (~5x slower on SM100).
+        if weight.shape[0] > num_org and weight.shape[0] % 16 == 0:
+            logits = (
+                bf16_gemm_dispatch(h, weight, None)
+                if use_bf16_dispatch
+                else torch.matmul(h, weight.T)
+            )
+            logits[:, num_org:] = float("-inf")
+            return logits
+        if num_org % 16 != 0 and num_org > 16:
+            aligned = (num_org // 16) * 16
+            head_w, tail_w = weight[:aligned], weight[aligned:num_org]
+            if use_bf16_dispatch:
+                return torch.cat(
+                    (
+                        bf16_gemm_dispatch(h, head_w, None),
+                        bf16_gemm_dispatch(h, tail_w, None),
+                    ),
+                    dim=-1,
+                )
+            return torch.cat(
+                (torch.matmul(h, head_w.T), torch.matmul(h, tail_w.T)), dim=-1
+            )
+        if use_bf16_dispatch:
             return bf16_gemm_dispatch(h, weight[:num_org], None)
         return torch.matmul(h, weight[:num_org].T)
     # A packed weight cannot be row-sliced to the org vocab, and the radix top-k
@@ -124,12 +149,13 @@ def _fused_candidate_all_gather(
     if (rows * k) % 2:
         return None
     # The kernel copies raw 16 B vectors; bf16 is only its host-side dtype check.
-    # One buffer per k: a symm_buffer name fixes its width.
-    out = k3_ar_fusion.try_symm_buffer(
-        f"dflash_candidate_ag_k{k}", rows, tp * 4 * k, torch.bfloat16
+    # One buffer per k: a buffer name fixes its width.
+    buffer = k3_ar_fusion.request_buffer(
+        f"dflash_candidate_ag_k{k}", tp * 4 * k, fallback=True
     )
-    if out is None:
+    if not buffer.fits(rows):
         return None
+    out = buffer.rows(rows)
     payload = torch.empty((rows, 2 * k), dtype=torch.int32, device=vals.device)
     payload[:, :k].view(torch.float32).copy_(vals)
     payload[:, k:].copy_(global_ids)
@@ -146,6 +172,17 @@ def _fused_candidate_all_gather(
     gathered_vals = gathered[..., :k].view(torch.float32).reshape(rows, tp * k)
     gathered_ids = gathered[..., k:].reshape(rows, tp * k)
     return gathered_vals, gathered_ids
+
+
+def unsharded_head_vocab_size(lm_head: nn.Module) -> Optional[int]:
+    """Vocabulary rows of a head every rank holds whole, else None (vocab-sharded)."""
+    # A head tied to a plain nn.Embedding (Gemma-4) holds the whole vocabulary on
+    # every rank, so it has no tp_size, org_vocab_size or shard_indices.
+    if isinstance(lm_head, nn.Embedding):
+        return int(lm_head.weight.shape[0])
+    if lm_head.tp_size == 1:
+        return int(lm_head.org_vocab_size)
+    return None
 
 
 def candidate_topk(
@@ -173,25 +210,17 @@ def candidate_topk(
             "DFlash candidate top-k requires a dense FP16/BF16/FP32 target lm_head "
             "or a supported lm_head.quant_method."
         )
-    # A head tied to a plain nn.Embedding (Gemma-4) holds the whole vocabulary on
-    # every rank, so it has no tp_size, org_vocab_size or shard_indices.
-    replicated = isinstance(lm_head, nn.Embedding)
-    if (
-        not replicated
-        and lm_head.tp_size > 1
-        and lm_head.tp_size != get_parallel().tp_size
-    ):
-        raise RuntimeError(
-            "DFlash candidate top-k: the target lm_head is vocab-sharded over a "
-            "group other than the draft's; with dp attention, pass "
-            "--enable-dp-lm-head."
-        )
-    tp = replicated or lm_head.tp_size == 1
-    if replicated:
-        num_org = int(weight.shape[0])
-    elif tp:
-        num_org = int(lm_head.org_vocab_size)
+    whole_vocab = unsharded_head_vocab_size(lm_head)
+    tp = whole_vocab is not None
+    if tp:
+        num_org = whole_vocab
     else:
+        if lm_head.tp_size != get_parallel().tp_size:
+            raise RuntimeError(
+                "DFlash candidate top-k: the target lm_head is vocab-sharded over a "
+                "group other than the draft's; with dp attention, pass "
+                "--enable-dp-lm-head."
+            )
         num_org = int(lm_head.shard_indices.num_org_elements)
     logits = _project_candidate_logits(
         hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head

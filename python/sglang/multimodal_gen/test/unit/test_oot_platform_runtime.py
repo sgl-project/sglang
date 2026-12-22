@@ -253,6 +253,30 @@ class TestOotRequiredConfiguration(unittest.TestCase):
 
         self.assertEqual(XpuPlatform().get_torch_library_dispatch_key(), "CUDA")
 
+    def test_custom_op_registration_uses_diffusion_dispatch_key(self):
+        from sglang.multimodal_gen.runtime.layers.utils import (
+            direct_register_custom_op,
+            register_custom_op,
+        )
+
+        def clone(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        lazy = register_custom_op(
+            clone, op_name="test_oot_lazy", out_shape="x", eager=False
+        )
+        with patch.object(
+            runtime_platforms, "current_platform", _DispatchKeyOotPlatform()
+        ):
+            self.assertIsNotNone(lazy.real_impl)
+            register_custom_op(clone, op_name="test_oot_decorated", out_shape="x")
+            direct_register_custom_op("test_oot_direct", clone, [])
+
+        registered = torch._C._dispatch_has_kernel_for_dispatch_key
+        for op in ("test_oot_decorated", "test_oot_direct", "test_oot_lazy"):
+            self.assertTrue(registered(f"sglang::{op}", "PrivateUse1"))
+            self.assertFalse(registered(f"sglang::{op}", "CUDA"))
+
     def test_existing_communicator_override_remains_the_fallback(self):
         self.assertEqual(
             _ExistingCommunicatorPlatform.get_all_to_all_communicator_cls(),

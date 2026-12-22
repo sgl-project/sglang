@@ -1,5 +1,5 @@
 from functools import lru_cache
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import msgspec
 import torch
@@ -13,6 +13,7 @@ from sglang.kernels.ops.elementwise.hc_triton import (
     hc_mix_prefill_supported,
 )
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_fused_available,
@@ -32,6 +33,56 @@ _HIP_COMBINE_NORM_MAX_ROWS = 512
 # From here the BLAS + fused-epilogue mix beats the torch.compile one on MI355X
 # (87 vs 129 us at 4096 rows; 44 vs 39 us at 1024).
 _HIP_PREFILL_MIX_MIN_ROWS = 2048
+
+
+class _SM120Gate(NamedTuple):
+    """This stage's inject dots [rows, hc_count] fp32, from the fused SM120 mix."""
+
+    dots: torch.Tensor
+
+    def tensor_split(self, sections: int) -> list["_SM120Gate"]:
+        """Row slices that follow the residual through attention-TP scatter."""
+        return [_SM120Gate(dots) for dots in self.dots.tensor_split(sections)]
+
+
+def _apply_sm120_gate(
+    block_output: torch.Tensor,
+    residual: torch.Tensor,
+    dots: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Combine with fused-mix gate dots: bf16(R + 2 * sigmoid(dots / hc) * y).
+
+    The SM120 kernel takes contiguous BF16 operands; anything else (an FP32 or
+    otherwise non-BF16 block output, a strided residual) uses the same math in torch.
+    """
+    if (
+        block_output.dtype == torch.bfloat16
+        and residual.dtype == torch.bfloat16
+        and residual.is_contiguous()
+        and (out is None or out.is_contiguous())
+    ):
+        from sglang.kernels.ops.gemm.hc_boundary_sm120 import hc_boundary_apply_sm120
+
+        return hc_boundary_apply_sm120(block_output.contiguous(), residual, dots, out)
+    hc = dots.shape[-1]
+    weight = 2 * torch.sigmoid(dots.float() / hc)
+    combined = (
+        residual.unflatten(-1, (hc, -1)).float()
+        + weight.unsqueeze(-1) * block_output.float().unsqueeze(-2)
+    ).flatten(-2)
+    if out is None:
+        return combined.to(residual.dtype)
+    return out.copy_(combined)
+
+
+class _PendingCombine(NamedTuple):
+    """A combine deferred into the next stage's fused SM120 mix, which writes
+    the combined streams into the placeholder handed out in its place."""
+
+    block_output: torch.Tensor
+    residual: torch.Tensor
+    gate: _SM120Gate
 
 
 @lru_cache(None)
@@ -75,13 +126,18 @@ class GroupedGemmaRMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if _is_npu:
-            from sgl_kernel_npu.operators.norm import grouped_gemma_rmsnorm
-
-            return grouped_gemma_rmsnorm(
-                x, self.weight, self.group_size, self.variance_epsilon
+            from sgl_kernel_npu.operators.norm import (
+                can_use_grouped_gemma_rmsnorm,
+                grouped_gemma_rmsnorm,
             )
+
+            if can_use_grouped_gemma_rmsnorm(x, self.weight, self.group_size):
+                return grouped_gemma_rmsnorm(
+                    x, self.weight, self.group_size, self.variance_epsilon
+                )
         if (
             self._jit_group_size is not None
+            and not _is_npu
             and x.is_cuda
             and x.dtype in (torch.bfloat16, torch.float16)
         ):
@@ -108,6 +164,12 @@ class GroupedGemmaRMSNorm(nn.Module):
                 x_grouped * torch.rsqrt(variance + self.variance_epsilon)
             ).flatten(-2)
         return (x_norm * (1.0 + self.weight.float())).to(input_dtype)
+
+
+def _sm120_qwen_request_rows() -> int:
+    from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
+
+    return sm120_qwen_request_rows()
 
 
 class GatedResidual(nn.Module):
@@ -163,6 +225,20 @@ class GatedResidual(nn.Module):
                 and lowrank > 0
                 and lowrank % 8 == 0
             )
+            self._sm120_mix_ok = (
+                not _is_npu
+                and torch.cuda.is_available()
+                and torch.cuda.get_device_capability() == (12, 0)
+                and self.hc_count == 4
+                and self.hidden_size == 2048
+                and lowrank == 256
+                and config.hc_per_branch_norm
+                and config.params_dtype == torch.bfloat16
+            )
+            self._sm120_boundary_ok = (
+                self._sm120_mix_ok
+                and not envs.SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION.get()
+            )
             self._mix_up_weight_padded = None
             # Resolved on the first mix(), once the weights are final.
             self._mix_flydsl_ok = None
@@ -190,6 +266,7 @@ class GatedResidual(nn.Module):
         self._fused_hc_weights = None
         self._fused_hc_weight_key = None
 
+        self._use_combine = use_combine
         self._gate_stream = None
         if use_combine:
             self.block_inject_weight = nn.Linear(
@@ -321,6 +398,52 @@ class GatedResidual(nn.Module):
         # The fused combine never reads the normed slot.
         return mixed_input, (hyper_input, hyper_input, inject_logits)
 
+    def _sm120_boundary_mix(
+        self, hyper_input: torch.Tensor, pending: Optional[_PendingCombine]
+    ):
+        """Fused SM120 mix for one Qwen request's rows (<= 16), applying a pending combine first;
+        None when the operands do not fit it."""
+        if not (
+            self._sm120_boundary_ok
+            and hyper_input.ndim == 2
+            and 1 <= hyper_input.shape[0] <= min(16, _sm120_qwen_request_rows())
+            and not is_batch_invariant_mode_enabled()
+        ):
+            return None
+        from sglang.kernels.ops.gemm.hc_boundary_sm120 import hc_boundary_sm120
+        from sglang.kernels.ops.gemm.hc_mix_sm120 import can_use_hc_mix_sm120
+
+        down = self.input_mix_weight_down.weight
+        up = self.input_mix_weight_up.weight
+        source = hyper_input if pending is None else pending.residual
+        if not can_use_hc_mix_sm120(
+            source, down, up, self.hc_count, self.hidden_size, self.hc_norm.weight
+        ):
+            return None
+        if pending is not None and not (
+            pending.block_output.is_contiguous()
+            and pending.block_output.dtype == torch.bfloat16
+            and hyper_input.is_contiguous()
+        ):
+            return None
+        mixed, combined, normed, gate = hc_boundary_sm120(
+            source,
+            self.hc_norm.weight,
+            down,
+            up,
+            self.block_inject_weight.weight if self._use_combine else None,
+            self.hc_norm.variance_epsilon,
+            combine=(
+                None if pending is None else (pending.block_output, pending.gate.dots)
+            ),
+            x_out=None if pending is None else hyper_input,
+        )
+        return mixed, (
+            combined,
+            normed,
+            None if gate is None else _SM120Gate(gate),
+        )
+
     def mix(
         self,
         hyper_input: torch.Tensor,
@@ -343,6 +466,66 @@ class GatedResidual(nn.Module):
             and flydsl_hc_mix_supported(hyper_input, True)
         ):
             return self._fused_mix(hyper_input, sumsq=prepared_norm)
+
+        if isinstance(prepared_norm, _PendingCombine):
+            fused = self._sm120_boundary_mix(hyper_input, prepared_norm)
+            if fused is not None:
+                return fused
+            pending = prepared_norm
+            _apply_sm120_gate(
+                pending.block_output, pending.residual, pending.gate.dots, hyper_input
+            )
+            prepared_norm = None
+        elif prepared_norm is None:
+            fused = self._sm120_boundary_mix(hyper_input, None)
+            if fused is not None:
+                return fused
+
+        # One request's rows on SM120 Qwen (at most the kernel's 16). Past 16 rows
+        # the generic mix rounds differently, so batch-invariant mode stays on it.
+        if (
+            self._sm120_mix_ok
+            and hyper_input.ndim == 2
+            and hyper_input.shape[0] <= min(16, _sm120_qwen_request_rows())
+            and not is_batch_invariant_mode_enabled()
+        ):
+            from sglang.kernels.ops.gemm.hc_mix_sm120 import (
+                can_use_hc_mix_sm120,
+                hc_mix_sm120,
+                hc_norm_mix_sm120,
+            )
+
+            down = self.input_mix_weight_down.weight
+            up = self.input_mix_weight_up.weight
+            if prepared_norm is None:
+                if can_use_hc_mix_sm120(
+                    hyper_input,
+                    down,
+                    up,
+                    self.hc_count,
+                    self.hidden_size,
+                    self.hc_norm.weight,
+                ):
+                    mixed_input, hyper_input_normed = hc_norm_mix_sm120(
+                        hyper_input,
+                        self.hc_norm.weight,
+                        down,
+                        up,
+                        self.hc_norm.variance_epsilon,
+                    )
+                    return mixed_input, (hyper_input, hyper_input_normed, None)
+            else:
+                assert self.config.hc_per_branch_norm
+                assert prepared_norm.shape == hyper_input.shape
+                if can_use_hc_mix_sm120(
+                    prepared_norm,
+                    down,
+                    up,
+                    self.hc_count,
+                    self.hidden_size,
+                ):
+                    mixed_input = hc_mix_sm120(prepared_norm, down, up)
+                    return mixed_input, (hyper_input, prepared_norm, None)
 
         if prepared_norm is not None:
             assert self.config.hc_per_branch_norm
@@ -477,6 +660,13 @@ class GatedResidual(nn.Module):
                 h=hyper_input, y=block_output.contiguous(), g=partials
             )
             return out, (sumsq if next_norm is not None else None)
+        if isinstance(partials, _SM120Gate):
+            if next_norm is not None and block_output.shape[0] > 0:
+                # The next stage's mix fills the placeholder before any read of it.
+                return torch.empty_like(hyper_input), _PendingCombine(
+                    block_output, hyper_input, partials
+                )
+            return self.combine(block_output, residuals), None
         if (
             partials is not None
             and next_norm is not None
@@ -533,6 +723,8 @@ class GatedResidual(nn.Module):
             return hc_apply_inject(
                 h=hyper_input, y=block_output.contiguous(), g=partials
             )[0]
+        if isinstance(partials, _SM120Gate):
+            return _apply_sm120_gate(block_output, hyper_input, partials.dots)
         if partials is not None:
             from sglang.kernels.ops.elementwise.hc_combine_decode import (
                 hc_combine_apply,
