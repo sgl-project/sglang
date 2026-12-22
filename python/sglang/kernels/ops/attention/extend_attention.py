@@ -233,6 +233,24 @@ def tanh(x):
 
 
 @triton.jit
+def _merge_attention_sink(acc, deno, e_max, sink, USE_EXP2: tl.constexpr):
+    # Fold in the zero-value sink after P.V so a large sink cannot underflow
+    # low-precision P. With no visible KV, the sink alone has weight 1 and
+    # LSE = sink (even for a disabled -inf sink); ignore the tile's dummy max.
+    no_kv = deno == 0.0
+    merged_max = tl.where(no_kv, sink, tl.maximum(e_max, sink))
+    shift = tl.where(no_kv, 0.0, merged_max)
+    sink_shifted = tl.where(no_kv, 0.0, sink - shift)
+    if USE_EXP2:
+        rescale = tl.exp2(e_max - shift)
+        weight = tl.exp2(sink_shifted)
+    else:
+        rescale = tl.exp(e_max - shift)
+        weight = tl.exp(sink_shifted)
+    return acc * rescale[:, None], deno * rescale + weight, merged_max
+
+
+@triton.jit
 def _copy_unified_indices_kernel(
     # Input buffers
     prefix_kv_indptr,
@@ -920,11 +938,10 @@ def _fwd_kernel(
             e_max = n_e_max
 
     if HAS_SINK:
-        cur_sink = tl.load(sink_ptr + cur_head)
+        cur_sink = tl.load(sink_ptr + cur_head).to(tl.float32)
         if USE_EXP2:
-            deno += tl.exp2(cur_sink * LOG2E - e_max)
-        else:
-            deno += tl.exp(cur_sink - e_max)
+            cur_sink *= LOG2E
+        acc, deno, e_max = _merge_attention_sink(acc, deno, e_max, cur_sink, USE_EXP2)
 
     # A ragged prefix chunk can be empty for some requests. Represent an empty
     # partial as output=0 and LSE=-inf so merge_state ignores it exactly.
@@ -1622,8 +1639,8 @@ def _fwd_kernel_unified(
 
     # Handle sink tokens
     if HAS_SINK:
-        cur_sink = tl.load(sink_ptr + cur_head)
-        deno += tl.exp(cur_sink - e_max)
+        cur_sink = tl.load(sink_ptr + cur_head).to(tl.float32)
+        acc, deno, e_max = _merge_attention_sink(acc, deno, e_max, cur_sink, False)
 
     if STORE_LSE:
         offs_lse = (
