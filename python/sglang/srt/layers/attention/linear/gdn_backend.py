@@ -21,6 +21,7 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
 from sglang.kernels.ops.mamba.gdn_prefill_track import (
     gdn_track_conv_window,
     gdn_track_ssm_state,
+    gdn_zero_padding_tail,
 )
 from sglang.kernels.ops.mamba.kda_prefill_track import kda_track_ssm_state
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
@@ -38,7 +39,6 @@ from sglang.srt.layers.attention.linear.kda_prefill_graph import (
     KDAPrefillTrackRows,
     build_track_rows,
 )
-from sglang.srt.layers.attention.linear.kernels.gdn_cutedsl import CuteDSLGDNKernel
 from sglang.srt.layers.attention.linear.kernels.gdn_flydsl import (
     FlyDSLGDNKernel,
     create_flydsl_gdn_kernel,
@@ -900,7 +900,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             supported = supported and buckets_keep_chunk_o_block_size(
                 get_prefill_num_tokens_to_capture(capture_tokens)
             )
-        elif isinstance(extend_kernel, CuteDSLGDNKernel):
+        elif extend_kernel.supports_cutedsl_prefill_graph:
             from sglang.kernels.arch import current_arch
 
             supported = (
@@ -973,20 +973,32 @@ class GDNAttnBackend(MambaAttnBackendBase):
         forward_batch: ForwardBatch,
         cache_indices: torch.Tensor,
     ) -> None:
+        is_idle = (
+            forward_batch.logical_forward_mode.is_idle()
+            or getattr(forward_batch, "global_num_token_non_padded_cpu", None) == 0
+        )
+        if is_idle:
+            extend_seq_lens = []
+        else:
+            extend_seq_lens = list(forward_batch.extend_seq_lens_cpu)
+            real_bs = forward_batch._original_batch_size
+            if real_bs is not None and real_bs < len(extend_seq_lens):
+                extend_seq_lens = extend_seq_lens[:real_bs]
+        bs = len(extend_seq_lens)
         if forward_batch.mamba_track_indices is not None:
             # Same one-time in-place translation as the eager metadata path.
             forward_batch.mamba_track_indices = self._translate_mamba_indices(
                 forward_batch.mamba_track_indices
             )
         track_rows = None
-        if forward_batch.mamba_track_mask is not None:
+        if forward_batch.mamba_track_mask is not None and bs > 0:
             assert meta.track, (
                 "prefix-cache track batch replayed on a bucket captured without "
                 "track tables"
             )
             track_rows = self._prefill_graph_track_rows(forward_batch)
         meta.fill(
-            extend_seq_lens=list(forward_batch.extend_seq_lens_cpu),
+            extend_seq_lens=extend_seq_lens,
             cache_indices=cache_indices,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
             track_rows=track_rows,
@@ -994,17 +1006,19 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 forward_batch, "retained_recurrent_state", None
             ),
         )
-        if track_rows is None and forward_batch.mamba_track_indices is not None:
-            meta.track_dst[: forward_batch.batch_size].copy_(
-                forward_batch.mamba_track_indices
-            )
+        if (
+            track_rows is None
+            and bs > 0
+            and forward_batch.mamba_track_indices is not None
+        ):
+            meta.track_dst[:bs].copy_(forward_batch.mamba_track_indices[:bs])
         self.prefill_graph_metadata = meta
         self.forward_metadata = ForwardMetadata(
             query_start_loc=meta.cu_seqlens,
             mamba_cache_indices=meta.cache_indices,
             mamba_track_indices=None
-            if forward_batch.mamba_track_indices is None
-            else meta.track_dst[: forward_batch.batch_size],
+            if forward_batch.mamba_track_indices is None or bs == 0
+            else meta.track_dst[:bs],
         )
 
     def _prefill_graph_track_rows(
@@ -1528,11 +1542,18 @@ class GDNAttnBackend(MambaAttnBackendBase):
         """forward_extend's plain-extend chain on a captured bucket's static
         tables, so every launch grid depends only on the bucket. Rows past the
         batch belong to no sequence; chunk_fwd_o leaves them zero."""
-        if not isinstance(
-            self.kernel_dispatcher.extend_kernel, (TritonGDNKernel, CuteDSLGDNKernel)
+        extend_kernel = self.kernel_dispatcher.extend_kernel
+        if not (
+            isinstance(extend_kernel, TritonGDNKernel)
+            or extend_kernel.supports_cutedsl_prefill_graph
         ):
             raise RuntimeError("only an external prefill body captures this extend")
+        from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
+            capture_layer_wait,
+        )
+
         meta = self.prefill_graph_metadata
+        capture_layer_wait(layer.layer_id)
         layer_cache = self.state_layer_cache(layer.layer_id)
         conv_states = layer_cache.conv[0]
         ssm_states = layer_cache.temporal
@@ -1558,6 +1579,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
             activation=layer.activation,
             block_table=meta.conv_block_table,
         ).transpose(0, 1)
+        if extend_kernel.supports_cutedsl_prefill_graph:
+            # causal_conv1d_fn_triton leaves padded tail rows unwritten; zero
+            # them so CuTeDSL's K/V TMA loads never propagate stale NaNs.
+            gdn_zero_padding_tail(mixed_qkv, meta.num_logical_tokens)
         query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
         g, beta = self._prefill_gates(layer, a, b)
         # As in eager forward_extend: a snapshot-capable kernel writes each tracked

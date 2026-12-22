@@ -16,6 +16,7 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.cutedsl_gdn import (
     cutedsl_fused_sigmoid_gating_delta_rule_update,
 )
+from sglang.kernels.ops.mamba.gdn_prefill_track import gdn_zero_padding_tail
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
@@ -35,6 +36,8 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
     unsupported; callers should query :attr:`supports_prefill` and fall back
     to another backend (e.g. Triton).
     """
+
+    supports_cutedsl_prefill_graph: bool = True
 
     def __init__(self):
         # The extend kernel uses tcgen05/TMA-bulk-swizzle features that exist
@@ -148,10 +151,9 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
             chunk_indices, chunk_offsets = self._prepare_meta_fn(
                 cu_seqlens, total_seq_len, chunk_size=64
             )
-        # Inside CUDA-graph replay, padded rows past the batch are not written by
-        # o_cutedsl; zero-init matches Triton chunk_fwd_o's zero-tail contract.
-        core_attn_out = torch.zeros_like(v_in[0]) if in_graph else None
-        need_h = in_graph or needs_track_state
+        extend_kwargs = {}
+        if needs_track_state:
+            extend_kwargs["return_intermediate_states"] = True
 
         res = self._extend_fn(
             q=q_norm,
@@ -163,15 +165,18 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
-            core_attn_out=core_attn_out,
             initial_state_indices=ssm_cache_indices,
-            return_intermediate_states=need_h,
+            **extend_kwargs,
         )
-        if need_h:
+        if needs_track_state:
             output, _, h = res
         else:
             output, _ = res
             h = None
+        if in_graph:
+            # Inside CUDA-graph replay, o_cutedsl leaves padded rows past
+            # cu_seqlens[-1] unwritten; zero only that tail (no-op when full).
+            gdn_zero_padding_tail(output[0], cu_seqlens[-1:])
 
         # Match Triton extend interface: (output, last_recurrent_state, h).
         # The kernel already wrote state back into the pool in place.

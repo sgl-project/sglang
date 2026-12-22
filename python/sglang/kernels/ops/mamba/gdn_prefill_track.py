@@ -151,3 +151,59 @@ def gdn_track_ssm_state(
         numel,
         BLOCK=block,
     )
+
+
+@triton.jit
+def _gdn_zero_padding_tail_kernel(
+    x_ptr,
+    num_logical_tokens_ptr,
+    num_tokens,
+    row_elems,
+    stride_t,
+    BLOCK_T: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    num_logical = tl.load(num_logical_tokens_ptr)
+    t_start = tl.program_id(0) * BLOCK_T
+    if t_start + BLOCK_T <= num_logical:
+        return
+    offs_t = t_start + tl.arange(0, BLOCK_T)
+    mask_t = (offs_t >= num_logical) & (offs_t < num_tokens)
+    zeros = tl.zeros((BLOCK_T, BLOCK_D), dtype=x_ptr.dtype.element_ty)
+    for d_start in range(0, row_elems, BLOCK_D):
+        offs_d = d_start + tl.arange(0, BLOCK_D)
+        mask_d = offs_d < row_elems
+        ptrs = x_ptr + offs_t[:, None].to(tl.int64) * stride_t + offs_d[None, :]
+        tl.store(ptrs, zeros, mask=mask_t[:, None] & mask_d[None, :])
+
+
+def gdn_zero_padding_tail(
+    x: torch.Tensor,
+    num_logical_tokens: torch.Tensor,
+) -> None:
+    """Zero rows ``[num_logical_tokens[0] : x.shape[0]]`` of ``x`` in place.
+
+    CUDA-graph safe with a fixed grid over ``x.shape[0]``: blocks strictly
+    before ``num_logical_tokens[0]`` return immediately without touching memory.
+    """
+    num_tokens = x.shape[0]
+    if num_tokens == 0:
+        return
+    x_2d = x.view(num_tokens, -1)
+    assert x_2d.stride(1) == 1, "inner dimensions must be contiguous"
+    if not x.is_cuda:
+        n = int(num_logical_tokens.item())
+        if n < num_tokens:
+            x_2d[n:].zero_()
+        return
+    block_t = 64
+    block_d = 1024
+    _gdn_zero_padding_tail_kernel[(triton.cdiv(num_tokens, block_t),)](
+        x_2d,
+        num_logical_tokens,
+        num_tokens,
+        x_2d.shape[1],
+        x_2d.stride(0),
+        BLOCK_T=block_t,
+        BLOCK_D=block_d,
+    )

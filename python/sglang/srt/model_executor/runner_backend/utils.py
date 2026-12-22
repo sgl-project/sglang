@@ -70,12 +70,12 @@ def _resolve_breakable_backend_cls(
 
 
 def _needs_hicache_event_capture(model_runner: ModelRunner) -> bool:
-    """Captured KDA state reads need graph-managed HiCache dependencies."""
-    # KDA captures linear extend inside BCG, so the pool accessor's Python
+    """Captured KDA/GDN state reads need graph-managed HiCache dependencies."""
+    # KDA and GDN capture linear extend inside BCG, so the pool accessor's Python
     # layer wait runs only during capture. Replay needs explicit event waits.
     # Other linear backends break to eager extend and rerun the pool waits.
     # Captured metadata in unrelated backends (e.g. DeepSeek V4) does not mean
-    # they capture KDA state reads and need this mechanism.
+    # they capture KDA/GDN state reads and need this mechanism.
     backend = model_runner.attn_backend
     memory = get_memory()
     loads_layer_wise = (
@@ -87,9 +87,13 @@ def _needs_hicache_event_capture(model_runner: ModelRunner) -> bool:
     ):
         return False
 
+    from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
     from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
 
-    return isinstance(getattr(backend, "linear_attn_backend", None), KDAAttnBackend)
+    return isinstance(
+        getattr(backend, "linear_attn_backend", None),
+        (KDAAttnBackend, GDNAttnBackend),
+    )
 
 
 def resolve_decode_backend(

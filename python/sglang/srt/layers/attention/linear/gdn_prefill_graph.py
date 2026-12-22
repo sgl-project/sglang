@@ -168,14 +168,15 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
         # A pinned block from the caching host allocator keeps the copy
         # asynchronous and is not reused before the copy completes.
         self.packed.copy_(torch.from_numpy(self.host).pin_memory(), non_blocking=True)
-        self.cache_indices[:bs].copy_(cache_indices[:bs])
+        if bs > 0:
+            self.cache_indices[:bs].copy_(cache_indices[:bs])
+            torch.gt(extend_prefix_lens[:bs], 0, out=self.has_initial_state[:bs])
+            if retained_recurrent_state is not None:
+                self.has_initial_state[:bs].logical_or_(retained_recurrent_state[:bs])
+            if track_rows is not None:
+                self.track_dst[:bs].copy_(track_rows.dst[:bs])
         self.cache_indices[bs:].fill_(PAD_SLOT_ID)
-        torch.gt(extend_prefix_lens[:bs], 0, out=self.has_initial_state[:bs])
-        if retained_recurrent_state is not None:
-            self.has_initial_state[:bs].logical_or_(retained_recurrent_state[:bs])
         self.has_initial_state[bs:].fill_(False)
-        if track_rows is not None:
-            self.track_dst[:bs].copy_(track_rows.dst[:bs])
 
     def _write_host_tables(
         self, *, lens: np.ndarray, track_rows: Optional[KDAPrefillTrackRows]
@@ -196,7 +197,10 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
         # kernel masks or returns on.
         n_chunks = (lens + GDN_CHUNK_SIZE - 1) // GDN_CHUNK_SIZE
         o = self._write_pairs(
-            o=0, counts=n_chunks, rows=self.max_chunks, pad=(0, int(n_chunks[0]))
+            o=0,
+            counts=n_chunks,
+            rows=self.max_chunks,
+            pad=(0, int(n_chunks[0]) if bs > 0 else 0),
         )
         n_blocks = (lens + CAUSAL_CONV1D_FWD_BLOCK_M - 1) // CAUSAL_CONV1D_FWD_BLOCK_M
         o = self._write_pairs(

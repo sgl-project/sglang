@@ -291,6 +291,7 @@ def test_gdn_chunk_cutedsl_padded_cuda_graph_replay(state_dtype: torch.dtype):
     """Padded GDNPrefillGraphMetadata tables capture cleanly in a CUDA graph,
     replay with different active sequence counts/lengths, leave padded output
     rows zero and pool slot 0 untouched, and return valid chunk states h."""
+    from sglang.kernels.ops.mamba.gdn_prefill_track import gdn_zero_padding_tail
     from sglang.srt.layers.attention.linear.gdn_prefill_graph import (
         GDNPrefillGraphMetadata,
     )
@@ -376,8 +377,8 @@ def test_gdn_chunk_cutedsl_padded_cuda_graph_replay(state_dtype: torch.dtype):
 
     # Warmup & capture with 2 sequences (padded tail = 14 empty seqs with PAD_SLOT_ID).
     _fill_batch([32, 64], [3, 7])
-    out_buf.zero_()
-    _, _, h_cap = chunk_gated_delta_rule_cutedsl(
+    out_buf.fill_(float("nan"))
+    chunk_gated_delta_rule_cutedsl(
         q=q_buf,
         k=k_buf,
         v=v_buf,
@@ -391,11 +392,11 @@ def test_gdn_chunk_cutedsl_padded_cuda_graph_replay(state_dtype: torch.dtype):
         initial_state_indices=meta.cache_indices,
         return_intermediate_states=True,
     )
+    gdn_zero_padding_tail(out_buf, meta.cu_seqlens[-1:])
     torch.cuda.synchronize()
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out_buf.zero_()
         g_out, _, g_h = chunk_gated_delta_rule_cutedsl(
             q=q_buf,
             k=k_buf,
@@ -410,6 +411,7 @@ def test_gdn_chunk_cutedsl_padded_cuda_graph_replay(state_dtype: torch.dtype):
             initial_state_indices=meta.cache_indices,
             return_intermediate_states=True,
         )
+        gdn_zero_padding_tail(out_buf, meta.cu_seqlens[-1:])
     torch.cuda.synchronize()
 
     # Replay with a different batch (3 seqs, non-multiple of 64, slot 0 NOT used).
@@ -421,6 +423,7 @@ def test_gdn_chunk_cutedsl_padded_cuda_graph_replay(state_dtype: torch.dtype):
         replay_lens, replay_slots
     )
     total = sum(replay_lens)
+    out_buf.fill_(float("nan"))
 
     graph.replay()
     torch.cuda.synchronize()
@@ -453,6 +456,244 @@ def test_gdn_chunk_cutedsl_padded_cuda_graph_replay(state_dtype: torch.dtype):
     # Returned chunk-boundary states h match eager on all active chunks.
     active_chunks = int(co_ref[-1].item())
     assert torch.equal(g_h[:, :active_chunks], h_ref[:, :active_chunks])
+
+    # Replay an idle DP rank (0 logical sequences / 0 logical chunks):
+    # output must be zeroed and the state pool untouched.
+    pool_idle_before = pool.clone()
+    out_buf.fill_(float("nan"))
+    meta.fill(
+        extend_seq_lens=[],
+        cache_indices=torch.empty(0, device="cuda", dtype=torch.int32),
+        extend_prefix_lens=torch.empty(0, device="cuda", dtype=torch.int32),
+        track_rows=None,
+    )
+    assert meta.chunk_offsets[-1].item() == 0
+    graph.replay()
+    torch.cuda.synchronize()
+    assert not torch.isnan(g_out).any()
+    assert torch.count_nonzero(g_out).item() == 0
+    assert torch.equal(pool, pool_idle_before)
+
+
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_gdn_backend_cutedsl_prefill_graph_nan_padding_and_idle_rank(
+    state_dtype: torch.dtype,
+):
+    """End-to-end GDNAttnBackend._forward_extend_in_graph with CuteDSLGDNKernel:
+    1) NaN-poisoned conv output tail (112 tokens in a 128-token bucket) must not
+       leak NaNs into real outputs or SSM states.
+    2) An idle DP rank dummy batch (full-bucket dummy sequence with slot -1) must
+       produce zero logical chunks, all-zero output, and untouched pools."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from sglang.kernels.ops.mamba import causal_conv1d_triton as conv_mod
+    from sglang.srt.layers.attention.linear.gdn_backend import (
+        GDNAttnBackend,
+        GDNKernelDispatcher,
+    )
+    from sglang.srt.layers.attention.linear.gdn_prefill_graph import (
+        GDNPrefillGraphMetadata,
+    )
+    from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
+    from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
+    from sglang.srt.mem_cache.kv.decl import STATE_PART
+    from sglang.srt.mem_cache.kv.router import KVLayerRouter
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    torch.manual_seed(31)
+    bucket = 128
+    max_seqs = 16
+    num_k_heads, num_v_heads, head_dim, conv_w = 4, 8, 128, 4
+    dim = (2 * num_k_heads + num_v_heads) * head_dim
+    num_slots = 32
+
+    def _make_layer():
+        return SimpleNamespace(
+            layer_id=0,
+            num_q_heads=num_k_heads,
+            num_k_heads=num_k_heads,
+            num_v_heads=num_v_heads,
+            head_q_dim=head_dim,
+            head_k_dim=head_dim,
+            head_v_dim=head_dim,
+            q_dim=num_k_heads * head_dim,
+            k_dim=num_k_heads * head_dim,
+            v_dim=num_v_heads * head_dim,
+            conv_weights=(torch.randn(dim, conv_w, device="cuda") * 0.2).to(
+                torch.bfloat16
+            ),
+            bias=None,
+            activation="silu",
+            A_log=(torch.randn(num_v_heads, device="cuda") * 0.2).to(torch.float32),
+            dt_bias=(torch.randn(num_v_heads, device="cuda") * 0.2).to(torch.float32),
+        )
+
+    class _TestGDNAttnBackend(GDNAttnBackend):
+        def __init__(self, conv_pool, ssm_pool):
+            self.state_pool = None
+            cache = SimpleNamespace(conv=[conv_pool], temporal=ssm_pool)
+            self.req_to_token_pool = SimpleNamespace(
+                get_mamba_indices=lambda req_pool_indices: (req_pool_indices + 1).to(
+                    torch.int32
+                ),
+            )
+            self._state_ids = IdSpace(key=("state", None))
+            pool = SimpleNamespace(layer_transfer_counter=None, start_layer=0)
+            pool.layer_router = KVLayerRouter.from_layer_maps(pool, (), owner="full")
+            pool.layer_router.bind_part(
+                sub_pool="state",
+                part=STATE_PART,
+                view=SimpleNamespace(mamba2_layer_cache=lambda layer_id: cache),
+                indices={0: 0},
+            )
+            self.token_to_kv_pool = pool
+            self.device = torch.device("cuda")
+            self._mamba_chunk_size = 64
+            self.conv_states_shape = conv_pool.shape
+            self.accept_count = None
+            self.prefill_graph_metadata = None
+            self.mis_metadata = None
+            self._use_strided_target_verify_qkv = False
+            self.kernel_dispatcher = GDNKernelDispatcher(
+                LinearAttnKernelBackend.CUTEDSL,
+                LinearAttnKernelBackend.CUTEDSL,
+                LinearAttnKernelBackend.TRITON,
+            )
+
+    def _make_backend(conv_pool, ssm_pool):
+        return _TestGDNAttnBackend(conv_pool, ssm_pool)
+
+    def _make_batch(extend_lens, prefix_lens, *, idle=False):
+        bs = len(extend_lens)
+        starts = [sum(extend_lens[:i]) for i in range(bs)]
+        return SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            logical_forward_mode=ForwardMode.IDLE if idle else ForwardMode.EXTEND,
+            batch_size=bs,
+            _original_batch_size=0 if idle else None,
+            global_num_token_non_padded_cpu=0 if idle else sum(extend_lens),
+            req_pool_indices=torch.arange(bs, device="cuda"),
+            extend_seq_lens=torch.tensor(extend_lens, device="cuda", dtype=torch.int32),
+            extend_prefix_lens=torch.tensor(
+                prefix_lens, device="cuda", dtype=torch.int32
+            ),
+            extend_start_loc=torch.tensor(starts, device="cuda", dtype=torch.int32),
+            extend_seq_lens_cpu=list(extend_lens),
+            extend_prefix_lens_cpu=list(prefix_lens),
+            tbo_parent_token_range=None,
+            multi_item_delimiter_indices=None,
+            mamba_track_mask=None,
+            mamba_track_indices=None,
+            mamba_track_seqlens=None,
+            mamba_prefill_track_mask_cpu=None,
+            mamba_track_seqlens_cpu=None,
+        )
+
+    layer = _make_layer()
+    conv_pool = (torch.randn(num_slots, dim, conv_w - 1, device="cuda") * 0.2).to(
+        torch.bfloat16
+    )
+    ssm_pool = (
+        torch.randn(num_slots, num_v_heads, head_dim, head_dim, device="cuda") * 0.05
+    ).to(state_dtype)
+    backend = _make_backend(conv_pool, ssm_pool)
+
+    mixed = torch.zeros(bucket, dim, device="cuda", dtype=torch.bfloat16)
+    a = torch.zeros(bucket, num_v_heads, device="cuda", dtype=torch.bfloat16)
+    b = torch.zeros(bucket, num_v_heads, device="cuda", dtype=torch.bfloat16)
+
+    meta = GDNPrefillGraphMetadata.allocate(
+        num_tokens=bucket,
+        max_seqs_cap=max_seqs,
+        track=False,
+        cache_index_dtype=torch.int32,
+        device=torch.device("cuda"),
+    )
+    cap_batch = _make_batch([bucket], [0])
+    backend._fill_prefill_graph_metadata(
+        meta=meta,
+        forward_batch=cap_batch,
+        cache_indices=backend._prefill_graph_cache_indices(cap_batch),
+    )
+    snapshot = (conv_pool.clone(), ssm_pool.clone())
+
+    real_empty_like = conv_mod.torch.empty_like
+
+    def _nan_empty_like(t, *args, **kw):
+        out = real_empty_like(t, *args, **kw)
+        out.fill_(float("nan"))
+        return out
+
+    with patch.object(conv_mod.torch, "empty_like", side_effect=_nan_empty_like):
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            backend.forward_extend(layer, cap_batch, mixed, a, b)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            g_out = backend.forward_extend(layer, cap_batch, mixed, a, b)
+    conv_pool.copy_(snapshot[0])
+    ssm_pool.copy_(snapshot[1])
+
+    # 1) Replay 112 tokens in a 128-token bucket with NaN-poisoned input & conv tail.
+    lens = [25, 70, 17]
+    prefixes = [0, 64, 0]
+    total = sum(lens)
+    mixed.fill_(float("nan"))
+    a.fill_(float("nan"))
+    b.fill_(float("nan"))
+    mixed[:total].copy_(
+        (torch.randn(total, dim, device="cuda") * 0.2).to(torch.bfloat16)
+    )
+    a[:total].copy_(
+        (torch.randn(total, num_v_heads, device="cuda") * 0.2).to(torch.bfloat16)
+    )
+    b[:total].copy_(
+        (torch.randn(total, num_v_heads, device="cuda") * 0.2).to(torch.bfloat16)
+    )
+
+    ref_conv, ref_ssm = conv_pool.clone(), ssm_pool.clone()
+    ref_backend = _make_backend(ref_conv, ref_ssm)
+    ref_batch = _make_batch(lens, prefixes)
+    ref_backend.init_forward_metadata(ref_batch)
+    ref_out = ref_backend.forward_extend(
+        layer, ref_batch, mixed[:total], a[:total], b[:total]
+    )
+
+    replay_batch = _make_batch(lens, prefixes)
+    backend._fill_prefill_graph_metadata(
+        meta=meta,
+        forward_batch=replay_batch,
+        cache_indices=backend._prefill_graph_cache_indices(replay_batch),
+    )
+    graph.replay()
+    torch.cuda.synchronize()
+
+    assert not torch.isnan(g_out).any(), "NaN leaked from padding tail into output"
+    assert not torch.isnan(ssm_pool).any(), "NaN leaked from padding tail into SSM pool"
+    assert torch.equal(g_out[:, :total], ref_out[:, :total])
+    assert torch.count_nonzero(g_out[:, total:]).item() == 0
+    assert torch.equal(conv_pool, ref_conv)
+    assert torch.equal(ssm_pool, ref_ssm)
+
+    # 2) Replay an idle DP rank (full-bucket dummy sequence with slot -1).
+    idle_conv_before, idle_ssm_before = conv_pool.clone(), ssm_pool.clone()
+    idle_batch = _make_batch([bucket], [0], idle=True)
+    backend._fill_prefill_graph_metadata(
+        meta=meta,
+        forward_batch=idle_batch,
+        cache_indices=backend._prefill_graph_cache_indices(idle_batch),
+    )
+    assert meta.chunk_offsets[-1].item() == 0
+    graph.replay()
+    torch.cuda.synchronize()
+
+    assert not torch.isnan(g_out).any()
+    assert torch.count_nonzero(g_out).item() == 0
+    assert torch.equal(conv_pool, idle_conv_before)
+    assert torch.equal(ssm_pool, idle_ssm_before)
 
 
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
