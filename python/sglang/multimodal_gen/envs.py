@@ -182,6 +182,11 @@ if TYPE_CHECKING:
     SGLANG_USE_ROCM_VAE_CONV2D: bool
     SGLANG_USE_ROCM_VAE_CONV2D_BF16: bool
     SGLANG_USE_ROCM_AITER_TGEMM: bool
+    SGLANG_ROCM_MHA_V4: bool
+    SGLANG_DIFFUSION_AITER_FP8_ATTN: bool
+    SGLANG_USE_ROCM_FLYDSL: bool
+    SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT: bool
+    SGLANG_ROCM_VAE_NATIVE_CONV3D: bool
     SGLANG_USE_NVENC: bool
 
 
@@ -518,6 +523,17 @@ _register_bool("SGLANG_USE_ROCM_VAE_CONV2D_BF16")
 # ROCm: route unquantized bf16/fp16 linears through aiter tgemm, which picks
 # the backend per (M, N, K) from aiter's bf16_tuned_gemm CSVs
 _register_bool("SGLANG_USE_ROCM_AITER_TGEMM")
+# ROCm: dispatch BF16 head-dim-128 dense attention to the aiter MHA v4 kernel
+_register_bool("SGLANG_ROCM_MHA_V4")
+# ROCm: quantize eligible DiT attention to FP8 before the aiter FMHA FP8 kernel
+_register_bool("SGLANG_DIFFUSION_AITER_FP8_ATTN")
+# ROCm: FlyDSL fused (residual +) norm + scale/shift
+_register_bool("SGLANG_USE_ROCM_FLYDSL")
+# ROCm: FP32-compute Triton LayerNorm + scale/shift
+_register_bool("SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT")
+# ROCm: keep the Conv3d weight so the VAE runs one native conv3d instead of the
+# temporal unfold
+_register_bool("SGLANG_ROCM_VAE_NATIVE_CONV3D")
 # Use NVENC to accelerate video output encoding on the GPU.
 _register_bool("SGLANG_USE_NVENC")
 
