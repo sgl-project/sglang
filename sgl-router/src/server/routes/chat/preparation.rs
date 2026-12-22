@@ -2411,7 +2411,9 @@ mod tests {
     fn tokenizer_ctx() -> Preprocessor {
         let tokenizer = std::fs::read_to_string("tests/fixtures/tiny_tokenizer.json").unwrap();
         let mut tokenizer: Value = serde_json::from_str(&tokenizer).unwrap();
-        tokenizer["post_processor"] = json!({"type": "TemplateProcessing", "pair": [], "single": [
+        tokenizer["post_processor"] = json!({"type": "TemplateProcessing",
+            "pair": [{"Sequence": {"id": "A", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}}],
+            "single": [
             {"SpecialToken": {"id": "<|endoftext|>", "type_id": 0}},
             {"Sequence": {"id": "A", "type_id": 0}}],
             "special_tokens": {"<|endoftext|>": {"id": "<|endoftext|>", "ids": [256], "tokens": ["<|endoftext|>"]}}});

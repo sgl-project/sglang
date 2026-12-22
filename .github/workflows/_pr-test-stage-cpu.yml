@@ -13,7 +13,7 @@ on:
         type: string
         required: true
       gate:
-        description: 'check_changes output that gates the job in place of main_package / processor / server_args_docs / vlm; empty keeps those.'
+        description: 'check_changes output that gates the job in place of main_package / processor / server_args_docs (plus vlm fallback when vlm-test-cpu has no partition); empty keeps those.'
         type: string
         default: ''
       suites:
@@ -65,7 +65,7 @@ jobs:
     # `needs` context it guards actually lives. A lane with no files to run
     # has no partitions entry.
     if: |
-      inputs.gate == '' && (fromJson(inputs.check_changes).main_package == 'true' || fromJson(inputs.check_changes).processor == 'true' || fromJson(inputs.check_changes).server_args_docs == 'true' || fromJson(inputs.check_changes).vlm == 'true') ||
+      inputs.gate == '' && (fromJson(inputs.check_changes).main_package == 'true' || fromJson(inputs.check_changes).processor == 'true' || fromJson(inputs.check_changes).server_args_docs == 'true' || (fromJson(inputs.check_changes).vlm == 'true' && fromJson(inputs.partitions)['vlm-test-cpu'] == null)) ||
       inputs.gate != '' && fromJson(inputs.check_changes)[inputs.gate] == 'true' && fromJson(inputs.partitions)[inputs.self_name] != null
     runs-on: ubuntu-latest
     timeout-minutes: 240

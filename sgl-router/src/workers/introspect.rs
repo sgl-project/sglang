@@ -25,6 +25,8 @@
 //! `kv_events::discovery::fetch_event_config` directly (it returns
 //! `Result<Option<EventConfig>>`); the manager intentionally doesn't.
 
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use reqwest::header::{HeaderValue, AUTHORIZATION};
@@ -33,7 +35,7 @@ use sglang_processor::openai::OpenAiSettings;
 use tracing::warn;
 use url::Url;
 
-use crate::state::kv_events::EventConfig;
+use crate::state::kv_events::{EventConfig, RankEndpoints};
 
 /// Default timeout for `/server_info`. Conservative for a small JSON
 /// payload served by SGLang's HTTP server.
@@ -370,14 +372,15 @@ pub(crate) fn resolve_event_config(
     worker_url: &str,
     is_bigram: bool,
 ) -> EventConfig {
+    let worker_host = Url::parse(worker_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned));
+    let allow_loopback = worker_host.as_deref().is_some_and(is_loopback_host);
     let host = if matches!(
         block.endpoint_host.as_str(),
-        "*" | "0.0.0.0" | "::" | "[::]"
+        "*" | "0.0.0.0" | "::" | "[::]" | "::ffff:0.0.0.0" | "[::ffff:0.0.0.0]"
     ) {
-        match Url::parse(worker_url)
-            .ok()
-            .and_then(|u| u.host_str().map(|s| s.to_owned()))
-        {
+        match worker_host {
             Some(h) => h,
             None => {
                 warn!(
@@ -390,6 +393,9 @@ pub(crate) fn resolve_event_config(
     } else {
         block.endpoint_host
     };
+    let rank_endpoints = block
+        .rank_endpoints
+        .map(|rows| resolve_rank_endpoints(rows, block.dp_size, worker_url, allow_loopback));
     EventConfig {
         host,
         port_base: block.endpoint_port_base,
@@ -400,7 +406,123 @@ pub(crate) fn resolve_event_config(
         block_size: block.block_size,
         dp_size: block.dp_size,
         is_bigram,
+        rank_endpoints,
     }
+}
+
+fn resolve_rank_endpoints(
+    rows: Vec<RawRankEndpoints>,
+    dp_size: u32,
+    worker_url: &str,
+    allow_loopback: bool,
+) -> BTreeMap<u32, RankEndpoints> {
+    let mut resolved = BTreeMap::new();
+    for row in rows {
+        if row.dp_rank >= dp_size || resolved.contains_key(&row.dp_rank) {
+            warn!(
+                worker_url,
+                dp_rank = row.dp_rank,
+                dp_size,
+                "introspect: ignoring out-of-range or duplicate rank_endpoints row"
+            );
+            continue;
+        }
+        let check = |field: &'static str, raw: Option<String>| -> Option<String> {
+            let raw = raw?;
+            let valid = validate_concrete_tcp_endpoint(&raw, allow_loopback);
+            if valid.is_none() {
+                warn!(worker_url, dp_rank = row.dp_rank, field, endpoint = %raw, "introspect: rejecting invalid concrete TCP endpoint");
+            }
+            valid
+        };
+        let entry = RankEndpoints {
+            endpoint: check("endpoint", row.endpoint),
+            replay_endpoint: check("replay_endpoint", row.replay_endpoint),
+            load_endpoint: check("load_endpoint", row.load_endpoint),
+        };
+        if entry.endpoint.is_some()
+            || entry.replay_endpoint.is_some()
+            || entry.load_endpoint.is_some()
+        {
+            resolved.insert(row.dp_rank, entry);
+        }
+    }
+    resolved
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+        || h.parse::<Ipv6Addr>().is_ok_and(|ip| {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        })
+}
+
+/// Validate a concrete `tcp://<host>:<port>` endpoint advertised in `rank_endpoints`.
+/// Rejects wildcards, port 0, whitespace, malformed authorities, ambiguous numeric
+/// IPv4 shorthands, and loopback targets when the worker itself is non-loopback.
+fn validate_concrete_tcp_endpoint(raw: &str, allow_loopback: bool) -> Option<String> {
+    if raw.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let authority = raw.strip_prefix("tcp://")?;
+    if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
+        return None;
+    }
+    let (host, port_str, is_v6) = if let Some(rest) = authority.strip_prefix('[') {
+        let (h, p) = rest.split_once("]:")?;
+        (h, p, true)
+    } else {
+        let (h, p) = authority.rsplit_once(':')?;
+        if h.is_empty() || h.contains(':') || h == "*" {
+            return None;
+        }
+        (h, p, false)
+    };
+    if port_str.is_empty()
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+        || port_str.parse::<u16>().ok().is_none_or(|p| p == 0)
+    {
+        return None;
+    }
+    if is_v6 {
+        let ip: Ipv6Addr = host.parse().ok()?;
+        let unspec =
+            ip.is_unspecified() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified());
+        if unspec || (!allow_loopback && is_loopback_host(host)) {
+            return None;
+        }
+        return Some(raw.to_owned());
+    }
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        if ip.is_unspecified() || (!allow_loopback && ip.is_loopback()) {
+            return None;
+        }
+        return Some(raw.to_owned());
+    }
+    let stripped = host.strip_suffix('.').unwrap_or(host);
+    let numeric_shorthand = stripped.split('.').all(|lbl| {
+        !lbl.is_empty()
+            && (lbl.bytes().all(|b| b.is_ascii_digit())
+                || lbl
+                    .strip_prefix("0x")
+                    .or_else(|| lbl.strip_prefix("0X"))
+                    .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit())))
+    });
+    let valid_host = !stripped.is_empty()
+        && !numeric_shorthand
+        && stripped.split('.').all(|lbl| {
+            !lbl.is_empty()
+                && lbl.len() <= 63
+                && !lbl.starts_with('-')
+                && !lbl.ends_with('-')
+                && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    (valid_host && (allow_loopback || !is_loopback_host(stripped))).then(|| raw.to_owned())
 }
 
 /// Projection of `/model_info` used by the introspector: the identity the
@@ -504,6 +626,21 @@ pub(crate) struct KvEventsBlock {
     pub replay_endpoint_port_base: Option<u16>,
     pub block_size: u32,
     pub dp_size: u32,
+    /// Authoritative per-rank concrete endpoints for multi-node engines.
+    /// Absent on single-node engines and engines that predate the field.
+    #[serde(default)]
+    pub rank_endpoints: Option<Vec<RawRankEndpoints>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct RawRankEndpoints {
+    pub dp_rank: u32,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub replay_endpoint: Option<String>,
+    #[serde(default)]
+    pub load_endpoint: Option<String>,
 }
 
 #[cfg(test)]
@@ -1083,5 +1220,58 @@ mod tests {
         .await;
         let got = fast_introspector().fetch(&url).await;
         assert!(got.disaggregation_role.is_none());
+    }
+
+    /// `rank_endpoints` is validated field-by-field and, when present, is
+    /// authoritative: a rejected or omitted rank never falls back to the
+    /// scalar `host` + `port_base + dp_rank` derivation, because that
+    /// derivation is exactly the multi-node blind spot the table exists to
+    /// fix.
+    #[test]
+    fn rank_endpoints_are_validated_and_authoritative() {
+        let block: KvEventsBlock = serde_json::from_value(json!({
+            "publisher": "zmq", "endpoint_host": "*", "endpoint_port_base": 5557,
+            "topic": "kv", "load_endpoint_port_base": 5559, "load_topic": "load",
+            "replay_endpoint_port_base": 5558, "block_size": 64, "dp_size": 3,
+            "rank_endpoints": [
+                {"dp_rank": 0, "endpoint": "tcp://10.0.1.10:5557", "replay_endpoint": "tcp://10.0.1.10:5558", "load_endpoint": "tcp://10.0.1.10:5559"},
+                {"dp_rank": 1, "endpoint": "tcp://[fd00::2]:80", "replay_endpoint": "tcp://0.0.0.0:5558", "load_endpoint": "tcp://10.0.2.20:5560"},
+                {"dp_rank": 2, "endpoint": "tcp://127.0.0.1:5559", "replay_endpoint": "tcp://127.1:5560", "load_endpoint": "tcp://[::ffff:0.0.0.0]:5561"}
+            ]
+        }))
+        .unwrap();
+        let cfg = resolve_event_config(block, "http://10.0.1.10:30000", false);
+        assert_eq!(cfg.kv_endpoint(0).as_deref(), Some("tcp://10.0.1.10:5557"));
+        assert_eq!(cfg.kv_endpoint(1).as_deref(), Some("tcp://[fd00::2]:80"));
+        assert_eq!(cfg.replay_endpoint(1), None); // invalid sibling dropped independently
+        assert_eq!(
+            cfg.load_endpoint(1).as_deref(),
+            Some("tcp://10.0.2.20:5560")
+        );
+        assert_eq!(cfg.kv_endpoint(2), None); // remote loopback + shorthands rejected, no scalar fallback
+        assert_eq!(cfg.load_endpoint(2), None);
+
+        // Authoritative empty rank_endpoints never reconstructs from scalars.
+        let empty: KvEventsBlock = serde_json::from_value(json!({
+            "endpoint_host": "*", "endpoint_port_base": 5557, "topic": "kv",
+            "load_endpoint_port_base": 5559, "load_topic": "load",
+            "block_size": 64, "dp_size": 2, "rank_endpoints": []
+        }))
+        .unwrap();
+        let empty_cfg = resolve_event_config(empty, "http://10.0.1.10:30000", false);
+        assert_eq!(empty_cfg.rank_endpoints, Some(BTreeMap::new()));
+        assert_eq!(empty_cfg.kv_endpoint(0), None);
+        assert!(!empty_cfg.has_load_stream());
+
+        // Loopback is allowed when the worker HTTP URL itself is loopback.
+        assert!(validate_concrete_tcp_endpoint("tcp://127.0.0.1:5557", true).is_some());
+        for bad in [
+            "tcp://*:5557",
+            "tcp://10.0.0.1:0",
+            "tcp://0x7f000001:5557",
+            "tcp:// 10.0.0.1:5557",
+        ] {
+            assert!(validate_concrete_tcp_endpoint(bad, true).is_none(), "{bad}");
+        }
     }
 }
