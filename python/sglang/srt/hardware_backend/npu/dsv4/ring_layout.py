@@ -14,13 +14,6 @@ def ring_req_positions(req, positions):
     return req, positions
 
 
-def ring_row_loc(slots, positions, capacity: int) -> torch.Tensor:
-    """Physical row of a request slot's ring for logical ``positions``."""
-    slots = torch.as_tensor(slots, dtype=torch.int64)
-    positions = torch.as_tensor(positions, dtype=torch.int64)
-    return slots * capacity + positions % capacity
-
-
 def identity_page_table(num_rows: int, width: int, device) -> torch.Tensor:
     """Flat workspace page table mapping logical page p to physical page p."""
     cols = max(1, int(width))

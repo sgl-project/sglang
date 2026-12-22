@@ -1613,17 +1613,18 @@ class TestDSV4LowRatioBudget(CustomTestCase):
                 encoder_replay=True,
             ) as planner,
         ):
+            layout = NPUDSV4KVLayout.V41_SWA_FP8
+            dim, dtype = layout.kv_info(448, 64)
             spec = RequestWindowSpec.create(
                 num_slots=3,
                 layers=3,
                 page_size=128,
                 capacity=128,
                 workspace_rows=16384,
-                kv_layout=NPUDSV4KVLayout.V41_SWA_FP8.row_layout(448, 64),
+                kv_layout=layout,
+                flat_row_bytes=dim * dtype.itemsize,
             )
-            memory = NPURequestWindowMemory(
-                spec, dtype=spec.kv_layout.row_dtype, device="cpu"
-            )
+            memory = NPURequestWindowMemory(spec, dtype=dtype, device="cpu")
             self.assertGreaterEqual(planner.request_window_bytes, memory.nbytes)
 
     def test_a3_v41_c2_state_uses_padded_slots_and_ring_alignment(self):

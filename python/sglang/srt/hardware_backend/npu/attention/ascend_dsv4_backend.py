@@ -17,10 +17,12 @@ from sgl_kernel_npu.operators import indexer as npu_indexer_ops
 from sgl_kernel_npu.operators import mem_cache as npu_cache_ops
 from sgl_kernel_npu.operators import norm as npu_norm_ops
 from sgl_kernel_npu.operators import quant as npu_quant_ops
+from typing_extensions import override
 
 from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     late_layer_tail_layout,
 )
+from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import swa_ring_rows
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
@@ -39,7 +41,6 @@ from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
 from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
     ring_page_table,
     ring_req_positions,
-    ring_row_loc,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.deepseek_v4_backend import (
@@ -3927,6 +3928,7 @@ class DeepseekV4AscendAttnBackend(
             in_capture=in_capture,
         )
 
+    @override
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         fm = self.forward_metadata
         verify_in_graph = getattr(fm, "dsv41_verify_metadata_in_graph", False)
@@ -4736,7 +4738,9 @@ class DeepseekV4AscendAttnBackend(
             req, positions = ring_req_positions(
                 ctx.forward_batch.req_pool_indices, ctx.forward_batch.positions
             )
-            self._copy_1d_with_zero_tail(fm.swa_loc, ring_row_loc(req, positions, ring))
+            self._copy_1d_with_zero_tail(
+                fm.swa_loc, swa_ring_rows(req, positions, ring)
+            )
             # The ring page table is refreshed with the draft sparse indices.
             return
         swa_loc = self.token_to_kv_pool.translate_loc_from_full_to_swa(
@@ -4960,6 +4964,7 @@ class DeepseekV4AscendAttnBackend(
 
         self.forward_metadata = ctx.fm
 
+    @override
     def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
         self.forward_metadata = self._build_npu_forward_metadata(forward_batch)
         self.tail_forward_metadata = (
@@ -5805,7 +5810,7 @@ class DeepseekV4AscendAttnBackend(
             req, positions = ring_req_positions(
                 forward_batch.req_pool_indices, forward_batch.positions
             )
-            return ring_row_loc(req, positions, ring)
+            return swa_ring_rows(req, positions, ring)
         return self.token_to_kv_pool.translate_loc_from_full_to_swa(out_cache_loc).to(
             torch.int64
         )

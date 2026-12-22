@@ -5,13 +5,12 @@ from typing import Optional
 
 import msgspec
 import torch
+from typing_extensions import override
 
-from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
 from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
     identity_page_table,
     ring_page_table,
 )
-from sglang.srt.mem_cache import dsv41_request_window as _rw
 from sglang.srt.mem_cache.dsv41_request_window import (
     RequestWindow,
     RequestWindowSpec,
@@ -22,31 +21,6 @@ from sglang.srt.mem_cache.kv.memory.request_window import RequestWindowMemory
 from sglang.srt.speculative.ragged_verify import ragged_verify_token_rows
 from sglang.srt.utils.common import ceil_div
 from sglang.srt.utils.device import async_h2d
-
-
-def npu_request_window_spec(
-    *,
-    num_slots: int,
-    layers: int,
-    page_size: int,
-    sliding_window: int,
-    draft_tokens: int,
-    qk_nope_head_dim: int,
-    qk_rope_head_dim: int,
-    kv_layout: Optional[NPUDSV4KVLayout] = None,
-) -> RequestWindowSpec:
-    """Build one RequestWindowSpec shared by NPU sizing and pool allocation."""
-    layout = NPUDSV4KVLayout.V41_SWA_FP8 if kv_layout is None else kv_layout
-    return RequestWindowSpec.create(
-        num_slots=num_slots,
-        layers=layers,
-        page_size=page_size,
-        capacity=sliding_window + draft_tokens,
-        workspace_rows=_rw.request_window_workspace_rows(
-            num_slots, sliding_window, draft_tokens
-        ),
-        kv_layout=layout.row_layout(qk_nope_head_dim, qk_rope_head_dim),
-    )
 
 
 class NPUWindowLayout(WindowLayout, frozen=True, kw_only=True):
@@ -66,9 +40,11 @@ class NPUWindowLayout(WindowLayout, frozen=True, kw_only=True):
         fm.dsv41_win_topk_length = self.lengths.unsqueeze(1)
         fm.swa_page_table = self.page_table
 
-    def copy_(self, other: "NPUWindowLayout") -> None:
+    @override
+    def copy_(self, other: WindowLayout) -> None:
         if (
-            self.size != other.size
+            not isinstance(other, NPUWindowLayout)
+            or self.size != other.size
             or self.direct != other.direct
             or self.page_table.shape != other.page_table.shape
             or self.indices.shape != other.indices.shape
@@ -98,6 +74,7 @@ def _zero_pad(t: torch.Tensor, rows: int) -> torch.Tensor:
 class NPURequestWindow(RequestWindow):
     """Device-only A5 request window with staged prefill and direct ring steps."""
 
+    @override
     def __init__(self, spec: RequestWindowSpec, *, state, tags, workspace):
         super().__init__(spec, state=state, tags=tags, workspace=workspace)
         # Gather/scatter uses bytes. Attention consumes typed rows of the same pages.
@@ -119,6 +96,7 @@ class NPURequestWindow(RequestWindow):
             pos & self._cap_mask if self._cap_mask is not None else pos % self.capacity
         )
 
+    @override
     def row_loc(self, slots, positions):
         return slots * self.capacity + self._mod_capacity(positions)
 
@@ -156,6 +134,7 @@ class NPURequestWindow(RequestWindow):
                 f"for {bs} request slots"
             )
         row_req = slots.repeat_interleave(counts_t, output_size=rows)
+        # NPU uses the native torch path in the shared layout builder.
         shared = window_layout(
             row_req,
             pos,
@@ -326,6 +305,7 @@ class NPURequestWindow(RequestWindow):
             page_table=ring_page_table(safe_slots, pattern.numel(), pattern=pattern),
         )
 
+    @override
     def _copy_history(self, layer: int, layout: WindowLayout) -> None:
         self._workspace_bytes.index_copy_(
             0,
@@ -335,6 +315,7 @@ class NPURequestWindow(RequestWindow):
             ),
         )
 
+    @override
     def commit(self, layer: int) -> None:
         layout = self.layout
         if not isinstance(layout, NPUWindowLayout):

@@ -26,6 +26,7 @@ from sgl_kernel_npu.operators.mem_cache import (
     scatter_nd_update_,
 )
 from sgl_kernel_npu.operators.norm import rms_norm
+from typing_extensions import override
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
@@ -508,39 +509,16 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             )
         return NPUDSV4KVLayout.V4_FP8 if is_npu_arch35() else NPUDSV4KVLayout.V4_BF16
 
-    def _build_request_window(
-        self,
-        *,
-        layers: int,
-        page_size: int,
-        dtype: torch.dtype,
-        device: str,
-        enable_memory_saver: bool,
-        draft_tokens: int,
-    ):
-        """Use shared window metadata with NPU row storage."""
+    @override
+    def _request_window_config(self, layout, dtype):
         from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
             NPURequestWindowMemory,
-            npu_request_window_spec,
         )
 
-        spec = npu_request_window_spec(
-            num_slots=self.num_req_slots,
-            layers=layers,
-            page_size=page_size,
-            sliding_window=self.sliding_window,
-            draft_tokens=draft_tokens,
-            qk_nope_head_dim=self.qk_nope_head_dim,
-            qk_rope_head_dim=self.qk_rope_head_dim,
-            kv_layout=self._window_kv_layout(),
+        dim, storage_dtype = layout.kv_info(
+            self.qk_nope_head_dim, self.qk_rope_head_dim
         )
-        memory = NPURequestWindowMemory(
-            spec,
-            dtype=spec.kv_layout.row_dtype,
-            device=device,
-            enable_memory_saver=enable_memory_saver,
-        )
-        return memory.view, memory
+        return NPURequestWindowMemory, storage_dtype, dim * storage_dtype.itemsize
 
     def _make_kv_pool(
         self,
@@ -777,6 +755,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
 
         return data_ptrs, data_lens, item_lens
 
+    @override
     def get_state_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
         """SWA KV, C4 attention state, then C4 indexer state, all SWA-page indexed."""
         swa_pool = (
@@ -1136,6 +1115,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             x_scale=1.0,
         )
 
+    @override
     def set_swa_key_buffer_radix_fused_norm_rope(
         self,
         layer_id: int,
