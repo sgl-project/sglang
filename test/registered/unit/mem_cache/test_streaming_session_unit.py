@@ -285,6 +285,42 @@ def test_retraction_keeps_the_append_private(outcome):
         reset_context()
 
 
+def test_only_a_completed_turn_has_a_parked_prefix():
+    cache = _single_row_cache()
+    session = cache.session
+    first = _FakeReq("s", 0, 4, 4)
+    session.take(first)
+    slot = session.borrowed_slot(first)
+    assert slot is not None
+    assert session.find_parked_slot(first) is None
+
+    first.finished_reason = FINISH_LENGTH(length=0)
+    assert session.try_cache_finished_req(first)
+    second = _FakeReq("s", None, 0, 0)
+    second.origin_input_ids = list(range(4))
+    assert session.find_parked_slot(second) is slot
+    parked = slot.parked
+    params = SimpleNamespace(req=second, key=second.origin_input_ids, cow_mamba=False)
+    assert session.try_match_prefix(params).device_prefix_len == 4
+    assert slot.parked is parked
+    session.take(second)
+    assert session.find_parked_slot(second) is None
+    assert session.borrowed_slot(second) is slot
+
+    # Another chunk of the same turn keeps the loan.
+    session.take(second)
+    assert slot.parked is None
+    second.finished_reason = FINISH_LENGTH(length=0)
+    assert session.try_cache_finished_req(second)
+    assert session.find_parked_slot(second) is slot
+    assert slot.parked is not parked
+    assert slot.kv.kv_committed_len == 4
+
+    session.release_session("s")
+    assert slot.parked is None
+    assert cache.req_to_token_pool.free_slots == [0]
+
+
 def test_finished_turn_leaves_its_record_in_the_slot():
     req = _FakeReq("session-a", req_pool_idx=0, committed=4, allocated=4)
     record = req.kv
