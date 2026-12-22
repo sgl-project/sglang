@@ -5,6 +5,7 @@ from typing import Dict, List, Optional, Tuple, Type
 from transformers import PreTrainedTokenizerBase
 
 from sglang.srt.entrypoints.openai.protocol import (
+    JSON_RESPONSE_FORMATS,
     ChatCompletionMessageContentTextPart,
     ChatCompletionRequest,
     ResponsesRequest,
@@ -22,17 +23,23 @@ from sglang.srt.function_call.kimik3_format import (
     strip_response_wrappers,
 )
 from sglang.srt.function_call.muse_glimmer_format import (
+    COMMENTARY_RECIPIENT,
     EOM,
     EOT,
     MAX_CHANNEL_MARKER,
     MESSAGE,
+    REASONING_RECIPIENT,
     RECIPIENT_RE,
     START,
     could_start_header,
     has_atem_markers,
     partial_marker_len,
 )
-from sglang.srt.parser.answer_frame import AnswerFrame, InklingAnswerFrame
+from sglang.srt.parser.answer_frame import (
+    AnswerFrame,
+    InklingAnswerFrame,
+    MuseAnswerFrame,
+)
 from sglang.srt.parser.beam import BeamReasoningDetector
 from sglang.srt.parser.harmony_parser import HarmonyParser
 from sglang.srt.parser.inkling_tokenizer import (
@@ -111,9 +118,19 @@ class BaseReasoningFormatDetector:
             self.previous_content = ""
             self.previous_count = 0
 
-        if self.think_start_token in self.previous_content:
+        last_start = (
+            self.previous_content.rfind(self.think_start_token)
+            if self.think_start_token
+            else -1
+        )
+        last_end = (
+            self.previous_content.rfind(self.think_end_token)
+            if self.think_end_token
+            else -1
+        )
+        if last_start != -1 and last_start > last_end:
             self._in_reasoning = True
-        if self.think_end_token in self.previous_content:
+        elif last_end != -1:
             self._in_reasoning = False
 
     @property
@@ -141,6 +158,15 @@ class BaseReasoningFormatDetector:
     ) -> Optional[List[int]]:
         """Start tag the model emits itself when it chooses to think unforced; None if it never does."""
         return None
+
+    def get_think_implicit_end_tokens(self) -> tuple[tuple[str, bool], ...]:
+        """Markers that implicitly close reasoning without emitting think_end_token.
+
+        Each entry is ``(marker, skip_in_stop_search)`` where ``skip_in_stop_search``
+        is True for hidden channel wrappers stripped from visible output (so stop
+        matching resumes after the marker rather than matching inside it).
+        """
+        return ((self.tool_start_token, False),) if self.tool_start_token else ()
 
     def get_answer_frame(self) -> Optional[AnswerFrame]:
         return None
@@ -191,7 +217,7 @@ class BaseReasoningFormatDetector:
             processed_text = processed_text[len(think_start_text) :]
 
         end_idx = processed_text.find(self.think_end_token)
-        if self.think_end_token not in self.previous_content:
+        if self._in_reasoning or self.think_end_token not in self.previous_content:
             # Check for tool_start_token interruption. A marker before the think end
             # still ends the block: streaming and the grammar cannot see that end yet.
             tool_idx = self._find_tool_start(processed_text)
@@ -946,6 +972,9 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         self._streamed_reasoning: list[str] = []
         self.replayed_reasoning_chars = 0
         self._discard_delayed_think_close = False
+
+    def get_think_implicit_end_tokens(self) -> tuple[tuple[str, bool], ...]:
+        return ((TOOLS_OPEN, False), (RESPONSE_OPEN, True))
 
     def _clean_content(self, text: str) -> str:
         tools_idx = text.find(TOOLS_OPEN)
@@ -2551,6 +2580,9 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
     terminator and the partial body is still attributed to whichever channel was open.
     """
 
+    def get_answer_frame(self) -> Optional[AnswerFrame]:
+        return MuseAnswerFrame()
+
     def __init__(
         self,
         stream_reasoning: bool = True,
@@ -2559,6 +2591,7 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
         previous_content: str = "",
         force_nonempty_content: bool = False,
         tool_call_parser_active: bool = False,
+        commentary_is_reasoning: bool = False,
     ):
         super().__init__(
             " to=self" + MESSAGE,
@@ -2575,9 +2608,16 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
         self._pending_reasoning = ""
         self._tool_call_parser_active = tool_call_parser_active
         self._saw_reasoning_block = False
+        # With constrained output the visible content is the constrained answer
+        # alone, so `to=commentary` updates are returned as reasoning instead.
+        self._reasoning_recipients = (
+            (REASONING_RECIPIENT, COMMENTARY_RECIPIENT)
+            if commentary_is_reasoning
+            else (REASONING_RECIPIENT,)
+        )
 
     def _sink(self, recipient: Optional[str]) -> str:
-        return "reasoning" if recipient == "self" else "normal"
+        return "reasoning" if recipient in self._reasoning_recipients else "normal"
 
     def _consume(self, flush: bool, preserve_channels: bool = False) -> Tuple[str, str]:
         """Drain self._buffer into (reasoning, normal).
@@ -2723,6 +2763,20 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
         return StreamingParseResult(normal_text=normal, reasoning_text=reasoning)
 
 
+class ErgoReasoningDetector(BaseReasoningFormatDetector):
+    def __init__(self, **kwargs):
+        kw = {"thinks_internally": True, "reasoning_default": "explicit_thinking"}
+        super().__init__("<ctrl1>", "<ctrl2>", **kw, **kwargs)
+
+    def get_think_end_token_ids(self, tokenizer: PreTrainedTokenizerBase) -> List[int]:
+        p = getattr(tokenizer, "control_protocol", None)
+        return [] if p is None else [p.reasoning_close_id]
+
+    def get_think_excluded_token_ids(self, tokenizer) -> List[int]:
+        close_ids = self.get_think_end_token_ids(tokenizer)
+        return [tid for tid in tokenizer.all_special_ids if tid not in close_ids]
+
+
 class ReasoningParser:
     """
     Parser that handles both streaming and non-streaming scenarios for extracting
@@ -2778,6 +2832,7 @@ class ReasoningParser:
         "inkling": InklingDetector,
         "iquest_q1": IQuestQ1ReasoningDetector,
         "flint": _FlintDetector,
+        "ergo": ErgoReasoningDetector,
         "cohere_command4": CohereCommand4Detector,
         "response_template": ResponseTemplateReasoningDetector,
         "xing4_0": Xing4_0Detector,
@@ -2876,6 +2931,23 @@ class ReasoningParser:
             sig = inspect.signature(detector_class)
             if "tool_call_parser_active" in sig.parameters:
                 kwargs["tool_call_parser_active"] = True
+        if (
+            isinstance(request, ChatCompletionRequest)
+            and (
+                request.regex is not None
+                or request.ebnf is not None
+                or (
+                    request.response_format is not None
+                    and request.response_format.type in JSON_RESPONSE_FORMATS
+                )
+            )
+        ) or (
+            isinstance(request, ResponsesRequest)
+            and request.has_json_schema_constraint()
+        ):
+            sig = inspect.signature(detector_class)
+            if "commentary_is_reasoning" in sig.parameters:
+                kwargs["commentary_is_reasoning"] = True
 
         if prefix is None:
             prefix = getattr(request, "_response_parser_prefix", "")

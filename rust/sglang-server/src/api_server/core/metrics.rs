@@ -20,9 +20,10 @@
 //!   `tokenizer` and `mm` (the worker pools'), `scheduler` (the scheduler's
 //!   request ring);
 //! * `sglang:frontend_queue_full_total` (counter, `stage`): generations failed
-//!   as overloaded (503, or a 503 error item in a stream or batch) because a
+//!   as overloaded (503 by default; 429 for `mm` with `SGLANG_MM_QUEUE_FULL_SHED`) because a
 //!   stage queue was full: `tokenizer`, `mm` or `scheduler` (intake waits for
-//!   room instead);
+//!   room instead); and, as `mm_family`, those MM family admission turned
+//!   away above the MM queue's high-water mark (429, or a 429 error item);
 //! * `sglang:frontend_media_fetch_slot_wait_seconds` (histogram): how long a
 //!   media fetch waited for one of the process's fetch slots.
 //!
@@ -34,12 +35,12 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::message::config::{DisaggregationMode, MetricsConfig};
 use crate::message::finish_reason::FinishReason;
 use crate::message::request::GenerateRequest;
-use crate::message::response::{CachedTokensSplit, ChunkEvent, RequestStats, ResponseItem};
+use crate::message::response::{CachedTokensSplit, ChunkEvent, ResponseItem};
 use crate::utils::error::{Error, QueueStage};
 use crate::utils::prometheus::{self, Entry};
 
@@ -617,7 +618,8 @@ impl FrontendMetrics {
             )?,
             queue_full: CounterFamily::new(
                 "sglang:frontend_queue_full_total",
-                "Generations the frontend failed as overloaded because a stage queue was full.",
+                "Generations the frontend failed as overloaded because a stage queue was full \
+                 (stage mm_family: turned away above the MM queue's high-water mark).",
             ),
             fetch_slot_wait: HistogramFamily::new(
                 "sglang:frontend_media_fetch_slot_wait_seconds",
@@ -652,6 +654,14 @@ impl FrontendMetrics {
         request: &GenerateRequest,
         created_at: Instant,
     ) -> RequestMetrics {
+        // Never negative: a prefill clock ahead of this one must not make the
+        // time to first token shorter than this server's own.
+        let since_prefill_received = request.prefill_received_ts.map_or(0.0, |received| {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            (now.as_secs_f64() - created_at.elapsed().as_secs_f64() - received).max(0.0)
+        });
         let sampling = &request.sampling_params;
         let has_grammar = [
             &sampling.json_schema,
@@ -667,6 +677,7 @@ impl FrontendMetrics {
             stream: request.stream,
             has_grammar,
             created_at,
+            since_prefill_received,
             first_output_at: None,
             last_at: created_at,
             ttft_observed: false,
@@ -676,6 +687,7 @@ impl FrontendMetrics {
             prompt_tokens: 0,
             cached_tokens: 0,
             cached_tokens_split: CachedTokensSplit::default(),
+            spec_verify_ct: 0,
             terminal: false,
         }
     }
@@ -832,6 +844,9 @@ pub(crate) struct RequestMetrics {
     stream: bool,
     has_grammar: bool,
     created_at: Instant,
+    /// From the P/D prefill's receipt of the request to `created_at`, which
+    /// the time to first token adds (see [`GenerateRequest::prefill_received_ts`]).
+    since_prefill_received: f64,
     first_output_at: Option<Instant>,
     /// The inter-token latency baseline.
     last_at: Instant,
@@ -845,6 +860,9 @@ pub(crate) struct RequestMetrics {
     cached_tokens: u32,
     /// `cached_tokens` by cache tier.
     cached_tokens_split: CachedTokensSplit,
+    /// The latest output's speculative verify steps, which count with the
+    /// completion tokens seen up to it.
+    spec_verify_ct: u32,
     /// A terminal item (or the end of the stream) was seen; dropping the call
     /// before that aborts the request (see [`Self::call_dropped`]).
     terminal: bool,
@@ -859,6 +877,14 @@ impl RequestMetrics {
             Some(ResponseItem::Error(Error::QueueFull(stage))) => {
                 self.terminal = true;
                 self.metrics.queue_full(*stage).inc(1);
+            }
+            Some(ResponseItem::Error(Error::MmOffloadFull)) => {
+                self.terminal = true;
+                self.metrics.queue_full(QueueStage::Mm).inc(1);
+            }
+            Some(ResponseItem::Error(Error::MmFamilyShed)) => {
+                self.terminal = true;
+                self.metrics.queue_full(QueueStage::MmFamily).inc(1);
             }
             Some(_) | None => self.terminal = true,
         }
@@ -876,6 +902,7 @@ impl RequestMetrics {
         self.completion_tokens += chunk.completion_tokens;
         self.prompt_tokens = chunk.prompt_tokens;
         self.cached_tokens = chunk.cached_tokens;
+        self.spec_verify_ct = chunk.spec_verify_ct;
         self.cached_tokens_split = extras
             .and_then(|extras| extras.cached_tokens_details.as_ref())
             .map_or(
@@ -932,38 +959,13 @@ impl RequestMetrics {
                 self.observe_first_token(first_token_at);
             }
             self.observe_finished(finish_type, first_token_at, now);
-            self.observe_spec_verify_calls(extras.and_then(|extras| extras.request_stats.as_ref()));
-        }
-    }
-
-    /// `observe_one_finished_request`'s `spec_verify_ct`: the verify steps a
-    /// finished request ran, which its terminal row's stats report (under
-    /// the `meta_info` key Python's `populate_spec_info` sets).
-    fn observe_spec_verify_calls(&self, stats: Option<&RequestStats>) {
-        let Some(verify_ct) = stats.and_then(|RequestStats(stats)| stats.get("spec_verify_ct"))
-        else {
-            return;
-        };
-        let Some(verify_ct) = verify_ct.as_u64() else {
-            tracing::error!(%verify_ct, "spec_verify_ct is not a count; not recorded");
-            return;
-        };
-        if verify_ct > 0 {
-            let series = &self.series;
-            series
-                .spec_verify_calls
-                .get_or_init(|| self.metrics.spec_verify_calls.series(&series.labels))
-                .inc(verify_ct);
         }
     }
 
     fn observe_first_token(&self, first_token_at: Instant) {
         if let Some(histogram) = &self.series.time_to_first_token {
-            histogram.observe(
-                first_token_at
-                    .saturating_duration_since(self.created_at)
-                    .as_secs_f64(),
-            );
+            let latency = first_token_at.saturating_duration_since(self.created_at);
+            histogram.observe(self.since_prefill_received + latency.as_secs_f64());
         }
     }
 
@@ -972,6 +974,12 @@ impl RequestMetrics {
         let series = &self.series;
         series.prompt_tokens.inc(u64::from(self.prompt_tokens));
         series.generation_tokens.inc(self.completion_tokens);
+        if self.spec_verify_ct > 0 {
+            series
+                .spec_verify_calls
+                .get_or_init(|| self.metrics.spec_verify_calls.series(&series.labels))
+                .inc(u64::from(self.spec_verify_ct));
+        }
         if self.cached_tokens > 0 {
             let CachedTokensSplit {
                 device,
@@ -1025,9 +1033,10 @@ impl RequestMetrics {
     /// The request's call is being dropped. Before its terminal item, that
     /// aborts the request (the client went away): Python counts the abort with
     /// the base labels, then records the request as finished when the
-    /// scheduler's abort output arrives. Here the finish has the tokens seen so
-    /// far, and needs one output: before it, the request may still have been
-    /// queued, which Python's scheduler ends outside the stream, unrecorded.
+    /// scheduler's abort output arrives. Here the finish has the tokens and
+    /// verify steps seen so far, and needs one output: before it, the request
+    /// may still have been queued, which Python's scheduler ends outside the
+    /// stream, unrecorded.
     pub(crate) fn call_dropped(&self) {
         if self.terminal {
             return;
@@ -1280,7 +1289,7 @@ mod tests {
     }
 
     fn stop() -> Option<FinishReason> {
-        Some(FinishReason::Known(FinishKind::Stop { matched: None }))
+        Some(FinishReason::Known(FinishKind::stop(None)))
     }
 
     /// A terminal chunk with the given extras metadata.
@@ -1299,7 +1308,7 @@ mod tests {
     /// inter-token latency per new token after it, and the finished-request
     /// families at the end; a non-streaming request's first token is the
     /// terminal output less the scheduler's decode latency; cached tokens count
-    /// as device hits; verify calls count from the terminal row's stats, and a
+    /// as device hits; verify calls count from the latest output, and a
     /// label set with none has no series; a dropped call counts an abort, and
     /// a finished request once it had an output.
     #[test]
@@ -1324,14 +1333,11 @@ mod tests {
         let mut unary = metrics.start_request(&request(false, None), created);
         let decoded = ChunkExtras {
             decode_latency: Some(0.02),
-            request_stats: Some(RequestStats(serde_json::Map::from_iter([(
-                "spec_verify_ct".to_string(),
-                4.into(),
-            )]))),
             ..Default::default()
         };
         unary.observe(Some(&ResponseItem::Done(ChunkEvent {
             cached_tokens: 3,
+            spec_verify_ct: 4,
             ..terminal(5, stop(), decoded)
         })));
         unary.call_dropped();
@@ -1547,6 +1553,8 @@ mod tests {
                 message: None,
                 status_code: None,
                 err_type: None,
+                error_frame: None,
+                extra: Default::default(),
             },
         ))));
         let mut aborted = metrics.start_request(&request(true, None), Instant::now());
@@ -1598,6 +1606,43 @@ mod tests {
         ] {
             assert!(!text.contains(family), "{text}");
         }
+    }
+
+    /// A PD decode's time to first token counts from its prefill's receipt
+    /// when the router names it, and never less than from its own receipt (a
+    /// prefill clock ahead of this one).
+    #[test]
+    fn decode_counts_time_to_first_token_from_the_prefill_receipt() {
+        let dir = temp_dir("decode");
+        let metrics = Arc::new(
+            FrontendMetrics::new(&config(&dir, BTreeMap::new()), DisaggregationMode::Decode)
+                .unwrap(),
+        );
+        let start = Instant::now();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let created = Instant::now() - Duration::from_millis(50);
+        // Received 200 ms before this server (plus the time from `now` to
+        // `created`), none named, a clock 10 s ahead: each adds that to its own
+        // latency, between 50 ms and the time elapsed since `created`.
+        for prefill_received_ts in [Some(now - 0.25), None, Some(now + 10.0)] {
+            let request = GenerateRequest {
+                prefill_received_ts,
+                ..request(true, None)
+            };
+            let mut call = metrics.start_request(&request, created);
+            call.observe(Some(&ResponseItem::Done(chunk(1, stop()))));
+        }
+        let (elapsed, sampled) = (created.elapsed(), start.elapsed());
+        let text = rendered(&metrics, &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let get = |name| sample(&text, &format!(r#"sglang:{name}{{is_streaming="true"}}"#));
+        assert_eq!(get("time_to_first_token_seconds_count"), Some(3.0));
+        let ttft = get("time_to_first_token_seconds_sum").unwrap();
+        let most = 0.2 + sampled.as_secs_f64() + 3.0 * elapsed.as_secs_f64();
+        assert!((0.35 - 1e-3..=most + 1e-3).contains(&ttft), "{ttft} {most}");
     }
 
     /// Configured buckets replace the defaults; unsorted ones fail at startup,
@@ -1738,13 +1783,19 @@ mod tests {
                 ))
             })
         };
-        assert_eq!(refused(), [Some(0.0); 3]);
+        assert_eq!(refused(), [Some(0.0); 4]);
         let mut call = metrics.start_request(&request(false, None), Instant::now());
         call.observe(Some(&ResponseItem::Error(Error::Disconnected)));
-        assert_eq!(refused(), [Some(0.0); 3]);
+        assert_eq!(refused(), [Some(0.0); 4]);
         let mut call = metrics.start_request(&request(true, None), Instant::now());
         call.observe(Some(&ResponseItem::Error(Error::QueueFull(QueueStage::Mm))));
-        assert_eq!(refused(), [Some(0.0), Some(1.0), Some(0.0)]);
+        assert_eq!(refused(), [Some(0.0), Some(1.0), Some(0.0), Some(0.0)]);
+        let mut call = metrics.start_request(&request(true, None), Instant::now());
+        call.observe(Some(&ResponseItem::Error(Error::MmFamilyShed)));
+        assert_eq!(refused(), [Some(0.0), Some(1.0), Some(0.0), Some(1.0)]);
+        let mut call = metrics.start_request(&request(true, None), Instant::now());
+        call.observe(Some(&ResponseItem::Error(Error::MmOffloadFull)));
+        assert_eq!(refused(), [Some(0.0), Some(2.0), Some(0.0), Some(1.0)]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
