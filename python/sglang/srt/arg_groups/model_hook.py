@@ -220,14 +220,33 @@ def handle_model_specific_adjustments(server_args: Any):
             "--enable-swa-recompute is only supported for DeepSeek-V4 models."
         )
 
-    if cfg.enable_cp_decode_attn_tp:
+    if cfg.cp_decode_attn_mode is not None:
+        if not cfg.enable_prefill_cp:
+            raise ValueError("--cp-decode-attn-mode requires --enable-prefill-cp")
+        if cfg.cp_decode_attn_mode == "dp":
+            if not (
+                hf_config.model_type == "deepseek_v41"
+                and get_platform().is_sm90
+                and cfg.cp_strategy in (None, "interleave")
+                and cfg.tp_size > 1
+                and cfg.nnodes == 1
+                and cfg.dp_size == cfg.attn_dp_size == 1
+                and cfg.cp_kv_layout is None
+                and not cfg.enable_dsa_cache_layer_split
+                and not cfg.enable_kv_cache_sharding
+            ):
+                raise ValueError(
+                    "CP decode attention DP requires single-node SM90 DeepSeek-V4.1 "
+                    "with interleave CP, tp_size>1, dp_size=attn_dp_size=1, "
+                    "and replicated KV/index-K caches"
+                )
         from sglang.srt.layers.cp.cp_decode_attn_tp import (
             CP_DECODE_ATTN_TP_SUPPORTED_ARCHS,
         )
 
         if model_arch not in CP_DECODE_ATTN_TP_SUPPORTED_ARCHS:
             raise ValueError(
-                "--enable-cp-decode-attn-tp is only supported for models "
+                "--cp-decode-attn-mode is only supported for models "
                 "whose attention linears are replicated across CP ranks "
                 f"(attn_tp_size=1). Got {model_arch}; supported: "
                 f"{sorted(CP_DECODE_ATTN_TP_SUPPORTED_ARCHS)}."
