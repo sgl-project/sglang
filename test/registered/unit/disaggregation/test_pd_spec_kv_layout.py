@@ -1,7 +1,3 @@
-from sglang.test.ci.ci_register import register_cpu_ci
-
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
-
 import asyncio
 import dataclasses
 import json
@@ -11,14 +7,18 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
     PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.negotiation import negotiate_versions
-from sglang.srt.disaggregation.utils import get_spec_kv_layout
+from sglang.srt.disaggregation.utils import get_spec_kv_layout, state_wire
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
+
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 PAGE = 64
 DSPARK = {
@@ -45,7 +45,7 @@ def decode_manager(spec_kv_layout):
     manager = CommonKVManager.__new__(CommonKVManager)
     manager.prefill_info_table = {}
     manager.kv_args = SimpleNamespace(
-        page_size=PAGE, engine_rank=0, watermark_policy=None
+        page_size=PAGE, engine_rank=0, watermark_policy=None, state_types=[]
     )
     manager.kv_cache_dtype_str = "bf16"
     manager.kv_layout = None
@@ -88,8 +88,8 @@ def register(server, row, **fields):
     return asyncio.run(server._handle_route_put(request))
 
 
-def route(server):
-    query = dict(SENTINEL_QUERY)
+def route(server, **params):
+    query = {**SENTINEL_QUERY, **params}
     response = asyncio.run(server._handle_route_get(SimpleNamespace(query=query)))
     return response.status, json.loads(
         response.text
@@ -190,6 +190,36 @@ class TestSpecKVLayoutBootstrap(CustomTestCase):
             page_size=PAGE,
             kv_cache_dtype="bf16",
         )
+
+    def test_qsa_suffix_peers_must_agree_before_transfer(self):
+        manager = decode_manager({})
+        manager.kv_args.state_types = [StateType.QSA_PENDING, StateType.QSA_COMPRESSED]
+        wire = state_wire(manager.kv_args)
+        server = bootstrap_server()
+        self.assertEqual(
+            register(server, self.row, pp_size=1, state_wire=wire).status, 200
+        )
+        # An old decode makes the same discovery request without the capability.
+        self.assertEqual(route(server)[0], 409)
+        status, payload = route(server, qsa_suffix="1")
+        self.assertEqual(status, 200)
+        legacy = [["qsa_pending", None], ["qsa_compressed", None]]
+        for remote, compatible in (
+            ({"state_wire": legacy}, False),
+            ({"state_wires": [wire, legacy]}, False),
+            ({}, False),
+            ({"state_wire": payload["state_wire"]}, True),
+        ):
+            with (
+                self.subTest(remote=remote),
+                patch(
+                    "sglang.srt.disaggregation.common.conn.requests.get",
+                    return_value=prefill_info(None, **remote),
+                ) as get,
+            ):
+                self.assertEqual(manager.try_ensure_parallel_info("peer"), compatible)
+                self.assertIn("qsa_suffix=1", get.call_args.args[0])
+                self.assertEqual("peer" in manager.prefill_info_table, compatible)
 
     def test_draftless_ranks_are_compatible(self):
         cases = [

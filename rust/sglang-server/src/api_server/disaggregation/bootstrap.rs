@@ -448,6 +448,21 @@ async fn route_get(
 
     if (dp, cp, tp, pp) == (-1, -1, -1, -1) {
         // Aggregate-topology sentinel.
+        // A legacy decode would publish full QSA page lists to a suffix sender.
+        if query.get("qsa_suffix").map(String::as_str) != Some("1")
+            && topo.state_wire_by_stage.values().flatten().any(|wire| {
+                wire.as_array().is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|entry| entry[0] == "qsa_compressed_suffix")
+                })
+            })
+        {
+            return json_error(
+                StatusCode::CONFLICT,
+                "Decode lacks QSA suffix transfer support",
+            );
+        }
         return Json(PrefillServerInfo {
             attn_tp_size: topo.attn_tp_size.unwrap(),
             attn_cp_size: topo.attn_cp_size.unwrap(),
@@ -817,6 +832,16 @@ mod tests {
         let (status, body) = request(addr, "GET", SENTINEL, None);
         assert_eq!(status, 200, "{body}");
         serde_json::from_str(&body).unwrap()
+    }
+
+    #[test]
+    fn qsa_suffix_requires_a_compatible_decode() {
+        let (_rt, addr) = start_on_free_port();
+        let body = put_route(serde_json::json!({"state_wire": [["qsa_compressed_suffix", null]]}));
+        assert_eq!(request(addr, "PUT", "/route", Some(&body)).0, 200);
+        assert_eq!(request(addr, "GET", SENTINEL, None).0, 409);
+        let compatible = format!("{SENTINEL}&qsa_suffix=1");
+        assert_eq!(request(addr, "GET", &compatible, None).0, 200);
     }
 
     /// The prefill's state entries reach the decode through the topology

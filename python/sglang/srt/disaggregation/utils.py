@@ -511,18 +511,26 @@ def kv_layout_signature(kv_args: KVArgs) -> int:
     return int.from_bytes(raw, "big") >> 1 | 1
 
 
+# Only the bootstrap layout changes. The transport still uses QSA_COMPRESSED.
+QSA_SUFFIX_WIRE = "qsa_compressed_suffix"
+
+
 def state_wire(kv_args: KVArgs) -> Optional[List[List[Optional[str]]]]:
     """A PD peer's state entries in order, as [state type, wire key(, window
     tail)]; peers pair them by position. None before registration."""
+    from sglang.srt.disaggregation.base.conn import StateType
+
     state_types = getattr(kv_args, "state_types", None)
     if state_types is None:
         return None
     keys = getattr(kv_args, "state_wire_keys", None) or [None] * len(state_types)
     tails = getattr(kv_args, "state_window_tails", None) or [None] * len(state_types)
-    return [
-        [_wire_state_type(state_type).value, key] + ([] if tail is None else [tail])
-        for state_type, key, tail in zip(state_types, keys, tails)
-    ]
+    wire = []
+    for state_type, key, tail in zip(state_types, keys, tails):
+        kind = _wire_state_type(state_type)
+        name = QSA_SUFFIX_WIRE if kind == StateType.QSA_COMPRESSED else kind.value
+        wire.append([name, key] + ([] if tail is None else [tail]))
+    return wire
 
 
 def check_state_wire(

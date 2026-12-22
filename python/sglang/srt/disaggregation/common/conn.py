@@ -84,6 +84,7 @@ from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
     ABORT_REASON_DECODE,
     ABORT_REASON_REQUEST,
+    QSA_SUFFIX_WIRE,
     MetadataBuffers,
     check_stage_state_wires,
     check_state_wire,
@@ -171,6 +172,10 @@ class KVTransferError(Exception):
 
     def __str__(self):
         return f"KVTransferError(bootstrap_room={self.bootstrap_room}): {self.failure_reason}"
+
+
+def _has_qsa_suffix(wire) -> bool:
+    return any(entry[0] == QSA_SUFFIX_WIRE for entry in wire or ())
 
 
 @dataclasses.dataclass
@@ -1999,6 +2004,7 @@ class CommonKVManager(BaseKVManager):
         if bootstrap_addr in self.prefill_info_table:
             return True
 
+        has_qsa = StateType.QSA_COMPRESSED in self.kv_args.state_types
         info: PrefillServerInfo = None
         try:
             url = (
@@ -2006,6 +2012,8 @@ class CommonKVManager(BaseKVManager):
                 f"prefill_dp_rank={-1}&prefill_cp_rank={-1}&"
                 f"target_tp_rank={-1}&target_pp_rank={-1}"
             )
+            if has_qsa:
+                url += "&qsa_suffix=1"
             response = requests.get(url, timeout=5)
             if response.status_code == 200:
                 data = response.json()
@@ -2103,6 +2111,14 @@ class CommonKVManager(BaseKVManager):
                 f"must use the same --dsv4-attn-backend and SGLANG_DSV4_KV_LAYOUT."
             )
 
+        if has_qsa:
+            # A legacy prefill would write a full list into suffix destinations.
+            wires = info.state_wires or [info.state_wire]
+            if not all(_has_qsa_suffix(wire) for wire in wires):
+                logger.error(
+                    "Prefill %s lacks QSA suffix transfer support", bootstrap_addr
+                )
+                return False
         self._check_prefill_state_entries(info)
 
         local_layout = self.dsv41_spec_layout
@@ -4244,6 +4260,14 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                     text=f"Prefill server not fully registered yet"
                     f" ({self._registered_count} workers registered).",
                     status=503,
+                )
+            # Older decodes publish the full page list. Refuse discovery
+            # before their state-layout check can raise in the scheduler.
+            if request.query.get("qsa_suffix") != "1" and any(
+                _has_qsa_suffix(wire) for wire in self.state_wire_by_stage.values()
+            ):
+                return web.Response(
+                    text="Decode lacks QSA suffix transfer support", status=409
                 )
             info = PrefillServerInfo(
                 attn_tp_size=self.attn_tp_size,
