@@ -52,6 +52,8 @@ pub(crate) fn render(
 ) -> Result<(String, String), RenderError> {
     let mut args = template_args(&request, defaults)?;
     let tools = template_tools(&request)?;
+    // Read before `messages` is taken out of the request.
+    let continuing = continues_final_message(&request)?;
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
@@ -59,7 +61,7 @@ pub(crate) fn render(
         .into_iter()
         .map(template_message)
         .collect::<Result<Vec<_>, _>>()?;
-    let prefix = split_continuation(&mut messages, continues_final_message(&request)?);
+    let prefix = split_continuation(&mut messages, continuing);
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
         return Err("no messages to render".into());
