@@ -291,6 +291,65 @@ class TestDecodePreallocCap(unittest.TestCase):
         self.assertEqual(failed2, [])
         self.assertEqual(adm2, [])
 
+    def test_hard_kv_head_skips_and_ages_for_fitting_follower_and_delayed_release(self):
+        # 8 inflight, 400K/1M reserved (< 55% hard cap), 300K head exceeds 55% alone,
+        # 8K follower fits cleanly under 55%. Head must skip & age so follower admits,
+        # then once aged to 256 skips, hold priority under tight physical KV until release.
+        total = 1_000_000
+        head = _FakeDecodeReq("head_300k", 300_000)
+        follower = _FakeDecodeReq("short_8k", 8_000)
+        q, _, _, prealloc_used = _make_prealloc_queue(
+            total, 400_000, 8, [head, follower], enable_radix=False
+        )
+        running_used = [400_000]  # 800K total used -> only 200K physical free (<300K)
+        q._allocatable_token_budgets = (
+            lambda **_kw: total - prealloc_used[0] - running_used[0]
+        )
+        dst = q.transfer_queue.queue
+
+        adm, failed = self._run_pop(q, dst, enable_radix=False)
+        self.assertEqual(failed, [])
+        self.assertEqual([r.req.rid for r in adm], ["short_8k"])
+        self.assertEqual(head._prealloc_aging_skips, 1)
+
+        # Age head to 256 skips while physical KV stays tight.
+        for _ in range(255):
+            adm, _ = self._run_pop(q, dst, enable_radix=False)
+            self.assertEqual(adm, [])
+        self.assertEqual(head._prealloc_aging_skips, 256)
+
+        # Late short follower arrives while head is aged and physical KV is tight:
+        # aged head holds priority (breaks) until delayed KV release arrives.
+        short_late = _FakeDecodeReq("short_late", 8_000)
+        q.queue.extend([short_late])
+        adm, _ = self._run_pop(q, dst, enable_radix=False)
+        self.assertEqual(adm, [])
+
+        # Release running KV -> aged head admits first, then short_late stops because
+        # prealloc_used (408K + 300K = 708K) now exceeds hard 55% cap at inflight >= 8!
+        running_used[0] = 0
+        adm, _ = self._run_pop(q, dst, enable_radix=False)
+        self.assertEqual([r.req.rid for r in adm], ["head_300k"])
+
+    def test_7_to_8_inflight_transition_enforces_hard_cap_without_blocking_fit(self):
+        total = 1_000_000
+        # Start at 7 inflight, 540K/1M reserved: short_1 (8K) takes inflight 7->8
+        # and reserved to 548K (< 550K). Next 50K req exceeds 550K at inflight=8 so
+        # it skips & ages, while trailing 1K req (549K <= 550K) still fits, and a
+        # subsequent 4K req (553K > 550K) skips.
+        s1 = _FakeDecodeReq("s1_8k", 8_000)
+        m50 = _FakeDecodeReq("m_50k", 50_000)
+        s2 = _FakeDecodeReq("s2_1k", 1_000)
+        s3 = _FakeDecodeReq("s3_4k", 4_000)
+        q, _, _, _ = _make_prealloc_queue(
+            total, 540_000, 7, [s1, m50, s2, s3], enable_radix=False
+        )
+        adm, failed = self._run_pop(q, q.transfer_queue.queue, enable_radix=False)
+        self.assertEqual(failed, [])
+        self.assertEqual([r.req.rid for r in adm], ["s1_8k", "s2_1k"])
+        self.assertEqual(m50._prealloc_aging_skips, 1)
+        self.assertEqual(getattr(s3, "_prealloc_aging_skips", 0), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

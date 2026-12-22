@@ -1976,9 +1976,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
             state_slots = self._pending_state_slots(decode_req.req)
             aging_skips = getattr(decode_req, "_prealloc_aging_skips", 0)
-            capped_hard_prealloc = prealloc_inflight >= 8 and (
-                prealloc_inflight >= prealloc_max_inflight
-                or prealloc_kv_used + required_alloc_tokens > prealloc_hard_kv_cap
+            slot_cap_hit = prealloc_inflight >= prealloc_max_inflight
+            hard_kv_already_full = (
+                prealloc_inflight >= 8 and prealloc_kv_used >= prealloc_hard_kv_cap
+            )
+            hard_stop = slot_cap_hit or hard_kv_already_full
+            exceeds_hard_kv_cap = (
+                prealloc_inflight >= 8
+                and prealloc_kv_used + required_alloc_tokens > prealloc_hard_kv_cap
+                and aging_skips < max_aging_skips
             )
             capped_long_prealloc = (
                 required_alloc_tokens > long_req_threshold
@@ -1987,7 +1993,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 and aging_skips < max_aging_skips
             )
             if (
-                capped_hard_prealloc
+                hard_stop
+                or exceeds_hard_kv_cap
                 or capped_long_prealloc
                 or not self._prealloc_reservation_fits(
                     self._prealloc_demand(
@@ -2020,8 +2027,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                             )
                         )
                 if (
-                    not capped_hard_prealloc
-                    and required_alloc_tokens > long_req_threshold
+                    not hard_stop
+                    and (exceeds_hard_kv_cap or required_alloc_tokens > long_req_threshold)
                     and aging_skips < max_aging_skips
                     and hol_skips_this_tick < max_hol_skips_per_tick
                 ):
