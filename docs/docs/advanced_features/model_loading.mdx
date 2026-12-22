@@ -105,6 +105,31 @@ Set with `--load-format`:
   </tbody>
 </table>
 
+## GGUF config and tokenizer files
+
+A `.gguf` file carries its own config and tokenizer metadata. When you place files from the original Hugging Face checkpoint in the same directory, SGLang reads them instead:
+
+- `config.json` replaces the config read from the GGUF metadata. A `.gguf` holds only the text weights (llama.cpp writes a vision tower to a separate `mmproj` file), so a multimodal config of `Gemma4ForConditionalGeneration`, `Qwen3_5ForConditionalGeneration` or `Qwen3_5MoeForConditionalGeneration` is served by its text model, keeping the outer config's `eos_token_id`.
+- `tokenizer_config.json`, with `tokenizer.json` and `chat_template.jinja`, replaces the tokenizer read from the GGUF metadata. Add them when transformers cannot read the GGUF tokenizer, as for Gemma4 and Qwen3.5 checkpoints.
+- `generation_config.json` supplies the sampling defaults and stop tokens.
+
+For example, with the Q4_K_M export of `google/gemma-4-31B-it` and the other files taken from `google/gemma-4-31B-it`:
+
+```text
+gemma-4-31B-it-GGUF/
+  gemma-4-31B-it-Q4_K_M.gguf
+  config.json
+  generation_config.json
+  tokenizer.json
+  tokenizer_config.json
+  chat_template.jinja
+```
+
+```bash
+python -m sglang.launch_server \
+  --model-path gemma-4-31B-it-GGUF/gemma-4-31B-it-Q4_K_M.gguf
+```
+
 ## Model loader extra config
 
 `--model-loader-extra-config` takes a JSON string passed to the loader selected by `--load-format`.
