@@ -124,6 +124,84 @@ class TestGfx950BlockFp8Layout(unittest.TestCase):
                         out.view(m, n), ref.to(dtype) + bias, atol=0.1, rtol=0.008
                     )
 
+    @torch.inference_mode()
+    def test_dspark_commit_kv_preserves_weight_layout(self):
+        if not fp8_utils._use_aiter_bpreshuffle_gfx95:
+            self.skipTest("Requires gfx950 AITER preshuffle")
+
+        from sglang.kernels.ops.speculative.dspark import dspark_draft_model as dspark
+        from sglang.srt.layers.linear import ReplicatedLinear
+
+        m, n, k = 37, 512, 4096
+        rows = torch.arange(n, device="cuda")[:, None]
+        cols = torch.arange(k, device="cuda")
+        x = torch.zeros(m, k, device="cuda", dtype=torch.bfloat16)
+        x[:, 128] = 448 * torch.exp2((torch.arange(m, device="cuda") % 8 - 7).float())
+        x[:, 384] = -2 * x[:, 128]
+        config = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=BLOCK)
+
+        for layouts, calls in (
+            ((True, True), (1, 0)),
+            ((False, False), (0, 1)),
+            ((True, False), (1, 1)),
+        ):
+            with (
+                self.subTest(preshuffled=layouts),
+                torch.device("cuda"),
+                patch.object(
+                    fp8_utils,
+                    "FP8_GEMM_RUNNER_BACKEND",
+                    fp8_utils.Fp8GemmRunnerBackend.AUTO,
+                ),
+                patch.dict(dspark._STACKED_WEIGHT_CACHE, clear=True),
+            ):
+                layers, expected = [], []
+                for stage, preshuffled in enumerate(layouts):
+                    layer = ReplicatedLinear(
+                        k, n, bias=False, params_dtype=x.dtype, quant_config=config
+                    )
+                    layer.keep_plain_weight_layout = not preshuffled
+                    w = ((rows * 3 + cols * 7 + stage) % 19 - 9).to(torch.float8_e4m3fn)
+                    scale = (
+                        1
+                        + (
+                            torch.arange(n * k // 128**2).view(n // 128, k // 128)
+                            + stage
+                        )
+                        % 11
+                    ).float() / 64
+                    layer.weight_loader(layer.weight, w)
+                    layer.weight_loader(layer.weight_scale_inv, scale)
+                    layer.quant_method.process_weights_after_loading(layer)
+                    self.assertEqual(
+                        getattr(layer, "aiter_bpreshuffled", False), preshuffled
+                    )
+                    layers.append(layer)
+                    weight = w.float() * scale[rows // 128, cols // 128]
+                    expected.append((x.float() @ weight.T).bfloat16())
+
+                with (
+                    patch.object(fp8_utils, CK, wraps=getattr(fp8_utils, CK)) as ck,
+                    patch.object(
+                        fp8_utils, PLAIN, wraps=getattr(fp8_utils, PLAIN)
+                    ) as triton,
+                ):
+                    actual = dspark.CommitKvProj.execute(main_x=x, wkv_linears=layers)
+                for got, want in zip(actual, expected, strict=True):
+                    torch.testing.assert_close(got, want, rtol=0, atol=0)
+                self.assertEqual((ck.call_count, triton.call_count), calls)
+                if ck.called:
+                    weight_scales = ck.call_args.args[3]
+                    self.assertTrue(weight_scales.is_contiguous())
+                    expected_scales = (
+                        torch.cat([layer.weight_scale_inv for layer in layers], dim=0)
+                        if all(layouts)
+                        else layers[0].weight_scale_inv
+                    )
+                    torch.testing.assert_close(
+                        weight_scales, expected_scales, rtol=0, atol=0
+                    )
+
     def test_auto_block_fp8(self):
         for family in ("native", "compressed-tensors"):
             for n, k, keep_plain in (
