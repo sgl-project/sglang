@@ -38,8 +38,8 @@ if is_hip():
         _GFX942_W4A16_OPT_FLAGS,
         QuarkW4A4MXFp4MoE,
         _w4a16_opt_flags,
-        _w4a16_opt_flags_scope,
         _w4a16_opt_flags_table,
+        _w4a16_tuned_matmuls,
     )
 
 NUM_EXPERTS, HIDDEN, TOP_K = 128, 6144, 4
@@ -132,7 +132,10 @@ class _RecordingMatmul:
 
 def _stub_scheme(shape: str):
     num_experts, hidden, intermediate = SHAPES[shape]
-    scheme = QuarkW4A4MXFp4MoE.__new__(QuarkW4A4MXFp4MoE)
+    scheme = QuarkW4A4MXFp4MoE(
+        weight_config={"qscheme": "per_group"},
+        input_config={"qscheme": "per_group", "is_dynamic": True},
+    )
     scheme.num_experts = num_experts
     scheme.intermediate_size = intermediate
     scheme._w4a16_clamp_limit = 0.0
@@ -217,9 +220,9 @@ class TestGfx942TileTableLookup(unittest.TestCase):
             table = _gfx942_table(shape)
             with self.subTest(shape=shape, gemm=gemm, num_tokens=num_tokens):
                 self.assertEqual(_w4a16_opt_flags(table, gemm, num_tokens), {})
-                scope = _w4a16_opt_flags_scope(table, gemm, num_tokens)
-                with scope:
-                    self.assertEqual(_current_triton_state(), (None, {}))
+                matmul = object()
+                tuned = _w4a16_tuned_matmuls(matmul, table, num_tokens)
+                self.assertIs(tuned[GEMMS.index(gemm)], matmul)
 
     def test_other_archs_and_unknown_shapes_have_no_table(self):
         for arch in ("gfx950", "gfx1151", "gfx1201", "gfx1250", ""):
@@ -249,9 +252,10 @@ class TestGfx942TileTableLookup(unittest.TestCase):
                     replacement,
                 ),
             ):
-                scope = _w4a16_opt_flags_scope(table, "w13", 32)
-                with scope:
-                    self.assertEqual(_current_triton_state(), (None, {}))
+                matmul = object()
+                self.assertEqual(
+                    _w4a16_tuned_matmuls(matmul, table, 32), (matmul, matmul)
+                )
 
 
 @_needs_hip_triton_kernels
@@ -275,8 +279,24 @@ class TestGfx942TileTableCalls(unittest.TestCase):
     def test_no_table_means_no_constraints(self):
         scheme, hidden, intermediate = _stub_scheme("tp2")
         scheme._w4a16_tile_table = None
-        calls = _apply_with_stub(scheme, hidden, intermediate, 512)
+        with mock.patch.object(quark_w4a4_mxfp4_moe, "_w4a16_tuned_matmuls") as tuned:
+            calls = _apply_with_stub(scheme, hidden, intermediate, 512)
+        tuned.assert_not_called()
         self.assertEqual(calls, [("w13", None, {}), ("w2", None, {})])
+
+    def test_caller_state_is_read_once_per_forward(self):
+        table = _gfx942_table("tp2")
+        with mock.patch.object(
+            tk_opt_flags,
+            "_get_opt_flags_constraints",
+            wraps=tk_opt_flags._get_opt_flags_constraints,
+        ) as read:
+            w13_matmul, w2_matmul = _w4a16_tuned_matmuls(
+                lambda: tk_opt_flags._opt_flags_constraints.get(), table, 512
+            )
+            read.assert_called_once_with()
+        self.assertEqual(w13_matmul(), _w4a16_opt_flags(table, "w13", 512))
+        self.assertEqual(w2_matmul(), _w4a16_opt_flags(table, "w2", 512))
 
     def test_outer_explicit_flags_take_precedence(self):
         # triton_kernels asserts that no constraints are active under explicit flags.

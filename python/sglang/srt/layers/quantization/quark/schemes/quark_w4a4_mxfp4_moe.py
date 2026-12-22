@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import threading
 from typing import TYPE_CHECKING, Any
@@ -218,10 +217,12 @@ def _w4a16_opt_flags(table: dict | None, gemm: str, num_tokens: int) -> dict:
     return table[gemm][16384]
 
 
-def _w4a16_opt_flags_scope(table: dict | None, gemm: str, num_tokens: int):
-    flags = _w4a16_opt_flags(table, gemm, num_tokens)
-    if not flags:
-        return contextlib.nullcontext()
+def _w4a16_tuned_matmuls(matmul, table: dict, num_tokens: int):
+    """Return the w13 and w2 matmuls, each scoped to its table entry if it has one."""
+    w13_flags = _w4a16_opt_flags(table, "w13", num_tokens)
+    w2_flags = _w4a16_opt_flags(table, "w2", num_tokens)
+    if not (w13_flags or w2_flags):
+        return matmul, matmul
     try:
         from triton_kernels.matmul_details import opt_flags as tk_opt_flags
 
@@ -229,14 +230,23 @@ def _w4a16_opt_flags_scope(table: dict | None, gemm: str, num_tokens: int):
         outer_flags = tk_opt_flags._opt_flags.get()
         outer_constraints = tk_opt_flags._get_opt_flags_constraints()
     except (ImportError, AttributeError):
-        return contextlib.nullcontext()
-    # A caller's flags or constraints take precedence over the table: triton_kernels
-    # asserts on constraints under explicit flags, and a partial outer constraint
-    # merged with an entry can pick a tile that overflows gfx942's 64 KiB LDS
-    # (e.g. block_m=128 with block_k=256).
+        return matmul, matmul
+    # The caller's flags or constraints win: mixing them with an entry can trip a
+    # triton_kernels assert or overflow gfx942's 64 KiB LDS.
     if outer_flags is not None or outer_constraints:
-        return contextlib.nullcontext()
-    return scoped_constraints(flags)
+        return matmul, matmul
+
+    def tuned(flags):
+        if not flags:
+            return matmul
+
+        def run(*args, **kwargs):
+            with scoped_constraints(flags):
+                return matmul(*args, **kwargs)
+
+        return run
+
+    return tuned(w13_flags), tuned(w2_flags)
 
 
 def _clamped_swiglu_oai(
@@ -1432,15 +1442,20 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         ragged = make_ragged_tensor_metadata(counts[:-1], num_tokens * top_k)
         gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
 
-        with _w4a16_opt_flags_scope(self._w4a16_tile_table, "w13", num_tokens):
-            gate_up = matmul(
-                x,
-                self.w13_triton_weight,
-                None,
-                a_ragged_metadata=ragged,
-                gather_indx=gather,
-                precision_config=self.w13_precision_config,
+        w13_matmul = w2_matmul = matmul
+        if self._w4a16_tile_table is not None:
+            w13_matmul, w2_matmul = _w4a16_tuned_matmuls(
+                matmul, self._w4a16_tile_table, num_tokens
             )
+
+        gate_up = w13_matmul(
+            x,
+            self.w13_triton_weight,
+            None,
+            a_ragged_metadata=ragged,
+            gather_indx=gather,
+            precision_config=self.w13_precision_config,
+        )
         if self._w4a16_clamp_limit:
             act = _clamped_swiglu_oai(
                 gate_up,
@@ -1455,16 +1470,15 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 device=x.device,
             )
             silu_and_mul(gate_up.view(-1, 2 * self.intermediate_size), act)
-        with _w4a16_opt_flags_scope(self._w4a16_tile_table, "w2", num_tokens):
-            out = matmul(
-                act,
-                self.w2_triton_weight,
-                None,
-                a_ragged_metadata=ragged,
-                scatter_indx=combine,
-                gammas=gammas,
-                precision_config=self.w2_precision_config,
-            )
+        out = w2_matmul(
+            act,
+            self.w2_triton_weight,
+            None,
+            a_ragged_metadata=ragged,
+            scatter_indx=combine,
+            gammas=gammas,
+            precision_config=self.w2_precision_config,
+        )
         # The scatter writes row i to flat slot combine[i] (num_tokens * top_k
         # rows) without reducing over top_k, so reduce here, in one kernel that
         # skips the other ranks' slots and writes x.dtype.
