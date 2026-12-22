@@ -20,6 +20,41 @@ def _tool(name: str, properties: dict) -> Tool:
 
 
 class TestDotsToolDetector(unittest.TestCase):
+    def test_xml_string_whitespace(self):
+        tools = [
+            _tool("edit", {"old": {"type": "string"}, "flag": {"type": "boolean"}})
+        ]
+        for value in ["    if x:\n        return 1\n", "\n\tcode  \n\n", "  ", ""]:
+            with self.subTest(value=value):
+                text = (
+                    '<dots_function_call><invoke name="edit">'
+                    f'<parameter name="old">\n{value}\n</parameter>'
+                    '<parameter name="flag">\n true \n</parameter>'
+                    "</invoke></dots_function_call>"
+                )
+                expected = {"old": value, "flag": True}
+                result = DotsToolDetector().detect_and_parse(text, tools)
+                self.assertEqual(json.loads(result.calls[0].parameters), expected)
+
+                detector = DotsToolDetector()
+                calls = [
+                    call
+                    for ch in text
+                    for call in detector.parse_streaming_increment(ch, tools).calls
+                ]
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(json.loads(calls[0].parameters), expected)
+
+    def test_inline_string_keeps_spaces_and_unpaired_newline(self):
+        tools = [_tool("edit", {"old": {"type": "string"}})]
+        text = (
+            '<dots_function_call><invoke name="edit">'
+            '<parameter name="old">  inline \n</parameter>'
+            "</invoke></dots_function_call>"
+        )
+        result = DotsToolDetector().detect_and_parse(text, tools)
+        self.assertEqual(json.loads(result.calls[0].parameters), {"old": "  inline \n"})
+
     def test_streaming_buffers_partial_marker_and_emits_all_complete_calls(self):
         tools = [_tool("search", {"query": {"type": "string"}})]
         detector = DotsToolDetector()

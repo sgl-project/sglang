@@ -75,8 +75,10 @@ class DotsToolDetector(BaseFormatDetector):
 
     @classmethod
     def _convert_param_value(cls, value: str, param_type: Any) -> Any:
-        if value.lower() == "null":
-            return None
+        # The dots template frames the value with one LF on each side.
+        # Inline values have no frame. Further whitespace belongs to the tool.
+        if len(value) >= 2 and value[0] == value[-1] == "\n":
+            value = value[1:-1]
 
         if isinstance(param_type, list):
             param_type = next((item for item in param_type if item != "null"), "string")
@@ -84,7 +86,12 @@ class DotsToolDetector(BaseFormatDetector):
             param_type = str(param_type)
         param_type = param_type.lower()
 
-        if param_type in {"string", "str", "text"}:
+        is_string = param_type in {"string", "str", "text"}
+        if not is_string:
+            value = value.strip()
+        if value.lower() == "null":
+            return None
+        if is_string:
             return value
         if param_type in {"integer", "int"}:
             try:
@@ -154,7 +161,7 @@ class DotsToolDetector(BaseFormatDetector):
 
         for parameter in self.parameter_regex.finditer(match.group("body")):
             param_name = self._extract_name(parameter.group("name"))
-            value = parameter.group("value").strip()
+            value = parameter.group("value")
             param_type: Any = "string"
             if param_name in properties:
                 param_type = (

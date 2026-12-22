@@ -80,6 +80,17 @@ class TestXing4_0DetectorNonStream(CustomTestCase):
     def setUp(self):
         self.tools = _tools()
 
+    def test_tagged_string_preserves_whitespace(self):
+        for city in ["    London\n", "\n\tLondon  \n", "  ", ""]:
+            with self.subTest(city=city):
+                text = _tag_call("get_weather", [("city", city), ("count", " 2\n")])
+                expected = {"city": city, "count": 2}
+                result = Xing4_0Detector().detect_and_parse(text, self.tools)
+                self.assertEqual(json.loads(result.calls[0].parameters), expected)
+                _, calls = _stream(text, self.tools, chunked=True)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(json.loads(calls[0].parameters), expected)
+
     def test_tag_format_parses_arguments_and_declared_types(self):
         text = _tag_call("get_weather", [("city", "Paris"), ("count", "42")])
 
