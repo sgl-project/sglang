@@ -362,7 +362,7 @@ class NPUSwigluOAIMxfp8Quant(BaseActivation):
         group_list_type: int,
     ):
         counts = self._as_counts(group_list, group_list_type)
-        out, scale = self._kernel(
+        return self._kernel(
             hidden_states,
             group_index=counts,
             group_mode=0,
@@ -373,18 +373,6 @@ class NPUSwigluOAIMxfp8Quant(BaseActivation):
             glu_bias=self.beta,
             dst_type=torch.float8_e4m3fn,
         )
-        if scale.ndim == 2:
-            if scale.shape[-1] % 2:
-                raise RuntimeError(
-                    "npu_swiglu_mx_quant returned an odd number of MXFP8 scales: "
-                    f"{tuple(scale.shape)}"
-                )
-            scale = scale.reshape(scale.shape[0], scale.shape[1] // 2, 2)
-        elif scale.ndim != 3 or scale.shape[-1] != 2:
-            raise RuntimeError(
-                f"unexpected npu_swiglu_mx_quant scale shape: {tuple(scale.shape)}"
-            )
-        return out, scale
 
 
 # =============================================================================

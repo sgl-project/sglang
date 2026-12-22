@@ -267,16 +267,16 @@ class TestSwigluOAIMxfp8Quant(CustomTestCase):
         with patch.dict(sys.modules, {"torch_npu": torch_npu}):
             return NPUSwigluOAIMxfp8Quant(alpha=1.702, beta=1.0, limit=7.0)
 
-    def test_forwards_oai_contract_and_reshapes_scale(self):
-        kernel = MagicMock(return_value=(torch.zeros(5, 64), torch.zeros(5, 2)))
+    def test_forwards_oai_contract_and_preserves_paired_scale(self):
+        kernel = MagicMock(return_value=(torch.zeros(5, 64), torch.zeros(5, 1, 2)))
         activation = self._activation(kernel)
         hidden_states = torch.zeros(5, 128)
         counts = torch.tensor([1, 2])
 
         out, scale = activation._apply_activation(hidden_states, counts, 1)
 
-        self.assertEqual(out.shape, (5, 64))
-        self.assertEqual(scale.shape, (5, 1, 2))
+        self.assertIs(out, kernel.return_value[0])
+        self.assertIs(scale, kernel.return_value[1])
         args, kwargs = kernel.call_args
         self.assertIs(args[0], hidden_states)
         self.assertIs(kwargs["group_index"], counts)
@@ -297,13 +297,10 @@ class TestSwigluOAIMxfp8Quant(CustomTestCase):
             torch.equal(kernel.call_args.kwargs["group_index"], torch.tensor([1, 2]))
         )
 
-    def test_rejects_invalid_group_list_and_scale_shape(self):
-        kernel = MagicMock(return_value=(torch.zeros(2, 64), torch.zeros(2, 3)))
-        activation = self._activation(kernel)
+    def test_rejects_invalid_group_list_type(self):
+        activation = self._activation(MagicMock())
         with self.assertRaises(ValueError):
             activation._apply_activation(torch.zeros(2, 128), torch.tensor([2]), 2)
-        with self.assertRaises(RuntimeError):
-            activation._apply_activation(torch.zeros(2, 128), torch.tensor([2]), 1)
 
 
 class TestAllGatherWrapper(CustomTestCase):
