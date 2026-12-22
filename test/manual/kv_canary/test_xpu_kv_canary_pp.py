@@ -25,7 +25,7 @@ class TestXPUCanaryPipelineParallel(CanaryE2EBase):
         "xpu",
         "--disable-decode-cuda-graph",
         "--disable-prefill-cuda-graph",
-        "--pp",
+        "--pp-size",
         "2",
     )
     # The torch reference folds the chain slot-by-slot on the host, so the workload is much
