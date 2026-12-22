@@ -69,6 +69,11 @@ class TestQSADraftExtendOpts(CustomTestCase):
         # HIP keeps the full-row draft extend.
         with patch(hip_flag, True):
             self.assertIsNone(backend.selected_draft_extend_rows(batch))
+        # So does the NPU block path, whose block plan covers every query row.
+        backend.use_npu_qsa_block_path = True
+        with patch(hip_flag, False):
+            self.assertIsNone(backend.selected_draft_extend_rows(batch))
+        backend.use_npu_qsa_block_path = False
 
         extend_batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
