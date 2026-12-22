@@ -135,6 +135,10 @@ class SRTPlatform(DeviceMixin):
         """Return the default draft attention backend for an algorithm."""
         raise NotImplementedError
 
+    def get_dsv4_model_ops(self):
+        """Optional DeepSeek V4 model operations; None keeps the native model path."""
+        return None
+
     def get_graph_runner_cls(self) -> Optional[type]:
         """Return the graph runner class, or None for the in-tree default.
 
@@ -181,6 +185,14 @@ class SRTPlatform(DeviceMixin):
         caller that supplies ``MoeExpertExecutorContext``.
         """
         return None
+
+    def get_default_kda_prefill_backend(self) -> Optional[str]:
+        """A supported platform KDA prefill default, or None for shared policy."""
+        return None
+
+    def supports_linear_attn_extra_buffer(self, backend: str, hf_config: Any) -> bool:
+        """Whether this backend writes the model's tracked recurrent states."""
+        return backend == "triton"
 
     def get_weight_update_handlers(self) -> dict[str, Callable[..., Any]]:
         """Weight transports this platform serves through /plugin_weight_update, by name.
