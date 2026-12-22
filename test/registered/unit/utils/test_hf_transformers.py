@@ -1175,6 +1175,48 @@ class TestGemma4AttentionOverrides(CustomTestCase):
             _apply_gemma4_attention_overrides(config)
 
 
+class TestGgufMultimodalSidecarConfig(CustomTestCase):
+    """A .gguf holds only the text weights, so the multimodal config.json of
+    the base checkpoint next to it must load as the text model."""
+
+    def _get_config_next_to_gguf(self, config):
+        with tempfile.TemporaryDirectory() as directory:
+            config.save_pretrained(directory)
+            gguf_path = Path(directory) / "model.gguf"
+            gguf_path.write_bytes(b"GGUF")
+            return get_config(str(gguf_path), trust_remote_code=False)
+
+    def test_gemma4_serves_the_text_model_and_stops_on_end_of_turn(self):
+        """The multimodal class expects vision weights the .gguf lacks, and the
+        text config alone stops only on id 1, not on Gemma4's end of turn (106)."""
+        from transformers import Gemma4Config
+
+        config = Gemma4Config(
+            text_config=dict(num_hidden_layers=6), eos_token_id=[1, 106]
+        )
+        config.architectures = ["Gemma4ForConditionalGeneration"]
+
+        parsed = self._get_config_next_to_gguf(config)
+
+        self.assertEqual(parsed.architectures, ["Gemma4ForCausalLM"])
+        self.assertEqual(parsed.model_type, "gemma4_text")
+        self.assertEqual(parsed.eos_token_id, [1, 106])
+
+    def test_text_eos_is_kept_when_the_outer_config_has_none(self):
+        from transformers import Qwen3_5MoeConfig
+
+        config = Qwen3_5MoeConfig(
+            text_config=dict(num_hidden_layers=4, eos_token_id=248044)
+        )
+        config.architectures = ["Qwen3_5MoeForConditionalGeneration"]
+        self.assertNotIn("eos_token_id", config.to_dict())
+
+        parsed = self._get_config_next_to_gguf(config)
+
+        self.assertEqual(parsed.architectures, ["Qwen3_5MoeForCausalLM"])
+        self.assertEqual(parsed.eos_token_id, 248044)
+
+
 class TestLayerTypesValidationPatch(CustomTestCase):
     """Step-3.5-Flash lists a `layer_types` entry per main *and* next-n-predict
     layer, which transformers' strict validator would otherwise reject."""
