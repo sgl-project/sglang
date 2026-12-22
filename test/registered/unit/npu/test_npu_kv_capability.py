@@ -1089,6 +1089,7 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
 
     def _decode(self, pool, *, qk_rope_head_dim=QK_ROPE_HEAD_DIM, block_table=None):
         backend = object.__new__(AscendAttnBackend)
+        backend.is_draft_worker = False
         backend.kv_lora_rank = KV_LORA_RANK
         backend.qk_rope_head_dim = qk_rope_head_dim
         backend.token_to_kv_pool = pool
