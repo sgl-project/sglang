@@ -559,6 +559,23 @@ def validate_image_file(
                 f"Height mismatch: expected {expected_height}, got {height}"
             )
 
+    # 7. Transparency requested means the alpha channel must carry it
+    if expected_ext == "png" and (background or "").lower() == "transparent":
+        with Image.open(file_path) as img:
+            assert img.mode == "RGBA", (
+                f"background=transparent requires RGBA output, got {img.mode}"
+            )
+            alpha = np.asarray(img.getchannel("A"))
+        assert alpha.min() == 0 and alpha.max() == 255, (
+            f"Alpha channel does not span 0-255: min={alpha.min()}, max={alpha.max()}"
+        )
+        transparent_ratio = float(np.mean(alpha <= 5))
+        # Qwen-Image 2.1 measures 0.65 for its cutout prompt (1024x1024, 40 steps,
+        # seed 42); the GPU opt-in test guards the same prompt at 0.4.
+        assert transparent_ratio >= 0.4, (
+            f"Only {transparent_ratio:.3f} of pixels are transparent, expected >= 0.4"
+        )
+
 
 def _get_video_dimensions_from_metadata(
     cap: cv2.VideoCapture,
