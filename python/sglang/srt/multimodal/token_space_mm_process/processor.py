@@ -19,6 +19,7 @@ from sglang.srt.multimodal.multimodal_processor_mixin import (
     _tokenizer_of,
 )
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
+from sglang.srt.multimodal.serving_preprocessing import retry_on_cpu_after_gpu_oom
 from sglang.srt.multimodal.token_space_mm_process.expansion import (
     expand_token_placeholders,
 )
@@ -330,21 +331,30 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         if gpu_image_decode is None:
             gpu_image_decode = self.gpu_image_decode
         claim = None
+        decode_fallback = False
 
         def load():
-            nonlocal claim
+            nonlocal claim, decode_fallback
             snapshot = self._snapshot_image(source)
             key = self._image_key(snapshot, options, request_options, gpu_image_decode)
             (claim,) = cache.lookup_or_claim_many([key])
             if isinstance(claim, CacheLookup) or not claim.should_compute:
                 return None
             with decoding_admitted_media(snapshot.data):
-                return self._load_single_item(
+                image = self._load_single_item(
                     snapshot.data,
                     Modality.IMAGE,
                     discard_alpha_channel=self.strategy.discard_alpha_channel,
                     gpu_image_decode=gpu_image_decode,
                 )
+            # PIL and GPU JPEG decoders can produce different pixels.
+            decode_fallback = (
+                isinstance(image, Image.Image)
+                and isinstance(snapshot.data, bytes)
+                and (self.apply_exif_orientation or gpu_image_decode == "nvjpeg_fancy")
+                and media_io.is_jpeg_with_cuda(snapshot.data, gpu_image_decode)
+            )
+            return image
 
         def process(*, processor, image):
             nonlocal claim
@@ -355,14 +365,24 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
                 preprocess_kwargs=options.get("preprocess_kwargs", {}),
                 request_options=request_options,
                 item_kwargs={},
+                image_claim=claim,
+                image_count=image_count,
+                retain=not decode_fallback,
             )
-            self._publish_image(claim, features, image_count)
             claim = None  # Already published or handed to the copy worker.
             return features
 
         def restore(*, processor, stored):
+            def restore_tensor(value, device):
+                return retry_on_cpu_after_gpu_oom(
+                    lambda: value.to(device, copy=True),
+                    lambda: clone_host_tensor(value),
+                    device=device,
+                    what="Cached image restore",
+                )
+
             return {
-                name: value.to(device, copy=True)
+                name: restore_tensor(value, device)
                 if device is not None
                 else deepcopy(value)
                 for name, (value, device) in stored.items()
@@ -382,17 +402,21 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
                 cache.fail_miss(claim, exc)
             raise
 
-    def _publish_image(self, claim, features, image_count):
+    def _publish_image(self, claim, features, image_count, *, retain=True):
+        cache = self._item_feature_cache
+        if not retain and cache.abandon_if_unwaited(claim):
+            return
         pixels = features.get("pixel_values")
         if (
-            isinstance(pixels, torch.Tensor)
+            retain
+            and isinstance(pixels, torch.Tensor)
             and pixels.is_cuda
             and pixels.nbytes <= 32 << 20
             and self._stage_pixels(claim, features, image_count)
         ):
             return
         stored = self._store_features(features, image_count)
-        self._item_feature_cache.complete_miss(claim, stored)
+        cache.complete_miss(claim, stored, retain=retain)
 
     def _store_features(self, features, image_count, *, skip_pixels=False):
         # Default multi-image merge uses torch.cat, so the request never sees
@@ -470,6 +494,9 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         request_options,
         item_kwargs,
         processor,
+        image_claim=None,
+        image_count=1,
+        retain=True,
     ):
         # On a worker thread `processor` is its own clone; see TokenSpaceProcessStrategy.
         options = {
@@ -489,7 +516,18 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
                 pixel_values_dtype=self._pixel_values_dtype,
                 **options,
             )
+            # Check before the normal host transfer hides a CPU retry.
+            if (
+                image_claim is not None
+                and isinstance(features.get("pixel_values"), torch.Tensor)
+                and features["pixel_values"].device.type == "cpu"
+            ):
+                device = preprocess_kwargs.get("device", options.get("device"))
+                if device is not None and torch.device(device).type != "cpu":
+                    retain = False
             self._move_processor_output_to_cpu(features)
+        if image_claim is not None:
+            self._publish_image(image_claim, features, image_count, retain=retain)
         return features
 
     def _build_output(
