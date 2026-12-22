@@ -18,6 +18,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
+    BlockConstraint,
     PrefillAdder,
 )
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
@@ -37,9 +38,11 @@ from sglang.srt.mem_cache.prefill_budget import (
     PrefillBudget,
     SWAPrefillBudget,
 )
+from sglang.srt.mem_cache.prefill_plan import GridPolicy, PrefillCuts
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.model_executor import encoder_swa_replay
 from sglang.srt.observability.req_time_stats import RequestStage, SchedulerReqTimeStats
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -89,7 +92,7 @@ def _add_req(adder, req, *, has_chunked_req=False, truncation_align_size=None):
         req,
         has_chunked_req=has_chunked_req,
         truncation_align_size=truncation_align_size,
-    )
+    ).scan_verdict
 
 
 class TestPrefillAdder(CustomTestCase):
@@ -230,9 +233,7 @@ class TestPrefillAdder(CustomTestCase):
                 )
                 req = SimpleNamespace(time_stats=SchedulerReqTimeStats(trace_ctx=ctx))
                 for _ in range(2):
-                    self.assertEqual(
-                        adder.add_one_req(req, False, None), AddReqResult.OTHER
-                    )
+                    self.assertEqual(_add_req(adder, req), AddReqResult.OTHER)
                 self.assertEqual(adder.can_run_list, [chosen])
                 expected = int(tracing_enable)
                 self.assertEqual(ctx.trace_event.call_count, expected)
@@ -465,14 +466,15 @@ class TestPrefillAdder(CustomTestCase):
                     hisparse_hicache_backend=backend,
                 )
                 req = self.create_shared_req("hot")
-                result = adder.add_one_req(
+                outcome = adder.add_one_req(
                     req, has_chunked_req=True, truncation_align_size=None
                 )
+                self.assertEqual(outcome.admitted, fits)
                 if fits:
                     self.assertIn(req, adder.can_run_list)
                     self.assertEqual(req.extend_len, 12)
                 else:
-                    self.assertIs(result, AddReqResult.NO_TOKEN)
+                    self.assertIs(outcome.scan_verdict, AddReqResult.NO_TOKEN)
                     self.assertEqual(adder.can_run_list, [])
                     self.assertIsNone(req.extend_end)
 
@@ -496,10 +498,11 @@ class TestPrefillAdder(CustomTestCase):
             return req.host_hit_length, req.last_node
 
         self.mock_tree_cache.init_load_back.side_effect = load_back
-        verdict = adder.add_one_req(
+        outcome = adder.add_one_req(
             req, has_chunked_req=True, truncation_align_size=None
         )
-        self.assertEqual(verdict, AddReqResult.NO_TOKEN)
+        self.assertFalse(outcome.admitted)
+        self.assertIs(outcome.scan_verdict, AddReqResult.NO_TOKEN)
         self.assertEqual(queued, [])
         self.assertEqual(adder.can_run_list, [])
 
@@ -528,10 +531,11 @@ class TestPrefillAdder(CustomTestCase):
             return None
 
         self.mock_tree_cache.init_load_back.side_effect = defer_load
-        verdict = adder.add_one_req(
+        outcome = adder.add_one_req(
             req, has_chunked_req=True, truncation_align_size=None
         )
-        self.assertEqual(verdict, AddReqResult.OTHER)
+        self.assertFalse(outcome.admitted)
+        self.assertIs(outcome.scan_verdict, AddReqResult.OTHER)
         self.assertEqual(backend.pending, {})
         self.assertEqual(adder.can_run_list, [])
 
@@ -559,15 +563,16 @@ class TestPrefillAdder(CustomTestCase):
                 req = self.create_mock_req("idle", priority=0, max_new_tokens=1)
                 req.full_untruncated_fill_ids = array("q", range(length))
                 req.cache_salt = req.extra_key = None
-                verdict = adder.add_one_req(
+                outcome = adder.add_one_req(
                     req, has_chunked_req=False, truncation_align_size=None
                 )
+                self.assertEqual(outcome.admitted, fits)
                 if fits:
                     self.assertEqual(adder.can_run_list, [req])
                     self.assertEqual(backend.reserved_temp_tokens(), 0)
                     backend.release_prefill(req.rid)
                 else:
-                    self.assertEqual(verdict, AddReqResult.UNSCHEDULABLE)
+                    self.assertIs(outcome.scan_verdict, AddReqResult.UNSCHEDULABLE)
                     self.assertEqual(adder.can_run_list, [])
 
     def test_hicache_pending_overlap_is_incremental(self):
@@ -689,8 +694,11 @@ class TestPrefillAdder(CustomTestCase):
                     req = self.create_shared_req("continuation")
                     if decode_tokens == "grid":
                         # A chunk cut below the grid floors to nothing.
-                        adder.mamba_chunk_grid = 64
-                        adder.strict_chunk_grid = True
+                        adder.cuts = PrefillCuts(
+                            page_size=adder.page_size,
+                            grid=64,
+                            policy=GridPolicy.REQUIRED,
+                        )
                         req.full_untruncated_fill_ids = list(range(40))
                     before = (budget.total_offset, budget.current_offset)
                     self.assertIs(
@@ -907,7 +915,7 @@ class TestPrefillAdder(CustomTestCase):
                     self.assertEqual(result, AddReqResult.OTHER)
                     self.assertEqual(adder.can_run_list, [])
                     continue
-                replay = prefill_admission.encoder_swa_replay.replay_len(prefix_len)
+                replay = encoder_swa_replay.replay_len(prefix_len)
                 self.assertGreater(req.extend_len, 0)
                 self.assertLessEqual(req.extend_len + replay, rem_chunk)
                 self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
@@ -1090,9 +1098,12 @@ class TestPrefillAdder(CustomTestCase):
                     req = self._create_delayer_req(
                         prompt, rid=f"req{i}", max_new_tokens=16
                     )
-                    result = _add_req(adder, req)
+                    outcome = adder.add_one_req(
+                        req, has_chunked_req=False, truncation_align_size=None
+                    )
+                    self.assertTrue(outcome.admitted)
                     self.assertEqual(len(adder.can_run_list), i + 1)
-                    self.assertEqual(result, verdict)
+                    self.assertEqual(outcome.scan_verdict, verdict)
                     self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
 
     def test_a_later_admitted_request_is_in_the_next_projection(self):
@@ -1568,8 +1579,11 @@ class TestPrefillAdder(CustomTestCase):
             with self.subTest(label=label):
                 adder, req = self._build_hicache_restore_admission(**options)
 
-                result = _add_req(adder, req)
+                outcome = adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
 
+                self.assertTrue(outcome.admitted)
                 self.assertEqual(adder.can_run_list, [req])
                 self.assertEqual(req.prefix_len, req.host_loaded_length)
                 prompt = len(req.full_untruncated_fill_ids)
@@ -1584,7 +1598,7 @@ class TestPrefillAdder(CustomTestCase):
                     expected = AddReqResult.OTHER
                 else:
                     expected = AddReqResult.CONTINUE
-                self.assertIs(result, expected)
+                self.assertIs(outcome.scan_verdict, expected)
 
     def test_swa_partial_host_restore_fails_loudly_before_request_commit(self):
         adder, req = self._build_hicache_restore_admission(
@@ -1870,8 +1884,11 @@ class TestPrefillAdder(CustomTestCase):
                 )
                 req = self.create_shared_req("transient")
                 req.full_untruncated_fill_ids = list(range(capacity // 2))
-                result = _add_req(adder, req)
-                self.assertIs(result, expected)
+                outcome = adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
+                self.assertFalse(outcome.admitted)
+                self.assertIs(outcome.scan_verdict, expected)
                 self.assertEqual(adder.can_run_list, [])
                 self.assertIsNone(adder.new_chunked_req)
 
@@ -1979,6 +1996,7 @@ class TestPrefillAdder(CustomTestCase):
             to_finish=None,
             shares_history=False,
             eviction_request=None,
+            prefix_match_alignment=1,
         )
         self.assertIsNotNone(
             session.try_match_prefix(SimpleNamespace(req=next_turn, key=list(range(4))))
@@ -2192,11 +2210,7 @@ class TestPrefillAdder(CustomTestCase):
         """After a load-back the request is admitted once, from the end of what
         was loaded to the end of the selected shape, continuing from the
         restored node, and is the chunked request exactly when chunked."""
-        dllm = SimpleNamespace(
-            block_size=4,
-            max_running_requests=2,
-            requires_separate_context_encoding=False,
-        )
+        block = BlockConstraint(width=4, input_tokens=28, output_tokens=4)
         cases = (
             ("full", 0, 24, None, None, 8),
             ("full_unaligned", 0, 24, None, None, 7),
@@ -2205,10 +2219,10 @@ class TestPrefillAdder(CustomTestCase):
             ("overdelivery_full", 0, 24, None, None, 8),
             ("overdelivery_chunk", 0, 24, 4, None, 4),
             ("overdelivery_chunk_end", 0, 24, 8, None, 8),
-            ("dllm", 0, 24, None, dllm, 4),
-            ("overdelivery_dllm", 0, 24, None, dllm, 4),
+            ("dllm", 0, 24, None, block, 4),
+            ("overdelivery_dllm", 0, 24, None, block, 4),
         )
-        for name, prefix_len, host_hit, chunk, dllm_config, extend in cases:
+        for name, prefix_len, host_hit, chunk, constraint, extend in cases:
             with self.subTest(mode=name):
                 self.mock_tree_cache.reset_mock()
                 adder = self._create_delayer_adder(
@@ -2216,12 +2230,12 @@ class TestPrefillAdder(CustomTestCase):
                     delayer=None,
                     page_size=2,
                     rem_chunk_tokens=chunk,
-                    dllm_config=dllm_config,
+                    block_tokens=8 if constraint is not None else None,
                 )
                 req = self._create_host_hit_req(
                     prefix_len=prefix_len,
                     host_hit=host_hit,
-                    tail=extend if chunk is None and dllm_config is None else 8,
+                    tail=extend if chunk is None and constraint is None else 8,
                 )
                 if name.startswith("overdelivery"):
                     req.host_hit_length -= 4
@@ -2233,7 +2247,12 @@ class TestPrefillAdder(CustomTestCase):
                     restored_node,
                 )
 
-                _add_req(adder, req)
+                adder.add_one_req(
+                    req,
+                    has_chunked_req=False,
+                    truncation_align_size=None,
+                    block=constraint,
+                )
 
                 self.assertEqual(adder.can_run_list, [req])
                 self.assertEqual((req.prefix_len, req.extend_end), (24, 24 + extend))

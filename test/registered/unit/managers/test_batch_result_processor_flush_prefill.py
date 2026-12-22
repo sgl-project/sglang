@@ -183,7 +183,6 @@ def _run(cls, *, hisparse=False, hicache=False, decode_reqs=None, auxiliary=Fals
             lambda req, tree: log.append(("checkpoint", req.rid)),
         ),
         patch(f"{BRP}.get_memory", lambda: memory),
-        patch.object(cls, "_mamba_prefix_cache_update"),
     ):
         if decode_reqs is None:
             cls(**kwargs).process_batch_result_prefill(batch, result)
