@@ -13,6 +13,7 @@ from typing import AsyncIterator, Union
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
+from sglang.api.v1.api_types import JsonContractError, OllamaOptions
 from sglang.srt.entrypoints.ollama.protocol import (
     OllamaChatRequest,
     OllamaChatResponse,
@@ -44,6 +45,13 @@ class OllamaServing:
         sampling_params = {}
 
         if options:
+            # SamplingParams is built without type checks; a fractional
+            # num_predict would reach the scheduler and stop the server.
+            try:
+                OllamaOptions.from_json_value(options)
+            except (JsonContractError, OverflowError) as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+
             # Map Ollama options to SGLang params
             param_mapping = {
                 "temperature": "temperature",
@@ -193,6 +201,9 @@ class OllamaServing:
         if request.system:
             prompt = f"{request.system}\n\n{prompt}"
 
+        # Convert options to sampling params
+        sampling_params = self._convert_options_to_sampling_params(request.options)
+
         # Handle empty prompt - Ollama CLI sends empty requests on initialization
         if not prompt or not prompt.strip():
             empty_response = OllamaGenerateResponse(
@@ -212,9 +223,6 @@ class OllamaServing:
                     media_type="application/x-ndjson",
                 )
             return empty_response
-
-        # Convert options to sampling params
-        sampling_params = self._convert_options_to_sampling_params(request.options)
 
         # Create SGLang request
         gen_request = GenerateReqInput(
