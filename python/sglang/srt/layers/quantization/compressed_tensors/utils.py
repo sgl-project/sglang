@@ -4,9 +4,21 @@
 
 import re
 from types import MappingProxyType
-from typing import Any, Callable, Iterable, List, Mapping, Optional
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Tuple,
+)
 
+import torch
 from compressed_tensors import CompressionFormat
+from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_int32
 from torch.nn import Module
 
 from sglang.srt.layers.quantization.utils import _FALLBACK_FUSED_SHARDS
@@ -265,3 +277,53 @@ def _match_fused_layer(
     ):
         raise _mixed_shard_schemes_error(fused_mapping[fused], layer_name)
     return unfused_matches[0]
+
+
+_EMBEDDING_ROWS_PER_CHUNK = 16384
+
+
+def dequantize_packed_embeddings(
+    weights: Iterable[Tuple[str, torch.Tensor]],
+) -> Iterator[Tuple[str, torch.Tensor]]:
+    """Replace a pack-quantized embedding table by its dequantized ``weight``.
+
+    SGLang has no quantized embedding lookup for compressed-tensors, so a table
+    stored as ``weight_packed``/``weight_scale``/``weight_shape`` is expanded to
+    the scale's dtype while loading. Every other tensor passes through unchanged.
+    """
+    pending: Dict[str, Dict[str, torch.Tensor]] = {}
+    for name, tensor in weights:
+        module, _, attr = name.rpartition(".")
+        if not module.rpartition(".")[2].startswith("embed_tokens") or attr == "weight":
+            yield name, tensor
+            continue
+        if attr not in ("weight_packed", "weight_scale", "weight_shape"):
+            raise NotImplementedError(
+                f"{name}: only symmetric pack-quantized embeddings can be loaded."
+            )
+        parts = pending.setdefault(module, {})
+        parts[attr] = tensor
+        if len(parts) == 3:
+            del pending[module]
+            yield f"{module}.weight", _dequantize_packed_rows(**parts)
+    if pending:
+        raise ValueError(f"Incomplete quantized embeddings: {sorted(pending)}")
+
+
+def _dequantize_packed_rows(
+    weight_packed: torch.Tensor, weight_scale: torch.Tensor, weight_shape: torch.Tensor
+) -> torch.Tensor:
+    rows, cols = weight_shape.tolist()
+    num_bits = weight_packed.shape[1] * 32 // cols
+    # One scale per row (channel) or per group of columns (group).
+    group_size = cols // weight_scale.shape[1]
+    weight = torch.empty(
+        (rows, cols), dtype=weight_scale.dtype, device=weight_packed.device
+    )
+    for start in range(0, rows, _EMBEDDING_ROWS_PER_CHUNK):
+        chunk = slice(start, start + _EMBEDDING_ROWS_PER_CHUNK)
+        packed = weight_packed[chunk]
+        values = unpack_from_int32(packed, num_bits, (packed.shape[0], cols))
+        scale = weight_scale[chunk].repeat_interleave(group_size, dim=1)
+        weight[chunk] = values.to(scale.dtype) * scale
+    return weight

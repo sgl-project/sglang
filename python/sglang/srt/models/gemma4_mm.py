@@ -36,6 +36,12 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+    CompressedTensorsConfig,
+)
+from sglang.srt.layers.quantization.compressed_tensors.utils import (
+    dequantize_packed_embeddings,
+)
 from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
@@ -48,6 +54,7 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -156,6 +163,24 @@ def _log_unloaded_tensors(
                 logger.log(level, "%s: %s", msg, names)
 
 
+class _Gemma4WeightsMapper(WeightsMapper):
+    """Renames the module names in a quantization config (ignore lists, targets).
+
+    Only the audio tower's module tree differs from the checkpoint's, so this
+    reuses the rename that ``load_weights`` applies to its tensors.
+    """
+
+    def _map_name(self, key: str) -> Optional[str]:
+        prefix, tower, module = key.partition("audio_tower.")
+        if not tower or key.startswith("re:"):
+            return key
+        # The tensor rename matches on "<module>.".
+        renamed = Gemma4ForConditionalGeneration._remap_audio_tower_name(
+            f"{tower}{module}."
+        )
+        return prefix + renamed.removesuffix(".")
+
+
 class Gemma4ForConditionalGeneration(PreTrainedModel):
     _VISION_WEIGHT_PREFIXES = ("vision_tower.", "embed_vision.")
     _AUDIO_WEIGHT_PREFIXES = ("audio_tower.", "embed_audio.")
@@ -180,6 +205,8 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         "gate_proj": ("gate_up_proj", 0),
         "up_proj": ("gate_up_proj", 1),
     }
+
+    hf_to_sglang_mapper = _Gemma4WeightsMapper()
 
     packed_modules_mapping = {
         "qkv_proj": [
@@ -986,6 +1013,8 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
 
         loaded_params: Set[str] = set()
 
+        if isinstance(self.quant_config, CompressedTensorsConfig):
+            weights = dequantize_packed_embeddings(weights)
         for name, loaded_weight in weights:
             name = re.sub(r"^model\.", "", name)
             if name.startswith(("embed_vision.embedding.", "embed_audio.embedding.")):
