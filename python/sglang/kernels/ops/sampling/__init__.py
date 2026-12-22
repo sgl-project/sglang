@@ -92,6 +92,9 @@ def softmax(
         probs = temperature_softmax(logits, temperatures)
     else:
         if temperatures is not None:
+            # A flat request vector must broadcast across vocabulary columns.
+            if temperatures.ndim == 1:
+                temperatures = temperatures.unsqueeze(1)
             logits = logits / temperatures
         from sglang.kernels.cake_kernels.sampling import supports_softmax
 

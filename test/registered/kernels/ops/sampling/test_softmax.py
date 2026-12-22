@@ -14,6 +14,23 @@ from sglang.kernels.ops.sampling import softmax
 from sglang.test.test_utils import CustomTestCase
 
 
+class TestSoftmaxCPU(unittest.TestCase):
+    def test_flat_request_temperatures(self):
+        temperatures = torch.tensor([0.5, 2.0])
+        for vocab_size, rows_per_request in [(2, 1), (5, 1), (5, 2)]:
+            with self.subTest(vocab_size=vocab_size, rows_per_request=rows_per_request):
+                rows = temperatures.numel() * rows_per_request
+                logits = torch.arange(rows * vocab_size, dtype=torch.float32).reshape(
+                    rows, vocab_size
+                )
+                per_row = temperatures.repeat_interleave(rows_per_request)
+                expected = torch.softmax(logits / per_row[:, None], dim=-1)
+                actual = softmax(
+                    logits, temperatures, rows_per_request=rows_per_request
+                )
+                torch.testing.assert_close(actual, expected)
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for this test.")
 class TestTemperatureSoftmax(CustomTestCase):
     @staticmethod
