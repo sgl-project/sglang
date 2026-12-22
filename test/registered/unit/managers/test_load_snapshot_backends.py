@@ -13,6 +13,7 @@ from sglang.srt.managers.load_snapshot import (
     LoadSnapshot,
     LoRAMetrics,
     MemoryMetrics,
+    QueueAgeMetrics,
     QueueMetrics,
     ShmLoadSnapshotReader,
     ShmLoadSnapshotWriter,
@@ -393,6 +394,14 @@ def build_rust_loads_fixture() -> dict:
         ),
         queues=QueueMetrics(
             waiting=3, grammar=1, paused=0, retracted=2, prealloc_ready=4
+        ),
+        queue_age=QueueAgeMetrics(
+            threshold_ms=500,
+            measured=3,
+            unknown=0,
+            overdue=2,
+            overdue_retracted=1,
+            oldest_ms=1234.5,
         ),
     )
     snapshots = [full, LoadSnapshot(dp_rank=1)]

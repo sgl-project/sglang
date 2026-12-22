@@ -122,6 +122,9 @@ async def get_loads(
         dp_rank: Filter to specific DP rank (optional)
         include: Comma-separated sections to include (optional)
                  Options: core, memory, spec, lora, disagg, queues, all
+                 The queues section also returns queue_age when launched
+                 with --load-queue-age-threshold-ms. Ages refer to the latest
+                 stay in queues.waiting, excluding separate PD queues.
                  Default: all
         format: Response format - 'json' (default) or 'prometheus'
 

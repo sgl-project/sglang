@@ -16,12 +16,13 @@ from sglang.srt.managers.load_snapshot import (
     LoRAMetrics,
     MemoryMetrics,
     PrefetchLoadStats,
+    QueueAgeMetrics,
     QueueMetrics,
     SpeculativeMetrics,
 )
 from sglang.srt.managers.scheduler_components.request_list import ListKind
 from sglang.srt.mem_cache.common import prefill_load_tokens
-from sglang.srt.runtime_context import get_lora, get_parallel
+from sglang.srt.runtime_context import get_lora, get_observability, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler_components.pool_stats_observer import (
@@ -137,14 +138,45 @@ class SchedulerLoadInquirer:
             num_tokens += max(0, cr.seqlen - cr.prefix_len)
         return num_tokens
 
+    def _waiting_age(self, waiting) -> QueueAgeMetrics | None:
+        threshold = get_observability().load_queue_age_threshold_ms
+        if threshold is None:
+            return None
+
+        # Queue order need not be FIFO. Sample one clock for the entire rank.
+        now = time.perf_counter()
+        cutoff = now - threshold / 1000
+        oldest = now
+        measured = overdue = overdue_retracted = 0
+        for req in waiting:
+            entered = req.time_stats.wait_queue_entry_time
+            if entered is None or not (0 < entered <= now):
+                continue
+            measured += 1
+            if entered < oldest:
+                oldest = entered
+            if entered <= cutoff:
+                overdue += 1
+                if req.retraction_count:
+                    overdue_retracted += 1
+        return QueueAgeMetrics(
+            threshold_ms=threshold,
+            measured=measured,
+            unknown=len(waiting) - measured,
+            overdue=overdue,
+            overdue_retracted=overdue_retracted,
+            oldest_ms=round((now - oldest) * 1000, 3) if measured else None,
+        )
+
     def get_loads(self) -> LoadSnapshot:
         """Build the per-DP-rank load snapshot for DP balancing and /v1/loads."""
         stats = self.get_stats()
         num_running_reqs = len(self.get_running_batch().reqs)
 
         lists = self.get_request_lists()
-        waiting_queues = [self.get_waiting_queue()]
-        pending_token_queues = [self.get_waiting_queue()]
+        waiting = self.get_waiting_queue()
+        waiting_queues = [waiting]
+        pending_token_queues = [waiting]
         awaiting_kv_tokens = 0
         mode = current_disaggregation_mode()
         if mode == DisaggregationMode.PREFILL:
@@ -268,7 +300,7 @@ class SchedulerLoadInquirer:
         )
 
         queues = QueueMetrics(
-            waiting=len(self.get_waiting_queue()),
+            waiting=len(waiting),
             grammar=stats.num_grammar_queue_reqs,
             paused=stats.num_paused_reqs,
             retracted=stats.num_retracted_reqs,
@@ -328,6 +360,7 @@ class SchedulerLoadInquirer:
             lora=lora,
             disaggregation=disaggregation,
             queues=queues,
+            queue_age=self._waiting_age(waiting),
             total_prefill_uncached_tokens=self.get_total_prefill_uncached_tokens(),
             total_prefill_busy_us=self.get_total_prefill_busy_us(),
             total_received_reqs=received.reqs,

@@ -25,7 +25,7 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
 )
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.observability.metrics_collector import SchedulerStats
-from sglang.srt.runtime_context import get_disagg
+from sglang.srt.runtime_context import get_disagg, get_observability
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue
@@ -239,6 +239,74 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             patch(f"{module}.get_parallel", return_value=SimpleNamespace(dp_rank=0)),
         ):
             return inquirer.get_loads()
+
+    def test_queue_age_covers_only_current_waiters(self):
+        """Queue order can change. A retracted request starts a new wait."""
+        waiting = [
+            SimpleNamespace(
+                seqlen=10,
+                time_stats=SimpleNamespace(wait_queue_entry_time=t),
+                retraction_count=count,
+            )
+            for t, count in [(99.75, 0), (92.0, 2), (99.0, 0), (99.9, 1)]
+        ]
+        inquirer = replace(
+            self.make_inquirer(waiting_queue_prefix_matched=False),
+            get_waiting_queue=lambda: waiting,
+        )
+        module = "sglang.srt.managers.scheduler_components.load_inquirer"
+        with (
+            get_observability().override(load_queue_age_threshold_ms=1000),
+            patch(f"{module}.time") as clock,
+        ):
+            clock.perf_counter.return_value = 100.0
+            clock.time.return_value = 1234.0
+            snapshot = self.get_loads_with_used_tokens(inquirer, 200)
+            self.assertNotIn("queue_age", snapshot.to_dict({"core"}))
+            self.assertEqual(
+                snapshot.to_dict({"queues"})["queue_age"],
+                dict(
+                    threshold_ms=1000,
+                    measured=4,
+                    unknown=0,
+                    overdue=2,
+                    overdue_retracted=1,
+                    oldest_ms=8000.0,
+                ),
+            )
+            waiting.clear()
+            empty = self.get_loads_with_used_tokens(inquirer, 200)
+            self.assertIsNone(empty.queue_age.oldest_ms)
+            self.assertEqual(empty.queue_age.overdue, 0)
+        self.assertNotIn(
+            "queue_age", self.get_loads_with_used_tokens(inquirer, 200).to_dict()
+        )
+
+    def test_queue_age_excludes_pd_and_invalid_timestamps(self):
+        """A missing clock must not look like a long wait or an empty queue."""
+        waiting = [
+            SimpleNamespace(
+                seqlen=10,
+                time_stats=SimpleNamespace(wait_queue_entry_time=t),
+                retraction_count=0,
+            )
+            for t in (None, 0.0, -1.0, float("nan"), float("inf"), 101.0)
+        ]
+        module = "sglang.srt.managers.scheduler_components.load_inquirer"
+        with (
+            get_observability().override(load_queue_age_threshold_ms=1000),
+            patch(f"{module}.time") as clock,
+        ):
+            clock.perf_counter.return_value = 100.0
+            clock.time.return_value = 1234.0
+            load = self.get_full_loads(
+                prealloc=[DecodeRequest(req=FakeReq(seqlen=30), kv_receiver=None)],
+                get_waiting_queue=lambda: waiting,
+            )
+        self.assertGreater(load.num_waiting_reqs, load.queues.waiting)
+        self.assertEqual(load.queue_age.unknown, 6)
+        self.assertEqual(load.queue_age.measured, 0)
+        self.assertIsNone(load.queue_age.oldest_ms)
 
     def test_total_tokens_count_the_rest_of_a_chunked_prefill(self):
         """The unprefilled part of the chunked request counts toward the DP load."""

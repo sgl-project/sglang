@@ -88,6 +88,12 @@ class Observability(msgspec.Struct):
         int,
         "Publish load snapshot to shared memory every N decode iterations. Prefill and idle always publish immediately.",
     ] = 15
+    load_queue_age_threshold_ms: A[
+        Optional[int],
+        "Include per-rank waiting queue ages in /v1/loads (queues section). "
+        "Count requests waiting at least this many milliseconds since their "
+        "latest queue entry. Requires a positive threshold. Off by default.",
+    ] = None
     tokenizer_metrics_custom_labels_header: A[
         str, "Specify the HTTP header for passing custom labels for tokenizer metrics."
     ] = "x-custom-labels"

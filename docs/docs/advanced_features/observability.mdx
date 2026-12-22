@@ -12,6 +12,30 @@ curl http://localhost:30000/metrics
 
 See [Production Metrics](../references/production_metrics) and [Production Request Tracing](../references/production_request_trace) for more details.
 
+## How long have current requests been waiting?
+
+Add `--load-queue-age-threshold-ms 1000` at startup to count requests that have
+spent at least one second in the scheduler's waiting queue. The extra scan
+runs once per load snapshot and is off by default.
+
+```bash
+curl 'http://localhost:30000/v1/loads?include=queues'
+curl 'http://localhost:30000/v1/loads?include=queues&format=prometheus'
+```
+
+For each rank, compare `queue_age.overdue` with `queue_age.measured`. The
+`overdue_retracted` count is the subset of overdue requests that were retracted
+at least once. Age starts at the latest queue entry, so it excludes earlier
+waits and execution time. A single large `oldest_ms` with few overdue requests
+can point to an isolated straggler. Check the rank's snapshot `timestamp` before
+acting on the result.
+
+`measured + unknown` equals `queues.waiting`. Requests without usable timestamps
+count toward `unknown`. With no measured requests, `oldest_ms` is null and the
+corresponding Prometheus sample is absent. Separate grammar, bootstrap and KV
+transfer queues are outside this measurement. The `sglang_queue_age_` gauges
+come from `/v1/loads` and do not require `--enable-metrics`.
+
 ## Logging
 
 By default, SGLang does not log any request contents. You can log them by using `--log-requests`.
