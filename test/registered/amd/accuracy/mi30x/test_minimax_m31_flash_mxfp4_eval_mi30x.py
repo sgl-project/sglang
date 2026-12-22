@@ -1,10 +1,10 @@
 """Nightly GSM8K accuracy gate for MiniMax-M3.1-Flash Quark MXFP4 on gfx942, TP2 + DSpark.
 
 The gfx942 (MI300X/MI325X) counterpart of the mi35x cell (#46944); #50797 enables
-the model on gfx942 but it had no accuracy gate. Measured GSM8K 0.964 on 2x MI325X,
-so the gate uses the standard 0.93 M3.1 threshold.
+the model on gfx942 but it had no accuracy gate. Measured GSM8K 0.952-0.967 on 2x
+MI325X, so the gate uses the standard 0.93 M3.1 threshold.
 
-Registry: nightly-accuracy-test-2-gpu-amd-minimax-m31-flash-mxfp4 suite
+Registry: nightly-test-2-gpu-amd-mi30x-minimax-m31-flash-mxfp4 suite
 """
 
 import unittest
@@ -15,7 +15,7 @@ from sglang.test.server_fixtures.default_fixture import DefaultServerBase
 
 register_amd_ci(
     est_time=1800,
-    suite="nightly-accuracy-test-2-gpu-amd-minimax-m31-flash-mxfp4",
+    suite="nightly-test-2-gpu-amd-mi30x-minimax-m31-flash-mxfp4",
     nightly=True,
 )
 
@@ -40,8 +40,10 @@ class TestMiniMaxM31FlashMXFP4MI30x(GSM8KMixin, DefaultServerBase):
         "breakable",
         "--fp8-gemm-backend",
         "aiter",
+        # The mi35x cell uses 32768; its prefill CUDA graphs need ~39 GB per GPU,
+        # which does not fit next to TP2 weights and KV cache on a 192 GB MI300X.
         "--chunked-prefill-size",
-        "32768",
+        "8192",
         "--max-running-requests",
         "128",
         "--cuda-graph-max-bs-decode",
@@ -58,9 +60,10 @@ class TestMiniMaxM31FlashMXFP4MI30x(GSM8KMixin, DefaultServerBase):
     gsm8k_max_tokens = 8192
     gsm8k_temperature = 1.0
     gsm8k_top_p = 0.95
-    # Measured ~0.964 on 2x MI325X; 0.93 matches the other M3.1 gates.
+    # Measured 0.952-0.967 on 2x MI325X; 0.93 matches the other M3.1 gates.
     gsm8k_score_threshold = 0.93
-    gsm8k_accept_length_thres = 2.5
+    # Measured 4.10-4.21; same bound as the mi35x cell.
+    gsm8k_accept_length_thres = 3.8
 
 
 if __name__ == "__main__":
