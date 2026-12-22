@@ -47,9 +47,9 @@ def _is_tool_channel(recipient: Optional[str]) -> bool:
     return recipient is not None and recipient not in _NON_TOOL_RECIPIENTS
 
 
-def _decode_parameter_name(key: str) -> str:
+def _decode_name(name: str) -> str:
     # Invert the template's esc_attr once. Argument bodies are not attributes.
-    return unescape(key, {"&quot;": '"', "&#39;": "'"})
+    return unescape(name, {"&quot;": '"', "&#39;": "'"})
 
 
 def _decode_value(raw: str):
@@ -234,7 +234,7 @@ class MuseGlimmerDetector(BaseFormatDetector):
                 m = _INVOKE_OPEN_RE.search(chunk, pos)
                 if m is None:
                     return pos if not final else len(chunk)
-                self._open_invoke = m.group("name")
+                self._open_invoke = _decode_name(m.group("name"))
                 pos = m.end()
                 continue
 
@@ -243,9 +243,7 @@ class MuseGlimmerDetector(BaseFormatDetector):
                 return pos if not final else len(chunk)
             body = chunk[pos:close_at]
             args = {
-                _decode_parameter_name(pm.group("key")): _decode_value(
-                    pm.group("value")
-                )
+                _decode_name(pm.group("key")): _decode_value(pm.group("value"))
                 for pm in _PARAM_RE.finditer(body)
             }
             item = self._emit_call(self._open_invoke, args, registered)

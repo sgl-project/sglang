@@ -110,6 +110,14 @@ class TestMuseGlimmerDetector(CustomTestCase):
         self.assertEqual(self.parse(text), ("", [("get_weather", expected)]))
         self.assert_streaming_matches(text)
 
+    def test_escaped_tool_name(self):
+        # The invoke name is an attribute too. Left escaped, it matches no
+        # declared tool and the call is dropped.
+        self.tools[0].function.name = "R&D"
+        text = f" to=R&D<|message|>{atem('R&amp;D', city='Paris')}<|eot|>"
+        self.assertEqual(self.parse(text), ("", [("R&D", {"city": "Paris"})]))
+        self.assert_streaming_matches(text)
+
     def test_parallel_tool_calls(self):
         text = (
             f" to=self<|message|>Two cities.<|eom|>"
