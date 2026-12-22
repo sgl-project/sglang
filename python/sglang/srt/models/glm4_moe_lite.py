@@ -86,13 +86,13 @@ from sglang.srt.models.deepseek_common.utils import (
     fuse_qkv_a_proj_tensors,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
+from sglang.srt.models.utils import configure_dflash_capture
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.utils import (
     BumpAllocator,
     LazyValue,
     is_cuda,
     is_gfx95_supported,
-    is_hip,
     is_npu,
     is_xpu,
 )
@@ -100,7 +100,6 @@ from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
 _is_gfx95_supported = is_gfx95_supported()
-_is_hip = is_hip()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
 _use_aiter = use_aiter()
@@ -831,13 +830,7 @@ class Glm4MoeLiteForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         if not self.pp_group.is_last_rank:
             return
 
-        if layer_ids is None:
-            raise ValueError(
-                "DFLASH requires explicit layer_ids for aux hidden capture."
-            )
-
-        self.capture_aux_hidden_states = True
-        self.model.layers_to_capture = [val + 1 for val in layer_ids]
+        configure_dflash_capture(self, layer_ids)
 
     def prepare_context_parallel_metadata_for_dcp(
         self,

@@ -1,4 +1,3 @@
-import math
 from typing import Optional
 
 import torch
@@ -16,8 +15,6 @@ from sglang.srt.layers.attention.linear.kda_backend import (
 )
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-
-_LOG2_E = math.log2(math.e)
 
 
 class _AscendKDAExtendKernel:
@@ -223,7 +220,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
                 lower_bound=layer.lower_bound,
             )
 
-        self._track_mamba_state_decode(
+        self.track_mamba_state_decode(
             forward_batch,
             conv_states,
             ssm_states,

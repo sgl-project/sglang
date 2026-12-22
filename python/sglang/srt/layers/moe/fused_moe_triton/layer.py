@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/a6221a144af772fd1a68fe7e627935dc53e81738/vllm/model_executor/layers/fused_moe/layer.py
 
+import inspect
 import logging
 from enum import Enum
 from functools import cached_property
@@ -86,7 +87,6 @@ from sglang.srt.runtime_context import (
     process_model_config,
 )
 from sglang.srt.utils import (
-    cpu_has_amx_support,
     get_bool_env_var,
     is_cpu,
     is_hip,
@@ -99,7 +99,6 @@ from sglang.srt.utils.custom_op import register_custom_op
 
 _is_hip = is_hip()
 _is_sail = is_sail()
-_is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
 _use_aiter = use_aiter()
@@ -127,6 +126,7 @@ def _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend) -> bool:
                 # when a quantization wrapper delegates to a layer-owned scheme.
                 runner_backend.is_flashinfer_trtllm()
                 or runner_backend.is_flashinfer_trtllm_routed()
+                or runner_backend.is_flashinfer_batch_invariant()
                 or isinstance(quant_method, Fp8MoEMethod)
                 and runner_backend.is_cutlass()
             )
@@ -358,6 +358,11 @@ def _validate_deepep_v2_quant_method(quant_method) -> None:
     if isinstance(quant_method, UnquantizedFusedMoEMethod):
         return
 
+    from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+    if isinstance(quant_method, Mxfp4MoEMethod) and quant_method.use_deep_gemm:
+        return
+
     config = (
         quant_method.quant_config if isinstance(quant_method, Fp8MoEMethod) else None
     )
@@ -377,8 +382,8 @@ def _validate_deepep_v2_quant_method(quant_method) -> None:
     if reason is not None:
         raise ValueError(
             "--moe-a2a-backend deepep_v2 requires 128x128 blockwise FP8 or 1x32 MXFP8 "
-            "experts with dynamic activation scaling or unquantized BF16 "
-            f"experts, but this layer {reason}. Use a compatible checkpoint or "
+            "experts with dynamic activation scaling, MXFP4 experts on the DeepGEMM "
+            f"runner, or unquantized BF16 experts, but this layer {reason}. Use a compatible checkpoint or "
             "--moe-a2a-backend deepep."
         )
 
@@ -434,6 +439,7 @@ class FusedMoE(torch.nn.Module):
         use_presharded_weights: bool = False,
         inplace: bool = True,
         no_combine: bool = False,
+        no_combine_rows: bool = False,
         routed_scaling_factor: Optional[float] = None,
         gemm1_alpha: Optional[float] = None,
         gemm1_beta: Optional[float] = None,
@@ -448,6 +454,7 @@ class FusedMoE(torch.nn.Module):
         quant_method: Optional[FusedMoEMethodBase] = None,
         uses_expert_location: bool = True,
         allow_fp8_blockwise_tail: bool = False,
+        host_backed_weights: bool = False,
     ):
         super().__init__()
         if params_dtype is None:
@@ -503,6 +510,7 @@ class FusedMoE(torch.nn.Module):
         self._has_fused_shared = num_fused_shared_experts > 0
         # Set by the quant method when it repacks experts for MegaMoE.
         self._mega_moe_weights_built = False
+        self._mega_moe_sm90_mxfp4 = False
         self._mega_moe_nvfp4 = False
         self._mega_moe_trtllm_layout = False
         # Read at construction: the model's MoE choices carry the draft's own value.
@@ -554,6 +562,7 @@ class FusedMoE(torch.nn.Module):
             apply_router_weight_on_input=apply_router_weight_on_input,
             inplace=inplace,
             no_combine=no_combine,
+            no_combine_rows=no_combine_rows,
             routed_scaling_factor=routed_scaling_factor,
             gemm1_alpha=gemm1_alpha,
             gemm1_beta=gemm1_beta,
@@ -571,6 +580,21 @@ class FusedMoE(torch.nn.Module):
         self.weight_load_method = None
         server_args = get_server_args()
         kt_config = create_kt_config_from_server_args(server_args, layer_id)
+        if host_backed_weights and (
+            kt_config is not None or get_exec().moe.enable_paged_experts
+        ):
+            raise ValueError(
+                f"Host-backed experts (rank={self.moe_ep_rank}, layer={layer_id}) "
+                "cannot be combined with paged experts or KT-EP."
+            )
+        a2a_backend = get_moe_a2a_backend()
+        if host_backed_weights and (
+            a2a_backend.is_megamoe() or a2a_backend.is_flashinfer_megamoe()
+        ):
+            raise ValueError(
+                f"Host-backed experts (rank={self.moe_ep_rank}, layer={layer_id}) "
+                f"cannot be combined with --moe-a2a-backend {a2a_backend.value!r}."
+            )
         if kt_config is not None:
             if self.quant_method is not None:
                 gpu_method = self.quant_method
@@ -641,6 +665,13 @@ class FusedMoE(torch.nn.Module):
         )
         self.supports_deferred_finalize = False
 
+        # Under torch.device("meta") (e.g. structural signatures), keep meta tensors
+        # without querying CUDA or allocating pinned host memory.
+        self._has_host_backed_weights = (
+            host_backed_weights and torch.get_default_device().type != "meta"
+        )
+        self._host_backed_weights: Dict[str, torch.Tensor] = {}
+
         self.quant_method.create_weights(
             layer=self,
             num_experts=self.num_local_experts,
@@ -655,6 +686,16 @@ class FusedMoE(torch.nn.Module):
             with_bias=with_bias,
             moe_intermediate_size=intermediate_size,
         )
+        if self._has_host_backed_weights and set(self._host_backed_weights) != {
+            "w13_weight",
+            "w2_weight",
+        }:
+            raise RuntimeError(
+                f"Host-backed experts (rank={self.moe_ep_rank}, "
+                f"layer={layer_id}): quant method "
+                f"{type(self.quant_method).__name__} did not allocate "
+                "host-backed w13_weight and w2_weight."
+            )
 
         _validate_gluon_quant_method(self, self.quant_method)
         self.quant_method.create_moe_runner(self, self.moe_runner_config)
@@ -1299,6 +1340,25 @@ class FusedMoE(torch.nn.Module):
                 param.data[:, :dim1, :dim2].copy_(loaded_weight)
             return
 
+        if expert_id is None:
+            # A stacked [num_experts, ...] tensor loads in one copy where that
+            # equals loading its experts one by one.
+            if not self._load_stacked(
+                param=param,
+                loaded_weight=loaded_weight,
+                weight_name=weight_name,
+                shard_id=shard_id,
+            ):
+                for expert_id in range(loaded_weight.shape[0]):
+                    self.weight_loader(
+                        param=param,
+                        loaded_weight=loaded_weight[expert_id],
+                        weight_name=weight_name,
+                        shard_id=shard_id,
+                        expert_id=expert_id,
+                    )
+            return
+
         for local_expert_id in self._weight_loader_expert_ids(param, expert_id):
             self._weight_loader_impl(
                 param=param,
@@ -1441,6 +1501,10 @@ class FusedMoE(torch.nn.Module):
                 layer=self,
                 param=param,
                 weight_name=weight_name,
+            )
+            method.maybe_restore_flashinfer_bi_w13_for_load(
+                layer=self,
+                param=param,
             )
         elif isinstance(method, Fp8MoEMethod) and (self.use_flashinfer_trtllm_moe):
             # Drop the GPU mxfp8 shuffle-index cache on every reload for mxfp8 trtllm, trtllm_routed
@@ -1670,6 +1734,102 @@ class FusedMoE(torch.nn.Module):
                 expert_data=expert_data,
             )
 
+    def _load_stacked(
+        self,
+        param: torch.nn.Parameter,
+        loaded_weight: torch.Tensor,
+        weight_name: str,
+        shard_id: str,
+    ) -> bool:
+        """Load a stacked [num_experts, ...] w1/w2/w3 tensor as weight_loader would
+        expert by expert; returns False, loading nothing, when it cannot."""
+        if shard_id not in ("w1", "w2", "w3"):
+            return False
+        # Only the methods _weight_loader_impl loads with a plain narrow + copy.
+        method = self.scheme if self.scheme is not None else self.quant_method
+        if self.weight_load_method is not None or type(method) not in (
+            Fp8MoEMethod,
+            UnquantizedFusedMoEMethod,
+        ):
+            return False
+        # A ModelOpt config reaches those methods too, for a mixed-precision
+        # checkpoint or an excluded layer, and _load_w2 takes 2D tensors only.
+        if self.quant_config is not None and "modelopt" in self.quant_config.get_name():
+            return False
+        # A cast is left to the per-expert path, which checks it.
+        if (
+            loaded_weight.dim() != param.data.dim()
+            or loaded_weight.shape[0] != param.data.shape[0]
+            or loaded_weight.dtype != param.data.dtype
+        ):
+            return False
+        # A transposed view is gathered element by element on the CPU, and one
+        # gather of the whole stack is slower than one per expert.
+        if loaded_weight.stride(-1) != 1:
+            return False
+        # Local expert ids must equal checkpoint expert ids.
+        if (
+            self.moe_ep_size != 1
+            or self.num_local_experts != param.data.shape[0]
+            or self._has_fused_shared
+        ):
+            return False
+        if self.uses_expert_location:
+            metadata = get_global_expert_location_metadata()
+            if metadata is not None:
+                physical_to_logical = metadata.physical_to_logical_map_cpu[
+                    self.layer_id
+                ]
+                if physical_to_logical.numel() != param.data.shape[0] or not (
+                    torch.equal(
+                        physical_to_logical,
+                        torch.arange(
+                            physical_to_logical.numel(),
+                            dtype=physical_to_logical.dtype,
+                            device=physical_to_logical.device,
+                        ),
+                    )
+                ):
+                    return False
+        if "scale" in weight_name or "zero" in weight_name or "offset" in weight_name:
+            # Those methods load only a blockwise weight scale this way.
+            if "input_scale" in weight_name or not (
+                isinstance(method, Fp8MoEMethod) and method.block_quant
+            ):
+                return False
+        elif (
+            "weight" not in weight_name
+            or "g_idx" in weight_name
+            or "weight_shape" in weight_name
+            or "bias" in weight_name
+        ):
+            return False
+
+        if isinstance(method, UnquantizedFusedMoEMethod):
+            method.maybe_restore_flashinfer_trtllm_bf16_weight_shape_for_load(
+                layer=self,
+                param=param,
+                weight_name=weight_name,
+            )
+        elif self.use_flashinfer_trtllm_moe:
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                clear_mxfp8_shuffle_index_cache,
+            )
+
+            clear_mxfp8_shuffle_index_cache()
+        if self.use_flashinfer_trtllm_moe:
+            shard_id = {"w1": "w3", "w3": "w1", "w2": "w2"}[shard_id]
+        # The expert dim leads, so the shard dim moves one to the right.
+        shard_dim = {"w1": 0, "w2": 1, "w3": 0}[shard_id] + 1
+        self._load_model_weight_or_group_weight_scale(
+            shard_id=shard_id,
+            shard_dim=shard_dim,
+            loaded_weight=loaded_weight,
+            expert_data=param.data,
+            load_full_w2=False,
+        )
+        return True
+
     def weight_loader_fused(
         self,
         param: torch.nn.Parameter,
@@ -1687,6 +1847,10 @@ class FusedMoE(torch.nn.Module):
                 layer=self,
                 param=param,
                 weight_name=weight_name,
+            )
+            method.maybe_restore_flashinfer_bi_w13_for_load(
+                layer=self,
+                param=param,
             )
 
         if (
@@ -1781,10 +1945,11 @@ class FusedMoE(torch.nn.Module):
             return forward_fuseep(self, hidden_states, topk_output)
         if is_in_tc_piecewise_cuda_graph():
             if TopKOutputChecker.format_is_bypassed(topk_output) and (
-                topk_output.expert_location_dispatch_info is not None
+                topk_output.needs_select_experts
                 or topk_output.num_token_non_padded is not None
             ):
-                # The opaque logits-only op cannot carry padding or placement metadata.
+                # The opaque logits-only op carries neither the padding bound nor the
+                # full TopK config that select_experts needs.
                 return self.forward_impl(
                     hidden_states, topk_output, pre_quant_input=pre_quant_input
                 )
@@ -1906,6 +2071,28 @@ class FusedMoE(torch.nn.Module):
             layer=self,
             dispatch_output=dispatch_output,
         )
+
+    @staticmethod
+    def load_stacked_expert_weights(
+        param: torch.nn.Parameter,
+        loaded_weight: torch.Tensor,
+        weight_name: str,
+        shard_id: str,
+    ) -> None:
+        """Load a checkpoint tensor that stacks every expert on its leading dim."""
+        weight_loader = param.weight_loader
+        # Only FusedMoE's own loader takes the stack (expert_id None); a quant
+        # method's wrapper around it expects one expert per call.
+        if (
+            inspect.ismethod(weight_loader)
+            and weight_loader.__func__ is FusedMoE.weight_loader
+        ):
+            weight_loader(param, loaded_weight, weight_name, shard_id, None)
+            return
+        for expert_id in range(loaded_weight.shape[0]):
+            weight_loader(
+                param, loaded_weight[expert_id], weight_name, shard_id, expert_id
+            )
 
     @classmethod
     def make_expert_params_mapping(

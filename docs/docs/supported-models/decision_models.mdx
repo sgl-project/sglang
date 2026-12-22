@@ -18,6 +18,123 @@ description: Answer typed choice, score, and yes or no questions with a probabil
 
 Other chat models are served when the answer labels are single tokens at the answer position and the answer does not start inside a reasoning block. The server checks these per request and returns a 400 that names the reason when one fails, see [Errors](#errors). It does not check how the chat template renders the question or where the template itself would put an answer, so inspect `prompt_token_ids` from `return_prompt_token_ids` before relying on a new model.
 
+## Nemotron Decision
+
+For deployment and request examples, see the [Nemotron Decision cookbook](/cookbook/autoregressive/NVIDIA/Nemotron3.5-Decision).
+
+[NVIDIA-Nemotron-3.5-Decision-8B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16)
+uses a trained prompt and fully bidirectional attention. Serve it through
+`/v1/systemone` or `/v1/decisions`. With automatic memory sizing, the default prefill budget is
+128K tokens on GPUs with at least 60 GiB of memory, or 16K when memory is smaller or unknown.
+Setting `--mem-fraction-static` makes the default 16K because automatic activation-memory sizing
+is skipped. An explicit `--max-prefill-tokens` overrides this default. Requests are still bounded
+by the configured context and checkpoint input limit.
+
+```bash Command
+sglang serve \
+  --model-path nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 \
+  --served-model-name decision-test
+```
+
+```python Example
+import requests
+
+response = requests.post(
+    "http://127.0.0.1:30000/v1/systemone",
+    json={
+        "model": "decision-test",
+        "state": {"ticket": "The service is down."},
+        "questions": {
+            "team": {
+                "type": "choice",
+                "instructions": "Which team should handle this ticket?",
+                "criteria": {
+                    "billing": "Payments and invoices",
+                    "operations": "Service outages",
+                },
+            },
+            "urgent": {"type": "noul", "instructions": "Does this need urgent attention?"},
+        },
+    },
+    timeout=60,
+)
+response.raise_for_status()
+print(response.json())
+```
+
+The server reads the checkpoint's `decision.json` and `decision_template.jinja`
+for answer labels, prompt formatting, calibration temperatures and request
+limits. Options retain their input order. Both endpoints reject unknown request fields
+for this checkpoint. The BF16 checkpoint allows up to
+512 questions per request, 2–501 options or score levels per question, and
+131,072 input tokens per question. The server's context, prefill budget and
+available KV capacity can impose a smaller limit. Longer inputs are rejected
+without truncation or compaction.
+
+For Nemotron Decision, `config.json` supplies `state_end_token_id` for the prompt
+separator and `decision_attention_layout` for the default layout. Requests on
+either API may override the layout through `read_kwargs.decision_attention_layout`.
+Omitted or empty options use the server default, or `state_sees_own_question`
+when the checkpoint has no setting. Unknown options and unsupported layouts
+return HTTP 400. `state_sees_all_questions` is unsupported.
+Packed reads (`state_sees_no_questions`) need a state separator and FP16/BF16
+activations; they require no extra launch flag.
+
+Each question gets a separate complete read by default, including its state.
+Prefix caching and chunked prefill are disabled for this model. No output tokens
+are generated. Images, speculative decoding and multi-token generation are unsupported.
+ROCm serving is rejected because its default attention backend does not honor
+this model's bidirectional attention.
+For this checkpoint, `/v1/decisions` uses prompt format version 2, with the same
+trained prompt and calibration as `/v1/systemone`. Generic chat models keep
+version 1. An explicit `prompt_format_version` must match the served version.
+The request `temperature` scales probabilities in addition to the checkpoint's
+per-question calibration; it does not change `label_mass`.
+
+For example, send the same ticket through `/v1/decisions`:
+
+```python Example
+response = requests.post(
+    "http://127.0.0.1:30000/v1/decisions",
+    json={
+        "model": "decision-test",
+        "input": {"ticket": "The service is down."},
+        "questions": [
+            {
+                "id": "team",
+                "type": "choice",
+                "question": "Which team should handle this ticket?",
+                "options": [
+                    {"name": "billing", "description": "Payments and invoices"},
+                    {"name": "operations", "description": "Service outages"},
+                ],
+            },
+            {"id": "urgent", "type": "yes_no", "question": "Does this need urgent attention?"},
+        ],
+    },
+    timeout=60,
+)
+response.raise_for_status()
+print(response.json())
+```
+
+Set `"read_kwargs": {"decision_attention_layout": "state_sees_no_questions"}`
+in a request to share state tokens within each packed group on either API. State tokens attend only to the state; each question attends to the state
+and itself, with positions restarting after the state. This can change probabilities
+compared with separate full-attention reads. Groups must fit the complete-read
+budget. Packing requires CUDA, FlashInfer, and FP16 or BF16 activations.
+Input usage counts physical packed tokens. Packing also supports LoRA
+adapters. It uses the existing eager path for multiple readout positions and cannot be
+combined with `return_prompt_token_ids`, since token IDs do not encode its attention mask.
+See the [cookbook](/cookbook/autoregressive/NVIDIA/Nemotron3.5-Decision#5-shared-state-packing)
+for usage.
+
+To use a LoRA adapter, add `--lora-paths task=/path/to/adapter` to the launch
+command and set `"model": "decision-test:task"` in either endpoint's request. The
+server infers the adapter rank and target modules from its config. Base and adapter requests
+can share the same server. Other decision models keep their existing adapter
+restrictions.
+
 ## Launch command
 
 ```bash Command
@@ -129,8 +246,9 @@ Request fields:
 | `temperature` | number above 0, default 1 | Divides the label logits before the softmax over the labels. It does not change `label_mass`. |
 | `chat_template_kwargs` | object, default empty | Extra chat template arguments, applied after `--default-chat-template-kwargs`. The thinking toggle that the chat template or its reasoning parser names stays off in either case. |
 | `prompt_format_version` | integer, optional | Pins the prompt wording. A server that serves another version returns 400. |
+| `read_kwargs` | object, default null | Model-specific read options. Nemotron Decision accepts `decision_attention_layout`; other models reject nonempty options. |
 | `return_prompt_token_ids` | boolean, default false | Adds `prompt_token_ids` and `label_token_ids` to each text-only answer. Unsupported with images. |
-| `model` | string, optional | Echoed in the response, as `default` when omitted. It does not select a LoRA adapter, and the `base:adapter` form returns 400. |
+| `model` | string, optional | Echoed in the response, as `default` when omitted. Use `base:adapter` to select a LoRA adapter on Nemotron Decision checkpoints. Other models return 400. |
 
 Question fields:
 
@@ -155,7 +273,7 @@ The request fails with HTTP 400 for:
 - a label that is not one distinct token at the answer position for the served tokenizer
 - a prompt that does not fit the model's context length
 - a chat template that always thinks before answering or starts every answer with a reasoning block, `chat_template_kwargs` that set the thinking toggle to anything but `false`, a rendered prompt that leaves a reasoning block open, or a model whose reasoning parser expects answers to start inside a reasoning block when the rendered prompt does not close one
-- a `prompt_format_version` other than the served one, or a `model` that names a LoRA adapter
+- a `prompt_format_version` other than the served one, or a `model` that names a LoRA adapter on a model other than Nemotron Decision
 - a server launched with `--enable-mis` or `--dllm-algorithm`, or one that uses a built-in conversation template, whether named with `--chat-template`, loaded from a JSON template file, or inferred from the model path
 - a model whose chat route uses a built-in encoder instead of a chat template, a tokenizer that does not encode the rendered chat text back to the same ids, or a model that is not a generation model
 - a chat template that raises an error for the question message, or a server launched with `--skip-tokenizer-init`
@@ -270,7 +388,7 @@ probs = dict(zip(choices, [w / sum(weights) for w in weights]))
 print(probs)
 ```
 
-Questions over the same state share its KV cache: a finished request keeps the KV of its whole state block, and the radix cache reuses a state block only when it matches in full, so send the same `state_ids` and the same `bidir_prefix_len` for every question, and keep the prompt inside `--chunked-prefill-size`, because a block-bidirectional prompt is never split across chunks. Where the server cuts chunks on a fixed alignment, the prompt must also fit `--chunked-prefill-size` rounded down to it. A prompt the empty KV pool cannot hold whole is refused, and on a PD prefill server so is one it cannot hold beside the handoff token. Under PD disaggregation, a router in front of the servers must forward `bidir_prefix_len`: the sglang-router PD router drops it and serves the request causally, even with an invalid boundary. The decode server omits the label logprobs (`token_ids_logprob`) and the in-tree `sgl-router` PD path merges only `input_token_logprobs` into the decode response, so PD clients read the labels from the prefill server's response. A PD decode server that would rebootstrap a retracted bidir request, as a pause in retract mode does, aborts it with a retryable 503. On a hybrid checkpoint, a state-only prefill (`len(prompt) == bidir_prefix_len` with `max_new_tokens == 0`) caches the GDN state directly at `bidir_prefix_len` for any length under `--mamba-radix-cache-strategy no_buffer`, and under extra-buffer tracking (`extra_buffer` or `extra_buffer_lazy`) once the state reaches at least one prefill checkpoint grid (64 tokens by default, with speculative decoding disabled for off-grid lengths; shorter states keep full-attention KV only), while requests that also carry question tokens keep full-attention KV only (no GDN state) under `no_buffer`, and under extra-buffer tracking cache GDN state on that grid inside the state block so a warm hit recomputes less than one grid of state tokens (at most 63 by default) before the question, or resumes from an earlier checkpoint or the start when evicted. Decode and speculative verify steps keep the cached state-block GDN checkpoint intact. When prefill CUDA graphs are enabled, batches prefilling a `bidir_prefix_len` request run eagerly while causal batches and decode steps keep using captured graphs. `bidir_prefix_len` is refused with another attention backend, with `--page-size` above 1, with a positive sliding window (except on an all-full-attention `BeamForCausalLM`), chunked-local attention, sliding-window KV pools from a model or speculative draft, or `IQuestLoopCoder`, `JetNemotron`, and `JetVLM` models, with MiniMax-M3 sparse attention models, with non-causal, bidirectional-decoder, non-generation, encoder-decoder, or `--dllm-algorithm` models (such as `PPLX-Decider-v1.1-27B` and `HrmText`), with FlexKV (`--enable-flexkv` or `--radix-cache-backend flexkv`), with LMCache (`--enable-lmcache`), with EAGLE/NEXTN speculative decoding (`EAGLE`, `EAGLE3`, `NEXTN`, `FROZEN_KV_MTP`), with `--enable-deterministic-inference`, with DCP, with `--enable-two-batch-overlap`, with the `--shortest-prefill-boundary-halving-chunks` prefill token budget, through the Rust HTTP frontend (`SGLANG_RUST_SERVER=1`), with legacy `session_params`, with `input_embeds`, and with multimodal input. A prompt that `--allow-auto-truncate` would cut is refused without truncation. With parallel sampling (`n > 1`), pass `bidir_prefix_len` as a scalar or omit it, because per-prompt lists are rejected. `/v1/score`, `/v1/decisions`, and `/v1/systemone` do not take the field, and the example above reads the option-letter slot logprobs directly from the language-model head (uncalibrated `slot_lm` readout).
+Questions over the same state share its KV cache: a finished request keeps the KV of its whole state block, and the radix cache reuses a state block only when it matches in full, so send the same `state_ids` and the same `bidir_prefix_len` for every question, and keep the prompt inside `--chunked-prefill-size`, because a block-bidirectional prompt is never split across chunks. Where the server cuts chunks on a fixed alignment, the prompt must also fit `--chunked-prefill-size` rounded down to it. A prompt the empty KV pool cannot hold whole is refused, and on a PD prefill server so is one it cannot hold beside the handoff token. Under PD disaggregation, a router in front of the servers must forward `bidir_prefix_len`: the sglang-router PD router drops it and serves the request causally, even with an invalid boundary. The decode server omits the label logprobs (`token_ids_logprob`) and the in-tree `sgl-router` PD path merges only `input_token_logprobs` into the decode response, so PD clients read the labels from the prefill server's response. A PD decode server that would rebootstrap a retracted bidir request, as a pause in retract mode does, aborts it with a retryable 503. On a hybrid checkpoint, a state-only prefill (`len(prompt) == bidir_prefix_len` with `max_new_tokens == 0`) caches the GDN state directly at `bidir_prefix_len` for any length under `--mamba-radix-cache-strategy no_buffer`, and under extra-buffer tracking (`extra_buffer` or `extra_buffer_lazy`) once the state reaches at least one prefill checkpoint grid (64 tokens by default, with speculative decoding disabled for off-grid lengths; shorter states keep full-attention KV only), while requests that also carry question tokens keep full-attention KV only (no GDN state) under `no_buffer`, and under extra-buffer tracking cache GDN state on that grid inside the state block so a warm hit recomputes less than one grid of state tokens (at most 63 by default) before the question, or resumes from an earlier checkpoint or the start when evicted. Decode and speculative verify steps keep the cached state-block GDN checkpoint intact. When prefill CUDA graphs are enabled, batches prefilling a `bidir_prefix_len` request run eagerly while causal batches and decode steps keep using captured graphs. `bidir_prefix_len` is refused with another attention backend, with `--page-size` above 1, with a positive sliding window (except on an all-full-attention `BeamForCausalLM`), chunked-local attention, sliding-window KV pools from a model or speculative draft, or `IQuestLoopCoder`, `JetNemotron`, and `JetVLM` models, with MiniMax-M3 sparse attention models, with non-causal, bidirectional-decoder, non-generation, encoder-decoder, or `--dllm-algorithm` models (such as `PPLX-Decider-v1.1-27B` and `HrmText`), with FlexKV (`--enable-flexkv` or `--radix-cache-backend flexkv`), with LMCache (`--enable-lmcache`), with EAGLE/NEXTN speculative decoding (`EAGLE`, `EAGLE3`, `NEXTN`, `FROZEN_KV_MTP`), with `--enable-deterministic-inference`, with DCP, with `--enable-two-batch-overlap`, through the Rust HTTP frontend (`SGLANG_RUST_SERVER=1`), with legacy `session_params`, with `input_embeds`, and with multimodal input. A prompt that `--allow-auto-truncate` would cut is refused without truncation. With parallel sampling (`n > 1`), pass `bidir_prefix_len` as a scalar or omit it, because per-prompt lists are rejected. `/v1/score`, `/v1/decisions`, and `/v1/systemone` do not take the field, and the example above reads the option-letter slot logprobs directly from the language-model head (uncalibrated `slot_lm` readout).
 
 ## System One compatible API
 
@@ -305,7 +423,7 @@ for name, answer in result.answers.items():
 
 What to expect from this route:
 
-- Any `model` name is accepted, including the SDK default `jev-latest`, unless it names a LoRA adapter after a colon, as in `base:adapter`. The response `model` is always the served model.
+- Any `model` name is accepted, including the SDK default `jev-latest`. On Nemotron Decision checkpoints, `base:adapter` selects a loaded LoRA adapter, and other models reject the `base:adapter` form with 400. The response `model` is always the served model.
 - A `noul` answer is the probability of yes. A `choice` answer has the most probable option and a `score` answer the probability-weighted mean level, each with `probabilities` and `confidence`, and a score answer echoes its levels in `legend`.
 - `confidence` follows the formulas TypeSafe publishes for its adapter. It is a statistic of the returned probabilities, which are renormalized over the answer labels and ignore probability outside them. It is not calibrated, it can read 0 for a score split between distant levels, and thresholds tuned on another provider may not transfer.
 - For a model scored with answer-label tokens, each answer also carries `x_label_mass`, the full-vocabulary probability of its labels, which `/v1/decisions` returns as `label_mass`. The Python SDK drops fields it does not define, so read it from `result.raw_http_response.json()`. Decision checkpoints and joint schema checkpoints omit it, because their readout or head scores only the answers.

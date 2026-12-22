@@ -11,6 +11,7 @@ import msgspec
 import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
+from sglang.srt.mem_cache.device_pool_info import IndexKeyLayout
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -34,9 +35,9 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
     build_unified_host_stack,
     validate_fused_hicache_draft,
 )
+from sglang.srt.mem_cache.kv.decl import MHAGeometry, WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHAHostLayout
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
     FusedDraftPlacement,
 )
 from sglang.srt.mem_cache.memory_pool import (
@@ -44,6 +45,8 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host import dsa as pool_host_dsa
+from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
+from sglang.srt.mem_cache.pool_host.sdsa import SdsaIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -250,6 +253,7 @@ def _dsa_pool_stub(*, layer_num: int, size: int = 4096, shard: tuple | None = No
     pool.dsa_kv_cache_store_fp8 = False
     pool.host_capacity_tokens = None
     pool.skip_topk_layers = [False] * layer_num
+    pool.skip_kv_layers = [False] * layer_num
     pool.index_key_cache = SimpleNamespace(
         buffer=[torch.empty((2, 64 * 132), dtype=torch.uint8) for _ in range(layer_num)]
     )
@@ -411,6 +415,44 @@ class TestPackedDraftPairing(CustomTestCase):
                 packed_draft_device_pools=(partial,),
             )
 
+    def _target_with_optional_indexer(self, layer_num=2):
+        # The target allows a draft to omit its index keys, as SDSA's pool does.
+        target = _dsa_pool_stub(layer_num=layer_num)
+        infos = DSATokenToKVPool.get_device_pool_infos(target)
+        target.get_device_pool_infos = lambda: tuple(
+            msgspec.structs.replace(
+                info, draft_may_omit=info.pool_name is PoolName.INDEXER
+            )
+            for info in infos
+        )
+        return target
+
+    def _prepare(self, target, drafts):
+        return prepare_host_pool_config(
+            root=target,
+            full_layer_mapping={i: i for i in range(target.layer_num)},
+            transfer_layer_id_max=target.layer_num,
+            transfer_page_size=64,
+            packed_draft_device_pools=drafts,
+        )
+
+    def test_draft_may_omit_a_sidecar_the_target_allows(self):
+        target = self._target_with_optional_indexer()
+        no_index = _dsa_pool_stub(layer_num=1)
+        no_index.index_key_cache = SimpleNamespace(buffer=[])
+        config = self._prepare(target, (no_index,))
+        self.assertEqual([s.pool_name for s in config.sidecars], [PoolName.INDEXER])
+
+    def test_drafts_must_agree_on_an_optional_sidecar(self):
+        # Sidecar layers are numbered by position among the drafts that carry
+        # them, so a mixed set would map keys to the wrong draft layer.
+        target = self._target_with_optional_indexer()
+        with_index = _dsa_pool_stub(layer_num=1)
+        no_index = _dsa_pool_stub(layer_num=1)
+        no_index.index_key_cache = SimpleNamespace(buffer=[])
+        with self.assertRaisesRegex(ValueError, "some packed drafts"):
+            self._prepare(target, (with_index, no_index))
+
     def test_index_key_layout_mismatch_is_rejected(self):
         target = _dsa_pool_stub(layer_num=2)
         wide = _dsa_pool_stub(layer_num=1)
@@ -430,6 +472,74 @@ class TestPackedDraftPairing(CustomTestCase):
         self.assertEqual(
             [d.pool_name for d in pool.get_device_pool_infos()], [PoolName.KV]
         )
+
+
+class TestKeyRowSidecarHosts(CustomTestCase):
+    """Uncompressed key rows (SDSA) and compressed ones (QSA) build different hosts,
+    and QSA keeps rejecting an uncompressed ratio."""
+
+    def _config(self, compress_ratio):
+        info = SimpleNamespace(
+            key_layout=IndexKeyLayout.KEY_ROWS,
+            compress_ratio=compress_ratio,
+            page_size=64,
+        )
+        return SimpleNamespace(
+            pool_name=PoolName.INDEXER,
+            buffer_info=info,
+            device_to_host_layer={0: 0},
+        )
+
+    def test_dispatch_follows_the_compress_ratio(self):
+        root = SimpleNamespace(page_size=64)
+        with (
+            patch.object(
+                hybrid_pool_assembler, "_build_sdsa_indexer_host_pool"
+            ) as sdsa,
+            patch.object(hybrid_pool_assembler, "_build_qsa_indexer_host_pool") as qsa,
+        ):
+            hybrid_pool_assembler._build_sidecar_host_pool(
+                config=self._config(1), root=None, root_host_pool=root
+            )
+            sdsa.assert_called_once()
+            qsa.assert_not_called()
+            hybrid_pool_assembler._build_sidecar_host_pool(
+                config=self._config(4), root=None, root_host_pool=root
+            )
+            qsa.assert_called_once()
+
+    def test_qsa_host_rejects_uncompressed_rows(self):
+        with self.assertRaisesRegex(ValueError, "QSA indexer host"):
+            hybrid_pool_assembler._build_qsa_indexer_host_pool(
+                config=self._config(1), root_host_pool=SimpleNamespace(page_size=64)
+            )
+
+    def test_sdsa_host_rejects_compressed_rows(self):
+        with self.assertRaisesRegex(ValueError, "one key row per KV token"):
+            SdsaIndexerPoolHost(self._config(4).buffer_info)
+
+    def test_host_pool_names_follow_the_subclass(self):
+        info = self._config(1).buffer_info
+        info.validate = lambda: None
+        info.page_views = lambda: []
+        info.page_bytes = 64
+        seen = {}
+
+        def fake_init(self, **kw):
+            seen[type(self).__name__] = kw["pool_name"]
+
+        with (
+            patch(
+                "sglang.srt.mem_cache.pool_host.qsa.DeepSeekV4PagedHostPool.__init__",
+                fake_init,
+            ),
+            patch.object(QSAIndexerPoolHost, "get_size_per_token", return_value=0),
+        ):
+            kw = dict(num_host_pages=1, layout="layer_first")
+            QSAIndexerPoolHost(info, **kw)
+            SdsaIndexerPoolHost(info, **kw)
+        self.assertEqual(seen["QSAIndexerPoolHost"], "qsa_indexer")
+        self.assertEqual(seen["SdsaIndexerPoolHost"], "sdsa_indexer")
 
 
 class TestKvHostPoolRow(CustomTestCase):
@@ -477,7 +587,10 @@ class TestKvHostPoolRow(CustomTestCase):
                 hybrid_pool_assembler,
                 "get_memory",
                 return_value=SimpleNamespace(
-                    hicache_ratio=2, hicache_size=0, hicache_mem_layout="page_first"
+                    hicache_ratio=2,
+                    hicache_size=0,
+                    hicache_io_backend="kernel",
+                    hicache_mem_layout="page_first",
                 ),
             ),
             patch.object(
@@ -646,8 +759,8 @@ def _build_unified_host_pair(bundle):
 class TestFusedDraftHiCacheValidation(CustomTestCase):
     def test_fused_draft_binding_uses_its_host_sub_pool(self):
         """Every fused band backs up its complete host entry."""
-        region = DenseDraftRegion(
-            lane_num=1, head_num=2, head_dim=4, store_dtype=torch.float16
+        geometry = MHAGeometry(
+            head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
         )
         # The pool's window states no length: its sub-pool is "window", which
         # hosts as a window.
@@ -655,8 +768,7 @@ class TestFusedDraftHiCacheValidation(CustomTestCase):
             with self.subTest(host=host):
                 placement = FusedDraftPlacement.from_counts(
                     counts={host: [1]},
-                    regions={host: region},
-                    hosted=None,
+                    geometries={host: geometry},
                 )
                 bundle = _build_unified_swa_pool(fused_draft=placement)
                 draft = DraftMHAView(
@@ -672,6 +784,47 @@ class TestFusedDraftHiCacheValidation(CustomTestCase):
                     bundle.storage.plan.sub_pool(host).spec.entry_bytes()
                     * bundle.token_to_kv_pool.page_size,
                 )
+
+    def test_registration_checks_every_sub_pool_holding_draft_parts(self):
+        """Each sub-pool holding draft parts, a draft-only band included, must
+        back up to a host pool that keeps its complete entry; a target sub-pool
+        holding no part is not checked."""
+        geometry = MHAGeometry(
+            head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
+        )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"full": [1], "window_64": [1]},
+            geometries={"full": geometry, "window_64": geometry},
+            lifetimes={"window_64": WindowLifetime(window=64)},
+        )
+        storage = _build_unified_swa_pool(fused_draft=placement).storage
+        hosting = storage.draft_hosting_sub_pools()
+        self.assertEqual(set(hosting), {"full", "window_64"})
+        envelope = object.__new__(UnifiedPageEnvelopeHostPool)
+
+        def tree_cache(host_pool_of):
+            entries = {
+                storage.host_pool_name(name): SimpleNamespace(
+                    host_pool=host_pool_of(name)
+                )
+                for name in hosting
+            }
+            return SimpleNamespace(
+                kv_storage=lambda: storage,
+                cache_controller=SimpleNamespace(
+                    mem_pool_host=SimpleNamespace(entry_map=entries)
+                ),
+            )
+
+        validate_fused_hicache_draft(tree_cache=tree_cache(lambda name: envelope))
+        with self.assertRaisesRegex(
+            ValueError, "'window_64' must preserve the complete declared entry"
+        ):
+            validate_fused_hicache_draft(
+                tree_cache=tree_cache(
+                    lambda name: envelope if name == "full" else object()
+                )
+            )
 
 
 class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
@@ -745,11 +898,11 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
     def test_fused_draft_description_has_no_page_envelope(self):
         """Fused draft K/V rides in its host's envelopes, so describing it must not
         request an envelope of its own."""
-        region = DenseDraftRegion(
-            lane_num=1, head_num=2, head_dim=4, store_dtype=torch.float16
+        geometry = MHAGeometry(
+            head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
         )
         placement = FusedDraftPlacement.from_counts(
-            counts={"full": [1]}, regions={"full": region}
+            counts={"full": [1]}, geometries={"full": geometry}
         )
         bundle = _build_unified_swa_pool(fused_draft=placement)
         draft = DraftMHAView(
@@ -968,6 +1121,7 @@ def _unified_memory(backend):
         hicache_storage_backend=backend,
         hicache_size=0,
         hicache_ratio=1.0,
+        hicache_io_backend="kernel",
         hicache_mem_layout="layer_first",
         hicache_host_memory_mode="auto",
     )
@@ -1022,6 +1176,7 @@ class TestMtpMhaPhysicalConstruction(CustomTestCase):
                             return_value=SimpleNamespace(
                                 hicache_ratio=1.0,
                                 hicache_size=0,
+                                hicache_io_backend="kernel",
                                 hicache_mem_layout=layout,
                             ),
                         ),
