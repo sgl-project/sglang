@@ -51,14 +51,26 @@ def get_moe_swiglu_limit(architecture: str, config) -> Optional[float]:
 
 def _tp_refined_triton_moe_block_sizes(
     block_shape: Optional[List[int]],
+    quant_method: Optional[str],
+    architecture: str,
     intermediate_size: int,
     tp_size: int,
     ep_size: int,
     hidden_size: int,
 ) -> Optional[Tuple[List[int], List[int]]]:
-    """Match `Fp8MoEMethod._tp_refined_moe_block_sizes` on the Triton runner
-    when a TP shard splits checkpoint FP8 weight blocks (e.g. Hy4-Flash-FP8 TP8)."""
-    if block_shape is None or block_shape[0] <= 0 or block_shape[1] <= 0:
+    """Match `Fp8MoEMethod._tp_weight_block_sizes` on the Triton runner when a
+    TP shard splits serialized block-FP8 weights (e.g. Hy4-Flash-FP8 at TP8)."""
+    if (
+        quant_method != "fp8"
+        or block_shape is None
+        or block_shape == [1, 32]
+        or block_shape[0] <= 0
+        or block_shape[1] <= 0
+    ):
+        return None
+    # BailingMoeV3 enables `allow_fp8_blockwise_tail` on CUDA with ep_size=1,
+    # keeping the unrefined checkpoint block grid at runtime.
+    if architecture == "BailingMoeV3ForCausalLM" and not is_hip() and ep_size == 1:
         return None
     block_n, block_k = block_shape
     moe_tp_size = tp_size // ep_size
@@ -88,6 +100,12 @@ def get_model_config(
     config = get_config(model_name, trust_remote_code=True)
     architecture = config.architectures[0]
     block_shape = None
+    quant_cfg = getattr(config, "quantization_config", None)
+    quant_method = (
+        quant_cfg.get("quant_method")
+        if isinstance(quant_cfg, dict)
+        else getattr(quant_cfg, "quant_method", None)
+    )
     if (
         hasattr(config, "quantization_config")
         and "weight_block_size" in config.quantization_config
@@ -264,7 +282,13 @@ def get_model_config(
 
     w2_block_shape = None
     refined_blocks = _tp_refined_triton_moe_block_sizes(
-        block_shape, intermediate_size, tp_size, ep_size, hidden_size
+        block_shape,
+        quant_method,
+        architecture,
+        intermediate_size,
+        tp_size,
+        ep_size,
+        hidden_size,
     )
     if refined_blocks is not None:
         block_shape, w2_block_shape = refined_blocks
