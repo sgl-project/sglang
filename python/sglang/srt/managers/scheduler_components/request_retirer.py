@@ -17,6 +17,9 @@ from sglang.srt.mem_cache.common import (
 )
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_disagg
+from sglang.srt.state_capturer.routed_experts_forcing import (
+    get_global_routed_experts_forcing,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +124,11 @@ class RequestRetirer:
         """Free a retracted request's memory without a checkpoint and reset it
         for re-admission; return whether it can resume. Also evicts tree cache
         for `evict_for_req_count` requests' next decode steps."""
+        # Before the release: the snapshot reads rows through the request's KV slots.
+        if (forcing := get_global_routed_experts_forcing()) is not None:
+            forcing.snapshot_on_retract(
+                req, req_to_token=self.tree_cache.req_to_token_pool.req_to_token
+            )
         if req.beam_group is not None:
             # Before the leader's release: the member rows are found through its
             # lockstep allocated length.
