@@ -12,7 +12,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 )
 
 
-# MiniCPM-V (2.6/4.0/4.5) plus legacy MiniCPM-o 2.6/4.5; MiniCPM-o5 is
+# MiniCPM-V (2.6/4.0/4.5) plus legacy MiniCPM-o 2.6/4.5; MiniCPM-o 5.5 is
 # routed here by MiniCPMOMultimodalProcessor.__new__.
 class MiniCPMMultimodalProcessor(BaseMultimodalProcessor):
     models = [MiniCPMV]

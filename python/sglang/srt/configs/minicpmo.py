@@ -8,7 +8,7 @@
 """Sglang-side ``PretrainedConfig`` for MiniCPM-o checkpoints.
 
 MiniCPM-o checkpoints keep every backbone field at the config root. 2.6/4.5 are
-dense Qwen2/Qwen3 models, while the MiniCPM-o5 hybrid checkpoint (``text_model_type
+dense Qwen2/Qwen3 models, while the MiniCPM-o 5.5 hybrid checkpoint (``text_model_type
 = qwen3_5_moe_text``) is a Qwen3.5 MoE/Gated DeltaNet backbone with canvas
 M-RoPE. This module normalizes both shapes so downstream code sees the
 sub-configs it expects (``text_config`` / ``vision_config``) while legacy flat
@@ -220,7 +220,7 @@ class MiniCPMOConfig(PretrainedConfig):
         self.vision_config._attn_implementation = self._attn_implementation or "eager"
         self.patch_size = self.vision_config.patch_size
 
-        # Legacy 2.6/4.5 checkpoints load these modules; MiniCPM-o5 skips audio/TTS.
+        # Legacy 2.6/4.5 checkpoints load these modules; MiniCPM-o 5.5 skips audio/TTS.
         self.audio_config = _sub_config(
             audio_config,
             WhisperConfig,

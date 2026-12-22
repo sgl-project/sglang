@@ -5,7 +5,7 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-"""SGLang multimodal processor for MiniCPM-o5 hybrid checkpoints.
+"""SGLang multimodal processor for MiniCPM-o 5.5 hybrid checkpoints.
 
 Reuses the sglang-side MiniCPM-V 4.7 image pipeline and canvas M-RoPE, and
 expands the checkpoint's image marker to the layout its reference
@@ -69,7 +69,7 @@ class MiniCPMOMultimodalProcessor(MiniCPMV4_7MultimodalProcessor):
         )
         if video_data:
             raise ValueError(
-                "MiniCPM-o5 video input is not supported yet; "
+                "MiniCPM-o 5.5 video input is not supported yet; "
                 f"received {len(video_data)} video item(s)."
             )
         return await super().process_mm_data_async(

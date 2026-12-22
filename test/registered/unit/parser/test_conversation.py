@@ -618,9 +618,10 @@ class TestTemplateRegistry(CustomTestCase):
             with open(os.path.join(tmpdir, "config.json"), "w", encoding="utf-8") as f:
                 json.dump({"model_type": "minicpmo", "version": "4.5"}, f)
             self.assertEqual(get_conv_template_by_model_path(tmpdir), "minicpmo")
-        # HF-hub paths have no config.json; path names without the version
-        # hyphen (MiniCPM-o5) must still be excluded.
-        self.assertIsNone(get_conv_template_by_model_path("openbmb/MiniCPM-o5"))
+        # HF-hub paths have no config.json; path names with or without the
+        # hyphen (MiniCPM-o-5.5 / MiniCPM-o5.5) must still be excluded.
+        self.assertIsNone(get_conv_template_by_model_path("openbmb/MiniCPM-o-5.5"))
+        self.assertIsNone(get_conv_template_by_model_path("openbmb/MiniCPM-o5.5"))
 
 
 class TestGenerateEmbeddingConvs(CustomTestCase):

@@ -534,7 +534,7 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
     if model_arch == "Lfm2VlForConditionalGeneration":
         in_branch = get_platform().is_xpu
     elif model_arch == "MiniCPMO":
-        # Same architecture name serves dense 2.6/4.5 and MiniCPM-o5 hybrid; only the
+        # Same architecture name serves dense 2.6/4.5 and MiniCPM-o 5.5 hybrid; only the
         # hybrid checkpoint uses the Mamba radix cache.
         from sglang.srt.configs.minicpmo import is_minicpm_o_hybrid_config
 

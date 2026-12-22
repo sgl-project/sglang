@@ -1220,7 +1220,7 @@ def match_minicpm(model_path: str):
     model_type = config.get("model_type")
     if model_type in ("minicpmv4_6", "minicpmv4_7"):
         return None
-    # MiniCPM-o5 shares model_type "minicpmo" with 2.6/4.5 but ships the
+    # MiniCPM-o 5.5 shares model_type "minicpmo" with 2.6/4.5 but ships the
     # Qwen3.5-style chat_template.jinja (enable_thinking, <|image_pad|>).
     raw_version = config.get("version")
     try:

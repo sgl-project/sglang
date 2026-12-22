@@ -1,4 +1,4 @@
-"""Unit tests for the MiniCPM-o5 4.7-layout weight name mapping."""
+"""Unit tests for the MiniCPM-o 5.5 4.7-layout weight name mapping."""
 
 import unittest
 
@@ -8,7 +8,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
-class TestMiniCPMO5WeightNames(unittest.TestCase):
+class TestMiniCPMO5_5WeightNames(unittest.TestCase):
     def test_final_layout_maps_to_4_6_names(self):
         cases = {
             "llm.model.layers.0.linear_attn.in_proj_a.weight": (

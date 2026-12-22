@@ -22,7 +22,7 @@ def _minicpm_v4_6_overrides(server_args: Any, hf_config: Any) -> dict:
 @_register_for("MiniCPMO")
 def _minicpmo_overrides(server_args: Any, hf_config: Any) -> dict:
     # Dense 2.6/4.5 share the MiniCPMO architecture name but run Qwen2/Qwen3;
-    # only the hybrid MiniCPM-o5 needs the SM100 triton attention backend.
+    # only the hybrid MiniCPM-o 5.5 needs the SM100 triton attention backend.
     if not is_minicpm_o_hybrid_config(hf_config):
         return {}
     cfg = resolving_view(server_args)
