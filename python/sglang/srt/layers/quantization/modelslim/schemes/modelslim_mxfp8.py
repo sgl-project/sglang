@@ -104,8 +104,6 @@ class ModelSlimMXFP8Scheme(ModelSlimLinearScheme):
             weight_loader=scale_loader,
         )
         # Register the checkpoint key before the loader collects named_parameters.
-        if self.scale_name == "weight_scale_inv":
-            weight_scale.format_ue8m0 = True
         layer.register_parameter(self.scale_name, weight_scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module):
