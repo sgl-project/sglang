@@ -6,14 +6,15 @@ modalities: [text]
 use_cases: [decision-making]
 ---
 
-## Deployment
-
-Install SGLang using the [installation guide](/docs/get-started/install). Until a release includes Nemotron Decision support, use a [nightly build](/docs/get-started/install#nightly-builds) after [#51364](https://github.com/sgl-project/sglang/pull/51364) merges. The Docker tab uses `lmsysorg/sglang:dev`.
-
-Choose your GPU to generate a BF16 launch command. Each recipe uses one GPU and SGLang's default attention, graph, and memory settings. Model downloads may require Hugging Face access approval. For Python launches, export `HF_TOKEN` or run `hf auth login`. For Docker launches, replace the `HF_TOKEN` placeholder with a valid token or omit `-e HF_TOKEN=...` to use the mounted host login. You can also pass a local directory to `--model-path /path/to/checkpoint`.
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=decision-making">Decision Scoring</a></div>
 
 import { Deployment } from "/src/snippets/_deployment.jsx"
+import { Playground } from "/src/snippets/_playground.jsx"
 import { config } from "/src/snippets/configs/nvidia/nemotron-3.5-decision.jsx"
+
+## Deployment
+
+Install SGLang from a [nightly build](/docs/get-started/install#nightly-builds) or from source using the [installation guide](/docs/get-started/install), then choose your GPU to generate a single-GPU BF16 launch command.
 
 <Deployment config={config} />
 
@@ -30,9 +31,7 @@ Set `model` to `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` in the request exa
 
 ## Playground
 
-The Playground lets you adjust tensor parallelism. The deployment recipes above use one GPU.
-
-import { Playground } from "/src/snippets/_playground.jsx"
+Use the Playground to adjust tensor parallelism on top of the selected single-GPU recipe.
 
 <Playground config={config} />
 
@@ -44,7 +43,7 @@ Send requests through `/v1/systemone` or `/v1/decisions`. Both apply the checkpo
 
 ## 2. Limitations and notes
 
-Nemotron Decision supports a strict subset of SGLang's serving features because every question requires one full bidirectional prefill. See [Decision models](/docs/supported-models/decision_models) for the full API reference.
+Nemotron Decision uses bidirectional prefill without text generation, so it supports a focused subset of SGLang's serving features. See [Decision models](/docs/supported-models/decision_models) for the full API reference.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -76,7 +75,7 @@ Nemotron Decision supports a strict subset of SGLang's serving features because 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Attention layout and packing</td>
-      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Requests select the layout through <code>read_kwargs.decision_attention_layout</code>. Omitted options use the checkpoint/server default, or <code>state_sees_own_question</code> if none is set. Packed reads (<code>state_sees_no_questions</code>) share the state, require <code>state_end_token_id</code>, and can change probabilities. Unknown options and unsupported layouts return HTTP 400.</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Requests select the layout through <code>read_kwargs.decision_attention_layout</code>. Omitted options use the checkpoint or server default, or <code>state_sees_own_question</code> when unset. Packed reads (<code>state_sees_no_questions</code>) share the state, require <code>state_end_token_id</code>, and can change probabilities. Unknown options and unsupported layouts return HTTP 400.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Hardware and quantization</td>
@@ -229,31 +228,16 @@ Adapters can change the answer probabilities and selected answer. Validate your 
 
 ## 5. Shared-state packing
 
-Set `read_kwargs.decision_attention_layout` on either API to choose the layout
-for each request. No extra launch flag is needed when the checkpoint has a
-`state_end_token_id` and the CUDA server uses FP16 or BF16 activations. Online FP8
-and NVFP4 weights also use BF16 activations.
+Set `read_kwargs.decision_attention_layout` on either API to choose the layout for each request. No extra launch flag is needed when the checkpoint defines `state_end_token_id` and the CUDA server uses FP16 or BF16 activations (online FP8 and NVFP4 weights also use BF16 activations).
 
 Add this field to either request example above:
 
-```json
+```json Example
 "read_kwargs": {"decision_attention_layout": "state_sees_no_questions"}
 ```
 
-State tokens attend only to the state; each question attends to the state and
-its own tokens, at the positions it has in a separate prompt. This also applies
-to a single-question packed request. Packing can change answers and
-probabilities because the state cannot attend to the question.
+State tokens attend only to the state, while each question attends to the state and its own tokens at the same positions as in a separate prompt. This also applies to a single-question packed request. Packing can change answers and probabilities because the state cannot attend to the question.
 
-Use `state_sees_own_question` for independent bidirectional reads instead.
-Requests that omit the setting, or send empty `read_kwargs`, use the checkpoint's
-`decision_attention_layout`, or `state_sees_own_question` if it is absent. A
-server override can change that default. Unknown options, unsupported layouts,
-and packed requests on a server that cannot pack return HTTP 400.
+Use `state_sees_own_question` for independent bidirectional reads. Requests that omit the setting or send empty `read_kwargs` use the checkpoint's `decision_attention_layout`, or `state_sees_own_question` when absent (a server override can change that default). Unknown options, unsupported layouts, and packed requests on a server that cannot pack return HTTP 400.
 
-The same `model:adapter` selection works with either layout on one server.
-The server splits packed groups when needed to fit the complete-read token
-budget. Input-token usage counts the tokens actually read. Packed reads run
-eagerly; separate reads keep their default graph behavior.
-`return_prompt_token_ids` is unavailable for packed requests because token IDs
-alone do not describe the attention mask.
+The same `model:adapter` selection works with either layout on one server. The server splits packed groups when needed to fit the complete-read token budget, and input-token usage counts the tokens actually read. Packed reads run eagerly while separate reads keep their default graph behavior. `return_prompt_token_ids` is unavailable for packed requests because token IDs alone do not describe the attention mask.

@@ -4,6 +4,7 @@
 # Adapted from vllm: https://github.com/vllm-project/vllm/blob/v0.7.3/vllm/model_executor/layers/layernorm.py
 """Custom normalization layers."""
 
+import functools
 from typing import Optional, Tuple, Union
 
 import torch
@@ -54,14 +55,12 @@ _is_npu = current_platform.is_npu()
 _is_musa = current_platform.is_musa()
 _is_cpu = current_platform.is_cpu()
 _is_xpu = current_platform.is_xpu()
-_use_rocm_flydsl = get_bool_env_var("SGLANG_USE_ROCM_FLYDSL")
+_use_rocm_flydsl = envs.SGLANG_USE_ROCM_FLYDSL
 # SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT=true is set on the serve command line by whoever
 # wants the FP32-compute Triton LayerNorm + scale/shift on ROCm Wan. It is off by
 # default because its output differs from the default norm at BF16 rounding, and a
 # 40-step Wan2.2 run has not matched the default path yet.
-_use_rocm_triton_norm = _is_rocm and get_bool_env_var(
-    "SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT", "false"
-)
+_use_rocm_triton_norm = _is_rocm and envs.SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT
 if _use_rocm_triton_norm:
     from sglang.kernels.ops.diffusion.norm.rocm_norm_scale_shift_triton import (
         rocm_norm_scale_shift,
@@ -114,6 +113,26 @@ if not _is_cpu:
     from sglang.kernels.ops.diffusion import norm_infer, rms_norm_fn
 
 _QK_NORM_ROPE_DICT: dict[tuple[int, bool], RotaryEmbedding] = {}
+
+
+@functools.lru_cache(maxsize=None)
+def _has_sgl_kernel_op(name: str) -> bool:
+    try:
+        import sgl_kernel  # noqa: F401
+    except ImportError:
+        available = False
+    else:
+        available = hasattr(torch.ops.sgl_kernel, name)
+    if not available:
+        from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+        init_logger(__name__).warning(
+            "torch.ops.sgl_kernel.%s is missing from this sgl-kernel build. "
+            "This layer will use the native path. On a GPU host, platform "
+            "detection may have fallen back to CPU.",
+            name,
+        )
+    return available
 
 
 # Copied and adapted from sglang
@@ -372,6 +391,8 @@ class RMSNorm(CustomOp):
         else:
             weight = self._get_weight(x.dtype)
             out = F.rms_norm(x, (self.hidden_size,), weight, self.variance_epsilon)
+            if out.dtype != x.dtype:
+                out = out.to(x.dtype)
         out = out.view(shape)
         return out
 
@@ -919,15 +940,21 @@ class _ScaleResidualNormScaleShift(CustomOp):
         shift: torch.Tensor,
         scale: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        weight = getattr(self.norm, "weight", None)
-        bias = getattr(self.norm, "bias", None)
-
         if isinstance(gate, torch.Tensor):
             gate_tensor = gate
         elif gate == 1:
             gate_tensor = None
         else:
             return self.forward_native(residual, x, gate, shift, scale)
+
+        if not _has_sgl_kernel_op("fused_scale_residual_norm_scale_shift_cpu"):
+            modulated, residual_output = self.forward_native(
+                residual, x, gate, shift, scale
+            )
+            return modulated.to(x.dtype), residual_output.to(x.dtype)
+
+        weight = getattr(self.norm, "weight", None)
+        bias = getattr(self.norm, "bias", None)
 
         scale = expand_scale_shift_cpu_param(scale, x)
         shift = expand_scale_shift_cpu_param(shift, x)
@@ -1099,6 +1126,9 @@ class _NormScaleShift(CustomOp):
         shift: torch.Tensor,
         scale: torch.Tensor,
     ) -> torch.Tensor:
+        if not _has_sgl_kernel_op("fused_norm_scale_shift_cpu"):
+            return self.forward_native(x, shift, scale)
+
         weight = getattr(self.norm, "weight", None)
         bias = getattr(self.norm, "bias", None)
 

@@ -99,7 +99,7 @@ from sglang.srt.layers.moe.topk import (
 )
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
-    filter_moe_weight_param_global_expert,
+    get_local_expert_weights,
     get_moe_a2a_backend,
     get_moe_runner_backend,
 )
@@ -122,6 +122,7 @@ from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
     prepare_mm_inputs,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -153,6 +154,7 @@ from sglang.srt.multimodal.kimi_k3_image_processing import (
 from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_forward,
     get_model,
@@ -162,6 +164,7 @@ from sglang.srt.runtime_context import (
     linear_attn_parallel_group,
     linear_attn_tp_rank,
     linear_attn_tp_size,
+    should_skip_vision_tower,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu, is_sail
@@ -668,6 +671,9 @@ class KimiK3MoE(nn.Module):
             prefix=add_prefix("experts", prefix),
         )
 
+        # The layer's resolved runner: under --moe-runner-backend auto the global
+        # flag stays "auto" while NVFP4 layers resolve to flashinfer_trtllm.
+        runner_backend = self.experts.runner_backend
         self.topk = TopK(
             top_k=config.num_experts_per_token,
             layer_id=self.layer_idx,
@@ -687,9 +693,10 @@ class KimiK3MoE(nn.Module):
                 if quant_config is None
                 or (
                     config.hidden_act == "situ"
+                    and runner_backend is not None
                     and (
-                        get_moe_runner_backend().is_flashinfer_mxfp4()
-                        or get_moe_runner_backend().is_flashinfer_trtllm()
+                        runner_backend.is_flashinfer_mxfp4()
+                        or runner_backend.is_flashinfer_trtllm()
                     )
                 )
                 # mega pre-dispatch consumes raw topk_ids/topk_weights
@@ -699,7 +706,7 @@ class KimiK3MoE(nn.Module):
             ),
         )
         self.topk.bind_runner_backend(
-            self.experts.runner_backend,
+            runner_backend,
             routing_method_type=self.experts.routing_method_type,
         )
 
@@ -916,14 +923,7 @@ class KimiK3MoE(nn.Module):
         self._hip = KimiK3MoEHip(self) if _is_gfx95 else None
 
     def get_moe_weights(self):
-        return [
-            x.data
-            for name, x in self.experts.named_parameters()
-            if name not in ["correction_bias"]
-            and filter_moe_weight_param_global_expert(
-                name, x, self.experts.num_local_experts
-            )
-        ]
+        return get_local_expert_weights(self)
 
     def _merge_front_weights(self) -> None:
         """Merge shared gate_up + router gate + latent down_proj weights.
@@ -2704,17 +2704,35 @@ class KimiK3DeltaAttention(nn.Module):
                 )
                 self._kda_hip_fused_decode_ready = not replayssm_ring
             return
-        layer = self.attn
-        w = layer.conv_weights
         # The kernel is JIT-compiled CUDA, and covered() only checks shapes.
         if not get_platform().is_cuda:
             return
-        from sglang.kernels.ops.attention import kda_fused_decode
+        from sglang.srt.layers.attention.attention_registry import (
+            linear_attention_backend_factory,
+        )
+        from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
 
+        backend = linear_attention_backend_factory(KDAAttnBackend)
+        supported_heads = getattr(
+            backend,
+            "fused_decode_supported_heads",
+            KDAAttnBackend.fused_decode_supported_heads,
+        )()
+        if self._prepare_fused_decode_cuda(supported_heads):
+            getattr(
+                backend,
+                "prepare_fused_decode_weights",
+                KDAAttnBackend.prepare_fused_decode_weights,
+            )(self.attn)
+
+    def _prepare_fused_decode_cuda(self, supported_heads) -> bool:
+        """Build graph-stable shared inputs for the selected kernel's head set."""
+        layer = self.attn
+        w = layer.conv_weights
         heads = self.local_num_heads
         seg = heads * 128
         if (
-            heads not in kda_fused_decode.SUPPORTED_HEADS
+            heads not in supported_heads
             or w is None
             or w.ndim != 2
             or w.shape != (3 * seg, 4)
@@ -2728,13 +2746,13 @@ class KimiK3DeltaAttention(nn.Module):
         ):
             rank0_log(
                 f"K3 fused KDA decode disabled: {heads} local heads "
-                f"(kernel supports {sorted(kda_fused_decode.SUPPORTED_HEADS)}) or "
+                f"(kernel supports {sorted(supported_heads)}) or "
                 "unexpected conv/A_log/dt_bias "
                 f"layout (conv {None if w is None else tuple(w.shape)}, "
                 f"A_log {None if layer.A_log is None else tuple(layer.A_log.shape)}, "
                 f"dt_bias {None if layer.dt_bias is None else tuple(layer.dt_bias.shape)})"
             )
-            return
+            return False
         # Conv weights/bias stay fp32 (checkpoint dtype; the kernel loads
         # them as fp32, matching the triton chain's precision exactly).
         wt = w.t().contiguous()  # [4, 3*seg]
@@ -2761,6 +2779,7 @@ class KimiK3DeltaAttention(nn.Module):
         else:
             layer._k3_fused_decode_args = fused_decode_args
         self._kda_fused_decode_ready = True
+        return True
 
     def forward_qkvbfg_fused(
         self, hidden_states: torch.Tensor, defer_f_b: bool = False
@@ -3573,8 +3592,13 @@ class KimiK3DecoderLayer(nn.Module):
     ) -> torch.Tensor:
         # DP attention: idle ranks (padded to the global shape) have no
         # attention metadata; pass hidden_states through shape-preserving
-        # (matching the idle skip in other DP-attention models).
-        if forward_batch.forward_mode.is_idle():
+        # (matching the idle skip in other DP-attention models). Hybrid
+        # speculative sync temporarily rewrites IDLE to TARGET_VERIFY, so use
+        # the saved logical mode as well as the physical routing mode.
+        original_mode = forward_batch._original_forward_mode
+        if forward_batch.forward_mode.is_idle() or (
+            original_mode is not None and original_mode.is_idle()
+        ):
             return hidden_states
 
         # MLA layers with q_lora_rank read their latent inputs from the
@@ -4602,6 +4626,7 @@ class KimiK3LinearForCausalLM(nn.Module):
 class KimiK3ForConditionalGeneration(nn.Module):
     """K3 multimodal wrapper: MoonViT3d tower + KimiK3LinearForCausalLM."""
 
+    vision_weight_prefixes = ("vision_tower.", "mm_projector.")
     moe_skips_dp_pad_rows = KimiK3LinearForCausalLM.moe_skips_dp_pad_rows
 
     @staticmethod
@@ -4641,10 +4666,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
     )
 
     # Raw HF checkpoint prefixes, before hf_to_sglang_mapper is applied.
-    encoder_only_safetensors_weight_prefixes = (
-        "vision_tower.",
-        "mm_projector.",
-    )
+    encoder_only_safetensors_weight_prefixes = vision_weight_prefixes
 
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -4670,7 +4692,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
         # shard work across ranks image-wise via the DP runner.
         self.use_data_parallel = True
 
-        self._skip_vision = config.language_only or config.language_model_only
+        self._skip_vision = config.language_only or should_skip_vision_tower(config)
         if not self._skip_vision:
             self.vision_tower = KimiK3VisionTower(config.vision_config)
             self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
@@ -4695,6 +4717,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
                 quant_config,
                 prefix=language_prefix,
             )
+        self._situ_routed_moe_layers = self._find_situ_routed_moe_layers()
 
     @property
     def model(self):
@@ -4717,6 +4740,60 @@ class KimiK3ForConditionalGeneration(nn.Module):
             logger.info("Precompiled dynamic-token fused K3 vision RoPE kernel")
         if self.vision_tower.precompile_attention_backend():
             logger.info("Precompiled Kimi-K3 vision FA4 kernel")
+
+    def _find_situ_routed_moe_layers(self) -> list[FusedMoE]:
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+        return [
+            module
+            for module in self.modules()
+            if isinstance(module, FusedMoE)
+            and isinstance(module.quant_method, Mxfp4MoEMethod)
+            and module.quant_method.runs_trtllm_situ_routed()
+            and module.num_local_experts > 0
+        ]
+
+    def wants_prefill_autotune(self) -> bool:
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            situ_routed_moe_autotune_skipped,
+        )
+
+        # Config and layer structure are identical across a TP group,
+        # so its ranks agree here; a split decision would hang the collective tuning.
+        return (
+            # Decode's warmup already covers its batch sizes.
+            get_disagg().disaggregation_mode == "prefill"
+            # Without an a2a backend or DP attention,
+            # a forward's MoE rows are this rank's prefill chunk,
+            # which the tuned token ceiling bounds.
+            and get_moe_a2a_backend().is_none()
+            and not is_dp_attention_enabled()
+            and not situ_routed_moe_autotune_skipped()
+            and bool(self._situ_routed_moe_layers)
+        )
+
+    @torch.inference_mode()
+    def autotune_prefill_kernels(self, num_tokens: int, *, dtype: torch.dtype) -> int:
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            tune_situ_routed_moe,
+        )
+
+        if not self._situ_routed_moe_layers:
+            return 0
+        # All SiTU routed-MoE layers share one tactic key, so one layer covers them.
+        layer = self._situ_routed_moe_layers[0]
+        tuned = tune_situ_routed_moe(
+            layer.quant_method.trtllm_gen_quant_info(layer),
+            num_tokens=num_tokens,
+            top_k=layer.top_k,
+        )
+        if tuned:
+            logger.info(
+                "FlashInfer prefill autotune: SiTU routed MoE at M=%d (%d layers).",
+                num_tokens,
+                len(self._situ_routed_moe_layers),
+            )
+        return int(tuned)
 
     def get_input_embeddings(self):
         if self.language_model is None:
@@ -4797,9 +4874,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
         )
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        if self.vision_tower is None:
-            # The tokenizer refuses images first; this only names a missed path.
-            raise ValueError("Kimi-K3 text-only servers have no vision tower")
+        require_vision_tower(self.vision_tower, type(self).__name__)
         device = self.vision_tower.device
         target_dtype = self.vision_tower.patch_embed.proj.weight.dtype
         image_grid_thws = []
@@ -5068,7 +5143,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
 
         def stream_language_weights():
             for name, loaded_weight in weights:
-                if "vision_tower" in name or "mm_projector" in name:
+                if name.startswith(self.vision_weight_prefixes):
                     if vision_params is None:
                         continue
                     if name not in vision_params:
