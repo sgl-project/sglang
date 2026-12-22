@@ -26,7 +26,7 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader import VA
 from sglang.multimodal_gen.runtime.loader.component_loaders.vl_encoder_loader import (
     VisionLanguageEncoderLoader,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.component_loading import (
