@@ -251,6 +251,18 @@ class TestFlashAttn(CustomTestCase):
         # returns True → dispatches to flash_attn_varlen_kernel_impl
         self._test_flash_attn_large_seq_causal_mask_once([5000, 4999])
 
+    def test_zero_kv_heads_raises(self):
+        dtype = torch.bfloat16
+        q = torch.randn(4, 2, 32, dtype=dtype)
+        k = torch.randn(4, 0, 32, dtype=dtype)
+        v = torch.randn(4, 0, 32, dtype=dtype)
+        for cu_seqlens in (
+            torch.tensor([0, 4], dtype=torch.int32),
+            torch.tensor([0, 1, 4], dtype=torch.int32),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "num_heads_kv must be positive"):
+                flash_attn_varlen_func(q, k, v, cu_seqlens, cu_seqlens, 4, 4, True)
+
 
 if __name__ == "__main__":
     unittest.main()

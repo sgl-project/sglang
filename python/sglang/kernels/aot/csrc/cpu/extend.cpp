@@ -76,8 +76,9 @@ void extend_attention_kernel_impl(
   // we use same buffer for packed key and value
   const int ldb_tmp = std::max(head_size, head_size_v);
 
+  TORCH_CHECK(num_heads_kv > 0, "extend_attention_cpu: num_heads_kv must be positive.");
+  TORCH_CHECK(num_heads % num_heads_kv == 0, "extend_attention_cpu: num_heads must be divisible by num_heads_kv.");
   const int num_groups = num_heads / num_heads_kv;
-  TORCH_CHECK(num_groups * num_heads_kv == num_heads);
 
   // number of blocks along M
   int MB = div_up(max_len_extend, BLOCK_M);

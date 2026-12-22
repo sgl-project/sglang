@@ -458,6 +458,46 @@ class TestExtendAttention(CustomTestCase):
             is_causal=False,
         )
 
+    def test_zero_kv_heads_raises(self):
+        dtype = torch.bfloat16
+        B, H_Q, H_KV, D, D_V = 1, 2, 0, 32, 32
+        q_extend = torch.randn(1, H_Q, D, dtype=dtype)
+        k_extend = torch.randn(1, H_KV, D, dtype=dtype)
+        v_extend = torch.randn(1, H_KV, D_V, dtype=dtype)
+        o_extend = torch.empty(1, H_Q, D_V, dtype=dtype)
+        k_buffer = torch.randn(4, H_KV, D, dtype=dtype)
+        v_buffer = torch.randn(4, H_KV, D_V, dtype=dtype)
+        req_to_token = torch.arange(4, dtype=torch.int32).reshape(B, 4)
+        req_pool_indices = torch.tensor([0], dtype=torch.int64)
+        seq_lens = torch.tensor([1], dtype=torch.int64)
+        extend_seq_lens = torch.tensor([1], dtype=torch.int32)
+        extend_start_loc = torch.tensor([0], dtype=torch.int32)
+        with self.assertRaisesRegex(RuntimeError, "num_heads_kv must be positive"):
+            torch.ops.sgl_kernel.extend_attention_cpu(
+                q_extend,
+                k_extend,
+                v_extend,
+                o_extend,
+                k_buffer,
+                v_buffer,
+                1.0,
+                1.0,
+                req_to_token,
+                req_pool_indices,
+                seq_lens,
+                extend_seq_lens,
+                extend_start_loc,
+                1,
+                1.0,
+                0.0,
+                False,
+                0,
+                None,
+                None,
+                None,
+                True,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
