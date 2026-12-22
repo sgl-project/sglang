@@ -58,6 +58,8 @@ from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_ag,
+    gemm_ag_norm_fp4_quant,
+    gemm_ag_norm_fp4_quant_supported,
     gemm_local,
     muse_workspace,
     reserve_projection_workspace,
@@ -121,6 +123,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
 )
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import (
@@ -626,6 +629,23 @@ class MuseSpark1xAttention(nn.Module):
         )
         if attn_out is not None:
             return self.o_proj(attn_out)[0]
+        # Only the Hopper prefill tail sets rows;
+        # every other call keeps the three-argument form plugin hooks take.
+        if rows is None:
+            output = self.gated_attention(positions, qkv, forward_batch)
+        else:
+            output = self.gated_attention(positions, qkv, forward_batch, rows)
+        output, _ = self.o_proj(output)
+        return output
+
+    def gated_attention(
+        self,
+        positions: torch.Tensor,
+        qkv: torch.Tensor,
+        forward_batch: ForwardBatch,
+        rows: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Plugin hook point; keep the signature stable."""
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -652,9 +672,7 @@ class MuseSpark1xAttention(nn.Module):
             output = output[rows]
             if o_gate is not None:
                 o_gate = o_gate[rows]
-        output = self._fused_o_norm_gate(output, o_gate)
-        output, _ = self.o_proj(output)
-        return output
+        return self._fused_o_norm_gate(output, o_gate)
 
 
 class MuseSpark1xMLP(nn.Module):
@@ -782,7 +800,7 @@ class MuseSpark1xMoE(nn.Module):
             and torch.cuda.is_available()
             and (
                 glue.sliced_projection_gpu()
-                or (self.tp_size == 8 and torch.cuda.get_device_capability() == (10, 0))
+                or torch.cuda.get_device_capability() in ((10, 0), (10, 7))
             )
         ):
             reserve_projection_workspace(max(self.expert_hidden_size, self.hidden_size))
@@ -869,6 +887,17 @@ class MuseSpark1xMoE(nn.Module):
         if self.side_stream is None:
             self.side_stream = torch.cuda.Stream()
         return self.side_stream
+
+    def _fuse_ag_norm_quant(self, hidden_states: torch.Tensor) -> bool:
+        """The gathered rows feed the static-scale NVFP4 experts through the pre-expert norm."""
+        return (
+            self.nvfp4_checkpoint
+            and self.pre_expert_norm is not None
+            and not self.experts.use_marlin
+            and not self.experts.quant_config.use_per_token_activation
+            and self.experts._pre_norm_weight(self.pre_expert_norm) is not None
+            and gemm_ag_norm_fp4_quant_supported(self.pre_expert_proj.weight.shape[0])
+        )
 
     def _routing_op(self) -> FusedMuseSparkRouting:
         """The fused router: sigmoid, biased top-k, gather, renormalise, scale.
@@ -1016,6 +1045,18 @@ class MuseSpark1xMoE(nn.Module):
         dp_scatter(local_output, output, forward_batch)
         return local_output
 
+    def _routing_metadata(self, packed_topk_ids: Optional[torch.Tensor]):
+        if not (
+            self.nvfp4_checkpoint
+            and packed_topk_ids is not None
+            # Graph capture sees a fixed set of token counts; eager shapes would each cache routing metadata.
+            and get_is_capture_mode()
+        ):
+            return None
+        return self.experts.populate_routing_metadata(
+            packed_topk_ids, tp_size=self.tp_size
+        )
+
     def _forward_experts(
         self,
         hidden_states: torch.Tensor,
@@ -1070,15 +1111,29 @@ class MuseSpark1xMoE(nn.Module):
                 and not sp_active
                 and (
                     glue.sliced_projection_gpu(hidden_states.device)
-                    or (
-                        self.tp_size == 8
-                        and torch.cuda.get_device_capability(hidden_states.device)
-                        == (10, 0)
-                    )
+                    or torch.cuda.get_device_capability(hidden_states.device)
+                    in ((10, 0), (10, 7))
                 )
-                and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
+                and gemm_ag_supported(
+                    comm, hidden_states, self.pre_expert_proj.weight, pooler=True
+                )
             ):
-                expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+                if self._fuse_ag_norm_quant(hidden_states):
+                    fp4, sf = gemm_ag_norm_fp4_quant(
+                        comm,
+                        hidden_states,
+                        self.pre_expert_proj.weight,
+                        self.experts._pre_norm_weight(self.pre_expert_norm),
+                        self.pre_expert_norm.eps,
+                        self.experts.w13_input_scale_quant,
+                    )
+                    prepared_input = (fp4, sf, None)
+                    # The experts read only its row count and dtype.
+                    expert_input = hidden_states
+                else:
+                    expert_input = gemm_ag(
+                        comm, hidden_states, self.pre_expert_proj.weight
+                    )
             else:
                 expert_input = glue.sliced_prefill_projection(
                     hidden_states, self.pre_expert_proj.weight
@@ -1087,7 +1142,7 @@ class MuseSpark1xMoE(nn.Module):
                 expert_input = bf16_gemm_dispatch(
                     hidden_states, self.pre_expert_proj.weight, None
                 )
-        if prepare_early:
+        if prepare_early and prepared_input is None:
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
@@ -1116,6 +1171,9 @@ class MuseSpark1xMoE(nn.Module):
                 )
             topk_scores, topk_ids, packed_topk_ids = self._routing_op()(
                 None, router_logits, self.top_k, True, want_packed=True
+            )
+            routing_metadata = (
+                None if sp_active else self._routing_metadata(packed_topk_ids)
             )
         if use_side_stream:
             main_stream.wait_stream(side_stream)
@@ -1202,6 +1260,7 @@ class MuseSpark1xMoE(nn.Module):
             topk_ids,
             prepared_input=prepared_input,
             packed_topk_ids=packed_topk_ids,
+            routing_metadata=routing_metadata,
             ar_workspace=ar_workspace,
             pre_normed=early_norm,
         )
@@ -1214,6 +1273,7 @@ class MuseSpark1xMoE(nn.Module):
         *,
         prepared_input=None,
         packed_topk_ids: Optional[torch.Tensor] = None,
+        routing_metadata=None,
         ar_workspace=None,
         pre_normed: bool = False,
     ) -> torch.Tensor:
@@ -1226,6 +1286,7 @@ class MuseSpark1xMoE(nn.Module):
                 pre_expert_norm=None if pre_normed else self.pre_expert_norm,
                 prepared_input=prepared_input,
                 packed_topk_ids=packed_topk_ids,
+                routing_metadata=routing_metadata,
                 ar_workspace=ar_workspace,
             )
         else:

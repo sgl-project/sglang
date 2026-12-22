@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""SM90 FP8 Mega-MoE forward path and expert-weight prep."""
+"""SM90 MegaMoE with FP8 activations and FP8 or MXFP4 experts."""
 
 from __future__ import annotations
 
@@ -55,6 +55,7 @@ def run_sm90_mega_routed(
 ) -> torch.Tensor:
     import deep_gemm
 
+    mxfp4 = experts._mega_moe_sm90_mxfp4
     deep_gemm.mega_moe_pre_dispatch_sm90(
         hidden_states,
         topk_ids,
@@ -73,12 +74,13 @@ def run_sm90_mega_routed(
         dtype=torch.bfloat16,
         device=hidden_states.device,
     )
-    deep_gemm.fp8_mega_moe(
+    kernel = deep_gemm.fp8_mxfp4_mega_moe if mxfp4 else deep_gemm.fp8_mega_moe
+    kernel(
         y,
         experts.mega_l1_weights,
         experts.mega_l2_weights,
         buf,
-        recipe=(128, 128, 128),
+        recipe=(1, 1, 32) if mxfp4 else (128, 128, 128),
         activation="swiglu",
         activation_clamp=activation_clamp,
         fast_math=True,
@@ -148,4 +150,29 @@ def build_sm90_mega_moe_experts_weights(experts) -> None:
     )
 
     experts._mega_moe_sm90_fp8_weights = True
+    experts._mega_moe_weights_built = True
+
+
+def build_sm90_mxfp4_mega_moe_experts_weights(experts) -> None:
+    try:
+        from deep_gemm import transform_weights_for_fp8_mxfp4_mega_moe_sm90
+    except ImportError as exc:
+        raise RuntimeError(
+            "SM90 MXFP4 MegaMoE requires an sgl-deep-gemm build with "
+            "fp8_mxfp4_mega_moe (sgl-project/DeepGEMM#176)."
+        ) from exc
+
+    l1, l2 = transform_weights_for_fp8_mxfp4_mega_moe_sm90(
+        (experts.w13_weight.data, experts.w13_weight_scale_inv.data),
+        (experts.w2_weight.data, experts.w2_weight_scale_inv.data),
+        layout="tiled",
+    )
+    # EPLB must move each expert's secondary scale with its packed weights.
+    experts.w13_weight.data, experts.w13_weight_scale_inv.data, scale1 = l1
+    experts.w2_weight.data, experts.w2_weight_scale_inv.data, scale2 = l2
+    experts.mega_w13_weight_scale_2 = torch.nn.Parameter(scale1, requires_grad=False)
+    experts.mega_w2_weight_scale_2 = torch.nn.Parameter(scale2, requires_grad=False)
+    experts.mega_l1_weights = l1
+    experts.mega_l2_weights = l2
+    experts._mega_moe_sm90_mxfp4 = True
     experts._mega_moe_weights_built = True
