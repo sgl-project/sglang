@@ -12,7 +12,6 @@ import torch
 from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
     _NPULinearMethodBase,
 )
-from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 from sglang.srt.layers.moe.moe_runner import MoeRunner, MoeRunnerConfig
 from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.quantization.base_config import (
@@ -203,6 +202,35 @@ class ModelSlimConfig(QuantizationConfig):
         "vision_tower": {"attn.qkv_proj": "wqkv", "attn.proj": "wo"},
         "mm_projector": {"attn.qkv_proj": "wqkv", "attn.proj": "wo"},
     }
+    # LayerNorm keys that contain "norm.bias" without being RMSNorm biases.
+    _LAYERNORM_BIAS_SUFFIXES = (
+        ".indexer.k_norm.bias",
+        ".visual.merger.post_projection_norm.bias",
+    )
+
+    @classmethod
+    def _is_rmsnorm_bias_key(cls, name: Any, hf_config: Any) -> bool:
+        """Whether ``name`` is a genuine RMSNorm-with-bias quant target.
+
+        ``_patch_rmsnorm_with_bias`` must only run for real RMSNorm biases:
+        applying it to a LayerNorm silently drops the subtract-mean term. The
+        DSA indexer k_norm and the GLM vision merger post_projection_norm are
+        LayerNorms unless the hf config selects an RMSNorm k_norm
+        (``index_k_norm_type == "rms"``, e.g. GigaChat-4).
+        """
+        if not isinstance(name, str) or "norm.bias" not in name:
+            return False
+        if name.endswith(cls._LAYERNORM_BIAS_SUFFIXES):
+            if name.endswith(".indexer.k_norm.bias"):
+                # RMSNorm k_norm when the hf config says so; LayerNorm
+                # otherwise. Without hf_config, stay conservative and
+                # treat it as a LayerNorm (skip the patch).
+                return (
+                    hf_config is not None
+                    and getattr(hf_config, "index_k_norm_type", "layer") == "rms"
+                )
+            return False
+        return True
 
     def __init__(self, quant_config: Optional[Dict[str, Any]] = None):
         super().__init__()
@@ -253,18 +281,14 @@ class ModelSlimConfig(QuantizationConfig):
             packed_modules_mapping if packed_modules_mapping is not None else {}
         )
 
-        _fix_fake_add = is_ascend_950()
-        _NON_RMSNORM_BIAS_SUFFIXES = (
-            ".indexer.k_norm.bias",
-            ".visual.merger.post_projection_norm.bias",
-        )
-        has_rmsnorm_bias = any(
-            isinstance(name, str)
-            and "norm.bias" in name
-            and not (_fix_fake_add and name.endswith(_NON_RMSNORM_BIAS_SUFFIXES))
+        # LayerNorm submodules that merely match "norm.bias": patching them
+        # with the RMSNorm-with-bias forward would silently drop the
+        # subtract-mean term. Keyed off the hf config (index_k_norm_type)
+        # rather than key suffixes so RMSNorm k_norm biases stay covered.
+        if any(
+            self._is_rmsnorm_bias_key(name, hf_config)
             for name in self.quant_description.keys()
-        )
-        if has_rmsnorm_bias:
+        ):
             _patch_rmsnorm_with_bias()
         # Share DSpark path remapping while retaining config-specific suffixes,
         # checkpoint keys, and the precedence of explicitly configured aliases.
