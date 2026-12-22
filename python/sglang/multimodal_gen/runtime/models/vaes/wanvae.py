@@ -17,7 +17,7 @@
 # limitations under the License.
 
 import contextvars
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from functools import partial
 
@@ -536,18 +536,23 @@ def resample_forward(self, x):
     if self.mode == "upsample3d":
         if _feat_cache is not None:
             idx = _feat_idx
-            if _feat_cache[idx] is None:
+            initial = _feat_cache[idx] is None
+            if initial and not self.upsample_first_frame:
                 _feat_cache[idx] = "Rep"
-                _feat_idx += 1
             else:
                 x = _run_cached_causal_conv(self.time_conv, x, _feat_cache, idx)
-                _feat_idx += 1
                 x = _interleave_time_pairs(self, x, b, c, t, h, w)
+                if initial:
+                    x = x[:, :, 1:]
             feat_cache.set(_feat_cache)
-            feat_idx.set(_feat_idx)
-        elif not first_frame and hasattr(self, "time_conv"):
+            feat_idx.set(idx + 1)
+        elif (not first_frame or self.upsample_first_frame) and hasattr(
+            self, "time_conv"
+        ):
             x = self.time_conv(x)
             x = _interleave_time_pairs(self, x, b, c, t, h, w)
+            if first_frame:
+                x = x[:, :, 1:]
     t = x.shape[2]
     x = x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w)
     x = self.resample(x)
@@ -805,6 +810,9 @@ class WanResample(nn.Module):
             - 'downsample2d': 2D downsampling with zero-padding and convolution.
             - 'downsample3d': 3D downsampling with zero-padding, convolution, and causal 3D convolution.
     """
+
+    # Iris also convolves the initial frame and keeps the second temporal output.
+    upsample_first_frame = False
 
     def __init__(
         self,
@@ -1659,6 +1667,105 @@ def unpatchify(x, patch_size):
     return x
 
 
+# Official Wan2.1_VAE.pth key -> module key; module-layout keys pass through.
+def remap_official_wan_vae_state_key(key: str) -> str:
+    if key == "encoder.conv1.weight":
+        return "encoder.conv_in.weight"
+    if key == "encoder.conv1.bias":
+        return "encoder.conv_in.bias"
+    if key == "decoder.conv1.weight":
+        return "decoder.conv_in.weight"
+    if key == "decoder.conv1.bias":
+        return "decoder.conv_in.bias"
+    if key == "conv1.weight":
+        return "quant_conv.weight"
+    if key == "conv1.bias":
+        return "quant_conv.bias"
+    if key == "conv2.weight":
+        return "post_quant_conv.weight"
+    if key == "conv2.bias":
+        return "post_quant_conv.bias"
+
+    if key.startswith("encoder.downsamples."):
+        key = key.replace("encoder.downsamples.", "encoder.down_blocks.", 1)
+        key = key.replace(".residual.0.gamma", ".norm1.gamma")
+        key = key.replace(".residual.2.", ".conv1.")
+        key = key.replace(".residual.3.gamma", ".norm2.gamma")
+        key = key.replace(".residual.6.", ".conv2.")
+        key = key.replace(".shortcut.", ".conv_shortcut.")
+        return key
+
+    if key.startswith("encoder.middle.0."):
+        key = key.replace("encoder.middle.0.", "encoder.mid_block.resnets.0.", 1)
+        key = key.replace(".residual.0.gamma", ".norm1.gamma")
+        key = key.replace(".residual.2.", ".conv1.")
+        key = key.replace(".residual.3.gamma", ".norm2.gamma")
+        key = key.replace(".residual.6.", ".conv2.")
+        return key
+
+    if key.startswith("encoder.middle.1."):
+        return key.replace("encoder.middle.1.", "encoder.mid_block.attentions.0.", 1)
+
+    if key.startswith("encoder.middle.2."):
+        key = key.replace("encoder.middle.2.", "encoder.mid_block.resnets.1.", 1)
+        key = key.replace(".residual.0.gamma", ".norm1.gamma")
+        key = key.replace(".residual.2.", ".conv1.")
+        key = key.replace(".residual.3.gamma", ".norm2.gamma")
+        key = key.replace(".residual.6.", ".conv2.")
+        return key
+
+    if key.startswith("encoder.head.0.gamma"):
+        return key.replace("encoder.head.0.gamma", "encoder.norm_out.gamma", 1)
+    if key.startswith("encoder.head.2."):
+        return key.replace("encoder.head.2.", "encoder.conv_out.", 1)
+
+    if key.startswith("decoder.middle.0."):
+        key = key.replace("decoder.middle.0.", "decoder.mid_block.resnets.0.", 1)
+        key = key.replace(".residual.0.gamma", ".norm1.gamma")
+        key = key.replace(".residual.2.", ".conv1.")
+        key = key.replace(".residual.3.gamma", ".norm2.gamma")
+        key = key.replace(".residual.6.", ".conv2.")
+        return key
+
+    if key.startswith("decoder.middle.1."):
+        return key.replace("decoder.middle.1.", "decoder.mid_block.attentions.0.", 1)
+
+    if key.startswith("decoder.middle.2."):
+        key = key.replace("decoder.middle.2.", "decoder.mid_block.resnets.1.", 1)
+        key = key.replace(".residual.0.gamma", ".norm1.gamma")
+        key = key.replace(".residual.2.", ".conv1.")
+        key = key.replace(".residual.3.gamma", ".norm2.gamma")
+        key = key.replace(".residual.6.", ".conv2.")
+        return key
+
+    if key.startswith("decoder.upsamples."):
+        parts = key.split(".")
+        flat_idx = int(parts[2])
+        block_idx = flat_idx // 4
+        block_offset = flat_idx % 4
+        if block_idx == 3:
+            block_offset = flat_idx - 12
+        prefix = f"decoder.up_blocks.{block_idx}."
+        suffix = ".".join(parts[3:])
+        if block_idx < 3 and block_offset == 3:
+            return prefix + "upsamplers.0." + suffix
+        res_idx = block_offset
+        key = prefix + f"resnets.{res_idx}." + suffix
+        key = key.replace(".residual.0.gamma", ".norm1.gamma")
+        key = key.replace(".residual.2.", ".conv1.")
+        key = key.replace(".residual.3.gamma", ".norm2.gamma")
+        key = key.replace(".residual.6.", ".conv2.")
+        key = key.replace(".shortcut.", ".conv_shortcut.")
+        return key
+
+    if key.startswith("decoder.head.0.gamma"):
+        return key.replace("decoder.head.0.gamma", "decoder.norm_out.gamma", 1)
+    if key.startswith("decoder.head.2."):
+        return key.replace("decoder.head.2.", "decoder.conv_out.", 1)
+
+    return key
+
+
 class AutoencoderKLWan(ParallelTiledVAE):
     r"""
     A VAE model with KL loss for encoding videos into latents and decoding latent representations into videos.
@@ -1667,109 +1774,9 @@ class AutoencoderKLWan(ParallelTiledVAE):
 
     supports_decode_on_frames = True
 
-    # Official Wan2.1_VAE.pth key -> module key. No caller here; the Wan2.2-S2V
-    # overlay's _overlay/materialize.py uses it to convert the official VAE file.
-    @staticmethod
-    def _remap_official_state_key(key: str) -> str:
-        if key == "encoder.conv1.weight":
-            return "encoder.conv_in.weight"
-        if key == "encoder.conv1.bias":
-            return "encoder.conv_in.bias"
-        if key == "decoder.conv1.weight":
-            return "decoder.conv_in.weight"
-        if key == "decoder.conv1.bias":
-            return "decoder.conv_in.bias"
-        if key == "conv1.weight":
-            return "quant_conv.weight"
-        if key == "conv1.bias":
-            return "quant_conv.bias"
-        if key == "conv2.weight":
-            return "post_quant_conv.weight"
-        if key == "conv2.bias":
-            return "post_quant_conv.bias"
-
-        if key.startswith("encoder.downsamples."):
-            key = key.replace("encoder.downsamples.", "encoder.down_blocks.", 1)
-            key = key.replace(".residual.0.gamma", ".norm1.gamma")
-            key = key.replace(".residual.2.", ".conv1.")
-            key = key.replace(".residual.3.gamma", ".norm2.gamma")
-            key = key.replace(".residual.6.", ".conv2.")
-            key = key.replace(".shortcut.", ".conv_shortcut.")
-            return key
-
-        if key.startswith("encoder.middle.0."):
-            key = key.replace("encoder.middle.0.", "encoder.mid_block.resnets.0.", 1)
-            key = key.replace(".residual.0.gamma", ".norm1.gamma")
-            key = key.replace(".residual.2.", ".conv1.")
-            key = key.replace(".residual.3.gamma", ".norm2.gamma")
-            key = key.replace(".residual.6.", ".conv2.")
-            return key
-
-        if key.startswith("encoder.middle.1."):
-            return key.replace(
-                "encoder.middle.1.", "encoder.mid_block.attentions.0.", 1
-            )
-
-        if key.startswith("encoder.middle.2."):
-            key = key.replace("encoder.middle.2.", "encoder.mid_block.resnets.1.", 1)
-            key = key.replace(".residual.0.gamma", ".norm1.gamma")
-            key = key.replace(".residual.2.", ".conv1.")
-            key = key.replace(".residual.3.gamma", ".norm2.gamma")
-            key = key.replace(".residual.6.", ".conv2.")
-            return key
-
-        if key.startswith("encoder.head.0.gamma"):
-            return key.replace("encoder.head.0.gamma", "encoder.norm_out.gamma", 1)
-        if key.startswith("encoder.head.2."):
-            return key.replace("encoder.head.2.", "encoder.conv_out.", 1)
-
-        if key.startswith("decoder.middle.0."):
-            key = key.replace("decoder.middle.0.", "decoder.mid_block.resnets.0.", 1)
-            key = key.replace(".residual.0.gamma", ".norm1.gamma")
-            key = key.replace(".residual.2.", ".conv1.")
-            key = key.replace(".residual.3.gamma", ".norm2.gamma")
-            key = key.replace(".residual.6.", ".conv2.")
-            return key
-
-        if key.startswith("decoder.middle.1."):
-            return key.replace(
-                "decoder.middle.1.", "decoder.mid_block.attentions.0.", 1
-            )
-
-        if key.startswith("decoder.middle.2."):
-            key = key.replace("decoder.middle.2.", "decoder.mid_block.resnets.1.", 1)
-            key = key.replace(".residual.0.gamma", ".norm1.gamma")
-            key = key.replace(".residual.2.", ".conv1.")
-            key = key.replace(".residual.3.gamma", ".norm2.gamma")
-            key = key.replace(".residual.6.", ".conv2.")
-            return key
-
-        if key.startswith("decoder.upsamples."):
-            parts = key.split(".")
-            flat_idx = int(parts[2])
-            block_idx = flat_idx // 4
-            block_offset = flat_idx % 4
-            if block_idx == 3:
-                block_offset = flat_idx - 12
-            prefix = f"decoder.up_blocks.{block_idx}."
-            suffix = ".".join(parts[3:])
-            if block_idx < 3 and block_offset == 3:
-                return prefix + "upsamplers.0." + suffix
-            res_idx = block_offset
-            key = prefix + f"resnets.{res_idx}." + suffix
-            key = key.replace(".residual.0.gamma", ".norm1.gamma")
-            key = key.replace(".residual.2.", ".conv1.")
-            key = key.replace(".residual.3.gamma", ".norm2.gamma")
-            key = key.replace(".residual.6.", ".conv2.")
-            key = key.replace(".shortcut.", ".conv_shortcut.")
-            return key
-
-        if key.startswith("decoder.head.0.gamma"):
-            return key.replace("decoder.head.0.gamma", "decoder.norm_out.gamma", 1)
-        if key.startswith("decoder.head.2."):
-            return key.replace("decoder.head.2.", "decoder.conv_out.", 1)
-
-        return key
+    # No caller here; the Wan2.2-S2V overlay's _overlay/materialize.py uses it
+    # to convert the official VAE file.
+    _remap_official_state_key = staticmethod(remap_official_wan_vae_state_key)
 
     def __init__(
         self,
@@ -1881,6 +1888,18 @@ class AutoencoderKLWan(ParallelTiledVAE):
         if self.use_feature_cache:
             self.clear_cache()
 
+    @contextmanager
+    def _fresh_feature_cache(self) -> Iterator[None]:
+        """Run on empty causal caches and empty them again, also on error.
+
+        They hold the last frames of every causal conv, 8 GiB for a 720p decode.
+        """
+        self.clear_cache()
+        try:
+            yield
+        finally:
+            self.clear_cache()
+
     def causal_decode(self, z: torch.Tensor) -> torch.Tensor:
         """Decode latents while preserving decoder feature cache across chunks."""
         if not self.use_feature_cache:
@@ -1891,21 +1910,26 @@ class AutoencoderKLWan(ParallelTiledVAE):
             self.clear_cache()
 
         iter_ = z.shape[2]
-        x = self.post_quant_conv(z)
         outs = []
         spatial_context = (
             nullcontext()
             if self._should_use_spatial_parallel_decode(z)
             else disable_spatial_parallel_decode()
         )
-        with spatial_context:
-            with forward_context(
-                feat_cache_arg=self._feat_map, feat_idx_arg=self._conv_idx
-            ):
-                for i in range(iter_):
-                    feat_idx.set(0)
-                    first_chunk.set(is_first_chunk and i == 0)
-                    outs.append(self.decoder(x[:, :, i : i + 1, :, :]))
+        try:
+            x = self.post_quant_conv(z)
+            with spatial_context:
+                with forward_context(
+                    feat_cache_arg=self._feat_map, feat_idx_arg=self._conv_idx
+                ):
+                    for i in range(iter_):
+                        feat_idx.set(0)
+                        first_chunk.set(is_first_chunk and i == 0)
+                        outs.append(self.decoder(x[:, :, i : i + 1, :, :]))
+        except BaseException:
+            # a partial cache cannot continue the session; do not keep it
+            self.reset_causal_decode_state()
+            raise
         out = torch.cat(outs, 2)
 
         if self.config.patch_size is not None:
@@ -1928,23 +1952,22 @@ class AutoencoderKLWan(ParallelTiledVAE):
         algorithm, the same as for the full clip.
         """
         if self.use_feature_cache:
-            self.clear_cache()
-            if self.config.patch_size is not None:
-                x = patchify(x, patch_size=self.config.patch_size)
-            iter_ = 1 + (x.shape[2] - 1) // 4
-            out = self._encode_causal_groups(
-                x[:, :, :1] if i == 0 else x[:, :, 1 + 4 * (i - 1) : 1 + 4 * i]
-                for i in range(iter_)
-            )
-            if latent_frames is not None and latent_frames > out.shape[2]:
-                tail = out.new_zeros(
-                    (*out.shape[:2], latent_frames - out.shape[2], *out.shape[3:])
+            with self._fresh_feature_cache():
+                if self.config.patch_size is not None:
+                    x = patchify(x, patch_size=self.config.patch_size)
+                iter_ = 1 + (x.shape[2] - 1) // 4
+                out = self._encode_causal_groups(
+                    x[:, :, :1] if i == 0 else x[:, :, 1 + 4 * (i - 1) : 1 + 4 * i]
+                    for i in range(iter_)
                 )
-                if out.is_contiguous(memory_format=torch.channels_last_3d):
-                    tail = tail.contiguous(memory_format=torch.channels_last_3d)
-                out = torch.cat([out, tail], 2)
-            enc = self._posterior(out)
-            self.clear_cache()
+                if latent_frames is not None and latent_frames > out.shape[2]:
+                    tail = out.new_zeros(
+                        (*out.shape[:2], latent_frames - out.shape[2], *out.shape[3:])
+                    )
+                    if out.is_contiguous(memory_format=torch.channels_last_3d):
+                        tail = tail.contiguous(memory_format=torch.channels_last_3d)
+                    out = torch.cat([out, tail], 2)
+                enc = self._posterior(out)
         else:
             if latent_frames is not None:
                 raise ValueError(
@@ -1974,8 +1997,7 @@ class AutoencoderKLWan(ParallelTiledVAE):
                 "AutoencoderKLWan.encode_causal_groups needs the cached causal encode."
             )
         patch_size = self.config.patch_size
-        self.clear_cache()
-        try:
+        with self._fresh_feature_cache():
             out = self._encode_causal_groups(
                 group if patch_size is None else patchify(group, patch_size=patch_size)
                 for group in groups
@@ -1983,8 +2005,6 @@ class AutoencoderKLWan(ParallelTiledVAE):
             if out is None:
                 raise ValueError("AutoencoderKLWan.encode_causal_groups got no frames.")
             return self._posterior(out)
-        finally:
-            self.clear_cache()
 
     def _encode_causal_groups(
         self, groups: Iterable[torch.Tensor]
@@ -2005,23 +2025,22 @@ class AutoencoderKLWan(ParallelTiledVAE):
         return DiagonalGaussianDistribution(torch.cat([mu, logvar], dim=1))
 
     def encode_video(self, x: torch.Tensor) -> torch.Tensor:
-        self.clear_cache()
-        if self.config.patch_size is not None:
-            x = patchify(x, patch_size=self.config.patch_size)
-        with forward_context(
-            feat_cache_arg=self._enc_feat_map, feat_idx_arg=self._enc_conv_idx
-        ):
-            t = x.shape[2]
-            iter_ = 1 + (t - 1) // 4
-            for i in range(iter_):
-                feat_idx.set(0)
-                if i == 0:
-                    out = self.encoder(x[:, :, :1, :, :])
-                else:
-                    out_ = self.encoder(x[:, :, 1 + 4 * (i - 1) : 1 + 4 * i, :, :])
-                    out = torch.cat([out, out_], 2)
-        enc = self.quant_conv(out)
-        self.clear_cache()
+        with self._fresh_feature_cache():
+            if self.config.patch_size is not None:
+                x = patchify(x, patch_size=self.config.patch_size)
+            with forward_context(
+                feat_cache_arg=self._enc_feat_map, feat_idx_arg=self._enc_conv_idx
+            ):
+                t = x.shape[2]
+                iter_ = 1 + (t - 1) // 4
+                for i in range(iter_):
+                    feat_idx.set(0)
+                    if i == 0:
+                        out = self.encoder(x[:, :, :1, :, :])
+                    else:
+                        out_ = self.encoder(x[:, :, 1 + 4 * (i - 1) : 1 + 4 * i, :, :])
+                        out = torch.cat([out, out_], 2)
+            enc = self.quant_conv(out)
         return enc[:, : self.z_dim]
 
     def _encode(self, x: torch.Tensor, first_frame=False) -> torch.Tensor:
@@ -2053,39 +2072,38 @@ class AutoencoderKLWan(ParallelTiledVAE):
     def decode(self, z: torch.Tensor, on_frames=None) -> torch.Tensor:
         """``on_frames`` receives every returned frame once, in order, as soon as it is final."""
         if self.use_feature_cache:
-            self.clear_cache()
-            iter_ = z.shape[2]
-            x = self.post_quant_conv(z)
-            spatial_context = (
-                nullcontext()
-                if self._should_use_spatial_parallel_decode(z)
-                else disable_spatial_parallel_decode()
-            )
-            with spatial_context:
-                with forward_context(
-                    feat_cache_arg=self._feat_map, feat_idx_arg=self._conv_idx
-                ):
-                    out_chunks = []
-                    for i in range(iter_):
-                        feat_idx.set(0)
-                        first_chunk.set(i == 0)
-                        out_chunks.append(self.decoder(x[:, :, i : i + 1, :, :]))
-                        # with the causal cache these frames are final, and full
-                        # height even under spatial-parallel decode
-                        if on_frames is not None:
-                            on_frames(self._output_frames(out_chunks[-1]))
-                    out = (
-                        torch.cat(out_chunks, 2)
-                        if len(out_chunks) > 1
-                        else out_chunks[0]
-                    )
+            with self._fresh_feature_cache():
+                iter_ = z.shape[2]
+                x = self.post_quant_conv(z)
+                spatial_context = (
+                    nullcontext()
+                    if self._should_use_spatial_parallel_decode(z)
+                    else disable_spatial_parallel_decode()
+                )
+                with spatial_context:
+                    with forward_context(
+                        feat_cache_arg=self._feat_map, feat_idx_arg=self._conv_idx
+                    ):
+                        out_chunks = []
+                        for i in range(iter_):
+                            feat_idx.set(0)
+                            first_chunk.set(i == 0)
+                            out_chunks.append(self.decoder(x[:, :, i : i + 1, :, :]))
+                            # with the causal cache these frames are final, and full
+                            # height even under spatial-parallel decode
+                            if on_frames is not None:
+                                on_frames(self._output_frames(out_chunks[-1]))
+                        out = (
+                            torch.cat(out_chunks, 2)
+                            if len(out_chunks) > 1
+                            else out_chunks[0]
+                        )
 
-            if self.config.patch_size is not None:
-                out = unpatchify(out, patch_size=self.config.patch_size)
+                if self.config.patch_size is not None:
+                    out = unpatchify(out, patch_size=self.config.patch_size)
 
-            out = out.float()
-            out.clamp_(min=-1.0, max=1.0)
-            self.clear_cache()
+                out = out.float()
+                out.clamp_(min=-1.0, max=1.0)
         else:
             out = ParallelTiledVAE.decode(self, z)
             # tiled and whole-clip decodes only finish frames at the end
