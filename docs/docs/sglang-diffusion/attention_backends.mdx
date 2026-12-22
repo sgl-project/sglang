@@ -1354,6 +1354,7 @@ libraries, and operator failures raise errors rather than falling back to native
 | Parameter | Type | Description | Default |
 | --- | --- | --- | --- |
 | `precision` | `str` | `bf16` selects native floating-point FA; `fp8`, `mxfp8`, or `mxfp4` selects MindIE-SD. | Unset (existing native selection) |
+| `comm_dtype` | `str` | Use `mxfp8` with `precision=mxfp8` to request direct Q/K/V reuse for dense Ulysses. | `none` |
 | `fp8_fa_mode` | `str` | FP8 only; `HIGH_PRECISION` or `C8V16_TILING512` (head dimension 128). | `HIGH_PRECISION` |
 | `head_chunk_size` | `int` | MHA heads per SD call. Use `0` to disable chunking, or another positive integer. | `4` |
 | `qk_rotation` | `bool` | Apply online Q/K rotation before quantization. Not used by the native BF16 path. | `true`, or `false` when the checkpoint already includes offline Q/K rotation |
@@ -1403,6 +1404,31 @@ default to no online rotation; explicitly enabling both is rejected.
   K/V positions participate in softmax. SGLang preserves this SDK behavior;
   validate numerical quality with the sequence lengths used by your workload.
 </Warning>
+
+#### Opt into MXFP8 Q/K/V exchange
+
+For dense Ulysses self-attention on Ascend 950, use a MindIE-SD build that
+exposes `usp_attention`, `supports_mxfp8_usp_reuse`, and
+`MXFP8_USP_REUSE_ALGORITHM="B"` in `mindiesd.layers.usp`. Check those APIs on
+every rank. The `quant_attention` import check alone only verifies compute support.
+
+Add these options to a generation command with Ulysses degree greater than one
+and ring degree one.
+
+```bash
+--attention-backend fa \
+--attention-backend-config '{"precision":"mxfp8","comm_dtype":"mxfp8"}'
+```
+
+The SDK exchanges packed Q/K/V and scales, reuses them for attention, and returns
+the local output shard at the input dtype. V groups split across ranks require
+an extra maximum reduction. Check for `exchange=reuse algorithm=B` in the log
+and measure latency on your topology.
+
+Omit `comm_dtype` or set it to `none` to keep SGLang's original exchange.
+If any rank lacks direct reuse support, SGLang keeps that exchange and uses
+MindIE-SD for MXFP8 computation. The compute API is still required. Errors after
+the SDK starts the exchange propagate without retry.
 
 #### Validate the installation
 
