@@ -191,6 +191,8 @@ at::Tensor conv1d_cpu(
   CHECK_CONTIGUOUS(input);
   CHECK_CPU(input);
   CHECK_DIM(3, input);
+  TORCH_CHECK(stride > 0, "conv1d_cpu: stride must be positive, got ", stride);
+  TORCH_CHECK(padding >= 0, "conv1d_cpu: padding must be non-negative, got ", padding);
 
   const int64_t N = input.size(0);
   const int64_t IC = input.size(1);
