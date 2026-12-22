@@ -113,6 +113,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
             ("EAGLE", "cpu", True, 1, 0.1, False),
             ("EAGLE", "cuda", False, 1, 0.1, False),
             ("EAGLE3", "cuda", True, 2, 0.1, False),
+            ("NEXTN", "cuda", True, 2, 0.1, False),
             ("FROZEN_KV_MTP", "cuda", True, 1, 0.1, False),
             ("NGRAM", "cuda", True, 1, 0.1, False),
             ("NGRAM", "cuda", True, 1, 0.0, True),
@@ -143,9 +144,17 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                 if allowed:
                     self.assertEqual(req.sampling_params.min_p, min_p)
                     req.set_finish_with_abort.assert_not_called()
+                elif name in ("EAGLE", "EAGLE3", "NEXTN"):
+                    resolved = "EAGLE" if name == "NEXTN" else name
+                    req.set_finish_with_abort.assert_called_once_with(
+                        f"min_p with {resolved} speculative decoding requires CUDA "
+                        "and --speculative-eagle-topk 1. Otherwise, disable min_p."
+                    )
                 else:
-                    req.set_finish_with_abort.assert_called_once()
-                    self.assertIn("min_p", req.set_finish_with_abort.call_args.args[0])
+                    req.set_finish_with_abort.assert_called_once_with(
+                        f"min_p is not supported with {name} speculative decoding; "
+                        "disable min_p or speculative decoding."
+                    )
 
     def test_eagle_min_p_does_not_enable_sampling_masks(self):
         enter_scope(self, published_topology())

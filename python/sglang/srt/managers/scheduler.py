@@ -2302,6 +2302,26 @@ class Scheduler(
             f"SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE also helps."
         )
 
+    def _spec_min_p_error(self) -> Optional[str]:
+        # CUDA EAGLE chains filter every target row, including the bonus
+        # token, in _tree_accept. NEXTN resolves to EAGLE.
+        algo = self.spec_algorithm
+        if algo in (SpeculativeAlgorithm.EAGLE, SpeculativeAlgorithm.EAGLE3):
+            if (
+                self.device == "cuda"
+                and is_cuda()
+                and get_spec().speculative_eagle_topk == 1
+            ):
+                return None
+            return (
+                f"min_p with {algo.name} speculative decoding requires CUDA "
+                "and --speculative-eagle-topk 1. Otherwise, disable min_p."
+            )
+        return (
+            f"min_p is not supported with {algo.name} speculative decoding; "
+            "disable min_p or speculative decoding."
+        )
+
     def _validate_bidir_prompt_cut(self, req: Req) -> Optional[str]:
         if req.bidir_prefix_len < 0:
             return None
@@ -4270,21 +4290,8 @@ class Scheduler(
             isinstance(self.spec_algorithm, SpeculativeAlgorithm)
             and self.spec_algorithm.is_some()
             and req.sampling_params.min_p > 0
-            # CUDA EAGLE chains filter every target row, including the bonus
-            # token, in _tree_accept. NEXTN resolves to EAGLE.
-            and not (
-                self.spec_algorithm
-                in (SpeculativeAlgorithm.EAGLE, SpeculativeAlgorithm.EAGLE3)
-                and self.device == "cuda"
-                and is_cuda()
-                and get_spec().speculative_eagle_topk == 1
-            )
+            and (error_msg := self._spec_min_p_error()) is not None
         ):
-            error_msg = (
-                f"min_p is not supported with {self.spec_algorithm.name} "
-                "speculative decoding; "
-                "disable min_p or speculative decoding."
-            )
             if req.eviction_request is not None:
                 self._reject_bad_request(req, error_msg)
                 return
