@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.models import qwen3_5
 from sglang.srt.models.qwen3_5 import Qwen3_5GatedDeltaNet as GDN
@@ -55,9 +56,28 @@ class TestGDNFP8Prefill(unittest.TestCase):
         )
         fp8 = Fp8Config(is_checkpoint_fp8_serialized=True)
         check = GDN._is_flash_fp8_checkpoint
-        self.assertTrue(check(config, fp8))
+        prefix = "model.layers.1.linear_attn.in_proj_qkvz"
+        self.assertFalse(check(SimpleNamespace(), None, prefix))
+        self.assertTrue(check(config, fp8, prefix))
+        for ignored, expected in (
+            ("in_proj_qkvz", False),
+            ("other, model.layers.1.linear_attn ", False),
+            ("model.layers.11.linear_attn", True),
+            ("in_proj_ba", True),
+            ("", True),
+        ):
+            with (
+                self.subTest(ignored=ignored),
+                patch.object(
+                    envs.SGLANG_FP8_IGNORED_LAYERS, "get", return_value=ignored
+                ),
+            ):
+                cfg = Fp8Config(
+                    is_checkpoint_fp8_serialized=True, ignored_layers=[prefix]
+                )
+                self.assertEqual(check(config, cfg, prefix), expected)
         for other in (None, object(), Fp8Config(is_checkpoint_fp8_serialized=False)):
-            self.assertFalse(check(config, other))
+            self.assertFalse(check(config, other, prefix))
         for key, value in vars(config).items():
             other = SimpleNamespace(
                 **{
@@ -65,7 +85,7 @@ class TestGDNFP8Prefill(unittest.TestCase):
                     key: "other" if isinstance(value, str) else value + 1,
                 }
             )
-            self.assertFalse(check(other, fp8))
+            self.assertFalse(check(other, fp8, prefix))
 
     def test_finalize_selects_supported_weights(self):
         # Meta tensors exercise weight preparation without allocating a CUDA model.
@@ -78,12 +98,18 @@ class TestGDNFP8Prefill(unittest.TestCase):
                 quant_method=qwen3_5.UnquantizedLinearMethod(),
             )
 
-        for enabled, sm, width, lora, expected in (
-            (False, (9, 0), 8192, False, False),
-            (True, (9, 0), 8192, False, True),
-            (True, (8, 0), 8192, False, False),
-            (True, (9, 0), 8191, False, False),
-            (True, (9, 0), 8192, True, False),
+        for enabled, sm, width, lora, expected, mode in (
+            (False, (9, 0), 8192, False, False, "default"),
+            (True, (9, 0), 8192, False, True, "default"),
+            (True, (8, 0), 8192, False, False, "default"),
+            (True, (9, 0), 8191, False, False, "default"),
+            (True, (9, 0), 8192, True, False, "default"),
+            (True, (9, 0), 8192, False, False, "pp"),
+            (True, (9, 0), 8192, False, False, "decode"),
+            (True, (9, 0), 8192, False, False, "mixed"),
+            (True, (9, 0), 8192, False, False, "deterministic"),
+            (True, (9, 0), 8192, False, False, "invariant"),
+            (True, (9, 0), 8192, False, True, "prefill"),
         ):
             layer = SimpleNamespace(
                 in_proj_qkvz=projection(width),
@@ -95,7 +121,16 @@ class TestGDNFP8Prefill(unittest.TestCase):
                 _quantize_prefill_qkvz=GDN._quantize_prefill_qkvz,
             )
             with (
-                self.subTest(enabled=enabled, sm=sm, width=width, lora=lora),
+                self.subTest(enabled=enabled, sm=sm, width=width, lora=lora, mode=mode),
+                patch.object(qwen3_5, "get_parallel") as parallel,
+                patch.object(qwen3_5, "get_disagg") as disagg,
+                patch.object(qwen3_5, "get_schedule") as schedule,
+                patch.object(qwen3_5, "get_exec") as execution,
+                patch.object(
+                    qwen3_5,
+                    "is_batch_invariant_mode_enabled",
+                    return_value=mode == "invariant",
+                ),
                 patch.object(qwen3_5, "_is_cuda", True),
                 patch.object(qwen3_5, "_use_aiter", False),
                 patch.object(
@@ -105,7 +140,17 @@ class TestGDNFP8Prefill(unittest.TestCase):
                 ),
                 patch.object(torch.cuda, "get_device_capability", return_value=sm),
             ):
+                parallel.return_value.pp_size = 2 if mode == "pp" else 1
+                disagg.return_value.disaggregation_mode = (
+                    mode if mode in ("decode", "prefill") else "null"
+                )
+                schedule.return_value.enable_mixed_chunk = mode == "mixed"
+                execution.return_value.deterministic.enable_deterministic_inference = (
+                    mode == "deterministic"
+                )
                 GDN.finalize_fused_in_proj(layer)
+                if not lora:
+                    self.assertIsNotNone(layer._fused_in_proj_weight)
                 self.assertEqual(layer._fp8_prefill_qkvz is not None, expected)
                 self.assertEqual(
                     layer._derived_weight_cache_error is not None, expected

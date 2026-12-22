@@ -30,6 +30,7 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
     qwen3_5_gdn_prefill_projection_views,
 )
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 # Configs
 from sglang.srt.configs.model_config import (
@@ -137,10 +138,13 @@ from sglang.srt.models.qwen2_moe import (
 # Models
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
     get_forward,
     get_lora,
     get_model,
     get_parallel,
+    get_schedule,
     get_stream,
     linear_attn_parallel_group,
 )
@@ -431,7 +435,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self._derived_weight_cache_error = None
         self._fp8_prefill_qkvz = None
         self._fp8_prefill_checkpoint = self._is_flash_fp8_checkpoint(
-            config, quant_config
+            config, quant_config, add_prefix("in_proj_qkvz", prefix)
         )
         self._fused_input_proj_cpu_enabled = LazyValue(
             lambda: (
@@ -781,6 +785,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if (
             _is_cuda
             and self._fp8_prefill_checkpoint
+            # All PP stages must agree on whether online updates are allowed.
+            and get_parallel().pp_size == 1
+            and get_disagg().disaggregation_mode != "decode"
+            # Mixed chunks can replay as EXTEND with live decode rows.
+            and not get_schedule().enable_mixed_chunk
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not is_batch_invariant_mode_enabled()
             and torch.cuda.get_device_capability(fused.device) == (9, 0)
             and all(dim % 16 == 0 for dim in qkvz.weight.shape)
         ):
@@ -792,13 +803,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
     @staticmethod
     def _is_flash_fp8_checkpoint(
-        config, quant_config: Optional[QuantizationConfig]
+        config, quant_config: Optional[QuantizationConfig], prefix: str
     ) -> bool:
         # Qwen4Exp is shared by multiple models. Restrict online quantization
         # to the Flash architecture and an already serialized FP8 checkpoint.
-        if config.model_type != "qwen4_exp_text" or quant_config is None:
+        if quant_config is None or config.model_type != "qwen4_exp_text":
             return False
         from sglang.srt.layers.quantization.fp8 import Fp8Config
+        from sglang.srt.layers.quantization.utils import is_layer_skipped
 
         return (
             isinstance(quant_config, Fp8Config)
@@ -808,6 +820,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and config.num_experts == 512
             and config.linear_num_key_heads == 16
             and config.linear_num_value_heads == 48
+            and not is_layer_skipped(
+                prefix,
+                quant_config.user_ignored_layers,
+                fused_mapping=quant_config.packed_modules_mapping,
+            )
         )
 
     @staticmethod
