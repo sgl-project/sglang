@@ -1768,6 +1768,13 @@ class ModelRunner:
                 shared_experts=shared_experts,
                 quantization=self.model_config.quantization,
             )
+        from sglang.srt.layers.attention.dsa.dsa_metadata_manager import (
+            prewarm_dsa_metadata_copy,
+        )
+        from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+
+        DSATopKBackend.prewarm(self)
+        prewarm_dsa_metadata_copy(self)
         try:
             with self._load_format_scope(draft_load_format), self.model_context():
                 loaded = load_model_with_memory_saver(
