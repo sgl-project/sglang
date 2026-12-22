@@ -6,7 +6,7 @@ import re
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Iterable, Optional, Set, Tuple, Union
+from typing import Any, Callable, Iterable, Optional, Set, Tuple, Union
 
 import msgspec
 import sympy
@@ -2647,6 +2647,32 @@ def _expert_mapping_matcher(expert_params_mapping):
     return match
 
 
+def build_joint_schema_pooler(
+    model_path: str,
+    revision: Optional[str],
+    output_embedding: Callable[[], torch.Tensor],
+) -> Optional[JointSchemaPooler]:
+    """The joint schema pooler of a Clef checkpoint, or None for a plain Qwen4 one.
+
+    ``output_embedding`` returns the LM head weight at call time, so the head's
+    lexical prior sees the weights load_weights loads after construction.
+    """
+    joint_head_config = load_joint_head_config(model_path, revision)
+    if joint_head_config is None:
+        return None
+    return JointSchemaPooler(JointSchemaHead(**joint_head_config), output_embedding)
+
+
+def load_joint_head_weights(
+    head: JointSchemaHead, model_path: str, revision: Optional[str]
+) -> None:
+    """Load joint_head.safetensors strictly into ``head``."""
+    state_dict = load_file(
+        cached_file(model_path, "joint_head.safetensors", revision=revision)
+    )
+    head.load_state_dict(state_dict, strict=True)
+
+
 class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
@@ -2702,11 +2728,11 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         # load as Qwen4-Exp, so the architecture name cannot tell Clef-2 apart from
         # a plain Qwen4 checkpoint; the head files are the marker.
         model = get_model()
-        joint_head_config = load_joint_head_config(model.model_path, model.revision)
-        if joint_head_config is not None:
-            self.pooler = JointSchemaPooler(
-                JointSchemaHead(**joint_head_config), lambda: self.lm_head.weight
-            )
+        joint_schema_pooler = build_joint_schema_pooler(
+            model.model_path, model.revision, lambda: self.lm_head.weight
+        )
+        if joint_schema_pooler is not None:
+            self.pooler = joint_schema_pooler
 
     def get_embed_and_head(self):
         embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank else None
@@ -2716,12 +2742,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     def _load_joint_head(self) -> None:
         """Load joint_head.safetensors, which the checkpoint index leaves out."""
         model = get_model()
-        state_dict = load_file(
-            cached_file(
-                model.model_path, "joint_head.safetensors", revision=model.revision
-            )
-        )
-        self.pooler.head.load_state_dict(state_dict, strict=True)
+        load_joint_head_weights(self.pooler.head, model.model_path, model.revision)
 
     @torch.no_grad()
     def forward(
