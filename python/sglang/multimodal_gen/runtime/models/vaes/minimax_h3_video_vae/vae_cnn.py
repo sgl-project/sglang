@@ -25,6 +25,7 @@ def norm_silu_conv(x, norm, conv, cond=None):
         and isinstance(norm, TemporalIsolatedGroupNorm)
         and x.is_cuda
         and torch.version.hip is None
+        and not (hasattr(torch.version, "musa") and torch.version.musa is not None)
         and not torch.is_grad_enabled()
         and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
         and min(x.shape[-2:]) > 1
