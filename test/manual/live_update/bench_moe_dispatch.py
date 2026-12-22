@@ -3,6 +3,7 @@
 Compare a verified, explicitly recorded stage against full operator recapture
 and a fresh interpreter. This is not a measurement of automatic source support;
 use check_moe_dispatch_service.py for the server decision on these same edits.
+Add --automatic to discover calls and generate canaries from captured metadata.
 """
 
 import hashlib
@@ -29,6 +30,11 @@ os.environ["SGLANG_LIVE_UPDATE_CUDA_GRAPH"] = "1"
 
 from sglang.kernels.ops.moe import fused_moe_triton_kernels as moe  # noqa: E402
 from sglang.srt.live_update.cuda_graph import driver  # noqa: E402
+from sglang.srt.live_update.cuda_graph.operator_update import (  # noqa: E402
+    DispatchUpdate,
+    serving_edit,
+)
+from sglang.srt.live_update.cuda_graph.operators import Operator  # noqa: E402
 from sglang.srt.live_update.cuda_graph.probe import verify_stage_swap  # noqa: E402
 from sglang.srt.live_update.cuda_graph.registry import get_registry  # noqa: E402
 from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
@@ -99,18 +105,22 @@ def warm(fn, inputs):
     torch.cuda.synchronize()
 
 
-def capture(fn, inputs, *, record=False):
+def capture(fn, inputs, *, record=False, operators=()):
     registry = get_registry()
     graphs = []
     for args in inputs:
-        g = torch.cuda.CUDAGraph(keep_graph=not record)
-        with registry.scope("decode") if record else registry.suspended():
+        g = torch.cuda.CUDAGraph(keep_graph=not (record or operators))
+        with (
+            registry.scope("decode", operators=operators)
+            if record or operators
+            else registry.suspended()
+        ):
             with torch.cuda.graph(g):
                 if record:
                     registry.record_op(OP, fn, *args)
                 else:
                     fn(*args)
-        if not record:
+        if not (record or operators):
             g.instantiate()
         graphs.append(g)
     return graphs
@@ -191,23 +201,38 @@ def fresh(path):
     )
 
 
-def exercise(path, base):
+def exercise(path, base, automatic):
     case = path.stem
     inputs = buffers()
     old = base.moe_sum_reduce_triton
     warm(old, inputs)
-    live = capture(old, inputs, record=True)
+    op = Operator(OP, old, output=1)
+    live = capture(
+        old, inputs, record=not automatic, operators=(op,) if automatic else ()
+    )
     before = launches(live, recorded=True)
     original = "preloaded" if case in CONTROLS else "baseline"
     check_dispatch(original, before, choices(base, original))
     baseline = replay(live, inputs)
-    module = load(path)
-    new = module.moe_sum_reduce_triton
-    scratch = buffers()
-    _, warm_ms = timed(lambda: warm(new, scratch))
+    if automatic:
+        source, target = Path(base.__file__).read_text(), path.read_text()
+        update, verify_ms = timed(
+            lambda: DispatchUpdate.prepare(
+                base, source, target, get_registry().entries(), kernel_paths=(MOE_PATH,)
+            )
+        )
+        warm_ms = None  # included in verification
+        swap, new = update.prepared.swap, update.prepared.launch
+        module = type(base)("staged")
+        vars(module).update(update.target.kernels)
+    else:
+        module = load(path)
+        new = module.moe_sum_reduce_triton
+        scratch = buffers()
+        _, warm_ms = timed(lambda: warm(new, scratch))
+        samples = [(args, {}) for args in scratch]
+        swap, verify_ms = timed(lambda: verify_stage_swap(SWAP, old, new, samples))
     tuned = choices(module, case)
-    samples = [(args, {}) for args in scratch]
-    swap, verify_ms = timed(lambda: verify_stage_swap(SWAP, old, new, samples))
     assert swap.canary_verified and not swap.mismatches, swap.mismatches
     assert len(swap.stage_launches) == len(SHAPES)
     step = GraphStep()
@@ -225,6 +250,10 @@ def exercise(path, base):
 
     receipt, apply_ms = timed(apply)
     try:
+        if automatic:
+            update.commit(base)
+            assert old.__code__ is update.target.code
+            warm(old, inputs)
         after = launches(live, recorded=True)
         check_dispatch(case, after, tuned)
         assert receipt.graphs == receipt.nodes == len(SHAPES)
@@ -232,6 +261,9 @@ def exercise(path, base):
         assert changed > 0
         patched = replay(live, inputs)
     finally:
+        if automatic:
+            update.previous.install(base, serving_edit(MOE_PATH, target, source))
+            assert old.__code__ is update.previous.code
         _, undo_ms = timed(step.undo)
     assert launches(live, recorded=True) == before
     assert replay(live, inputs) == baseline
@@ -274,14 +306,15 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         base = moe
         cases = CASES
-        if sys.argv[1:] == ["--controls"]:
+        flags = set(sys.argv[1:])
+        if flags - {"--controls", "--automatic"}:
+            raise SystemExit("expected [--controls] [--automatic]")
+        if "--controls" in flags:
             cases = CONTROLS
             source = control_baseline(source)
             seed = Path(tmp) / "preloaded.py"
             seed.write_text(source)
             base = load(seed)
-        elif sys.argv[1:]:
-            raise SystemExit("expected no arguments or --controls")
         for case in cases:
             path = Path(tmp) / (case + ".py")
             path.write_text(candidate_source(source, case))
@@ -291,7 +324,7 @@ def main():
                 env=dict(os.environ, TRITON_CACHE_DIR=str(path.with_suffix(".cache"))),
                 check=True,
             )
-            exercise(path, base)
+            exercise(path, base, "--automatic" in flags)
 
 
 if __name__ == "__main__":

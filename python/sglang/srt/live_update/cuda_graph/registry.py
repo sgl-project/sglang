@@ -123,6 +123,9 @@ class GraphEntry:
     triton: TritonCapture = field(default_factory=TritonCapture, repr=False)
     # None means no observer was present. Counts include rejected calls.
     forward_returns: Optional[dict[str, int]] = None
+    # A missing tool ID or an older graph generation must not silently
+    # contribute zero sites to an automatic operator transaction.
+    observed_operators: dict = field(default_factory=dict, repr=False)
 
     def exec(self) -> int:
         """The executable a replay of this graph launches."""
@@ -171,6 +174,8 @@ class GraphRegistry:
         self._gate_starts = {}
         self._observing_returns = False
         self._record_depth = 0
+        self._observed_operators = {}
+        self._open_operators = {}
 
     def arm(self) -> None:
         """Start copying templates; graphs captured before this have no copy and cannot be patched."""
@@ -184,7 +189,7 @@ class GraphRegistry:
         return self._hook is not None
 
     @contextlib.contextmanager
-    def scope(self, tag: str):
+    def scope(self, tag: str, *, operators=()):
         from sglang.srt.live_update.cuda_graph.forward import (
             STAGE_PREPARE,
             ForwardSites,
@@ -192,14 +197,20 @@ class GraphRegistry:
         )
         from sglang.srt.live_update.cuda_graph.forward_region import region_calls
         from sglang.srt.live_update.cuda_graph.observer import observe_returns
+        from sglang.srt.live_update.cuda_graph.operators import observe_operators
 
         self.arm()
         outer = not self._tags
+        if not outer and operators:
+            raise ValueError("register operators on the outer capture scope")
         self._tags.append(tag)
         try:
             with contextlib.ExitStack() as stack:
                 if outer:
                     stack.enter_context(observe_launches(self._record_triton))
+                    self._observed_operators = stack.enter_context(
+                        observe_operators(self, tuple(operators))
+                    )
                     sites = ForwardSites(self._record_boundary)
                     self._observing_returns = stack.enter_context(
                         observe_returns(
@@ -220,12 +231,31 @@ class GraphRegistry:
         finally:
             self._tags.pop()
             if outer:
+                self._observed_operators = {}
+                self._open_operators.clear()
                 self._observing_returns = False
                 self._pending_returns.clear()
                 self._unary_starts.clear()
                 self._gate_inputs.clear()
                 self._gate_starts.clear()
                 self._pending_triton.clear()
+
+    def observing_operators(self):
+        return (
+            not self._suspended
+            and not _GLOBAL_SUSPENDED
+            and torch.cuda.is_current_stream_capturing()
+        )
+
+    def begin_operator(self, raw, key):
+        self._open_operators.setdefault(int(raw), collections.Counter())[key] += 1
+
+    def reject_operator(self, raw, key, reason):
+        self._pending_errors.setdefault(int(raw), {})[key] = reason
+
+    def add_operator(self, raw, site):
+        self._pending_sites.setdefault(int(raw), []).append(site)
+        self._open_operators[int(raw)][site.op] -= 1
 
     def _begin_unary(self, key, method, count, fn, arg):
         """Observe the original call without wrapping it or retaining its input."""
@@ -577,6 +607,9 @@ class GraphRegistry:
         returns = self._pending_returns.pop(int(raw), {})
         pending = self._pending_sites.pop(int(raw), ())
         errors = self._pending_errors.pop(int(raw), {})
+        for key, count in self._open_operators.pop(int(raw), {}).items():
+            if count:
+                errors.setdefault(key, "incomplete operator observation")
         # Even a rejected site is still part of the original torch graph. Its
         # replay (including after undo) must never read recycled pinned storage.
         tables = self._pending_tables.pop(int(raw), ())
@@ -599,6 +632,7 @@ class GraphRegistry:
                     record_errors=errors,
                     triton=triton or TritonCapture(),
                     forward_returns=dict(returns) if self._observing_returns else None,
+                    observed_operators=self._observed_operators,
                 )
             )
         except Exception:
