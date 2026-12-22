@@ -87,8 +87,7 @@ def rocm_dspark_gqa_ring_unsupported_reason(
     if enable_unified_memory:
         return "--enable-unified-memory places the draft KV in the target's pool"
 
-    # Only the static verify path writes draft KV through the ring;
-    # the ragged (compact, cap-accept) injector writes by pool ids.
+    # Only static verify is validated on the ROCm ring.
     if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
         return "the DSpark draft KV ring needs SGLANG_RAGGED_VERIFY_MODE=static"
     if disaggregation_mode != "null":

@@ -27,7 +27,10 @@ from sglang.srt.speculative.base_spec_worker import (
     BaseSpecWorker,
     HiCacheDraftPlan,
 )
-from sglang.srt.speculative.dspark_components import dspark_worker_v2
+from sglang.srt.speculative.dspark_components import (
+    dspark_kv_inject,
+    dspark_worker_v2,
+)
 from sglang.srt.speculative.dspark_components.dspark_draft_ring_hip import (
     rocm_dspark_gqa_ring_unsupported_reason,
 )
@@ -101,7 +104,7 @@ def _make_triton_backend(*, window):
 
 
 class _RecordingRing:
-    """Ring rows are 1000 + position for prefill and 2000 + position for verify."""
+    """Ring rows are 1000 + position for prefill."""
 
     def __init__(self):
         self.calls = []
@@ -110,9 +113,8 @@ class _RecordingRing:
         self.calls.append(("extend", req_pool_indices, extend_lens, seq_ends))
         return 1000 + positions.to(torch.int64)
 
-    def block_locs(self, req_pool_indices, positions, block_size):
-        self.calls.append(("block", req_pool_indices, block_size))
-        return 2000 + positions.to(torch.int64)
+    def record_floors(self, reqs, prefix_lens, req_generation):
+        self.calls.append(("floors", prefix_lens))
 
 
 class _PoolPlan:
@@ -134,6 +136,7 @@ def _ring_injector(*, block):
             device="cpu",
             prefill_attention_backend_str="torch_native",
             runner_ids=SimpleNamespace(own_plan=lambda batch: plan),
+            req_to_token_pool=SimpleNamespace(req_generation=None),
         ),
         device="cpu",
         verify_num_draft_tokens=block,
@@ -160,6 +163,7 @@ def _launch(
     draft_backend="triton",
     attention_backend=None,
     is_rocm=True,
+    target_architecture="KimiK3ForConditionalGeneration",
 ):
     with tempfile.TemporaryDirectory() as draft_path:
         extra = {}
@@ -183,6 +187,13 @@ def _launch(
             envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING.override(dflash),
             envs.SGLANG_RAGGED_VERIFY_MODE.override("static"),
             patch.object(speculative_hook, "_load_draft_hf_config", lambda cfg: draft),
+            patch.object(
+                speculative_hook,
+                "model_config_of",
+                lambda args: SimpleNamespace(
+                    hf_config=PretrainedConfig(architectures=[target_architecture])
+                ),
+            ),
         ):
             speculative_hook._handle_dspark(args)
     return resolution_result(args, "speculative_dflash_draft_kv_ring")
@@ -390,6 +401,7 @@ class TestDSparkDraftKVRingHipUnit(CustomTestCase):
         slots = torch.tensor([1, 2], dtype=torch.int64)
         placement = injector.place_prefill(
             SimpleNamespace(
+                reqs=[],
                 extend_lens=[3, 2],
                 prefix_lens=[0, 4],
                 out_cache_loc=torch.zeros(5, dtype=torch.int64),
@@ -397,7 +409,9 @@ class TestDSparkDraftKVRingHipUnit(CustomTestCase):
             )
         )
         self.assertEqual(placement.cache_loc.tolist(), [1000, 1001, 1002, 1004, 1005])
-        kind, _, extend_lens, seq_ends = injector.draft_kv_ring.calls[0]
+        # Floors first: the window reader starts each request at its floor.
+        self.assertEqual(injector.draft_kv_ring.calls[0], ("floors", [0, 4]))
+        kind, _, extend_lens, seq_ends = injector.draft_kv_ring.calls[1]
         self.assertEqual(kind, "extend")
         self.assertEqual(extend_lens.tolist(), [3, 2])
         self.assertEqual(seq_ends.tolist(), [3, 6])
@@ -425,14 +439,13 @@ class TestDSparkDraftKVRingHipUnit(CustomTestCase):
                 positions_2d=positions_2d,
                 verify_cache_loc_2d=torch.empty(2, block),
                 iteration_ids=plan,
+                draft_ring_locs=2000 + positions_2d.reshape(-1),
             ),
             logits_output=SimpleNamespace(hidden_states=torch.zeros(2 * block, 8)),
             commit_lens=commit_lens,
             bs=2,
             run_compact=False,
         )
-        self.assertEqual(injector.draft_kv_ring.calls[-1][0], "block")
-        self.assertEqual(injector.draft_kv_ring.calls[-1][2], block)
         (write,) = writes
         self.assertTrue(
             torch.equal(write["cache_loc"], 2000 + positions_2d.reshape(-1))
@@ -442,11 +455,35 @@ class TestDSparkDraftKVRingHipUnit(CustomTestCase):
         # iteration_ids=None leaves no pool-addressed SWA write beside the ring rows.
         self.assertIsNone(write["swa_loc"])
 
-    def test_alloc_memory_pool_hands_the_ring_to_injector_and_proposer(self):
-        """The worker's ring reaches the KV injector and the draft proposer, the two ring writers."""
+    def test_prefill_ring_keeps_mrope_positions(self):
+        """An mrope draft (MiniMax M3) on the ring still rotates by the target's mrope positions."""
+        injector, _, _ = _ring_injector(block=4)
+        injector.draft_model.is_mrope_enabled = True
+        mrope = torch.arange(9).view(3, 3)
+        with patch.object(
+            dspark_kv_inject.ForwardBatch,
+            "extend_mrope_positions_cpu",
+            lambda batch, seq_lens_cpu: mrope,
+        ):
+            placement = injector.place_prefill(
+                SimpleNamespace(
+                    reqs=[],
+                    extend_lens=[3],
+                    prefix_lens=[0],
+                    seq_lens_cpu=torch.tensor([3]),
+                    out_cache_loc=torch.zeros(3, dtype=torch.int64),
+                    req_pool_indices=torch.tensor([1]),
+                )
+            )
+        self.assertEqual(placement.cache_loc.tolist(), [1000, 1001, 1002])
+        self.assertTrue(torch.equal(placement.mrope_positions, mrope))
+
+    def test_alloc_memory_pool_hands_the_rocm_ring_to_the_injector(self):
+        """On ROCm the worker builds the unpaged GQA ring and the KV injector writes through it."""
         ring = object()
         with (
             _draft_worker() as worker,
+            patch.object(dspark_worker_v2, "is_hip", return_value=True),
             patch.object(
                 dspark_worker_v2,
                 "maybe_build_dspark_draft_kv_ring",
@@ -461,7 +498,6 @@ class TestDSparkDraftKVRingHipUnit(CustomTestCase):
             worker.alloc_memory_pool()
         self.assertIs(worker.draft_kv_ring, ring)
         self.assertIs(worker._kv_injector.draft_kv_ring, ring)
-        self.assertIs(worker._proposer.draft_kv_ring, ring)
 
     def test_ring_hicache_plan_and_non_last_pp_rank_init(self):
         """A ring worker plans no HiCache host copy, and non-last PP ranks initialize draft_kv_ring=None."""
@@ -577,7 +613,7 @@ class TestDSparkDraftKVRingHipUnit(CustomTestCase):
                 self.assertIsNone(_reason(minimax))
 
     def test_ring_needs_static_ragged_verify(self):
-        """Compact and cap-accept verify inject draft KV by pool ids, not ring rows."""
+        """Compact and cap-accept verify are not supported on the ROCm ring, so the launch refuses them."""
         for mode in ("compact", "cap-accept"):
             with self.subTest(mode=mode):
                 self.assertIn("SGLANG_RAGGED_VERIFY_MODE", _reason(verify_mode=mode))
@@ -601,6 +637,15 @@ class TestDSparkDraftKVRingHipUnit(CustomTestCase):
             _launch(dspark=True, draft_backend=None, attention_backend="triton"), True
         )
         self.assertFalse(_launch(dspark=False, dflash=True))
+
+    def test_rocm_ring_is_final_for_a_mistral_large_4_target(self):
+        """Mistral Large 4's SM100-only ring resolver must not refuse a ring ROCm already resolved."""
+        self.assertIs(
+            _launch(
+                dspark=True, dflash=True, target_architecture="MistralLarge4ForCausalLM"
+            ),
+            True,
+        )
 
 
 if __name__ == "__main__":

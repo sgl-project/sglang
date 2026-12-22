@@ -49,7 +49,6 @@ from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 if TYPE_CHECKING:
     from sglang.srt.models.dspark import BaseDSparkMarkovHead, VocabShard
     from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
-    from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 
 _is_npu = is_npu()
 
@@ -489,8 +488,6 @@ class DraftBlockProposer:
     ) -> None:
         self.draft_model = draft_model
         self.draft_model_runner = draft_model_runner
-        # ROCm draft KV ring; None writes the draft KV to pool slots.
-        self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
         self._acceptance_estimator = acceptance_estimator
         self.gamma = gamma
         self.sample_from_anchor = bool(draft_model.sample_from_anchor)
@@ -774,10 +771,12 @@ class DraftBlockProposer:
             self.draft_model_runner.runner_ids,
             cols=slice(0, query_token_num),
         )
-        if self.draft_kv_ring is not None:
-            draft_forward_batch.out_cache_loc = self.draft_kv_ring.block_locs(
-                batch.req_pool_indices[:bs], draft_positions, block_size=query_token_num
-            )
+        draft_ring_locs = getattr(verify_window, "draft_ring_locs", None)
+        if draft_ring_locs is not None:
+            draft_forward_batch.out_cache_loc = draft_ring_locs.view(bs, -1)[
+                :, :query_token_num
+            ].reshape(-1)
+            draft_forward_batch.out_cache_loc_virtual = None
         self._fill_dp_moe_sync_metadata(draft_forward_batch, batch)
         graph_runner = self.draft_model_runner.decode_cuda_graph_runner
         runs_graph = graph_runner is not None and graph_runner.can_run_graph(
