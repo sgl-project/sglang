@@ -1329,6 +1329,42 @@ class OutputItemsTestCase(CustomTestCase):
                     expected,
                 )
 
+    def test_muse_update_is_replayed_as_commentary(self):
+        """The template reads recipient, so an update must not go back as an answer."""
+        serving = self.serving
+        serving.reasoning_parser = serving.tool_call_parser = "muse"
+        serving.template_manager.chat_template_name = None
+        serving.template_manager.jinja_template_content_format = "openai"
+        tokenizer = serving.tokenizer_manager.tokenizer
+        tokenizer.apply_chat_template.return_value = [4, 5, 6]
+        update = " to=commentary<|message|>Checking."
+        thought = " to=self<|message|>Next city"
+        call = (
+            " to=get_weather<|message|><atem:function_calls>"
+            '<atem:invoke name="get_weather"></atem:invoke></atem:function_calls>'
+        )
+        for messages, expected in (
+            ([update, " to=user<|message|>Done."], ["commentary", None]),
+            ([update, thought, call], ["commentary", None]),
+        ):
+            with self.subTest(messages=messages):
+                items = serving._make_response_output_items(
+                    self._function_tool_request(),
+                    "<|eom|><|start|>assistant".join(messages),
+                    tokenizer,
+                    require_reasoning=True,
+                )
+                history = [{"role": "user", "content": "hi"}]
+                history += [item.model_dump() for item in items]
+                history.append({"role": "user", "content": "Next"})
+                request = ResponsesRequest(model="x", input=history, store=False)
+                asyncio.run(serving._make_request(request, None, tokenizer))
+                rendered = tokenizer.apply_chat_template.call_args.args[0]
+                self.assertEqual(
+                    [m.get("recipient") for m in rendered if m["role"] == "assistant"],
+                    expected,
+                )
+
     def test_k2_output_parser_reuses_effective_template_effort(self):
         from sglang.srt.entrypoints.openai.protocol import (
             ChatCompletionRequest,

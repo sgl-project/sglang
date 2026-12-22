@@ -3756,6 +3756,16 @@ class OpenAIServingChat(OpenAIServingBase):
                         processed_msg["role"], processed_msg.get("content")
                     )
 
+                # Muse templates read the recipient, not the Responses phase.
+                # A standalone update otherwise closes the turn as a final answer.
+                if (
+                    processed_msg.get("phase") == "commentary"
+                    and processed_msg["role"] == "assistant"
+                    and not processed_msg.get("recipient")
+                    and "muse" in (self.reasoning_parser, self.tool_call_parser)
+                ):
+                    processed_msg["recipient"] = "commentary"
+
                 openai_compatible_messages.append(processed_msg)
 
             # Handle continue_final_message: separate final assistant message
