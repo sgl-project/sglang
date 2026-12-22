@@ -172,6 +172,41 @@ class TestHermesDetector(CustomTestCase):
         params = json.loads(full_params)
         self.assertEqual(params["city"], "Tokyo")
 
+    def test_streaming_zero_arg_call_followed_by_arg_call(self):
+        detector = HermesDetector()
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="get_time",
+                    description="Get current time",
+                    parameters={"type": "object", "properties": {}},
+                ),
+            ),
+            *self.tools,
+        ]
+        stream = (
+            '<tool_call>{"name": "get_time"}</tool_call>'
+            '<tool_call>{"name": "get_weather", "arguments": {"city": "Tokyo"}}</tool_call>'
+        )
+        by_index: dict[int, dict[str, str]] = {}
+        for i in range(0, len(stream), 3):
+            result = detector.parse_streaming_increment(stream[i : i + 3], tools)
+            for call in result.calls:
+                entry = by_index.setdefault(
+                    call.tool_index, {"name": "", "parameters": ""}
+                )
+                if call.name:
+                    entry["name"] = call.name
+                if call.parameters:
+                    entry["parameters"] += call.parameters
+
+        self.assertEqual(sorted(by_index.keys()), [0, 1])
+        self.assertEqual(by_index[0]["name"], "get_time")
+        self.assertEqual(json.loads(by_index[0]["parameters"]), {})
+        self.assertEqual(by_index[1]["name"], "get_weather")
+        self.assertEqual(json.loads(by_index[1]["parameters"]), {"city": "Tokyo"})
+
 
 if __name__ == "__main__":
     import unittest
