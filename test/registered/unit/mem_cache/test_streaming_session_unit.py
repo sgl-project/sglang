@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
@@ -99,6 +100,9 @@ class _FakeInnerCache:
 
 
 class _FakeReq:
+    dllm_config = None
+    prefix_match_alignment = Req.prefix_match_alignment
+    is_dllm = Req.is_dllm
     release_mm_inputs_on_abort = Req.release_mm_inputs_on_abort
 
     def __init__(
@@ -293,6 +297,53 @@ def test_a_turn_shares_only_under_its_sessions_tree_namespace():
         tree_cache.match_prefix(SimpleNamespace(req=turn, key=list(range(5))))
         assert turn.shares_history is publishes, salt
         assert tree_cache.session.checkpoints_into_tree(turn) is publishes, salt
+
+
+@pytest.mark.parametrize(
+    "committed, key_len, reusable", [(3, 0, 0), (3, 8, 0), (7, 8, 4), (8, 8, 8)]
+)
+def test_session_only_reuses_complete_denoising_blocks(committed, key_len, reusable):
+    cache = _single_row_cache()
+    previous = _FakeReq("session-a", 0, committed, committed)
+    slot = _finished_turn(cache, previous)
+    turn = _FakeReq("session-a", None, 0, 0)
+    turn.dllm_config = DllmConfig("LowConfidence", {}, 4, 15, 8)
+    result = cache.session.try_match_prefix(
+        SimpleNamespace(req=turn, key=list(range(key_len)))
+    )
+    if not reusable:
+        assert result is None
+        assert not cache.session.slots
+        assert not turn.kv.holds_kv
+    else:
+        assert result.device_prefix_len == reusable
+        assert turn.kv is slot.kv
+        assert slot.kv.kv_allocated_len == reusable
+
+
+@pytest.mark.parametrize("eviction", [False, True])
+def test_npu_checks_turn_history_before_page_rewind(monkeypatch, eviction):
+    cache = _FakeInnerCache(
+        _FakeReqToTokenPool(torch.arange(8).reshape(1, 8)),
+        _FakeAllocator(page_size=4),
+        page_size=4,
+    )
+    slot = _finished_turn(cache, _FakeReq("session-a", 0, 7, 8))
+    turn = _FakeReq("session-a", None, 0, 0)
+    monkeypatch.setattr("sglang.srt.session.streaming_session.is_npu", lambda: True)
+    if eviction:
+        turn.eviction_request = object()
+    else:
+        slot.kv.mamba_last_track_seqlen = 7
+        monkeypatch.setattr(
+            StreamingSession, "_resumes_from_checkpoint", lambda self, kv: True
+        )
+    result = cache.session.try_match_prefix(
+        SimpleNamespace(req=turn, key=list(range(7)), cow_mamba=False)
+    )
+    assert result.device_prefix_len == 4
+    assert turn.kv is slot.kv
+    assert turn.kv.kv_committed_len == turn.kv.kv_allocated_len == 4
 
 
 def test_preabort_detaches_session_and_preserves_slot():

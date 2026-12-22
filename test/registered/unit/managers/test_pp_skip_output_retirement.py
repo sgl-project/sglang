@@ -757,7 +757,7 @@ class _BroadcastGroup:
 class TestLocalResultBootstrap(CustomTestCase):
     def test_admission_uses_consensus_for_local_result_or_parked_requests(self):
         for enabled in (False, True):
-            for policy in ("immediate", "prefill_complete"):
+            for policy in ("early", "prefill_complete", "prefill_start"):
                 with self.subTest(enabled=enabled, policy=policy):
                     stage = _Stage()
                     stage._pp_pd_local_result_on = enabled
@@ -772,7 +772,7 @@ class TestLocalResultBootstrap(CustomTestCase):
                         ),
                     ):
                         stage.process_bootstrapped_queue()
-                    consensus = enabled or policy == "prefill_complete"
+                    consensus = enabled or policy != "early"
                     self.assertEqual(
                         stage.move_bootstrapped_and_resolve_parked_pp.called, consensus
                     )

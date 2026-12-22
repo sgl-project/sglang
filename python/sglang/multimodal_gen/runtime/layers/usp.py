@@ -496,6 +496,17 @@ def _usp_input_all_to_all_packed_qkv(
     return q, k, v
 
 
+def _usp_exchange_prepacked_qkv(
+    packed: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exchange pre-packed ``[world_size, s_local, h_local, 3 * head_size]`` QKV."""
+    world_size, s_local, h_local, width = packed.shape
+    head_size = width // 3
+    received = _usp_all_to_all_single(packed, role="usp_packed_qkv_recv")
+    received = received.reshape(s_local * world_size, h_local, width)
+    return received.split(head_size, dim=-1)
+
+
 _GROUP_AGREEMENT: dict[tuple, bool] = {}
 
 
@@ -545,6 +556,39 @@ def ulysses_attention_in_format(fmt, q, k, v) -> torch.Tensor:
     return exchanged
 
 
+def _run_head_group_pipelined_attention(
+    exchanges: list[dist.Work],
+    received: torch.Tensor,
+    attend,
+    group,
+) -> torch.Tensor:
+    groups, world_size, rows, group_heads, width = received.shape
+    head_size = width // 3
+    heads = world_size * groups * group_heads
+    out = _a2a_staging_buffer(
+        "usp_output",
+        (groups, world_size, rows, group_heads, head_size),
+        received.dtype,
+        received.device,
+    )
+    for g in range(groups):
+        exchanges[g].wait()
+        group_qkv = received[g].view(world_size * rows, group_heads, width)
+        group_out = attend(*group_qkv.split(head_size, dim=-1))
+        exchanges.append(
+            dist.all_to_all_single(
+                out[g],
+                group_out.reshape(world_size, rows, group_heads, head_size),
+                group=group,
+                async_op=True,
+            )
+        )
+    for exchange in exchanges[groups:]:
+        exchange.wait()
+    # [group, rank, row, head, dim] -> [row, rank, group, head, dim]
+    return out.permute(2, 1, 0, 3, 4).reshape(rows, heads, head_size)
+
+
 def ulysses_head_group_pipelined_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -592,23 +636,42 @@ def ulysses_head_group_pipelined_attention(
         )
         for g in range(groups)
     ]
-    out = _a2a_staging_buffer(
-        "usp_output",
-        (groups, world_size, rows, group_heads, head_size),
-        q.dtype,
-        q.device,
-    )
-    for g in range(groups):
-        exchanges[g].wait()
-        group_qkv = received[g].view(world_size * rows, group_heads, 3 * head_size)
-        group_out = attend(*group_qkv.split(head_size, dim=-1))
-        exchanges.append(
-            dist.all_to_all_single(out[g], group_out, group=group, async_op=True)
+    return _run_head_group_pipelined_attention(exchanges, received, attend, group)
+
+
+def ulysses_head_group_pipelined_prepacked_attention(
+    packed_qkv: torch.Tensor,
+    attend,
+) -> torch.Tensor:
+    """Ulysses head-group pipelined attention for pre-packed QKV.
+
+    ``packed_qkv`` has shape
+    ``[groups, world_size, rows, group_heads, 3 * head_size]``, so each group
+    slice is contiguous across ranks and exchanges via ``all_to_all_single``.
+    """
+    group = get_sp_group().ulysses_group
+    world_size = get_ulysses_parallel_world_size()
+    if (
+        packed_qkv.ndim != 5
+        or packed_qkv.shape[1] != world_size
+        or packed_qkv.shape[-1] % 3 != 0
+    ):
+        raise ValueError(
+            f"Expected packed_qkv shape [groups, {world_size}, rows, group_heads, 3 * head_size], "
+            f"got {tuple(packed_qkv.shape)}"
         )
-    for exchange in exchanges[groups:]:
-        exchange.wait()
-    # [group, rank, row, head, dim] -> [row, rank, group, head, dim]
-    return out.permute(2, 1, 0, 3, 4).reshape(rows, heads, head_size)
+    groups = packed_qkv.shape[0]
+    received = _a2a_staging_buffer(
+        "usp_packed_qkv_recv",
+        packed_qkv.shape,
+        packed_qkv.dtype,
+        packed_qkv.device,
+    )
+    exchanges = [
+        dist.all_to_all_single(received[g], packed_qkv[g], group=group, async_op=True)
+        for g in range(groups)
+    ]
+    return _run_head_group_pipelined_attention(exchanges, received, attend, group)
 
 
 def _packed_qkv_row_view_is_free(x: torch.Tensor) -> bool:

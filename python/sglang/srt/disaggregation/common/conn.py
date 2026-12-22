@@ -87,6 +87,7 @@ from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     check_stage_state_wires,
     check_state_wire,
+    defers_decode_allocation,
     filter_kv_indices_for_cp_rank,
     filter_kv_indices_for_shard_rank,
     get_dsv41_spec_layout,
@@ -263,12 +264,66 @@ class SendRecord:
     page move can tell when the engine is done with one send's rows; and the
     sends held until decode's transfer info is complete."""
 
-    __slots__ = ("queued", "finished", "held")
+    __slots__ = ("queued", "finished", "held", "dropped_for_decode_prefix")
 
     def __init__(self) -> None:
         self.queued = 0
         self.finished = 0
         self.held: Optional[list] = None
+        self.dropped_for_decode_prefix = False
+
+
+_DEFERRED_ALLOCATION_STATE_TYPES = frozenset(
+    {
+        StateType.DSA,
+        StateType.DSA_TAIL,
+        StateType.MINIMAX_INDEX_K,
+        StateType.MINIMAX_DENSE_KV,
+        StateType.SWA,
+        StateType.SWA_RING,
+        StateType.DSV4_REQUEST_STATE,
+        StateType.REQUEST_ROW,
+        StateType.MAMBA,
+        StateType.DRAFT_RING,
+        StateType.CORRECTOR_RING,
+        StateType.QSA_PENDING,
+        StateType.QSA_COMPRESSED,
+        StateType.BLOCK_SCALE,
+        StateType.BLOCK_SCALE_SWA,
+    }
+)
+
+
+def check_deferred_allocation_state_types(
+    state_types, prefill_pp_size: int = 1
+) -> None:
+    """Reject state pools unsupported by deferred decode allocation.
+
+    ``prefill_pp_size`` is the pipeline-stage count of a prefill worker, and 1
+    for a decode worker.
+    """
+    unsupported = [
+        state.value if isinstance(state, StateType) else str(state)
+        for state in state_types
+        if state not in _DEFERRED_ALLOCATION_STATE_TYPES
+    ]
+    if unsupported:
+        raise ValueError(
+            "Deferred decode allocation does not support state pool(s): "
+            f"{', '.join(sorted(set(unsupported)))}"
+        )
+    if (
+        prefill_pp_size > 1
+        and StateType.MINIMAX_DENSE_KV in state_types
+        and StateType.MINIMAX_INDEX_K not in state_types
+    ):
+        raise ValueError(
+            "Deferred decode allocation cannot serve a prefill pipeline stage "
+            "that holds only dense MiniMax layers: its state pools do not "
+            "match the single-stage decode worker this policy requires. "
+            "Change the layer partition so every pipeline stage has a sparse "
+            "layer, or use one pipeline stage."
+        )
 
 
 class CommonKVManager(BaseKVManager):
@@ -468,15 +523,17 @@ class CommonKVManager(BaseKVManager):
         # A poisoned room has a permanently outstanding transfer whose backend
         # can no longer prove quiescent. A new room lifecycle clears this state.
         self._deferred_ack_poisoned_rooms: Set[int] = set()
-        self.defer_decode_allocation = (
-            get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
-        )
+        self.defer_decode_allocation = defers_decode_allocation()
         self.deferred_bootstrap = None
         if self.defer_decode_allocation:
-            if any(state != StateType.DSA for state in args.state_types):
-                raise ValueError(
-                    "prefill_complete currently supports full-attention and DSA KV pools only"
-                )
+            check_deferred_allocation_state_types(
+                args.state_types,
+                prefill_pp_size=(
+                    self.pp_size
+                    if disaggregation_mode == DisaggregationMode.PREFILL
+                    else 1
+                ),
+            )
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(
                     envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
@@ -840,9 +897,21 @@ class CommonKVManager(BaseKVManager):
         room = kv_chunk.room
         record = (self._send_records or {}).get(room)
         holding = record is not None and record.held is not None
-        if not holding and self.request_status.get(room) != KVPoll.Bootstrapping:
+        if (
+            not holding
+            and not kv_chunk.speculative_zero_prefix
+            and self.request_status.get(room) != KVPoll.Bootstrapping
+        ):
             return False
         with self._status_lock:
+            status = self.request_status.get(room, KVPoll.Failed)
+            if status == KVPoll.Failed:
+                return True
+            if kv_chunk.speculative_zero_prefix and status != KVPoll.Bootstrapping:
+                if self.req_to_decode_prefix_len.get(room, 0) > 0:
+                    self.send_record(room).dropped_for_decode_prefix = True
+                    return True
+                return False
             record = self.send_record(room)
             if record.held is None:
                 record.held = []
@@ -867,12 +936,31 @@ class CommonKVManager(BaseKVManager):
         status = self.request_status.get(room, KVPoll.Failed)
         if status == KVPoll.Bootstrapping:
             return
+        if status == KVPoll.Failed:
+            record.held = None
+            return
+        if self._drop_held_sends_for_decode_prefix(room, record):
+            return
         held, record.held = record.held, None
         # A dummy rank concludes without transfer info.
-        if status == KVPoll.Failed or room not in self.transfer_infos:
+        if room not in self.transfer_infos:
             return
         for kv_chunk in held:
             self._queue_transfer_chunk(kv_chunk)
+
+    def _drop_held_sends_for_decode_prefix(self, room: int, record: SendRecord) -> bool:
+        """Discard held sends built for an empty decode cache under the status lock."""
+        held = record.held
+        if (
+            not held
+            or self.req_to_decode_prefix_len.get(room, 0) <= 0
+            or not any(chunk.speculative_zero_prefix for chunk in held)
+        ):
+            return False
+        record.held = None
+        record.queued -= len(held)
+        record.dropped_for_decode_prefix = True
+        return True
 
     def check_status(self, bootstrap_room: int) -> KVPoll:
         # A room already concluded and cleaned up (or shared by a racing n>1
@@ -2923,6 +3011,8 @@ class CommonKVManager(BaseKVManager):
 
 
 class CommonKVSender(BaseKVSender):
+    _speculative_zero_prefix: bool = False
+
     def __init__(
         self,
         mgr: CommonKVManager,
@@ -2954,7 +3044,8 @@ class CommonKVSender(BaseKVSender):
         # inner state
         self.curr_idx = 0
         self.init_time: Optional[float] = None
-        self._prefill_complete_time: Optional[float] = None
+        self._readiness_time: Optional[float] = None
+        self._speculative_zero_prefix = False
         self._owns_bootstrap_room = True
         if mgr.deferred_bootstrap is not None:
             room_state = mgr.deferred_bootstrap.open(bootstrap_room, self)
@@ -3019,12 +3110,12 @@ class CommonKVSender(BaseKVSender):
             f"CommonKVSender init with num_kv_indices: {num_kv_indices} and aux_index: {aux_index}"
         )
 
-    def mark_prefill_complete(self) -> None:
+    def signal_decode_readiness(self) -> None:
         if self.kv_mgr.deferred_bootstrap is None:
             return
-        # Give decode admission a fresh budget, excluding prefill queue/compute.
-        if self._prefill_complete_time is None:
-            self._prefill_complete_time = time.time()
+        # Give decode admission a fresh budget, excluding prefill queue wait.
+        if self._readiness_time is None:
+            self._readiness_time = time.time()
             self.kv_mgr._notify_bootstrap(
                 self.bootstrap_room,
                 self.kv_mgr.deferred_bootstrap.complete(self.bootstrap_room, self),
@@ -3046,6 +3137,29 @@ class CommonKVSender(BaseKVSender):
             )
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
         return decode_prefix_len
+
+    def set_speculative_zero_prefix(self, enabled: bool) -> None:
+        self._speculative_zero_prefix = enabled
+
+    def consume_dropped_for_decode_prefix(self) -> bool:
+        with self.kv_mgr._status_lock:
+            records = self.kv_mgr._send_records
+            if records is None:
+                return False
+            record = records.get(self.bootstrap_room)
+            if record is None:
+                return False
+            self.kv_mgr._drop_held_sends_for_decode_prefix(self.bootstrap_room, record)
+            if not record.dropped_for_decode_prefix:
+                return False
+            record.dropped_for_decode_prefix = False
+            return True
+
+    def reset_for_resend(self) -> None:
+        self.curr_idx = 0
+        self._transfer_num_kv_indices = 0
+        self._transfer_state_bytes = 0
+        self._transfer_start_time = None
 
     def get_transfer_metric(self) -> KVTransferMetric:
         total_bytes = self._transfer_num_kv_indices * self.kv_mgr.kv_item_lens_sum
@@ -3155,6 +3269,9 @@ class CommonKVSender(BaseKVSender):
         # source KV.
         wait_event = self._next_send_wait_event
         self._next_send_wait_event = None
+        extra_kwargs = (
+            {"speculative_zero_prefix": True} if self._speculative_zero_prefix else {}
+        )
         self.kv_mgr.add_transfer_request(
             self.bootstrap_room,
             kv_indices,
@@ -3169,6 +3286,7 @@ class CommonKVSender(BaseKVSender):
             wait_event=wait_event,
             indices_event=indices_event,
             trace_ctx=self.trace_ctx.copy_for_thread(),
+            **extra_kwargs,
         )
         self._record_transfer_indices(kv_indices, state_indices)
 
@@ -3239,7 +3357,7 @@ class CommonKVSender(BaseKVSender):
 
     def _check_bootstrap_timeout(self) -> Optional[KVPoll]:
         start = (
-            self._prefill_complete_time
+            self._readiness_time
             if self.kv_mgr.defer_decode_allocation
             else self.init_time
         )
@@ -3439,14 +3557,16 @@ class CommonKVReceiver(BaseKVReceiver):
                 f"prefill={info.decode_allocation_policy}, decode={policy}. "
                 "Set --disaggregation-decode-allocation-policy identically on both roles."
             )
-        elif policy == "prefill_complete" and info.attn_cp_size != 1:
-            reason = "prefill_complete requires peer attention CP1"
-        elif policy == "prefill_complete" and info.required_prefill_response_num != (
-            len(info.target_tp_ranks) * len(info.target_pp_ranks)
+        elif self.kv_mgr.defer_decode_allocation and info.attn_cp_size != 1:
+            reason = f"{policy} requires peer attention CP1"
+        elif (
+            self.kv_mgr.defer_decode_allocation
+            and info.required_prefill_response_num
+            != (len(info.target_tp_ranks) * len(info.target_pp_ranks))
         ):
             # A recompute reuses the room only after every registered rank concludes.
             reason = (
-                "prefill_complete requires decode attention TP of at least the "
+                f"{policy} requires decode attention TP of at least the "
                 "prefill attention TP for MLA models"
             )
         if reason is None:

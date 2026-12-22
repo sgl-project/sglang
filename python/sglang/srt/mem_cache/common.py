@@ -28,6 +28,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_disagg, get_serving, get_spec
@@ -219,20 +220,20 @@ def match_kv_cache(
     tree_cache: BasePrefixCache,
     token_ids: Optional[array] = None,
     *,
-    cow_mamba: bool = False,
-    defer_cow_slot: bool = False,
+    match_mode: PrefixMatchMode = PrefixMatchMode.PROBE,
     max_prefix_len: Optional[int] = None,
     probe_external: bool = True,
 ) -> MatchResult:
-    """Match token_ids against tree_cache and adopt the hit as req's prefix."""
+    """Adopt the matched prefix. Only prefill modes stage a working copy."""
     if token_ids is None:
         token_ids = req.origin_input_ids + req.output_ids
 
     match_result = tree_cache.match_prefix(
         MatchPrefixParams(
             key=_req_radix_key(tree_cache, req, token_ids, max_prefix_len),
-            cow_mamba=cow_mamba,
-            defer_cow_slot=defer_cow_slot,
+            cow_mamba=match_mode is not PrefixMatchMode.PROBE
+            and tree_cache.supports_mamba(),
+            defer_cow_slot=match_mode is PrefixMatchMode.PREFILL_DEFERRED_SLOT,
             req=req,
             probe_external=probe_external,
         )
@@ -370,6 +371,79 @@ def decode_retraction_strategy(
     return "snapshot"
 
 
+def _mamba_pool_needing_backup(req_to_token_pool, allocator):
+    if allocator.cpu_copy_carries_mamba:
+        return None
+    if not req_to_token_pool.holds_state_slots:
+        return None
+    return allocator.state.pool
+
+
+def backup_to_cpu(req: Req, req_to_token_pool, token_to_kv_pool_allocator) -> None:
+    token_indices = req_to_token_pool.req_to_token[
+        req.kv.req_pool_idx, : req.seqlen - 1
+    ]
+    mamba_pool = _mamba_pool_needing_backup(
+        req_to_token_pool, token_to_kv_pool_allocator
+    )
+    req.kv.retraction_backup = RetractionBackup(
+        cpu_tensors=token_to_kv_pool_allocator.get_cpu_copy(
+            token_indices,
+            mamba_indices=req.kv.mamba_pool_idx,
+            req_pool_index=req.kv.req_pool_idx,
+            kv=req.kv,
+        ),
+        mamba_cpu=(
+            mamba_pool.get_cpu_copy(req.kv.mamba_pool_idx.unsqueeze(0))
+            if mamba_pool is not None and req.kv.holds_mamba
+            else None
+        ),
+        draft_cpu_tensors=tuple(
+            pool.get_cpu_copy(
+                token_indices,
+                mamba_indices=req.kv.mamba_pool_idx if owns_state else None,
+                req_pool_index=req.kv.req_pool_idx,
+            )
+            for pool, owns_state in zip(
+                token_to_kv_pool_allocator.cpu_retraction_draft_pools,
+                token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
+                strict=True,
+            )
+        ),
+    )
+
+
+def restore_from_cpu(req: Req, req_to_token_pool, token_to_kv_pool_allocator) -> None:
+    assert req.kv.retraction_backup is not None
+    token_indices = req_to_token_pool.req_to_token[
+        req.kv.req_pool_idx, : req.seqlen - 1
+    ]
+    mamba_cpu = req.kv.retraction_backup.mamba_cpu
+    if mamba_cpu is not None and req.kv.holds_mamba:
+        token_to_kv_pool_allocator.state.pool.load_cpu_copy(
+            mamba_cpu, req.kv.mamba_pool_idx.unsqueeze(0)
+        )
+    token_to_kv_pool_allocator.load_cpu_copy(
+        req.kv.retraction_backup.cpu_tensors,
+        token_indices,
+        mamba_indices=req.kv.mamba_pool_idx,
+        req_pool_index=req.kv.req_pool_idx,
+    )
+    for pool, owns_state, cpu_tensors in zip(
+        token_to_kv_pool_allocator.cpu_retraction_draft_pools,
+        token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
+        req.kv.retraction_backup.draft_cpu_tensors,
+        strict=True,
+    ):
+        pool.load_cpu_copy(
+            cpu_tensors,
+            token_indices,
+            mamba_indices=req.kv.mamba_pool_idx if owns_state else None,
+            req_pool_index=req.kv.req_pool_idx,
+        )
+    req.kv.retraction_backup = None
+
+
 def backup_kv_cache(
     req: Req,
     tree_cache: BasePrefixCache,
@@ -457,6 +531,11 @@ def discard_kv_cache_backup(req: Req, tree_cache: BasePrefixCache) -> None:
     if backup.host_indices is not None:
         cast("UnifiedRadixCache", tree_cache).discard_kv_cache_backup(backup)
     req.kv.retraction_backup = None
+
+
+def holds_kv_resources(req: Req) -> bool:
+    """State can outlive the token row during partial allocation or release."""
+    return req.kv.holds_kv or req.kv.holds_mamba
 
 
 def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):

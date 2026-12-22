@@ -1549,3 +1549,166 @@ def test_adaln_graph_replay_uses_live_plan_slot(num_timesteps):
                 )
     finally:
         runner.reset()
+
+
+def test_mindiesd_modulation_dispatch_and_runtime_fallback(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3_npu
+
+    fake_dev = SimpleNamespace(type="npu")
+    cuda_dev = SimpleNamespace(type="cuda")
+
+    def _fake_tensor(shape, dtype=torch.bfloat16, device=fake_dev):
+        return SimpleNamespace(
+            device=device,
+            ndim=len(shape),
+            shape=shape,
+            dtype=dtype,
+            stride=lambda dim: 1,
+        )
+
+    res = _fake_tensor((8, 64))
+    branch = _fake_tensor((8, 64))
+    gate = _fake_tensor((3, 64))
+    weight = _fake_tensor((64,))
+    shift = _fake_tensor((3, 64))
+    scale = _fake_tensor((3, 64))
+    indices = _fake_tensor((8,), dtype=torch.int64)
+
+    # 0. Non-NPU tensors must short-circuit before importing mindiesd.
+    import_called = False
+
+    def _fail_import(*args, **kwargs):
+        nonlocal import_called
+        import_called = True
+        raise AssertionError("mindiesd must not be imported on CUDA")
+
+    with monkeypatch.context() as m:
+        m.setattr(minimax_h3_npu, "_MINDIESD_MODULATE_OPS", {})
+        m.setattr(minimax_h3_npu, "_MINDIESD_MODULATE_DISABLED", set())
+        m.setattr(minimax_h3_npu, "get_mindiesd_modulate_op", _fail_import)
+        cuda_res = _fake_tensor((8, 64), device=cuda_dev)
+        assert not minimax_h3_npu.can_use_mindiesd_rms_norm_indexed_scale_shift(
+            cuda_res, weight, shift, scale, indices
+        )
+        assert not minimax_h3_npu.can_use_mindiesd_indexed_gate_rms_norm_scale_shift(
+            cuda_res, gate, branch, weight, shift, scale, indices
+        )
+    assert not import_called
+
+    # 1. Older MindIE-SD lacking modulation ops returns None cleanly.
+    monkeypatch.setattr(minimax_h3_npu, "_MINDIESD_MODULATE_OPS", {})
+    monkeypatch.setattr(minimax_h3_npu, "_MINDIESD_MODULATE_DISABLED", set())
+    monkeypatch.setitem(sys.modules, "mindiesd", ModuleType("mindiesd"))
+    assert (
+        minimax_h3_npu.try_mindiesd_rms_norm_indexed_scale_shift(
+            res, weight, shift, scale, indices, 1e-5
+        )
+        is None
+    )
+    assert (
+        minimax_h3_npu.try_mindiesd_indexed_gate_rms_norm_scale_shift(
+            res, gate, branch, weight, shift, scale, indices, 1e-5
+        )
+        is None
+    )
+
+    # 2. Verify exact MindIE-SD argument order (gate 2nd, branch 3rd) and
+    #    one-shot RuntimeError fallback (e.g. EZ1009 on unpatched A3).
+    captured: dict[str, tuple] = {}
+    calls = {"gate": 0}
+    warnings: list[tuple] = []
+    monkeypatch.setattr(
+        minimax_h3_npu.logger, "warning_once", lambda *a, **kw: warnings.append(a)
+    )
+
+    def _fake_rms_norm(*args):
+        captured["rms"] = args
+        return "rms_out"
+
+    def _fake_indexed_gate(*args):
+        calls["gate"] += 1
+        captured["gate"] = args
+        if calls["gate"] == 1:
+            return ("res_out", "mod_out")
+        raise RuntimeError("EZ1009: unsupported soc")
+
+    fake_mindiesd = ModuleType("mindiesd")
+    fake_mindiesd.rms_norm_indexed_scale_shift = _fake_rms_norm
+    fake_mindiesd.indexed_gate_rms_norm_scale_shift = _fake_indexed_gate
+    monkeypatch.setattr(minimax_h3_npu, "_MINDIESD_MODULATE_OPS", {})
+    monkeypatch.setattr(minimax_h3_npu, "_MINDIESD_MODULATE_DISABLED", set())
+    monkeypatch.setitem(sys.modules, "mindiesd", fake_mindiesd)
+
+    assert (
+        minimax_h3_npu.try_mindiesd_rms_norm_indexed_scale_shift(
+            res, weight, shift, scale, indices, 1e-5
+        )
+        == "rms_out"
+    )
+    assert captured["rms"] == (res, weight, shift, scale, indices, 1e-5)
+
+    assert minimax_h3_npu.try_mindiesd_indexed_gate_rms_norm_scale_shift(
+        res, gate, branch, weight, shift, scale, indices, 1e-5
+    ) == ("res_out", "mod_out")
+    assert captured["gate"] == (res, gate, branch, weight, shift, scale, indices, 1e-5)
+
+    # RuntimeError disables the op cleanly and avoids retrying on subsequent calls.
+    assert (
+        minimax_h3_npu.try_mindiesd_indexed_gate_rms_norm_scale_shift(
+            res, gate, branch, weight, shift, scale, indices, 1e-5
+        )
+        is None
+    )
+    assert len(warnings) == 1
+    assert (
+        minimax_h3_npu.try_mindiesd_indexed_gate_rms_norm_scale_shift(
+            res, gate, branch, weight, shift, scale, indices, 1e-5
+        )
+        is None
+    )
+    assert calls["gate"] == 2
+
+
+def test_npu_triton_vectorcore_query_does_not_cache_failure_and_warns(monkeypatch):
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3_npu
+
+    warnings: list[tuple] = []
+    monkeypatch.setattr(
+        minimax_h3_npu.logger,
+        "warning_once",
+        lambda *args, **kwargs: warnings.append(args),
+    )
+    monkeypatch.setattr(minimax_h3_npu, "_VECTORCORE_CACHE", {})
+
+    # Missing Triton on an available NPU warns instead of silently falling back.
+    monkeypatch.setattr(minimax_h3_npu, "_HAS_TRITON", False)
+    fake_npu = SimpleNamespace(is_available=lambda: True, current_device=lambda: 0)
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    assert not minimax_h3_npu.can_use_npu_triton(SimpleNamespace(type="npu", index=0))
+    assert len(warnings) == 1
+
+    # A transient driver failure must not cache 0 permanently.
+    calls = {"n": 0}
+
+    def flaky_props(idx: int):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("driver not ready")
+        return {"num_vectorcore": 48}
+
+    fake_driver = SimpleNamespace(
+        active=SimpleNamespace(utils=SimpleNamespace(get_device_properties=flaky_props))
+    )
+    monkeypatch.setattr(minimax_h3_npu, "_HAS_TRITON", True)
+    monkeypatch.setattr(minimax_h3_npu, "_triton_driver", fake_driver)
+    assert minimax_h3_npu._get_num_vectorcores(0) == 0
+    assert 0 not in minimax_h3_npu._VECTORCORE_CACHE
+    assert len(warnings) == 2
+    assert minimax_h3_npu._get_num_vectorcores(0) == 48
+    assert minimax_h3_npu._VECTORCORE_CACHE[0] == 48
+    # Subsequent queries hit the cache without re-invoking the driver.
+    assert minimax_h3_npu._get_num_vectorcores(0) == 48
+    assert calls["n"] == 2

@@ -23,6 +23,7 @@ from sglang.srt.arg_groups.overrides import (
     _deterministic_aiter_prefill_page_size,
     _deterministic_allreduce_fusion_disable,
     _deterministic_attention_backend,
+    _deterministic_moe_runner_backend,
     _deterministic_rocm_rccl_check,
     _deterministic_sampling_backend,
     _fa4_page_constraint,
@@ -753,6 +754,7 @@ def handle_deterministic_inference(server_args: Any):
         # legacy slot.
 
         run_post_process_pass(server_args, _deterministic_allreduce_fusion_disable)
+        run_post_process_pass(server_args, _deterministic_moe_runner_backend)
 
         # The forced-pytorch sampling write and the attention backend
         # fill/validation moved to the resolution pipeline
@@ -782,8 +784,14 @@ def handle_deterministic_inference(server_args: Any):
         run_post_process_pass(server_args, _deterministic_attention_backend)
 
         attention_backend = resolved_view(server_args).attention_backend
+        radix_supported = (
+            attention_backend in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND
+        )
         if is_deepseek_model:
-            if attention_backend not in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND:
+            # dsa reaches this point only in the configuration the check above
+            # accepted; it runs without the radix cache (turned off below), because
+            # an extend from a cached prefix is not yet verified to match a cold one.
+            if not radix_supported and attention_backend != "dsa":
                 raise ValueError(
                     f"Currently only {RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND} attention backends are supported for deterministic inference with absorbed-MLA models. But you're using {attention_backend}."
                 )
@@ -795,7 +803,7 @@ def handle_deterministic_inference(server_args: Any):
                     "implements on those archs."
                 )
 
-        if attention_backend not in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND:
+        if not radix_supported:
             # Currently, only certain backends support radix cache. Support for other backends is in progress
             declare_resolution(
                 server_args,

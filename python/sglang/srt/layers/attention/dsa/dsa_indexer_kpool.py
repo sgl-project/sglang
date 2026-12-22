@@ -817,16 +817,9 @@ class IndexerKPool(MultiPlatformOp):
         return key
 
     def _full_topk_for_short_sequence(
-        self, metadata: BaseIndexerMetadata, device: torch.device
+        self, metadata: BaseIndexerMetadata
     ) -> torch.Tensor:
-        seq_lens_expanded = metadata.get_seqlens_expanded()
-        dummy_logits = torch.zeros(
-            seq_lens_expanded.shape[0],
-            self.index_topk,
-            dtype=torch.float32,
-            device=device,
-        )
-        topk_full = metadata.topk_transform(dummy_logits, self.index_topk)
+        topk_full = metadata.trivial_topk(self.index_topk)
         if self.index_kpool == 1:
             return topk_full
         padding = torch.full(
@@ -1660,7 +1653,7 @@ class IndexerKPool(MultiPlatformOp):
         if not return_indices:
             return None
 
-        return self._full_topk_for_short_sequence(metadata, x.device)
+        return self._full_topk_for_short_sequence(metadata)
 
     def forward_k_only(
         self,

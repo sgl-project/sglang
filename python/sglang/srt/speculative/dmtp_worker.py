@@ -411,7 +411,8 @@ class DMTPWorkerV2(DFlashWorkerV2):
             (rows,), dtype=torch.int64, device=self.device
         )
         self._mask_offsets = None
-        if self.draft_model.config.dflash_config.get("mask_mode") == "consecutive":
+        dflash_config = self.draft_model.config.dflash_config
+        if dflash_config.get("mask_mode") == "consecutive":
             # Offsets are anchored at slot 1 BEFORE replacing that slot by T1.
             # Thus slots 2..7 contain mask_token_id + [1, 2, 3, 4, 5, 6].
             self._mask_offsets = torch.arange(

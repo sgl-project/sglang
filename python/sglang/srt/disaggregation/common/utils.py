@@ -38,6 +38,9 @@ class TransferKVChunk:
     # The room's send record this chunk was counted in when queued (a
     # `SendRecord`); the worker reports the chunk finished to it only.
     send_record: Optional[object] = None
+    # Built before transfer info arrived assuming decode_prefix_len == 0;
+    # dropped if decode later reports a non-zero cached prefix.
+    speculative_zero_prefix: bool = False
 
 
 def bind_thread_to_device(gpu_id: int) -> None:

@@ -14,8 +14,14 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     ForwardMetadata,
     Mamba2Metadata,
 )
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.mem_cache.decode_tracking import DecodeTracking, prepare_verify_tracking
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
+from sglang.srt.mem_cache.kv.track_slots import (
+    StateTrackMetadata,
+    resolve_request_track_slots,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_context
@@ -273,10 +279,13 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
             extend_lens=[1],
             prefix_lens=[64],
             extend_num_tokens=1,
-            mamba_track_mask=torch.tensor([True]),
-            mamba_track_seqlens=torch.tensor([65]),
-            mamba_prefill_track_mask_cpu=[True],
-            mamba_track_seqlens_cpu=[65],
+            state_track_metadata=StateTrackMetadata(
+                indices=torch.tensor([11]),
+                mask=torch.tensor([True]),
+                seqlens=torch.tensor([65]),
+                mask_cpu=[True],
+                seqlens_cpu=[65],
+            ),
         )
         runner = SimpleNamespace(
             device="cpu",
@@ -465,21 +474,34 @@ def track_mapping(batch):
 
 def make_verify_batch():
     mapping = torch.tensor([[10, 11], [20, 21], [30, 31]])
-    return SimpleNamespace(
+    return ScheduleBatch(
         reqs=[
-            SimpleNamespace(kv=SimpleNamespace(mamba_next_track_idx=p))
-            for p in (0, None, 1)
+            SimpleNamespace(kv=ReqKvInfo(mamba_next_track_idx=p)) for p in (0, None, 1)
         ],
         has_bidir_reqs=False,
+        tree_cache=SimpleNamespace(page_size=1),
         req_pool_indices=torch.tensor([2, 0, 1]),
         req_to_token_pool=SimpleNamespace(
             req_index_to_mamba_ping_pong_track_buffer_mapping=mapping
         ),
-        mamba_lazy_spec_track_positions_cpu=[1, 0, 0],
+        decode_tracking=None,
         token_to_kv_pool_allocator=SimpleNamespace(
             state=SimpleNamespace(tracks_decode_state=True)
         ),
     )
+
+
+class TestRequestTrackSlots(unittest.TestCase):
+    def test_explicit_plan_with_bidirectional_and_released_rows(self):
+        batch = make_verify_batch()
+        slots = resolve_request_track_slots(
+            batch.req_to_token_pool,
+            batch.req_pool_indices,
+            batch.reqs,
+            track_positions=[-1, None, 1],
+        )
+        self.assertEqual(slots.positions, [-1, 0, 1])
+        self.assertEqual(slots.indices.tolist(), [0, 0, 21])
 
 
 class TestVerifyTrackIndexReuse(unittest.TestCase):
@@ -488,7 +510,7 @@ class TestVerifyTrackIndexReuse(unittest.TestCase):
 
     def setUp(self):
         self.builds = 0
-        build, tensor = spec_utils.set_mamba_track_indices_from_reqs, torch.tensor
+        build, tensor = spec_utils.resolve_verify_track_indices, torch.tensor
 
         def build_unpinned(batch, track_positions=None):
             self.builds += 1
@@ -496,27 +518,31 @@ class TestVerifyTrackIndexReuse(unittest.TestCase):
             with patch.object(
                 torch, "tensor", lambda *a, pin_memory=False, **k: tensor(*a, **k)
             ):
-                build(batch, track_positions)
+                return build(batch, track_positions)
 
         patcher = patch.object(
-            spec_utils, "set_mamba_track_indices_from_reqs", build_unpinned
+            spec_utils, "resolve_verify_track_indices", build_unpinned
         )
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def _prepare(self, batch, reuse, lazy=False):
-        settings = SimpleNamespace(
-            mamba=SimpleNamespace(
-                enable_mamba_extra_buffer=True, enable_mamba_extra_buffer_lazy=lazy
-            )
-        )
-        # reuse: the process's indices under SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS, None without it
+    def _prepare(self, batch, reuse, lazy=False, *, plan=None):
         with (
-            patch.object(spec_utils, "get_exec", return_value=settings),
+            get_context().override_server_args(
+                mamba_radix_cache_strategy="extra_buffer_lazy"
+                if lazy
+                else "extra_buffer",
+                _mamba_cache_chunk_size=4,
+                mamba_track_interval=8,
+            ),
             patch.object(spec_utils, "_VERIFY_TRACK_INDICES", reuse),
         ):
+            if plan is None:
+                batch.decode_tracking = prepare_verify_tracking(batch, max_span=4)
+            else:
+                batch.decode_tracking = plan
             spec_utils.prepare_mamba_track_for_verify(batch)
-        return batch.mamba_track_indices.tolist(), batch.mamba_track_buffer_indices
+        return batch.mamba_track_indices.tolist(), list(batch.decode_tracking.positions)
 
     def test_reuse_matches_a_fresh_build(self):
         changes = {
@@ -565,11 +591,52 @@ class TestVerifyTrackIndexReuse(unittest.TestCase):
                 self.assertEqual(self._prepare(batch, reuse), want)
                 self.assertEqual(self.builds, builds + 1)
 
+    def test_idle_verify_padding_has_no_checkpoint_destinations(self):
+        # A compact DP verify can participate with device rows but no requests.
+        for strategy in ("extra_buffer", "extra_buffer_lazy"):
+            for rows in (1, 2):
+                with (
+                    self.subTest(strategy=strategy, rows=rows),
+                    get_context().override_server_args(
+                        mamba_radix_cache_strategy=strategy,
+                        disable_overlap_schedule=False,
+                    ),
+                ):
+                    batch = make_verify_batch()
+                    batch.reqs = []
+                    batch.req_pool_indices = torch.zeros(rows, dtype=torch.int64)
+                    batch.state_track_metadata = StateTrackMetadata(
+                        indices=torch.tensor([11]),
+                        mask=torch.tensor([True]),
+                        seqlens=torch.tensor([64]),
+                        mask_cpu=[True],
+                        seqlens_cpu=[64],
+                    )
+                    spec_utils.prepare_mamba_track_for_verify(batch)
+                    self.assertIsNone(batch.mamba_track_indices)
+                    self.assertIsNone(batch.mamba_track_mask)
+                    self.assertIsNone(batch.mamba_track_seqlens)
+                    self.assertIsNone(batch.mamba_prefill_track_mask_cpu)
+                    self.assertIsNone(batch.mamba_track_seqlens_cpu)
+
+    def test_verify_uses_the_launched_positions_while_still_owned(self):
+        for reuse in (None, spec_utils.VerifyTrackIndices()):
+            batch = make_verify_batch()
+            self._prepare(batch, reuse)
+            plan = batch.decode_tracking
+            batch.reqs[0].kv.mamba_next_track_idx = 1
+            self.assertEqual(self._prepare(batch, reuse, plan=plan)[0], [30, 0, 21])
+            batch.reqs[0].kv.mamba_next_track_idx = None
+            self.assertEqual(self._prepare(batch, reuse, plan=plan)[0], [0, 0, 21])
+            self.assertIs(batch.decode_tracking, plan)
+
     def test_lazy_plan_is_never_reused_over(self):
         batch, reuse = make_verify_batch(), spec_utils.VerifyTrackIndices()
         self._prepare(batch, reuse)
+        # The scheduler installs this launch's plan before verify.
+        plan = DecodeTracking((1, 0, 0))
         self.assertEqual(
-            self._prepare(batch, reuse, lazy=True), ([31, 0, 20], [1, 0, 0])
+            self._prepare(batch, reuse, lazy=True, plan=plan), ([31, 0, 20], [1, 0, 0])
         )
 
 

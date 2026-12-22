@@ -86,8 +86,27 @@ if _is_xpu:
         from sgl_kernel import fused_inplace_qknorm_rope
     except ImportError:  # an sgl-kernel-xpu wheel without the op keeps the eager chain
         pass
+_is_npu = current_platform.is_npu()
 
 logger = init_logger(__name__)
+
+# Optional wheel operators; a wheel that predates them fails this import and
+# the affected site then runs its eager chain.
+_npu_silu_mul = None
+_npu_rmsnorm_cast_before_weight = None
+if _is_npu:
+    try:
+        from sgl_kernel_npu.operators.diffusion import (
+            rmsnorm_cast_before_weight as _npu_rmsnorm_cast_before_weight,
+        )
+        from sgl_kernel_npu.operators.diffusion import silu_mul as _npu_silu_mul
+    except (ImportError, RuntimeError):
+        logger.warning_once(
+            "sgl_kernel_npu lacks a diffusion operator (silu_mul or "
+            "rmsnorm_cast_before_weight); the affected Qwen-Image 2.1 site "
+            "falls back to its eager chain."
+        )
+
 _ROPE_FUSION = BitExactFusionGate("Qwen-Image 2.1 complex RoPE")
 _SILU_MUL_FUSION = BitExactFusionGate("Qwen-Image 2.1 SiLU-mul")
 _XPU_MODULATION_FUSION = BitExactFusionGate(
@@ -108,6 +127,7 @@ _QKV_PACK_FUSION = BitExactFusionGate(
     "Qwen-Image 2.1 packed Q/K/V projection written into the packed QKV buffer"
 )
 _MODULATION_FUSION = BitExactFusionGate("Qwen-Image 2.1 LayerNorm modulation")
+_QK_NORM_NPU_FUSION = BitExactFusionGate("Qwen-Image 2.1 Q/K RMSNorm on NPU")
 
 
 def build_layout(image_slots, image_shapes, axes_dims, device):
@@ -200,6 +220,20 @@ def apply_qk_norm_rope(x, norm, rope):
     ):
         return _QK_ROPE_FUSION.run(
             lambda: qknorm_complex_rope(x, norm.weight, rope, norm.variance_epsilon),
+            lambda: apply_rope(norm(x), rope),
+            logger=logger,
+        )
+    if (
+        _is_npu
+        and _npu_rmsnorm_cast_before_weight is not None
+        and x.is_npu
+        and x.dtype in (torch.float16, torch.bfloat16)
+    ):
+        return _QK_NORM_NPU_FUSION.run(
+            lambda: apply_rope(
+                _npu_rmsnorm_cast_before_weight(x, norm.weight, norm.variance_epsilon),
+                rope,
+            ),
             lambda: apply_rope(norm(x), rope),
             logger=logger,
         )
@@ -543,6 +577,17 @@ class QwenImage21FeedForward(nn.Module):
         if _is_cuda and gate.dtype is torch.bfloat16:
             hidden = _SILU_MUL_FUSION.run(
                 lambda: fused_silu_mul_bitexact(gate, value),
+                lambda: nn.functional.silu(gate) * value,
+                logger=logger,
+            )
+        elif (
+            _is_npu
+            and _npu_silu_mul is not None
+            and gate.is_npu
+            and gate.dtype is torch.bfloat16
+        ):
+            hidden = _SILU_MUL_FUSION.run(
+                lambda: _npu_silu_mul(gate, value),
                 lambda: nn.functional.silu(gate) * value,
                 logger=logger,
             )

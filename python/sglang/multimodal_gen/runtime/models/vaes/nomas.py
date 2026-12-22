@@ -711,7 +711,7 @@ class NomasPixelUMMDecoder(nn.Module):
     @staticmethod
     def prepare_checkpoint_load(weight_files, dtype):
         """Return a meta-model configurator when loading serialized FP8 weights."""
-        from sglang.multimodal_gen.runtime.loader.nomas_weights import (
+        from sglang.multimodal_gen.runtime.loader.checkpoints.nomas import (
             resolve_nomas_vae_checkpoint_configurator,
         )
 
@@ -739,7 +739,7 @@ class NomasPixelUMMDecoder(nn.Module):
 
     @staticmethod
     def checkpoint_key_mapper(name: str) -> str:
-        from sglang.multimodal_gen.runtime.loader.nomas_weights import (
+        from sglang.multimodal_gen.runtime.loader.checkpoints.nomas import (
             map_nomas_vae_checkpoint_key,
         )
 

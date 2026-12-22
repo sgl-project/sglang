@@ -10,8 +10,10 @@ def register_npu_indexer_state(add, pool, draft_pool, total_kv_layers):
 
     if pool.index_head_dim is None:
         return
-    ptrs, lens, item_lens = pool.get_state_buf_infos()
-    layer_ids = pool.get_state_layer_ids()
+    ptrs, lens, item_lens, layer_ids = [], [], [], []
+    if not pool.pd_index_k_with_kv:
+        ptrs, lens, item_lens = pool.get_state_buf_infos()
+        layer_ids = pool.get_state_layer_ids()
     tail_ptrs, tail_lens, tail_items = pool.get_compress_tail_buf_infos()
     if draft_pool is not None:
         draft_pool = draft_pool.layer_router.wrapped_view() or draft_pool
@@ -32,6 +34,7 @@ def register_npu_indexer_state(add, pool, draft_pool, total_kv_layers):
             tail_ptrs += draft_ptrs
             tail_lens += draft_lens
             tail_items += draft_items
-    add(StateType.DSA, ptrs, lens, item_lens, layer_ids=layer_ids)
+    if ptrs or not pool.pd_index_k_with_kv:
+        add(StateType.DSA, ptrs, lens, item_lens, layer_ids=layer_ids)
     if tail_ptrs:
         add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_items)

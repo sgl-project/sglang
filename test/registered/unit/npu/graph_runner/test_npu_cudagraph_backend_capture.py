@@ -31,6 +31,7 @@ def _new_backend(*, is_draft_worker=False):
     backend = object.__new__(NPUCudaGraphBackend)
     backend._graphs = {}
     backend._outputs = {}
+    backend._replayed_graph_keys = set()
     backend._pool = None
     backend._device_module = torch.npu
     backend._capture_stream = None

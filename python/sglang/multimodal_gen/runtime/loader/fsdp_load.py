@@ -45,8 +45,13 @@ from sglang.multimodal_gen.runtime.layers.quantization.bitsandbytes import (
     build_bitsandbytes_4bit_quant_states,
     split_bitsandbytes_4bit_state,
 )
-from sglang.multimodal_gen.runtime.loader import rank_local_checkpoint
+from sglang.multimodal_gen.runtime.loader.checkpoints import (
+    rank_local as rank_local_checkpoint,
+)
 from sglang.multimodal_gen.runtime.loader.host_spill import HostSpill
+from sglang.multimodal_gen.runtime.loader.quantization import (
+    process_model_weights_after_loading,
+)
 from sglang.multimodal_gen.runtime.loader.replicated_weight_copy import (
     replicated_copy_to_device,
     uses_replicated_copy,
@@ -67,9 +72,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import set_mixed_precision_policy
-from sglang.multimodal_gen.runtime.utils.quantization_utils import (
-    process_model_weights_after_loading,
-)
 
 logger = init_logger(__name__)
 

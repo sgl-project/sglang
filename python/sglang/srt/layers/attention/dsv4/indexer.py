@@ -20,7 +20,7 @@ from sglang.kernels.ops.attention.dsv4 import (
     fused_q_indexer_rope_hadamard_fp4_quant,
     fused_q_indexer_rope_hadamard_quant,
     plan_topk_v2,
-    topk_transform_paged,
+    topk_transform_paged_aot,
     topk_transform_paged_v2,
 )
 from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
@@ -368,7 +368,7 @@ def topk_transform_pytorch_vectorized(
     page_size: int,
     out_raw_indices: Optional[torch.Tensor] = None,
 ) -> None:
-    """Vectorized PyTorch fallback for topk_transform_paged.
+    """Vectorized PyTorch fallback for topk_transform_paged_v2.
     All helper tensors (arange, zeros) are cached to avoid device-tensor
     creation during HIP/CUDA graph capture."""
 
@@ -932,7 +932,8 @@ class C4IndexerBackendMixin:
                     row_raw_indices,
                 )
             else:
-                topk_transform_paged(
+                # SGLANG_OPT_USE_TOPK_V2 off, ROCm / XPU only (CUDA always runs v2).
+                topk_transform_paged_aot(
                     logits,
                     c4_seq_lens[rows],
                     page_table[rows],

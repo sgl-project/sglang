@@ -67,6 +67,26 @@ import { config } from "/src/snippets/configs/amazon/ergo.jsx";
 
 <Deployment config={config} agenticLink="agentic-long-context-deployment" />
 
+### NVIDIA ModelOpt NVFP4 checkpoint
+
+Serve [`nvidia/Amazon-FMR-Ergo-NVFP4`](https://huggingface.co/nvidia/Amazon-FMR-Ergo-NVFP4) on one node with four NVIDIA B300 GPUs. The routed experts use the FlashInfer TRT-LLM MoE backend with all-reduce expert parallelism.
+
+This short-request example uses the same 4,096-token context and concurrency of four as the model card's vLLM example. The context includes the prompt, reasoning, and answer. Use a larger context for long reasoning requests.
+
+```bash
+sglang serve \
+  --model-path nvidia/Amazon-FMR-Ergo-NVFP4 \
+  --tp-size 4 --ep-size 4 \
+  --moe-runner-backend flashinfer_trtllm \
+  --moe-a2a-backend none \
+  --dtype bfloat16 \
+  --context-length 4096 \
+  --max-running-requests 4 \
+  --mem-fraction-static 0.84 \
+  --disable-prefill-cuda-graph \
+  --host 127.0.0.1 --port 30000
+```
+
 ## Playground
 
 Use the Playground to explore additional controls on top of the active Deployment command and inspect the exact diff. Any modified command is unverified until tested on your hardware.

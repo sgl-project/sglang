@@ -37,6 +37,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
     UnifiedTreeNode,
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.speculative.verify_progress import VerifyProgress
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kits.unified_radix_cache.config import CacheConfig
 from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
@@ -936,12 +937,11 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
         import sys
         import types
 
-        from sglang.srt.managers.schedule_batch import (
-            ScheduleBatch,
-            mamba_lazy_spec_in_window,
-        )
-        from sglang.srt.managers.scheduler_components.batch_result_processor import (
-            SchedulerBatchResultProcessor,
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
+        from sglang.srt.mem_cache.decode_tracking import (
+            plan_verify_tracking,
+            settle_decode_tracking,
+            verify_can_cross_boundary,
         )
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
         from sglang.srt.runtime_context import get_context
@@ -1128,44 +1128,39 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
 
         # Decode Mamba tracking is suppressed for bidir requests.
         req_sq.kv.set_row_len(126)
-        lazy_sb = ScheduleBatch.__new__(ScheduleBatch)
-        lazy_sb.reqs = [req_sq]
-        lazy_sb._alloc_tracking_slots = lambda candidates: [True] * len(candidates)
-        lazy_sb.mamba_lazy_spec_prepare(mamba_track_interval=64, max_draft_tokens=4)
-        self.assertEqual(lazy_sb.mamba_lazy_spec_track_positions_cpu, [-1])
+        lazy_sb = ScheduleBatch(reqs=[req_sq])
+        lazy_sb.token_to_kv_pool_allocator = SimpleNamespace(
+            storage=None, state=SimpleNamespace(tracks_decode_state=True)
+        )
+        lazy_sb.decode_tracking = plan_verify_tracking(
+            lazy_sb, mamba_track_interval=64, max_span=4
+        )
+        self.assertEqual(lazy_sb.decode_tracking.positions, (-1,))
         req_causal.kv.set_row_len(126)
         self.assertTrue(
-            mamba_lazy_spec_in_window(
-                req=req_causal, mamba_track_interval=64, max_draft_tokens=4
+            verify_can_cross_boundary(
+                req=req_causal, mamba_track_interval=64, max_span=4
             )
         )
-        proc = SimpleNamespace(
-            _mamba_check_track_boundary=lambda *_a: self.fail(
-                "bidir decode must not advance mamba tracking"
+        lazy_sb.spec_algorithm = SimpleNamespace(is_none=lambda: False)
+        with patch("sglang.srt.mem_cache.decode_tracking._verify_boundary") as crossing:
+            settle_decode_tracking(
+                SimpleNamespace(page_size=1),
+                req_sq,
+                lazy_sb,
+                0,
+                verify=VerifyProgress(start=126, end=130, fully_committed=True),
             )
-        )
-        SchedulerBatchResultProcessor._mamba_prefix_cache_update(
-            self=proc,
-            req=req_sq,
-            batch=SimpleNamespace(
-                token_to_kv_pool_allocator=SimpleNamespace(
-                    state=SimpleNamespace(tracks_decode_state=True)
-                )
-            ),
-            result=SimpleNamespace(),
-            i=0,
-        )
+            crossing.assert_not_called()
 
         # Prefill Mamba track end caps at bidir_prefix_len.
-        sb = ScheduleBatch.__new__(ScheduleBatch)
-        sb.model_config = SimpleNamespace(
-            hf_text_config=SimpleNamespace(mamba_chunk_size=64)
+        from sglang.srt.configs.mamba_utils import SnapshotGrid
+        from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
+            encode_track_seqlen,
         )
-        sb.tree_cache = SimpleNamespace(page_size=1)
-        sb.req_to_token_pool = SimpleNamespace(
-            get_mamba_ping_pong_other_idx=lambda idx: 1 - idx
-        )
-        sb.token_to_kv_pool_allocator = SimpleNamespace()
+        from sglang.srt.mem_cache.prefill_checkpoint import prepare_checkpoint
+
+        pool = SimpleNamespace(get_mamba_ping_pong_other_idx=lambda idx: 1 - idx)
         req_pref = Req(
             rid="pref",
             origin_input_text="",
@@ -1178,21 +1173,30 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
         req_pref.kv.mamba_next_track_idx = 0
         with (
             patch(
-                "sglang.srt.managers.schedule_batch.mamba_cache_chunk_size",
+                "sglang.srt.mem_cache.prefill_checkpoint.mamba_cache_chunk_size",
                 return_value=64,
             ),
             patch(
-                "sglang.srt.managers.schedule_batch.mamba_checkpoint_grid",
+                "sglang.srt.mem_cache.prefill_checkpoint.mamba_checkpoint_grid",
                 return_value=64,
             ),
             patch(
-                "sglang.srt.managers.schedule_batch.kv_storage_of",
+                "sglang.srt.mem_cache.prefill_checkpoint.kv_storage_of",
                 return_value=SimpleNamespace(advance=lambda *_a, **_kw: None),
             ),
         ):
-            entry = sb._mamba_radix_cache_v2_req_prepare_for_extend(req_pref)
-        self.assertTrue(entry.track_mask)
-        self.assertEqual(entry.track_seqlen, 65)
+            entry = prepare_checkpoint(
+                req_pref,
+                tree_page=1,
+                snapshots=SnapshotGrid(64),
+                pool=pool,
+                allocator=SimpleNamespace(),
+            )
+        self.assertEqual(entry.depth, 64)
+        self.assertEqual(
+            encode_track_seqlen(entry, req_pref, snapshots=SnapshotGrid(64)),
+            65,
+        )
 
         # Decode prepare_for_decode clears track masks on bidir requests only.
         dec_bidir = Req(
@@ -1230,7 +1234,7 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
         dec_sb.token_to_kv_pool_allocator = SimpleNamespace(page_size=1)
         with (
             patch(
-                "sglang.srt.managers.schedule_batch.get_exec",
+                "sglang.srt.mem_cache.decode_tracking.get_exec",
                 return_value=SimpleNamespace(
                     mamba=SimpleNamespace(
                         enable_mamba_extra_buffer=True,
@@ -1240,7 +1244,7 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
                 ),
             ),
             patch(
-                "sglang.srt.managers.schedule_batch.mamba_track_grid",
+                "sglang.srt.mem_cache.decode_tracking.mamba_track_grid",
                 return_value=64,
             ),
             patch(
@@ -1257,10 +1261,9 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
             ),
             patch.object(torch.Tensor, "pin_memory", lambda self: self),
         ):
-            # Test both hit (63->64) and next-step overlap boundary (62->63).
-            for start_len, expected_mask, expected_next in (
-                (63, [False, True], [False, False]),
-                (62, [False, False], [False, True]),
+            for start_len, expected_mask in (
+                (63, [False, True]),
+                (62, [False, False]),
             ):
                 dec_sb.seq_lens = torch.tensor(
                     [start_len, start_len], dtype=torch.int64
@@ -1272,8 +1275,9 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
                     [start_len, start_len], dtype=torch.int64
                 )
                 dec_sb.prepare_for_decode()
-                self.assertEqual(dec_sb.mamba_track_mask_cpu, expected_mask)
-                self.assertEqual(dec_sb.mamba_track_mask_next_cpu, expected_next)
+                self.assertEqual(
+                    dec_sb.decode_tracking.boundaries.mask, tuple(expected_mask)
+                )
 
 
 if __name__ == "__main__":

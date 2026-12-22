@@ -22,7 +22,7 @@ from typing import (
 import torch
 import triton
 
-from sglang.kernels.ops.attention.dsv4 import topk_transform_paged
+from sglang.kernels.ops.attention.dsv4 import topk_transform_paged_aot
 from sglang.kernels.ops.attention.dsv4.candidate_blocks_hip import (
     CandidateBlocks,
     cat_candidate_blocks,
@@ -446,7 +446,7 @@ def low_ratio_index_topk_hip_decode(
         scores = torch.empty(
             (page_indices.shape[0], 1), dtype=torch.float32, device=pos.device
         )
-        topk_transform_paged(
+        topk_transform_paged_aot(
             scores,
             indexer_metadata.compressed_seq_lens,
             indexer_metadata.page_table,

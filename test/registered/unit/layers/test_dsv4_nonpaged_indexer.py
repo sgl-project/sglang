@@ -305,6 +305,31 @@ class TestPagedIndexerMetadataChunking(CustomTestCase):
             [r.shape[0] for r in plan_rows[1:]], [c.stop - c.start for c in chunks]
         )
 
+    def test_torch_low_ratio_selector_consumes_prepared_plans(self):
+        from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+        from sglang.srt.layers.attention.dsv4.v41_indexer import selector
+
+        topk = selector.TopKSelector(DSATopKBackend.TORCH)
+        metadata, _, _ = self._build(
+            num_rows=4,
+            budget=None,
+            use_topk_v2=topk.backend.should_use_topk_v2(),
+            compress_ratio=2,
+        )
+        logits = torch.empty(4, 16)
+        out = torch.empty(4, 8, dtype=torch.int32)
+        with patch.object(selector, "topk_transform_paged_v2") as transform:
+            topk.paged_from_metadata(logits, metadata, out)
+            self.assertIs(transform.call_args.args[-1], metadata.topk_metadata)
+            rows = slice(0, 2)
+            with self.assertRaisesRegex(AssertionError, "missing top-k"):
+                topk.paged_from_metadata(logits[rows], metadata, out, rows=rows)
+            chunk_plan = torch.empty((3, 2), dtype=torch.int32)
+            topk.paged_from_metadata(
+                logits[rows], metadata, out, rows=rows, plan=chunk_plan
+            )
+            self.assertIs(transform.call_args.args[-1], chunk_plan)
+
     def test_varlen_schedules_take_per_row_lens_and_chunk_indices(self):
         num_rows, group = 4096, 2
         metadata, deep_gemm, _ = self._build(

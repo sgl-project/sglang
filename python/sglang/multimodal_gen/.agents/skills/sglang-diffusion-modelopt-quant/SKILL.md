@@ -42,7 +42,7 @@ Read these sources before changing code:
 - SGLang diffusion quant runtime:
   - `python/sglang/multimodal_gen/runtime/layers/quantization/modelopt_fp8.py`
   - `python/sglang/multimodal_gen/runtime/layers/quantization/modelopt_quant.py`
-  - `python/sglang/multimodal_gen/runtime/utils/quantization_utils.py`
+  - `python/sglang/multimodal_gen/runtime/loader/quantization.py`
   - `python/sglang/multimodal_gen/runtime/loader/transformer_load_utils.py`
 - Helper tools in this repo:
   - [`python/sglang/multimodal_gen/tools/build_modelopt_fp8_transformer.py`](../../../tools/build_modelopt_fp8_transformer.py)
@@ -433,7 +433,7 @@ When documenting results:
 | `runtime/layers/quantization/__init__.py` | registers diffusion quant methods |
 | `runtime/layers/quantization/modelopt_fp8.py` | static per-tensor ModelOpt FP8 path used by flat `quant_method=modelopt` exports |
 | `runtime/layers/quantization/modelopt_quant.py` | ModelOpt FP8 and NVFP4 runtime loading |
-| `runtime/utils/quantization_utils.py` | resolves flat ModelOpt configs and reconstructs NVFP4 config from metadata |
+| `runtime/loader/quantization.py` | resolves flat ModelOpt configs and reconstructs NVFP4 config from metadata |
 | `runtime/loader/transformer_load_utils.py` | guards incompatible FP8 offload modes |
 | `runtime/models/dits/flux_2.py` | packed-QKV handling for the packed FLUX.2 NVFP4 family |
 | `tools/build_modelopt_fp8_transformer.py` | Build an SGLang-loadable FP8 transformer from a ModelOpt export |
