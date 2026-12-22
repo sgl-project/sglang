@@ -872,9 +872,12 @@ class TestPrefillAdder(CustomTestCase):
                     token_to_kv_pool_allocator=allocator,
                 )
                 retirer = MagicMock()
-                retirer.retract.side_effect = lambda *_args, **_kwargs: (
+
+                def retract(*_args, **_kwargs):
                     allocator.free_segment(kv_indices[16:47], start_pos=16)
-                )
+                    return True
+
+                retirer.retract.side_effect = retract
                 new_req = self.create_mock_req(
                     "new", priority=1, max_new_tokens=new_tokens
                 )
