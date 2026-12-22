@@ -1789,6 +1789,8 @@ class HybridReqToTokenPool(ReqToTokenPool):
         )
         if self.state is not None:
             self.state.enable_nvfp4_direct_tracking = enable_nvfp4_direct_tracking
+            if self.state.tracks_in_ckpt_pool and self.mamba_ckpt_pool.ple is not None:
+                self.mamba_ckpt_pool.ple.enable_direct_tracking()
 
     def _init_mamba_pool(
         self,
@@ -1887,17 +1889,9 @@ class HybridReqToTokenPool(ReqToTokenPool):
             mamba_layer_ids=mamba_layer_ids,
             device=device,
             slot_backing=self.mamba_backing,
+            short_conv_pool=self.short_conv_pool,
+            ngram_pool=self.ngram_pool,
         )
-        if self.mamba_ckpt_pool is not None and (
-            self.short_conv_pool.enabled or self.ngram_pool.enabled
-        ):
-            # The int8 checkpoint pool frees the bf16 slot after donating its state,
-            # taking the bf16-slot-indexed PLE side states with it.
-            raise ValueError(
-                "--enable-int8-mamba-checkpoint is incompatible with Qwen4-Exp "
-                "PLE side states"
-            )
-
         self.device = device
         req_pool_size = self.req_to_token.shape[0]
         self.req_index_to_mamba_index_mapping: torch.Tensor = torch.zeros(

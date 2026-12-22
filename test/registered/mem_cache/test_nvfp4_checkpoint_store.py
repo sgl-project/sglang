@@ -117,6 +117,66 @@ class TestNvfp4CheckpointCodecCPU(unittest.TestCase):
             )
         )
 
+    def test_ple_donate_reuse_and_branch(self):
+        from sglang.srt.mem_cache.ple_state_pool import (
+            NGramPool,
+            PLECheckpoint,
+            ShortConvPool,
+        )
+
+        kw = dict(
+            num_layers=2,
+            num_slots=6,
+            num_heads=4,
+            head_v_dim=32,
+            head_k_dim=64,
+            conv_shapes=[],
+            conv_dtype=torch.bfloat16,
+            temporal_dtype=torch.bfloat16,
+            codec=MambaStateCodec("nvfp4", (4, 32, 64), torch.bfloat16),
+        )
+        pool = MambaCheckpointPool(**kw, device="cpu")
+        active = SimpleNamespace(
+            mamba_cache=SimpleNamespace(
+                temporal=torch.randn(2, 4, 4, 32, 64, dtype=torch.bfloat16), conv=[]
+            )
+        )
+        conv = ShortConvPool(
+            size=3,
+            layer_ids=[1, 7],
+            state_shape=(8, 9),
+            dtype=torch.bfloat16,
+            device="cpu",
+        )
+        history = NGramPool(size=3, context_len=2, eos_token_id=17, device="cpu")
+        pool.ple = PLECheckpoint(conv, history, pool.num_slots)
+        estimate = pool.estimate_mem_usage_bytes(
+            **kw, ple_bytes_per_slot=2 * 8 * 9 * 2 + 16
+        )
+        self.assertEqual(estimate["total"], pool.mem_usage_bytes())
+        src = torch.tensor([1])
+        slot = torch.tensor([6])
+        conv.conv_state[:, src] = torch.randn(2, 1, 8, 9, dtype=torch.bfloat16)
+        original = conv.conv_state[:, src].clone()
+        ids = torch.tensor([[2**24 + 1, 17]])
+        history.set_context(src, ids)
+        pool.store_from_active(active, src, slot)
+        conv.reset_slots(src)
+        history.reset_slots(src)
+        for target in (2, 3):
+            dst = torch.tensor([target])
+            pool.load_to_active(active, slot, dst)
+            self.assertTrue(torch.equal(conv.conv_state[:, dst], original))
+            self.assertTrue(torch.equal(history.get_context(dst), ids))
+            conv.reset_slots(dst)
+            history.reset_slots(dst)
+        pool.ple.enable_direct_tracking()
+        self.assertIs(conv.track_pool, pool.ple.conv)
+        history.track_pool.set_context(slot, ids + 1)
+        self.assertTrue(torch.equal(history.get_context(src), torch.full_like(ids, 17)))
+        pool.load_to_active(active, slot, src)
+        self.assertTrue(torch.equal(history.get_context(src), ids + 1))
+
 
 class TestNvfp4CheckpointServerArgs(unittest.TestCase):
     def test_legacy_checkpoint_aliases(self):
@@ -244,6 +304,87 @@ class TestNvfp4CheckpointServerArgs(unittest.TestCase):
 
 @unittest.skipUnless(_cuda_supports_fp8(), "needs CUDA SM89+ GPU")
 class TestNvfp4CheckpointTritonGPU(unittest.TestCase):
+    def test_ple_varlen_writes_to_separate_track_pool(self):
+        from sglang.kernels.ops.mamba.qwen4_short_conv import fused_qwen4_varlen_conv
+
+        x = torch.randn(15, 128, device="cuda", dtype=torch.bfloat16)
+        state = x.new_zeros((3, 128, 9))
+        track = x.new_full((8, 128, 9), -1)
+        weight = x.new_ones((128, 1, 4))
+
+        def idx(values):
+            return torch.tensor(values, device="cuda", dtype=torch.long)
+
+        fused_qwen4_varlen_conv(
+            x,
+            weight,
+            state,
+            idx([1, 2]),
+            idx([0, 12, 15]),
+            idx([0] * 12 + [1] * 3),
+            idx(list(range(12)) + [0, 1, 2]),
+            3,
+            track_indices=idx([7, 0]),
+            track_offsets=idx([10, 1]),
+            track_state=track,
+        )
+        self.assertTrue(torch.equal(state[1], x[3:12].T))
+        self.assertTrue(torch.equal(track[7], x[1:10].T))
+        self.assertTrue((track[:7] == -1).all().item())
+
+    def test_ple_checkpoint_after_capture(self):
+        from sglang.srt.mem_cache.ple_state_pool import (
+            NGramPool,
+            PLECheckpoint,
+            ShortConvPool,
+        )
+        from sglang.srt.mem_cache.state_vmm_backing import SlotStateVmmOwner
+
+        owner = SlotStateVmmOwner(device="cuda", reserved_slots=128)
+        try:
+            conv = ShortConvPool(
+                size=128,
+                layer_ids=[1, 5],
+                state_shape=(64, 9),
+                dtype=torch.bfloat16,
+                device="cuda",
+                slot_backing=owner,
+            )
+            history = NGramPool(
+                size=128,
+                context_len=2,
+                eos_token_id=17,
+                device="cuda",
+                slot_backing=owner,
+            )
+            ple = PLECheckpoint(conv, history, 256, owner)
+            ple.enable_direct_tracking()
+            ptr = conv.track_pool.layer_cache(5).data_ptr()
+            owner.finalize(4)
+            conv.finalize_slots(4)
+            history.finalize_slots(4)
+            ple.finalize_slots(8)
+            self.assertEqual(conv.track_pool.layer_cache(5).data_ptr(), ptr)
+            self.assertEqual(conv.track_pool.layer_cache(5).shape[0], 9)
+            self.assertEqual(history.track_pool.context.shape, (9, 2))
+            self.assertTrue((history.track_pool.context == 17).all().item())
+            idx = torch.tensor([8], device="cuda")
+            dst = torch.tensor([4], device="cuda")
+            conv.track_pool.layer_cache(5)[idx] = 3
+            history.track_pool.set_context(
+                idx, torch.tensor([[17, 2**24 + 1]], device="cuda")
+            )
+            ple.restore(idx, dst)
+            self.assertTrue((conv.layer_cache(5)[dst] == 3).all().item())
+            self.assertTrue(
+                torch.equal(
+                    history.get_context(dst), history.track_pool.get_context(idx)
+                )
+            )
+        finally:
+            torch.cuda.synchronize()
+            owner.close()
+
     def test_checkpoint_pool_after_capture(self):
         from sglang.srt.mem_cache.state_vmm_backing import SlotStateVmmOwner
 

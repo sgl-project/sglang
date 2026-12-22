@@ -46,6 +46,11 @@ from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
 from sglang.srt.runtime_context import get_exec
 
 if TYPE_CHECKING:
+    from sglang.srt.mem_cache.ple_state_pool import (
+        NGramPool,
+        PLECheckpoint,
+        ShortConvPool,
+    )
     from sglang.srt.mem_cache.pool_host.mamba_state_codec import MambaStateCodec
     from sglang.srt.mem_cache.state_vmm_backing import SlotStateVmmOwner
 
@@ -331,6 +336,7 @@ class MambaCheckpointPool:
     ):
         self.num_slots = num_slots
         self.device = device
+        self.ple: Optional[PLECheckpoint] = None
         # With a backing owner, ``num_slots`` is the reservation: two checkpoint
         # slots per state slot, backed after capture (finalize_slots).
         self.codec = codec
@@ -382,6 +388,8 @@ class MambaCheckpointPool:
         self.temporal.num_slots = num_slots + 1
         self.conv = [backing.live_view(c) for c in self.conv]
         self.num_slots = num_slots
+        if self.ple is not None:
+            self.ple.finalize_slots(num_slots)
         self.allocator.resize(num_slots)
 
     # ---- lifecycle (delegates to the embedded allocator) ----
@@ -405,8 +413,12 @@ class MambaCheckpointPool:
     # ---- state transfer between the active MambaPool and this store ----
 
     def store_from_active(self, active_mamba_pool, active_slots, ckpt_slots) -> None:
-        """Quantize temporal + copy conv from the active pool into checkpoint slots
-        (the radix donate / cache-store)."""
+        """Publish a complete snapshot from the active pool."""
+        self._store_gdn(active_mamba_pool, active_slots, ckpt_slots)
+        if self.ple is not None:
+            self.ple.store(active_slots, ckpt_slots)
+
+    def _store_gdn(self, active_mamba_pool, active_slots, ckpt_slots):
         cache = active_mamba_pool.mamba_cache
         self.temporal.store_from_pool(cache.temporal, active_slots, ckpt_slots)
         for i, c in enumerate(self.conv):
@@ -419,7 +431,11 @@ class MambaCheckpointPool:
         active_slots: torch.Tensor,
         ckpt_slots: torch.Tensor,
     ) -> None:
-        """Async masked encode + conv copy for CUDA-graph-safe decode tracking."""
+        """Async masked encode + conv copy for CUDA-graph-safe decode tracking.
+
+        Qwen4 writes its own PLE snapshots at the model boundary. The final GDN
+        layer runs before the N-gram commit and cannot snapshot its active row.
+        """
         cache = active_mamba_pool.mamba_cache
         if (
             isinstance(self.temporal, Nvfp4CheckpointStore)
@@ -439,9 +455,7 @@ class MambaCheckpointPool:
             return
         valid = mask.bool() & (active_slots >= 0) & (ckpt_slots >= 0)
         if valid.any():
-            self.store_from_active(
-                active_mamba_pool, active_slots[valid], ckpt_slots[valid]
-            )
+            self._store_gdn(active_mamba_pool, active_slots[valid], ckpt_slots[valid])
 
     def store_layer_states(
         self, layer: int, src_states: torch.Tensor, ckpt_slots: torch.Tensor
@@ -456,6 +470,8 @@ class MambaCheckpointPool:
         self.temporal.copy_to_pool(cache.temporal, ckpt_slots, active_slots)
         for i, c in enumerate(self.conv):
             cache.conv[i][:, active_slots] = c[:, ckpt_slots].to(cache.conv[i].dtype)
+        if self.ple is not None:
+            self.ple.restore(ckpt_slots, active_slots)
 
     @staticmethod
     def estimate_mem_usage_bytes(
@@ -469,6 +485,7 @@ class MambaCheckpointPool:
         conv_dtype: torch.dtype,
         temporal_dtype: torch.dtype,
         codec: Optional[MambaStateCodec] = None,
+        ple_bytes_per_slot: int = 0,
     ) -> dict:
         """Estimate the pool's HBM footprint (bytes) WITHOUT allocating, so a
         caller can check it against free memory before construction. Mirrors the
@@ -494,12 +511,16 @@ class MambaCheckpointPool:
             "qdata": qdata,
             "scale": scale,
             "conv": conv,
-            "total": qdata + scale + conv,
+            "total": qdata + scale + conv + slots * ple_bytes_per_slot,
         }
 
     def mem_usage_bytes(self) -> int:
         conv_bytes = sum(c.numel() * c.element_size() for c in self.conv)
-        return self.temporal.mem_usage_bytes() + conv_bytes
+        return (
+            self.temporal.mem_usage_bytes()
+            + conv_bytes
+            + (self.ple.mem_usage_bytes() if self.ple else 0)
+        )
 
 
 def resolve_mamba_checkpoint_format(mamba_cfg) -> Optional[str]:
@@ -535,6 +556,8 @@ def maybe_init_int8_mamba_checkpoint_pool(
     mamba_layer_ids: List[int],
     device: str,
     slot_backing: Optional[SlotStateVmmOwner] = None,
+    short_conv_pool: Optional[ShortConvPool] = None,
+    ngram_pool: Optional[NGramPool] = None,
 ) -> Optional[MambaCheckpointPool]:
     """Build the optional compressed ``MambaCheckpointPool`` (int8 or nvfp4)
     when ``--mamba-checkpoint-format`` (or legacy ``--enable-int8-mamba-checkpoint``)
@@ -581,7 +604,24 @@ def maybe_init_int8_mamba_checkpoint_pool(
             checkpoint_format, (H, d_v, d_k), cache_params.dtype.temporal
         )
 
-    est = MambaCheckpointPool.estimate_mem_usage_bytes(**kwargs, codec=codec)
+    ple_bytes = 0
+    if (
+        short_conv_pool is not None
+        and ngram_pool is not None
+        and (short_conv_pool.enabled or ngram_pool.enabled)
+    ):
+        if checkpoint_format != "nvfp4":
+            raise ValueError(
+                "INT8 Mamba checkpoints are incompatible with Qwen4 PLE side states"
+            )
+        ple_bytes = sum(
+            t.nbytes // (mamba_size + 1)
+            for t in (short_conv_pool.conv_state, ngram_pool.context)
+            if t is not None
+        )
+    est = MambaCheckpointPool.estimate_mem_usage_bytes(
+        **kwargs, codec=codec, ple_bytes_per_slot=ple_bytes
+    )
     free_bytes = None
     if isinstance(device, str) and device.startswith("cuda"):
         try:
@@ -593,6 +633,7 @@ def maybe_init_int8_mamba_checkpoint_pool(
         f"{est['total'] / GB:.2f}GB (qdata {est['qdata'] / GB:.2f} + scale "
         f"{est['scale'] / GB:.2f} + conv {est['conv'] / GB:.2f}); active mamba "
         f"pool {mamba_size} slots"
+        + (f"; PLE {ple_bytes} bytes/slot" if ple_bytes else "")
         + (f"; free HBM {free_bytes / GB:.2f}GB" if free_bytes is not None else "")
     )
     if slot_backing is None and free_bytes is not None and est["total"] >= free_bytes:
@@ -605,6 +646,10 @@ def maybe_init_int8_mamba_checkpoint_pool(
     pool = MambaCheckpointPool(
         device=device, codec=codec, slot_backing=slot_backing, **kwargs
     )
+    if ple_bytes:
+        from sglang.srt.mem_cache.ple_state_pool import PLECheckpoint
+
+        pool.ple = PLECheckpoint(short_conv_pool, ngram_pool, ckpt_size, slot_backing)
     if checkpoint_format == "nvfp4":
         _warmup_nvfp4_checkpoint_kernels(pool, cache_params)
     return pool

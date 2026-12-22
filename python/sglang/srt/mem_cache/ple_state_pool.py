@@ -55,10 +55,12 @@ class ShortConvPool:
         enable_memory_saver: bool = False,
         speculative_num_draft_tokens: Optional[int] = None,
         slot_backing: Optional[SlotStateVmmOwner] = None,
+        slot_scale: int = 1,
     ):
         self.size = size
         self.device = device
         self._slot_backing = slot_backing
+        self.track_pool = None
         self.layer_map = {layer_id: i for i, layer_id in enumerate(layer_ids)}
         self.conv_state = None
         self.intermediate_conv_state = None
@@ -83,7 +85,9 @@ class ShortConvPool:
             self.conv_state = (
                 torch.zeros(size=conv_shape, dtype=dtype, device=device)
                 if slot_backing is None
-                else slot_backing.alloc(conv_shape, dtype, slot_dim=1)
+                else slot_backing.alloc(
+                    conv_shape, dtype, slot_dim=1, slot_scale=slot_scale
+                )
             )
             if speculative_num_draft_tokens is not None:
                 self.intermediate_conv_state = torch.zeros(
@@ -168,9 +172,11 @@ class NGramPool:
         enable_memory_saver: bool = False,
         speculative_num_draft_tokens: Optional[int] = None,
         slot_backing: Optional[SlotStateVmmOwner] = None,
+        slot_scale: int = 1,
     ):
         self.size = size
         self._slot_backing = slot_backing
+        self.track_pool = None
         self.context_len = context_len
         self.eos_token_id = eos_token_id
         self.device = device
@@ -206,6 +212,7 @@ class NGramPool:
                     torch.long,
                     slot_dim=0,
                     fill=eos_token_id,
+                    slot_scale=slot_scale,
                 )
             )
             if speculative_num_draft_tokens is not None:
@@ -284,3 +291,64 @@ class NGramPool:
         """Yield replicated request-wide N-gram history for PD transfer."""
         if self.context is not None:
             yield "ple_ngram", self.context, None, PLE_NGRAM_STATE_LAYER_ID
+
+
+class PLECheckpoint:
+    """Native PLE snapshots indexed by the same slots as the compressed GDN state."""
+
+    def __init__(
+        self,
+        short_conv: ShortConvPool,
+        ngram: NGramPool,
+        size: int,
+        slot_backing: Optional[SlotStateVmmOwner] = None,
+    ):
+        self.active_conv = short_conv
+        self.active_ngram = ngram
+        conv = short_conv.conv_state
+        self.conv = ShortConvPool(
+            size=size,
+            state_shape=tuple(conv.shape[2:]) if conv is not None else None,
+            layer_ids=list(short_conv.layer_map),
+            dtype=conv.dtype if conv is not None else torch.bfloat16,
+            device=short_conv.device,
+            slot_backing=slot_backing,
+            slot_scale=2,
+        )
+        self.ngram = NGramPool(
+            size=size,
+            context_len=ngram.context_len,
+            eos_token_id=ngram.eos_token_id,
+            device=ngram.device,
+            slot_backing=slot_backing,
+            slot_scale=2,
+        )
+
+    def enable_direct_tracking(self) -> None:
+        # Keep reads and working writes on the active pools. Tracking indices
+        # address the checkpoint pools even when the two slot IDs coincide.
+        self.active_conv.track_pool = self.conv
+        self.active_ngram.track_pool = self.ngram
+
+    def finalize_slots(self, size: int) -> None:
+        self.conv.finalize_slots(size)
+        self.ngram.finalize_slots(size)
+
+    def store(self, active: torch.Tensor, checkpoint: torch.Tensor) -> None:
+        if self.conv.enabled:
+            self.conv.conv_state[:, checkpoint] = self.active_conv.conv_state[:, active]
+        if self.ngram.enabled:
+            self.ngram.set_context(checkpoint, self.active_ngram.get_context(active))
+
+    def restore(self, checkpoint: torch.Tensor, active: torch.Tensor) -> None:
+        if self.conv.enabled:
+            self.active_conv.conv_state[:, active] = self.conv.conv_state[:, checkpoint]
+        if self.ngram.enabled:
+            self.active_ngram.set_context(active, self.ngram.get_context(checkpoint))
+
+    def mem_usage_bytes(self) -> int:
+        return sum(
+            t.nbytes
+            for t in (self.conv.conv_state, self.ngram.context)
+            if t is not None
+        )

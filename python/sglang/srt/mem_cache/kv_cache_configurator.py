@@ -4488,6 +4488,32 @@ class KVCacheConfigurator:
         )
         stage_per_req = int(per_req * pp_layer_scale)
 
+        # PLE is replicated across TP ranks. Both pools need a complete
+        # ShortConv window per PLE layer and one shared int64 token history.
+        ple_bytes = 0
+        if ckpt_fmt is not None and getattr(config, "short_conv_layer_ids", None):
+            if ckpt_fmt != "nvfp4":
+                raise ValueError(
+                    "INT8 Mamba checkpoints are incompatible with Qwen4 PLE side states"
+                )
+            if (
+                not self.spec_algorithm.is_none()
+                or self.pp_size != 1
+                or get_disagg().disaggregation_mode != "null"
+                or get_disagg().enable_pd_role_switch
+            ):
+                raise ValueError(
+                    "Qwen4 PLE NVFP4 checkpoints require non-speculative, non-disaggregated serving with PP=1"
+                )
+            channels, width = config.short_conv_state_shape
+            ple_bytes = (
+                len(config.short_conv_layer_ids)
+                * channels
+                * width
+                * config.mamba2_cache_params.dtype.conv.itemsize
+                + config.ngram_context_len * torch.long.itemsize
+            )
+
         has_spec_dec = not self.spec_algorithm.is_none()
         # ReplaySSM drops the per-step intermediate_ssm scratch, so its mamba budget
         # no longer reserves the (1 + D/ratio) intermediate factor -- the whole
@@ -4556,8 +4582,10 @@ class KVCacheConfigurator:
             attn_dp_size=self.attn_dp_size,
             pre_alloc_rows=decode_pre_alloc_size,
         )
-        extra_per_slot = replayssm_ring_per_slot + int(
-            self.extra_mamba_cache_bytes_per_req * pp_layer_scale
+        extra_per_slot = (
+            replayssm_ring_per_slot
+            + int(self.extra_mamba_cache_bytes_per_req * pp_layer_scale)
+            + ple_bytes
         )
         fixed_state_bytes = replayssm_fixed_bytes
         if self.extra_mamba_cache_bytes_per_request_row:
@@ -4829,6 +4857,7 @@ class KVCacheConfigurator:
                 conv_dtype=cache_params.dtype.conv,
                 temporal_dtype=cache_params.dtype.temporal,
                 codec=codec,
+                ple_bytes_per_slot=ple_bytes,
             )["total"]
             logger.info(
                 f"Reserving {ckpt_pool_bytes / (1 << 30):.2f}GB inside --mem-fraction-static "

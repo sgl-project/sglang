@@ -2263,7 +2263,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mamba-checkpoint-format`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Choose the format for the separate GPU prefix checkpoint pool. NVFP4 requires BF16 recurrent state. On eligible GDN models with extra-buffer tracking, snapshots go directly to the checkpoint pool. Cache hits restore all layers to BF16 before the forward pass. Do not combine checkpoint storage with HiCache, unified memory, LMCache, or a custom radix cache backend.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Choose the format for the separate GPU prefix checkpoint pool. NVFP4 requires BF16 recurrent state. On eligible GDN models with extra-buffer tracking, snapshots go directly to the checkpoint pool. Cache hits restore all layers to BF16 before the forward pass. For Qwen4 with PLE, use NVFP4 with <code>--mamba-ssm-dtype bfloat16</code>, PP=1, and no speculative decoding or prefill/decode disaggregation. The ShortConv window retains its original dtype and the N-gram history retains int64 token IDs. Do not combine checkpoint storage with HiCache, unified memory, LMCache, or a custom radix cache backend.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None` (disabled)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>none</code>, <code>int8</code>, <code>nvfp4</code></td>
     </tr>
