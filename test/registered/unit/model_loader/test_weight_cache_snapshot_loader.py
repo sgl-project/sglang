@@ -185,6 +185,9 @@ class _MemorySource(snapshot_loader.SnapshotSource, snapshot_loader.SnapshotPubl
         self.commits = {} if commits is None else commits
         self.revision = checkpoint_id
         self.publish_transport = publish_transport
+        self._last_export = None
+        self._previous = {}
+        self._revoked = set()
 
     def checkpoint_id(self, model_config):
         return self.revision
@@ -208,16 +211,35 @@ class _MemorySource(snapshot_loader.SnapshotSource, snapshot_loader.SnapshotPubl
         self.staged[tag, manifest.version] = (manifest, self.publish_transport)
 
     def commit(self, *, group_tag, version):
+        key = (group_tag, version)
+        if key in self._revoked:
+            raise RuntimeError("Cannot commit a revoked version")
+        if key in self._previous:
+            return
+        self._previous[key] = self.commits.get(group_tag)
         self.commits[group_tag] = version
 
     def discard(self, *, tag, group_tag, version):
+        self._revoked.add((group_tag, version))
         if self.commits.get(group_tag) == version:
-            self.commits.pop(group_tag)
+            previous = self._previous.get((group_tag, version))
+            # A stale discard may already have revoked an earlier commit.
+            while (group_tag, previous) in self._revoked:
+                previous = self._previous.get((group_tag, previous))
+            if previous is None:
+                self.commits.pop(group_tag)
+            else:
+                self.commits[group_tag] = previous
         self.staged.pop((tag, version), None)
 
     def get_export_transport(self):
-        if self.publish_transport is None:
+        # An injected transport is for one attempt, including failed attempts.
+        if (
+            self.publish_transport is None
+            or self.publish_transport is self._last_export
+        ):
             self.publish_transport = _MemoryTransport()
+        self._last_export = self.publish_transport
         return self.publish_transport
 
 
@@ -382,19 +404,42 @@ class TestSnapshotLoader(CustomTestCase):
             snapshot_loader.SnapshotLoader(_load_config())
 
     def test_publisher_can_start_from_a_checkpoint_without_a_source(self):
-        publisher = _MemorySource()
+        publisher = _MemoryStore(checkpoint_id="raw")
         loader = snapshot_loader.SnapshotLoader(_load_config(), publisher=publisher)
+        reader = snapshot_loader.SnapshotLoader(_load_config(), sources=[publisher])
         with (
             self._owner_parts(),
-            mock.patch.object(
-                snapshot_loader, "path_checkpoint_id", return_value="raw"
-            ),
+            _topology(),
+            _mock_snapshot_install(),
+            mock.patch.object(validator, "validate"),
         ):
             _, manifest = self._publish(loader, _MemoryTransport())
+            reader.load_model(model_config=_model_config(), device_config=_CPU)
 
         self.assertIs(loader.origin, snapshot_loader.WeightsOrigin.RAW)
+        self.assertIs(reader.origin, snapshot_loader.WeightsOrigin.SNAPSHOT)
         self.assertEqual(manifest.spec_digest, _spec_digest(checkpoint_id="raw"))
         self.assertEqual(list(publisher.commits.values()), [manifest.version])
+
+    def test_inconsistent_checkpoint_ids_abort_before_lookup(self):
+        peer = _MemorySource(checkpoint_id="rev1")
+        store = _MemoryStore(checkpoint_id="rev2")
+        for sources, publisher in (([peer, store], None), ([peer], store)):
+            loader = snapshot_loader.SnapshotLoader(
+                _load_config(), sources=sources, publisher=publisher
+            )
+            sync = _sync_failing_at()
+            with (
+                self.subTest(publisher=publisher),
+                _topology(),
+                mock.patch.object(snapshot_loader, "sync_ranks", sync),
+                mock.patch.object(peer, "get_committed_version") as lookup,
+                self.assertRaisesRegex(RuntimeError, "disagree on checkpoint identity"),
+            ):
+                loader.load_model(model_config=_model_config(), device_config=_CPU)
+            lookup.assert_not_called()
+            self.assertEqual(len(sync.calls), 1)
+            self.assertIn("checkpoint identity", sync.calls[0].error)
 
     def test_owner_records_construction_between_construct_and_load_weights(self):
         seen, transport = {}, _MemoryTransport()
@@ -523,6 +568,13 @@ class TestSnapshotLoader(CustomTestCase):
                 owner.publish_snapshot()
 
     def test_peer_hit_can_publish_to_store_and_reload_without_raw_weights(self):
+        def install(*, skeleton, storages, **kwargs):
+            skeleton.proj.weight = nn.Parameter(
+                storages["proj"].view(torch.float32).view(2, 2)
+            )
+            skeleton.register_buffer("buf", storages["buf"])
+            return skeleton
+
         metadata = {
             "proj": StorageMeta(nbytes=16, device="cpu", sharing="shared_ro"),
             "buf": StorageMeta(nbytes=4, device="cpu"),
@@ -540,7 +592,7 @@ class TestSnapshotLoader(CustomTestCase):
         with (
             self._owner_parts(),
             _topology(),
-            _mock_snapshot_install(),
+            mock.patch.object(load_diff, "install", install),
             mock.patch.object(validator, "validate"),
             mock.patch.object(
                 load_diff, "export", side_effect=AssertionError("re-export")
@@ -566,40 +618,95 @@ class TestSnapshotLoader(CustomTestCase):
                 torch.testing.assert_close(store.publish_transport.published[key], data)
 
             # On restart the peer is gone. Use the stored version without rewriting it.
-            peer.found = None
-            loader.load_model(model_config=_model_config(), device_config=_CPU)
+            restarted = snapshot_loader.SnapshotLoader(
+                _load_config(), sources=[store], publisher=store
+            )
+            restarted.load_model(model_config=_model_config(), device_config=_CPU)
             read_store.assert_called_once()
             self.assertEqual(store.publish_transport.fetches, 1)
-            self.assertIs(loader.publish_snapshot(), saved)
+            self.assertIs(restarted.publish_snapshot(), saved)
 
     def test_failed_write_back_preserves_prior_store_version(self):
-        old = _manifest(version="old")
-        old_reader = _MemoryTransport()
-        group_tag = _spec().digest(include_rank=False)
-        store = _MemoryStore(
-            staged={(old.spec_digest, old.version): (old, old_reader)},
-            commits={group_tag: old.version},
-        )
-        peer = _MemorySource((_manifest(version="new"), _MemoryTransport()))
-        loader = snapshot_loader.SnapshotLoader(
-            _load_config(), sources=[peer, store], publisher=store
-        )
-        with (
-            self._owner_parts(),
-            _topology(),
-            _mock_snapshot_install(),
-            mock.patch.object(validator, "validate"),
-        ):
-            loader.load_model(model_config=_model_config(), device_config=_CPU)
+        def peer_version(version, data):
+            reader = _MemoryTransport()
+            reader.published = {"buf": data}
+            meta = StorageMeta(nbytes=data.nbytes, device="cpu", sharing="private")
+            return _manifest(version=version, storages={"buf": meta}), reader
+
+        original = torch.arange(4, dtype=torch.uint8)
+        replacement = original + 10
+        for sync in (2, 3):
             with (
-                mock.patch.object(snapshot_loader, "sync_ranks", _sync_failing_at(2)),
-                self.assertRaisesRegex(RuntimeError, "sync 2"),
+                self.subTest(sync=sync),
+                self._owner_parts(),
+                _topology(),
+                _mock_snapshot_install() as install,
+                mock.patch.object(validator, "validate"),
             ):
-                loader.publish_snapshot()
-        self.assertEqual(store.commits, {group_tag: old.version})
-        self.assertEqual(list(store.staged.values()), [(old, old_reader)])
-        self.assertTrue(store.publish_transport.closed)
-        self.assertFalse(old_reader.closed)
+                peer = _MemorySource(peer_version("old", original))
+                store = _MemoryStore()
+                loader = snapshot_loader.SnapshotLoader(
+                    _load_config(), sources=[peer, store], publisher=store
+                )
+                loader.load_model(model_config=_model_config(), device_config=_CPU)
+                old = loader.publish_snapshot()
+                old_transport = store.publish_transport
+                (group_tag,) = store.commits
+
+                peer.found = peer_version("new", replacement)
+                loader.load_model(model_config=_model_config(), device_config=_CPU)
+                with (
+                    mock.patch.object(
+                        snapshot_loader, "sync_ranks", _sync_failing_at(sync)
+                    ),
+                    mock.patch.object(store, "commit", wraps=store.commit) as commit,
+                    self.assertRaisesRegex(RuntimeError, f"sync {sync}"),
+                ):
+                    loader.publish_snapshot()
+
+                self.assertEqual(commit.call_count, 0 if sync == 2 else 1)
+                failed = store.publish_transport
+                self.assertIsNot(failed, old_transport)
+                torch.testing.assert_close(failed.published["buf"], replacement)
+                self.assertTrue(failed.closed)
+                self.assertFalse(old_transport.closed)
+                self.assertEqual(store.commits, {group_tag: old.version})
+                self.assertEqual(list(store.staged.values()), [(old, old_transport)])
+
+                peer.found = None
+                loader.load_model(model_config=_model_config(), device_config=_CPU)
+                self.assertIs(loader.publish_snapshot(), old)
+                self.assertEqual(old_transport.fetches, 1)
+                restored = install.call_args.kwargs["storages"]["buf"]
+                torch.testing.assert_close(restored, original)
+
+    def test_discard_before_commit_rejects_late_commit(self):
+        store = _MemoryStore()
+        manifest = _manifest()
+        store.get_export_transport()
+        store.stage(tag="rank", manifest=manifest)
+        for _ in range(2):
+            store.discard(tag="rank", group_tag="group", version=manifest.version)
+            with self.assertRaisesRegex(RuntimeError, "revoked"):
+                store.commit(group_tag="group", version=manifest.version)
+            self.assertFalse(store.commits)
+            self.assertFalse(store.staged)
+
+    def test_stale_discard_preserves_newer_commit(self):
+        store = _MemoryStore()
+        for version in ("old", "stale", "new"):
+            store.get_export_transport()
+            store.stage(tag="rank", manifest=_manifest(version=version))
+            store.commit(group_tag="group", version=version)
+
+        for _ in range(2):
+            store.discard(tag="rank", group_tag="group", version="stale")
+            self.assertEqual(store.get_committed_version(group_tag="group"), "new")
+
+        # Rolling back the newer commit must not resurrect the discarded one.
+        store.discard(tag="rank", group_tag="group", version="new")
+        self.assertEqual(store.get_committed_version(group_tag="group"), "old")
+        self.assertEqual(list(store.staged), [("rank", "old")])
 
     def test_peer_rank_miss_releases_hit_before_store_lookup(self):
         reader, disk = _MemoryTransport(), _MemoryTransport()
@@ -651,9 +758,7 @@ class TestSnapshotLoader(CustomTestCase):
                 fetch_error=RuntimeError("fetch") if stage == "fetch" else None
             )
             peer = _MemorySource(None if stage == "veto" else (_manifest(), reader))
-            peer.validate_checkpoint_fallback = mock.Mock(
-                side_effect=RuntimeError("veto")
-            )
+            peer.validate_fallback = mock.Mock(side_effect=RuntimeError("veto"))
             store = _MemoryStore()
             loader = snapshot_loader.SnapshotLoader(
                 _load_config(), sources=[peer, store], publisher=store
@@ -818,7 +923,7 @@ class TestSnapshotLoader(CustomTestCase):
             # After D1 and E1: sorting the storages into shared and private.
             "own export cannot be classified": (
                 dict(export=lambda *, model, constructed, spec: ({"proj": None}, b"")),
-                "untyped_storage",
+                "Expected a tensor for snapshot storage proj",
                 1,
                 False,
             ),
@@ -1773,6 +1878,85 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertIsNone(storages["scale"].device_uuid)  # CPU memory has no GPU
         self.assertEqual(storages["gpu"].device_uuid, "GPU-0")
 
+    def test_parameter_and_disjoint_buffer_keep_one_private_storage(self):
+        for nested in (False, True):
+
+            def export(*, model, constructed, spec):
+                data = torch.arange(6, dtype=torch.float32)
+                model.proj.weight = nn.Parameter(data[:4].view(2, 2))
+                tail = data[4:]
+                if nested:
+                    # A distinct storage object inside the exported byte span.
+                    tail = torch.from_numpy(tail.numpy())
+                model.register_buffer("scratch", tail, persistent=False)
+                return {"mixed": data.view(torch.uint8)}, b"tables"
+
+            with self.subTest(nested=nested), self._owner_parts(export=export):
+                transport = _MemoryTransport()
+                model, manifest = self._publish(
+                    _loader(_load_config(), owner=True), transport
+                )
+                self.assertEqual(manifest.storages["mixed"].sharing, "private")
+                self.assertEqual(manifest.storages["mixed"].nbytes, 24)
+                model.scratch.zero_()
+                torch.testing.assert_close(
+                    transport.published["mixed"].view(torch.float32), torch.arange(6.0)
+                )
+
+    def test_write_back_checks_sharing_against_installed_buffers(self):
+        def install(*, skeleton, storages, **kwargs):
+            data = storages["mixed"].view(torch.float32)
+            skeleton.proj.weight = nn.Parameter(data[:4].view(2, 2))
+            skeleton.register_buffer("scratch", data[4:], persistent=False)
+            skeleton.register_buffer("buf", storages["buf"])
+            return skeleton
+
+        # The transport simulates GPU storage with CPU bytes. The buffer-only
+        # storage is a host copy even when the other storage is mapped.
+        metadata = {
+            "mixed": StorageMeta(
+                nbytes=24, device="cuda", device_uuid="GPU-0", sharing="shared_ro"
+            ),
+            "buf": StorageMeta(nbytes=4, device="cpu", sharing="shared_ro"),
+        }
+        for zero_copy in (False, True):
+            reader = _MemoryTransport(zero_copy=zero_copy)
+            reader.published = {
+                k: torch.zeros(m.nbytes, dtype=torch.uint8) for k, m in metadata.items()
+            }
+            peer = _MemorySource((_manifest(storages=metadata), reader))
+            store = _MemoryStore()
+            loader = snapshot_loader.SnapshotLoader(
+                _load_config(), sources=[peer], publisher=store
+            )
+            with (
+                self.subTest(zero_copy=zero_copy),
+                self._owner_parts(),
+                _topology(),
+                mock.patch.object(load_diff, "install", install),
+                mock.patch.object(validator, "validate"),
+            ):
+                if zero_copy:
+                    with self.assertRaisesRegex(RuntimeError, "backs a buffer"):
+                        loader.load_model(
+                            model_config=_model_config(), device_config=_CPU
+                        )
+                    self.assertFalse(store.staged)
+                    self.assertTrue(reader.closed)
+                    continue
+                model = loader.load_model(
+                    model_config=_model_config(), device_config=_CPU
+                )
+                saved = loader.publish_snapshot()
+                self.assertEqual(saved.storages["mixed"].sharing, "private")
+                self.assertEqual(saved.storages["buf"].sharing, "private")
+                self.assertEqual(
+                    model.proj.weight.untyped_storage().data_ptr(),
+                    model.scratch.untyped_storage().data_ptr(),
+                )
+                model.scratch.fill_(1)
+                self.assertFalse(model.proj.weight.any())
+
     def test_snapshot_support_reads_spec_and_runtime_context(self):
         spec = _spec()
         self.assertIsNone(config.snapshot_support(spec))
@@ -1883,7 +2067,7 @@ class TestSnapshotLoader(CustomTestCase):
         for refusal, marker in (("unsupported", None), (None, None), (None, "gone")):
             loader = _loader(_load_config())
             loader.sources[0].get_committed_version = mock.Mock(return_value=marker)
-            loader.sources[0].validate_checkpoint_fallback = mock.Mock(
+            loader.sources[0].validate_fallback = mock.Mock(
                 side_effect=RuntimeError("the daemon holds this GPU's weights")
             )
             sync = _sync_failing_at()
@@ -1985,6 +2169,9 @@ class TestSnapshotLoader(CustomTestCase):
             _load_config(), found=snapshot_loader.Pending(5.0), max_pending_wait=12
         )
         with (
+            mock.patch.object(
+                loader.sources[0], "lookup", wraps=loader.sources[0].lookup
+            ) as lookup,
             mock.patch.object(snapshot_loader.time, "monotonic", lambda: now[0]),
             mock.patch.object(
                 snapshot_loader.time,
@@ -2001,8 +2188,17 @@ class TestSnapshotLoader(CustomTestCase):
                 device_config=_CPU,
                 group=None,
             )
-        # It uses the time left, and never sleeps past the deadline.
+        # Attempts at 0, 5 and 10 seconds. No final I/O at the deadline.
+        self.assertEqual(lookup.call_count, 3)
         self.assertEqual([c.args[0] for c in sleep.call_args_list], [5.0, 5.0, 2.0])
+
+    def test_zero_retry_budget_still_allows_one_attempt(self):
+        loader = _loader(_load_config(), max_pending_wait=0)
+        attempt = mock.Mock(side_effect=["v1", snapshot_loader.Pending(1.0)])
+        self.assertEqual(loader._until_published(attempt), "v1")
+        with self.assertRaisesRegex(RuntimeError, "did not publish"):
+            loader._until_published(attempt)
+        self.assertEqual(attempt.call_count, 2)
 
     def test_a_source_that_cannot_serve_stops_every_rank(self):
         oom = RuntimeError("daemon out of memory")

@@ -19,6 +19,7 @@ import logging
 import time
 import uuid
 from abc import ABC, abstractmethod
+from bisect import bisect_left
 from collections.abc import Sequence
 from typing import (
     TYPE_CHECKING,
@@ -157,7 +158,7 @@ class Exported(msgspec.Struct, frozen=True, kw_only=True):
     """What one owner rank prepared to publish; it holds no reference to the model."""
 
     storages: dict[str, torch.Tensor]
-    shared: frozenset[str] = frozenset()  # storages that back an nn.Parameter
+    shared: frozenset[str] = frozenset()  # parameter storages without buffers
     load_diff: bytes = b""
     attestation: bytes = b""
     error: Optional[str] = None  # synced in publish_snapshot
@@ -168,6 +169,44 @@ class _PendingPublish:
     spec: LoadSpec
     group: Optional[GroupCoordinator]
     exported: Exported
+
+
+def _shareable_storages(
+    model: nn.Module,
+    storages: dict[str, torch.Tensor],
+    *,
+    manifest: Optional[SnapshotManifest] = None,
+    zero_copy: bool = False,
+) -> frozenset[str]:
+    """Allow read-only sharing only for parameter storage free of registered buffers."""
+
+    def start(tensor: torch.Tensor) -> tuple[str, int]:
+        storage = tensor.untyped_storage()
+        return str(storage.device), storage.data_ptr()
+
+    params = {start(p) for p in model.parameters() if not p.is_meta}
+    # Load-diff folds nested storage spans into their outer allocation. A
+    # buffer can start inside that span even if it never overlaps a parameter
+    # view. Keep the whole allocation writable without splitting aliases.
+    buffers = sorted(start(b) for b in model.buffers() if not b.is_meta)
+    shared = set()
+    for name, tensor in storages.items():
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(f"Expected a tensor for snapshot storage {name}")
+        if tensor.is_meta or not tensor.nbytes:
+            continue
+        meta = manifest.storages[name] if manifest is not None else None
+        if meta is not None and meta.sharing != "shared_ro":
+            continue
+        device, ptr = start(tensor)
+        i = bisect_left(buffers, (device, ptr))
+        if i < len(buffers) and buffers[i] < (device, ptr + tensor.nbytes):
+            # A zero-copy transfer can still include writable host copies.
+            if zero_copy and meta is not None and meta.device != "cpu":
+                raise ValueError(f"Read-only snapshot storage {name} backs a buffer")
+        elif (device, ptr) in params:
+            shared.add(name)
+    return frozenset(shared)
 
 
 def _shares_marker(group: Optional[GroupCoordinator]) -> bool:
@@ -195,15 +234,27 @@ def _local_device_uuid(device_config: DeviceConfig) -> Optional[str]:
     return current_platform.get_device_uuid()
 
 
-class SnapshotSource(ABC):
-    """Rank-local read operations. SnapshotLoader owns all collectives."""
+class _SnapshotBackend(ABC):
+    """Identity shared by snapshot readers and publishers."""
 
     # Override for multiple providers of the same type. Must match across ranks.
     backend_id: Optional[str] = None
 
     def checkpoint_id(self, model_config: ModelConfig) -> str:
-        """The first source identifies the requested checkpoint for the whole chain."""
+        """Return the same canonical ID for every reader and writer of this checkpoint.
+
+        Derive it from the request without contacting the backend. Even a
+        lower-priority source must agree before the first lookup.
+        """
         return path_checkpoint_id()
+
+
+class SnapshotSource(_SnapshotBackend):
+    """Rank-local reads. Each backend must enforce its own I/O timeouts.
+
+    SnapshotLoader owns all collectives and budgets retries on Pending.
+    It cannot interrupt an in-flight marker read or manifest lookup.
+    """
 
     @abstractmethod
     def get_committed_version(self, *, group_tag: str) -> Optional[Union[str, Pending]]:
@@ -223,9 +274,7 @@ class SnapshotSource(ABC):
         in agreement_key. Endpoints and storage descriptors stay rank-local.
         """
 
-    def validate_checkpoint_fallback(
-        self, *, spec: LoadSpec, device_config: DeviceConfig
-    ) -> None:
+    def validate_fallback(self, *, spec: LoadSpec, device_config: DeviceConfig) -> None:
         """Veto a lower-priority source or raw load if a second copy may not fit."""
 
     def validate_manifest(self, *, spec: LoadSpec, manifest: SnapshotManifest) -> None:
@@ -238,10 +287,8 @@ class SnapshotSource(ABC):
             )
 
 
-class SnapshotPublisher(ABC):
+class SnapshotPublisher(_SnapshotBackend):
     """Stage, expose and revoke one owner's publication."""
-
-    backend_id: Optional[str] = None
 
     @abstractmethod
     def stage(self, *, tag: str, manifest: SnapshotManifest) -> None:
@@ -249,15 +296,19 @@ class SnapshotPublisher(ABC):
 
     @abstractmethod
     def commit(self, *, group_tag: str, version: str) -> None:
-        """Owner leader: atomically mark the staged version visible under ``group_tag``."""
+        """Atomically expose the staged version, retaining its predecessor for rollback.
+
+        Reject a late commit of a version already revoked by discard().
+        """
 
     @abstractmethod
     def discard(self, *, tag: str, group_tag: str, version: str) -> None:
         """Owner: idempotently revoke ``version`` under ``group_tag`` (if committed)
         and remove this rank's staged manifest under ``tag`` and ``version``.
 
-        A revoked version cannot be committed later. Any other committed version
-        under ``group_tag`` stays visible. Raise if revocation failed.
+        If this is still the visible version, restore the previous non-revoked
+        version or clear the marker if none remains. Never overwrite a newer
+        commit. Raise if revocation failed.
         """
 
     @abstractmethod
@@ -269,7 +320,7 @@ class SnapshotPublisher(ABC):
         """
 
 
-def _backend_id(backend: Union[SnapshotSource, SnapshotPublisher]) -> str:
+def _backend_id(backend: _SnapshotBackend) -> str:
     """Stable across ranks, independent of rank-local endpoints."""
     return (
         backend.backend_id or f"{type(backend).__module__}.{type(backend).__qualname__}"
@@ -312,7 +363,7 @@ class SnapshotLoader(BaseModelLoader):
         if not self.sources and publisher is None:
             raise ValueError("A snapshot load needs a source or a publisher")
         self.publisher = publisher
-        self._max_pending_wait = max_pending_wait  # seconds lookup waits on Pending
+        self._max_pending_wait = max_pending_wait
         self._transport: Optional[WeightTransport] = None
         self._pending_publish: Optional[_PendingPublish] = None
         self._loaded_manifest: Optional[SnapshotManifest] = None
@@ -414,15 +465,18 @@ class SnapshotLoader(BaseModelLoader):
         return messages, decoded
 
     def _until_published(self, attempt):
-        """Retry a version read or lookup while Pending, up to max_pending_wait."""
+        """Budget retries per operation. An in-flight attempt may finish later."""
         deadline = time.monotonic() + self._max_pending_wait
-        while isinstance(found := attempt(), Pending):
+        found = attempt()
+        while isinstance(found, Pending):
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if remaining > 0:
+                time.sleep(min(found.retry_after, remaining))
+            if time.monotonic() >= deadline:
                 raise RuntimeError(
                     f"The owner did not publish within {self._max_pending_wait:g} s"
                 )
-            time.sleep(min(found.retry_after, remaining))
+            found = attempt()
         return found
 
     def _read_committed_version(
@@ -511,13 +565,18 @@ class SnapshotLoader(BaseModelLoader):
         """Pin one spec across retries. Only a collective miss advances the chain."""
         leader = group is None or group.rank_in_group == 0
         try:
+            checkpoint_ids = {
+                source.checkpoint_id(model_config)
+                for source in self.sources
+                if source is not self.publisher
+            }
+            if self.publisher is not None:
+                checkpoint_ids.add(self.publisher.checkpoint_id(model_config))
+            if len(checkpoint_ids) != 1:
+                raise ValueError("Snapshot backends disagree on checkpoint identity")
             spec = build_load_spec(
                 model_config,
-                checkpoint_id=(
-                    self.sources[0].checkpoint_id(model_config)
-                    if self.sources
-                    else path_checkpoint_id()
-                ),
+                checkpoint_id=checkpoint_ids.pop(),
                 device=device_config.device,
                 draft_model_idx=self.load_config.draft_model_idx,
             )
@@ -549,9 +608,7 @@ class SnapshotLoader(BaseModelLoader):
             # any rank can open another session or allocate a second copy.
             self.close()
             for previous in rejected:
-                previous.validate_checkpoint_fallback(
-                    spec=spec, device_config=device_config
-                )
+                previous.validate_fallback(spec=spec, device_config=device_config)
 
         # Even a publisher without sources and a raw-only load must vote once.
         candidates = self.sources if raw_only is None else ()
@@ -659,19 +716,20 @@ class SnapshotLoader(BaseModelLoader):
                     constructed=constructed,
                     device_config=device_config,
                 )
-                if self.publisher is not None and not already_published:
-                    # Preserve the validated bytes and view metadata. The destination
-                    # gets its own version and transport descriptors at publication.
-                    exported = Exported(
-                        storages=storages,
-                        shared=frozenset(
-                            key
-                            for key, meta in manifest.storages.items()
-                            if meta.sharing == "shared_ro"
-                        ),
-                        load_diff=manifest.load_diff,
-                        attestation=manifest.attestation,
+                write_back = self.publisher is not None and not already_published
+                if maps or write_back:
+                    shared = _shareable_storages(
+                        model, storages, manifest=manifest, zero_copy=maps
                     )
+                    if write_back:
+                        # The destination supplies a fresh version and transport
+                        # descriptors for the validated bytes and view metadata.
+                        exported = Exported(
+                            storages=storages,
+                            shared=shared,
+                            load_diff=manifest.load_diff,
+                            attestation=manifest.attestation,
+                        )
                 origin = WeightsOrigin.SNAPSHOT
             except Exception as e:
                 logger.exception("Snapshot load failed")
@@ -1074,14 +1132,9 @@ class SnapshotLoader(BaseModelLoader):
                 constructed=check_record,
                 spec=spec,
             )
-            params = {p.untyped_storage().data_ptr() for p in model.parameters()}
             return Exported(
                 storages=storages,
-                shared=frozenset(
-                    name
-                    for name, t in storages.items()
-                    if t.untyped_storage().data_ptr() in params
-                ),
+                shared=_shareable_storages(model, storages),
                 load_diff=payload,
                 attestation=attestation,
             )
