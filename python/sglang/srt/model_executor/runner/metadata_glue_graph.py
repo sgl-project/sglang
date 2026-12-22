@@ -36,7 +36,9 @@ Correctness contract:
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
 from typing import Any, Dict, List
 
 import torch
@@ -46,12 +48,46 @@ from sglang.srt.environ import envs
 logger = logging.getLogger(__name__)
 
 
+def _npu_allocator_expandable_segments() -> bool:
+    conf = ",".join(
+        os.environ.get(name, "")
+        for name in ("PYTORCH_NPU_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
+    )
+    return "expandable_segments:True" in conf
+
+
+@contextlib.contextmanager
+def _npu_graph_pool_without_expandable_segments():
+    """An NPU graph pool reserves a large address range per graph while the
+    allocator runs with expandable segments; allocate the pool without them."""
+    torch.npu.memory._set_allocator_settings("expandable_segments:False")
+    try:
+        yield
+    finally:
+        torch.npu.memory._set_allocator_settings("expandable_segments:True")
+
+
 class MetadataGlueGraph:
     NUM_WARMUP = 2
 
     def __init__(self, device, strict: bool = False):
         self.device = device
         self.strict = strict
+        self._device_type = torch.device(device).type
+        if self._device_type == "npu":
+            import torch_npu  # noqa: F401
+
+            self._device_module = torch.npu
+        else:
+            self._device_module = torch.cuda
+        # The graph's private pool is created inside the capture.
+        self._capture_pool = (
+            _npu_graph_pool_without_expandable_segments
+            if self._device_type == "npu"
+            and _npu_allocator_expandable_segments()
+            and hasattr(torch.npu.memory, "_set_allocator_settings")
+            else contextlib.nullcontext
+        )
         self.disabled = False
         # Since the first warm-up: prep steps served by a graph replay, and steps
         # that ran eagerly after it (capture failure, disabled, or never routed here).
@@ -126,14 +162,25 @@ class MetadataGlueGraph:
             return
 
         if self._capture_stream is None:
-            self._capture_stream = torch.cuda.Stream(
-                priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
+            self._capture_stream = (
+                self._device_module.Stream(device=self.device)
+                if self._device_type == "npu"
+                else torch.cuda.Stream(priority=envs.SGLANG_PLB_STREAM_PRIORITY.get())
             )
-        graph = torch.cuda.CUDAGraph()
+        graph = (
+            torch.npu.NPUGraph()
+            if self._device_type == "npu"
+            else torch.cuda.CUDAGraph()
+        )
         try:
-            # captured while serving: other threads may use CUDA meanwhile
-            with torch.cuda.graph(
-                graph, stream=self._capture_stream, capture_error_mode="thread_local"
+            # Captured while serving: other threads may use the device meanwhile.
+            with (
+                self._capture_pool(),
+                self._device_module.graph(
+                    graph,
+                    stream=self._capture_stream,
+                    capture_error_mode="thread_local",
+                ),
             ):
                 attn_backend.init_forward_metadata_out_graph(fb_view)
         except Exception:
@@ -154,5 +201,8 @@ class MetadataGlueGraph:
 
         st["meta"] = [(b, b.forward_metadata) for b in self._leaves(attn_backend)]
         st["graph"] = graph
+        logger.info(
+            "Metadata glue graph captured on %s for key %s.", self._device_type, key
+        )
         # Capture records without executing; replay once to do this step's prep.
         graph.replay()
