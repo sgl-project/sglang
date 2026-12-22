@@ -14,7 +14,7 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Mapping, Optional
 
 import torch
 from torch import nn
@@ -56,6 +56,11 @@ from sglang.srt.layers.quantization.modelopt_quant import _worker_device_capabil
 from sglang.srt.utils.device import is_cuda
 
 if TYPE_CHECKING:
+    from flashinfer.fused_moe import (
+        TrtllmMoERoutingMetadata,
+        TrtllmMoERoutingMetadataSlot,
+    )
+
     from sglang.srt.layers.communication.muse_spark_finalize_workspace import (
         FinalizePushWorkspace,
     )
@@ -69,6 +74,20 @@ _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
 _MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
+
+# Measured range: decode up to c = 128 with 8 draft tokens.
+_ROUTING_METADATA_MAX_TOKENS = 1024
+# Smallest token count from which routing on the router stream was measured to beat the fused
+# routing, per (compute capability, TP size); unlisted configurations keep the fused routing.
+_ROUTING_METADATA_MIN_TOKENS: dict[tuple[tuple[int, int], int], int] = {
+    ((10, 3), 4): 8,
+    ((10, 3), 8): 8,
+    ((10, 7), 4): 8,
+    ((10, 7), 8): 8,
+}
+# Graph-stable routing metadata per token count and tile, shared by all layers: layers run in
+# order on both streams, so a populate never overwrites metadata a previous layer still reads.
+_routing_metadata: dict[tuple, TrtllmMoERoutingMetadata] = {}
 
 
 class _DirectDispatcher:
@@ -180,6 +199,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         self.use_fused_w4a16 = self.fused_w4a16_blocker is None
         self.dynamic_guest_setup = self.dynamic_guests = None
+        self._megamoe_weights_built = False
 
         # post_expert_norm is unknown until set_post_expert_norm; start with the
         # OSS default (standard, eps=1e-8) and rebuild when the real module arrives.
@@ -285,6 +305,12 @@ class MuseSpark1xFp4Experts(nn.Module):
                 self._post_expert_norm_weight_f32,
                 self._post_expert_norm_weight.float(),
             )
+
+    def relocate_local_experts(self, stacks: Mapping[str, torch.Tensor]) -> None:
+        """Move named expert tensors (weights or ``*_weight_scale``) onto the
+        leading ``num_local_experts`` rows of caller-owned stacks, keeping values.
+        Call before CUDA graph capture: captured graphs keep the old addresses."""
+        relocate_local_expert_parameters(self, stacks)
 
     def _pre_norm_weight(self, pre_expert_norm: nn.Module) -> Optional[torch.Tensor]:
         weight = pre_expert_norm._get_effective_weight()
@@ -641,6 +667,92 @@ class MuseSpark1xFp4Experts(nn.Module):
             slot_expert_ids=local_topk_ids,
         )
 
+    def populate_routing_metadata(
+        self, packed_topk_ids: torch.Tensor, *, tp_size: int
+    ) -> Optional[TrtllmMoERoutingMetadataSlot]:
+        """Build trtllm_fp4_block_scale_routed_moe's routing_metadata on the current router stream.
+        Returns None, keeping the fused routing, outside the measured (GPU, TP, token count) range
+        and while FlashInfer autotunes (the tuner explores tiles)."""
+        from flashinfer.autotuner import AutoTuner
+
+        num_tokens, top_k = packed_topk_ids.shape
+        min_tokens = _ROUTING_METADATA_MIN_TOKENS.get(
+            (torch.cuda.get_device_capability(packed_topk_ids.device), tp_size)
+        )
+        if (
+            self.use_marlin
+            # Measured with expert-parallel experts only.
+            or self.expert_tp_size != 1
+            or min_tokens is None
+            or not min_tokens <= num_tokens <= _ROUTING_METADATA_MAX_TOKENS
+            or AutoTuner.get().is_tuning_mode
+        ):
+            return None
+        from flashinfer.fused_moe import (
+            RoutingInputMode,
+            populate_trtllm_moe_routing_metadata_,
+            trtllm_fp4_block_scale_moe_routing_tile_n,
+            trtllm_moe_allocate_routing_metadata_multi_tile,
+        )
+
+        # The tile forward's routed call runs: the tuned one if any, else the default.
+        # Activations are quantized later, so only their shapes and dtypes are passed.
+        hs_fp4, hs_scale, per_token_scale = self._prepared_input_meta(num_tokens)
+        tile_n = trtllm_fp4_block_scale_moe_routing_tile_n(
+            packed_topk_ids,
+            hs_fp4,
+            hs_scale,
+            self.gate_up_proj,
+            self.gate_up_proj_weight_scale.view(torch.float8_e4m3fn),
+            self.global_num_experts,
+            top_k,
+            self.intermediate_size_per_partition,
+            self.num_local_experts,
+            do_finalize=False,
+            activation_type=3,  # SwiGLU
+            per_token_scale=per_token_scale,
+        )
+        if tile_n is None:  # No tile can run; the fused routing raises the error.
+            return None
+        key = (
+            num_tokens,
+            top_k,
+            packed_topk_ids.device,
+            self.global_num_experts,
+            self.num_local_experts,
+            self.local_expert_offset,
+            tile_n,
+        )
+        metadata = _routing_metadata.get(key)
+        if metadata is None:
+            metadata = _routing_metadata[key] = (
+                trtllm_moe_allocate_routing_metadata_multi_tile(
+                    packed_topk_ids,
+                    num_experts=self.global_num_experts,
+                    top_k=top_k,
+                    local_expert_offset=self.local_expert_offset,
+                    num_local_experts=self.num_local_experts,
+                    tile_ns=(tile_n,),
+                    routing_input_mode=RoutingInputMode.PackedPrecomputed,
+                )
+            )
+        populate_trtllm_moe_routing_metadata_(metadata, packed_topk_ids)
+        return metadata.slots[0]
+
+    def _prepared_input_meta(self, num_tokens: int):
+        """prepare_input's outputs as meta tensors: shapes and dtypes, no data."""
+        meta = torch.device("meta")
+        hs_fp4 = torch.empty(
+            num_tokens, self.hidden_size // 2, dtype=torch.uint8, device=meta
+        )
+        hs_scale = torch.empty(
+            num_tokens, self.hidden_size // 16, dtype=torch.float8_e4m3fn, device=meta
+        )
+        per_token_scale = None
+        if self.quant_config.use_per_token_activation:
+            per_token_scale = torch.empty(num_tokens, dtype=torch.float32, device=meta)
+        return hs_fp4, hs_scale, per_token_scale
+
     def prepare_input(
         self,
         hidden_states: torch.Tensor,
@@ -724,6 +836,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]
         ] = None,
         *,
+        routing_metadata: TrtllmMoERoutingMetadataSlot | None = None,
         ar_workspace: FinalizePushWorkspace | None = None,
     ) -> torch.Tensor:
         if self.use_marlin:
@@ -788,6 +901,8 @@ class MuseSpark1xFp4Experts(nn.Module):
                 routing_method_type=1,  # unused on this path, must be 1
                 do_finalize=False,  # we need the per-expert outputs
                 activation_type=3,  # SwiGLU
+                # Built on the router stream; the call then runs only the expert GEMMs.
+                routing_metadata=routing_metadata,
             )[:3]
         )
 
@@ -822,6 +937,46 @@ class MuseSpark1xFp4Experts(nn.Module):
             out_dtype=hidden_states.dtype,
             ar_workspace=ar_workspace,
         )
+
+
+@torch.no_grad()
+def relocate_local_expert_parameters(
+    experts: nn.Module, stacks: Mapping[str, torch.Tensor]
+) -> None:
+    # Captured graphs keep reading the old storage.
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Relocate Muse experts before CUDA graph capture.")
+    local = experts.num_local_experts
+    tensors = dict(experts.named_parameters(recurse=False))
+    tensors.update(experts.named_buffers(recurse=False))
+    # Validate every stack first so a bad request leaves the module unchanged.
+    for name, stack in stacks.items():
+        tensor = tensors.get(name)
+        if tensor is None:
+            raise KeyError(f"{type(experts).__name__} has no expert tensor {name!r}")
+        if (
+            tensor.shape[0] != local
+            or stack.shape[0] < local
+            or stack.shape[1:] != tensor.shape[1:]
+            or stack.dtype != tensor.dtype
+            or stack.device != tensor.device
+            or not stack.is_contiguous()
+        ):
+            raise ValueError(
+                f"Cannot relocate {name} {tuple(tensor.shape)} {tensor.dtype} onto "
+                f"a {tuple(stack.shape)} {stack.dtype} stack on {stack.device}: "
+                f"it needs a contiguous stack of at least {local} matching rows."
+            )
+    for name, stack in stacks.items():
+        tensor = tensors[name]
+        stack[:local].copy_(tensor.data)
+        tensor.data = stack[:local]
+
+    from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
+        rebind_megamoe_shared_weights,
+    )
+
+    rebind_megamoe_shared_weights(experts)
 
 
 def finalize_expert_tp(
