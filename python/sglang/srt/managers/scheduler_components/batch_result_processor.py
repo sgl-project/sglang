@@ -41,6 +41,7 @@ from sglang.srt.managers.scheduler_components.request_retirer import (
     run_release_ops,
     stream_then_release,
 )
+from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -567,6 +568,13 @@ class SchedulerBatchResultProcessor:
                 batch,
             )
 
+            # Without prefix sharing, decode reads only the SWA window, so a
+            # completed prefill can return its out-of-window rows right away.
+            retire_swa_after_prefill = (
+                self.tree_cache.supports_swa()
+                and not self.tree_cache.supports_prefix_sharing()
+            )
+
             # Check finish conditions
             logprob_pt = 0
 
@@ -684,6 +692,8 @@ class SchedulerBatchResultProcessor:
                                     req,
                                 )
                             )
+                        if retire_swa_after_prefill:
+                            kv_ops.append(partial(self._retire_swa_after_prefill, req))
                     elif batch.forward_mode.is_mixed():
                         self._mamba_mixed_decode_update(req, batch, i)
 
@@ -1465,7 +1475,8 @@ class SchedulerBatchResultProcessor:
 
         batch_size = batch.batch_size()
         num_generated_tokens = result.get_num_generated_tokens(batch_size)
-        if not batch.spec_algorithm.is_none() and result.has_draft_proposals:
+        is_spec = not batch.spec_algorithm.is_none()
+        if is_spec and result.has_draft_proposals:
             self.metrics_reporter.update_spec_metrics(
                 batch_size,
                 result.num_correct_drafts,
@@ -1486,7 +1497,7 @@ class SchedulerBatchResultProcessor:
         # states the loop below observes. Beam + spec is rejected at admission.
         reqs_still_in_batch = self._reqs_still_in_batch(batch, still_in_batch_rows)
         num_uncommitted_tokens = 0
-        if batch.spec_algorithm.is_none() and logits_output is not None:
+        if not is_spec and logits_output is not None:
             self.beam_coordinator.commit_decode(reqs_still_in_batch, batch.forward_iter)
 
         for i, req in enumerate(batch.reqs):
@@ -1521,7 +1532,6 @@ class SchedulerBatchResultProcessor:
                 continue
 
             row_output_ids = output_ids[i]
-            is_spec = not batch.spec_algorithm.is_none()
 
             req.time_stats.set_last_decode_finish_time()
             sampling_mask_finish_reason = None
@@ -1854,6 +1864,10 @@ class SchedulerBatchResultProcessor:
             "InternalServerError",
         )
 
+    def _retire_swa_after_prefill(self, req: Req) -> None:
+        if req.kv.holds_kv:
+            retire_window(req, req.seqlen - 1, self.tree_cache)
+
     def _prepare_kv_cache_release(self, req: Req) -> None:
         # Only workers that keep KV outside the pool (MLX) define the hook.
         prepare_release = getattr(
@@ -1906,6 +1920,53 @@ class SchedulerBatchResultProcessor:
         """Settle a row whose finish state is up to date. ``output_emitted`` is
         set for a row emit_decode_output already streamed: its completion time
         and customized info were taken there."""
+        # Speculative decode can track checkpoints without a CPU mask.
+        if (
+            batch.mamba_track_mask_cpu is not None
+            or req.kv.mamba_ping_pong_track_buffer is not None
+        ):
+            self._update_decode_tracking(req, batch, result, i)
+
+        if req.finished():
+            if not self._mamba_can_cache_finished_req(req, result, i):
+                req.skip_radix_cache_insert = True
+
+            # isinstance narrowing: create_worker may also return plain
+            # TpModelWorker-based drafts, which carry no spec-worker hooks.
+            if isinstance(self.draft_worker, BaseSpecWorker):
+                self.draft_worker.note_request_finished(
+                    rid=req.rid,
+                    natural_stop=isinstance(req.finished_reason, FINISH_MATCHED_TOKEN),
+                )
+
+            # delete feature to save memory
+            release_held_video_tail(req.rid)
+            if req.multimodal_inputs is not None and req.session is None:
+                req.multimodal_inputs.release_features()
+            self._maybe_collect_routed_experts(req)
+            self._maybe_collect_indexer_topk(req)
+
+            release = partial(self._release_finished_req, req, cache=True)
+            if release_ops is None:
+                release()
+            else:
+                release_ops.append(release)
+
+            if not output_emitted:
+                req.time_stats.set_completion_time()
+        elif self.decode_offload_manager is not None:
+            self.decode_offload_manager.offload_incremental(req)
+
+        if not output_emitted:
+            self._maybe_collect_customized_info(i, req, logits_output, num_new_tokens)
+
+    def _update_decode_tracking(
+        self,
+        req: Req,
+        batch: ScheduleBatch,
+        result: GenerationBatchResult,
+        i: int,
+    ) -> None:
         lazy = get_exec().mamba.enable_mamba_extra_buffer_lazy
         known_mamba_boundary = None
         completed_mamba_boundary = None
@@ -1918,7 +1979,7 @@ class SchedulerBatchResultProcessor:
                 "overlap advanced more than one decode batch"
             )
             if lookahead == 0:
-                known_mamba_boundary = bool(batch.mamba_track_mask_cpu[i])
+                known_mamba_boundary = completed_mamba_boundary
             else:
                 known_mamba_boundary = bool(batch.mamba_track_mask_next_cpu[i])
 
@@ -1957,43 +2018,6 @@ class SchedulerBatchResultProcessor:
             kv_storage_of(
                 batch.req_to_token_pool, batch.token_to_kv_pool_allocator
             ).advance(req, tracking=TrackingAdvance(boundary=None))
-
-        if (
-            get_disagg().disaggregation_decode_enable_offload_kvcache
-            and not req.finished()
-        ):
-            self.decode_offload_manager.offload_incremental(req)
-
-        if req.finished():
-            if not self._mamba_can_cache_finished_req(req, result, i):
-                req.skip_radix_cache_insert = True
-
-            # isinstance narrowing: create_worker may also return plain
-            # TpModelWorker-based drafts, which carry no spec-worker hooks.
-            if isinstance(self.draft_worker, BaseSpecWorker):
-                self.draft_worker.note_request_finished(
-                    rid=req.rid,
-                    natural_stop=isinstance(req.finished_reason, FINISH_MATCHED_TOKEN),
-                )
-
-            # delete feature to save memory
-            release_held_video_tail(req.rid)
-            if req.multimodal_inputs is not None and req.session is None:
-                req.multimodal_inputs.release_features()
-            self._maybe_collect_routed_experts(req)
-            self._maybe_collect_indexer_topk(req)
-
-            release = partial(self._release_finished_req, req, cache=True)
-            if release_ops is None:
-                release()
-            else:
-                release_ops.append(release)
-
-            if not output_emitted:
-                req.time_stats.set_completion_time()
-
-        if not output_emitted:
-            self._maybe_collect_customized_info(i, req, logits_output, num_new_tokens)
 
     def _mamba_can_cache_finished_req(
         self, req: Req, result: GenerationBatchResult, i: int
