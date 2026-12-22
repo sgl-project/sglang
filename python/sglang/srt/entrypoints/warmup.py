@@ -171,14 +171,10 @@ async def prefill_shapes(disaggregation_mode: str, tokenizer_manager: TokenizerM
         await tokenizer_manager.generate_request(generate_req_input, None).__anext__()
 
 
-# DeepSeek-V4 token-parallel prefill (SGLANG_DSV4_TOKEN_PARALLEL_PREFILL=1) runs
-# only on eager EXTEND chunks of at least SGLANG_DSV4_TOKEN_PARALLEL_MIN_TOKENS
-# rows, and the first chunk of each size class pays one-time costs (AITER MoE
-# configs and FlyDSL builds for the pre-quantized MXFP8 input per token bucket,
-# new GEMM / kernel shapes): -3 to -6 % on the first large batch after boot.
-# This warm-up sends one prompt per tail size before the server takes traffic:
-# a full first chunk (prefill graph) and then a tail chunk of that size
-# (eager, token-parallel). On by default when token-parallel prefill is on.
+# DeepSeek-V4 token-parallel prefill runs only on eager EXTEND chunks of at least
+# SGLANG_DSV4_TOKEN_PARALLEL_MIN_TOKENS rows, and AITER builds the MoE configs for
+# each new token bucket on first use. One prompt per tail size (a full first chunk,
+# then the tail chunk) builds them before the server takes traffic.
 _DSV4_TP_WARMUP_TAILS = (
     2048,
     2049,
