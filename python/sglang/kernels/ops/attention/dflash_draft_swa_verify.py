@@ -1,11 +1,10 @@
 """Split-KV, GQA-packed sliding-window attention for the DFlash draft block.
 
 All q heads sharing a KV head are packed into one tile, and the window is split
-across programs whose partials are merged with a log-sum-exp combine (which
-also runs the causal block-block part). Masking matches ``extend_attention_fwd``
-with ``SLIDING_WINDOW_SIZE = W`` and ``IS_CAUSAL``: query row l of a request
-with P window keys sees prefix key n iff ``P + l <= n + W``, block key j iff
-``j <= l`` and ``l <= j + W``. Results equal it up to fp32 summation order.
+across programs whose partials are merged with a log-sum-exp combine.
+A separate split handles keys within the draft block. For window W > 0,
+row i sees block keys j with |i - j| <= W. Causal drafts also require j <= i.
+The prefix precedes every query, so its mask is the same in both modes.
 """
 
 from __future__ import annotations
@@ -54,6 +53,7 @@ def _draft_swa_stage1(
     stride_lh,
     stride_ls,
     SLIDING_WINDOW: tl.constexpr,
+    CAUSAL: tl.constexpr,
     G: tl.constexpr,
     L_PAD: tl.constexpr,
     N_SPLITS: tl.constexpr,
@@ -93,7 +93,7 @@ def _draft_swa_stage1(
     acc = tl.zeros([R, DV], dtype=tl.float32)
 
     if s == N_SPLITS:
-        # Extra split: causal block-block attention (keys = the L block tokens).
+        # Extra split: intra-block attention (keys = the L block tokens).
         q = tl.load(
             Q
             + (q_start + row_l)[:, None] * stride_qt
@@ -113,7 +113,11 @@ def _draft_swa_stage1(
             other=0.0,
         )
         qk = tl.dot(q, ke.to(q.dtype)) * sm_scale  # [R, L_PAD]
-        vis = mask_r[:, None] & mask_j[None, :] & (offs_j[None, :] <= row_l[:, None])
+        vis = mask_r[:, None] & mask_j[None, :]
+        if CAUSAL:
+            vis = vis & (offs_j[None, :] <= row_l[:, None])
+        elif SLIDING_WINDOW > 0:
+            vis = vis & (offs_j[None, :] <= row_l[:, None] + SLIDING_WINDOW)
         if SLIDING_WINDOW > 0:
             vis = vis & (row_l[:, None] <= offs_j[None, :] + SLIDING_WINDOW)
         qk = tl.where(vis, qk, float("-inf"))
@@ -276,7 +280,6 @@ def can_handle(
     qo_indptr,
     max_len_extend,
     *,
-    causal,
     sinks,
     logit_cap,
     xai_temperature_len,
@@ -284,7 +287,7 @@ def can_handle(
 ) -> bool:
     if _IS_GFX1250:
         return False
-    if not causal or sinks is not None or score_mod is not None:
+    if sinks is not None or score_mod is not None:
         return False
     if logit_cap and logit_cap > 0:
         return False
@@ -334,6 +337,7 @@ def draft_swa_verify_fwd(
     n_splits=None,
     block_n=64,
     num_warps=4,
+    causal=True,
 ):
     """q: [T, Hq, D]; k/v: [T, Hkv, D] (may be strided column slices);
     o: [T, Hq, Dv] output. kv_indptr/kv_indices describe the (window) prefix.
@@ -383,6 +387,7 @@ def draft_swa_verify_fwd(
         att_lse.stride(1),
         att_lse.stride(2),
         SLIDING_WINDOW=sw,
+        CAUSAL=causal,
         G=g,
         L_PAD=l_pad,
         N_SPLITS=n_splits,

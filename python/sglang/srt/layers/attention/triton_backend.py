@@ -2171,7 +2171,6 @@ class TritonAttnBackend(AttentionBackend):
                 v_buf,
                 self.forward_metadata.qo_indptr,
                 self.forward_metadata.max_extend_len,
-                causal=causal,
                 sinks=sinks,
                 logit_cap=logits_soft_cap,
                 xai_temperature_len=layer.xai_temperature_len,
@@ -2190,6 +2189,7 @@ class TritonAttnBackend(AttentionBackend):
                     self.forward_metadata.max_extend_len,
                     layer.scaling,
                     sliding_window_size,
+                    causal=causal,
                 )
                 return o
 

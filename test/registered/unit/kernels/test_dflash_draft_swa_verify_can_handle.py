@@ -22,7 +22,7 @@ def _accepts(hq, hkv, l, d=128, bs=2):
 
     return can_handle(
         t(bs * l, hq, d), t(bs * l, hkv, d), t(bs * l, hkv, d), t(64, hkv, d),
-        t(64, hkv, d), torch.empty(bs + 1, device="meta"), l, causal=True,
+        t(64, hkv, d), torch.empty(bs + 1, device="meta"), l,
         sinks=None, logit_cap=0.0, xai_temperature_len=-1, score_mod=None,
     )  # fmt: skip
 
