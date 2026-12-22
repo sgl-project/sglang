@@ -11,6 +11,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbeddingShardIndices,
 )
+from sglang.srt.models import dspark
 from sglang.srt.models.dspark import (
     DSparkDraftModel,
     Qwen3DSparkModel,
@@ -635,6 +636,29 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
             torch.tensor([1]), hidden_states=None, state=None
         )
         self.assertEqual(bias.shape, (1, 16))
+
+    def test_weight_refresh_after_a_layout_change_drops_the_quantized_shard(self):
+        """An mxfp8 markov_w2 copy of the shard must not take the full vocab's rows on refresh."""
+        head = VanillaMarkov(vocab_size=16, markov_rank=4)
+        w2 = head.markov_w2
+        head._w2_rows = slice(8, 16)
+        shard = head._w2_weight()
+        w_q, w_sf = shard.detach().clone(), torch.zeros(8)
+        dspark._mxfp8_weight_cache[w2] = (dspark._weight_cache_key(shard), w_q, w_sf)
+
+        def quantize(weight):
+            return weight.detach().clone(), torch.ones(weight.shape[0])
+
+        with patch.object(dspark, "_mxfp8_quantize_weight", quantize):
+            with torch.no_grad():
+                w2.weight.add_(1)
+            head.refresh_mxfp8_bias_weight()
+            # Same layout: captured graphs keep reading the same tensors.
+            self.assertIs(dspark._mxfp8_weight_cache[w2][1], w_q)
+            self.assertTrue(torch.equal(w_q, w2.weight[8:16]))
+            head.clear_tp_shard()
+            head.refresh_mxfp8_bias_weight()
+        self.assertNotIn(w2, dspark._mxfp8_weight_cache)
 
     def test_off_hip_all_platform_draft_keeps_unconditional_shard(self):
         """Off ROCm a draft that shards everywhere (DSparkMiniMaxDraftModel) keeps
