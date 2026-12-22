@@ -89,6 +89,15 @@ class MiniMaxH3VisualEncodingStage(ConditionEncodingStage):
             routed = plan.encoders.get("visual")
             if not routed:
                 return batch
+            if self.video_vae is None:
+                from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
+                    SKIP_VAE_LOAD_ENCODING_UNSUPPORTED_ERROR,
+                )
+
+                raise ValueError(
+                    f"{SKIP_VAE_LOAD_ENCODING_UNSUPPORTED_ERROR} "
+                    "(MiniMaxH3VisualEncodingStage)"
+                )
             from .replica_broadcast import (
                 minimax_h3_replica_broadcast_error,
                 minimax_h3_replica_broadcast_extra,

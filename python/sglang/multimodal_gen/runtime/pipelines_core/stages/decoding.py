@@ -71,6 +71,7 @@ def decode_parallelism_type(vae) -> StageParallelismType:
     if (
         model_parallel_is_initialized()
         and get_decode_parallel_world_size() > 1
+        and vae is not None
         and vae.use_parallel_decode
     ):
         return StageParallelismType.REPLICATED

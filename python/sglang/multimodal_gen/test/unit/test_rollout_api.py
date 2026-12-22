@@ -1449,6 +1449,473 @@ class TestRolloutPreQueueHook(unittest.IsolatedAsyncioTestCase):
             await self._generate(_fail), ["prepare", "forward", "cleanup", "failed"]
         )
 
+    async def test_stop_before_first_step_validation(self):
+        from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
+            RolloutRequest,
+        )
+
+        server_args = types.SimpleNamespace(
+            pipeline_config=types.SimpleNamespace(
+                sampling_params_cls=SamplingParams,
+            ),
+            model_path="dummy",
+        )
+        with (
+            patch.object(
+                rollout_api, "get_global_server_args", return_value=server_args
+            ),
+            patch.object(
+                rollout_api,
+                "build_sampling_params",
+                side_effect=lambda _rid, **kw: SamplingParams(**kw),
+            ),
+        ):
+            with self.assertRaises(rollout_api.HTTPException) as raised:
+                await rollout_api.rollout_generate(
+                    RolloutRequest(
+                        prompt="x",
+                        rollout=False,
+                        rollout_return_generated_output=False,
+                        rollout_stop_step_index=-1,
+                    )
+                )
+            self.assertEqual(raised.exception.status_code, 400)
+
+            with self.assertRaises(rollout_api.HTTPException) as raised:
+                await rollout_api.rollout_generate(
+                    RolloutRequest(
+                        prompt="x",
+                        rollout=True,
+                        rollout_return_generated_output=True,
+                        rollout_stop_step_index=-1,
+                    )
+                )
+            self.assertEqual(raised.exception.status_code, 400)
+
+            with self.assertRaises(rollout_api.HTTPException) as raised:
+                await rollout_api.rollout_generate(
+                    RolloutRequest(
+                        prompt="x",
+                        rollout=True,
+                        rollout_return_generated_output=False,
+                        rollout_stop_step_index=-2,
+                    )
+                )
+            self.assertEqual(raised.exception.status_code, 400)
+
+
+class TestSkipComponentLoad(unittest.TestCase):
+    def test_uncut_schedule_serialized_inline_and_via_store_only_when_present(self):
+        uncut_ts = torch.tensor([1000.0, 750.0, 500.0, 250.0])
+        uncut_sigmas = torch.tensor([1.0, 0.75, 0.5, 0.25, 0.0])
+        traj_zero = RolloutDitTrajectory(
+            latents=torch.randn(1, 1, 4, 4),
+            timesteps=torch.tensor([1000.0]),
+            sigmas=torch.tensor([1.0]),
+            latent_step_indices=torch.tensor([0]),
+            uncut_timesteps=uncut_ts,
+            uncut_sigmas=uncut_sigmas,
+        )
+        result = OutputBatch(
+            generated_output_skipped=True,
+            rollout_trajectory_data=_primary_only_trajectory(
+                rollout_log_probs=torch.empty(1, 0),
+                dit_trajectory=traj_zero,
+            ),
+        )
+        inline = rollout_api._build_response(
+            "req-0", "p", 0, rollout=True, result=result, num_outputs=1
+        )[0]
+        self.assertTrue(
+            torch.equal(_maybe_deserialize(inline.dit_trajectory["uncut_timesteps"]), uncut_ts)
+        )
+        self.assertTrue(
+            torch.equal(_maybe_deserialize(inline.dit_trajectory["uncut_sigmas"]), uncut_sigmas)
+        )
+
+        stored: dict[str, torch.Tensor] = {}
+        via_store = rollout_api._build_response(
+            "req-1", "p", 0, rollout=True, result=result, stored=stored, num_outputs=1
+        )[0]
+        self.assertTrue(
+            torch.equal(
+                _maybe_deserialize(via_store.dit_trajectory["uncut_timesteps"]), uncut_ts
+            )
+        )
+        self.assertTrue(
+            torch.equal(
+                _maybe_deserialize(via_store.dit_trajectory["uncut_sigmas"]), uncut_sigmas
+            )
+        )
+
+        traj_normal = RolloutDitTrajectory(
+            latents=torch.randn(1, 2, 4, 4),
+            timesteps=torch.tensor([1000.0, 0.0]),
+            sigmas=torch.tensor([1.0, 0.0]),
+            latent_step_indices=torch.tensor([0, 1]),
+        )
+        normal_resp = rollout_api._build_response(
+            "req-2",
+            "p",
+            0,
+            rollout=True,
+            result=OutputBatch(
+                generated_output_skipped=True,
+                rollout_trajectory_data=_primary_only_trajectory(
+                    rollout_log_probs=torch.zeros(1, 1),
+                    dit_trajectory=traj_normal,
+                ),
+            ),
+            num_outputs=1,
+        )[0]
+        self.assertNotIn("uncut_timesteps", normal_resp.dit_trajectory)
+        self.assertNotIn("uncut_sigmas", normal_resp.dit_trajectory)
+
+    def test_skip_dit_and_vae_load_request_admission(self):
+        from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+        from sglang.multimodal_gen.runtime.managers.gpu_worker import (
+            _skip_dit_load_error,
+            _skip_vae_load_error,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+        from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
+            SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR,
+            SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR,
+        )
+
+        valid_zero_step = Req(
+            sampling_params=SamplingParams(
+                prompt="x",
+                rollout=True,
+                rollout_stop_step_index=-1,
+                rollout_return_generated_output=False,
+            )
+        )
+        valid_no_decode = Req(
+            sampling_params=SamplingParams(
+                prompt="x",
+                rollout=True,
+                rollout_stop_step_index=0,
+                rollout_return_generated_output=False,
+            )
+        )
+        self.assertIsNone(_skip_dit_load_error([valid_zero_step], skip_dit_load=True))
+        self.assertIsNone(_skip_vae_load_error([valid_zero_step], skip_vae_load=True))
+        self.assertIsNone(_skip_vae_load_error([valid_no_decode], skip_vae_load=True))
+
+        self.assertEqual(
+            _skip_dit_load_error([valid_no_decode], skip_dit_load=True),
+            SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR,
+        )
+
+        for bad_kwargs in (
+            dict(rollout=False, rollout_return_generated_output=True),
+            dict(rollout=True, rollout_stop_step_index=0, rollout_return_generated_output=True),
+        ):
+            bad = Req(sampling_params=SamplingParams(prompt="x", **bad_kwargs))
+            self.assertEqual(
+                _skip_dit_load_error([bad], skip_dit_load=True),
+                SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR,
+            )
+            self.assertEqual(
+                _skip_vae_load_error([bad], skip_vae_load=True),
+                SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR,
+            )
+            self.assertIsNone(_skip_dit_load_error([bad], skip_dit_load=False))
+            self.assertIsNone(_skip_vae_load_error([bad], skip_vae_load=False))
+
+        self.assertEqual(
+            rollout_api._engine_error(SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR).status_code,
+            400,
+        )
+        self.assertEqual(
+            rollout_api._engine_error(SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR).status_code,
+            400,
+        )
+        from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
+            SKIP_VAE_LOAD_ENCODING_UNSUPPORTED_ERROR,
+        )
+
+        self.assertEqual(
+            rollout_api._engine_error(
+                f"Error executing request r1: {SKIP_VAE_LOAD_ENCODING_UNSUPPORTED_ERROR} (ImageVAEEncodingStage)"
+            ).status_code,
+            400,
+        )
+
+    def test_skip_dit_and_vae_warmup_and_weight_update_guards(self):
+        from sglang.multimodal_gen.runtime.post_training.gpu_worker_post_training_mixin import (
+            GPUWorkerPostTrainingMixin,
+        )
+        from sglang.multimodal_gen.runtime.server_args import ServerArgs
+
+        args = ServerArgs(model_path="dummy", skip_dit_load=True, skip_vae_load=True)
+        self.assertEqual(args.warmup_mode, "off")
+
+        with self.assertRaisesRegex(ValueError, "--skip-dit-load.*--warmup-mode"):
+            ServerArgs(model_path="dummy", skip_dit_load=True, warmup_mode="server")
+        with self.assertRaisesRegex(ValueError, "--skip-vae-load.*--warmup-mode"):
+            ServerArgs(model_path="dummy", skip_vae_load=True, warmup_mode="server")
+        with self.assertRaisesRegex(ValueError, "--skip-dit-load.*--lora-path"):
+            ServerArgs(model_path="dummy", skip_dit_load=True, lora_path="/tmp/lora")
+        with self.assertRaisesRegex(ValueError, "--skip-dit-load.*--lora-paths"):
+            ServerArgs(
+                model_path="dummy", skip_dit_load=True, lora_paths=["a=/tmp/a"]
+            )
+        with self.assertRaisesRegex(
+            ValueError, "--skip-dit-load.*--allow-request-lora-paths"
+        ):
+            ServerArgs(
+                model_path="dummy",
+                skip_dit_load=True,
+                allow_request_lora_paths=True,
+            )
+        with self.assertRaisesRegex(
+            ValueError, "--skip-dit-load.*--enable-breakable-cuda-graph"
+        ):
+            ServerArgs(
+                model_path="dummy",
+                skip_dit_load=True,
+                enable_breakable_cuda_graph=True,
+            )
+        with self.assertRaisesRegex(
+            ValueError, "--skip-vae-load.*--enable-breakable-cuda-graph"
+        ):
+            ServerArgs(
+                model_path="dummy",
+                skip_vae_load=True,
+                enable_breakable_cuda_graph=True,
+            )
+
+        worker = GPUWorkerPostTrainingMixin()
+        worker.pipeline = object()
+        worker.server_args = args
+        worker._weights_update_groups = {}
+        ok, msg = worker.update_weights_from_disk("dummy")
+        self.assertFalse(ok)
+        self.assertIn("--skip-dit-load", msg)
+        ok, msg = worker.update_weights_from_tensor(types.SimpleNamespace())
+        self.assertFalse(ok)
+        self.assertIn("--skip-dit-load", msg)
+        ok, msg = worker.update_weights_from_distributed(types.SimpleNamespace())
+        self.assertFalse(ok)
+        self.assertIn("--skip-dit-load", msg)
+        ok, msg = worker.update_weights_from_tensor_checker(types.SimpleNamespace())
+        self.assertFalse(ok)
+        self.assertIn("--skip-dit-load", msg)
+        checksum = worker.get_weights_checksum()
+        self.assertIn("--skip-dit-load", checksum.get("error", ""))
+
+    def test_pipeline_skips_dit_and_vae_modules_and_validates_support(self):
+        from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
+            QwenImagePipelineConfig,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
+            ComposedPipelineBase,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages import (
+            DecodingStage,
+            DenoisingStage,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.progressive_resolution.denoising import (
+            ProgressiveDenoisingStageRouter,
+        )
+        from sglang.multimodal_gen.runtime.server_args import ServerArgs
+
+        class _SupportedPipeline(ComposedPipelineBase):
+            pipeline_name = "SupportedPipeline"
+            _required_config_modules = [
+                "text_encoder",
+                "tokenizer",
+                "vae",
+                "audio_vae",
+                "transformer",
+                "scheduler",
+            ]
+
+            def load_modules(self, server_args, loaded_modules=None):
+                self.loaded_required = list(self.required_config_modules)
+                return {name: object() for name in self.required_config_modules}
+
+            def create_pipeline_stages(self, server_args):
+                standard = DenoisingStage(
+                    transformer=self.get_module("transformer"),
+                    scheduler=self.get_module("scheduler"),
+                )
+                self.add_stage(
+                    ProgressiveDenoisingStageRouter(
+                        standard_stage=standard,
+                        progressive_stage_factory=lambda: standard,
+                    )
+                )
+                self.add_stage(DecodingStage(vae=self.get_module("vae")))
+
+        args = ServerArgs(
+            model_path="dummy",
+            skip_dit_load=True,
+            skip_vae_load=True,
+            pipeline_config=QwenImagePipelineConfig(),
+        )
+        with patch(
+            "sglang.multimodal_gen.runtime.pipelines_core.stages.base.get_global_server_args",
+            return_value=args,
+        ):
+            pipeline = _SupportedPipeline(
+                model_path="dummy", server_args=args, executor=object()
+            )
+        self.assertEqual(
+            pipeline.loaded_required, ["text_encoder", "tokenizer", "scheduler"]
+        )
+        self.assertIsNone(pipeline.get_module("transformer"))
+        self.assertIsNone(pipeline.get_module("vae"))
+        self.assertIsNone(pipeline.get_module("audio_vae"))
+
+    def test_init_skipped_component_configs_dit_and_vae(self):
+        from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
+            MiniMaxH3PipelineConfig,
+        )
+        from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+        from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
+            ComposedPipelineBase,
+        )
+        from sglang.multimodal_gen.runtime.server_args import ServerArgs
+
+        class _CfgPipeline(ComposedPipelineBase):
+            pipeline_name = "CfgPipeline"
+            _required_config_modules = ["text_encoder"]
+            _unfiltered_required_config_modules = (
+                "text_encoder",
+                "video_vae",
+                "audio_vae",
+                "transformer",
+            )
+
+            def __init__(self, role=RoleType.MONOLITHIC):
+                self._disagg_role = role
+                self._required_config_modules = ["text_encoder"]
+                self._unfiltered_required_config_modules = (
+                    "text_encoder",
+                    "video_vae",
+                    "audio_vae",
+                    "transformer",
+                )
+                self._extra_config_module_map = {}
+                self._external_component_paths = {}
+                self.model_path = "/tmp/dummy_model"
+
+            def load_modules(self, server_args, loaded_modules=None):
+                return {}
+
+            def create_pipeline_stages(self, server_args):
+                return
+
+        cfg = MiniMaxH3PipelineConfig()
+        args = ServerArgs(
+            model_path="dummy",
+            skip_dit_load=True,
+            skip_vae_load=True,
+            pipeline_config=cfg,
+        )
+        hf_configs = {
+            "/tmp/dummy_model/transformer": {
+                "_class_name": "MiniMaxH3PrunedTransformer3DModel",
+                "_diffusers_version": "0.33.0",
+                "time_embed_dim": 640,
+                "adaln_rank": 128,
+                "time_table_size": 1001,
+                "audio_enabled": True,
+            },
+            "/tmp/dummy_model/video_vae": {
+                "_class_name": "MiniMaxH3VideoVAE",
+                "_diffusers_version": "0.33.0",
+                "latents_mean": [0.1] * 24,
+                "latents_std": [1.5] * 24,
+            },
+            "/tmp/dummy_model/audio_vae": {
+                "_class_name": "MiniMaxH3AudioVAE",
+                "_diffusers_version": "0.33.0",
+                "latents_mean": [0.2] * 32,
+                "latents_std": [2.0] * 32,
+            },
+        }
+        p = _CfgPipeline()
+        with patch(
+            "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils.get_diffusers_component_config",
+            side_effect=lambda component_path: dict(hf_configs[component_path]),
+        ):
+            p._init_skipped_component_configs(
+                {
+                    "text_encoder": ["transformers", "Qwen"],
+                    "video_vae": ["diffusers", "VAE"],
+                    "audio_vae": ["diffusers", "AudioVAE"],
+                    "transformer": ["diffusers", "DiT"],
+                },
+                args,
+            )
+        self.assertEqual(cfg.dit_config.arch_config.adaln_affine_input_dim, 640)
+        self.assertEqual(cfg.vae_config.arch_config.latents_mean, [0.1] * 24)
+        self.assertEqual(cfg.audio_vae_config.arch_config.latents_std, [2.0] * 32)
+
+        with (
+            patch(
+                "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils.get_diffusers_component_config",
+                side_effect=FileNotFoundError("missing config.json"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "skip_vae_load=True"),
+        ):
+            p._init_skipped_component_configs(
+                {"text_encoder": ["transformers", "Qwen"], "video_vae": ["diffusers", "VAE"]},
+                args,
+            )
+
+    def test_vae_encoding_stages_reject_reference_media_under_skip_vae_load(self):
+        from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+        from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.image_encoding import (
+            ImageVAEEncodingStage,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.audio_encoding import (
+            MiniMaxH3AudioEncodingStage,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.visual_encoding import (
+            MiniMaxH3VisualEncodingStage,
+        )
+        from sglang.multimodal_gen.runtime.server_args import ServerArgs
+
+        args = ServerArgs(model_path="dummy", skip_vae_load=True)
+        with patch(
+            "sglang.multimodal_gen.runtime.pipelines_core.stages.base.get_global_server_args",
+            return_value=args,
+        ):
+            img_stage = ImageVAEEncodingStage(vae=None)
+            t2i_batch = Req(sampling_params=SamplingParams(prompt="x"))
+            self.assertIs(img_stage.forward(t2i_batch, args), t2i_batch)
+            i2i_batch = Req(sampling_params=SamplingParams(prompt="x"))
+            i2i_batch.condition_image = object()
+            with self.assertRaisesRegex(ValueError, "--skip-vae-load"):
+                img_stage.forward(i2i_batch, args)
+
+            vis_stage = MiniMaxH3VisualEncodingStage(video_vae=None, vae_arch_config=None)
+            aud_stage = MiniMaxH3AudioEncodingStage(audio_vae=None, vae_arch_config=None)
+            t2va_plan = types.SimpleNamespace(encoders={"visual": [], "audio": []})
+            ref_plan = types.SimpleNamespace(encoders={"visual": [0], "audio": [1]})
+            req = Req(sampling_params=SamplingParams(prompt="x"))
+            with patch(
+                "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan.minimax_h3_plan_from_batch",
+                return_value=t2va_plan,
+            ):
+                self.assertIs(vis_stage._forward(req, args), req)
+                self.assertIs(aud_stage._forward(req, args), req)
+            with patch(
+                "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan.minimax_h3_plan_from_batch",
+                return_value=ref_plan,
+            ):
+                with self.assertRaisesRegex(ValueError, "--skip-vae-load"):
+                    vis_stage._forward(req, args)
+                with self.assertRaisesRegex(ValueError, "--skip-vae-load"):
+                    aud_stage._forward(req, args)
+
 
 if __name__ == "__main__":
     unittest.main()

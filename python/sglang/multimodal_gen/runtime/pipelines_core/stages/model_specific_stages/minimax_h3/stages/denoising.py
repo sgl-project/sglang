@@ -757,6 +757,12 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             steps_computation_policy=scm_policy,
         )
 
+    def supports_skip_dit_load(self, server_args: ServerArgs) -> bool:
+        pipeline = self.pipeline() if self.pipeline else None
+        is_video = True if pipeline is None else bool(pipeline.is_video_pipeline)
+        has_pdd = bool(getattr(pipeline, "pdd_heads", None))
+        return is_video and not self.dwd_output and not has_pdd
+
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         with rollout_scope(batch), self._offload_for_torch_compile_warmup(batch):
@@ -842,10 +848,12 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             device=device,
             pipeline_config=server_args.pipeline_config,
         )
-        self._maybe_enable_cache_dit_and_torch_compile(
-            len(sigmas_video) - 1,
-            batch,
-        )
+        num_steps = len(sigmas_video) - 1
+        if num_steps > 0:
+            self._maybe_enable_cache_dit_and_torch_compile(
+                num_steps,
+                batch,
+            )
 
         _assemble_condition_rows(ctx)
 
@@ -882,6 +890,48 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             audio_noise_aug=audio_noise_aug,
             stochastic_sampling=self.stochastic_sampling,
         )
+        if num_steps == 0:
+            positive = MiniMaxH3DenoiseBranch(
+                packed=packed,
+                text_embeddings=emb["hidden_states"],
+                token_tags=tags,
+                video_query_indices=video_query_indices,
+                device=device,
+            )
+            initial_video, initial_audio = _expand_initial_rows(ctx, positive)
+            record_minimax_h3_rollout_env(
+                batch,
+                text_embeddings=emb["hidden_states"],
+                packed=packed,
+                token_tags=tags,
+                reference_visual_rows=ctx.cond_rows,
+                reference_audio_rows=ctx.audio_ref_rows,
+                imgvid_noise_aug=imgvid_noise_aug,
+                audio_noise_aug=audio_noise_aug,
+                pipeline_config=server_args.pipeline_config,
+            )
+            video_rows, audio_rows = initial_video, initial_audio
+            finalize_minimax_h3_rollout(
+                batch,
+                video_rows=video_rows,
+                audio_rows=audio_rows,
+                positive=positive,
+                num_inference_steps=0,
+                pipeline_config=server_args.pipeline_config,
+            )
+            _publish_full_loop_outputs(
+                ctx,
+                batch=batch,
+                positive=positive,
+                video_rows=video_rows,
+                audio_rows=audio_rows,
+            )
+            return
+        if self.transformer is None:
+            raise RuntimeError(
+                "MiniMaxH3DenoisingStage has no transformer loaded (--skip-dit-load); "
+                "cannot run denoising steps"
+            )
         attn_metadata = _build_cube_attn_metadata(
             server_args,
             packed=packed,
@@ -1118,6 +1168,11 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             minimax_h3_unpatchify_video_tokens,
         )
 
+        if self.transformer is None:
+            raise RuntimeError(
+                "MiniMaxH3DenoisingStage has no transformer loaded (--skip-dit-load); "
+                "cannot run image denoising"
+            )
         self._maybe_enable_cache_dit_and_torch_compile(len(batch.sigmas) - 1, batch)
         state = batch.extra[MINIMAX_H3_DENOISE_STATE_EXTRA_KEY]
         latent_h, latent_w = state["latent_h"], state["latent_w"]

@@ -66,6 +66,15 @@ class MiniMaxH3AudioEncodingStage(ConditionEncodingStage):
             routed = plan.encoders.get("audio")
             if not routed:
                 return batch
+            if self.audio_vae is None:
+                from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
+                    SKIP_VAE_LOAD_ENCODING_UNSUPPORTED_ERROR,
+                )
+
+                raise ValueError(
+                    f"{SKIP_VAE_LOAD_ENCODING_UNSUPPORTED_ERROR} "
+                    "(MiniMaxH3AudioEncodingStage)"
+                )
             self._encode_references_from_plan(batch, plan, routed)
             return batch
         if (

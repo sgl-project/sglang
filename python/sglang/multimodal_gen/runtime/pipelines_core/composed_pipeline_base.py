@@ -24,6 +24,7 @@ from sglang.multimodal_gen.runtime.disaggregation.deployment.plan import (
 from sglang.multimodal_gen.runtime.disaggregation.roles import (
     RoleType,
     filter_modules_for_role,
+    get_module_role,
 )
 from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints import (
     is_comfyui_single_file,
@@ -197,6 +198,36 @@ class ComposedPipelineBase(ABC):
                     sorted(skipped),
                 )
 
+        if server_args.skip_dit_load:
+            original_modules = list(self._required_config_modules)
+            self._required_config_modules = [
+                name
+                for name in self._required_config_modules
+                if get_module_role(self._extra_config_module_map.get(name, name))
+                != RoleType.DENOISER
+            ]
+            skipped = set(original_modules) - set(self._required_config_modules)
+            if skipped:
+                logger.info(
+                    "skip_dit_load=True: skipping denoiser modules %s",
+                    sorted(skipped),
+                )
+
+        if server_args.skip_vae_load:
+            original_modules = list(self._required_config_modules)
+            self._required_config_modules = [
+                name
+                for name in self._required_config_modules
+                if get_module_role(self._extra_config_module_map.get(name, name))
+                != RoleType.DECODER
+            ]
+            skipped = set(original_modules) - set(self._required_config_modules)
+            if skipped:
+                logger.info(
+                    "skip_vae_load=True: skipping decoder/VAE modules %s",
+                    sorted(skipped),
+                )
+
         # [module_name, gpu memory usage]
         self.memory_usages: dict[str, float] = {}
         # Load modules directly in initialization
@@ -222,6 +253,10 @@ class ComposedPipelineBase(ABC):
     def __post_init__(self) -> None:
         assert self.server_args is not None, "server_args must be set"
         if is_comfyui_mode(self.server_args):
+            if self.server_args.skip_dit_load:
+                raise ValueError("--skip-dit-load is not supported in ComfyUI mode")
+            if self.server_args.skip_vae_load:
+                raise ValueError("--skip-vae-load is not supported in ComfyUI mode")
             initialize_comfyui_pipeline(self, self.server_args)
             logger.info("Creating ComfyUI pipeline stages...")
             create_comfyui_pipeline_stages(self, self.server_args)
@@ -232,12 +267,72 @@ class ComposedPipelineBase(ABC):
         logger.info("Creating pipeline stages...")
         self.create_pipeline_stages(self.server_args)
         self._check_light_decoder_support()
+        if self.server_args.skip_dit_load:
+            self.validate_skip_dit_load(self.server_args)
+        if self.server_args.skip_vae_load:
+            self.validate_skip_vae_load(self.server_args)
         if self.deployment_plan is not None:
             expected = self.deployment_plan.roles[self.server_args.stage_role].stages
             if tuple(self._stage_name_mapping) != expected:
                 raise ValueError(
                     f"Instantiated stages {tuple(self._stage_name_mapping)} do not match placement {expected}"
                 )
+
+    def validate_skip_dit_load(self, server_args: ServerArgs) -> None:
+        """Fail fast at startup when a pipeline cannot serve --skip-dit-load."""
+        if self._disagg_role != RoleType.MONOLITHIC:
+            raise ValueError(
+                "--skip-dit-load is only supported in monolithic deployment; "
+                f"disaggregation role {self._disagg_role.value!r} is not supported"
+            )
+        if not self._stages:
+            raise ValueError(
+                f"{self.pipeline_name} has no stages and does not support --skip-dit-load"
+            )
+        last_stage = self._stages[-1]
+        if not (
+            isinstance(last_stage, DecodingStage) and last_stage.skip_decode_supported
+        ):
+            raise ValueError(
+                f"{self.pipeline_name} cannot skip VAE decode and does not support "
+                "--skip-dit-load"
+            )
+        denoising_stages = [
+            stage
+            for stage in self._stages
+            if stage.role_affinity == RoleType.DENOISER
+            or isinstance(stage, DenoisingStage)
+        ]
+        if not denoising_stages or not all(
+            callable(getattr(stage, "supports_skip_dit_load", None))
+            and stage.supports_skip_dit_load(server_args)
+            for stage in denoising_stages
+        ):
+            raise ValueError(f"{self.pipeline_name} does not support --skip-dit-load")
+
+    def validate_skip_vae_load(self, server_args: ServerArgs) -> None:
+        """Fail fast at startup when a pipeline cannot serve --skip-vae-load."""
+        if self._disagg_role != RoleType.MONOLITHIC:
+            raise ValueError(
+                "--skip-vae-load is only supported in monolithic deployment; "
+                f"disaggregation role {self._disagg_role.value!r} is not supported"
+            )
+        if server_args.pipeline_config.light_decoder_path:
+            raise ValueError(
+                "--skip-vae-load cannot be combined with --light-decoder-path"
+            )
+        if not self._stages:
+            raise ValueError(
+                f"{self.pipeline_name} has no stages and does not support --skip-vae-load"
+            )
+        last_stage = self._stages[-1]
+        if not (
+            isinstance(last_stage, DecodingStage) and last_stage.skip_decode_supported
+        ):
+            raise ValueError(
+                f"{self.pipeline_name} cannot skip VAE decode and does not support "
+                "--skip-vae-load"
+            )
 
     def _check_light_decoder_support(self) -> None:
         """Refuse a light decoder at startup rather than ignore it per request."""
@@ -404,6 +499,12 @@ class ComposedPipelineBase(ABC):
         "video_vae": "vae_config",
         "audio_vae": "audio_vae_config",
     }
+    _DIT_CONFIG_ATTR_MAP: dict[str, str] = {
+        "transformer": "dit_config",
+        "unconditional_transformer": "dit_config",
+        "video_dit": "dit_config",
+        "audio_dit": "audio_dit_config",
+    }
 
     def _init_skipped_component_configs(
         self,
@@ -445,9 +546,13 @@ class ComposedPipelineBase(ABC):
                 skipped_components.append((structural_name, structural_name))
 
         for component_name, structural_name in skipped_components:
-            cfg_attr = self._CONFIG_ATTR_MAP.get(
-                _normalize_component_type(structural_name)
-            )
+            normalized_type = _normalize_component_type(structural_name)
+            cfg_attr = self._CONFIG_ATTR_MAP.get(normalized_type)
+            is_dit_cfg = False
+            is_vae_cfg = cfg_attr is not None and server_args.skip_vae_load
+            if cfg_attr is None and server_args.skip_dit_load:
+                cfg_attr = self._DIT_CONFIG_ATTR_MAP.get(normalized_type)
+                is_dit_cfg = cfg_attr is not None
             if cfg_attr is None:
                 continue  # not a config we need to patch
 
@@ -462,15 +567,30 @@ class ComposedPipelineBase(ABC):
                 hf_config = get_diffusers_component_config(
                     component_path=component_path
                 )
-                hf_config.pop("_class_name", None)
-                hf_config.pop("_diffusers_version", None)
-                pipeline_cfg.update_model_arch(hf_config)
+                if is_dit_cfg:
+                    # Match TransformerLoader: pass _class_name to update_model_arch
+                    # before dropping HF metadata keys (e.g. MiniMaxH3PrunedTransformer3DModel).
+                    pipeline_cfg.update_model_arch(hf_config)
+                    hf_config.pop("_class_name", None)
+                    hf_config.pop("_diffusers_version", None)
+                else:
+                    hf_config.pop("_class_name", None)
+                    hf_config.pop("_diffusers_version", None)
+                    pipeline_cfg.update_model_arch(hf_config)
                 if hasattr(pipeline_cfg, "post_init"):
                     pipeline_cfg.post_init()
                 logger.info(
-                    "Disagg role=%s: initialized %s config from HF JSON "
+                    "Skipped component config init (%s): initialized %s from HF JSON "
                     "(spatial_compression_ratio=%s)",
-                    self._disagg_role.value,
+                    (
+                        "skip_dit_load"
+                        if is_dit_cfg
+                        else (
+                            "skip_vae_load"
+                            if is_vae_cfg
+                            else f"disagg={self._disagg_role.value}"
+                        )
+                    ),
                     component_name,
                     getattr(
                         getattr(pipeline_cfg, "arch_config", None),
@@ -479,6 +599,16 @@ class ComposedPipelineBase(ABC):
                     ),
                 )
             except Exception as e:
+                if is_dit_cfg:
+                    raise RuntimeError(
+                        f"skip_dit_load=True: failed to read HF config for skipped "
+                        f"denoiser component {component_name!r}: {e}"
+                    ) from e
+                if is_vae_cfg:
+                    raise RuntimeError(
+                        f"skip_vae_load=True: failed to read HF config for skipped "
+                        f"VAE component {component_name!r}: {e}"
+                    ) from e
                 logger.warning(
                     "Disagg role=%s: failed to read HF config for skipped "
                     "component %s: %s",
@@ -580,13 +710,12 @@ class ComposedPipelineBase(ABC):
                 logger.info(
                     "MoE pipeline detected. Adding transformer_2 to self.required_config_modules..."
                 )
-                if "transformer_2" not in self.required_config_modules:
+                if (
+                    "transformer_2" not in self.required_config_modules
+                    and not server_args.skip_dit_load
+                ):
                     # Re-apply disagg role filter: only add transformer_2 if the
                     # role actually needs denoising modules.
-                    from sglang.multimodal_gen.runtime.disaggregation.roles import (
-                        get_module_role,
-                    )
-
                     module_role = get_module_role("transformer_2")
                     if (
                         self._disagg_role == RoleType.MONOLITHIC
@@ -626,9 +755,15 @@ class ComposedPipelineBase(ABC):
             "model_index.json must contain at least one pipeline module"
         )
 
-        # In disagg mode, read HF config for skipped components (e.g., VAE)
-        # so that update_model_arch + post_init can derive pipeline_config.
-        if self._disagg_role != RoleType.MONOLITHIC or self.deployment_plan is not None:
+        # In disagg, stage-deployment, or skip-load modes, read HF config for
+        # skipped components (e.g., VAE, transformer) so update_model_arch +
+        # post_init can derive pipeline_config without loading weights.
+        if (
+            self._disagg_role != RoleType.MONOLITHIC
+            or self.deployment_plan is not None
+            or server_args.skip_dit_load
+            or server_args.skip_vae_load
+        ):
             self._init_skipped_component_configs(model_index, server_args)
 
         declared_modules = model_index

@@ -199,7 +199,7 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
             self._add_ref2va_transformer(model_index)
             return model_index
         adapter = self.release_metadata.lora_adapter
-        if adapter is not None:
+        if adapter is not None and not self.server_args.skip_dit_load:
             # LoRAPipeline reads server_args.lora_path once the modules are loaded
             self.server_args.lora_path = self._release_lora_adapter_path(
                 adapter, self.model_path
@@ -247,6 +247,8 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
             task_aliases={**fl2va.task_aliases, **ref2va.task_aliases},
         )
         model_index["transformer_2"] = model_index["transformer"]
+        if self.server_args.skip_dit_load:
+            return
         self.required_config_modules.append("transformer_2")
         self.server_args.component_paths["transformer_2"] = os.path.join(
             ref2va_path, "transformer"
@@ -299,7 +301,8 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
         transformer = self.get_module("transformer")
         release_metadata = getattr(self, "release_metadata", None)
         if (
-            release_metadata is not None
+            not server_args.skip_dit_load
+            and release_metadata is not None
             and release_metadata.video_output == "dwd"
             and getattr(transformer, "dwd_pixel_refiner", None) is None
         ):

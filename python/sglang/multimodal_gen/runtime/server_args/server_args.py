@@ -348,6 +348,10 @@ class ServerArgs(DisaggServerArgsMixin):
     # The LLM ServerArgs name these two the same way; "none" keeps rollout tensors in the response.
     output_store_backend: str = "none"
     output_store_backend_extra_config: str | None = None
+    # Skip loading denoiser / DiT weights at startup (for 0-step rollout servers that only emit noise + conditioning).
+    skip_dit_load: bool = False
+    # Skip loading decoder / VAE weights at startup (for rollout servers that return trajectories without decoding).
+    skip_vae_load: bool = False
 
     pipeline_config: PipelineConfig = field(default_factory=PipelineConfig, repr=False)
 
@@ -1645,6 +1649,49 @@ class ServerArgs(DisaggServerArgsMixin):
         if self.warmup_num_frames is not None and self.warmup_num_frames <= 0:
             raise ValueError("--warmup-num-frames must be a positive integer.")
 
+        if self.skip_dit_load:
+            if self.warmup_mode not in (None, "off"):
+                raise ValueError(
+                    "--skip-dit-load cannot be combined with "
+                    f"--warmup-mode {self.warmup_mode!r}; use --warmup-mode off"
+                )
+            if self.lora_path is not None:
+                raise ValueError("--skip-dit-load cannot be combined with --lora-path")
+            if self.lora_paths:
+                raise ValueError("--skip-dit-load cannot be combined with --lora-paths")
+            if self.allow_request_lora_paths:
+                raise ValueError(
+                    "--skip-dit-load cannot be combined with --allow-request-lora-paths"
+                )
+            if self.lora_target_modules is not None:
+                raise ValueError(
+                    "--skip-dit-load cannot be combined with --lora-target-modules"
+                )
+            if self.enable_breakable_cuda_graph:
+                raise ValueError(
+                    "--skip-dit-load cannot be combined with --enable-breakable-cuda-graph"
+                )
+
+        if self.skip_vae_load:
+            if self.warmup_mode not in (None, "off"):
+                raise ValueError(
+                    "--skip-vae-load cannot be combined with "
+                    f"--warmup-mode {self.warmup_mode!r}; use --warmup-mode off"
+                )
+            if self.enable_breakable_cuda_graph:
+                raise ValueError(
+                    "--skip-vae-load cannot be combined with --enable-breakable-cuda-graph"
+                )
+
+        if self.skip_dit_load or self.skip_vae_load:
+            if self.bcg_extra_warmup_sampling_params:
+                raise ValueError(
+                    "--bcg-extra-warmup-sampling-params cannot be combined with "
+                    "--skip-dit-load or --skip-vae-load"
+                )
+            self.warmup_mode = "off"
+            return
+
         if self.enable_torch_compile and self.warmup_mode is None:
             self.warmup_mode = "server"
             logger.info(
@@ -2809,6 +2856,26 @@ class ServerArgs(DisaggServerArgsMixin):
             type=str,
             default=ServerArgs.output_store_backend_extra_config,
             help="JSON config of --output-store-backend.",
+        )
+        parser.add_argument(
+            "--skip-dit-load",
+            action="store_true",
+            default=ServerArgs.skip_dit_load,
+            help=(
+                "Skip loading denoiser/DiT weights at startup. Only 0-step rollout "
+                "requests (rollout=True, rollout_stop_step_index=-1, "
+                "rollout_return_generated_output=False) are accepted."
+            ),
+        )
+        parser.add_argument(
+            "--skip-vae-load",
+            action="store_true",
+            default=ServerArgs.skip_vae_load,
+            help=(
+                "Skip loading decoder/VAE weights at startup. Only rollout "
+                "requests with rollout=True and rollout_return_generated_output=False "
+                "that need no VAE encoding are accepted."
+            ),
         )
 
         ServerArgs.add_disagg_cli_args(parser)

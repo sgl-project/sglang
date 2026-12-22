@@ -924,6 +924,14 @@ class ImageVAEEncodingStage(PipelineStage):
 
         if batch.condition_image is None:
             return batch
+        if self.vae is None:
+            from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
+                SKIP_VAE_LOAD_ENCODING_UNSUPPORTED_ERROR,
+            )
+
+            raise ValueError(
+                f"{SKIP_VAE_LOAD_ENCODING_UNSUPPORTED_ERROR} (ImageVAEEncodingStage)"
+            )
 
         num_frames = batch.num_frames
 

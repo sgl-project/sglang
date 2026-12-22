@@ -54,6 +54,11 @@ from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutStreamData,
     map_per_sample_tensors,
 )
+from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
+    SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR,
+    SKIP_VAE_LOAD_ENCODING_UNSUPPORTED_ERROR,
+    SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR,
+)
 from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -199,6 +204,8 @@ def _serialize_stream_via_store(
     stored: dict[str, torch.Tensor],
     serialized_dit_timesteps: dict | None,
     serialized_dit_sigmas: dict | None,
+    serialized_dit_uncut_timesteps: dict | None = None,
+    serialized_dit_uncut_sigmas: dict | None = None,
 ) -> dict:
     log_probs = stream_data.rollout_log_probs
     if (
@@ -237,6 +244,12 @@ def _serialize_stream_via_store(
             "sigmas": serialized_dit_sigmas,
             "latent_step_indices": _maybe_serialize(dit_trajectory.latent_step_indices),
         }
+        if serialized_dit_uncut_timesteps is not None:
+            serialized_dit_trajectory["uncut_timesteps"] = (
+                serialized_dit_uncut_timesteps
+            )
+        if serialized_dit_uncut_sigmas is not None:
+            serialized_dit_trajectory["uncut_sigmas"] = serialized_dit_uncut_sigmas
     return {
         "rollout_log_probs": _maybe_serialize(log_probs),
         "rollout_debug_tensors": serialized_debug_tensors,
@@ -277,6 +290,8 @@ def _serialize_stream(
     *,
     serialized_dit_timesteps: dict | None,
     serialized_dit_sigmas: dict | None,
+    serialized_dit_uncut_timesteps: dict | None = None,
+    serialized_dit_uncut_sigmas: dict | None = None,
 ) -> dict:
     serialized_debug_tensors = None
     if stream_data.rollout_debug_tensors is not None:
@@ -293,6 +308,12 @@ def _serialize_stream(
             "sigmas": serialized_dit_sigmas,
             "latent_step_indices": _maybe_serialize(dit_trajectory.latent_step_indices),
         }
+        if serialized_dit_uncut_timesteps is not None:
+            serialized_dit_trajectory["uncut_timesteps"] = (
+                serialized_dit_uncut_timesteps
+            )
+        if serialized_dit_uncut_sigmas is not None:
+            serialized_dit_trajectory["uncut_sigmas"] = serialized_dit_uncut_sigmas
     return {
         "rollout_log_probs": _maybe_serialize(stream_data.rollout_log_probs),
         "rollout_debug_tensors": serialized_debug_tensors,
@@ -315,12 +336,14 @@ def _serialize_denoising_env(env: RolloutDenoisingEnv | None) -> dict | None:
 
 def _serialize_schedule(
     dit_trajectory: RolloutDitTrajectory | None,
-) -> tuple[dict | None, dict | None]:
+) -> tuple[dict | None, dict | None, dict | None, dict | None]:
     if dit_trajectory is None:
-        return None, None
+        return None, None, None, None
     return (
         _maybe_serialize(dit_trajectory.timesteps),
         _maybe_serialize(dit_trajectory.sigmas),
+        _maybe_serialize(dit_trajectory.uncut_timesteps),
+        _maybe_serialize(dit_trajectory.uncut_sigmas),
     )
 
 
@@ -367,7 +390,9 @@ def _serialize_extra_streams(
     *,
     extra_stream_outputs: dict[str, dict[str, Any]],
     extra_stream_rollouts: dict[str, RolloutStreamData],
-    extra_stream_schedules: dict[str, tuple[dict | None, dict | None]],
+    extra_stream_schedules: dict[
+        str, tuple[dict | None, dict | None, dict | None, dict | None]
+    ],
     stored: dict[str, torch.Tensor] | None,
 ) -> dict[str, dict] | None:
     rolled_out_without_output = [
@@ -379,12 +404,16 @@ def _serialize_extra_streams(
         if stream_data is None:
             rollout_fields = _NO_ROLLOUT_FIELDS
         else:
-            timesteps, sigmas = extra_stream_schedules[stream]
+            timesteps, sigmas, uncut_timesteps, uncut_sigmas = extra_stream_schedules[
+                stream
+            ]
             if stored is None:
                 rollout_fields = _serialize_stream(
                     _slice_stream_for_sample(stream_data, sample_idx, batch_size),
                     serialized_dit_timesteps=timesteps,
                     serialized_dit_sigmas=sigmas,
+                    serialized_dit_uncut_timesteps=uncut_timesteps,
+                    serialized_dit_uncut_sigmas=uncut_sigmas,
                 )
             else:
                 rollout_fields = _serialize_stream_via_store(
@@ -395,6 +424,8 @@ def _serialize_extra_streams(
                     stored=stored,
                     serialized_dit_timesteps=timesteps,
                     serialized_dit_sigmas=sigmas,
+                    serialized_dit_uncut_timesteps=uncut_timesteps,
+                    serialized_dit_uncut_sigmas=uncut_sigmas,
                 )
             # Lets a caller tell that its overrides reached the stream's controller.
             rollout_fields = {
@@ -452,9 +483,12 @@ def _build_response(
             for stream, stream_data in rollout_trajectory_data.streams.items()
             if stream != PRIMARY_STREAM
         }
-    serialized_dit_timesteps, serialized_dit_sigmas = _serialize_schedule(
-        primary.dit_trajectory if primary is not None else None
-    )
+    (
+        serialized_dit_timesteps,
+        serialized_dit_sigmas,
+        serialized_dit_uncut_timesteps,
+        serialized_dit_uncut_sigmas,
+    ) = _serialize_schedule(primary.dit_trajectory if primary is not None else None)
     extra_stream_schedules = {
         stream: _serialize_schedule(stream_data.dit_trajectory)
         for stream, stream_data in extra_stream_rollouts.items()
@@ -494,6 +528,8 @@ def _build_response(
                 _slice_stream_for_sample(primary, sample_idx, batch_size),
                 serialized_dit_timesteps=serialized_dit_timesteps,
                 serialized_dit_sigmas=serialized_dit_sigmas,
+                serialized_dit_uncut_timesteps=serialized_dit_uncut_timesteps,
+                serialized_dit_uncut_sigmas=serialized_dit_uncut_sigmas,
             )
             serialized_denoising_env = _serialize_denoising_env(
                 _slice_denoising_env_for_sample(env, sample_idx, batch_size)
@@ -507,6 +543,8 @@ def _build_response(
                 stored=stored,
                 serialized_dit_timesteps=serialized_dit_timesteps,
                 serialized_dit_sigmas=serialized_dit_sigmas,
+                serialized_dit_uncut_timesteps=serialized_dit_uncut_timesteps,
+                serialized_dit_uncut_sigmas=serialized_dit_uncut_sigmas,
             )
             serialized_denoising_env = _serialize_denoising_env_via_store(
                 env, sample_idx, batch_size, stored=stored
@@ -612,7 +650,12 @@ def _allowed_extra_sampling_params() -> frozenset[str]:
 
 
 def _engine_error(error: str) -> HTTPException:
-    status_code = 400 if error == SKIP_DECODE_UNSUPPORTED_ERROR else 500
+    is_client_error = error in (
+        SKIP_DECODE_UNSUPPORTED_ERROR,
+        SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR,
+        SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR,
+    ) or SKIP_VAE_LOAD_ENCODING_UNSUPPORTED_ERROR in error
+    status_code = 400 if is_client_error else 500
     return HTTPException(status_code=status_code, detail=error)
 
 

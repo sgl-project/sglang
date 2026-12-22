@@ -211,6 +211,9 @@ class ProgressiveDenoisingStageRouter(PipelineStage):
     def component_uses(self, server_args: ServerArgs, stage_name: str | None = None):
         return self.standard_stage.component_uses(server_args, stage_name)
 
+    def supports_skip_dit_load(self, server_args: ServerArgs) -> bool:
+        return self.standard_stage.supports_skip_dit_load(server_args)
+
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         mode = getattr(batch, "progressive_mode", "fullres") or "fullres"
         if is_progressive_resolution_mode(mode):

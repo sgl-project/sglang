@@ -13,7 +13,7 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 def load_transformer_if_needed(stage: Any, server_args: ServerArgs) -> bool:
     """Load transformer onto stage if not marked loaded. Returns True if freshly loaded."""
-    if server_args.model_loaded["transformer"]:
+    if server_args.skip_dit_load or server_args.model_loaded["transformer"]:
         return False
     loader = TransformerLoader()
     stage.transformer, _ = loader.load(
