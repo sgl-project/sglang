@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=1, suite="extra-a-test-npu")
 
@@ -42,7 +43,7 @@ def _mock_cache_ops(vendor):
         yield
 
 
-class TestNPUScatterPaKVCache(unittest.TestCase):
+class TestNPUScatterPaKVCache(CustomTestCase):
     def setUp(self):
         self.enterContext(
             patch.dict(os.environ, {"SGLANG_NPU_USE_SCATTER_PA_KV_CACHE": "1"})
