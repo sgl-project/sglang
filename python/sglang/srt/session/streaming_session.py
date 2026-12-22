@@ -131,33 +131,39 @@ class StreamingSession:
         req = params.req
 
         # A turn can end inside a block even when the next key is aligned.
-        # Check logical history before the NPU page rewind. A partial
-        # bidirectional block, unlike a partial page, is not a valid hit.
         hit = min(slot.kv.kv_committed_len, len(params.key))
         block = req.prefix_match_alignment
-        page = self.cache.page_size if is_npu() else 1
-        alignment = math.lcm(block, page)
-        prefix_len = hit // alignment * alignment
+        history_len = hit // block * block
+
+        # Both NPU reuse and rewinding below a window cursor require whole
+        # pages. Resolve the final replay boundary before selecting state.
+        alignment = block
+        if is_npu() or slot.kv.max_evicted_seqlen > history_len:
+            alignment = math.lcm(block, self.cache.page_size)
+        prefix_len = history_len // alignment * alignment
         if alignment > 1 and (
             prefix_len == 0 or prefix_len < slot.kv.cache_protected_len
         ):
             self.release_session(req.session.session_id)
             return None
-        history_len = prefix_len if block > 1 else hit
 
-        if req.eviction_request is not None and history_len != slot.kv.kv_committed_len:
-            raise RuntimeError(
-                "Attention eviction cannot rewind consumed recurrent history."
+        resumes_from_checkpoint = False
+        if req.eviction_request is not None:
+            if history_len != slot.kv.kv_committed_len:
+                raise RuntimeError(
+                    "Attention eviction cannot rewind consumed recurrent history."
+                )
+        elif slot.kv.holds_mamba:
+            resumes_from_checkpoint = self._resumes_from_checkpoint(slot.kv)
+            state_len = (
+                slot.kv.mamba_last_track_seqlen
+                if resumes_from_checkpoint
+                else slot.kv.kv_committed_len
             )
-
-        resumes_from_checkpoint = (
-            req.eviction_request is None and self._resumes_from_checkpoint(slot.kv)
-        )
-        if resumes_from_checkpoint and slot.kv.mamba_last_track_seqlen != history_len:
-            # No checkpoint where the record ends: match the tree like a
-            # first turn.
-            self.release_session(req.session.session_id)
-            return None
+            if state_len != prefix_len:
+                # Replaying an aligned suffix from a later state consumes it twice.
+                self.release_session(req.session.session_id)
+                return None
 
         # Lend the record; the slot keeps the tree lock. A rejected chunked
         # request matches again next cycle and borrows the same record. The
@@ -181,14 +187,6 @@ class StreamingSession:
             f"streaming session prefix shrank: {prefix_len=} < "
             f"{slot.kv.cache_protected_len=}"
         )
-
-        # A rewind below the SWA eviction cursor must land on a page boundary.
-        # A mid-page cut would free a page twice across the two segments.
-        if self.cache.page_size > 1 and (
-            page > 1 or req.kv.max_evicted_seqlen > prefix_len
-        ):
-            prefix_len = (prefix_len // self.cache.page_size) * self.cache.page_size
-            req.kv.truncate_committed(prefix_len)
 
         self._free_tail(req.kv, prefix_len)
 

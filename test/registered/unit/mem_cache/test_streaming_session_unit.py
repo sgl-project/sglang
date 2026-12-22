@@ -321,8 +321,11 @@ def test_session_only_reuses_complete_denoising_blocks(committed, key_len, reusa
         assert slot.kv.kv_allocated_len == reusable
 
 
-@pytest.mark.parametrize("eviction", [False, True])
-def test_npu_checks_turn_history_before_page_rewind(monkeypatch, eviction):
+@pytest.mark.parametrize(
+    "eviction,checkpoint", [(True, None), (False, None), (False, 4), (False, 7)]
+)
+def test_npu_session_replay_boundary(monkeypatch, eviction, checkpoint):
+    """Eviction checks logical history. A state copy must start at the replay boundary."""
     cache = _FakeInnerCache(
         _FakeReqToTokenPool(torch.arange(8).reshape(1, 8)),
         _FakeAllocator(page_size=4),
@@ -334,13 +337,26 @@ def test_npu_checks_turn_history_before_page_rewind(monkeypatch, eviction):
     if eviction:
         turn.eviction_request = object()
     else:
-        slot.kv.mamba_last_track_seqlen = 7
+        slot.kv.mamba_pool_idx = torch.tensor(5)
+        slot.kv.mamba_last_track_seqlen = checkpoint
+        slot.kv.mamba_ping_pong_track_buffer = torch.tensor([11, 12])
+        cache.req_to_token_pool.get_mamba_ping_pong_keep_idx = lambda req: 0
         monkeypatch.setattr(
-            StreamingSession, "_resumes_from_checkpoint", lambda self, kv: True
+            "sglang.srt.session.streaming_session.get_spec",
+            lambda: SimpleNamespace(
+                speculative_algorithm="EAGLE" if checkpoint is not None else None
+            ),
         )
     result = cache.session.try_match_prefix(
-        SimpleNamespace(req=turn, key=list(range(7)), cow_mamba=False)
+        SimpleNamespace(req=turn, key=list(range(7)), cow_mamba=True)
     )
+    if not eviction and checkpoint != 4:
+        assert result is None
+        assert turn.kv.mamba_cow_src_index is None
+        assert turn.session.session_id not in cache.session.slots
+        return
+    if checkpoint == 4:
+        assert turn.kv.mamba_cow_src_index.item() == 11
     assert result.device_prefix_len == 4
     assert turn.kv is slot.kv
     assert turn.kv.kv_committed_len == turn.kv.kv_allocated_len == 4
