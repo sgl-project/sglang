@@ -23,7 +23,7 @@ def launch_server(args):
             lora_name = f"lora{i}"
             cmd += f"{lora_name}={lora_path} "
     cmd += f"--disable-radix "
-    cmd += f"--max-loras-per-batch {args.max_loras_per_batch} "
+    cmd += f"--max-device-loras {args.max_device_loras} "
     cmd += f"--max-running-requests {args.max_running_requests} "
     cmd += f"--lora-backend {args.lora_backend} "
     cmd += f"--tp-size {args.tp_size} "
@@ -68,7 +68,7 @@ if __name__ == "__main__":
         action="store_true",
     )
     parser.add_argument(
-        "--max-loras-per-batch",
+        "--max-device-loras",
         type=int,
         default=8,
     )
