@@ -37,6 +37,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ep_moe.layer import DeepEPMoE, get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_utils import (
     block_quant_dequant,
@@ -51,7 +52,7 @@ from sglang.srt.layers.quantization.int8_utils import (
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
 from sglang.srt.layers.utils import PPMissingLayer
-from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.common import add_prefix, bind_or_assign
 from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -59,10 +60,14 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.bailing_moe import BailingMoEGate
+from sglang.srt.models.bailing_moe_common import (
+    init_bailing_attention,
+    init_bailing_gate,
+)
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA, DeepseekV2MLP
-from sglang.srt.models.utils import WeightsMapper, apply_qk_norm, bind_or_assign
 from sglang.srt.runtime_context import (
     get_device,
     get_parallel,
@@ -178,28 +183,7 @@ class BailingMoE(nn.Module):
             self.router_dtype = torch.bfloat16
 
         # check group topk
-        self.num_expert_group = getattr(config, "n_group", 0)
-        self.topk_group = getattr(config, "topk_group", 0)
-        if self.num_expert_group > 0 or self.topk_group > 0:
-            assert (
-                self.num_expert_group > 0
-                and 0 < self.topk_group <= self.num_expert_group
-            )
-            self.use_grouped_topk = True
-        else:
-            self.num_expert_group = self.topk_group = None
-            self.use_grouped_topk = False
-
-        self.num_experts = config.num_experts
-
-        self.gate = BailingMoEGate(
-            config=config,
-            params_dtype=self.router_dtype,
-            prefix=add_prefix("gate", prefix),
-        )
-        self.correction_bias = (
-            self.gate.expert_bias.data if self.gate.expert_bias is not None else None
-        )
+        init_bailing_gate(self, config, prefix, BailingMoEGate)
 
         if self.score_function is not None:
             assert (
@@ -543,60 +527,7 @@ class BailingMoEAttention(nn.Module):
         alt_stream: Optional[torch.cuda.Stream] = None,
     ) -> None:
         super().__init__()
-        self.layer_id = layer_id
-        self.alt_stream = alt_stream
-
-        self.hidden_size = config.hidden_size
-        tp_size = get_parallel().attn_tp_size
-        self.total_num_heads = config.num_attention_heads
-        assert self.total_num_heads % tp_size == 0
-        self.num_heads = self.total_num_heads // tp_size
-        self.total_num_kv_heads = config.num_key_value_heads
-        if self.total_num_kv_heads >= tp_size:
-            assert self.total_num_kv_heads % tp_size == 0
-        else:
-            assert tp_size % self.total_num_kv_heads == 0
-        self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
-        self.head_dim = getattr(config, "head_dim", None)
-        if self.head_dim is None:
-            self.head_dim = self.hidden_size // self.total_num_heads
-
-        self.q_size = self.num_heads * self.head_dim
-        self.kv_size = self.num_kv_heads * self.head_dim
-        self.scaling = self.head_dim**-0.5
-
-        self.split_qkv = getattr(config, "using_split_qkv_in_self_attention", False)
-        assert not self.split_qkv, "split_qkv is not supported for now"
-        self.use_qk_norm = getattr(config, "use_qk_norm", False)
-
-        self.query_key_value = QKVParallelLinear(
-            self.hidden_size,
-            self.head_dim,
-            self.total_num_heads,
-            self.total_num_kv_heads,
-            bias=(config.use_bias or config.use_qkv_bias),
-            quant_config=quant_config,
-            prefix=f"{prefix}.qkv_proj",
-        )
-        if self.use_qk_norm:
-            self.query_layernorm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-            self.key_layernorm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-
-        self.dense = RowParallelLinear(
-            self.total_num_heads * self.head_dim,
-            self.hidden_size,
-            bias=config.use_bias,
-            quant_config=quant_config,
-            prefix=f"{prefix}.o_proj",
-            reduce_results=False,
-        )
-        if hasattr(config, "rotary_dim"):
-            self.rotary_dim = config.rotary_dim
-        elif hasattr(config, "partial_rotary_factor"):
-            self.rotary_dim = int(self.head_dim * config.partial_rotary_factor)
-        else:
-            self.rotary_dim = self.head_dim
-        self.max_position_embeddings = config.max_position_embeddings
+        init_bailing_attention(self, config, layer_id, alt_stream, quant_config, prefix)
         self.rope_theta = getattr(config, "rope_theta", 600000)
         self.rotary_emb = get_rope_wrapper(
             self.head_dim,

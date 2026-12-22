@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import importlib
+import importlib.metadata
 import io
 import json
 import multiprocessing as mp
@@ -19,7 +20,7 @@ from sglang.multimodal_gen.runtime.managers import worker_bootstrap
 WORKER_MODULE = "sglang.multimodal_gen.runtime.managers.gpu_worker"
 GENERATOR_MODULE = "sglang.multimodal_gen.runtime.entrypoints.diffusion_generator"
 SERVER_ARGS_MODULE = "sglang.multimodal_gen.runtime.server_args.server_args"
-HTTP_SERVER_MODULE = "sglang.multimodal_gen.runtime.launch_server"
+HTTP_SERVER_MODULE = "sglang.multimodal_gen.runtime.entrypoints.launch_server"
 
 METADATA = "Metadata-Version: 2.1\nName: sgl-fake-plugin\nVersion: 0.1\n"
 ENTRY_POINTS = """\
@@ -143,6 +144,27 @@ class TestTqdmThreadLock(unittest.TestCase):
             "tqdm no longer creates its multiprocessing lock; drop the workaround",
         )
         self.assertFalse(self._mp_lock_created(apply_fix=True))
+
+
+class TestPackageDistributionsCache(unittest.TestCase):
+    def test_transformers_and_diffusers_share_one_mapping(self):
+        from sglang.multimodal_gen.runtime.utils.process import (
+            cache_package_distributions,
+        )
+
+        with patch.object(
+            importlib.metadata, "packages_distributions", return_value={"pkg": ["dist"]}
+        ) as build:
+            with cache_package_distributions():
+                lookup = importlib.metadata.packages_distributions
+                lookup()["pkg"].clear()
+                self.assertEqual(
+                    importlib.metadata.packages_distributions(), {"pkg": ["dist"]}
+                )
+                build.assert_called_once()
+            self.assertIs(importlib.metadata.packages_distributions, build)
+            build.return_value = {"new": ["plugin"]}
+            self.assertEqual(lookup(), {"new": ["plugin"]})
 
 
 class TestBootstrapImportBoundary(unittest.TestCase):

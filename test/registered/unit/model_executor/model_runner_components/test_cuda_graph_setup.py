@@ -1,15 +1,25 @@
+import logging
 import sys
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
+from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
+from sglang.srt.model_executor.model_runner_components import cuda_graph_setup
 from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
     has_standard_gqa_for_all_local_layers,
     index_attention_layers_by_global_id,
+    release_graph_runners,
+)
+from sglang.srt.model_executor.runner import (
+    DecodeCudaGraphRunner,
+    EagerRunner,
+    PrefillCudaGraphRunner,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 @pytest.mark.parametrize("width", [1, 6])
@@ -148,6 +158,56 @@ def test_shared_kv_layers_keep_distinct_graph_entries():
     duplicate = RadixAttention(4, 16, 1.0, 2, layer_id=0)
     with pytest.raises(ValueError, match="duplicate attention layer_id: 0"):
         index_attention_layers_by_global_id([owner, duplicate], [None, None])
+
+
+def test_release_graph_runners_frees_only_graph_runners(monkeypatch, caplog):
+    """Eager and CPU runners have no graph backend, each runner is freed once,
+    and with nothing to free the device is left alone (shutdown calls this on
+    every platform). Anything that is not a runner is reported: its graphs,
+    if any, cannot be freed here."""
+    events = []
+    monkeypatch.setattr(
+        cuda_graph_setup,
+        "current_platform",
+        SimpleNamespace(synchronize=lambda: events.append("synchronize")),
+    )
+
+    def graph_runner(runner_cls, name):
+        return MagicMock(
+            spec=runner_cls,
+            backend=SimpleNamespace(cleanup=lambda: events.append(f"cleanup {name}")),
+        )
+
+    decode = graph_runner(DecodeCudaGraphRunner, "decode")
+    released = release_graph_runners(
+        runners=(
+            graph_runner(PrefillCudaGraphRunner, "prefill"),
+            None,
+            decode,
+            # A runner listed twice (an active adaptive state's) is freed once.
+            decode,
+        )
+    )
+    assert released == 2
+    assert events == [
+        "synchronize",
+        "cleanup prefill",
+        "cleanup decode",
+        "synchronize",
+    ]
+
+    events.clear()
+    with caplog.at_level(logging.WARNING, logger=cuda_graph_setup.logger.name):
+        released = release_graph_runners(
+            runners=(MagicMock(spec=EagerRunner), MagicMock(spec=CPUGraphRunner), None)
+        )
+        assert caplog.records == []
+        released += release_graph_runners(runners=(SimpleNamespace(runners=[]),))
+    assert released == 0
+    assert events == []
+    assert [r.getMessage() for r in caplog.records] == [
+        "Not releasing graphs held by SimpleNamespace: not a graph runner"
+    ]
 
 
 if __name__ == "__main__":

@@ -15,7 +15,8 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
     set_is_extend_in_batch,
 )
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.common import release_kv_cache
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.runtime_context import get_parallel
@@ -190,7 +191,6 @@ class DynamicChunkSizer:
                 self.token_to_kv_pool_allocator,
                 self.tree_cache,
                 self.model_config,
-                False,
                 self.spec_algorithm,
             )
 

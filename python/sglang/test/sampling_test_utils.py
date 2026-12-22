@@ -2,10 +2,10 @@ import numpy as np
 import torch
 
 from sglang.srt.sampling.logit_bias import LogitBiasRows
-from sglang.srt.sampling.penalties import StepPenalties
+from sglang.srt.sampling.penalties import PenaltyRows
 
 
-def build_step_penalties(reqs, pool):
+def build_penalty_rows(reqs, pool):
     """The step's penalties from each request's index, as the scheduler's
     `SamplingParamsPool` gather gives them."""
     host = np.array(
@@ -13,7 +13,7 @@ def build_step_penalties(reqs, pool):
         dtype=np.int64,
     )
     indices = torch.tensor(host, dtype=torch.int32, device=pool.device)
-    return StepPenalties.build(pool, indices, host)
+    return PenaltyRows.build(pool, indices, host)
 
 
 def dense_logit_bias_rows(bias: torch.Tensor) -> LogitBiasRows:

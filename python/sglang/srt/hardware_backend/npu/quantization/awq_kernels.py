@@ -4,12 +4,11 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 import torch.nn.functional as F
-import torch_npu
+from sgl_kernel_npu.operators import matmul as npu_matmul_ops
 
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUWNA16Int4MoEMethod,
 )
-from sglang.srt.layers.quantization.utils import replace_parameter
 
 if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -160,7 +159,7 @@ class AWQAscendLinearKernel:
             #   out = (x @ qweight_dequantized) + bias
             # where qweight_dequantized = (qweight_unsigned - offset) * scales
             # with group-wise scaling applied.
-            out = torch_npu.npu_weight_quant_batchmatmul(
+            out = npu_matmul_ops.weight_quant_batchmatmul(
                 reshaped_x,
                 qweight,
                 antiquant_scale=scales,
@@ -178,17 +177,6 @@ class AWQAscendMoEKernel:
         self.quant_config = quant_config
         self.w13_kernel = NPUWNA16Int4MoEMethod()
         self.w2_kernel = NPUWNA16Int4MoEMethod()
-
-    @staticmethod
-    def _register_or_replace_parameter(
-        layer: torch.nn.Module, name: str, tensor: torch.Tensor
-    ) -> None:
-        if hasattr(layer, name):
-            replace_parameter(layer, name, tensor)
-        else:
-            layer.register_parameter(
-                name, torch.nn.Parameter(tensor, requires_grad=False)
-            )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         w13_qweight_tmp = torch.zeros_like(layer.w13_qweight.data)
