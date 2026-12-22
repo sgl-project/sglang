@@ -2040,7 +2040,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
 
         The req holds the authoritative buffer; this keeps the
         req_index_to_mamba_ping_pong_track_buffer_mapping in sync so that
-        set_mamba_track_indices_from_reqs reads correct slot indices.
+        the next device gather reads the correct slot indices.
         """
         if torch.is_tensor(value):
             req.kv.mamba_ping_pong_track_buffer[idx] = value
