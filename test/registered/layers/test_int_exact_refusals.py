@@ -74,7 +74,9 @@ class TestIntExactStartupCheck(CustomTestCase):
         self.assertIn("AITER", problems[0])
 
     def test_all_problems_reported_at_once(self):
-        problems = _int_exact_problems(_cfg(tp_size=2, enable_torch_compile=True), _hf(num_experts=8))
+        problems = _int_exact_problems(
+            _cfg(tp_size=2, enable_torch_compile=True), _hf(num_experts=8)
+        )
         self.assertEqual(len(problems), 3)
 
 
@@ -85,8 +87,12 @@ class TestIntExactRequestProblem(CustomTestCase):
 
     def test_sampling_mask_and_watermark_refused(self):
         self.assertEqual(request_problem(True, {}), "return_sampling_mask")
-        self.assertEqual(request_problem([False, True], [{}, {}]), "return_sampling_mask")
-        self.assertEqual(request_problem(None, [{}, {"watermark": {"gamma": 0.25}}]), "watermark")
+        self.assertEqual(
+            request_problem([False, True], [{}, {}]), "return_sampling_mask"
+        )
+        self.assertEqual(
+            request_problem(None, [{}, {"watermark": {"gamma": 0.25}}]), "watermark"
+        )
 
 
 if __name__ == "__main__":
