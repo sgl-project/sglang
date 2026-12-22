@@ -65,15 +65,15 @@ from sglang.multimodal_gen.configs.task_type import (
     infer_task_type_from_diffusers_class_name,
 )
 from sglang.multimodal_gen.runtime import pipelines
+from sglang.multimodal_gen.runtime.loader.weights.hub import (
+    load_dict,
+    maybe_download_model_index,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
 from sglang.multimodal_gen.runtime.utils.external_model_package import (
     load_external_model_package,
-)
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-    load_dict,
-    maybe_download_model_index,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.process import defer_full_gc_for_imports
