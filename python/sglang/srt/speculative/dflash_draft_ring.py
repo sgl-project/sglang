@@ -77,7 +77,6 @@ def draft_kv_ring_unsupported_reason(
     dcp_size: int = 1,
     attn_cp_size: int = 1,
     enable_cp_tp_group_sharing: bool = False,
-    enable_dp_attention: bool = False,
     draft_window_size: Optional[int] = None,
     is_cuda: bool = True,
 ) -> Optional[str]:
@@ -104,7 +103,6 @@ def draft_kv_ring_unsupported_reason(
             dcp_size=dcp_size,
             attn_cp_size=attn_cp_size,
             enable_cp_tp_group_sharing=enable_cp_tp_group_sharing,
-            enable_dp_attention=enable_dp_attention,
             draft_window_size=draft_window_size,
             is_cuda=is_cuda,
         )
@@ -142,7 +140,6 @@ def _mha_ring_unsupported_reason(
     dcp_size: int,
     attn_cp_size: int,
     enable_cp_tp_group_sharing: bool,
-    enable_dp_attention: bool,
     draft_window_size: Optional[int],
     is_cuda: bool,
 ) -> Optional[str]:
@@ -162,8 +159,6 @@ def _mha_ring_unsupported_reason(
             "an MHA draft's ring has no context-parallel layout outside a "
             "CP-TP group-sharing PD prefill"
         )
-    if enable_dp_attention:
-        return "an MHA draft's ring is not supported with DP attention"
     if draft_window_size is not None:
         return "--speculative-draft-window-size keeps its own compact draft table"
 
