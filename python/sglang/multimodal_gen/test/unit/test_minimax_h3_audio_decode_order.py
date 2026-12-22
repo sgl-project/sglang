@@ -93,7 +93,9 @@ def test_audio_decoded_first_is_shared_after_the_video(monkeypatch, decoder_setu
         "_share_audio",
         lambda *args: events.append("share") or (waveform, 32000),
     )
-    monkeypatch.setattr(decoding, "streamed_video_output_path", lambda *args: None)
+    monkeypatch.setattr(
+        decoding, "streamed_video_output_path", lambda *args, **kwargs: None
+    )
     output = stage.forward(batch, args)
     assert events == ["audio", "video", "share"]
     stage._audio_tile_plan.assert_called_once_with(False)
@@ -134,7 +136,9 @@ def test_overlapped_audio_feeds_the_encoder_and_is_shared_before_it_closes(
         "_share_audio",
         lambda *args: events.append("share") or (waveform, 32000),
     )
-    monkeypatch.setattr(decoding, "streamed_video_output_path", lambda *args: "a.mp4")
+    monkeypatch.setattr(
+        decoding, "streamed_video_output_path", lambda *args, **kwargs: "a.mp4"
+    )
 
     class Stream:
         def __init__(
