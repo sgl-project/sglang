@@ -377,7 +377,9 @@ class TestMambaPrevTrackSeqlen(unittest.TestCase):
                     batch.tree_cache.window_slots = lambda: (
                         (ComponentType.SWA,) if window else ()
                     )
-                    prepare_decode_tracking(batch)
+                    batch.decode_tracking, batch.state_track_metadata = (
+                        prepare_decode_tracking(batch)
+                    )
                     write = window or not capped
                     self.assertEqual(batch.decode_tracking.boundaries.mask, (write,))
                     self.assertEqual(batch.mamba_track_mask.tolist(), [write])
@@ -408,9 +410,13 @@ class TestMambaPrevTrackSeqlen(unittest.TestCase):
                     batch.tree_cache.is_session_owned = lambda row: row is req
                     batch.tree_cache.window_slots = lambda: ()
                     if verify:
-                        prepare_verify_tracking(batch, max_span=2)
+                        batch.decode_tracking = prepare_verify_tracking(
+                            batch, max_span=2
+                        )
                     else:
-                        prepare_decode_tracking(batch)
+                        batch.decode_tracking, batch.state_track_metadata = (
+                            prepare_decode_tracking(batch)
+                        )
                         self.assertEqual(batch.decode_tracking.boundaries.mask, (True,))
                     self.assertEqual(batch.decode_tracking.positions, (0,))
                     self.assertIsNone(req.kv.mamba_prev_track_seqlen)
@@ -427,7 +433,7 @@ class TestMambaPrevTrackSeqlen(unittest.TestCase):
             mamba_track_interval=TRACK_INTERVAL,
             _mamba_cache_chunk_size=TRACK_INTERVAL,
         ):
-            prepare_verify_tracking(batch, max_span=None)
+            batch.decode_tracking = prepare_verify_tracking(batch, max_span=None)
             self.assertEqual(batch.decode_tracking.positions, (-1,))
             self.assertEqual(req.kv.mamba_prev_track_seqlen, 4)
             self.assertEqual(req.kv.mamba_next_track_idx, 0)
@@ -439,9 +445,9 @@ class TestMambaPrevTrackSeqlen(unittest.TestCase):
             mamba_track_interval=TRACK_INTERVAL,
             _mamba_cache_chunk_size=TRACK_INTERVAL,
         ):
-            prepare_verify_tracking(batch, max_span=1)
+            batch.decode_tracking = prepare_verify_tracking(batch, max_span=1)
             self.assertEqual(req.kv.mamba_prev_track_seqlen, 4)
-            prepare_verify_tracking(batch, max_span=2)
+            batch.decode_tracking = prepare_verify_tracking(batch, max_span=2)
             self.assertEqual(batch.decode_tracking.positions, (0,))
             self.assertIsNone(req.kv.mamba_prev_track_seqlen)
             self.assertEqual(req.kv.mamba_last_track_seqlen, 8)
