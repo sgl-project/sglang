@@ -175,6 +175,7 @@ for _op in (
 del _op
 
 register_op("activation.multimax", KernelBackend.TRITON, spec.CUDA_ONLY)
+register_op("activation.clamped_relu2", KernelBackend.TRITON, spec.CUDA_ONLY)
 
 
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.

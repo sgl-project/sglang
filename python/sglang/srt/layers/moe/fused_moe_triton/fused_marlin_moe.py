@@ -687,6 +687,9 @@ def fused_marlin_moe(
         paged_expert_info=w1_info,
     )
 
+    weight_in_gemm2 = not apply_router_weight_on_input and (
+        not no_combine or no_combine_keep_router_weight
+    )
     if activation == "silu" and is_gated and gemm1_alpha is not None:
         if clamp_limit is None:
             raise ValueError("GPT-OSS Marlin activation requires clamp_limit.")
@@ -728,6 +731,18 @@ def fused_marlin_moe(
         gelu_tanh_and_mul(intermediate_cache1.view(-1, gemm1_n), intermediate_cache2)
     elif activation == "silu" and not is_gated:
         intermediate_cache2 = F.silu(intermediate_cache1.view(-1, N))
+    elif activation == "relu2" and not is_gated and clamp_limit is not None:
+        from sglang.kernels.ops.activation.clamped_relu2 import clamped_relu2
+
+        # Soft-clamped squared ReLU; GEMM1 rows are (token, route) in topk_weights
+        # order, so the routing weight is applied here, before the down GEMM.
+        clamped_relu2(
+            intermediate_cache1.view(-1, N),
+            clamp_limit,
+            intermediate_cache2,
+            topk_weights.reshape(-1) if weight_in_gemm2 else None,
+        )
+        weight_in_gemm2 = False
     elif activation == "relu2" and not is_gated:
         intermediate_cache2 = torch.square(F.relu(intermediate_cache1.view(-1, N)))
     else:
@@ -753,8 +768,7 @@ def fused_marlin_moe(
         topk_weights,
         moe_block_size=block_size_m,
         top_k=1,
-        mul_topk_weights=not apply_router_weight_on_input
-        and (not no_combine or no_combine_keep_router_weight),
+        mul_topk_weights=weight_in_gemm2,
         zero_inactive_output=marlin_zero_inactive_output,
         is_ep=marlin_is_ep,
         expert_ids_are_sorted=marlin_expert_ids_sorted,

@@ -465,6 +465,80 @@ class TestFusedMarlinMoe(CustomTestCase):
                     marlin_output, torch_output, atol=5e-2, rtol=0
                 )
 
+    def test_fused_marlin_moe_clamped_relu2(self):
+        """Non-gated experts with a clamp limit take relu(c * tanh(x / c))^2 between
+        the GEMMs; the routing weight scales the down GEMM's input instead of its
+        output, which only changes rounding."""
+        limit = 10.0
+        e, topk, n, k, group_size = 8, 4, 256, 256, 128
+        quant_type = scalar_types.uint4b8
+
+        def clamped_relu2(x: torch.Tensor) -> torch.Tensor:
+            clamped = (limit * torch.tanh(x.float() / limit)).to(x.dtype)
+            return torch.square(torch.relu(clamped))
+
+        def quantize(w):
+            refs, qweights, scales = [], [], []
+            for i in range(w.shape[0]):
+                ref, qweight, scale, _, _, _ = marlin_quantize(
+                    w[i].transpose(1, 0),
+                    quant_type,
+                    group_size,
+                    False,
+                    torch.randperm(w.shape[2]),
+                )
+                refs.append(ref.T)
+                qweights.append(qweight)
+                scales.append(scale)
+            return (
+                stack_and_dev(refs),
+                stack_and_dev(qweights).contiguous(),
+                stack_and_dev(scales),
+            )
+
+        for m in (1, 123):
+            with self.subTest(m=m):
+                torch.manual_seed(0)
+                dtype = torch.bfloat16
+                a = torch.randn((m, k), device="cuda", dtype=dtype)
+                # Large enough that the clamp is active on some rows.
+                w1 = torch.randn((e, n, k), device="cuda", dtype=dtype)
+                w2 = torch.randn((e, k, n), device="cuda", dtype=dtype) / 200
+                w_ref1, qweight1, scales1 = quantize(w1)
+                w_ref2, qweight2, scales2 = quantize(w2)
+                score = torch.randn((m, e), device="cuda", dtype=dtype)
+                from sglang.srt.layers.moe.topk import fused_topk_torch_native
+
+                topk_weights, topk_ids = fused_topk_torch_native(a, score, topk, False)
+                torch_output = torch_moe(
+                    a,
+                    w_ref1,
+                    w_ref2,
+                    score,
+                    topk,
+                    global_num_experts=e,
+                    activation=clamped_relu2,
+                )
+                marlin_output = fused_marlin_moe(
+                    a,
+                    qweight1,
+                    qweight2,
+                    scales1,
+                    scales2,
+                    score,
+                    topk_weights,
+                    topk_ids,
+                    global_num_experts=e,
+                    num_bits=4,
+                    clamp_limit=limit,
+                    activation="relu2",
+                    is_gated=False,
+                )
+                scale = torch_output.abs().max()
+                torch.testing.assert_close(
+                    marlin_output / scale, torch_output / scale, atol=2e-2, rtol=0
+                )
+
     def _run_expert_parallelism_test(self, *, remote_routes: bool = False):
         m_list = [1, 16, 128]
         e_list = [8, 16]

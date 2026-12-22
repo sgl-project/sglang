@@ -64,10 +64,10 @@ class TestExpertActivation(CustomTestCase):
 
     def test_only_runners_with_the_soft_clamp_are_accepted(self):
         _check_backend(MoeRunnerBackend.FLASHINFER_CUTEDSL)
-        # These would run a plain squared ReLU.
-        for backend in (MoeRunnerBackend.MARLIN, MoeRunnerBackend.FLASHINFER_TRTLLM):
-            with self.assertRaises(ValueError):
-                _check_backend(backend)
+        _check_backend(MoeRunnerBackend.MARLIN)
+        # This would run a plain squared ReLU.
+        with self.assertRaises(ValueError):
+            _check_backend(MoeRunnerBackend.FLASHINFER_TRTLLM)
 
     def test_triton_serves_the_bf16_mtp_experts(self):
         _check_backend(MoeRunnerBackend.TRITON)
