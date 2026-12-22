@@ -25,7 +25,9 @@ from sglang.srt.disaggregation.common.messages import (
     KvStatus,
     WireError,
 )
+from sglang.srt.disaggregation.common.peer import PeerLayout
 from sglang.srt.disaggregation.common.utils import pack_int_lists, unpack_int_lists
+from sglang.srt.disaggregation.mori.buffers import BufferKeys, MoriBufferDesc
 from sglang.srt.disaggregation.mori.peer_info import (
     KVArgsRegisterInfo,
     TransferInfo,
@@ -101,30 +103,33 @@ def _unpack_mem_desc_lists(blob: bytes) -> List[List[Optional[bytes]]]:
 # ======== REGISTER ========
 
 
-def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
+def encode_register(registration: KVArgsRegisterInfo) -> List[bytes]:
     """The decode rank's own registration, as REGISTER frames."""
+    layout = registration.layout
+    desc = registration.desc
+    kv, aux, state = registration.keys.unflatten(desc.mem_descs)
     return [
         GUARD,
         _REGISTER_ROOM,
-        info.endpoint.encode("ascii"),
-        _ascii(info.dst_port),
-        info.engine_desc,
-        _pack_mem_desc_list(info.dst_kv_mem_descs),
-        _pack_mem_desc_list(info.dst_aux_mem_descs),
-        _pack_mem_desc_lists(info.dst_state_mem_descs),
-        _ascii(info.gpu_id),
-        _ascii(info.decode_tp_size),
-        _ascii(info.decode_tp_rank),
-        _ascii(info.dst_kv_item_len),
-        pack_int_lists(info.dst_state_item_lens, "I"),
-        pack_int_lists(info.dst_state_dim_per_tensor, "I"),
-        _ascii(info.dst_dcp_size),
-        _ascii(info.dst_dcp_rank),
-        pack_int_lists(info.dst_state_layer_ids, "I"),
-        struct.pack(f"<{len(info.dst_kv_layer_ids)}I", *info.dst_kv_layer_ids),
+        registration.endpoint.encode("ascii"),
+        _ascii(registration.dst_port),
+        desc.engine_desc,
+        _pack_mem_desc_list(kv),
+        _pack_mem_desc_list(aux),
+        _pack_mem_desc_lists(state),
+        _ascii(registration.gpu_id),
+        _ascii(layout.attn_tp_size),
+        _ascii(layout.tp_rank),
+        _ascii(layout.kv_item_len),
+        pack_int_lists(layout.state_item_lens, "I"),
+        pack_int_lists(layout.state_dim_per_tensor, "I"),
+        _ascii(layout.dcp_size),
+        _ascii(layout.dcp_rank),
+        pack_int_lists(layout.state_layer_ids, "I"),
+        struct.pack(f"<{len(layout.kv_layer_ids)}I", *layout.kv_layer_ids),
         (
-            struct.pack(f"<{len(info.dst_aux_item_lens)}Q", *info.dst_aux_item_lens)
-            if info.dst_aux_item_lens is not None
+            struct.pack(f"<{len(layout.aux_item_lens)}Q", *layout.aux_item_lens)
+            if layout.aux_item_lens is not None
             else b""
         ),
     ]
@@ -133,36 +138,45 @@ def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
 def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
     """``msg`` is a REGISTER after GUARD. Frames appended after the first
     release parse as absent from an older peer."""
+    kv = _unpack_mem_desc_list(msg[4])
+    aux = _unpack_mem_desc_list(msg[5])
+    state = _unpack_mem_desc_lists(msg[6])
+    mem_descs: List[Optional[bytes]] = [*kv, *aux]
+    for descs in state:
+        mem_descs.extend(descs)
     return KVArgsRegisterInfo(
         endpoint=msg[1].decode("ascii"),
         dst_port=int(msg[2].decode("ascii")),
-        engine_key=EngineDesc.unpack(msg[3]).key,
-        engine_desc=msg[3],
-        dst_kv_mem_descs=_unpack_mem_desc_list(msg[4]),
-        dst_aux_mem_descs=_unpack_mem_desc_list(msg[5]),
-        dst_state_mem_descs=_unpack_mem_desc_lists(msg[6]),
+        keys=BufferKeys.for_buffers(kv, aux, state),
+        desc=MoriBufferDesc(
+            engine_key=EngineDesc.unpack(msg[3]).key,
+            engine_desc=msg[3],
+            mem_descs=mem_descs,
+        ),
+        layout=PeerLayout(
+            tp_rank=int(msg[9].decode("ascii")),
+            attn_tp_size=int(msg[8].decode("ascii")),
+            kv_item_len=int(msg[10].decode("ascii")),
+            state_item_lens=unpack_int_lists(msg[11], "I") if _has(msg, 11) else [],
+            state_dim_per_tensor=(
+                unpack_int_lists(msg[12], "I") if _has(msg, 12) else []
+            ),
+            dcp_size=int(msg[13].decode("ascii")) if _has(msg, 13) else 1,
+            dcp_rank=int(msg[14].decode("ascii")) if _has(msg, 14) else 0,
+            state_layer_ids=unpack_int_lists(msg[15], "I") if _has(msg, 15) else [],
+            kv_layer_ids=(
+                list(struct.unpack(f"<{len(msg[16]) // 4}I", msg[16]))
+                if _has(msg, 16)
+                else []
+            ),
+            # Absent from a decode built before the frame existed.
+            aux_item_lens=(
+                list(struct.unpack(f"<{len(msg[17]) // 8}Q", msg[17]))
+                if _has(msg, 17)
+                else None
+            ),
+        ),
         gpu_id=int(msg[7].decode("ascii")),
-        decode_tp_size=int(msg[8].decode("ascii")),
-        decode_tp_rank=int(msg[9].decode("ascii")),
-        dst_kv_item_len=int(msg[10].decode("ascii")),
-        dst_state_item_lens=unpack_int_lists(msg[11], "I") if _has(msg, 11) else [],
-        dst_state_dim_per_tensor=(
-            unpack_int_lists(msg[12], "I") if _has(msg, 12) else []
-        ),
-        dst_dcp_size=int(msg[13].decode("ascii")) if _has(msg, 13) else 1,
-        dst_dcp_rank=int(msg[14].decode("ascii")) if _has(msg, 14) else 0,
-        dst_state_layer_ids=unpack_int_lists(msg[15], "I") if _has(msg, 15) else [],
-        dst_kv_layer_ids=(
-            list(struct.unpack(f"<{len(msg[16]) // 4}I", msg[16]))
-            if _has(msg, 16)
-            else []
-        ),
-        # Absent from a decode built before the frame existed.
-        dst_aux_item_lens=(
-            list(struct.unpack(f"<{len(msg[17]) // 8}Q", msg[17]))
-            if _has(msg, 17)
-            else None
-        ),
     )
 
 

@@ -1,7 +1,8 @@
 """Mori's Transport Ver 1 (tv1): the body each message type carries, the
 REGISTER export, which travels as its own blob frame, and the conversions
 between the ``Wire*`` bodies and what the handlers take (KVArgsRegisterInfo,
-TransferInfo, AuxData), as ``wire.legacy`` does for legacy frames.
+TransferInfo, AuxData), as ``wire.legacy`` does for legacy frames. The export
+blob is this version's encoding of MoriBufferDesc.
 """
 
 from __future__ import annotations
@@ -20,6 +21,8 @@ from sglang.srt.disaggregation.common.messages import (
     WireRegister,
     WireTransfer,
 )
+from sglang.srt.disaggregation.common.peer import PeerLayout
+from sglang.srt.disaggregation.mori.buffers import BufferKeys, MoriBufferDesc
 from sglang.srt.disaggregation.mori.peer_info import (
     KVArgsRegisterInfo,
     TransferInfo,
@@ -68,33 +71,40 @@ def decode_export(buf: bytes) -> MoriExport:
 # ======== REGISTER ========
 
 
-def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]]:
+def encode_register(
+    registration: KVArgsRegisterInfo,
+) -> Tuple[WireRegister, List[bytes]]:
     """The decode rank's own registration: the body and its export blob. The
     WireRegister fields Mori's legacy REGISTER has no frame for keep their
     defaults, and parse_register ignores them."""
-    mem_descs = [*info.dst_kv_mem_descs, *info.dst_aux_mem_descs]
-    for descs in info.dst_state_mem_descs:
-        mem_descs.extend(descs)
-    export = MoriExport(engine_desc=info.engine_desc, mem_descs=mem_descs)
+    layout = registration.layout
+    keys = registration.keys
+    desc = registration.desc
+    if len(desc.mem_descs) != len(registration.export_keys):
+        raise ValueError(
+            f"REGISTER exports {len(desc.mem_descs)} buffers, "
+            f"its keys say {len(registration.export_keys)}"
+        )
+    export = MoriExport(engine_desc=desc.engine_desc, mem_descs=list(desc.mem_descs))
     register = WireRegister(
-        host=info.endpoint,
-        port=info.dst_port,
+        host=registration.endpoint,
+        port=registration.dst_port,
         export=0,
-        tp_rank=info.decode_tp_rank,
-        attn_tp_size=info.decode_tp_size,
-        kv_item_len=info.dst_kv_item_len,
-        num_kv_buffers=len(info.dst_kv_mem_descs),
-        num_aux_buffers=len(info.dst_aux_mem_descs),
-        num_state_buffers=[len(descs) for descs in info.dst_state_mem_descs],
+        tp_rank=layout.tp_rank,
+        attn_tp_size=layout.attn_tp_size,
+        kv_item_len=layout.kv_item_len,
+        num_kv_buffers=len(keys.kv),
+        num_aux_buffers=len(keys.aux),
+        num_state_buffers=[len(state_keys) for state_keys in keys.state],
         aux_item_lens=(
-            None if info.dst_aux_item_lens is None else list(info.dst_aux_item_lens)
+            None if layout.aux_item_lens is None else list(layout.aux_item_lens)
         ),
-        state_item_lens=[list(lens) for lens in info.dst_state_item_lens],
-        state_dim_per_tensor=[list(dims) for dims in info.dst_state_dim_per_tensor],
-        kv_layer_ids=list(info.dst_kv_layer_ids),
-        state_layer_ids=[list(ids) for ids in info.dst_state_layer_ids],
-        dcp_size=info.dst_dcp_size,
-        dcp_rank=info.dst_dcp_rank,
+        state_item_lens=[list(lens) for lens in layout.state_item_lens],
+        state_dim_per_tensor=[list(dims) for dims in layout.state_dim_per_tensor],
+        kv_layer_ids=list(layout.kv_layer_ids),
+        state_layer_ids=[list(ids) for ids in layout.state_layer_ids],
+        dcp_size=layout.dcp_size,
+        dcp_rank=layout.dcp_rank,
     )
     return register, [encode_export(export)]
 
@@ -138,23 +148,25 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
     return KVArgsRegisterInfo(
         endpoint=register.host,
         dst_port=register.port,
-        engine_key=EngineDesc.unpack(export.engine_desc).key,
-        engine_desc=export.engine_desc,
-        dst_kv_mem_descs=kv,
-        dst_aux_mem_descs=aux,
-        dst_state_mem_descs=state,
-        gpu_id=None,
-        decode_tp_size=register.attn_tp_size,
-        decode_tp_rank=register.tp_rank,
-        dst_kv_item_len=register.kv_item_len,
-        dst_state_item_lens=[list(lens) for lens in register.state_item_lens],
-        dst_state_dim_per_tensor=[list(dims) for dims in register.state_dim_per_tensor],
-        dst_dcp_size=register.dcp_size,
-        dst_dcp_rank=register.dcp_rank,
-        dst_state_layer_ids=[list(ids) for ids in register.state_layer_ids],
-        dst_kv_layer_ids=list(register.kv_layer_ids),
-        dst_aux_item_lens=(
-            None if register.aux_item_lens is None else list(register.aux_item_lens)
+        keys=BufferKeys.for_buffers(kv, aux, state),
+        desc=MoriBufferDesc(
+            engine_key=EngineDesc.unpack(export.engine_desc).key,
+            engine_desc=export.engine_desc,
+            mem_descs=list(export.mem_descs),
+        ),
+        layout=PeerLayout(
+            tp_rank=register.tp_rank,
+            attn_tp_size=register.attn_tp_size,
+            kv_item_len=register.kv_item_len,
+            state_item_lens=[list(lens) for lens in register.state_item_lens],
+            state_dim_per_tensor=[list(dims) for dims in register.state_dim_per_tensor],
+            kv_layer_ids=list(register.kv_layer_ids),
+            state_layer_ids=[list(ids) for ids in register.state_layer_ids],
+            dcp_size=register.dcp_size,
+            dcp_rank=register.dcp_rank,
+            aux_item_lens=(
+                None if register.aux_item_lens is None else list(register.aux_item_lens)
+            ),
         ),
     )
 
