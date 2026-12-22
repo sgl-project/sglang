@@ -1,6 +1,6 @@
 """ModelSlim MXFP8 scheme for pre-quantized weight inference on Ascend NPU (SRT).
 
-Loads weights pre-quantized by msmodelslim (float8_e4m3fn weights,
+Loads ModelSlim and native MXFP8 checkpoints (float8_e4m3fn weights,
 uint8 scales) and runs MXFP8 matmul at inference.
 
 This scheme owns weight creation and alignment of TP shards to checkpoint
@@ -10,7 +10,7 @@ process_weights_after_loading detects the pre-quantized float8_e4m3fn weight and
 takes the offline (transpose-only) branch.
 """
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 
 import torch
 import torch.nn.functional as F
@@ -30,11 +30,14 @@ class ModelSlimMXFP8Scheme(ModelSlimLinearScheme):
         self,
         quant_config: Optional[Dict[str, any]] = None,
         prefix: Optional[str] = None,
+        *,
+        scale_name: Literal["weight_scale", "weight_scale_inv"] = "weight_scale",
     ):
         # quant_config / prefix are accepted to match the linear-scheme
         # dispatch signature used by ModelSlimConfig.get_linear_scheme;
         # MXFP8 needs no per-layer config beyond what create_weights derives.
         del quant_config, prefix
+        self.scale_name = scale_name
         self.kernel = NPUMXFP8LinearMethod()
 
     def create_weights(
@@ -50,7 +53,7 @@ class ModelSlimMXFP8Scheme(ModelSlimLinearScheme):
         weight_loader = extra_weight_attrs.get("weight_loader")
         output_size_per_partition = sum(output_partition_sizes)
 
-        # msmodelslim exports weight as float8_e4m3fn, shape [out, in]
+        # Both formats store float8_e4m3fn weights in [out, in] order.
         weight = ModelWeightParameter(
             data=torch.empty(
                 (output_size_per_partition, input_size_per_partition),
@@ -62,12 +65,9 @@ class ModelSlimMXFP8Scheme(ModelSlimLinearScheme):
         )
         layer.register_parameter("weight", weight)
 
-        # msmodelslim exports one uint8 scale per 32 input elements. Keep the
+        # Both formats store one uint8 scale per 32 input elements. Keep the
         # final partial block: Qwen3-VL has visual projections such as K=4304,
         # whose checkpoint scale shape is [out, ceil(4304/32)] = [out, 135].
-        # NOTE: Named "weight_scale" (not "weight_scale_inv") to match the
-        # checkpoint key exported by msmodelslim; the kernel re-layouts it into
-        # weight_scale_inv during process_weights_after_loading.
         scale_dim = (
             input_size_per_partition + MXFP8_BLOCK_SIZE - 1
         ) // MXFP8_BLOCK_SIZE
@@ -103,12 +103,21 @@ class ModelSlimMXFP8Scheme(ModelSlimLinearScheme):
             output_dim=0,
             weight_loader=scale_loader,
         )
-        layer.register_parameter("weight_scale", weight_scale)
+        # Register the checkpoint key before the loader collects named_parameters.
+        if self.scale_name == "weight_scale_inv":
+            # Keep the metadata and zero-filled scale slots of the native FP8 loader.
+            layer.logical_widths = output_partition_sizes
+            layer.input_size_per_partition = input_size_per_partition
+            layer.output_size_per_partition = output_size_per_partition
+            layer.orig_dtype = params_dtype
+            weight_scale.zero_()
+            weight_scale.format_ue8m0 = True
+        layer.register_parameter(self.scale_name, weight_scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module):
         if padding := getattr(layer, "mxfp8_tp_padding", None):
             layer.weight.data = F.pad(layer.weight.data, padding)
-        self.kernel.process_weights_after_loading(layer)
+        self.kernel.process_weights_after_loading(layer, scale_name=self.scale_name)
 
     def apply_weights(
         self,

@@ -1132,7 +1132,8 @@ class ModelSlimKVCacheMethod(QuantizeMethodBase):
 
 
 class ModelSlimLinearMethod(SchemeLinearMethodMixin, _NPULinearMethodBase):
-    def __init__(self, quantization_config: ModelSlimConfig):
+    def __init__(self, quantization_config: QuantizationConfig):
+        super().__init__(quantization_config)
         self.quantization_config = quantization_config
 
 
