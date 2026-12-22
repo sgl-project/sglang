@@ -144,7 +144,8 @@ class RequestRetirer:
         self, req: Req, *, reason: FINISH_ABORT, evict_for_req_count: int
     ) -> None:
         # The caller sends the abort after filtering the batch. No backup is needed.
-        req.request_finish(reason)
+        if not isinstance(req.to_finish, FINISH_ABORT):
+            req.request_finish(reason)
         self._prepare_retraction(req)
         self._release_for_retraction(req, evict_for_req_count=evict_for_req_count)
         req.reset_for_retract()
@@ -181,6 +182,10 @@ class RequestRetirer:
             req.finish_outside_step(abort_reason)
 
     def _prepare_resume(self, *, req: Req, offload_kv: bool) -> RetractionAction:
+        # A cancellation can arrive just before memory pressure forces a
+        # retraction. It must not start another prefill or a host backup.
+        if isinstance(req.to_finish, FINISH_ABORT):
+            return RetractionAction.ABORT
         disagg = get_disagg()
         if disagg.disaggregation_mode != "decode":
             action = req.reprefill_action()
