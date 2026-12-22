@@ -126,7 +126,7 @@ class _FakeReq:
             streaming=True,
             finish_req=lambda req: None,
             abort_req=lambda req=None: None,
-            _inflight=False,
+            history_namespace=None,
         )
         self.eviction_request = None
         self.kv = ReqKvInfo(
@@ -177,22 +177,14 @@ def test_retraction_keeps_the_append_private(retry):
     from array import array
 
     from sglang.srt.managers.io_struct import SessionParams, TokenizedGenerateReqInput
-    from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
     from sglang.srt.runtime_context import get_parallel
     from sglang.srt.sampling.sampling_params import SamplingParams
     from sglang.srt.session.session_controller import Session, SessionController
+    from sglang.test.scheduler_test_utils import release_only_retirer
 
-    session = Session(128, "s", streaming=True)
+    session = Session(128, "s", streaming=True, share_history_supported=True)
     cache = _single_row_cache()
-    retirer = RequestRetirer(
-        tree_cache=cache,
-        beam_coordinator=SimpleNamespace(retire_group=lambda req: None),
-        hisparse_coordinator=None,
-        uocr_runtime=None,
-        sampling_params_pool=SimpleNamespace(release=lambda req: None),
-        send_abort_output=None,
-        stream_output=None,
-    )
+    retirer = release_only_retirer(cache)
 
     def append(rid, ids, parent=None):
         packet = TokenizedGenerateReqInput(
@@ -248,6 +240,7 @@ def test_retraction_keeps_the_append_private(retry):
             assert not cache.session.slots
             if retry:
                 run(b, [9])
+                assert not cache.session.checkpoints_into_tree(b)
                 finish(b)
                 assert b.session is session
                 expected = [1, 2, 3, 4, 5, 6, 8, 9, 7]
@@ -261,6 +254,16 @@ def test_retraction_keeps_the_append_private(retry):
             session.finish_req(b)
             assert session._inflight_req is c
             assert list(session.turns) == ["B" if retry else "A"]
+            if not retry:
+                # A new row cannot publish under a different namespace.
+                c.cache_salt = "other"
+                c.shares_history = True
+                run(c, [])
+                assert not cache.session.checkpoints_into_tree(c)
+                c.finish_outside_step(FINISH_ABORT("cancelled"))
+                cache.checkpoint = lambda *a, **kw: pytest.fail("published private KV")
+                retirer.release(c, checkpoint=True)
+                assert session._inflight_req is None
     finally:
         reset_context()
 

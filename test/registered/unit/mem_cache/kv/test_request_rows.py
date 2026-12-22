@@ -82,7 +82,7 @@ def _finished_turn(storage, session_id):
     turn = SimpleNamespace(
         rid=f"{session_id}-turn",
         session=SimpleNamespace(
-            session_id=session_id, streaming=True, finish_req=lambda req: None
+            session_id=session_id, streaming=True, history_namespace=None
         ),
         kv=ReqKvInfo(),
         origin_input_ids=list(range(4)),
