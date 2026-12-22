@@ -34,6 +34,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.a
     IrisFirstFrameStage,
     IrisInputStage,
     IrisTextEncodingStage,
+    IrisTextQKVMethod,
 )
 
 
@@ -102,6 +103,8 @@ class ABotWorldIrisPipeline(WanCausalDMDPipeline):
             raise ValueError(
                 f"Incomplete Iris UMT5 checkpoint, missing {sorted(missing)}"
             )
+        for block in text_encoder.encoder.block:
+            block.layer[0].SelfAttention.qkv_proj.quant_method = IrisTextQKVMethod()
         if not server_args.should_start_component_on_cpu("text_encoder"):
             text_encoder.to(device)
         modules = {"transformer": transformer, "vae": vae, "text_encoder": text_encoder}

@@ -30,6 +30,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.video_api import (
     _build_video_sampling_params,
     _multipart_video_extras,
 )
+from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.models.dits.abot_world_iris import (
     REF_TOKENS,
     IrisActionAdapter,
@@ -188,10 +189,11 @@ def test_iris_realtime_text(cuda_platform, iris_model_path, monkeypatch, disable
         model_path=iris_model_path, disable_conditioning_cache=disable_cache
     )
     set_global_server_args(args)
-    monkeypatch.setattr(
-        "sglang.multimodal_gen.runtime.pipelines_core.stages.text_encoding.get_local_torch_device",
-        lambda: torch.device("cpu"),
-    )
+    for module in ("text_encoding", "model_specific_stages.abot_world_iris"):
+        monkeypatch.setattr(
+            f"sglang.multimodal_gen.runtime.pipelines_core.stages.{module}.get_local_torch_device",
+            lambda: torch.device("cpu"),
+        )
 
     def tokenize(texts, max_length, **kwargs):
         ids = torch.zeros(len(texts), max_length, dtype=torch.long)
@@ -202,9 +204,10 @@ def test_iris_realtime_text(cuda_platform, iris_model_path, monkeypatch, disable
         return BatchEncoding({"input_ids": ids, "attention_mask": ids.ne(0).long()})
 
     class Encoder(torch.nn.Module):
-        def forward(self, input_ids, attention_mask, separate_qkv=False, **kwargs):
-            # Make each reference projection distinguishable at its EOS.
-            if separate_qkv:
+        def forward(self, input_ids, attention_mask, **kwargs):
+            # Mark the EOS with the segment length when encoding a live request.
+            batch = get_forward_context().forward_batch
+            if batch is not None and batch.session is not None:
                 input_ids = input_ids.masked_fill(input_ids == 1, input_ids.shape[1])
             return BaseEncoderOutput(
                 last_hidden_state=input_ids.unsqueeze(-1).float(),

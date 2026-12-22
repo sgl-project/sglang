@@ -510,7 +510,6 @@ class TextEncodingStage(ConditionEncodingStage):
         max_length: int | None = None,
         truncation: bool | None = None,
         padding: bool | str | None = None,
-        encoder_options: dict | None = None,
     ):
         """
         Encode plain text using selected text encoder(s) and return embeddings.
@@ -531,7 +530,6 @@ class TextEncodingStage(ConditionEncodingStage):
             max_length: Optional per-call tokenizer override.
             truncation: Optional per-call tokenizer override.
             padding: Optional per-call tokenizer override.
-            encoder_options: Model-specific forward options, included in the cache key.
 
         Returns:
             Depending on return_type and return_attention_mask:
@@ -634,8 +632,6 @@ class TextEncodingStage(ConditionEncodingStage):
             # match host tokens before preparing weights or uploading encoder inputs
             host_inputs = text_inputs
             cache_inputs = dict(host_inputs)
-            if encoder_options:
-                cache_inputs["encoder_options"] = encoder_options
             dp_group = self._text_encode_dp_group(
                 server_args,
                 encoder_config,
@@ -653,7 +649,6 @@ class TextEncodingStage(ConditionEncodingStage):
                     )
                 )
                 encoder_forward_kwargs = {
-                    **(encoder_options or {}),
                     "input_ids": input_ids,
                     "output_hidden_states": True,
                 }

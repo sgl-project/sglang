@@ -36,7 +36,6 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
-    UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization import QuantizationConfig
 from sglang.multimodal_gen.runtime.layers.utils import get_group_rank, get_group_size
@@ -68,7 +67,6 @@ class AttentionType:
 class AttentionMetadata:
     attn_bias: torch.Tensor | None
     relative_buckets: torch.Tensor | None = None
-    separate_qkv: bool = False
 
 
 class T5LayerNorm(nn.Module):
@@ -351,25 +349,14 @@ class T5Attention(nn.Module):
             self.n_heads,
             self.key_value_proj_dim,
         )
-        assert attn_metadata is not None
-        if (
-            attn_metadata.separate_qkv
-            and type(self.qkv_proj) is QKVParallelLinear
-            and type(self.qkv_proj.quant_method) is UnquantizedLinearMethod
-        ):
-            # Match the reference GEMM shapes. Fusing QKV changes BF16 rounding
-            # for short sequences such as the Iris local caption.
-            q, k, v = (
-                F.linear(hidden_states, weight)
-                for weight in self.qkv_proj.weight.chunk(3, dim=0)
-            )
-        else:
-            qkv, _ = self.qkv_proj(hidden_states)
-            q, k, v = qkv.split(self.inner_dim, dim=-1)
+        qkv, _ = self.qkv_proj(hidden_states)
+        # Projection of 'own' hidden state (self-attention). No GQA here.
+        q, k, v = qkv.split(self.inner_dim, dim=-1)
         q = q.reshape(bs, seq_len, n, c)
         k = k.reshape(bs, seq_len, n, c)
         v = v.reshape(bs, seq_len, n, c)
 
+        assert attn_metadata is not None
         attn_bias = attn_metadata.attn_bias
         # Not compatible with CP here (as all encoder-decoder models),
         # as it assumes homogeneous batch (prefills or decodes).
@@ -674,10 +661,9 @@ class UMT5EncoderModel(TextEncoder):
         attention_mask: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         output_hidden_states: bool | None = None,
-        separate_qkv: bool = False,
         **kwargs,
     ) -> BaseEncoderOutput:
-        attn_metadata = AttentionMetadata(None, separate_qkv=separate_qkv)
+        attn_metadata = AttentionMetadata(None)
         if (
             current_platform.is_cuda()
             and not torch.compiler.is_compiling()

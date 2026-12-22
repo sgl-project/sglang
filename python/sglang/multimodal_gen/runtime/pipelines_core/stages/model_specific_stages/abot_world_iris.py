@@ -2,9 +2,16 @@
 import numpy as np
 import torch
 from PIL import Image, ImageOps
+from torch.nn import functional as F
 
+from sglang.multimodal_gen.runtime.cache.conditioning import cached_encoder_call
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
-from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
+from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
+from sglang.multimodal_gen.runtime.layers.linear import UnquantizedLinearMethod
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    get_forward_context_or_none,
+    set_forward_context,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
@@ -15,10 +22,14 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.realtime import (
     RealtimeInputValidationStage,
     RealtimeTextEncodingStage,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.realtime.text_encoding import (
+    RealtimeTextState,
+)
 from sglang.multimodal_gen.runtime.realtime.states import (
     RealtimeCausalDiTState,
     get_realtime_causal_dit_state,
 )
+from sglang.multimodal_gen.runtime.utils.common import upload_without_sync
 
 
 class IrisInputStage(RealtimeInputValidationStage):
@@ -40,24 +51,79 @@ class IrisInputStage(RealtimeInputValidationStage):
         ]
 
 
-class IrisTextEncodingStage(RealtimeTextEncodingStage):
-    def _encode_realtime_text(self, batch, server_args):
-        def encode_segment(text, length):
-            (embeds,), (mask,), _, _, (lengths,) = self.encode_text(
-                text,
-                server_args,
-                max_length=length,
-                padding="max_length",
-                return_attention_mask=True,
-                encoder_options={"separate_qkv": True},
-            )
-            # Wan postprocessing pads every encoder output back to 512.
-            return embeds[:, :length], mask[:, :length], lengths
+class IrisTextQKVMethod(UnquantizedLinearMethod):
+    """Keep the original Wan projection for offline requests."""
 
+    def apply(self, layer, x, bias=None):
+        context = get_forward_context_or_none()
+        batch = context.forward_batch if context is not None else None
+        if batch is None or batch.session is None:
+            return super().apply(layer, x, bias)
+        # The reference uses three bias-free GEMMs. A fused GEMM changes BF16
+        # rounding for the short local caption, including its only valid token.
+        return torch.cat([F.linear(x, w) for w in layer.weight.chunk(3)], dim=-1)
+
+
+class IrisTextEncodingStage(RealtimeTextEncodingStage):
+    @torch.no_grad()
+    def forward(self, batch, server_args):
+        if batch.session is None:
+            return super().forward(batch, server_args)
+
+        state = None
+        if (
+            not server_args.disable_conditioning_cache
+            and server_args.conditioning_cache_max_size_mb
+        ):
+            state = batch.session.get_or_create_state(RealtimeTextState)
+            key = self._make_cache_key(batch)
+            if state.cache_key == key and state.prompt_embeds is not None:
+                return self._restore_cached_outputs(batch, state)
+
+        with set_forward_context(0, None, batch):
+            self._encode_captions(batch, server_args.pipeline_config)
+        if state is not None:
+            self._store_outputs(batch, state)
+            state.cache_key = key
+        return batch
+
+    def _encode_segment(self, texts, length, config):
+        encoder = self.text_encoders[0]
+        device = get_local_torch_device()
+        inputs = config.tokenize_prompt(
+            [config.preprocess_text_funcs[0](text) for text in texts],
+            self.tokenizers[0],
+            dict(config.text_encoder_configs[0].tokenizer_kwargs, max_length=length),
+        )
+
+        def encode():
+            self._begin_text_encoder_use(0)
+            tokens = upload_without_sync(inputs, device)
+            mask = tokens["attention_mask"]
+            hidden = encoder(
+                input_ids=tokens["input_ids"], attention_mask=mask
+            ).last_hidden_state
+            return hidden.masked_fill(~mask.bool().unsqueeze(-1), 0), mask
+
+        result = cached_encoder_call(
+            encoder,
+            (dict(inputs),),
+            {"iris_realtime": True, "device": str(device)},
+            encode,
+            namespace=self,
+            share_in_group=True,
+        )
+        self.finish_unused_declared_component(
+            component_name="text_encoder", module=encoder
+        )
+        return result
+
+    def _encode_captions(self, batch, config):
         # Iris encodes global and local captions independently. Keyboard-only
         # controls have an empty local caption, whose EOS still conditions the DiT.
-        global_embeds, global_mask, global_lens = encode_segment(batch.prompt, 384)
-        local_embeds, local_mask, local_lens = encode_segment("", 128)
+        prompts = [batch.prompt] if isinstance(batch.prompt, str) else batch.prompt
+        global_embeds, global_mask = self._encode_segment(prompts, 384, config)
+        local_embeds, local_mask = self._encode_segment([""], 128, config)
         size = global_embeds.shape[0]
         mask = torch.cat((global_mask, local_mask.expand(size, -1)), dim=1)
         batch.prompt_embeds = [
@@ -65,8 +131,7 @@ class IrisTextEncodingStage(RealtimeTextEncodingStage):
         ]
         batch.prompt_attention_mask = [mask]
         batch.prompt_embeds_mask = [mask.bool()]
-        batch.prompt_seq_lens = [[n + local_lens[0] for n in global_lens]]
-        return batch
+        batch.prompt_seq_lens = [config.seq_lens_from_text_conditioning_mask(mask)]
 
 
 class IrisFirstFrameStage(RealtimeImageVAEEncodingStage):
