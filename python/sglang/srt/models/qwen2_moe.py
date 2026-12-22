@@ -56,6 +56,7 @@ from sglang.srt.layers.layer_boundary import (
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
+    ColumnParallelLinear,
     LinearParallelGroup,
     MergedColumnParallelLinear,
     QKVParallelLinear,
@@ -81,7 +82,7 @@ from sglang.srt.layers.moe.topk import (
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     current_shared_experts,
-    filter_moe_weight_param_global_expert,
+    get_local_expert_weights,
     sum_post_experts_output,
     uses_per_rank_fused_shared_slots,
 )
@@ -242,16 +243,47 @@ class Qwen2MoeMLP(nn.Module):
         prefix: str = "",
         *,
         parallel_group: LinearParallelGroup = "tp",
+        allow_mixed_precision: bool = False,
     ) -> None:
         super().__init__()
-        self.gate_up_proj = MergedColumnParallelLinear(
-            hidden_size,
-            [intermediate_size] * 2,
-            bias=False,
-            quant_config=quant_config,
-            prefix=add_prefix("gate_up_proj", prefix),
-            parallel_group=parallel_group,
+        gate_up_prefix = add_prefix("gate_up_proj", prefix)
+        gate_prefix = add_prefix("gate_proj", prefix)
+        up_prefix = add_prefix("up_proj", prefix)
+        split_gate_up = (
+            allow_mixed_precision
+            and quant_config is not None
+            and quant_config.get_name() == "modelslim"
+            and quant_config.should_split_merged_linear(
+                gate_up_prefix, [gate_prefix, up_prefix]
+            )
         )
+        if split_gate_up:
+            self.gate_up_proj = None
+            self.gate_proj = ColumnParallelLinear(
+                hidden_size,
+                intermediate_size,
+                bias=False,
+                quant_config=quant_config,
+                prefix=gate_prefix,
+                parallel_group=parallel_group,
+            )
+            self.up_proj = ColumnParallelLinear(
+                hidden_size,
+                intermediate_size,
+                bias=False,
+                quant_config=quant_config,
+                prefix=up_prefix,
+                parallel_group=parallel_group,
+            )
+        else:
+            self.gate_up_proj = MergedColumnParallelLinear(
+                hidden_size,
+                [intermediate_size] * 2,
+                bias=False,
+                quant_config=quant_config,
+                prefix=gate_up_prefix,
+                parallel_group=parallel_group,
+            )
         self.down_proj = RowParallelLinear(
             intermediate_size,
             hidden_size,
@@ -280,7 +312,12 @@ class Qwen2MoeMLP(nn.Module):
         self,
         x,
     ):
-        gate_up, _ = self.gate_up_proj(x)
+        if self.gate_up_proj is None:
+            gate, _ = self.gate_proj(x)
+            up, _ = self.up_proj(x)
+            gate_up = torch.cat((gate, up), dim=-1)
+        else:
+            gate_up, _ = self.gate_up_proj(x)
         if can_run_silu_fp4_quant_fusion(self, gate_up):
             x, _ = self.down_proj(silu_and_mul_fp4_quant(self, gate_up))
             return x
@@ -416,6 +453,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             quant_config=None,
             prefix=add_prefix("gate", prefix),
         )
+        self.gate.is_moe_router = True
         # When enable_shared_expert_fusion, the shared expert runs inside the MoE kernel
         # (via _append_shared_to_topk_output); a separate shared_expert MLP would
         # double-count. If fusion is off (num_fused_shared_experts == 0), keep shared_expert.
@@ -475,14 +513,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         self._mega_hidden_size = config.hidden_size
 
     def get_moe_weights(self):
-        return [
-            x.data
-            for name, x in self.experts.named_parameters()
-            if name not in ["correction_bias"]
-            and filter_moe_weight_param_global_expert(
-                name, x, self.experts.num_local_experts
-            )
-        ]
+        return get_local_expert_weights(self)
 
     def _get_shared_expert_weights(
         self, hidden_states: torch.Tensor
@@ -638,6 +669,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             is_npu()
             and envs.SGLANG_NPU_USE_MULTI_STREAM.get()
             and forward_batch.forward_mode.is_cuda_graph()
+            and hidden_states.shape[0] > 0
         )
         enable_cuda_shared_overlap = (
             _is_cuda
@@ -659,8 +691,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     wait_share_stream,
                 )
 
+                # shared_input holds a reference to the clone until wait_share_stream().
+                # Otherwise the main stream could reuse its memory before the shared stream reads it.
+                shared_input = hidden_states.clone()
                 shared_output = shared_expert_on_independent_stream(
-                    hidden_states.clone(), self._forward_shared_experts
+                    shared_input, self._forward_shared_experts
                 )
             elif enable_cuda_shared_overlap:
                 current_stream = torch.cuda.current_stream()
