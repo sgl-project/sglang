@@ -75,6 +75,7 @@ from pydantic import (
 )
 from typing_extensions import Literal
 
+from sglang.srt.parser.jinja_template_utils import MEDIA_URL_PART_TYPES
 from sglang.srt.sampling.sampling_params import (
     ANSWER_FRAME_ALLOWS_TOOLS,
     set_request_answer_frame,
@@ -1007,6 +1008,22 @@ class WebSearchOptions(BaseModel):
     blocked_domains: Optional[List[str]] = None
 
 
+_FORWARDED_MEDIA_CONTENT_PART_TYPES = frozenset(
+    (*MEDIA_URL_PART_TYPES, "input_image", "input_audio", "file")
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _AcceptedForwardedPromptIds:
+    params: Any
+    ids: list[int]
+    ids_len: int
+    input_ids: list[int]
+    input_ids_len: int
+    vocab_size: int
+    message_count: int
+
+
 class ChatCompletionRequest(PDRoutingFields):
     _is_anthropic_messages: bool = PrivateAttr(default=False)
     _response_parser_prefix: str = PrivateAttr(default="")
@@ -1070,6 +1087,9 @@ class ChatCompletionRequest(PDRoutingFields):
     # Set with ``input_ids`` by a caller that rendered them itself: the images the
     # prompt's placeholders stand for, in order.
     _input_image_data: Optional[List[Any]] = PrivateAttr(default=None)
+    _accepted_forwarded_prompt_ids: Optional[_AcceptedForwardedPromptIds] = PrivateAttr(
+        default=None
+    )
     # Whether ``tools`` are the only tools the rendered prompt shows, so a call
     # to any other tool is dropped rather than returned.
     _drops_unlisted_tool_calls: bool = PrivateAttr(default=False)
@@ -1185,6 +1205,8 @@ class ChatCompletionRequest(PDRoutingFields):
     # tokenization entirely.  Messages are still used to derive stop tokens
     # and tool_call_constraint.
     input_ids: Optional[List[int]] = None
+    # Opaque transfer metadata; trusted gateways may supply precomputed prompt_token_ids.
+    kv_transfer_params: Any = Field(default=None, exclude=True, repr=False)
 
     # For request id
     rid: Optional[Union[List[str], str]] = None
@@ -1382,6 +1404,63 @@ class ChatCompletionRequest(PDRoutingFields):
             return self._continuation_prefix
         content = self.messages[-1].content if self.messages else None
         return content if isinstance(content, str) else ""
+
+    def accept_forwarded_prompt_token_ids(self, vocab_size: int) -> None:
+        if self.kv_transfer_params is None:
+            return
+        if not isinstance(self.kv_transfer_params, dict):
+            raise ValueError("kv_transfer_params must be an object")
+        ids = self.kv_transfer_params.get("prompt_token_ids")
+        if ids is None:
+            return
+        if type(vocab_size) is not int or vocab_size <= 0:
+            raise ValueError("invalid vocabulary size")
+        accepted = self._accepted_forwarded_prompt_ids
+        if (
+            accepted is not None
+            and accepted.params is self.kv_transfer_params
+            and accepted.ids is ids
+            and accepted.ids_len == len(ids)
+            and accepted.input_ids is self.input_ids
+            and accepted.input_ids_len == len(self.input_ids)
+            and accepted.vocab_size == vocab_size
+            and accepted.message_count == len(self.messages)
+        ):
+            return
+        if (
+            not isinstance(ids, list)
+            or not ids
+            or not all(type(token) is int and 0 <= token < vocab_size for token in ids)
+        ):
+            raise ValueError(
+                "prompt_token_ids must be a nonempty list of in-vocabulary integers"
+            )
+        if self.input_ids is not None and self.input_ids != ids:
+            raise ValueError("input_ids and forwarded prompt_token_ids differ")
+        if any(
+            (
+                part.get("type")
+                if isinstance(part, dict)
+                else getattr(part, "type", None)
+            )
+            in _FORWARDED_MEDIA_CONTENT_PART_TYPES
+            for message in self.messages
+            if isinstance(message.content, list)
+            for part in message.content
+        ):
+            raise ValueError(
+                "forwarded prompt_token_ids cannot be combined with media content"
+            )
+        self.input_ids = list(ids)
+        self._accepted_forwarded_prompt_ids = _AcceptedForwardedPromptIds(
+            params=self.kv_transfer_params,
+            ids=ids,
+            ids_len=len(ids),
+            input_ids=self.input_ids,
+            input_ids_len=len(self.input_ids),
+            vocab_size=vocab_size,
+            message_count=len(self.messages),
+        )
 
     @property
     def effective_max_tokens(self) -> Optional[int]:
@@ -2046,6 +2125,8 @@ class TokenizeRequest(BaseModel):
         extra = getattr(self, "__pydantic_extra__", None)
         if extra:
             data.update(extra)
+        # Forwarded chat IDs apply only to Chat Completions, not /v1/tokenize.
+        data.pop("kv_transfer_params", None)
         request = ChatCompletionRequest.model_validate(data)
         if self.add_generation_prompt is not None:
             request._format_add_generation_prompt = self.add_generation_prompt
