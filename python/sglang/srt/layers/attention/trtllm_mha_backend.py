@@ -68,6 +68,7 @@ from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
     window_write_locs,
 )
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -243,6 +244,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     # via the full->SWA lookup; see _fill_page_table_device), so we never need the
     # seq_lens_cpu D2H sync; opt out of it, matching trtllm_mla / triton.
     needs_cpu_seq_lens: bool = False
+    # Layers that --kv-cache-dtype-skip-layers keeps in the model dtype.
+    _model_dtype_kv_layer_ids: frozenset = frozenset()
 
     supports_ragged_verify_graph: bool = True
     # Set in __init__ when decode length-group plans are reused within a forward.
@@ -417,6 +420,18 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # SWA hybrid models split the KV cache into full and SWA pools with
         # separate index spaces; SWA layers need a translated page_table.
         self._swa_kv_pool = resolve_window_kv_pool(model_runner)
+        # --kv-cache-dtype-skip-layers: these layers store model-dtype K/V in
+        # their own sub-pool and take the unquantized path; the rest read the
+        # cache dtype.
+        self._model_dtype_kv_layer_ids = frozenset()
+        if (
+            not model_runner.is_draft_worker
+            and isinstance(self._swa_kv_pool, SWAKVPool)
+            and self._swa_kv_pool.swa_dtype != self._swa_kv_pool.dtype
+        ):
+            self._model_dtype_kv_layer_ids = frozenset(
+                self._swa_kv_pool.swa_kv_pool.model_layer_ids
+            )
         # Raw full->swa index mapping tensor for the fused cuda-graph
         # metadata kernel (gather + // page_size happen on device). The unified
         # pool has no token-level mapping, so this is a static-pool mechanism.
@@ -1026,8 +1041,18 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         scale = float(scale)
         return scale if scale > 0.0 else 1.0
 
+    def _layer_kv_dtype(self, layer: RadixAttention) -> torch.dtype:
+        """KV storage dtype of ``layer``: the model dtype for the layers that
+        --kv-cache-dtype-skip-layers keeps unquantized, else the cache dtype."""
+        if layer.layer_id in self._model_dtype_kv_layer_ids:
+            return self.q_data_type
+        return self.data_type
+
     def _get_bmm_scales(
-        self, layer: RadixAttention, q_scale: float | torch.Tensor = 1.0
+        self,
+        layer: RadixAttention,
+        q_scale: float | torch.Tensor = 1.0,
+        kv_dtype: Optional[torch.dtype] = None,
     ) -> tuple[float | torch.Tensor, float]:
         """Return FlashInfer TRT-LLM MHA BMM scales.
 
@@ -1036,7 +1061,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         need Q and K descales in BMM1 and V descale in BMM2. Non-FP8 KV cache
         entries are already in model dtype.
         """
-        if self.data_type != torch.float8_e4m3fn:
+        if kv_dtype is None:
+            kv_dtype = self._layer_kv_dtype(layer)
+        if kv_dtype != torch.float8_e4m3fn:
             return layer.scaling, 1.0
 
         k_scale = self._get_scalar_scale(layer, "k_scale_float", "k_scale")
@@ -1312,6 +1339,22 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             and not metadata.is_ragged_verify
         )
 
+    def _capture_translated_decode(
+        self, bs: int, forward_mode: ForwardMode, spec_info: Optional[SpecInput]
+    ) -> bool:
+        # Wide full-only graphs can spend more on idle page tiles than a
+        # separate live-width gather. SWA amortizes the gather over two maps.
+        if self.max_num_pages > 512 and bs > 32 and self._swa_kv_pool is None:
+            return False
+        # Draft and verify can read past seq_lens or share an iteration plan.
+        return (
+            forward_mode.is_decode()
+            and spec_info is None
+            and self._draft_kv_ring is None
+            and self.req_to_token.is_cuda
+            and self.runner_ids.reads_are_translated
+        )
+
     def _apply_cuda_graph_metadata(
         self,
         bs: int,
@@ -1389,26 +1432,39 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         max_seq_pages = self.max_num_pages
         unified = self.runner_ids.is_translating
         ring = self._draft_kv_ring is not None
+        translate = unified and self._capture_translated_decode(
+            bs, forward_mode, spec_info
+        )
+        skip_table = ring or (unified and not translate)
+        full_v2p = swa_v2p = None
+        if translate:
+            full_v2p = self.runner_ids.space(IdSpaceKind.FULL).read_mapping()
+            if metadata.swa_page_table is not None:
+                swa_v2p = self.runner_ids.space(
+                    IdSpaceKind.SLIDING_WINDOW
+                ).read_mapping()
         update_trtllm_mha_graph_metadata(
             req_pool_indices=req_pool_indices,
             seq_lens=seq_lens,
             req_to_token=self.req_to_token,
             cache_seqlens=metadata.cache_seqlens_int32,
             cu_seqlens_k=metadata.cu_seqlens_k,
-            page_table=None if unified or ring else metadata.page_table,
+            page_table=None if skip_table else metadata.page_table,
             bs=bs,
             seqlen_offset=seqlen_offset,
             max_seq_pages=max_seq_pages,
             page_size=self.page_size,
             swa_mapping=self._swa_full_to_swa_mapping,
-            swa_page_table=None if unified else metadata.swa_page_table,
+            swa_page_table=None if skip_table else metadata.swa_page_table,
             out_cache_loc=out_cache_loc,
             swa_out_cache_loc=None if unified else metadata.swa_out_cache_loc,
             cu_seqlens_q=cu_seqlens_q,
             qlens=qlens,
             q_stride=q_stride,
             q_mode=q_mode,
-            skip_page_table=unified or ring,
+            skip_page_table=skip_table,
+            full_v2p=full_v2p,
+            swa_v2p=swa_v2p,
         )
         if ring:
             self._fill_ring_page_table(req_pool_indices, metadata.page_table)
@@ -1435,14 +1491,21 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         return 1
 
     def _should_use_fused_fp8_path(
-        self, save_kv_cache: bool, k: torch.Tensor, forward_batch: ForwardBatch
+        self,
+        save_kv_cache: bool,
+        k: torch.Tensor,
+        forward_batch: ForwardBatch,
+        layer: RadixAttention,
+        kv_dtype: Optional[torch.dtype] = None,
     ) -> bool:
-        """Check if we should use the fused FP8 KV cache write path."""
+        """Check if ``layer`` should use the fused FP8 KV cache write path."""
+        if kv_dtype is None:
+            kv_dtype = self._layer_kv_dtype(layer)
         return (
             not is_cp_active(forward_batch)
             and save_kv_cache
             and k is not None
-            and self.data_type == torch.float8_e4m3fn
+            and kv_dtype == torch.float8_e4m3fn
         )
 
     def _fused_fp8_qkv_kv_cache(
@@ -1565,23 +1628,24 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             )
 
         if self.runner_ids.is_translating:
-            # Unified pool: refill this mode's own page table (this runs
-            # out-of-graph on BOTH capture and every replay-prep; the recorded
-            # fused kernel skips its page-table writes so the graph reads the
-            # refreshed content through pointers baked at capture).
             metadata = self.forward_metadata
-            # The kernels bound their page-table reads by `cache_seqlens_int32`
-            # (the fused metadata call above wrote it); the plan's table
-            # reaches that far, a target verify's draft tail included.
-            self.runner_ids.copy_page_table(
-                forward_batch.iteration_ids, out=metadata.page_table[:bs]
-            )
-            if metadata.swa_page_table is not None:
+            if self._capture_translated_decode(bs, forward_mode, spec_info):
+                # Reused graph inputs can still name a previous batch's rows.
+                # Only the real rows belong to this iteration.
+                if not in_capture:
+                    live = forward_batch.iteration_ids.req_pool_indices.numel()
+                    if live < bs:
+                        forward_batch.req_pool_indices[live:bs].zero_()
+            else:
                 self.runner_ids.copy_page_table(
-                    forward_batch.iteration_ids,
-                    out=metadata.swa_page_table[:bs],
-                    kind=IdSpaceKind.SLIDING_WINDOW,
+                    forward_batch.iteration_ids, out=metadata.page_table[:bs]
                 )
+                if metadata.swa_page_table is not None:
+                    self.runner_ids.copy_page_table(
+                        forward_batch.iteration_ids,
+                        out=metadata.swa_page_table[:bs],
+                        kind=IdSpaceKind.SLIDING_WINDOW,
+                    )
             # A capture batch carries no prepared write loc; zeros are the
             # page-0 sink.
             if (
@@ -2079,8 +2143,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     ) -> torch.Tensor:
         """Run forward for decode using TRTLLM MHA kernel."""
 
+        kv_dtype = self._layer_kv_dtype(layer)
         use_fused_fp8_path = self._should_use_fused_fp8_path(
-            save_kv_cache, k, forward_batch
+            save_kv_cache, k, forward_batch, layer, kv_dtype
         )
         use_fused_qkv = use_fused_fp8_path and not self.is_xqa_impl
 
@@ -2114,7 +2179,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             # SM100 TRT-LLM GenMHA requires FP8 Q for native NVFP4 KV.
             q = q.to(torch.float8_e4m3fn)
         elif (
-            self.data_type == torch.float8_e4m3fn
+            kv_dtype == torch.float8_e4m3fn
             and not self.is_xqa_impl
             and not use_fused_qkv
         ):
@@ -2138,7 +2203,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             bmm1_scale = q_scale * k_scale * layer.scaling
             bmm2_scale = v_scale
         else:
-            bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, q_scale)
+            bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, q_scale, kv_dtype)
         attention_sink = kwargs.get("sinks", None)
 
         page_table = self._get_layer_page_table(layer, forward_batch)
@@ -2216,8 +2281,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         # The fused path writes rank-local K/V directly to cache. CP needs
         # the strategy to gather K/V into full logical token order first.
+        kv_dtype = self._layer_kv_dtype(layer)
         use_fused_fp8_path = self._should_use_fused_fp8_path(
-            save_kv_cache, k, forward_batch
+            save_kv_cache, k, forward_batch, layer, kv_dtype
         )
         use_fused_qkv = use_fused_fp8_path and not self.is_xqa_impl
 
@@ -2266,7 +2332,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         if uses_native_fp4:
             q = q.to(torch.float8_e4m3fn)
         elif (
-            self.data_type == torch.float8_e4m3fn
+            kv_dtype == torch.float8_e4m3fn
             and (not self.is_xqa_impl or not uses_decode_kernel)
             and not use_fused_qkv
         ):
@@ -2315,7 +2381,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             bmm1_scale = q_scale * k_scale * layer.scaling
             bmm2_scale = v_scale
         else:
-            bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, q_scale)
+            bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, q_scale, kv_dtype)
 
         page_table = self._get_layer_page_table(layer, forward_batch)
         native_out = self._nvfp4_output_view(q) if uses_native_fp4 else None
@@ -2545,9 +2611,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 # runs on trtllm-gen only and never hands an FP8 Q to XQA.
                 if (
                     prefix_reqs >= 0
-                    and self.data_type
-                    in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
-                    and q.dtype == self.data_type
+                    and kv_dtype in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
+                    and q.dtype == kv_dtype
                     and layer.attn_type == AttentionType.DECODER
                 ):
                     if out is None:
