@@ -3,6 +3,7 @@
 //! control, info, tokenization, health, HiCache). `core` keeps what they are
 //! built from: errors, events, the fan-out, peers, and media prefetch.
 
+mod checkpoint;
 mod control;
 mod corpus;
 mod frontend_state;
@@ -18,6 +19,7 @@ mod test_utils;
 mod tokenize;
 mod weights;
 
+pub(crate) use checkpoint::{CheckpointOutcome, CheckpointState};
 pub(crate) use control::{DumperOutcome, ProfileOutcome};
 pub(crate) use corpus::CorpusSource;
 pub use generate::{AbortEnding, Aborted};

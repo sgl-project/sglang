@@ -155,6 +155,11 @@ impl CoreHandle {
     /// flag), while `abort` is frontend-only: cancel what is in flight and
     /// wait for it to drain.
     pub(crate) async fn pause_generation(&self, mode: &str) -> Result<(), CoreError> {
+        let _guard = self.outside_checkpoint().await?;
+        self.pause_generation_inner(mode).await
+    }
+
+    pub(super) async fn pause_generation_inner(&self, mode: &str) -> Result<(), CoreError> {
         if !matches!(mode, "abort" | "in_place" | "retract") {
             return Err(CoreError::InvalidArgument(format!(
                 "mode must be one of abort, in_place, retract; got {mode:?}"
@@ -191,7 +196,27 @@ impl CoreHandle {
         &self,
         torch_empty_cache: bool,
     ) -> Result<(), CoreError> {
+        let _guard = self.outside_checkpoint().await?;
         self.inner.frontend.set_paused(false);
+        self.send_continue_generation(torch_empty_cache).await
+    }
+
+    async fn outside_checkpoint(
+        &self,
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, bool>, CoreError> {
+        let active = self.inner.checkpoint_pause.read().await;
+        if *active {
+            return Err(CoreError::InvalidArgument(
+                "Cannot change generation or memory occupation during a process checkpoint".into(),
+            ));
+        }
+        Ok(active)
+    }
+
+    pub(super) async fn send_continue_generation(
+        &self,
+        torch_empty_cache: bool,
+    ) -> Result<(), CoreError> {
         self.ack("continue-generation", &|| {
             ControlRequest::ContinueGenerationReqInput(ContinueGenerationReqInput::new(
                 Rid::new().to_string(),
@@ -341,6 +366,7 @@ impl CoreHandle {
         &self,
         tags: Option<Vec<String>>,
     ) -> Result<(), CoreError> {
+        let _guard = self.outside_checkpoint().await?;
         self.ack("release-memory-occupation", &|| {
             ControlRequest::ReleaseMemoryOccupationReqInput(ReleaseMemoryOccupationReqInput::new(
                 Rid::new().to_string(),
@@ -355,6 +381,7 @@ impl CoreHandle {
         &self,
         tags: Option<Vec<String>>,
     ) -> Result<(), CoreError> {
+        let _guard = self.outside_checkpoint().await?;
         self.ack("resume-memory-occupation", &|| {
             ControlRequest::ResumeMemoryOccupationReqInput(ResumeMemoryOccupationReqInput::new(
                 Rid::new().to_string(),

@@ -198,6 +198,10 @@ pub struct ServerArgs {
     /// Start accepting health checks immediately instead of waiting for the
     /// main process's startup warmup request to finish.
     pub skip_server_warmup: bool,
+    /// `--checkpoint-prepare-on-startup`: after warmup and before health
+    /// answers 200, prepare for a process checkpoint as `/checkpoint/prepare`
+    /// does; the server serves only after `/checkpoint/restore`.
+    pub checkpoint_prepare_on_startup: bool,
     /// The image Python's startup warmup sends a VLM, as base64 PNG data
     /// (`_execute_server_warmup`): the warmup then generates from it and a
     /// chat prompt instead of from text. `None` warms with text.
@@ -354,6 +358,7 @@ impl ServerArgs {
         tokenizer_backend,
         skip_tokenizer_init,
         skip_server_warmup,
+        checkpoint_prepare_on_startup,
         vlm_warmup_image_base64,
         vlm_warmup_prompt,
         gc_threshold,
@@ -431,6 +436,7 @@ impl ServerArgs {
         tokenizer_backend: String,
         skip_tokenizer_init: bool,
         skip_server_warmup: bool,
+        checkpoint_prepare_on_startup: bool,
         vlm_warmup_image_base64: Option<String>,
         vlm_warmup_prompt: Option<String>,
         gc_threshold: Option<Vec<i64>>,
@@ -510,6 +516,7 @@ impl ServerArgs {
             tokenizer_backend,
             skip_tokenizer_init,
             skip_server_warmup,
+            checkpoint_prepare_on_startup,
             vlm_warmup_image_base64,
             vlm_warmup_prompt,
             gc_threshold,
@@ -601,6 +608,7 @@ impl Default for ServerArgs {
             tokenizer_backend: "huggingface".into(),
             skip_tokenizer_init: false,
             skip_server_warmup: false,
+            checkpoint_prepare_on_startup: false,
             vlm_warmup_image_base64: None,
             vlm_warmup_prompt: None,
             gc_threshold: None,

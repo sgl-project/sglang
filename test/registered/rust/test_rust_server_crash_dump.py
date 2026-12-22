@@ -68,6 +68,7 @@ def _server_args(ext, port: int):
         tokenizer_backend="huggingface",
         skip_tokenizer_init=True,
         skip_server_warmup=True,
+        checkpoint_prepare_on_startup=False,
         vlm_warmup_image_base64=None,
         vlm_warmup_prompt=None,
         gc_threshold=None,
