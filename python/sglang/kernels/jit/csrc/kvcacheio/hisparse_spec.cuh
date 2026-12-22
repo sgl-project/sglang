@@ -585,7 +585,9 @@ __global__ void load_cache_to_device_buffer_spec_gather_kernel(
               }
               break;
             }
-            continue;
+            // A lost CAS already returned the winner. Reprobing this slot
+            // can exhaust the probe budget before visiting the last slot.
+            old = claimed;
           }
           if (static_cast<uint32_t>(old) == token_bits) {
             auto index_entry = atomicCAS(req_scratch_indices + hash_pos, 0ull, 0ull);
