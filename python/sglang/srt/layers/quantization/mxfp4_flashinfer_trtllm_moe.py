@@ -240,6 +240,7 @@ class Mxfp4FlashinferTrtllmMoEMethod:
 
         self._fp8.process_weights_after_loading(layer)
         layer.use_cuda_mxfp4_decode_moe = False
+        layer.use_cuda_mxfp4_prefill_moe = False
 
         if getattr(layer, "_mega_moe_weights_built", False):
             return
@@ -342,7 +343,7 @@ class Mxfp4FlashinferTrtllmMoEMethod:
         self._register_static_scale_ones(layer)
         torch.cuda.empty_cache()
 
-        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+        from sglang.srt.layers.moe.moe_runner.cuda_moe_sm100 import (
             cuda_mxfp4_decode_moe_supported,
         )
 
@@ -481,7 +482,6 @@ class Mxfp4FlashinferTrtllmMoEMethod:
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             _make_deferred_finalize_output,
             is_deferred_finalize_enabled,
-            run_cuda_mxfp4_decode_moe,
             trtllm_moe_enable_pdl,
         )
 
@@ -495,13 +495,13 @@ class Mxfp4FlashinferTrtllmMoEMethod:
             deferred_output_shape = num_tokens > 32
         else:
             deferred_output_shape = 96 < num_tokens <= 384
-        use_cuda_decode_moe = (
+        use_cuda_moe = (
             layer.use_cuda_mxfp4_decode_moe
             and not bypassed
             and num_tokens <= mxfp4_decode_moe.MAX_TOKENS
         )
         symm_output = None
-        if not defer_finalize or (deferred_output_shape and not use_cuda_decode_moe):
+        if not defer_finalize or (deferred_output_shape and not use_cuda_moe):
             with use_symmetric_memory(
                 get_parallel().tp_group, disabled=not is_allocation_symmetric()
             ):
@@ -521,8 +521,12 @@ class Mxfp4FlashinferTrtllmMoEMethod:
             # The op launches the routing kernel, so the join must precede it.
             torch.cuda.current_stream().wait_event(input_ready)
 
-        if use_cuda_decode_moe:
-            output = run_cuda_mxfp4_decode_moe(
+        if use_cuda_moe:
+            from sglang.srt.layers.moe.moe_runner.cuda_moe_sm100 import (
+                run_cuda_mxfp4_moe,
+            )
+
+            output = run_cuda_mxfp4_moe(
                 x_quant,
                 x_scale,
                 topk_output.topk_ids,
