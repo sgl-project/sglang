@@ -34,7 +34,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.a
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils import hf_diffusers_utils
-from sglang.multimodal_gen.runtime.warmup_request_builder import build_warmup_reqs
+from sglang.multimodal_gen.runtime.warmup.request_builder import build_warmup_reqs
 
 
 def test_registry_recognizes_official_and_local_anima(monkeypatch):
@@ -313,7 +313,7 @@ def test_diffusers_backend_keeps_requested_size():
 def test_warmup_resolution_aligns_to_the_patch_grid():
     server_args = _size_server_args(AnimaPipelineConfig())
     with patch(
-        "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+        "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
         return_value=AnimaSamplingParams(),
     ):
         reqs = build_warmup_reqs(

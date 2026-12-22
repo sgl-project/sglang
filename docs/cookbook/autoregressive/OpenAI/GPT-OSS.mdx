@@ -39,9 +39,10 @@ The GPT-OSS series comes in two sizes. Recommended starting configurations vary 
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, model size, quantization method, and thinking capabilities.
 
-import { GPTOSSDeployment } from "/src/snippets/autoregressive/gpt-oss-deployment.jsx";
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/openai/gpt-oss.jsx";
 
-<GPTOSSDeployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
