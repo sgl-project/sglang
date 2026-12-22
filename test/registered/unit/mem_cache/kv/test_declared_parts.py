@@ -7,7 +7,6 @@ from types import SimpleNamespace
 import msgspec
 import torch
 
-from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
 from sglang.srt.mem_cache.capacity import (
     check_decode_capacity,
     create_prefill_budget,
@@ -147,6 +146,19 @@ def _decode_batch(storage, cache, req):
     )
 
 
+def _build_cpu_storage(plan, sized, *, end_layer, max_num_reqs, **options):
+    ctx = UnifiedBuildContext(
+        device="cpu",
+        start_layer=0,
+        end_layer=end_layer,
+        enable_memory_saver=False,
+        need_sort=False,
+        max_num_reqs=max_num_reqs,
+        **options,
+    )
+    return build_kv_storage(plan, sized, ctx)
+
+
 def _build(
     *,
     extra=(),
@@ -216,19 +228,17 @@ def _build(
         alignment=1,
     )
     sized = size_plan(plan, inputs)
-    ctx = UnifiedBuildContext(
-        device="cpu",
-        start_layer=0,
+    storage = _build_cpu_storage(
+        plan,
+        sized,
         end_layer=(4 if window_with_state else 3) if state else 2,
-        enable_memory_saver=False,
-        need_sort=False,
         max_num_reqs=3,
         lazy_compaction=lazy_compaction,
         enable_mamba_extra_buffer=enable_mamba_extra_buffer,
         state_cache_params=SimpleNamespace(layers=(1, 2)),
         speculative_num_draft_tokens=gamma,
     )
-    return build_kv_storage(plan, sized, ctx), plan, sized
+    return storage, plan, sized
 
 
 class TestDeclaredParts(CustomTestCase):
@@ -277,18 +287,12 @@ class TestDeclaredParts(CustomTestCase):
         records = []
         with tempfile.TemporaryDirectory() as directory:
             for rank in (0, 1):
-                storage = build_kv_storage(
+                storage = _build_cpu_storage(
                     plan,
                     sized,
-                    UnifiedBuildContext(
-                        device="cpu",
-                        start_layer=0,
-                        end_layer=2,
-                        enable_memory_saver=False,
-                        need_sort=False,
-                        max_num_reqs=1,
-                        state_cache_params=SimpleNamespace(layers=(1,)),
-                    ),
+                    end_layer=2,
+                    max_num_reqs=1,
+                    state_cache_params=SimpleNamespace(layers=(1,)),
                 )
                 view = storage.view("full")
                 controller = HiCacheController.__new__(HiCacheController)
@@ -629,18 +633,7 @@ class TestDeclaredParts(CustomTestCase):
                         alignment=1,
                     ),
                 )
-                storage = build_kv_storage(
-                    plan,
-                    sized,
-                    UnifiedBuildContext(
-                        device="cpu",
-                        start_layer=0,
-                        end_layer=2,
-                        enable_memory_saver=False,
-                        need_sort=False,
-                        max_num_reqs=1,
-                    ),
-                )
+                storage = _build_cpu_storage(plan, sized, end_layer=2, max_num_reqs=1)
                 a = storage.allocator
                 self.assertIsNone(a.full_attn_allocator.max_live_tokens)
                 self.assertGreaterEqual(a.size_full, 1500)
@@ -1300,8 +1293,17 @@ class TestDeclaredParts(CustomTestCase):
                     state_ids.ids(track),
                     runner.runner_ids.request_ids().ids(batch.req_pool_indices),
                 )
+                from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+                    GDNReplaySSMDispatcher,
+                )
+                from sglang.srt.layers.attention.linear.kda_backend import (
+                    KDAAttnBackend,
+                )
+
                 runner.attn_backend = SimpleNamespace(
-                    forward_state_slots=lambda n, track_ids: forward_slots
+                    forward_state_slots=lambda n, track_ids: forward_slots,
+                    replayssm_dispatcher=GDNReplaySSMDispatcher,
+                    commit_replayssm_after_verify=KDAAttnBackend.commit_replayssm_after_verify,
                 )
                 # The row's ring unit is neither its row nor its state slot; after
                 # the forward resolved it, the row is rebound to another unit,
@@ -1328,7 +1330,7 @@ class TestDeclaredParts(CustomTestCase):
                     if mode in ring_keyword:
                         ring_rows.append(kw[ring_keyword[mode]])
 
-                def scatter(*args):
+                def scatter(*args, **kwargs):
                     conv_destinations.append(args[2])
 
                 target = {
@@ -1457,18 +1459,7 @@ class TestDeclaredParts(CustomTestCase):
                 alignment=1,
             ),
         )
-        storage = build_kv_storage(
-            plan,
-            sized,
-            UnifiedBuildContext(
-                device="cpu",
-                start_layer=0,
-                end_layer=2,
-                enable_memory_saver=False,
-                need_sort=False,
-                max_num_reqs=2,
-            ),
-        )
+        storage = _build_cpu_storage(plan, sized, end_layer=2, max_num_reqs=2)
         allocator = storage.allocator
         available = largest_take(allocator)
         ids = allocator.alloc(available)
@@ -1510,18 +1501,12 @@ class TestDeclaredParts(CustomTestCase):
         )
         for dcp in (2, 4):
             with self.subTest(dcp=dcp), get_parallel().override(attn_dcp_size=dcp):
-                storage = build_kv_storage(
+                storage = _build_cpu_storage(
                     plan,
                     sized,
-                    UnifiedBuildContext(
-                        device="cpu",
-                        start_layer=0,
-                        end_layer=3,
-                        enable_memory_saver=False,
-                        need_sort=False,
-                        max_num_reqs=3,
-                        state_cache_params=SimpleNamespace(layers=(1, 2)),
-                    ),
+                    end_layer=3,
+                    max_num_reqs=3,
+                    state_cache_params=SimpleNamespace(layers=(1, 2)),
                 )
                 alloc = storage.allocator
                 self.assertEqual(alloc.available_size(), 32 * dcp)
@@ -1724,18 +1709,8 @@ class TestDeclaredParts(CustomTestCase):
                 alignment=1,
             ),
         )
-        storage = build_kv_storage(
-            plan,
-            sized,
-            UnifiedBuildContext(
-                device="cpu",
-                start_layer=0,
-                end_layer=2,
-                enable_memory_saver=False,
-                need_sort=False,
-                max_num_reqs=3,
-                lazy_compaction=True,
-            ),
+        storage = _build_cpu_storage(
+            plan, sized, end_layer=2, max_num_reqs=3, lazy_compaction=True
         )
         a = storage.allocator
         cache = _radix_cache(storage)
@@ -1743,19 +1718,14 @@ class TestDeclaredParts(CustomTestCase):
         self.assertFalse(a.admits(KVDemand(400, demand_windows(a, 400, 400))))
         full_budget = largest_take(a, a.full_attn_allocator.sub_pool_name)
         swa_budget = a.conserve_swa_available_size()
-        # Over a shared memory the budgets count from zero: holding nothing
-        # back, the request fits.
-        self.assertTrue(
-            a.prealloc_fits(
-                token_demand(a, 400, 16),
-                evictable=evictable_by_sub_pool(cache, a),
-                full_budget_tokens=0,
-                window_budget_tokens={a.target_window_pool(): 0},
-            )
-        )
-        # Pending requests and decode headroom are deducted from these budgets.
-        # They must still be charged to the joint byte demand, not just compared
-        # with this request's individual token counts.
+
+        def fits_beside(full_reserved, swa_reserved):
+            budget = create_prefill_budget(a, cache)
+            budget.hold_at_least(full_reserved, {a.target_window_pool(): swa_reserved})
+            return budget.admits(token_demand(a, 400, 16))
+
+        self.assertTrue(fits_beside(0, 0))
+        # Pending and incoming requests compete for the same bytes.
         self.assertFalse(
             a.admits(KVDemand(full_budget, demand_windows(a, full_budget, 16)))
         )
@@ -1766,15 +1736,7 @@ class TestDeclaredParts(CustomTestCase):
             (0, swa_budget - 15, False),
         ):
             with self.subTest(full_reserved=full_reserved, swa_reserved=swa_reserved):
-                self.assertEqual(
-                    a.prealloc_fits(
-                        token_demand(a, 400, 16),
-                        evictable=evictable_by_sub_pool(cache, a),
-                        full_budget_tokens=-full_reserved,
-                        window_budget_tokens={a.target_window_pool(): -swa_reserved},
-                    ),
-                    fits,
-                )
+                self.assertEqual(fits_beside(full_reserved, swa_reserved), fits)
         self.assertIsNone(reclaim_for_prealloc(cache, a, token_demand(a, 400, 16)))
         self.assertTrue(a.ensure_capacity(token_demand(a, 400, 16)))
 
@@ -2241,12 +2203,11 @@ class TestDeclaredParts(CustomTestCase):
             (need - 1, swa_budget),
             (full_budget, need - 1),
         ):
+            pending = create_prefill_budget(a, cache)
+            pending.hold_at_least(full_budget - full, {target: swa_budget - swa})
             self.assertEqual(
                 queue._prealloc_reservation_fits(
-                    token_demand(a, need, need),
-                    # Counted from zero: what each budget holds back.
-                    full_allocatable_tokens=full - full_budget,
-                    window_allocatable_tokens={target: swa - swa_budget},
+                    token_demand(a, need, need), budget=pending
                 ),
                 jointly(full, swa),
             )
@@ -2799,17 +2760,8 @@ class TestDeclaredParts(CustomTestCase):
                             alignment=1,
                         ),
                     )
-                    storage = build_kv_storage(
-                        plan,
-                        sized,
-                        UnifiedBuildContext(
-                            device="cpu",
-                            start_layer=0,
-                            end_layer=4,
-                            enable_memory_saver=False,
-                            need_sort=False,
-                            max_num_reqs=2,
-                        ),
+                    storage = _build_cpu_storage(
+                        plan, sized, end_layer=4, max_num_reqs=2
                     )
                     alloc = storage.allocator
                     virtual = alloc.alloc(8 * factor)
@@ -3128,18 +3080,12 @@ class TestDeclaredParts(CustomTestCase):
                     dict(sized.bs1_floor_terms)["mamba_bs1_state_slots"],
                     slots * plan.sub_pool("mamba").spec.entry_bytes(),
                 )
-                storage = build_kv_storage(
+                storage = _build_cpu_storage(
                     plan,
                     sized,
-                    UnifiedBuildContext(
-                        device="cpu",
-                        start_layer=0,
-                        end_layer=3,
-                        enable_memory_saver=False,
-                        need_sort=False,
-                        max_num_reqs=8,
-                        state_cache_params=SimpleNamespace(layers=(1, 2)),
-                    ),
+                    end_layer=3,
+                    max_num_reqs=8,
+                    state_cache_params=SimpleNamespace(layers=(1, 2)),
                 )
                 self.assertEqual(storage.requests.mamba_initial_tracking_slots, initial)
                 self.assertEqual(

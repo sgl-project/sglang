@@ -10,7 +10,6 @@ import time
 from datetime import datetime, timezone
 from typing import AsyncIterator, Union
 
-import meteorjson
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
@@ -27,6 +26,7 @@ from sglang.srt.entrypoints.ollama.protocol import (
     OllamaTagsResponse,
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.utils.json_response import dumps_json
 
 
 def _serialize_stream_chunk(
@@ -40,7 +40,7 @@ def _serialize_stream_chunk(
             payload["prompt_eval_count"] = meta_info["prompt_tokens"]
         if meta_info.get("completion_tokens") is not None:
             payload["eval_count"] = meta_info["completion_tokens"]
-    return meteorjson.dumps(payload) + b"\n"
+    return dumps_json(payload) + b"\n"
 
 
 class OllamaServing:
@@ -220,7 +220,7 @@ class OllamaServing:
             if request.stream:
                 # Return streaming response with done=True
                 async def empty_stream() -> AsyncIterator[bytes]:
-                    yield meteorjson.dumps(empty_response.model_dump()) + b"\n"
+                    yield dumps_json(empty_response.model_dump()) + b"\n"
 
                 return StreamingResponse(
                     empty_stream(),

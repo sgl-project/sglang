@@ -199,6 +199,18 @@ def handle_moe_kernel_config(server_args: Any):
             f"Invalid quantization '{view.quantization}'. \nFlashInfer TRTLLM routed MOE supports only: 'fp8', 'mxfp8', 'modelopt_fp4', 'modelopt_mixed', 'nvfp4_online', 'minimax_m3_nvfp4', or bfloat16 (None)."
         )
 
+    if view.moe_runner_backend == "flashinfer_prims_ts":
+        architectures = (
+            getattr(model_config_of(server_args).hf_config, "architectures", None) or []
+        )
+        if "ErgoForCausalLM" not in architectures:
+            raise ValueError(
+                "flashinfer_prims_ts returns unweighted permuted routes "
+                "(no_combine=True) and requires a model with a route "
+                "finalizer (ErgoForCausalLM); "
+                f"got architectures={list(architectures)!r}."
+            )
+
     # The runner-driven shared-experts fusion disables moved to the
     # pipeline (arg_groups/overrides.py: _moe_runner_fusion_disable),
     # invoked here at the legacy write slots.
@@ -507,6 +519,8 @@ def handle_a2a_moe(server_args: Any):
         if envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get():
             import torch
 
+            if get_device_sm() == 107:
+                raise ValueError("FlashInfer MegaMOE NVFP4 W4A16 requires Blackwell.")
             if model_config_of(server_args).dtype != torch.bfloat16:
                 raise ValueError(
                     "FlashInfer MegaMOE NVFP4 W4A16 requires --dtype bfloat16."
