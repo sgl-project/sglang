@@ -79,6 +79,43 @@ class TestKPoolStreamScheduling(unittest.TestCase):
             )
             torch.testing.assert_close(actual_unscaled, expected, rtol=0, atol=0)
 
+    def test_deferred_rotation_falls_back_for_a_misaligned_query(self):
+        # Both views are contiguous, but only the first meets the kernel's
+        # 8-byte load alignment. The fallback must still rotate exactly once.
+        storage = torch.arange(257, dtype=torch.bfloat16)
+        gate = torch.ones(1, 2)
+        indexer = SimpleNamespace(
+            block_size=128,
+            scale_fmt="ue8m0",
+            softmax_scale=128**-0.5,
+            _resolve_head_gate_weights=Mock(return_value=gate),
+        )
+        quant = Mock(return_value=(storage, torch.ones(1, 2, 1)))
+        with (
+            patch.object(
+                indexer_module,
+                "fused_kpool_q_hadamard_quant",
+                return_value=(storage, gate),
+            ) as fused,
+            patch.object(
+                indexer_module, "rotate_activation", side_effect=lambda q: q.flip(-1)
+            ) as rotate,
+        ):
+            for offset in (0, 1):
+                q = storage[offset : offset + 256].view(1, 2, 128)
+                IndexerKPool._quantize_query_and_weights(
+                    indexer, q, None, gate, quant, deferred_rotation=True
+                )
+                if offset == 0:
+                    fused.assert_called_once_with(q, gate, indexer.softmax_scale)
+                    rotate.assert_not_called()
+                    quant.assert_not_called()
+                else:
+                    fused.assert_called_once()
+                    rotate.assert_called_once_with(q)
+                    quant.assert_called_once()
+                    torch.testing.assert_close(quant.call_args.args[0], q.flip(-1))
+
     def test_projection_reordering_preserves_rope_and_third_stream(self):
         for skip_rope in (False, True):
             streams = _Streams()
