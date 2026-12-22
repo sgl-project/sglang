@@ -50,7 +50,6 @@ from typing import (
 )
 
 import aiohttp
-import meteorjson
 import numpy as np
 import requests
 import setproctitle
@@ -245,6 +244,7 @@ from sglang.srt.utils.json_response import (
     ORJSONResponse,
     SGLangORJSONResponse,
     dumps_json,
+    loads_json,
     model_json_response,
     orjson_response,
 )
@@ -512,6 +512,10 @@ async def lifespan(fast_api_app: FastAPI):
             # One client's close must not leave the other's socket open.
             if web_search_backend is not None:
                 await web_search_backend.close()
+        if get_spec().speculative_token_map_record:
+            await asyncio.to_thread(
+                _global_state.tokenizer_manager.finish_token_map_record
+            )
         if warmup_thread is not None:
             warmup_thread.join()
         if metrics_renderer is not None:
@@ -520,15 +524,11 @@ async def lifespan(fast_api_app: FastAPI):
 
 # Fast API
 class ORJSONRequest(Request):
-    """Request whose ``json()`` uses meteorjson, for the tens-of-MB multimodal
-    bodies FastAPI would otherwise hand to stdlib json. Stricter than stdlib
-    on bare NaN/Infinity and on numbers past the float64 range: those now 400
-    instead of parsing. Integers past 64 bits decode as floats, not ints.
-    """
+    """Decode requests without rounding large JSON integers to floats."""
 
     async def json(self) -> Any:
         if not hasattr(self, "_json"):
-            self._json = meteorjson.loads(await self.body())
+            self._json = loads_json(await self.body())
         return self._json
 
 
@@ -582,7 +582,9 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
+    get_platform,
     get_serving,
+    get_spec,
     publish,
 )
 
@@ -2512,7 +2514,7 @@ async def vertex_generate(
     )
     ret = await generate_request(req, raw_request)
     if isinstance(ret, Response) and ret.status_code == 200 and hasattr(ret, "body"):
-        return ORJSONResponse({"predictions": meteorjson.loads(ret.body)})
+        return ORJSONResponse({"predictions": loads_json(ret.body)})
     return ret
 
 
@@ -2622,7 +2624,11 @@ def _is_vlm_warmup_model(model_info: dict) -> bool:
         bool(model_info.get("has_image_understanding", False))
         and not get_disagg().language_only
         and not get_disagg().language_model_only
-        and not get_exec().features.enable_encoder_swa_bounded_replay
+        # Encoder SWA replay accepts image requests on CUDA only.
+        and (
+            not get_exec().features.enable_encoder_swa_bounded_replay
+            or get_platform().is_cuda
+        )
         and not is_mps()
     )
 
@@ -2875,6 +2881,8 @@ def _mark_server_up(server_args: ServerArgs):
     ):
         kill_process_tree(os.getpid())
         return
+    if get_spec().speculative_token_map_record:
+        _global_state.tokenizer_manager.start_token_map_record_dumps()
     _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
 
