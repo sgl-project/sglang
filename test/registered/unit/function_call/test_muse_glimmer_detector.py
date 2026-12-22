@@ -366,6 +366,31 @@ class TestMuseGlimmerDetector(CustomTestCase):
         ).parse_non_stream(quoted)
         self.assertEqual(text, "<atem:function")
 
+    def test_pipeline_cut_inside_a_header(self):
+        """A token cap inside a header used to put the header in the answer."""
+        done = " to=user<|message|>Done.<|eom|>"
+        for raw, expected in (
+            (" to=commentary", ""),
+            (" to=self<|mess", ""),
+            (done + "<|start|>", "Done."),
+            (done + "<|start|>assistant to=comment", "Done."),
+        ):
+            for tools_active in (False, True):
+                with self.subTest(raw=raw, tools_active=tools_active):
+                    _, text = ReasoningParser(
+                        "muse", tool_call_parser_active=tools_active
+                    ).parse_non_stream(raw)
+                    self.assertEqual(text, expected)
+            self.assertEqual(self.pipeline_stream(raw, 3), ("", expected, []))
+
+        request = ChatCompletionRequest(
+            model="m",
+            messages=[{"role": "assistant", "content": "The flag is"}],
+            continue_final_message=True,
+        )
+        parser = ReasoningParser("muse", request=request)
+        self.assertEqual(parser.parse_non_stream(" to=fast"), ("", " to=fast"))
+
     def test_pipeline_plain_answer_stays_clean_without_tool_parse(self):
         """Serving skips the tool detector when ``has_tool_call()`` is false, so
         a turn with no ATEM block must come out of the reasoning parser already

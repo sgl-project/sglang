@@ -2679,7 +2679,13 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
                 idx = self._buffer.find(MESSAGE)
                 if idx == -1:
                     if flush:
-                        self._append_content(normal_parts, self._buffer)
+                        # A header cut by the token cap is markup, except that a
+                        # continued answer may itself go on with "to=".
+                        head = self._buffer.lstrip()
+                        if not head.startswith(START) and (
+                            self.continue_final_message or not head.startswith("to=")
+                        ):
+                            self._append_content(normal_parts, self._buffer)
                         self._buffer = ""
                     break
                 self._at_stream_start = False
