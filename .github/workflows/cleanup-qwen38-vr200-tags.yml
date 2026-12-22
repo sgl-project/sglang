@@ -1,4 +1,4 @@
-name: Cleanup glm53-fp8kv-rubin intermediate Docker Hub tags
+name: Cleanup dsv41-rubin intermediate Docker Hub tag
 on:
   push:
     branches: [nvidia/cleanup-qwen38-vr200-tags]
@@ -8,20 +8,21 @@ jobs:
   cleanup:
     runs-on: ubuntu-latest
     steps:
-      - name: Delete intermediate tags (final image is lmsysorg/sglang-agentx:glm53-fp8kv-rubin-c3a62de)
+      - name: Delete intermediate tag (final image is lmsysorg/sglang-agentx:dsv41-rubin-52cfb11)
         env:
           DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
           DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-          TAGS: "glm53-fp8kv-rubin-aabb3f7 glm53-fp8kv-rubin-66d7ab0 glm53-fp8kv-rubin-c569263"
+          REPO: "lmsysorg/sglang-agentx"
+          TAGS: "dsv41-rubin-a81c4d2"
         run: |
           set -u
           JWT=$(curl -sf -H 'Content-Type: application/json' -d "{\"username\":\"$DH_USER\",\"password\":\"$DH_TOKEN\"}" https://hub.docker.com/v2/users/login | jq -r .token)
           [ -n "$JWT" ] && [ "$JWT" != null ] || { echo "login failed"; exit 1; }
           fail=0
           for t in $TAGS; do
-            case "$t" in glm53-fp8kv-rubin-aabb3f7|glm53-fp8kv-rubin-66d7ab0|glm53-fp8kv-rubin-c569263) ;; *) echo "refuse $t"; exit 1;; esac
-            code=$(curl -s -o /tmp/r -w '%{http_code}' -X DELETE -H "Authorization: Bearer $JWT" "https://hub.docker.com/v2/repositories/lmsysorg/sglang/tags/$t/")
-            echo "$t $code $(head -c 200 /tmp/r)"
+            case "$t" in dsv41-rubin-a81c4d2) ;; *) echo "refuse $t"; exit 1;; esac
+            code=$(curl -s -o /tmp/r -w '%{http_code}' -X DELETE -H "Authorization: Bearer $JWT" "https://hub.docker.com/v2/repositories/$REPO/tags/$t/")
+            echo "$REPO:$t $code $(head -c 200 /tmp/r)"
             [ "$code" = 204 ] || [ "$code" = 404 ] || fail=1
           done
           exit $fail
