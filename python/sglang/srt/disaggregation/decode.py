@@ -75,6 +75,7 @@ from sglang.srt.disaggregation.utils import (
     all_reduce_flags,
     build_kv_layer_ids,
     build_staging_slot_metadata,
+    defers_decode_allocation,
     end_network_transfer,
     get_dsa_tail_state_indices,
     get_kv_class,
@@ -164,6 +165,7 @@ from sglang.srt.mem_cache.memory_pool import (
     KVCache,
     ReqToTokenPool,
 )
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage, kv_storage_of
 from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.model_executor.step_span_utils import detailed_annotations_enabled
@@ -436,6 +438,7 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
         ngram_eos_token_id: int = 0,
         replayssm_request_ring: bool = False,
         max_verify_batch_size: Optional[int] = None,
+        mamba_post_capture: bool = False,
     ):
         DecodeReqToTokenPool.__init__(
             self,
@@ -474,6 +477,8 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
                 )
         else:
             effective_mamba_size = max_slots_needed
+        self.mamba_post_capture = mamba_post_capture
+        self.mamba_min_slots = max_slots_needed
         self.start_layer = start_layer if start_layer is not None else 0
         # In-transfer reqs never verify, so the scratch only needs padded verify rows;
         # ReplaySSM-spec rings and PP-spec stable rows index it by req_pool_idx.
@@ -1397,7 +1402,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             req,
             self.tree_cache,
             req.origin_input_ids,
-            cow_mamba=self.tree_cache.supports_mamba(),
+            match_mode=PrefixMatchMode.PREFILL,
             max_prefix_len=max_prefix_len,
         )
         req.lock = self.tree_cache.lock(result.last_device_node)
@@ -1620,7 +1625,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         decode_req.kv_receiver.init(prefill_dp_rank)
         decode_req.req.disagg_prefill_dp_rank = prefill_dp_rank
         if (
-            get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
+            defers_decode_allocation()
             and decode_req.kv_receiver.conclude_state != KVPoll.Failed
         ):
             # Deferred allocation cannot precede the recompute that makes its

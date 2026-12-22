@@ -30,12 +30,7 @@ from torch.distributed.tensor import DTensor
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.loader.utils import MappedRegions
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
-    COMPONENT_RESIDENCY_GROUPS,
-    LAYERWISE_OFFLOAD,
-    ComponentResidencyError,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     HostPinBudget,
     describe_host_memory,
     host_copies_are_redundant,
@@ -58,6 +53,11 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
     layerwise_component_matches_any_selection,
     normalize_layerwise_offload_components,
     normalize_residency_lifetime,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    COMPONENT_RESIDENCY_GROUPS,
+    LAYERWISE_OFFLOAD,
+    ComponentResidencyError,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
@@ -1258,7 +1258,7 @@ class LayerwiseOffloadManager:
             return
 
         if self._synchronous_mps:
-            self._named_parameters = dict(self.model.named_parameters())
+            self._named_parameters = {}
             self._named_buffers = dict(self.model.named_buffers())
             self._initialize_mps_cpu_weights()
             return
@@ -1438,20 +1438,23 @@ class LayerwiseOffloadManager:
         return hosting, pinned_bytes
 
     def _initialize_layer_weights(self) -> None:
-        self._named_parameters = dict(self.model.named_parameters())
+        self._named_parameters = {}
         self._named_buffers = dict(self.model.named_buffers())
 
         # 1. collect and group layer parameters by dtype. Keep buffers resident:
         # shared buffers such as RoPE caches may be referenced by many layers.
         layer_groups: Dict[int, Dict[torch.dtype, List[Tuple[str, torch.Tensor]]]] = {}
-        for name, tensor in self._named_parameters.items():
+        for name, tensor in self.model.named_parameters():
             layer_idx = self._match_layer_idx(name)
             if layer_idx is None or layer_idx >= self.num_layers:
                 continue
-            # Prepared-kernel caches retain their weight tensors. A streamed
-            # parameter must opt out or every prefetched layer remains alive
-            # after its post-hook releases it.
-            setattr(tensor, "_sglang_layerwise_offloaded", True)
+            if layer_idx not in self._permanent_set:
+                # Prepared-kernel caches and FP8 weight promotion retain or
+                # replace weight tensors. Host-backed layers must opt out so
+                # released layers are freed and stay attached to the manager;
+                # permanent resident layers never leave the device.
+                setattr(tensor, "_sglang_layerwise_offloaded", True)
+                self._named_parameters[name] = tensor
             self._has_dtensor_weights = self._has_dtensor_weights or isinstance(
                 tensor, DTensor
             )
@@ -1736,7 +1739,7 @@ class LayerwiseOffloadManager:
 
     @torch.compiler.disable
     def _initialize_mps_cpu_weights(self) -> None:
-        for name, tensor in self._named_parameters.items():
+        for name, tensor in self.model.named_parameters():
             layer_idx = self._match_layer_idx(name)
             if layer_idx is None or layer_idx >= self.num_layers:
                 continue
@@ -1749,6 +1752,7 @@ class LayerwiseOffloadManager:
                 self._permanent_parameter_names.add(name)
                 self._gpu_layers.add(layer_idx)
                 continue
+            self._named_parameters[name] = tensor
             local_tensor = self._to_local_tensor(tensor).detach()
             cpu_tensor = (
                 local_tensor
@@ -3530,7 +3534,7 @@ class LayerwiseOffloadableModuleMixin:
         total_layers = sum(manager.num_layers for manager in managers)
         resident_layers = sum(manager.resident_layers for manager in managers)
         if envs.SGLANG_DIFFUSION_DEBUG_HOST_MEMORY:
-            from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_breakdown import (
+            from sglang.multimodal_gen.runtime.managers.memory_managers.budget.breakdown import (
                 log_anon_vmas,
             )
 
