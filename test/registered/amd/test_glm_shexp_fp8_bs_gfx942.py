@@ -1,3 +1,4 @@
+import itertools
 import os
 import unittest
 from unittest import mock
@@ -11,7 +12,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd")
 
-MS = (1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 48, 63, 64)
+MS = (1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 48, 49, 63, 64)
 OFF = {"SGLANG_ROCM_SMALLM_FP8_BS": "0"}
 GU, DN = (512, 4096), (4096, 256)
 
@@ -35,12 +36,12 @@ def _w(n, k):
     return shuffle_weight(wq, (16, 16)), ws
 
 
-def _act(m, kind, transposed):
+def _act(m, kind, transposed, k=DN[1]):
     from aiter import dtypes
     from aiter.ops.triton.fusions.fused_clamp_act_mul import fused_clamp_act_mul
 
     q, xs = fused_clamp_act_mul(
-        _x(m, 2 * DN[1], kind) * 4,
+        _x(m, 2 * k, kind) * 4,
         swiglu_limit=10.0,
         activation="silu",
         dtype_quant=dtypes.fp8,
@@ -69,30 +70,32 @@ class TestGlmShexpFp8BsGfx942(CustomTestCase):
         torch.manual_seed(0)
 
     def test_gate_up_bit_identical(self):
-        wq, ws = _w(*GU)
-        for m in MS:
-            for kind in ("randn", "range"):
-                x = _x(m, GU[1], kind)
+        for n, k in G.SHAPES:
+            wq, ws = _w(n, k)
+            for m, kind in itertools.product(MS, ("randn", "range")):
+                tag = f"{n=} {m=} {kind}"
+                x = _x(m, k, kind)
                 out = G.try_glm_shexp_fp8_bs_linear(x, wq, ws)
-                self.assertIsNotNone(out, m)
+                self.assertIsNotNone(out, tag)
                 with mock.patch.dict(os.environ, OFF):
                     ref = _linear(x, wq, ws)
-                self.assertTrue(torch.equal(out, ref), f"{m=} {kind}")
-                self.assertTrue(torch.equal(_linear(x, wq, ws), ref), f"{m=} {kind}")
+                self.assertTrue(torch.equal(out, ref), tag)
+                self.assertTrue(torch.equal(_linear(x, wq, ws), ref), tag)
 
     def test_down_bit_identical(self):
-        wq, ws = _w(*DN)
-        for m in MS:
-            for kind in ("randn", "range"):
-                for transposed in (False, True):
-                    q, xs = _act(m, kind, transposed)
-                    out = G.try_glm_shexp_fp8_bs_linear_q(q, xs, wq, ws)
-                    self.assertIsNotNone(out, m)
-                    with mock.patch.dict(os.environ, OFF):
-                        ref = _linear(q, wq, ws, xs)
-                    tag = f"{m=} {kind} {transposed=}"
-                    self.assertTrue(torch.equal(out, ref), tag)
-                    self.assertTrue(torch.equal(_linear(q, wq, ws, xs), ref), tag)
+        for n, k in G.SHAPES_Q:
+            wq, ws = _w(n, k)
+            for m, kind, transposed in itertools.product(
+                MS, ("randn", "range"), (False, True)
+            ):
+                tag = f"{k=} {m=} {kind} {transposed=}"
+                q, xs = _act(m, kind, transposed, k)
+                out = G.try_glm_shexp_fp8_bs_linear_q(q, xs, wq, ws)
+                self.assertIsNotNone(out, tag)
+                with mock.patch.dict(os.environ, OFF):
+                    ref = _linear(q, wq, ws, xs)
+                self.assertTrue(torch.equal(out, ref), tag)
+                self.assertTrue(torch.equal(_linear(q, wq, ws, xs), ref), tag)
 
     def test_fallback(self):
         wq, ws = _w(*GU)

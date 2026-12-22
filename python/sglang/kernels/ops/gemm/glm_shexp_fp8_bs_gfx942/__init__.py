@@ -1,4 +1,4 @@
-"""gfx942 FP8 block-scale GEMMs for the GLM-5.3-Flash shared expert at TP8 (gate_up N 512 K 4096, down N 4096 K 256), M 1-64; None outside the table."""
+"""gfx942 FP8 block-scale GEMMs for the GLM-5.3-Flash shared expert at TP8 (gate_up 512 x 4096, down 4096 x 256) and TP4 (1024 x 4096, 4096 x 512), M 1-64; None outside the table."""
 
 import ctypes
 import logging
@@ -12,15 +12,32 @@ from sglang.srt.environ import envs
 
 _DIR = os.path.dirname(__file__)
 SHAPES = {
-    (512, 4096): ((range(1, 2), "glm_shexp_gu_qp1"), (range(2, 65), "glm_shexp_gu_p8"))
+    (512, 4096): (
+        (range(1, 2), "glm_shexp_gu_qp1"),
+        (range(2, 65), "glm_shexp_gu_n512"),
+    ),
+    (1024, 4096): (
+        (range(1, 2), "glm_shexp_gu_n1024_m1"),
+        (range(2, 65), "glm_shexp_gu_n1024"),
+    ),
 }
-SHAPES_Q = {(4096, 256): ((range(1, 65), "glm_shexp_dn_q"),)}
+SHAPES_Q = {
+    (4096, 256): ((range(1, 65), "glm_shexp_dn_k256"),),
+    (4096, 512): (
+        (range(1, 49), "glm_shexp_dn_k512"),
+        (range(49, 65), "glm_shexp_dn_k512_m64"),
+    ),
+}
+_THREADS = {
+    "glm_shexp_gu_qp1": {1: 512, 2: 512, 4: 512, 8: 512, 16: 512},
+    "glm_shexp_gu_n512": {1: 576, 2: 576, 4: 576, 8: 640, 16: 768},
+    "glm_shexp_gu_n1024_m1": {1: 512, 2: 512, 4: 512, 8: 512, 16: 512},
+    "glm_shexp_gu_n1024": {1: 576, 2: 576, 4: 576, 8: 640, 16: 768},
+    "glm_shexp_dn_k256": {1: 192, 2: 192, 4: 192, 8: 256, 16: 384},
+    "glm_shexp_dn_k512": {1: 320, 2: 320, 4: 320, 8: 384, 16: 512},
+    "glm_shexp_dn_k512_m64": {16: 256},
+}
 MAX_M = 64
-_GEO = {
-    "glm_shexp_gu_p8": (16, 512, (1, 2, 4, 8, 16)),
-    "glm_shexp_gu_qp1": (16, 512, (1, 2, 4, 8, 16)),
-    "glm_shexp_dn_q": (16, 128, (16,)),
-}
 _KP = re.compile(rb"_Z2kpILi16ELi(\d+)ELi(\d+)ELi(\d+)ELi(\d+)E[0-9A-Za-z_]*")
 _fns = {}
 logger = logging.getLogger(__name__)
@@ -56,7 +73,7 @@ def _load(co, dev):
                 "hipModuleGetFunction",
             )
             fns[rq] = f
-    if tuple(sorted(fns)) != _GEO[co][2]:
+    if sorted(fns) != list(_THREADS[co]):
         raise RuntimeError(f"{co}: kernels {sorted(fns)}")
     return lib.hipModuleLaunchKernel, fns
 
@@ -104,9 +121,9 @@ def _pick(table, N, K, M):
 
 def _launch(co, ent, M, N, dev, x, xs, xs_row, xs_col, WQ, w_scale):
     go, fns = ent
-    bn, block, _ = _GEO[co]
-    rq = 1 if M <= 1 else 2 if M <= 2 else 4 if M <= 4 else 8 if M <= 8 else 16
-    fn = fns[rq] if rq in fns else fns[16]
+    threads = _THREADS[co]
+    rq = next((r for r in threads if M <= r), 16)
+    fn, block = fns[rq], threads[rq]
     out = torch.empty(M, N, dtype=torch.bfloat16, device=dev)
     args = _Args(
         x.data_ptr(),
@@ -127,7 +144,7 @@ def _launch(co, ent, M, N, dev, x, xs, xs_row, xs_col, WQ, w_scale):
         ctypes.cast(ctypes.pointer(size), ctypes.c_void_p),
         3,
     )
-    grid = 8 * ((N // bn * ((M + 15) // 16) + 7) // 8)
+    grid = 8 * ((N // 16 * ((M + 15) // 16) + 7) // 8)
     u = ctypes.c_uint
     stream = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
     with torch.cuda.device(dev):

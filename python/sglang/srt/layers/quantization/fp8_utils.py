@@ -2324,7 +2324,7 @@ def aiter_w8a8_block_fp8_linear(
     else:
         use_triton = True
 
-    # GLM-5.3-Flash shared expert on gfx942 (TP8 shard shapes, M <= 64): one launch per GEMM
+    # GLM-5.3-Flash shared expert on gfx942 (TP8 and TP4 shard shapes, M <= 64): one launch per GEMM
     if _use_aiter_gfx942 and not use_triton and use_bp_gemm and bias is None:
         from sglang.kernels.ops.gemm import glm_shexp_fp8_bs_gfx942 as glm_shexp
 
