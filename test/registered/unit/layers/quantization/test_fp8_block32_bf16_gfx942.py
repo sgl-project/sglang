@@ -2,6 +2,7 @@
 
 import contextlib
 import unittest
+from typing import Optional
 from unittest import mock
 
 import torch
@@ -22,7 +23,7 @@ from sglang.test.layer_ut_utils import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=25, stage="base-b", runner_config="2-gpu-large")
+register_amd_ci(est_time=20, suite="base-b-test-1-gpu-small-amd")
 
 FP8_MAX = 448.0
 
@@ -154,7 +155,17 @@ class TestGfx942Block32Bf16Linear(CustomTestCase):
 class TestGfx942Group32Fp8PpAgreement(CustomTestCase):
     """The gfx942 group32 FP8 rejection is set from the config alone, but only
     on PP stages that instantiate an eligible layer. The verdict is agreed
-    across PP ranks once at startup, so updates never run the collective."""
+    across PP ranks once at startup, so updates never run the collective.
+
+    The PP group is mocked, so the platform gate is too: these run on any GPU.
+    The real 2-rank collective is in test_fp8_block32_gfx942_pp_agreement.py."""
+
+    def setUp(self):
+        patcher = mock.patch.object(
+            weight_updater, "is_gfx942_supported", return_value=True
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     @staticmethod
     def _fake_pp_group(world_size: int, gathered):
@@ -170,7 +181,7 @@ class TestGfx942Group32Fp8PpAgreement(CustomTestCase):
         return mock.patch.object(weight_updater, "get_parallel", return_value=parallel)
 
     @staticmethod
-    def _marked_layer(reason: str) -> torch.nn.Module:
+    def _marked_layer(reason: Optional[str]) -> torch.nn.Module:
         layer = torch.nn.Linear(4, 4)
         layer._gfx942_group32_fp8_requires_pp_broadcast = True
         layer._derived_weight_cache_error = reason
@@ -183,6 +194,26 @@ class TestGfx942Group32Fp8PpAgreement(CustomTestCase):
             updater.agree_gfx942_group32_fp8_rejection()
         self.assertIsNone(updater._gfx942_pp_reason)
         group.all_gather_object.assert_not_called()
+
+    def test_other_platforms_skip_the_collective(self):
+        group = self._fake_pp_group(2, [None, "gfx942: sibling stage rejects"])
+        updater = _weight_updater(self._marked_layer("gfx942: this stage rejects"))
+        with (
+            self._patch_pp_group(group),
+            mock.patch.object(
+                weight_updater, "is_gfx942_supported", return_value=False
+            ),
+        ):
+            updater.agree_gfx942_group32_fp8_rejection()
+        self.assertIsNone(updater._gfx942_pp_reason)
+        group.all_gather_object.assert_not_called()
+
+    def test_local_reason_skips_marked_layers_without_a_reason(self):
+        reason = "gfx942: second layer rejects"
+        model = torch.nn.Sequential(
+            self._marked_layer(None), self._marked_layer(reason)
+        )
+        self.assertEqual(weight_updater._gfx942_group32_fp8_local_reason(model), reason)
 
     def test_sibling_pp_rank_rejection_overrides_local_accept(self):
         # This rank's shard holds no eligible layer, but a sibling PP stage's
@@ -230,128 +261,6 @@ class TestGfx942Group32Fp8PpAgreement(CustomTestCase):
         ):
             rejection = updater.load_rejection("begin_weight_update")
         self.assertEqual(rejection, "gfx942: sibling stage rejects")
-
-
-@unittest.skipUnless(
-    is_gfx942_supported() and torch.cuda.device_count() >= 2,
-    "needs gfx942 and >= 2 GPUs for a real pp_size=2 collective",
-)
-class TestGfx942Group32Fp8PpAgreementMultiRank(CustomTestCase):
-    """Real 2-rank pipeline-parallel test for the gfx942 group32-FP8
-    online-weight-update rejection.
-
-    The rejection is set from the config alone, but only on the PP rank(s)
-    that actually instantiate an eligible group32-FP8 layer: a PP stage whose
-    linears are all ``ignored_layers`` never sees it locally. Without a
-    startup agreement, that stage would accept an online weight update while
-    a sibling stage rejected, leaving the deployment half on new weights and
-    half on stale, silently.
-
-    This spawns two real CUDA ranks (``torch.multiprocessing.spawn``) forming
-    an actual ``pp_size=2`` group on gfx942, builds a real group32-FP8 FNUZ
-    linear on rank 0 through the production Fp8 weight-loading path (which sets
-    ``_gfx942_group32_fp8_requires_pp_broadcast``) and only a plain ``Linear``
-    on rank 1, then runs the REAL startup ``all_gather_object`` through
-    ``WeightUpdater.agree_gfx942_group32_fp8_rejection`` on both ranks.
-    It asserts both ranks reject -- including rank 1, which holds no eligible
-    layer. That both reproduces the original split-brain bug (rank 1 would
-    otherwise return ``None`` and accept) and proves the collective runs in
-    lockstep without deadlocking (a missed rank would hang the spawn join).
-
-    Follows ``test/registered/eplb/test_lplb_distributed.py``; no mocked PP
-    group, so it is valid evidence on real gfx942 hardware.
-    """
-
-    def test_rejection_is_agreed_across_real_pp_ranks(self):
-        torch.multiprocessing.spawn(_pp_agreement_worker, args=(2,), nprocs=2)
-
-
-def _pp_agreement_worker(local_rank: int, world_size: int):
-    """Per-rank entry point under ``torch.multiprocessing.spawn``.
-
-    Builds the asymmetric PP stages, runs the real cross-rank collective, and
-    asserts both ranks reject. Raising here propagates out of ``spawn`` and
-    fails the parent test.
-    """
-    from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
-        update_environment_variables,
-    )
-    from sglang.srt.distributed.parallel_state import (
-        destroy_distributed_environment,
-        destroy_model_parallel,
-        init_distributed_environment,
-        initialize_model_parallel,
-    )
-    from sglang.srt.runtime_context import get_parallel
-    from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
-    from sglang.test.test_utils import publish_build_topology
-
-    device = torch.device(f"cuda:{local_rank}")
-    torch.cuda.set_device(device)
-    torch.set_default_device(device)
-
-    set_global_server_args_for_scheduler(
-        ServerArgs(model_path="dummy", tp_size=1, pp_size=world_size)
-    )
-    update_environment_variables(
-        {
-            "RANK": str(local_rank),
-            "LOCAL_RANK": str(local_rank),
-            "WORLD_SIZE": str(world_size),
-            "MASTER_ADDR": "localhost",
-            "MASTER_PORT": "12362",  # distinct from other distributed tests
-        }
-    )
-    init_distributed_environment(
-        world_size=world_size, rank=local_rank, local_rank=local_rank
-    )
-    publish_build_topology(
-        tp_size=1, ep_size=1, pp_size=world_size, world_rank=local_rank
-    )
-    initialize_model_parallel()
-
-    try:
-        pp_group = get_parallel().pp_group
-        assert pp_group.world_size == world_size, (
-            f"rank {local_rank}: expected pp_group world_size {world_size}, "
-            f"got {pp_group.world_size}"
-        )
-
-        # Asymmetric PP stages. Rank 0 instantiates a real group32-FP8 FNUZ
-        # linear, so the production path sets the rejection + broadcast flag.
-        # Rank 1's stage holds only a plain Linear (its eligible linears would
-        # all be ignored_layers) and sees no restriction locally.
-        if local_rank == 0:
-            layer, _ = _build_layer(64, 128)
-            assert getattr(layer, "_gfx942_group32_fp8_requires_pp_broadcast", False), (
-                "rank 0: production path did not set the PP-broadcast flag"
-            )
-            model = torch.nn.Sequential(layer)
-            assert weight_updater._gfx942_group32_fp8_local_reason(model) is not None, (
-                "rank 0: eligible layer has no local reason"
-            )
-        else:
-            model = torch.nn.Sequential(torch.nn.Linear(4, 4).to(device))
-            assert weight_updater._gfx942_group32_fp8_local_reason(model) is None, (
-                "rank 1: plain-Linear stage should see no local reason"
-            )
-
-        # The REAL collective runs once at startup, on every rank, in lockstep
-        # (a missed rank hangs here and the spawn join times out -> deadlock
-        # check). The update path then reads the agreed verdict, no collective.
-        updater = _weight_updater(model)
-        updater.agree_gfx942_group32_fp8_rejection()
-        reason = updater._derived_cache_rejection()
-        assert reason is not None and "gfx942" in reason, (
-            f"rank {local_rank}: expected a shared gfx942 rejection, got "
-            f"{reason!r}. The non-eligible rank (1) failing here is exactly the "
-            "split-brain bug this change fixes."
-        )
-    finally:
-        # Use parallel_state's destroy helpers so later tests do not inherit
-        # stale _WORLD / model-parallel globals.
-        destroy_model_parallel()
-        destroy_distributed_environment()
 
 
 def _weight_updater(model: torch.nn.Module) -> WeightUpdater:

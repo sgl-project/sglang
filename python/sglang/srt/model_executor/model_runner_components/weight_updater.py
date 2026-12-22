@@ -65,7 +65,9 @@ def _gfx942_group32_fp8_local_reason(model: torch.nn.Module) -> Optional[str]:
     """
     for module in model.modules():
         if getattr(module, "_gfx942_group32_fp8_requires_pp_broadcast", False):
-            return getattr(module, "_derived_weight_cache_error", None)
+            reason = getattr(module, "_derived_weight_cache_error", None)
+            if reason is not None:
+                return reason
     return None
 
 
