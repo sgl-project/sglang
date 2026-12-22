@@ -25,6 +25,7 @@ from typing import Callable, Optional, Union
 import torch
 
 from sglang.kernels.ops.sampling import renorm as _platform
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
@@ -45,6 +46,7 @@ def _flashinfer_has_deterministic(name: str) -> bool:
 
 
 _FI_TOP_P_DETERMINISTIC = _flashinfer_has_deterministic("top_p_renorm_probs")
+_TOP_P_RENORM_RADIX = envs.SGLANG_OPT_TOP_P_RENORM_RADIX.get()
 _FI_TOP_K_DETERMINISTIC = _flashinfer_has_deterministic("top_k_renorm_probs")
 
 
@@ -98,6 +100,11 @@ def _top_p_renorm_prob(
         return _flashinfer_sampling.top_p_renorm_probs(
             probs, top_p, is_deterministic=True
         )
+    if _TOP_P_RENORM_RADIX and not deterministic and isinstance(top_p, torch.Tensor):
+        from sglang.kernels.ops.sampling import top_p_renorm_jit
+
+        if top_p_renorm_jit.can_top_p_renorm(probs, top_p):
+            return top_p_renorm_jit.top_p_renorm_probs(probs, top_p)
     # The platform's fast kernel: flashinfer's default on CUDA, Triton on HIP,
     # sgl_kernel's single-CTA kernel on MUSA / XPU (fixed-order block
     # reductions, deterministic already).
