@@ -65,7 +65,7 @@ from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
-    filter_moe_weight_param_global_expert,
+    get_local_expert_weights,
 )
 from sglang.srt.layers.mova import RoutedValueExperts, mova_router_topk
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -908,6 +908,7 @@ class XllmSparseMoeBlock(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.tp_size = get_parallel().tp_size
         self.layer_id = layer_id
         if self.tp_size > config.num_experts:
@@ -977,14 +978,7 @@ class XllmSparseMoeBlock(nn.Module):
             self.top_k = config.num_experts_per_tok
 
     def get_moe_weights(self):
-        return [
-            x.data
-            for name, x in self.experts.named_parameters()
-            if name not in ["correction_bias"]
-            and filter_moe_weight_param_global_expert(
-                name, x, self.experts.num_local_experts
-            )
-        ]
+        return get_local_expert_weights(self)
 
     def _forward_shared_experts(self, hidden_states: torch.Tensor):
         if self.shared_experts is not None:
@@ -1043,9 +1037,9 @@ class XllmSparseMoeBlock(nn.Module):
         hidden_states = hidden_states.view(-1, hidden_dim)
 
         if (
-            get_moe_a2a_backend().is_deepep()
-            or get_moe_a2a_backend().is_ascend_ops()
-            or get_moe_a2a_backend().is_mori()
+            self.moe_a2a_backend.is_deepep()
+            or self.moe_a2a_backend.is_ascend_ops()
+            or self.moe_a2a_backend.is_mori()
         ):
             return self._forward_deepep(hidden_states, forward_batch)
 

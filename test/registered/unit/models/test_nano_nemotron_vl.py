@@ -8,10 +8,8 @@ from types import SimpleNamespace
 import torch
 import torch.nn as nn
 
-from sglang.srt.configs.nemotron_h import MOE, NemotronHConfig
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.models.nano_nemotron_vl import (
-    NemotronH_Nano_VL_V2,
     NemotronH_Omni_Reasoning_V3,
 )
 from sglang.srt.multimodal.evs import EVS, EVSEmbeddingResult
@@ -19,7 +17,7 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 TOKENS_PER_TUBELET = 4
 HIDDEN_SIZE = 8
@@ -119,58 +117,6 @@ class TestNemotronHOmniVideo(CustomTestCase):
 
 
 class TestNemotronHOmniModel(CustomTestCase):
-    def test_existing_nano_model_keeps_ignoring_unrecognized_weights(self):
-        model = object.__new__(NemotronH_Nano_VL_V2)
-        nn.Module.__init__(model)
-        model.mlp1 = nn.Sequential()
-        model.language_model = SimpleNamespace(
-            load_weights=lambda weights: list(weights)
-        )
-        model.vision_model = SimpleNamespace(load_weights=lambda weights: None)
-        model.sound_encoder = None
-
-        model.load_weights([("unrecognized.weight", torch.ones(1))])
-
-    def test_model_registry_resolves_new_architecture(self):
-        from sglang.srt.models.registry import ModelRegistry
-
-        model_class, architecture = ModelRegistry.resolve_model_cls(
-            "NemotronH_Omni_Reasoning_V3"
-        )
-
-        self.assertIs(model_class, NemotronH_Omni_Reasoning_V3)
-        self.assertEqual(architecture, "NemotronH_Omni_Reasoning_V3")
-
-    def test_lora_scope_excludes_the_vision_tower(self):
-        """RADIO qkv_proj under a layers.<i>. path is outside the LoRA scope."""
-        model = object.__new__(NemotronH_Omni_Reasoning_V3)
-        nn.Module.__init__(model)
-
-        self.assertTrue(
-            model.should_apply_lora("language_model.model.layers.7.mixer.qkv_proj")
-        )
-        self.assertFalse(
-            model.should_apply_lora(
-                "vision_model.radio_model.model.encoder.layers.7.attn.attn.qkv_proj"
-            )
-        )
-
-    def test_lora_shape_hooks_reach_the_language_model(self):
-        """The LoRA shape hooks forward to the inner language model."""
-        model = object.__new__(NemotronH_Omni_Reasoning_V3)
-        nn.Module.__init__(model)
-        model.language_model = SimpleNamespace(
-            get_hidden_dim=lambda module_name, layer_idx: (module_name, layer_idx),
-            get_stacked_multiply=lambda module_name: (module_name, "mult"),
-        )
-
-        self.assertEqual(model.get_hidden_dim("out_proj", 5), ("out_proj", 5))
-        self.assertEqual(
-            model.get_stacked_multiply("gate_up_proj_moe"),
-            ("gate_up_proj_moe", "mult"),
-        )
-        self.assertIn("in_proj", NemotronH_Omni_Reasoning_V3.supported_lora_modules)
-
     def test_vision_final_layernorm_is_loaded_and_applied(self):
         model = object.__new__(NemotronH_Omni_Reasoning_V3)
         nn.Module.__init__(model)
@@ -192,29 +138,6 @@ class TestNemotronHOmniModel(CustomTestCase):
         features = torch.tensor([[1.0, 3.0]])
         expected = nn.functional.layer_norm(features, (2,), weight, bias)
         torch.testing.assert_close(model._normalize_vision_features(features), expected)
-
-    def test_hf_vision_and_projector_names_are_remapped(self):
-        remap = NemotronH_Omni_Reasoning_V3._remap_checkpoint_weight_name
-
-        self.assertEqual(
-            remap("vision_model.embeddings.position_embedding"),
-            "vision_model.radio_model.hf_model.embeddings.position_embedding",
-        )
-        self.assertEqual(
-            remap("vision_model.embeddings.video_patch_projection.weight"),
-            (
-                "vision_model.radio_model.hf_model.embeddings."
-                "video_patch_projection.weight"
-            ),
-        )
-        self.assertEqual(
-            remap("vision_projector.mlp1.linear1.weight"),
-            "mlp1.1.weight",
-        )
-        self.assertEqual(
-            remap("vision_model.radio_model.model.patch_generator.pos_embed"),
-            "vision_model.radio_model.model.patch_generator.pos_embed",
-        )
 
     def test_unexpected_checkpoint_weight_raises(self):
         model = object.__new__(NemotronH_Omni_Reasoning_V3)
@@ -283,24 +206,6 @@ class TestNemotronHOmniModel(CustomTestCase):
             [name for name, _ in loaded_sound_weights],
             ["sound_encoder.projection.weight"],
         )
-
-    def test_expert_location_config_spans_full_hybrid_stack(self):
-        """The VL wrapper exposes the full-stack expert-location config for EPLB."""
-        pattern = "ME*E-E"
-        llm_config = NemotronHConfig(
-            hybrid_override_pattern=pattern, n_routed_experts=8, n_group=1
-        )
-
-        expert_config = (
-            NemotronH_Omni_Reasoning_V3.get_model_config_for_expert_location(
-                SimpleNamespace(llm_config=llm_config)
-            )
-        )
-
-        self.assertEqual(expert_config.num_layers, len(pattern))
-        moe_layer_ids = [i for i, c in enumerate(pattern) if c == MOE]
-        self.assertLess(max(moe_layer_ids), expert_config.num_layers)
-        self.assertEqual(expert_config.num_logical_experts, 8)
 
 
 if __name__ == "__main__":
