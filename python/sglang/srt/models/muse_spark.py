@@ -662,12 +662,11 @@ class MuseSpark1xAttention(nn.Module):
         )
         if attn_out is not None:
             return self.output_projection(attn_out)
-        # Only the Hopper / Blackwell BF16 prefill tail sets rows; every other
-        # call keeps the three-argument form plugin hooks take.
-        if rows is None:
-            output = self.gated_attention(positions, qkv, forward_batch)
-        else:
-            output = self.gated_attention(positions, qkv, forward_batch, rows)
+        # Always keep the three-argument call plugin hooks take; slice rows
+        # after o_norm_gate (row-wise independent) instead of passing a 4th arg.
+        output = self.gated_attention(positions, qkv, forward_batch)
+        if rows is not None:
+            output = output[rows]
         return self.output_projection(output)
 
     def gated_attention(
