@@ -6,6 +6,7 @@ import os
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, List, Literal, Optional, Tuple
 
+import numpy as np
 import torch
 from huggingface_hub import snapshot_download
 
@@ -20,7 +21,7 @@ from sglang.kernels.ops.speculative.cache_locs import (
 from sglang.kernels.ops.speculative.eagle import (
     fill_accept_out_cache_loc_func,
 )
-from sglang.kernels.plugin_kernels.nvidia.spec import (
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     RecurrentCommitIO,
     SupportsRecurrentCommit,
 )
@@ -229,6 +230,30 @@ def renorm_draft_probs(
     if not use_rejection_sampling or not next_token_logits.size(0):
         return sampling_softmax(next_token_logits)
     return sampling_softmax(next_token_logits, temperatures=sampling_info.temperatures)
+
+
+# Draft top-1 logits of at least this many entries take the sampler's split-row argmax;
+# below it torch.argmax's GPU time is within the JIT call's extra host time.
+_DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS = 1 << 23
+
+
+def draft_top1_proposal(
+    next_token_logits: torch.Tensor, *, in_cuda_graph: bool = False
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """EAGLE topk-1 draft proposal: ``(topk_p, topk_index)``, both ``[rows, 1]``, each
+    row's argmax with probability 1. Shared by the eager draft extend and its CUDA
+    graph. In a graph the split-row argmax applies at every size: the size bound only
+    weighs the JIT call's extra host time, which a replay does not pay."""
+    if _is_cuda and (
+        in_cuda_graph
+        or next_token_logits.numel() >= _DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS
+    ):
+        # Same token as torch.argmax for finite logits (ties: lowest index);
+        # a row with NaN differs (torch.argmax returns the NaN).
+        topk_index = sampling_argmax(next_token_logits).unsqueeze(-1)
+    else:
+        topk_index = torch.argmax(next_token_logits, dim=-1, keepdim=True)
+    return torch.ones_like(topk_index, dtype=torch.float32), topk_index
 
 
 def use_fused_draft_sample(vocab_size: int) -> bool:
@@ -634,6 +659,44 @@ def sample_simulated_acc_len(
     return int(simulate_acc_len)
 
 
+class SimulatedAccLenDraw:
+    """The draws of sample_simulated_acc_len with fewer host allocations."""
+
+    def __init__(self, simulate_acc_len: float, method: str, max_len: int):
+        self._fallback = method != "match-expected"
+        self._method = method
+        self._acc_len = simulate_acc_len
+        self._max_len = max_len
+        acc_len = max(1.0, min(max_len, simulate_acc_len))
+        self._lower = int(acc_len // 1)
+        self._upper = self._lower + 1 if self._lower < max_len else self._lower
+        weight_upper = acc_len - self._lower
+        self._p0 = np.float32(1.0 - weight_upper)
+        self._p1 = np.float32(weight_upper)
+        self._q = torch.empty(2, dtype=torch.float32)
+        self._q_np = self._q.numpy()
+
+    def acc_len(self, generator: Optional[torch.Generator]) -> int:
+        if self._fallback or self._lower == self._upper:
+            return sample_simulated_acc_len(
+                self._acc_len, self._method, self._max_len, generator=generator
+            )
+        self._q.exponential_(1, generator=generator)
+        if self._p1 == 0.0:
+            return self._lower
+        if self._p0 == 0.0:
+            return self._upper
+        q0 = self._q_np[0]
+        q1 = self._q_np[1]
+        if q0 == 0.0:
+            return self._lower
+        if q1 == 0.0:
+            return self._upper
+        if (self._p1 / q1) > (self._p0 / q0):
+            return self._upper
+        return self._lower
+
+
 def generate_simulated_accept_index(
     accept_index,
     predict,
@@ -760,7 +823,53 @@ def load_token_map(token_map_path: str) -> List[int]:
 
         token_map_path = os.path.join(cache_dir, file_name)
     hot_token_id = torch.load(token_map_path, weights_only=True)
-    return torch.tensor(hot_token_id, dtype=torch.int64)
+    return token_ids_from_map(hot_token_id, token_map_path)
+
+
+def token_ids_from_map(value: Any, source: str) -> torch.Tensor:
+    """Token ids of a loaded --speculative-token-map, checked before the int64 cast.
+
+    A cast alone would truncate fractional values (0.9 -> 0) into valid-looking ids.
+    Lists are checked element by element in their own Python types, so a float
+    such as 65535.999 cannot round to a whole number first and a bool cannot pass
+    as 0/1; tensors are checked in their stored dtype. Whole-number floats load.
+    """
+
+    def reject(detail: str):
+        raise ValueError(
+            f"--speculative-token-map {source}: token ids must be integers; {detail}"
+        )
+
+    if isinstance(value, torch.Tensor):
+        if value.dtype == torch.bool or value.is_complex():
+            reject(f"got a {value.dtype} tensor")
+        if value.is_floating_point() and not bool(
+            (torch.isfinite(value) & (value == value.trunc())).all()
+        ):
+            reject(f"the {value.dtype} tensor holds values that are not whole numbers")
+        if value.is_floating_point():
+            _warn_float_token_map(source, str(value.dtype))
+        return value.to(torch.int64)
+    if not isinstance(value, (list, tuple)):
+        reject(f"expected a list or tensor of ids, got {type(value).__name__}")
+    for item in value:
+        whole = (isinstance(item, int) and not isinstance(item, bool)) or (
+            isinstance(item, float) and item.is_integer()
+        )
+        if not whole:
+            reject(f"got {item!r}")
+    if any(isinstance(item, float) for item in value):
+        _warn_float_token_map(source, "float")
+    return torch.tensor([int(item) for item in value], dtype=torch.int64)
+
+
+def _warn_float_token_map(source: str, dtype: str) -> None:
+    logger.warning(
+        "--speculative-token-map %s stores token ids as %s; loading them as "
+        "integers. Check that the file holds token ids, not counts or scores.",
+        source,
+        dtype,
+    )
 
 
 @contextmanager
@@ -1114,8 +1223,13 @@ def commit_mamba_states_after_verify(
         mamba_pool.replayssm_spec_fold or mamba_pool.replayssm_cache_base is not None
     ):
         from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            HybridLinearAttnBackend,
             commit_ple_states_after_verify,
         )
+
+        linear_backend = model_runner.attn_backend
+        if isinstance(linear_backend, HybridLinearAttnBackend):
+            linear_backend = linear_backend.linear_attn_backend
 
         # Persistent destinations are state slots; a request-scoped ring is
         # indexed by the request units the forward resolved.
@@ -1193,10 +1307,6 @@ def commit_mamba_states_after_verify(
         and mamba_pool.replayssm_cache_base is not None
         and not mamba_pool.replayssm_is_kda
     ):
-        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
-            commit_gdn_replayssm_after_verify,
-        )
-
         spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
         assert state_slots.request_units is not None, (
             "the GDN ring is indexed per request"
@@ -1204,7 +1314,7 @@ def commit_mamba_states_after_verify(
         replay_indices = state_slots.request_units[:bs]
         # Advance the request cursors by the accepted count (incl. the bonus
         # token), fold capacity rows into `temporal`, and roll back conv.
-        commit_gdn_replayssm_after_verify(
+        linear_backend.replayssm_dispatcher.commit_after_verify(
             spec_state=spec_state,
             write_pos=mamba_pool.replayssm_spec_write_pos,
             cache_base=mamba_pool.replayssm_cache_base,
@@ -1241,10 +1351,6 @@ def commit_mamba_states_after_verify(
         and mamba_pool.replayssm_spec_fold
         and mamba_pool.replayssm_is_kda
     ):
-        from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
-            commit_kda_replayssm_after_verify,
-        )
-
         spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
         ring_indices = None
         if mamba_pool.replayssm_request_ring:
@@ -1253,7 +1359,7 @@ def commit_mamba_states_after_verify(
                 "request-scoped ring without rows"
             )
             ring_indices = state_slots.request_units[: replay_state_indices.shape[0]]
-        commit_kda_replayssm_after_verify(
+        linear_backend.commit_replayssm_after_verify(
             spec_state=spec_state,
             state_batch_indices=replay_state_indices,
             accept_lens=accept_lens,  # incl. bonus token
