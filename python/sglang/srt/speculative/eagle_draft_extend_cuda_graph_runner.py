@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -47,13 +48,23 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
     get_parallel,
+    get_schedule,
     get_spec,
 )
 from sglang.srt.speculative.draft_checkpoint import refresh_track_indices, track_indices
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.speculative.eagle_utils import get_draft_input_from_target_hidden_dim
-from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
+from sglang.srt.speculative.spec_utils import (
+    draft_top1_proposal,
+    resolve_num_tokens_per_req,
+)
+from sglang.srt.utils import is_cuda
 from sglang.srt.utils.device_timer import device_timer_ctx
+from sglang.srt.utils.foundry_adapter import get_foundry_adapter
+from sglang.srt.utils.log_utils import log_info_on_rank0
+
+logger = logging.getLogger(__name__)
+_is_cuda = is_cuda()
 
 if TYPE_CHECKING:
     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
@@ -92,6 +103,16 @@ class EagleDraftExtendInputBuffers(ForwardInputBuffers):
     dsa_seed_topk_capture: Optional[torch.Tensor] = None
     # int64 [max_bs, 1]: the in-graph greedy top-1 of a vocab_shard_draft runner.
     vocab_shard_topk_index: Optional[torch.Tensor] = None
+
+
+@dataclass
+class DraftExtendLogitsOutput(LogitsProcessorOutput):
+    """A draft-extend graph's output. With ``captures_top1``, also the rows the eager
+    path computes after the forward: the top-1 proposal and the DSA seed rows."""
+
+    topk_p: Optional[torch.Tensor] = None
+    topk_index: Optional[torch.Tensor] = None
+    dsa_seed_topk: Optional[torch.Tensor] = None
 
 
 class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
@@ -321,6 +342,16 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         # Resolve the always-present graph dispatch before capture. Specialized
         # batch sizes are used only to select compatible graph variants.
         self.draft_runtime = self.eagle_worker.draft_runtime
+        if self.captures_top1():
+            log_info_on_rank0(
+                logger,
+                "Draft-extend graphs compute the top-1 draft proposal"
+                + (
+                    " and the DSA seed rows"
+                    if self.buffers.dsa_seed_topk_capture is not None
+                    else ""
+                ),
+            )
         self.specialized_batches = self.draft_runtime.bind_extend_graphs(self)
         self.attention_graph_variants = self.draft_runtime.graph_variants(
             model_runner.model,
@@ -431,6 +462,75 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             )
 
         return is_bs_supported
+
+    def captures_top1(self) -> bool:
+        """Whether replay may return the graph-owned proposal and DSA seed rows.
+
+        A sharded head still computes its top-1 in the graph when the worker
+        must copy the result out of the runner's buffer after replay.
+        """
+        from sglang.srt.speculative.eagle_megakernel import STOCK_EAGLE_DRAFT_RUNTIME
+
+        return (
+            self.draft_runtime is STOCK_EAGLE_DRAFT_RUNTIME
+            and self.eagle_worker.topk == 1
+            and not get_spec().speculative_use_rejection_sampling
+            and _is_cuda
+            # The last PP stage sends a round's draft rows after later microbatches
+            # replay this graph, so they must not live in its output.
+            and self.pp_size == 1
+            # The rows live in the shared graph pool, where a replay of an earlier
+            # captured graph can overwrite them. The overlap scheduler copies them
+            # right after the forward; without it a batch keeps them across a
+            # prefill and merges them afterwards.
+            and not get_schedule().disable_overlap_schedule
+            # Graph persistence captures without warm-up forwards, so the split-row
+            # argmax would allocate its workspace inside the capture, and it restores
+            # the output as a plain LogitsProcessorOutput.
+            and not get_foundry_adapter().enabled
+        )
+
+    def _capture_top1(
+        self,
+        out: LogitsProcessorOutput,
+        *,
+        bs: int,
+        num_tokens: int,
+        return_rows: bool,
+    ) -> LogitsProcessorOutput:
+        """Compute the proposal once, returning graph-owned rows only when safe."""
+        logits = out.next_token_logits
+        if self.vocab_shard_draft:
+            # The shard logits never leave the graph. Match torch.argmax's NaN
+            # rule for draft extend, and keep only this rank's request rows.
+            topk_index = distributed_argmax(
+                logits, out.next_token_logits_layout, distinct_batches=True
+            )
+            if not return_rows:
+                # The worker clones these indices after replay, before reuse.
+                self.buffers.vocab_shard_topk_index[:bs].copy_(topk_index)
+                return LogitsProcessorOutput(
+                    next_token_logits=None, hidden_states=out.hidden_states
+                )
+            topk_p = torch.ones_like(topk_index, dtype=torch.float32)
+            logits = None
+        else:
+            topk_p, topk_index = draft_top1_proposal(logits, in_cuda_graph=True)
+        seed_capture = self.buffers.dsa_seed_topk_capture
+        return DraftExtendLogitsOutput(
+            next_token_logits=logits,
+            hidden_states=out.hidden_states,
+            topk_p=topk_p,
+            topk_index=topk_index,
+            # The selected positions' indexer top-k: the next draft's seed.
+            dsa_seed_topk=(
+                None
+                if seed_capture is None
+                else seed_capture[:num_tokens].index_select(
+                    0, self.buffers.select_index[:bs]
+                )
+            ),
+        )
 
     def _run_capture_tail_hooks(self, out, forward_batch, num_tokens: int) -> None:
         """The model runner's capture tail hooks, after the draft-extend forward of a
@@ -549,6 +649,8 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 :num_tokens
             ]
 
+        captures_top1 = self.captures_top1()
+
         def run_stock():
             output_cache_loc_backup = forward_batch.out_cache_loc
             hidden_states_backup = forward_batch.spec_info.hidden_states
@@ -562,17 +664,9 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             forward_batch.out_cache_loc = output_cache_loc_backup
             forward_batch.spec_info.hidden_states = hidden_states_backup
             self._run_capture_tail_hooks(ret, forward_batch, num_tokens)
-            if self.vocab_shard_draft:
-                # torch.argmax NaN rule, as the eager draft extend.
-                buffers.vocab_shard_topk_index[:bs].copy_(
-                    distributed_argmax(
-                        ret.next_token_logits,
-                        ret.next_token_logits_layout,
-                        distinct_batches=True,
-                    )
-                )
-                ret = LogitsProcessorOutput(
-                    next_token_logits=None, hidden_states=ret.hidden_states
+            if captures_top1 or self.vocab_shard_draft:
+                return self._capture_top1(
+                    ret, bs=bs, num_tokens=num_tokens, return_rows=captures_top1
                 )
             return ret
 
@@ -810,7 +904,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 self._kv_writes_done_event(shared_read_ends)
             )
 
-        out = LogitsProcessorOutput(
+        ret = DraftExtendLogitsOutput(
             # None when the megakernel draft_extend or the vocab shards kept the logits
             next_token_logits=(
                 None
@@ -825,4 +919,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 else out.hidden_states[:raw_bs].clone()
             ),
         )
-        return out
+        if isinstance(out, DraftExtendLogitsOutput):
+            # Graph-owned rows (captures_top1), read or relayed before this graph's
+            # next replay.
+            ret.topk_p = out.topk_p[:raw_bs]
+            ret.topk_index = out.topk_index[:raw_bs]
+            if out.dsa_seed_topk is not None:
+                ret.dsa_seed_topk = out.dsa_seed_topk[:raw_bs]
+        return ret
