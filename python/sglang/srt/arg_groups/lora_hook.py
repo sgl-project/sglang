@@ -276,8 +276,11 @@ def _preload_may_have_routed_weights(path: str, cfg: Any) -> bool:
     from sglang.srt.model_loader.loader import DefaultModelLoader
 
     # Use the loader's shard selection. An adapter index can omit routed weights.
-    # LoRAAdapter.initialize_weights loads Mistral adapters in PEFT format.
-    load_format = "auto" if cfg.load_format == "mistral" else cfg.load_format
+    # Adapters load as auto: LoRAAdapter.initialize_weights maps mistral, and
+    # PreshardedModelLoader resets presharded before adapters load.
+    load_format = (
+        "auto" if cfg.load_format in ("mistral", "presharded") else cfg.load_format
+    )
     loader = DefaultModelLoader(
         LoadConfig(load_format=load_format, download_dir=cfg.download_dir)
     )
