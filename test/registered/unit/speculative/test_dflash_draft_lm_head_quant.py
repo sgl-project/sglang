@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import sys
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -184,20 +185,29 @@ def test_prepare_skips_ineligible_and_preserves_target_weight():
         assert _unsupported_derived_weight_cache_error(head) is None
 
 
-def test_prepare_rejects_online_weight_updates_via_derived_cache_error():
+def test_prepare_allows_online_weight_updates_and_refreshes_in_place():
     from sglang.srt.model_executor.model_runner_components.weight_updater import (
-        WeightUpdater,
         _unsupported_derived_weight_cache_error,
     )
 
     w = torch.randn(32, 64, dtype=torch.bfloat16)
     head = nn.Embedding.from_pretrained(w.clone(), freeze=True)
     target_model = nn.Sequential(head)
+    adapter = object()
 
-    with mock.patch.object(
-        torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True
+    with (
+        mock.patch.object(
+            torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True
+        ),
+        mock.patch.object(
+            quant, "derived_weights_region", return_value=contextlib.nullcontext()
+        ) as region_mock,
     ):
-        cache = quant.prepare_dflash_draft_lm_head(head, "fp8", num_org=24)
+        cache = quant.prepare_dflash_draft_lm_head(
+            head, "fp8", num_org=24, memory_saver_adapter=adapter
+        )
+    # The copy is allocated in the memory saver's weights region.
+    region_mock.assert_called_once_with(adapter)
 
     assert isinstance(cache, quant.DFlashDraftLmHeadCache)
     assert cache.mode == "fp8"
@@ -206,45 +216,68 @@ def test_prepare_rejects_online_weight_updates_via_derived_cache_error():
     assert cache.w_fp8 is not None and cache.w_fp8.shape == (32, 64)
     assert cache.w_scale_t is not None and cache.w_scale_t.shape == (1, 32)
     assert torch.equal(head.weight, w)
+    assert _unsupported_derived_weight_cache_error(target_model) is None
 
-    error = _unsupported_derived_weight_cache_error(target_model)
-    assert error is not None and "--speculative-dflash-lm-head-dtype" in error
+    # Online updates write the target head in place; nothing rejects them now.
+    new_w = torch.randn(32, 64, dtype=torch.bfloat16) * 3
+    head.weight.data.copy_(new_w)
 
-    updater = WeightUpdater(
-        tp_rank=0,
-        device="cpu",
-        gpu_id=0,
-        model_config=None,
-        custom_weight_loaders={},
-        get_model=lambda: target_model,
-        update_model_fields=lambda *args, **kwargs: None,
-        recapture_cuda_graph=lambda: None,
-        get_model_runner=lambda: None,
-    )
-    with mock.patch(
-        "sglang.srt.weight_cache.utils.get_model",
-        return_value=SimpleNamespace(weight_cache_mode="off"),
-    ):
-        ok, msg = updater.update_weights_from_tensor(
-            [("0.weight", torch.zeros_like(w))], load_format="direct"
+    # The refresh re-quantizes in place: captured graphs keep their pointers.
+    ptrs = (cache.w_fp8.data_ptr(), cache.w_scale_t.data_ptr())
+    quant.refresh_dflash_draft_lm_head(cache, head)
+    assert (cache.w_fp8.data_ptr(), cache.w_scale_t.data_ptr()) == ptrs
+    ref_fp8, ref_scale = quant._fp8_quant_rows_padded(new_w[:24])
+    assert torch.equal(cache.w_fp8.view(torch.uint8), ref_fp8.view(torch.uint8))
+    assert torch.equal(cache.w_scale_t, ref_scale.t())
+
+    with pytest.raises(ValueError, match="refresh needs"):
+        quant.refresh_dflash_draft_lm_head(
+            cache, nn.Embedding.from_pretrained(torch.randn(32, 48), freeze=True)
         )
-    assert not ok
-    assert msg == error
-    assert torch.equal(head.weight, w)
 
-    # Rank-uniformity: an added-vocab-only TP rank (local num_org == 0, global
-    # has_org_vocab=True) allocates no cache but still marks the head for rejection.
-    added_only = nn.Embedding.from_pretrained(w.clone(), freeze=True)
+
+def test_prepare_nvfp4_uses_the_shared_draft_lm_head_helpers():
+    from sglang.srt.speculative import draft_lm_head_nvfp4 as shared
+
+    w = torch.randn(40, 64, dtype=torch.bfloat16)
+    head = nn.Embedding.from_pretrained(w.clone(), freeze=True)
+
+    def fake_marlin(weight):
+        packed, block_scales, global_scale = shared.quantize_nvfp4(weight)
+        layer = nn.Module()
+        layer.weight = nn.Parameter(packed, requires_grad=False)
+        layer.weight_scale = nn.Parameter(block_scales, requires_grad=False)
+        layer.weight_global_scale = nn.Parameter(global_scale, requires_grad=False)
+        layer.workspace = torch.empty(1)
+        return layer
+
+    with (
+        mock.patch.object(
+            torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True
+        ),
+        mock.patch.object(quant, "marlin_nvfp4", side_effect=fake_marlin) as m,
+    ):
+        cache = quant.prepare_dflash_draft_lm_head(head, "nvfp4", num_org=33)
+        assert m.call_count == 1 and torch.equal(m.call_args.args[0], w[:33])
+        assert cache.mode == "nvfp4" and (cache.num_org, cache.hidden_size) == (33, 64)
+        assert cache.marlin_apply is shared.apply_fp4_marlin_linear
+
+        new_w = torch.randn(40, 64, dtype=torch.bfloat16) * 5
+        head.weight.data.copy_(new_w)
+        ptr = cache.marlin_weight.data_ptr()
+        quant.refresh_dflash_draft_lm_head(cache, head)
+    assert cache.marlin_weight.data_ptr() == ptr
+    packed, block_scales, global_scale = shared.quantize_nvfp4(new_w[:33])
+    assert torch.equal(cache.marlin_weight, packed)
+    assert torch.equal(
+        cache.marlin_weight_scale.view(torch.uint8), block_scales.view(torch.uint8)
+    )
+    assert torch.equal(cache.marlin_weight_global_scale, global_scale)
+    # The added-vocab-only TP rank (local num_org == 0) allocates no copy.
     with mock.patch.object(
         torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True
     ):
-        assert (
-            quant.prepare_dflash_draft_lm_head(
-                added_only, "fp8", num_org=0, has_org_vocab=True
-            )
-            is None
-        )
-    assert _unsupported_derived_weight_cache_error(added_only) == error
+        assert quant.prepare_dflash_draft_lm_head(head, "nvfp4", num_org=0) is None
 
 
 def test_prepare_fp8_pads_unaligned_num_org_and_project_slices_it_back():
@@ -280,17 +313,25 @@ def test_chunked_quantization_matches_one_shot():
     )
     with mock.patch.object(quant, "_FP8_QUANT_CHUNK_ROWS", 7):
         w_fp8, w_scale = quant._fp8_quant_rows_padded(w)
-        amax = quant._abs_amax_chunked(w)
     assert w_fp8.shape == (4112, 64) and w_scale.shape == (4112, 1)
     assert torch.equal(w_fp8.view(torch.uint8), ref_fp8.view(torch.uint8))
     assert torch.equal(w_scale, ref_scale)
-    assert amax.dtype == w.dtype and torch.equal(amax, w.abs().amax())
-    # A negative global amax in the first looped chunk, then in the last partial one.
-    for row in (7, 4099):
+    # NVFP4's global amax is chunked too: a negative global amax in the first looped
+    # chunk, then in the last partial one.
+    from sglang.srt.speculative.draft_lm_head_nvfp4 import quantize_nvfp4
+
+    for row in (None, 7, 4099):
         spiked = w.clone()
-        spiked[row, 5] = -40.0
-        with mock.patch.object(quant, "_FP8_QUANT_CHUNK_ROWS", 7):
-            assert torch.equal(quant._abs_amax_chunked(spiked), spiked.abs().amax())
+        if row is not None:
+            spiked[row, 5] = -40.0
+        one_shot = quantize_nvfp4(spiked, chunk_rows=1 << 20)
+        chunked = quantize_nvfp4(spiked, chunk_rows=7)
+        assert torch.equal(
+            one_shot[2], (spiked.abs().amax().float() / (448.0 * 6.0))
+        )
+        assert torch.equal(one_shot[0], chunked[0])
+        assert torch.equal(one_shot[1].float(), chunked[1].float())
+        assert torch.equal(one_shot[2], chunked[2])
 
     aligned = w[:4096]
     one_shot = quant.fp8_quant_per_row(aligned)
@@ -387,9 +428,11 @@ def test_worker_maybe_build_draft_sampler_wiring():
         w_scale_t=torch.ones((1, 32), dtype=torch.float32),
     )
 
-    def make_worker(*, selector=None, lilicorr=None, dtype=None):
+    adapter = object()
+
+    def make_worker(*, selector=None, lilicorr=None, dtype=None, draft_model=None):
         # Bind the unbound method to a stand-in rather than skip __init__ via __new__.
-        return SimpleNamespace(
+        worker = SimpleNamespace(
             _selector_sampler_cls=worker_mod.DFlashWorkerV2._selector_sampler_cls,
             _target_tp_rank=0,
             block_size=4,
@@ -406,9 +449,14 @@ def test_worker_maybe_build_draft_sampler_wiring():
             _draft_lm_head_dtype=dtype,
             _lilicorr_lm_head_cache=None,
             _sampling_lm_head=lm_head,
-            draft_model=SimpleNamespace(lm_head=None, draft_lm_head_cache=None),
+            _draft_lm_head_caches=[],
+            draft_model=draft_model
+            or SimpleNamespace(
+                lm_head=None, draft_lm_head_cache=None, hot_head_weight=None
+            ),
             draft_model_runner=SimpleNamespace(
                 sampling_params_pool=SimpleNamespace(table=object()),
+                memory_saver_adapter=adapter,
             ),
             _target_worker=SimpleNamespace(
                 model_runner=SimpleNamespace(
@@ -419,6 +467,15 @@ def test_worker_maybe_build_draft_sampler_wiring():
                 )
             ),
         )
+        for name in (
+            "_selector_reads_draft_lm_head_cache",
+            "_build_draft_lm_head_cache",
+            "refresh_weight_copies",
+        ):
+            method = getattr(worker_mod.DFlashWorkerV2, name)
+            method = getattr(method, "__wrapped__", method)
+            setattr(worker, name, MethodType(method, worker))
+        return worker
 
     def build(worker):
         return worker_mod.DFlashWorkerV2._maybe_build_draft_sampler(worker)
@@ -449,7 +506,11 @@ def test_worker_maybe_build_draft_sampler_wiring():
             prep_mock.assert_not_called()
         else:
             prep_mock.assert_called_once_with(
-                lm_head, flag, num_org=32, is_quantized=False, has_org_vocab=True
+                lm_head,
+                flag,
+                num_org=32,
+                is_quantized=False,
+                memory_saver_adapter=adapter,
             )
 
         # Verify __call__ routes through project_dflash_draft_lm_head when cached.
@@ -481,7 +542,7 @@ def test_worker_maybe_build_draft_sampler_wiring():
     assert selector_worker.draft_model.lm_head is lm_head
     assert selector_worker.draft_model.draft_lm_head_cache is fake_cache
     prep_mock.assert_called_once_with(
-        lm_head, "nvfp4", num_org=32, is_quantized=False, has_org_vocab=True
+        lm_head, "nvfp4", num_org=32, is_quantized=False, memory_saver_adapter=adapter
     )
 
     # 2b. Selector with fused_select active skips preparation and logs a warning.
@@ -501,7 +562,7 @@ def test_worker_maybe_build_draft_sampler_wiring():
     assert fused_worker.draft_model.draft_lm_head_cache is None
     prep_mock.assert_not_called()
     warn_mock.assert_called_once()
-    assert "fused selection" in warn_mock.call_args.args[0]
+    assert "fused selection" in warn_mock.call_args.args[-1]
 
     # 2c. Selector with a bound runtime draft sampler skips preparation and warns.
     runtime_sampler = object()
@@ -523,6 +584,39 @@ def test_worker_maybe_build_draft_sampler_wiring():
     warn_mock.assert_called_once()
     assert "bound DFLASH runtime" in warn_mock.call_args.args[0]
 
+    # 2d. Drafts that never read the cache get none: a DSpine draft (no
+    # draft_lm_head_cache field) and a DFlash2 draft under --speculative-token-map.
+    dspine_draft = SimpleNamespace(lm_head=None)
+    token_map_draft = SimpleNamespace(
+        lm_head=None, draft_lm_head_cache=None, hot_head_weight=torch.empty(8, 64)
+    )
+    for draft, reason in (
+        (dspine_draft, "does not read it"),
+        (token_map_draft, "--speculative-token-map"),
+    ):
+        skip_worker = make_worker(selector=object(), dtype="fp8", draft_model=draft)
+        skip_worker._selector_sampler_cls = mock.Mock(return_value="sampler")
+        with (
+            mock.patch.object(worker_mod, "get_exec", return_value=fake_exec),
+            mock.patch.object(
+                worker_mod, "prepare_dflash_draft_lm_head", return_value=fake_cache
+            ) as prep_mock,
+            mock.patch.object(worker_mod.logger, "warning") as warn_mock,
+        ):
+            assert build(skip_worker) == "sampler"
+        prep_mock.assert_not_called()
+        assert skip_worker._draft_lm_head_caches == []
+        assert draft.lm_head is lm_head
+        assert getattr(draft, "draft_lm_head_cache", None) is None
+        assert not hasattr(dspine_draft, "draft_lm_head_cache")
+        warn_mock.assert_called_once()
+        assert reason in warn_mock.call_args.args[-1]
+
+    # 2e. An online weight update re-quantizes every cache the worker built.
+    with mock.patch.object(worker_mod, "refresh_dflash_draft_lm_head") as refresh_mock:
+        selector_worker.refresh_weight_copies()
+    refresh_mock.assert_called_once_with(fake_cache, lm_head)
+
     # 3. LiLiCorr path passes quant_cache into build_lilicorr_draft_sampler.
     lilicorr_worker = make_worker(lilicorr=object(), dtype="fp8")
     with (
@@ -535,7 +629,7 @@ def test_worker_maybe_build_draft_sampler_wiring():
     ):
         assert build(lilicorr_worker) == "lilicorr_sampler"
     prep_mock.assert_called_once_with(
-        lm_head, "fp8", num_org=32, is_quantized=False, has_org_vocab=True
+        lm_head, "fp8", num_org=32, is_quantized=False, memory_saver_adapter=adapter
     )
     assert build_mock.call_args.kwargs["quant_cache"] is fake_cache
 

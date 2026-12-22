@@ -100,6 +100,7 @@ from sglang.srt.speculative.dflash_lm_head_quant import (
     DFlashDraftLmHeadCache,
     prepare_dflash_draft_lm_head,
     project_dflash_draft_lm_head,
+    refresh_dflash_draft_lm_head,
 )
 from sglang.srt.speculative.dflash_sparse_verify import (
     DFlashSparseVerify,
@@ -225,6 +226,7 @@ def _prepare_draft_lm_head(
     dtype: Optional[str],
     *,
     num_org: Optional[int] = None,
+    memory_saver_adapter=None,
 ) -> Optional[DFlashDraftLmHeadCache]:
     if dtype is None:
         return None
@@ -234,7 +236,6 @@ def _prepare_draft_lm_head(
             if lm_head.tp_size == 1
             else int(lm_head.shard_indices.num_org_elements)
         )
-        has_org_vocab = int(lm_head.org_vocab_size) > 0
         is_quantized = bool(
             should_apply_lm_head_quant_method(lm_head, lm_head.quant_method)
         )
@@ -245,7 +246,6 @@ def _prepare_draft_lm_head(
                 weight = param
                 break
         resolved_num_org = int(weight.shape[0]) if weight is not None else 0
-        has_org_vocab = resolved_num_org > 0
         is_quantized = False
     if num_org is not None:
         resolved_num_org = num_org
@@ -254,7 +254,7 @@ def _prepare_draft_lm_head(
         dtype,
         num_org=resolved_num_org,
         is_quantized=is_quantized,
-        has_org_vocab=has_org_vocab,
+        memory_saver_adapter=memory_saver_adapter,
     )
 
 
@@ -820,6 +820,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             get_spec().speculative_dflash_lm_head_dtype
         )
         self._lilicorr_lm_head_cache: Optional[DFlashDraftLmHeadCache] = None
+        self._draft_lm_head_caches: List[
+            Tuple[torch.nn.Module, DFlashDraftLmHeadCache]
+        ] = []
         draft_config = parse_dflash_draft_config(
             draft_hf_config=self.draft_model_runner.model_config.hf_config
         )
@@ -1419,21 +1422,17 @@ class DFlashWorkerV2(BaseSpecWorker):
             if self._draft_sampler is None and self._draft_lm_head_dtype is not None:
                 lm_head = self._sampling_lm_head
                 if self.selector is not None:
-                    if self._fused_select is not None:
-                        if self._target_tp_rank == 0:
-                            logger.warning(
-                                "Ignoring --speculative-dflash-lm-head-dtype=%s "
-                                "because DFlash2 fused selection is enabled.",
-                                self._draft_lm_head_dtype,
-                            )
-                    elif self.draft_model.lm_head is None:
+                    if (
+                        self._selector_reads_draft_lm_head_cache()
+                        and self.draft_model.lm_head is None
+                    ):
                         self.draft_model.lm_head = lm_head
-                        self.draft_model.draft_lm_head_cache = _prepare_draft_lm_head(
-                            lm_head, self._draft_lm_head_dtype
+                        self.draft_model.draft_lm_head_cache = (
+                            self._build_draft_lm_head_cache(lm_head)
                         )
                 elif self.lilicorr is not None and self._lilicorr_lm_head_cache is None:
-                    self._lilicorr_lm_head_cache = _prepare_draft_lm_head(
-                        lm_head, self._draft_lm_head_dtype
+                    self._lilicorr_lm_head_cache = self._build_draft_lm_head_cache(
+                        lm_head
                     )
             self._draft_worker.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
@@ -1601,6 +1600,40 @@ class DFlashWorkerV2(BaseSpecWorker):
             return sampler.runtime_sampler
         return sampler
 
+    def _selector_reads_draft_lm_head_cache(self) -> bool:
+        """Whether the selector draft projects through a quantized lm_head copy. When
+        --speculative-dflash-lm-head-dtype is set but it does not, warn and build none."""
+        if self._fused_select is not None:
+            reason = "DFlash2 fused selection is enabled"
+        elif not hasattr(self.draft_model, "draft_lm_head_cache"):
+            # Only drafts that declare the field read it in compute_candidates.
+            reason = f"{type(self.draft_model).__name__} does not read it"
+        elif getattr(self.draft_model, "hot_head_weight", None) is not None:
+            reason = "--speculative-token-map projects through its hot-vocab rows"
+        else:
+            return True
+        if self._draft_lm_head_dtype is not None and self._target_tp_rank == 0:
+            logger.warning(
+                "Ignoring --speculative-dflash-lm-head-dtype=%s because %s.",
+                self._draft_lm_head_dtype,
+                reason,
+            )
+        return False
+
+    def _build_draft_lm_head_cache(
+        self, lm_head: torch.nn.Module, *, num_org: Optional[int] = None
+    ) -> Optional[DFlashDraftLmHeadCache]:
+        cache = _prepare_draft_lm_head(
+            lm_head,
+            self._draft_lm_head_dtype,
+            num_org=num_org,
+            memory_saver_adapter=self.draft_model_runner.memory_saver_adapter,
+        )
+        if cache is not None:
+            # Re-quantized from this head by refresh_weight_copies.
+            self._draft_lm_head_caches.append((lm_head, cache))
+        return cache
+
     def _maybe_build_draft_sampler(self):
         def _eager(reason):
             if self._target_tp_rank == 0:
@@ -1652,16 +1685,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                             self._draft_lm_head_dtype,
                         )
                     return _BoundRuntimeDraftSampler(sampler)
-            if self._fused_select is not None:
-                if self._draft_lm_head_dtype is not None and self._target_tp_rank == 0:
-                    logger.warning(
-                        "Ignoring --speculative-dflash-lm-head-dtype=%s because "
-                        "DFlash2 fused selection is enabled.",
-                        self._draft_lm_head_dtype,
-                    )
-            else:
-                self.draft_model.draft_lm_head_cache = _prepare_draft_lm_head(
-                    lm_head, self._draft_lm_head_dtype
+            if self._selector_reads_draft_lm_head_cache():
+                self.draft_model.draft_lm_head_cache = self._build_draft_lm_head_cache(
+                    lm_head
                 )
             if self._target_tp_rank == 0:
                 logger.info(
@@ -1682,9 +1708,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self.lilicorr is not None:
             if not head_supported:
                 return _eager("unsupported quantized lm_head")
-            self._lilicorr_lm_head_cache = _prepare_draft_lm_head(
-                lm_head, self._draft_lm_head_dtype
-            )
+            self._lilicorr_lm_head_cache = self._build_draft_lm_head_cache(lm_head)
             return build_lilicorr_draft_sampler(
                 sampling_enabled=self._lilicorr_sampling_enabled,
                 sampling_params_table=sampling_params_table,
@@ -1767,11 +1791,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 "DFLASH draft greedy head folded into the draft cuda graph (tp=%d).",
                 tp_group.world_size,
             )
-        quant_lm_head = _prepare_draft_lm_head(
-            lm_head,
-            self._draft_lm_head_dtype,
-            num_org=num_org,
-        )
+        quant_lm_head = self._build_draft_lm_head_cache(lm_head, num_org=num_org)
         return _DflashDraftSampler(
             weight=lm_head.weight,
             block_size=self.block_size,
@@ -2321,9 +2341,11 @@ class DFlashWorkerV2(BaseSpecWorker):
     @in_draft_model_scope
     def refresh_weight_copies(self) -> None:
         """Re-copy derived weights after an online weight update (the hot-vocab
-        lm_head rows of --speculative-token-map)."""
+        lm_head rows of --speculative-token-map, the quantized draft lm_head)."""
         if hasattr(self.draft_model, "refresh_hot_vocab"):
             self.draft_model.refresh_hot_vocab()
+        for lm_head, cache in self._draft_lm_head_caches:
+            refresh_dflash_draft_lm_head(cache, lm_head)
 
     @in_draft_model_scope
     def _bind_hot_vocab(self) -> None:

@@ -2,32 +2,36 @@
 
 Quantizes a copy of the target lm_head's original-vocab rows once before CUDA graph
 capture into NVFP4 (Marlin W4A16, ~0.56 bytes/param) or per-row FP8 (~1 byte/param),
-leaving ``lm_head.weight`` untouched in exact precision for target verification.
+leaving ``lm_head.weight`` untouched in exact precision for target verification. The
+NVFP4 copy is built by the shared draft lm_head helpers in ``draft_lm_head_nvfp4``.
+After an online weight update, ``refresh_dflash_draft_lm_head`` re-quantizes the copy
+in place, so captured draft graphs keep their pointers.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Callable, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Literal, Optional, Tuple
 
 import msgspec
 import torch
 from torch import nn
 
+from sglang.srt.speculative.draft_lm_head_nvfp4 import (
+    derived_weights_region,
+    marlin_nvfp4,
+)
+
+if TYPE_CHECKING:
+    from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
 logger = logging.getLogger(__name__)
 
 _FP8_DTYPE = torch.float8_e4m3fn
 _FP8_MAX = 448.0
-_NVFP4_MAX = float(torch.finfo(torch.float8_e4m3fn).max) * 6.0
 # Rows per chunk when quantizing the draft lm_head: the extra memory stays near the
 # quantized size instead of several full-precision copies of the head.
 _FP8_QUANT_CHUNK_ROWS = 8192
-
-_ONLINE_WEIGHT_UPDATE_ERROR = (
-    "Online weight updates are not supported with "
-    "--speculative-dflash-lm-head-dtype: the draft model uses a quantized copy "
-    "of the target lm_head captured in CUDA graphs."
-)
 
 
 class DFlashDraftLmHeadCache(msgspec.Struct, frozen=True):
@@ -47,31 +51,6 @@ class DFlashDraftLmHeadCache(msgspec.Struct, frozen=True):
     marlin_apply: Optional[Callable[..., torch.Tensor]] = None
 
 
-class _MarlinNVFP4Layer(nn.Module):
-    """Temporary container matching the fields ``prepare_nvfp4_layer_for_marlin`` mutates."""
-
-    def __init__(
-        self,
-        *,
-        output_size_per_partition: int,
-        input_size_per_partition: int,
-        params_dtype: torch.dtype,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
-        weight_global_scale: torch.Tensor,
-    ) -> None:
-        super().__init__()
-        self.output_size_per_partition = output_size_per_partition
-        self.input_size_per_partition = input_size_per_partition
-        self.params_dtype = params_dtype
-        self.weight = nn.Parameter(weight, requires_grad=False)
-        self.weight_scale = nn.Parameter(weight_scale, requires_grad=False)
-        self.weight_global_scale = nn.Parameter(
-            weight_global_scale, requires_grad=False
-        )
-        self.workspace: Optional[torch.Tensor] = None
-
-
 def fp8_quant_per_row(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """Per-row (dim=-1) symmetric FP8 E4M3 quantization. Returns (fp8, fp32 scale [rows, 1])."""
     amax = x.abs().amax(dim=-1, keepdim=True).to(torch.float32).clamp_(min=1e-6)
@@ -80,29 +59,28 @@ def fp8_quant_per_row(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     return x_fp8, scale
 
 
-def _fp8_quant_rows_padded(w: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """``fp8_quant_per_row`` of ``w`` zero-padded to a multiple of 16 rows, written
-    chunk by chunk into preallocated outputs."""
+def _fp8_quant_rows_into(
+    w: torch.Tensor, w_fp8: torch.Tensor, w_scale: torch.Tensor
+) -> None:
+    """``fp8_quant_per_row`` of ``w`` written chunk by chunk into ``w_fp8`` [N+pad, K]
+    and ``w_scale`` [N+pad, 1], with the pad rows quantized from zeros."""
     n, k = w.shape
-    pad = -n % 16
-    w_fp8 = torch.empty(n + pad, k, dtype=_FP8_DTYPE, device=w.device)
-    w_scale = torch.empty(n + pad, 1, dtype=torch.float32, device=w.device)
     for start in range(0, n, _FP8_QUANT_CHUNK_ROWS):
         end = min(start + _FP8_QUANT_CHUNK_ROWS, n)
         w_fp8[start:end], w_scale[start:end] = fp8_quant_per_row(w[start:end])
+    pad = int(w_fp8.shape[0]) - n
     if pad:
         w_fp8[n:], w_scale[n:] = fp8_quant_per_row(w.new_zeros(pad, k))
+
+
+def _fp8_quant_rows_padded(w: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``fp8_quant_per_row`` of ``w`` zero-padded to a multiple of 16 rows."""
+    n, k = w.shape
+    rows = n + (-n % 16)
+    w_fp8 = torch.empty(rows, k, dtype=_FP8_DTYPE, device=w.device)
+    w_scale = torch.empty(rows, 1, dtype=torch.float32, device=w.device)
+    _fp8_quant_rows_into(w, w_fp8, w_scale)
     return w_fp8, w_scale
-
-
-def _abs_amax_chunked(w: torch.Tensor) -> torch.Tensor:
-    """``w.abs().amax()`` without a full-size ``abs`` copy."""
-    amax = w[:_FP8_QUANT_CHUNK_ROWS].abs().amax()
-    for start in range(_FP8_QUANT_CHUNK_ROWS, int(w.shape[0]), _FP8_QUANT_CHUNK_ROWS):
-        amax = torch.maximum(
-            amax, w[start : start + _FP8_QUANT_CHUNK_ROWS].abs().amax()
-        )
-    return amax
 
 
 def fp8_per_row_scaled_mm(
@@ -134,11 +112,12 @@ def prepare_dflash_draft_lm_head(
     *,
     num_org: int,
     is_quantized: bool = False,
-    has_org_vocab: Optional[bool] = None,
+    memory_saver_adapter: Optional[TorchMemorySaverAdapter] = None,
 ) -> Optional[DFlashDraftLmHeadCache]:
     """Prebuild an online-quantized (nvfp4 Marlin W4A16 or fp8) copy of a dense target
     lm_head for DFLASH draft candidate projection, leaving lm_head.weight untouched for
-    target verification. Must be called before CUDA graph capture."""
+    target verification. Must be called before CUDA graph capture. The copy lives in
+    the memory saver's weights region, like the other draft copies of target weights."""
     if dtype not in ("nvfp4", "fp8") or is_quantized:
         return None
     weight = _direct_weight_param(lm_head)
@@ -164,22 +143,20 @@ def prepare_dflash_draft_lm_head(
             weight.dtype,
         )
         return None
-    global_has_org = (num_org > 0) if has_org_vocab is None else has_org_vocab
-    if not global_has_org:
-        return None
-
-    # Publish SGLang's derived-weight-cache marker on the target lm_head submodule so
-    # WeightUpdater rejects online weight updates uniformly across all TP ranks before
-    # mutating target weights (captured draft graphs hold pointers to the copy below).
-    lm_head._derived_weight_cache_error = _ONLINE_WEIGHT_UPDATE_ERROR
-
     if num_org <= 0:
         return None
-    w = weight[:num_org].contiguous()
+    w = weight[:num_org]
     n = int(w.shape[0])
     if n <= 0:
         return None
+    with derived_weights_region(memory_saver_adapter):
+        return _quantize_draft_lm_head(w, dtype)
 
+
+def _quantize_draft_lm_head(
+    w: torch.Tensor, dtype: Literal["fp8", "nvfp4"]
+) -> DFlashDraftLmHeadCache:
+    n, k = (int(d) for d in w.shape)
     if dtype == "fp8":
         # torch._scaled_mm needs both dims of mat2 (w_fp8.t()) divisible by 16: pad
         # the rows with zeros, as Marlin pads N, and project_dflash_draft_lm_head
@@ -195,28 +172,11 @@ def prepare_dflash_draft_lm_head(
         logger.info("DFLASH draft lm_head online quantized to FP8 (%dx%d).", n, k)
         return cache
 
-    from flashinfer import SfLayout, nvfp4_quantize
-
     from sglang.srt.layers.quantization.marlin_utils_fp4 import (
         apply_fp4_marlin_linear,
-        prepare_nvfp4_layer_for_marlin,
     )
 
-    w_amax = _abs_amax_chunked(w).float().clamp(min=1e-6)
-    w_global_scale = (w_amax / _NVFP4_MAX).reshape(1)
-    w_global_scale_inv = (_NVFP4_MAX / w_amax).reshape(1)
-    w_q, w_sf = nvfp4_quantize(w, w_global_scale_inv, sfLayout=SfLayout.layout_linear)
-    w_sf_fp8 = w_sf.view(torch.float8_e4m3fn).reshape(n, k // 16).contiguous()
-
-    layer = _MarlinNVFP4Layer(
-        output_size_per_partition=n,
-        input_size_per_partition=k,
-        params_dtype=w.dtype,
-        weight=w_q.contiguous(),
-        weight_scale=w_sf_fp8,
-        weight_global_scale=w_global_scale,
-    )
-    prepare_nvfp4_layer_for_marlin(layer)
+    layer = marlin_nvfp4(w)
     cache = DFlashDraftLmHeadCache(
         mode="nvfp4",
         num_org=n,
@@ -238,6 +198,38 @@ def prepare_dflash_draft_lm_head(
         / 1e6,
     )
     return cache
+
+
+@torch.no_grad()
+def refresh_dflash_draft_lm_head(
+    cache: DFlashDraftLmHeadCache, lm_head: nn.Module
+) -> None:
+    """Re-quantize ``lm_head``'s current original-vocab rows into ``cache`` in place
+    after an online weight update; captured draft graphs keep their pointers."""
+    weight = _direct_weight_param(lm_head)
+    if weight is None or tuple(weight[: cache.num_org].shape) != (
+        cache.num_org,
+        cache.hidden_size,
+    ):
+        raise ValueError(
+            "DFLASH draft lm_head refresh needs a "
+            f"[{cache.num_org}, {cache.hidden_size}] head, got "
+            f"{None if weight is None else tuple(weight.shape)}."
+        )
+    w = weight[: cache.num_org]
+    if cache.mode == "fp8":
+        assert cache.w_fp8 is not None and cache.w_scale_t is not None
+        _fp8_quant_rows_into(w, cache.w_fp8, cache.w_scale_t.t())
+        return
+    assert (
+        cache.marlin_weight is not None
+        and cache.marlin_weight_scale is not None
+        and cache.marlin_weight_global_scale is not None
+    )
+    layer = marlin_nvfp4(w)
+    cache.marlin_weight.data.copy_(layer.weight.data)
+    cache.marlin_weight_scale.data.copy_(layer.weight_scale.data)
+    cache.marlin_weight_global_scale.data.copy_(layer.weight_global_scale.data)
 
 
 def project_dflash_draft_lm_head(

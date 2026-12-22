@@ -209,8 +209,10 @@ class Spec(msgspec.Struct):
             "verification. 'nvfp4' repacks to Marlin W4A16 (~0.56 bytes/param, "
             "NVIDIA Blackwell SM100+) and 'fp8' uses per-row torch._scaled_mm "
             "(~1 byte/param, NVIDIA CUDA SM89+ or ROCm gfx95x). Online target "
-            "weight updates are unsupported while enabled. Default keeps the "
-            "lm_head's own dtype.",
+            "weight updates re-quantize the copy in place. Ignored with a warning "
+            "when the draft does not project through it (DSpine drafts, fused "
+            "selection, --speculative-token-map). Default keeps the lm_head's own "
+            "dtype.",
             choices=["fp8", "nvfp4"],
         ),
     ] = None
