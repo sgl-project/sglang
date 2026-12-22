@@ -87,6 +87,110 @@ class TestSmallMFp8ProjGfx950(CustomTestCase):
                 ref = gemm_a8w8_bpreshuffle(q, w.t(), xs, s, None, torch.bfloat16)
                 yield w.shape[1], m, w, s, m <= max_m, x, q, xs, ref.float()
 
+    def test_empty_channelwise_batch(self):
+        weight, weight_scale, _ = self.shapes[1]
+        fp8 = self.fp8_utils
+        cases = (
+            ((0, 4096), torch.bfloat16, None, False, torch.bfloat16),
+            ((0, 4096), torch.float8_e4m3fn, None, False, torch.bfloat16),
+            ((0, 4096), torch.float8_e4m3fn, torch.float16, False, torch.float16),
+            ((2, 0, 4096), torch.bfloat16, None, False, torch.bfloat16),
+            ((0, 4096), torch.bfloat16, None, True, torch.bfloat16),
+        )
+        for shape, dtype, requested_dtype, with_bias, expected_dtype in cases:
+            with self.subTest(
+                shape=shape, dtype=dtype, output_dtype=requested_dtype, bias=with_bias
+            ):
+                x = torch.empty(shape, device=weight.device, dtype=dtype)
+                scales = (
+                    torch.empty(0, 1, device=x.device, dtype=torch.float32)
+                    if dtype == torch.float8_e4m3fn
+                    else None
+                )
+                bias = (
+                    torch.ones(weight.shape[1], device=x.device, dtype=expected_dtype)
+                    if with_bias
+                    else None
+                )
+                with (
+                    patch.object(
+                        fp8,
+                        "per_token_group_quant_fp8",
+                        wraps=fp8.per_token_group_quant_fp8,
+                    ) as quantize,
+                    patch.object(
+                        fp8, "scaled_fp8_quant", wraps=fp8.scaled_fp8_quant
+                    ) as scaled_quantize,
+                    patch.object(
+                        fp8, "smallm_fp8_gemm", wraps=fp8.smallm_fp8_gemm
+                    ) as smallm,
+                    patch.object(
+                        fp8, "gemm_a8w8_bpreshuffle", wraps=fp8.gemm_a8w8_bpreshuffle
+                    ) as fallback,
+                ):
+                    out = fp8.apply_fp8_linear(
+                        x,
+                        weight,
+                        weight_scale,
+                        input_scale=scales,
+                        bias=bias,
+                        use_per_token_if_dynamic=True,
+                        pre_quant_output_dtype=requested_dtype,
+                    )
+                for op in (quantize, scaled_quantize, smallm, fallback):
+                    op.assert_not_called()
+                self.assertEqual(out.shape, (*shape[:-1], weight.shape[1]))
+                self.assertEqual(out.dtype, expected_dtype)
+                self.assertEqual(out.device, x.device)
+
+        x = torch.zeros(1, weight.shape[0], device=weight.device, dtype=torch.bfloat16)
+        (out,), calls = self.run_counted(lambda: self.linear(x, weight, weight_scale))
+        self.assertEqual(calls, 1)
+        self.assertTrue(torch.equal(out, torch.zeros_like(out)))
+
+    def test_empty_prequantized_input_requires_valid_scale(self):
+        weight, weight_scale, _ = self.shapes[1]
+        x = torch.empty(0, weight.shape[0], device=weight.device, dtype=weight.dtype)
+        for scale in (None, torch.ones(2, device=x.device)):
+            with self.subTest(scale=scale), self.assertRaises(AssertionError):
+                self.fp8_utils.apply_fp8_linear(
+                    x,
+                    weight,
+                    weight_scale,
+                    input_scale=scale,
+                    use_per_token_if_dynamic=True,
+                )
+
+    def test_empty_fp8_linear_without_aiter(self):
+        fp8 = self.fp8_utils
+        weight = torch.empty(8, 16, device="cuda", dtype=torch.float8_e4m3fn).t()
+        weight_scale = torch.ones(weight.shape[1], 1, device=weight.device)
+        x = torch.empty(0, weight.shape[0], device=weight.device, dtype=weight.dtype)
+        with (
+            patch.object(fp8, "_use_aiter_ck", False),
+            patch.object(fp8, "per_token_group_quant_fp8") as quantize,
+            patch.object(fp8, "scaled_fp8_quant") as scaled_quantize,
+            patch.object(fp8, "smallm_fp8_gemm", create=True) as smallm,
+            patch.object(fp8, "gemm_a8w8_bpreshuffle", create=True) as fallback,
+            patch.object(torch, "_scaled_mm") as scaled_mm,
+        ):
+            for activation, scale in (
+                (x.to(torch.bfloat16), None),
+                (x, torch.empty(0, 1, device=x.device)),
+            ):
+                out = fp8.apply_fp8_linear(
+                    activation,
+                    weight,
+                    weight_scale,
+                    input_scale=scale,
+                    use_per_token_if_dynamic=True,
+                )
+                self.assertEqual(out.shape, (0, weight.shape[1]))
+                self.assertEqual(out.dtype, torch.bfloat16)
+                self.assertEqual(out.device, x.device)
+        for op in (quantize, scaled_quantize, smallm, fallback, scaled_mm):
+            op.assert_not_called()
+
     def test_gemm_matches_aiter(self):
         for n, m, w, s, in_range, x, _, _, ref in self.cases():
             with self.subTest(n=n, m=m):
