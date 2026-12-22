@@ -53,6 +53,7 @@ import sys
 import time
 from pathlib import Path
 from typing import (
+    Any,
     Dict,
     Iterator,
     List,
@@ -174,7 +175,7 @@ def read_notes(paths: Sequence[str | Path]) -> List[Dict[str, str]]:
 
 def write_results(
     rows: Sequence[Mapping[str, object]],
-    meta: Mapping[str, str],
+    meta: Mapping[str, Any],
     raw_dir: str | Path,
     backend: str,
     mode: str,
@@ -230,7 +231,7 @@ def csv_files(paths: Sequence[str | Path]) -> Iterator[Tuple[str, str, Path]]:
                 yield backend, mode, found
 
 
-def read_meta(csv_path: Path) -> Dict[str, str]:
+def read_meta(csv_path: Path) -> Dict[str, Any]:
     """The setup written beside ``csv_path``, empty for a CSV that has none."""
     path = csv_path.with_name(csv_path.name + ".meta.json")
     return json.loads(path.read_text()) if path.is_file() else {}
@@ -241,7 +242,7 @@ def read_meta(csv_path: Path) -> Dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
-def collect_meta(args: argparse.Namespace, world_size: int) -> Dict[str, str]:
+def collect_meta(args: argparse.Namespace, world_size: int) -> Dict[str, Any]:
     """The setup of this process, ``META_KEYS``: tp size, GPU arch/partition, pins, scan and timing options.
 
     A champion is only the right choice on the machine and configuration it was measured on, so the server can refuse a
@@ -307,7 +308,7 @@ def collect_meta(args: argparse.Namespace, world_size: int) -> Dict[str, str]:
     }
 
 
-def merge_meta(metas: Sequence[Mapping[str, str]]) -> Dict[str, str]:
+def merge_meta(metas: Sequence[Mapping[str, Any]]) -> Dict[str, str]:
     """One setup from the setups of all the runs. Runs of different setups cannot be pooled: ValueError.
 
     A run without a meta file gives ``{}``, which contributes no value and so agrees with every setup. The summary lists

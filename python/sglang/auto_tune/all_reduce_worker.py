@@ -738,6 +738,8 @@ def main(argv: Optional[List[str]] = None) -> None:
             return
         # Collected before the CSV is written: a setup that cannot be collected must not leave a CSV without meta.
         meta = collect_meta(args, world_size)
+        # How this backend was opened, so the server can open the same one without scanning any source.
+        meta["opener"] = plan[args.reduce_backend]["params"]
         said = ""
         if args.mode == "graph":
             # Only the class's own capture scope registers the captured buffers with the peers, and most classes
