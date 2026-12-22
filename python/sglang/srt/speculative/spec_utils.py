@@ -232,6 +232,30 @@ def renorm_draft_probs(
     return sampling_softmax(next_token_logits, temperatures=sampling_info.temperatures)
 
 
+# Draft top-1 logits of at least this many entries take the sampler's split-row argmax;
+# below it torch.argmax's GPU time is within the JIT call's extra host time.
+_DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS = 1 << 23
+
+
+def draft_top1_proposal(
+    next_token_logits: torch.Tensor, *, in_cuda_graph: bool = False
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """EAGLE topk-1 draft proposal: ``(topk_p, topk_index)``, both ``[rows, 1]``, each
+    row's argmax with probability 1. Shared by the eager draft extend and its CUDA
+    graph. In a graph the split-row argmax applies at every size: the size bound only
+    weighs the JIT call's extra host time, which a replay does not pay."""
+    if _is_cuda and (
+        in_cuda_graph
+        or next_token_logits.numel() >= _DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS
+    ):
+        # Same token as torch.argmax for finite logits (ties: lowest index);
+        # a row with NaN differs (torch.argmax returns the NaN).
+        topk_index = sampling_argmax(next_token_logits).unsqueeze(-1)
+    else:
+        topk_index = torch.argmax(next_token_logits, dim=-1, keepdim=True)
+    return torch.ones_like(topk_index, dtype=torch.float32), topk_index
+
+
 def use_fused_draft_sample(vocab_size: int) -> bool:
     """Whether `sample_draft_proposal(..., fused=True)` applies: opted in
     (SGLANG_OPT_USE_FUSED_DRAFT_SAMPLE), not deterministic inference (seeded draws),
