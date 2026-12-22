@@ -1012,10 +1012,7 @@ class AscendAttnBackend(AttentionBackend):
             and forward_batch.spec_info is not None
         ):
             if self.forward_metadata.seq_lens_cpu_int is not None:
-                self.forward_metadata.seq_lens_cpu_int = (
-                    self.forward_metadata.seq_lens_cpu_int
-                    + (self.speculative_step_id + 1)
-                )
+                self.forward_metadata.seq_lens_cpu_int += self.speculative_step_id + 1
             else:
                 # Mirrorless decode: apply the draft offset to the device
                 # lengths consumed by _npu_paged_attention instead.

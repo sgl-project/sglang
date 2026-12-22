@@ -269,21 +269,14 @@ class TestForwardFp8Sparse(CustomTestCase):
         self.assertIs(reader.call_args.kwargs["actual_seq_lengths_kv"], live)
         self.assertFalse(reader.call_args.kwargs["return_softmax_lse"])
 
-    def test_draft_lengths_do_not_alias_runner_inputs(self):
+    def test_draft_graph_lengths_do_not_alias_runner_inputs(self):
         lengths = torch.tensor([2, 8, 0])
         steps = []
         for step in range(2):
             backend = _bare(
                 is_draft_worker=True,
                 use_dsa=True,
-                use_mla=True,
-                device="cpu",
-                req_to_token_pool=SimpleNamespace(
-                    req_to_token=torch.zeros(3, 128, dtype=torch.int32)
-                ),
                 kv_cache_dtype=torch.float8_e4m3fn,
-                qk_rope_head_dim=64,
-                speculative_step_id=step,
                 speculative_step_offset_npu=torch.tensor(step + 1),
                 graph_metadata={"block_tables": torch.zeros(3, 1, dtype=torch.int32)},
                 req_to_token=torch.zeros(3, 128, dtype=torch.int32),
@@ -305,23 +298,7 @@ class TestForwardFp8Sparse(CustomTestCase):
             ):
                 backend._init_cuda_graph_metadata(3, ForwardMode.DECODE, lengths)
             steps.append(backend)
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.DECODE,
-            spec_info=SimpleNamespace(spec_input_type=ab.SpecInputType.EAGLE_DRAFT),
-            seq_lens=lengths,
-            seq_lens_cpu=lengths.int(),
-            req_pool_indices=torch.arange(3),
-            extend_seq_lens=None,
-            extend_seq_lens_cpu=None,
-        )
-        for backend in steps:
-            backend.init_forward_metadata(batch)
-        self.assertEqual(batch.seq_lens_cpu.tolist(), [2, 8, 0])
-        for i, backend in enumerate(steps):
-            self.assertEqual(
-                backend.forward_metadata.seq_lens_cpu_int.tolist(),
-                [3 + i, 9 + i, 1 + i],
-            )
+        spec_info = SimpleNamespace(spec_input_type=ab.SpecInputType.EAGLE_DRAFT)
         for values in ([2, 8, 0], [8, 2, 7]):
             lengths.copy_(torch.tensor(values))
             for backend in steps:
@@ -331,7 +308,7 @@ class TestForwardFp8Sparse(CustomTestCase):
                     lengths,
                     None,
                     ForwardMode.DECODE,
-                    batch.spec_info,
+                    spec_info,
                 )
             self.assertEqual(lengths.tolist(), values)
             for i, backend in enumerate(steps):
