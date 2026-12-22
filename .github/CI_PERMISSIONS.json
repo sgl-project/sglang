@@ -395,6 +395,12 @@
         "cooldown_interval_minutes": 0,
         "reason": "custom override"
     },
+    "phphlio1": {
+        "can_tag_run_ci_label": true,
+        "can_rerun_failed_ci": true,
+        "cooldown_interval_minutes": 0,
+        "reason": "custom override"
+    },
     "plotfi": {
         "can_tag_run_ci_label": true,
         "can_rerun_failed_ci": true,
