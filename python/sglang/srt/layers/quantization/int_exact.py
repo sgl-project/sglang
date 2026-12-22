@@ -139,7 +139,9 @@ class IntExactConfig(QuantizationConfig):
         from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 
         if isinstance(layer, LinearBase):
-            return IntExactLinearMethod(fp32_out=False, workspaces=self._gemm_workspaces)
+            return IntExactLinearMethod(
+                fp32_out=False, workspaces=self._gemm_workspaces
+            )
         if isinstance(layer, ParallelLMHead):
             # logits stay fp32
             return IntExactLinearMethod(fp32_out=True, workspaces=self._gemm_workspaces)
@@ -220,9 +222,7 @@ class IntExactLinearMethod(LinearMethodBase):
         return y.view(*x.shape[:-1], layer.weight.shape[0])
 
 
-def request_problem(
-    return_sampling_mask: Any, sampling_params: Any
-) -> Optional[str]:
+def request_problem(return_sampling_mask: Any, sampling_params: Any) -> Optional[str]:
     """Why int_exact cannot serve a request, or None: options the exact sampler does not
     implement, which would move the whole batch onto the default sampler."""
     masks = return_sampling_mask

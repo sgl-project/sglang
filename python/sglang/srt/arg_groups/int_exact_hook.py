@@ -9,16 +9,27 @@ from sglang.srt.arg_groups.model_override_base import model_config_of, resolving
 from sglang.srt.environ import envs
 
 # Config keys of the expert count in the model families SGLang serves.
-_MOE_EXPERT_KEYS = ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts")
+_MOE_EXPERT_KEYS = (
+    "num_experts",
+    "num_local_experts",
+    "n_routed_experts",
+    "moe_num_experts",
+)
 
 
 def _int_exact_problems(cfg: Any, hf_text_config: Any) -> List[str]:
     """What the current settings ask for that int_exact does not cover (empty: none)."""
     problems = []
-    for name in ("attention_backend", "prefill_attention_backend", "decode_attention_backend"):
+    for name in (
+        "attention_backend",
+        "prefill_attention_backend",
+        "decode_attention_backend",
+    ):
         backend = getattr(cfg, name)
         if backend is not None and backend != "int_exact":
-            problems.append(f"--{name.replace('_', '-')} {backend} (int_exact needs int_exact)")
+            problems.append(
+                f"--{name.replace('_', '-')} {backend} (int_exact needs int_exact)"
+            )
     if cfg.attention_backend is None:
         problems.append("--attention-backend is not set (int_exact needs int_exact)")
     if envs.SGLANG_USE_AITER.get():
@@ -31,15 +42,21 @@ def _int_exact_problems(cfg: Any, hf_text_config: Any) -> List[str]:
         problems.append("speculative decoding")
     for name in ("tp_size", "pp_size", "dp_size", "ep_size"):
         if getattr(cfg, name) > 1:
-            problems.append(f"--{name.replace('_', '-')} {getattr(cfg, name)} (int_exact covers 1)")
+            problems.append(
+                f"--{name.replace('_', '-')} {getattr(cfg, name)} (int_exact covers 1)"
+            )
     if cfg.enable_hierarchical_cache:
-        problems.append("--enable-hierarchical-cache (the KV scales live outside the pool)")
+        problems.append(
+            "--enable-hierarchical-cache (the KV scales live outside the pool)"
+        )
     if cfg.disaggregation_mode not in (None, "null"):
         problems.append("PD disaggregation (the KV scales live outside the pool)")
     if any((getattr(hf_text_config, key, None) or 0) > 0 for key in _MOE_EXPERT_KEYS):
         problems.append("a mixture-of-experts model (its experts would run in bf16)")
     if getattr(hf_text_config, "tie_word_embeddings", False):
-        problems.append("tied input / output embeddings (the LM head would run in bf16)")
+        problems.append(
+            "tied input / output embeddings (the LM head would run in bf16)"
+        )
     return problems
 
 

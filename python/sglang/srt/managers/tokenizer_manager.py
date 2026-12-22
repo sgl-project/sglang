@@ -2058,7 +2058,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         token_type_ids: Optional[List[int]] = None,
     ) -> None:
         """Validates the input and requested token counts against the request length limits."""
-        if isinstance(obj, GenerateReqInput) and get_model().quantization == "int_exact":
+        if (
+            isinstance(obj, GenerateReqInput)
+            and get_model().quantization == "int_exact"
+        ):
             from sglang.srt.layers.quantization.int_exact import request_problem
 
             problem = request_problem(obj.return_sampling_mask, obj.sampling_params)

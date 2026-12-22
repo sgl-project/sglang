@@ -17,6 +17,7 @@ from sglang.kernels.ops.attention.int_exact_attention import (
 from sglang.kernels.ops.kvcache.int_exact_store import int_exact_store_kv
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 
+
 class IntExactAttnBackend(TritonAttnBackend):
     """Integer-exact attention: TritonAttnBackend's metadata, the int8 cache and the exact
     kernel. Causal decoder attention (GQA / MHA) with sliding windows and sinks."""
@@ -40,12 +41,16 @@ class IntExactAttnBackend(TritonAttnBackend):
             if torch.cuda.is_current_stream_capturing():
                 return None
             reqs = self.req_to_token.shape[0]
-            sizes = decode_workspace_sizes(reqs * num_heads, head_dim, reqs * num_kv_heads)
+            sizes = decode_workspace_sizes(
+                reqs * num_heads, head_dim, reqs * num_kv_heads
+            )
             self._decode_ws = tuple(
                 torch.zeros(n, dtype=torch.int32, device=self.req_to_token.device)
                 for n in sizes
             )
-        needed = decode_workspace_sizes(batch * num_heads, head_dim, batch * num_kv_heads)
+        needed = decode_workspace_sizes(
+            batch * num_heads, head_dim, batch * num_kv_heads
+        )
         if any(w.numel() < n for w, n in zip(self._decode_ws, needed)):
             return None
         return self._decode_ws
