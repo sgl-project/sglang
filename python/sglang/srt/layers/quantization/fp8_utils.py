@@ -3627,9 +3627,13 @@ def apply_fp8_linear(
     # When the number of token is 1,
     # per-token scale has shape (1, 1), per-tensor scale has shape (1) or ().
     per_tensor_activations = (x_scale.numel() == 1) and x_scale.dim() < 2
+    # Match the load-time layout before choosing a GEMM backend.
+    use_preshuffle = allow_aiter_preshuffle and use_aiter_bpreshuffle_gemm(
+        weight.shape[1], weight.shape[0]
+    )
     # hipBLASLt's rowwise FP8 path only supports BF16 output.
-    rowwise_output_supported = output_dtype == torch.bfloat16 or not (
-        _is_hip and compressed_tensor_quant and not allow_aiter_preshuffle
+    rowwise_output_supported = (
+        not _is_hip or output_dtype == torch.bfloat16 or use_preshuffle
     )
     if (
         per_tensor_activations
@@ -3666,12 +3670,7 @@ def apply_fp8_linear(
             or _use_aiter_ck
         )
     ):
-        # Must agree with the load-time predicate that decides whether the
-        # weight was pre-shuffled; an unshuffled weight through the aiter path
-        # (or a shuffled one through torch._scaled_mm) silently returns garbage.
-        if allow_aiter_preshuffle and use_aiter_bpreshuffle_gemm(
-            weight.shape[1], weight.shape[0]
-        ):
+        if use_preshuffle:
             # gemm_a8w8_bpreshuffle(XQ, WQ, x_scale, w_scale, dtype)
             # XQ -> input tensor, shape = (m, k)
             # WQ -> weight tensor, shape = (n, k), with preshuffe get better perf

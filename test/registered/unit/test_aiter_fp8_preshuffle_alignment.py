@@ -130,6 +130,89 @@ class TestAiterFP8PreshuffleAlignment(unittest.TestCase):
 
 
 @unittest.skipUnless(
+    torch.version.hip
+    and (is_gfx942_supported() or is_gfx95_supported())
+    and use_aiter(),
+    "requires gfx942 or gfx95 with AITER enabled",
+)
+class TestAiterFP8UnshuffledLinear(unittest.TestCase):
+    @torch.inference_mode()
+    def test_native_fp8_misaligned_k_with_fp16_output(self):
+        n, k = 128, 272
+        self.assertFalse(use_aiter_bpreshuffle_gemm(n, k))
+        method = Fp8LinearMethod(Fp8Config())
+        method.use_aiter_fp8_per_token = True
+        with torch.device("cuda"):
+            layer = torch.nn.Module()
+            method.create_weights(layer, k, [n], k, n, torch.float16)
+        weight = (torch.arange(n * k, device="cuda").view(n, k) % 9 - 4).half()
+        default_weight_loader(layer.weight, weight)
+        method.process_weights_after_loading(layer)
+        dequantized_weight = layer.weight.float() * layer.weight_scale.view(1, n)
+
+        for m in (1, 32):
+            with self.subTest(m=m):
+                x = (torch.arange(m * k, device="cuda").view(m, k) % 3 - 1).half()
+                with patch.object(torch, "_scaled_mm", wraps=torch._scaled_mm) as gemm:
+                    result = method.apply(layer, x)
+                gemm.assert_called_once()
+                self.assertEqual(gemm.call_args.kwargs["out_dtype"], torch.float32)
+                expected = (x.float() @ dequantized_weight).half()
+                torch.testing.assert_close(result, expected, atol=0.002, rtol=0.008)
+
+    @torch.inference_mode()
+    def test_multimodal_rowwise_fp8_with_aligned_weight(self):
+        from sglang.multimodal_gen.runtime.layers.linear import ReplicatedLinear
+        from sglang.multimodal_gen.runtime.layers.quantization.rowwise_fp8 import (
+            RowwiseFp8Config,
+        )
+
+        n, k = 128, 256
+        prefix = "transformer_blocks.0.attn.to_q"
+        self.assertTrue(use_aiter_bpreshuffle_gemm(n, k))
+        config = RowwiseFp8Config(format_version="1.1", fp8_layers=frozenset({prefix}))
+        with torch.device("cuda"):
+            layer = ReplicatedLinear(
+                k,
+                n,
+                bias=False,
+                quant_config=config,
+                prefix=prefix,
+                params_dtype=torch.bfloat16,
+            )
+        weight = (torch.arange(n * k, device="cuda").view(n, k) % 9 - 4).to(
+            torch.float8_e4m3fn
+        )
+        scales = (torch.arange(n, device="cuda") % 4 + 1).float() / 128
+        layer.weight.weight_loader(layer.weight, weight)
+        layer.weight_scale.weight_loader(layer.weight_scale, scales)
+        layer.quant_method.process_weights_after_loading(layer)
+
+        self.assertEqual(layer.weight.dtype, fp8_dtype)
+        dequantized_weight = weight.float() * scales[:, None]
+        torch.testing.assert_close(
+            layer.weight.T.float() * layer.weight_scale[:, None], dequantized_weight
+        )
+        for m in (1, 32):
+            for dtype, gemm_dtype in (
+                (torch.bfloat16, torch.bfloat16),
+                (torch.float16, torch.float32),
+            ):
+                with self.subTest(m=m, dtype=dtype):
+                    x = (torch.arange(m * k, device="cuda").view(m, k) % 3 - 1).to(
+                        dtype
+                    )
+                    with patch.object(
+                        torch, "_scaled_mm", wraps=torch._scaled_mm
+                    ) as gemm:
+                        output, _ = layer(x)
+                    gemm.assert_called_once()
+                    self.assertEqual(gemm.call_args.kwargs["out_dtype"], gemm_dtype)
+                    expected = (x.float() @ dequantized_weight.T).to(dtype)
+                    torch.testing.assert_close(output, expected, atol=0.002, rtol=0.008)
+
+
+@unittest.skipUnless(
     torch.version.hip and (is_gfx942_supported() or is_gfx95_supported()),
     "requires a gfx942 or gfx95 rowwise GEMM",
 )
