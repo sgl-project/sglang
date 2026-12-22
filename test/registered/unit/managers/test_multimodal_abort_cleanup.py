@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from sglang.srt.dllm.mixin.scheduler import DllmManager
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers import scheduler as scheduler_module
 from sglang.srt.managers.io_struct import (
@@ -150,17 +151,16 @@ def test_embedding_hit_cannot_recycle_another_ranks_live_proxy(vmm_pool, path):
                     1,
                     torch.tensor([1]),
                     torch.device("cpu"),
+                    owner="req",
                 )
             elif path == "per_image":
                 [embedding] = mm_schedule._get_chunked_embedding_by_item(
-                    encode,
-                    [item],
-                    0,
-                    1,
-                    torch.device("cpu"),
+                    encode, [item], 0, 1, torch.device("cpu"), owner="req"
                 )
             else:
-                request = mm_schedule.PerImageRequestInfo(0, [item], [(0, 0)], 0, 1)
+                request = mm_schedule.PerImageRequestInfo(
+                    0, [item], [(0, 0)], 0, 1, owner="req"
+                )
                 embeddings = mm_schedule._batch_encode_per_image_misses(
                     encode,
                     [request],
@@ -401,6 +401,25 @@ def test_release_features_keeps_cleanup_error_request_local():
     mm_inputs.release_features()
 
     assert item.feature is None
+
+
+def test_dllm_abort_drops_only_the_aborted_rows(monkeypatch):
+    with get_context().override_server_args():
+        req = Req("dllm-video", "", [1], SamplingParams())
+        survivor = Req("dllm-other", "", [1], SamplingParams())
+        scheduler = _queued_scheduler(None)
+        scheduler.dllm_config = object()
+        scheduler.dllm_manager = DllmManager(
+            dllm_config=None, abort=scheduler._abort_dllm_req
+        )
+        move([req, survivor], scheduler.dllm_manager.waiting_queue)
+        kept_rows = {r.rid: {("item",): object()} for r in (req, survivor)}
+        monkeypatch.setattr(mm_schedule, "_prefill_rows", kept_rows)
+
+        scheduler.abort_request(AbortReq(rid=req.rid))
+
+    assert list(scheduler.dllm_manager.waiting_queue) == [survivor]
+    assert set(kept_rows) == {survivor.rid}
 
 
 if __name__ == "__main__":

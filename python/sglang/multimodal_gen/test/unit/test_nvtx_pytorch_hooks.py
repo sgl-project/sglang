@@ -1,4 +1,4 @@
-"""Unit tests for ``sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks``.
+"""Unit tests for ``sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks``.
 
 These tests cover the CPU-only surface: the ``maybe_nvtx_range`` helper,
 ``DiffusionNvtxHooks.register_hooks`` / ``remove_hooks`` lifecycle, and the
@@ -16,12 +16,12 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
     ComponentResidencyManager,
     ComponentUse,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     ComponentOffloadStrategy,
     ResidentStrategy,
 )
-from sglang.multimodal_gen.runtime.utils import nvtx_pytorch_hooks
-from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import (
+from sglang.multimodal_gen.runtime.observability import nvtx_pytorch_hooks
+from sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks import (
     DiffusionNvtxHooks,
     _collect_input_shapes,
     maybe_nvtx_range,

@@ -812,6 +812,38 @@ class TestRidToStateCleanupOnBatchOutput(CustomTestCase):
 
         self.assertNotIn(rid, tm.rid_to_state)
 
+    def test_batch_output_dumps_before_it_notifies(self):
+        """A finished request reaches dump_request_list before its event is set.
+
+        Setting the event hands control to the awaiting caller, which may shut
+        the engine down at once; anything dumped after that is lost, because the
+        shutdown path counts only what dump_request_list already holds and then
+        refuses to run again.
+        """
+        tm = _make_tokenizer_manager(self)
+        # The handler reads the published config, not tm.server_args: batch_notify_size
+        # 1 is what makes it notify inside the loop, which is where the race was.
+        override = get_context().override_server_args(
+            speculative_algorithm=None, batch_notify_size=1
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        tm.dump_requests_folder = "/nonexistent-dump-folder"
+        tm.dump_requests_threshold = 1000
+        tm.dump_request_list = []
+        tm.dump_requests_exclude_meta_keys = []
+        rid = "dump_before_notify_rid"
+        state = _make_req_state(rid)
+        state.obj.log_metrics = True
+        tm.rid_to_state[rid] = state
+
+        dumped_when_notified = []
+        state.event.set = lambda: dumped_when_notified.append(len(tm.dump_request_list))
+
+        asyncio.run(tm._handle_batch_output(_make_batch_str_output(rid)))
+
+        self.assertEqual(dumped_when_notified, [1])
+
 
 class TestStoredRequestStats(CustomTestCase):
     def test_rows_without_request_stats_read_the_latest_request_stats(self):
@@ -849,6 +881,52 @@ class TestStoredRequestStats(CustomTestCase):
         asyncio.run(tm._handle_batch_output(batch_output))
         self.assertEqual(reused.out_list, [])
         self.assertIs(tm.rid_to_state[rid], reused)
+
+    def test_terminal_meta_info_carries_queue_time_without_metrics(self):
+        """With metrics off, a generation request's terminal meta_info
+        carries the scheduler queue_time, as the Rust frontend's terminal
+        response does; a row with no time stats (embedding) carries none."""
+        for time_stats, expected in (
+            (
+                SchedulerReqTimeStats(queue_duration_s=0.125).to_output_time_stats(),
+                0.125,
+            ),
+            (None, None),
+        ):
+            tm = _make_tokenizer_manager(self)
+            self.assertFalse(tm.enable_metrics)
+            rid = "queue_time_rid"
+            state = _make_req_state(rid)
+            tm.rid_to_state[rid] = state
+            batch_output = _make_batch_str_output(rid)
+            batch_output.request_stats = [_request_stats(time_stats=time_stats)]
+            asyncio.run(tm._handle_batch_output(batch_output))
+            meta_info = state.out_list[-1]["meta_info"]
+            if expected is None:
+                self.assertNotIn("queue_time", meta_info)
+            else:
+                self.assertEqual(meta_info["queue_time"], expected)
+
+    def test_streamed_meta_info_omits_queue_time_without_metrics(self):
+        """With metrics off, a non-terminal streamed row does not carry
+        the scheduler timings; they are merged only on the terminal row,
+        so the cached snapshot is not rebuilt and resent on every row."""
+        tm = _make_tokenizer_manager(self)
+        self.assertFalse(tm.enable_metrics)
+        rid = "queue_time_stream_rid"
+        state = _make_req_state(rid)
+        state.obj.stream = True
+        tm.rid_to_state[rid] = state
+        batch_output = _make_batch_str_output(rid, _NOT_FINISHED)
+        batch_output.request_stats = [
+            _request_stats(
+                time_stats=SchedulerReqTimeStats(
+                    queue_duration_s=0.125
+                ).to_output_time_stats()
+            )
+        ]
+        asyncio.run(tm._handle_batch_output(batch_output))
+        self.assertNotIn("queue_time", state.out_list[-1]["meta_info"])
 
 
 class TestRequestTpotGating(CustomTestCase):
@@ -1222,7 +1300,7 @@ def _make_tm_for_generate(case, enable_lora=False) -> TokenizerManager:
     tm._lora_release_tasks = set()
     if enable_lora:
         tm.enable_lora = True
-        tm.server_args.max_loaded_loras = None
+        tm.server_args.max_host_loras = None
         tm.lora_registry = LoRARegistry(
             [LoRARef(lora_id="adapter", lora_name="adapter")]
         )
@@ -3039,6 +3117,34 @@ class TestChatDisconnectAbort(CustomTestCase):
             self.assertIsInstance(sent[0], AbortReq)
             self.assertEqual(sent[0].rid, "job-1")
             self.assertTrue(long.abort_sent)
+
+        asyncio.run(drive())
+
+    def test_delayed_cleanup_only_aborts_the_generation_it_names(self):
+        """A response that runs several generations, as the web-search loop
+        does, names the one it is on: its delayed cleanup must abort that one
+        and not a request the client sent next under the same rid."""
+
+        async def drive():
+            tm = _make_tokenizer_manager(self)
+            tm.server_args.tokenizer_worker_num = 1
+            tm._dispatch_to_scheduler = Mock()
+            mine = _make_req_state("job")
+            mine.obj.is_single = True
+            # The client reused the rid; that request is live when cleanup runs.
+            reused = _make_req_state("job")
+            reused.dispatched = True
+            tm.rid_to_state["job"] = reused
+
+            for live in (mine.obj, None):
+                with patch("asyncio.sleep", new_callable=AsyncMock):
+                    await tm.create_abort_task(mine.obj, live_request=lambda: live)()
+            self.assertEqual(tm._dispatch_to_scheduler.call_args_list, [])
+            self.assertFalse(reused.abort_sent)
+
+            with patch("asyncio.sleep", new_callable=AsyncMock):
+                await tm.create_abort_task(mine.obj, live_request=lambda: reused.obj)()
+            self.assertTrue(reused.abort_sent)
 
         asyncio.run(drive())
 
