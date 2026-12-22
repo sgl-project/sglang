@@ -2198,9 +2198,14 @@ class Envs:
     # cache cannot hold, is encoded by the frame groups each chunk touches, on models that
     # declare it. Unset is the chunk size; <= 0 turns it off.
     SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS = EnvInt(None)
-    # Vision patches one encoder call takes when a video is encoded by frame group, in
-    # whole groups. Unset is one call per request and chunk, or four groups per call
-    # with the ViT CUDA graph on; with the graph on, every call takes that many groups.
+    # Target pre-merge vision patches per ViT forward call, in whole groups /
+    # whole temporal patches. Used by frame-group encoding (`mm_schedule.py`)
+    # and by non-DP Qwen3-VL / Qwen3.5 whole-item encoding
+    # (`Qwen3VLForConditionalGeneration._get_visual_feature`). A single spatial
+    # image or single temporal patch larger than the cap runs alone; DP vision
+    # encoding (`--mm-enable-dp-encoder`) is unaffected. Unset (`None`) keeps
+    # the default per-chunk / 4-group graph packing for frame groups and caps
+    # whole-item ViT calls at 32768 patches. `<= 0` disables the cap.
     SGLANG_MM_VIT_MAX_PATCHES_PER_CALL = EnvInt(None)
     SGLANG_IMAGE_MAX_PIXELS = EnvInt(16384 * 28 * 28)
     SGLANG_RESIZE_RESAMPLE = EnvStr("")

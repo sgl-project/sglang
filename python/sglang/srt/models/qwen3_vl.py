@@ -1387,6 +1387,82 @@ def check_not_image_generation_head(name: str) -> None:
     )
 
 
+_DEFAULT_VIT_MAX_PATCHES_PER_CALL = 32768
+
+
+def _resolve_vit_max_patches_per_call() -> int:
+    max_patches = envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get()
+    if max_patches is None:
+        return _DEFAULT_VIT_MAX_PATCHES_PER_CALL
+    return max_patches
+
+
+def _plan_visual_patch_chunks(
+    item_row_counts: List[int],
+    grid_rows: List[Tuple[int, int, int]],
+    max_patches: int,
+) -> List[List[Tuple[int, int, int, int, int, int]]]:
+    """Partition `(t, h, w)` grid rows into chunks targeting at most `max_patches`.
+
+    Each entry is `(item_idx, local_patch_offset, global_patch_offset, t, h, w)`.
+    A multi-temporal-patch video row whose `t * h * w > max_patches` is split
+    along `t` into whole temporal patches because Qwen3-VL ViT attention,
+    position embeddings, and RoPE are independent per temporal patch. A single
+    spatial image (`t <= 1`) or a single temporal patch with `h * w > max_patches`
+    cannot be split spatially without altering attention, so it runs alone.
+    """
+    chunks: List[List[Tuple[int, int, int, int, int, int]]] = []
+    current: List[Tuple[int, int, int, int, int, int]] = []
+    current_patches = 0
+    global_offset = 0
+    row_cursor = 0
+
+    for item_idx, row_count in enumerate(item_row_counts):
+        local_offset = 0
+        for _ in range(row_count):
+            t, h, w = grid_rows[row_cursor]
+            row_cursor += 1
+            frame_patches = h * w
+            row_patches = t * frame_patches
+            if row_patches <= max_patches:
+                if current and current_patches + row_patches > max_patches:
+                    chunks.append(current)
+                    current = []
+                    current_patches = 0
+                current.append((item_idx, local_offset, global_offset, t, h, w))
+                current_patches += row_patches
+            else:
+                if current:
+                    chunks.append(current)
+                    current = []
+                    current_patches = 0
+                if t <= 1 or frame_patches <= 0:
+                    chunks.append([(item_idx, local_offset, global_offset, t, h, w)])
+                else:
+                    max_t = max(1, max_patches // frame_patches)
+                    for t_start in range(0, t, max_t):
+                        sub_t = min(max_t, t - t_start)
+                        delta = t_start * frame_patches
+                        chunks.append(
+                            [
+                                (
+                                    item_idx,
+                                    local_offset + delta,
+                                    global_offset + delta,
+                                    sub_t,
+                                    h,
+                                    w,
+                                )
+                            ]
+                        )
+            local_offset += row_patches
+            global_offset += row_patches
+
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 class Qwen3VLForConditionalGeneration(nn.Module):
     supports_cuda_vmm_feature_transport = True
     vision_weight_prefixes = ("visual.",)
@@ -1567,16 +1643,26 @@ class Qwen3VLForConditionalGeneration(nn.Module):
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         require_vision_tower(self.visual, type(self).__name__)
+        item_row_counts = [int(item.image_grid_thw.shape[0]) for item in items]
         image_grid_thw = torch.concat([item.image_grid_thw for item in items], dim=0)
-        return self._get_visual_feature(items, image_grid_thw)
+        return self._get_visual_feature(
+            items, image_grid_thw, item_row_counts=item_row_counts
+        )
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         require_vision_tower(self.visual, type(self).__name__)
+        item_row_counts = [int(item.video_grid_thw.shape[0]) for item in items]
         video_grid_thw = torch.concat([item.video_grid_thw for item in items], dim=0)
-        return self._get_visual_feature(items, video_grid_thw)
+        return self._get_visual_feature(
+            items, video_grid_thw, item_row_counts=item_row_counts
+        )
 
     def _get_visual_feature(
-        self, items: List[MultimodalDataItem], grid_thw: torch.Tensor
+        self,
+        items: List[MultimodalDataItem],
+        grid_thw: torch.Tensor,
+        *,
+        item_row_counts: Optional[List[int]] = None,
     ) -> torch.Tensor:
         assert grid_thw.dim() == 2, grid_thw.dim()
         if self.use_data_parallel:
@@ -1589,11 +1675,138 @@ class Qwen3VLForConditionalGeneration(nn.Module):
                 pixel_values_device=self.visual.device,
                 pixel_values_dtype=self.visual.dtype,
             )
+
+        max_patches = _resolve_vit_max_patches_per_call()
+        if max_patches > 0:
+            grid_rows = [(int(t), int(h), int(w)) for t, h, w in grid_thw.tolist()]
+            total_patches = sum(t * h * w for t, h, w in grid_rows)
+            if total_patches > max_patches:
+                row_counts = item_row_counts
+                if row_counts is None and len(items) == len(grid_rows):
+                    row_counts = [1] * len(items)
+                chunks = _plan_visual_patch_chunks(
+                    row_counts if row_counts is not None else [len(grid_rows)],
+                    grid_rows,
+                    max_patches,
+                )
+                if len(chunks) > 1:
+                    return self._run_chunked_visual_feature(
+                        items,
+                        grid_thw,
+                        grid_rows,
+                        chunks,
+                        row_counts=row_counts,
+                    )
+
         pixel_values, borrowed_items, packed_ready = self._materialize_visual_items(
             items, range(len(items)), preserve_for_reprefill=True
         )
         assert pixel_values.dim() == 2, pixel_values.dim()
         visual_features = self.visual(pixel_values, grid_thw=grid_thw)
+        if borrowed_items:
+            self._offload_packed_visual_inputs(
+                pixel_values, borrowed_items, packed_ready
+            )
+        return visual_features
+
+    def _run_chunked_visual_feature(
+        self,
+        items: List[MultimodalDataItem],
+        grid_thw: torch.Tensor,
+        grid_rows: List[Tuple[int, int, int]],
+        chunks: List[List[Tuple[int, int, int, int, int, int]]],
+        *,
+        row_counts: Optional[List[int]],
+    ) -> torch.Tensor:
+        """Encode grid rows in bounded-patch chunks, splitting long videos along `t`.
+
+        When item features are plain tensors (e.g. CPU-resident long videos),
+        each chunk's pixel rows are narrowed on the source device and uploaded
+        just for that ViT call so neither pixel materialization nor ViT
+        activations grow with the full video length.
+        """
+        can_slice_items = False
+        if row_counts is not None and sum(row_counts) == len(grid_rows):
+            cursor = 0
+            can_slice_items = True
+            for item, count in zip(items, row_counts):
+                expected_patches = sum(
+                    t * h * w for t, h, w in grid_rows[cursor : cursor + count]
+                )
+                cursor += count
+                feature = item.feature
+                model_specific_data = getattr(item, "model_specific_data", None) or {}
+                has_ipc_proxy = isinstance(
+                    getattr(item, "precomputed_embeddings", None),
+                    CudaIpcTensorTransportProxy,
+                ) or any(
+                    key != RETAINED_CUDA_IPC_FEATURE_PROXY_KEY
+                    and isinstance(value, CudaIpcTensorTransportProxy)
+                    for key, value in model_specific_data.items()
+                )
+                if (
+                    has_ipc_proxy
+                    or not isinstance(feature, torch.Tensor)
+                    or feature.dim() != 2
+                    or feature.shape[0] != expected_patches
+                ):
+                    can_slice_items = False
+                    break
+
+        if can_slice_items:
+            device = self.visual.device
+            if device.type == "cuda":
+                device_index = (
+                    device.index
+                    if device.index is not None
+                    else torch.cuda.current_device()
+                )
+                current_stream = torch.cuda.current_stream(device_index)
+                for item in items:
+                    model_specific_data = getattr(item, "model_specific_data", None)
+                    if model_specific_data is not None:
+                        pending_copy = model_specific_data.pop(
+                            CUDA_IPC_FEATURE_COPY_EVENT_KEY, None
+                        )
+                        if pending_copy is not None:
+                            current_stream.wait_event(pending_copy)
+                        model_specific_data.pop(BORROW_CUDA_IPC_FEATURE_KEY, None)
+
+            outputs = []
+            for chunk in chunks:
+                chunk_features = [
+                    items[item_idx].feature.narrow(0, local_off, sub_t * h * w)
+                    for item_idx, local_off, _, sub_t, h, w in chunk
+                ]
+                chunk_grid = grid_thw.new_tensor(
+                    [[sub_t, h, w] for _, _, _, sub_t, h, w in chunk]
+                )
+                chunk_pixels = materialize_multimodal_features(
+                    chunk_features, device=device, dtype=self.visual.dtype
+                )
+                assert chunk_pixels.dim() == 2, chunk_pixels.dim()
+                outputs.append(self.visual(chunk_pixels, grid_thw=chunk_grid))
+                del chunk_pixels
+            return torch.cat(outputs, dim=0)
+
+        pixel_values, borrowed_items, packed_ready = self._materialize_visual_items(
+            items, range(len(items)), preserve_for_reprefill=True
+        )
+        assert pixel_values.dim() == 2, pixel_values.dim()
+        outputs = []
+        for chunk in chunks:
+            chunk_start = chunk[0][2]
+            chunk_len = sum(sub_t * h * w for _, _, _, sub_t, h, w in chunk)
+            chunk_grid = grid_thw.new_tensor(
+                [[sub_t, h, w] for _, _, _, sub_t, h, w in chunk]
+            )
+            outputs.append(
+                self.visual(
+                    pixel_values.narrow(0, chunk_start, chunk_len),
+                    grid_thw=chunk_grid,
+                )
+            )
+        visual_features = torch.cat(outputs, dim=0)
         if borrowed_items:
             self._offload_packed_visual_inputs(
                 pixel_values, borrowed_items, packed_ready
