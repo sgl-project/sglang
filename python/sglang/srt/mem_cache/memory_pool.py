@@ -2668,6 +2668,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         quant_method=None,
         post_capture_active: bool = False,
         allocation_label: Optional[str] = None,
+        fixed_fabric_pool: bool = False,
     ):
         self.k_buffer = None
         self.v_buffer = None
@@ -2754,6 +2755,26 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         self.quant_method = (
             quant_method if quant_method is not None else UnquantizedKVCacheMethod()
         )
+
+        if fixed_fabric_pool:
+            unsupported = (
+                (
+                    type(self) is not MHATokenToKVPool,
+                    f"MHATokenToKVPool subclass {type(self).__name__}",
+                ),
+                (post_capture_active, "post-capture KV sizing"),
+                (self.is_quantized_kv_cache, "quantized KV cache"),
+                (enable_memory_saver, "memory saver"),
+                (self.enable_custom_mem_pool, "custom memory pool"),
+                (self.kv_cache_layout == "vectorized_5d", "vectorized_5d layout"),
+            )
+            reasons = [desc for bad, desc in unsupported if bad]
+            if reasons:
+                raise ValueError(
+                    "fixed FABRIC backing does not support " + ", ".join(reasons)
+                )
+        self.fixed_fabric_pool = bool(fixed_fabric_pool)
+        self._fixed_fabric_owner = None
 
         self._create_buffers()
 
@@ -3125,16 +3146,38 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                         padded = (
                             rows if self.use_hnd else ceil_align(rows, self.page_size)
                         )
-                        fused = [
-                            _zeros((2, padded, *k_shape[1:]))
-                            for _ in range(self.layer_num)
-                        ]
+                        fused = (
+                            self._alloc_fixed_fabric_buffers(
+                                [(2, padded, *k_shape[1:])] * self.layer_num
+                            )
+                            if self.fixed_fabric_pool
+                            else [
+                                _zeros((2, padded, *k_shape[1:]))
+                                for _ in range(self.layer_num)
+                            ]
+                        )
                         self.k_buffer = [buf[0, :rows] for buf in fused]
                         self.v_buffer = [buf[1, :rows] for buf in fused]
                         self._kv_fused, self._kv_rows = fused, rows
+                    elif self.fixed_fabric_pool:
+                        buffers = self._alloc_fixed_fabric_buffers(
+                            [k_shape] * self.layer_num + [v_shape] * self.layer_num
+                        )
+                        self.k_buffer = buffers[: self.layer_num]
+                        self.v_buffer = buffers[self.layer_num :]
                     else:
                         self.k_buffer = [_zeros(k_shape) for _ in range(self.layer_num)]
                         self.v_buffer = [_zeros(v_shape) for _ in range(self.layer_num)]
+
+    def _alloc_fixed_fabric_buffers(self, shapes):
+        from sglang.srt.mem_cache.fixed_fabric_pool import FixedFabricBufferOwner
+
+        self._fixed_fabric_owner = FixedFabricBufferOwner(
+            device=self.device,
+            dtype=self.store_dtype,
+            shapes=shapes,
+        )
+        return list(self._fixed_fabric_owner.tensors)
 
     # -- post-capture VA backing (opt-in; overridable per layout) --------------
 
@@ -5369,7 +5412,14 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         dcp_replicated: bool = False,
         post_capture_active: bool = False,
         rocm_fp8_cast_on_write: bool = False,
+        fixed_fabric_pool: bool = False,
     ):
+        if fixed_fabric_pool and post_capture_active:
+            raise ValueError(
+                "fixed FABRIC backing cannot be combined with post-capture KV sizing"
+            )
+        if fixed_fabric_pool and type(self) is not DSATokenToKVPool:
+            raise ValueError("fixed FABRIC backing requires the built-in DSA pool")
         if post_capture_active:
             size = (size + page_size - 1) // page_size * page_size
         super().__init__(
@@ -5387,6 +5437,8 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             Tuple[KvVmmBufferOwner, Callable[[int], int]]
         ] = []
 
+        self.fixed_fabric_pool = fixed_fabric_pool
+        self._fixed_fabric_owner = None
         self.kv_lora_rank = kv_lora_rank
         self.qk_rope_head_dim = qk_rope_head_dim
         self.use_dsa = use_dsa
@@ -5546,6 +5598,21 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             owner.ensure_prefix(tokens_for(rows))
 
     def _create_buffers(self):
+        if self.fixed_fabric_pool:
+            from sglang.srt.mem_cache.fixed_fabric_pool import FixedFabricBufferOwner
+
+            if self.custom_mem_pool is not None:
+                raise ValueError("fixed FABRIC backing cannot use a custom memory pool")
+            self._fixed_fabric_owner = FixedFabricBufferOwner(
+                device=self.device,
+                dtype=self.store_dtype,
+                shapes=[
+                    (self.layer_buffer_rows(i), 1, self.kv_cache_dim)
+                    for i in range(self.layer_num)
+                ],
+            )
+            self.kv_buffer = list(self._fixed_fabric_owner.tensors)
+            return
         if self.post_capture_active:
             self.kv_buffer = self._create_post_capture_owner_buffers(
                 [
@@ -6176,7 +6243,26 @@ class DSATokenToKVPool(MLATokenToKVPool):
         fp8_cast_on_write: bool = False,
         use_fp4_indexer: bool = False,
         post_capture_active: bool = False,
+        fixed_fabric_pool: bool = False,
     ):
+        if fixed_fabric_pool:
+            from sglang.srt.mem_cache.fixed_fabric_pool import (
+                validate_dsa_fabric_layout,
+            )
+
+            validate_dsa_fabric_layout(
+                size=size,
+                page_size=page_size,
+                layer_num=layer_num,
+                index_kpool=index_kpool,
+                index_kpool_compress=index_kpool_compress,
+                tail_extra_slots=tail_extra_slots,
+                skip_topk_layers=skip_topk_layers,
+                index_buf_size=index_buf_size,
+                dcp_replicated=dcp_replicated,
+                enable_memory_saver=enable_memory_saver,
+                use_fp4_indexer=use_fp4_indexer,
+            )
         override_dim = (
             kv_cache_dim if kv_cache_dim != kv_lora_rank + qk_rope_head_dim else None
         )
@@ -6200,6 +6286,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
             use_dsa=True,
             override_kv_cache_dim=override_dim,
             dcp_replicated=dcp_replicated,
+            fixed_fabric_pool=fixed_fabric_pool,
             post_capture_active=post_capture_active,
         )
         size = self.size  # page-aligned upper bound under post-capture backing

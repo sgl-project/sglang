@@ -153,7 +153,7 @@ logger = logging.getLogger(__name__)
 def _should_elide_dsa_index_k(
     *, is_draft_worker: bool, kv_cache_dtype: torch.dtype | None = None
 ) -> bool:
-    """Shared-topk layers get a 0-row index-K buffer; HiCache and PD must skip those entries."""
+    """Shared-topk layers get a 0-row index-K buffer; HiCache, PD and the direct linker skip them."""
     memory_config = get_memory()
     # Both PD peers use the same owners even when only decode enables offload.
     if _is_npu and (disagg := get_disagg()).disaggregation_mode != "null":
@@ -180,18 +180,20 @@ def _should_elide_dsa_index_k(
         # speculative path dense until its cache lifecycle is validated too.
         (not memory_config.enable_hisparse or get_spec().speculative_algorithm is None)
         and not is_draft_worker
-        and not memory_config.enable_unified_cache_external_linker
     )
 
 
 def _should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
-    # HiSparse copies every latent layer and unified-key HiCache needs every host layer.
+    # HiSparse, unified-key HiCache, and the direct external linker copy every
+    # latent layer, so they keep the consumers' latent buffers even where index
+    # keys are elided.
     memory_config = get_memory()
     disagg = get_disagg()
     return (
         _should_elide_dsa_index_k(is_draft_worker=is_draft_worker)
         and not memory_config.enable_hisparse
         and memory_config.hicache_storage_key_scheme != "unified"
+        and not memory_config.enable_unified_cache_external_linker
         and (
             disagg.disaggregation_mode == "null"
             or disagg.disaggregation_transfer_backend in ("mooncake", "nixl", "fake")
@@ -663,6 +665,10 @@ class KVCacheConfigurator:
 
     def configure(self, *, pre_model_load_memory: int) -> KVCacheConfigResult:
         """Apply a resolved MemoryPoolConfig and initialize pools."""
+        from sglang.srt.mem_cache.fixed_fabric_pool import needs_fixed_fabric_pool
+
+        if needs_fixed_fabric_pool(get_memory()):
+            self._validate_fixed_fabric_launch()
         if current_platform.is_cpu() and self.kv_cache_dtype == torch.float8_e4m3fn:
             if self.use_mla_backend:
                 raise ValueError("CPU FP8 KV cache is only supported for MHA.")
@@ -2876,6 +2882,51 @@ class KVCacheConfigurator:
         )
         return token_to_kv_pool
 
+    def _validate_fixed_fabric_launch(self):
+        # Each entry would build another pool class or layout, resize the pool,
+        # or route its allocation through a hook (memory saver, Foundry).
+        parallel, memory, exec_config = get_parallel(), get_memory(), get_exec()
+        unsupported = {
+            "non-DSA MLA pools": (
+                self.use_mla_backend
+                and not self.is_hybrid_swa
+                and not self.mambaish_config
+                and not selects_dsa_kv_pool(self)
+            ),
+            "hybrid linear/Mamba pools": self.mambaish_config is not None,
+            "speculative decoding": (
+                not self.spec_algorithm.is_none() or self.is_draft_worker
+            ),
+            "context parallelism": (
+                parallel.attn_cp_size != 1 or parallel.attn_dcp_size != 1
+            ),
+            "pipeline parallelism": parallel.pp_size != 1,
+            "KV cache sharding": self.kv_shard_rank is not None,
+            "hybrid SWA": self.is_hybrid_swa,
+            "unified memory": memory.enable_unified_memory,
+            "the page-major KV layout": memory.enable_page_major_kv_layout,
+            "the HND KV layout": envs.SGLANG_USE_HND_KVCACHE.get(),
+            "HiSparse": memory.enable_hisparse,
+            "the memory saver": exec_config.features.enable_memory_saver,
+            "CUDA graph persistence": (
+                exec_config.graph.cuda_graph_persistence is not None
+            ),
+            "post-capture KV sizing": self.post_capture_kv_active,
+            "quantized MXFP8 KV cache": self.kv_cache_dtype_str == "mxfp8",
+            "compressed KV pools": uses_compressed_kv_attention(
+                self.model_config.hf_config
+            ),
+            "MiniMax sparse KV pools": is_minimax_sparse(self.model_config.hf_config),
+            "Unlimited-OCR v2 KV pools": is_unlimited_ocr_v2(
+                self.model_config.hf_config
+            ),
+        }
+        found = [name for name, hit in unsupported.items() if hit]
+        if found:
+            raise ValueError(
+                "Fixed FABRIC KV pool does not support " + ", ".join(found)
+            )
+
     def _build_dsa_kv_pool(
         self,
         *,
@@ -2922,6 +2973,10 @@ class KVCacheConfigurator:
             pool_kwargs["layer_shard_size"] = dsa_cp_layer_shard_size
         else:
             PoolCls = dsa_pool_class
+        from sglang.srt.mem_cache.fixed_fabric_pool import needs_fixed_fabric_pool
+
+        if needs_fixed_fabric_pool(get_memory()):
+            pool_kwargs["fixed_fabric_pool"] = True
         if self.loc_space_scale > 1:
             pool_kwargs["dcp_replicated"] = True
         if _should_elide_dsa_index_k(is_draft_worker=self.is_draft_worker):
@@ -3553,6 +3608,15 @@ class KVCacheConfigurator:
             pool_kwargs["quant_method"] = quant_method
         else:
             pool_kwargs["post_capture_active"] = self.post_capture_kv_active
+        from sglang.srt.mem_cache.fixed_fabric_pool import needs_fixed_fabric_pool
+
+        if needs_fixed_fabric_pool(get_memory()):
+            if pool_cls is not MHATokenToKVPool:
+                raise ValueError(
+                    "Fixed FABRIC KV pool requires the built-in "
+                    f"MHATokenToKVPool, got {pool_cls.__name__}"
+                )
+            pool_kwargs["fixed_fabric_pool"] = True
         if self.kv_shard_rank is not None:
             # The striped pool subclasses the plain per-layer MHA pool; the
             # mxfp8 / NoOp / page-major variants have incompatible buffer
