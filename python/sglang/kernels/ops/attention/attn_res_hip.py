@@ -15,7 +15,70 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.srt.utils import is_gfx95_supported
+
+
+@cache_once
+def _attn_res_gfx950_module():
+    return load_jit(
+        "attn_res_gfx950",
+        cuda_files=["attention/attn_res_gfx950.cuh"],
+        cuda_wrappers=[("run", "AttnResGfx950Kernel::run")],
+        extra_cuda_cflags=["-O3"],
+    )
+
+
+def _use_attn_res_gfx950_hip(
+    prefix_sum: torch.Tensor,
+    bank: torch.Tensor,
+    cw: torch.Tensor,
+    ow: Optional[torch.Tensor],
+    out: torch.Tensor,
+    nvb: int,
+    addend: Optional[torch.Tensor],
+    prefix_out: Optional[torch.Tensor],
+) -> bool:
+    """Use native gfx950 streaming non-temporal HIP kernel for H=7168 prefill/large-batch."""
+    if not (
+        is_gfx95_supported()
+        and prefix_sum.shape[1] == 7168
+        and 1 <= nvb <= 8
+        and (prefix_sum.shape[0] <= 4096 or nvb >= 5)
+        and prefix_sum.dtype == torch.bfloat16
+        and bank.dtype == torch.bfloat16
+        and out.dtype == torch.bfloat16
+        and cw.dtype == torch.float32
+        and cw.is_contiguous()
+        and prefix_sum.stride(-1) == 1
+        and bank.stride(-1) == 1
+        and out.stride(-1) == 1
+        and prefix_sum.stride(0) % 8 == 0
+        and bank.stride(0) % 8 == 0
+        and bank.stride(1) % 8 == 0
+        and out.stride(0) % 8 == 0
+        and prefix_sum.data_ptr() % 16 == 0
+        and bank.data_ptr() % 16 == 0
+        and out.data_ptr() % 16 == 0
+    ):
+        return False
+    if ow is not None and not (
+        ow.dtype == torch.bfloat16 and ow.is_contiguous() and ow.data_ptr() % 16 == 0
+    ):
+        return False
+    if addend is not None:
+        if prefix_out is None or not (
+            addend.dtype == torch.bfloat16
+            and prefix_out.dtype == torch.bfloat16
+            and addend.stride(-1) == 1
+            and prefix_out.stride(-1) == 1
+            and addend.stride(0) % 8 == 0
+            and prefix_out.stride(0) % 8 == 0
+            and addend.data_ptr() % 16 == 0
+            and prefix_out.data_ptr() % 16 == 0
+        ):
+            return False
+    return True
 
 # _agg_kernel keeps a next_pow2(nvb) x next_pow2(H) fp32 tile in registers, and
 # that is the whole basis of its speed. Past this budget it spills and loses to
@@ -237,6 +300,28 @@ def attn_res_hip(
     # these are ever dereferenced.
     addend_arg = addend if has_add else prefix_sum
     prefix_out_arg = prefix_out if has_add else prefix_sum
+    ow_arg = ow if ow is not None else prefix_sum
+
+    if _use_attn_res_gfx950_hip(
+        prefix_sum, bank, cw, ow, out, nvb, addend, prefix_out
+    ):
+        _attn_res_gfx950_module().run(
+            prefix_sum,
+            addend_arg,
+            prefix_out_arg,
+            bank,
+            cw,
+            ow_arg,
+            out,
+            nvb,
+            float(score_eps),
+            float(out_eps),
+            has_add,
+            write_prefix,
+            ow is not None,
+        )
+        return
+
     ow_arg = ow if ow is not None else cw
 
     _agg_kernel[(T,)](
