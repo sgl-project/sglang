@@ -7,6 +7,7 @@ import logging
 import torch
 import torch.distributed as dist
 
+from sglang.srt.environ import envs
 from sglang.srt.eplb.fused_transfer_plan import plan
 
 logger = logging.getLogger(__name__)
@@ -133,17 +134,23 @@ def _exchange(p, rank, send, recv):
     return dist.batch_isend_irecv(ops) if ops else []
 
 
-def _run_chunk(weights, old, new, layer_ids, rank, ppn, ready):
+def _run_chunk(weights, old, new, layer_ids, rank, ppn, ready, *, changed=None):
     """Reserve staging for the entire chunk before installing any layer."""
     from sglang.kernels.ops.moe.eplb_copy_rows import (
         eplb_copy_rows,
         packed_row_width,
     )
 
-    layers = [i for i in layer_ids if not torch.equal(old[i], new[i])]
-    if not layers:
+    if changed is None:
+        changed = [
+            (i, old[i].tolist(), new[i].tolist())
+            for i in layer_ids
+            if not torch.equal(old[i], new[i])
+        ]
+    if not changed:
         return True
 
+    layers = [layer for layer, _, _ in changed]
     capacity = weights[layers[0]][0].size(0)
     world = old.size(1) // capacity
     # Pipeline multi-node chunks with two staging buffers so the next layer's
@@ -151,7 +158,7 @@ def _run_chunk(weights, old, new, layer_ids, rank, ppn, ready):
     # depth=2 OOMs on any rank.
     pipeline = world > ppn and len(layers) > 1
     plans = [
-        plan(old[i].tolist(), new[i].tolist(), rank, capacity, ppn) for i in layers
+        plan(old_row, new_row, rank, capacity, ppn) for _, old_row, new_row in changed
     ]
     max_rows = max(len(p.src) + sum(p.recv_counts) for p in plans)
     width = packed_row_width(_storage_rows(weights[layers[0]]))
@@ -230,36 +237,54 @@ def _is_supported_runtime(nnodes, layer_ids):
     return world >= 2 and world % nnodes == 0
 
 
-def _has_missing_sources(old, new, layer_ids):
-    """Return True if any changed layer requests a logical expert absent from old."""
+def _changed_layer_maps(old, new, layer_ids):
+    """Convert changed layer maps once; return None if any target expert has no source."""
+    changed = []
     for layer_id in layer_ids:
         if torch.equal(old[layer_id], new[layer_id]):
             continue
-        if not set(new[layer_id].tolist()).issubset(old[layer_id].tolist()):
-            return True
-    return False
+        old_row = old[layer_id].tolist()
+        new_row = new[layer_id].tolist()
+        if not set(new_row).issubset(old_row):
+            return None
+        changed.append((layer_id, old_row, new_row))
+    return changed
 
 
 def try_fused_transfer(
-    weights, before, after, layer_ids, nnodes, rank, *, log_metrics=False
+    weights,
+    before,
+    after,
+    layer_ids,
+    nnodes,
+    rank,
+    *,
+    log_metrics=False,
+    enabled=True,
 ):
     """Return False only before transfers start, with all ranks taking the same path."""
     if not _is_supported_runtime(nnodes, layer_ids):
         return False
     world = dist.get_world_size()
+    # Skip the WORLD collective when EP spans only a subset of WORLD (e.g. PP > 1),
+    # because different pipeline stages pass stage-local layer IDs.
+    if before.ep_size != world or after.ep_size != world:
+        return False
     device = torch.device("cuda", torch.cuda.current_device())
     old = before.physical_to_logical_map_cpu
     new = after.physical_to_logical_map_cpu
     capacity = before.num_local_physical_experts
     fmt = _wire_format(weights[layer_ids[0]], capacity, device)
-    # Metrics can be enabled on just one rank. It must still join the vote.
+    valid_maps = old.shape == new.shape and old.shape[1] == world * capacity
+    changed = _changed_layer_maps(old, new, layer_ids) if valid_maps else None
+    # Opt-out flags, explicit P2P chunk limits, and metrics may differ per rank,
+    # so every rank still joins the collective vote before deciding to fall back.
     supported = (
-        not log_metrics
+        enabled
+        and not log_metrics
+        and not envs.SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE.is_set()
         and rank == dist.get_rank()
-        and before.ep_size == after.ep_size == world
-        and old.shape == new.shape
-        and old.shape[1] == world * capacity
-        and not _has_missing_sources(old, new, layer_ids)
+        and changed is not None
         and fmt is not None
         and all(
             _wire_format(weights[i], capacity, device) == fmt for i in layer_ids[1:]
@@ -288,7 +313,9 @@ def try_fused_transfer(
         return False
     # Reuse the eligibility bit so neither vote needs a fresh CUDA allocation.
     ready = local[:1]
-    if not _run_chunk(weights, old, new, layer_ids, rank, world // nnodes, ready):
+    if not _run_chunk(
+        weights, old, new, layer_ids, rank, world // nnodes, ready, changed=changed
+    ):
         return False
     if rank == 0:
         logger.info("FlashRebalance: EPLB fused transfer for %d layers", len(layer_ids))

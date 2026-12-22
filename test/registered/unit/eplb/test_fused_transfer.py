@@ -590,7 +590,8 @@ class TestFusedTransfer(CustomTestCase):
         tensors = {0: [torch.zeros((4, 32, 32), dtype=torch.int32)]}
         fake_ctx = SimpleNamespace(is_config_namespace_published=lambda name: True)
 
-        # Explicitly disabled via --disable-flash-rebalance -> uses standard updater.
+        # Explicitly disabled via --disable-flash-rebalance -> passes enabled=False
+        # into the collective vote and falls back cleanly to the standard updater.
         with (
             patch.object(ElasticEPStateManager, "instance", return_value=None),
             patch.object(expert_location_updater, "get_context", return_value=fake_ctx),
@@ -602,7 +603,7 @@ class TestFusedTransfer(CustomTestCase):
                 ),
             ),
             patch.object(
-                fused_transfer, "try_fused_transfer", return_value=True
+                fused_transfer, "try_fused_transfer", return_value=False
             ) as fused_call,
             patch.object(
                 expert_location_updater.torch.distributed,
@@ -616,10 +617,11 @@ class TestFusedTransfer(CustomTestCase):
             expert_location_updater._update_expert_weights_raw(
                 tensors, meta, meta, [0], 1, 0
             )
-            fused_call.assert_not_called()
+            fused_call.assert_called_once()
+            self.assertFalse(fused_call.call_args.kwargs["enabled"])
             stock.assert_called_once()
 
-        # Default (disable_flash_rebalance=False) -> invokes FlashRebalance.
+        # Default (disable_flash_rebalance=False) -> invokes FlashRebalance with enabled=True.
         with (
             patch.object(ElasticEPStateManager, "instance", return_value=None),
             patch.object(expert_location_updater, "get_context", return_value=fake_ctx),
@@ -642,7 +644,97 @@ class TestFusedTransfer(CustomTestCase):
             )
             self.assertEqual(out, {})
             fused_call.assert_called_once()
+            self.assertTrue(fused_call.call_args.kwargs["enabled"])
             stock.assert_not_called()
+
+        # Mismatched opt-out (enabled=False on rank 0, True on rank 1) joins the
+        # collective vote so both ranks fall back together without deadlocking.
+        votes = []
+
+        def gather_mismatch(out, local):
+            votes.append(local[0].item())
+            peer = local.clone()
+            peer[0] = 1 - local[0]
+            out.copy_(torch.cat([local, peer]))
+
+        with (
+            _mock_nccl(2, gather_mismatch),
+            patch.object(fused_transfer, "_run_chunk") as move,
+        ):
+            self.assertFalse(
+                fused_transfer.try_fused_transfer(
+                    tensors, meta, meta, [0], 1, 0, enabled=False
+                )
+            )
+            self.assertFalse(
+                fused_transfer.try_fused_transfer(
+                    tensors, meta, meta, [0], 1, 0, enabled=True
+                )
+            )
+            self.assertEqual(votes, [0, 1])
+            move.assert_not_called()
+
+    def test_sub_world_ep_pp_skips_world_collective(self):
+        # Reproduce TP2/EP2/PP2 (world=4, ep_size=2) with stage-local layer IDs
+        # [0] and [1]: every rank must return False before entering the WORLD gather.
+        meta = SimpleNamespace(
+            ep_size=2,
+            num_local_physical_experts=4,
+            physical_to_logical_map_cpu=torch.arange(8).repeat(2, 1),
+        )
+        tensors = {
+            0: [torch.zeros((4, 32, 32), dtype=torch.int32)],
+            1: [torch.zeros((4, 32, 32), dtype=torch.int32)],
+        }
+        with (
+            patch.object(fused_transfer.dist, "is_available", return_value=True),
+            patch.object(fused_transfer.dist, "is_initialized", return_value=True),
+            patch.object(fused_transfer.dist, "get_backend", return_value="nccl"),
+            patch.object(fused_transfer.dist, "get_world_size", return_value=4),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.version, "hip", None),
+            patch.object(
+                fused_transfer.importlib.util, "find_spec", return_value=object()
+            ),
+            patch.object(fused_transfer.dist, "all_gather_into_tensor") as gather,
+            patch.object(fused_transfer, "_run_chunk") as move,
+        ):
+            for rank, layers in ((0, [0]), (1, [0]), (2, [1]), (3, [1])):
+                self.assertFalse(
+                    fused_transfer.try_fused_transfer(
+                        tensors, meta, meta, layers, 1, rank
+                    )
+                )
+            gather.assert_not_called()
+            move.assert_not_called()
+
+    def test_explicit_p2p_batch_chunk_size_falls_back_collectively(self):
+        from sglang.srt.environ import envs
+
+        meta = SimpleNamespace(
+            ep_size=2,
+            num_local_physical_experts=4,
+            physical_to_logical_map_cpu=torch.arange(8).view(1, 8),
+        )
+        tensors = {0: [torch.zeros((4, 32, 32), dtype=torch.int32)]}
+        votes = []
+
+        def gather(out, local):
+            votes.append(local[0].item())
+            peer = local.clone()
+            peer[0] = 1
+            out.copy_(torch.cat([local, peer]))
+
+        with (
+            envs.SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE.override(1),
+            _mock_nccl(2, gather),
+            patch.object(fused_transfer, "_run_chunk") as move,
+        ):
+            self.assertFalse(
+                fused_transfer.try_fused_transfer(tensors, meta, meta, [0], 1, 0)
+            )
+            self.assertEqual(votes, [0])
+            move.assert_not_called()
 
 
 if __name__ == "__main__":

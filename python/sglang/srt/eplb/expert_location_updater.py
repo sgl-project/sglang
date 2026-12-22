@@ -170,7 +170,7 @@ def _update_expert_weights_raw(
             update_layer_fn=update_expert_weights_single_layer,
         )
 
-    if ElasticEPStateManager.instance() is None and _is_flash_rebalance_enabled():
+    if ElasticEPStateManager.instance() is None:
         from sglang.srt.eplb.fused_transfer import try_fused_transfer
 
         if try_fused_transfer(
@@ -181,6 +181,7 @@ def _update_expert_weights_raw(
             nnodes,
             rank,
             log_metrics=log_metrics,
+            enabled=_is_flash_rebalance_enabled(),
         ):
             return {}
 
