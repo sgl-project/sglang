@@ -40,6 +40,7 @@ from sglang.srt.arg_groups.model_override_base import (
     _invoke_provider,
     _register_for,
     attention_backends_of,
+    decode_state_free_radix_of,
     ep_offset_joiner_of,
     flashinfer_fa2_serves_head_dims,
     get_default_attn_backend,
@@ -1710,6 +1711,14 @@ def _deterministic_attention_backend(view: Any) -> dict:
             f"You can explicitly set --attention-backend to one of {DETERMINISTIC_ATTENTION_BACKEND_CHOICES}."
         )
         return {"attention_backend": backend}
+    elif view.attention_backend == "dsa":
+        if not _deterministic_dsa_accepted(view):
+            raise ValueError(
+                "The dsa attention backend is supported for deterministic inference only "
+                "for models with a pooled DSA indexer (index_kpool > 1, e.g. GLM-5.3-Flash) on "
+                "gfx950 with --dsa-prefill-backend tilelang and --dsa-decode-backend "
+                "tilelang, without speculative decoding."
+            )
     elif view.attention_backend not in DETERMINISTIC_ATTENTION_BACKEND_CHOICES:
         # User explicitly specified an incompatible attention backend
         raise ValueError(
@@ -1717,6 +1726,26 @@ def _deterministic_attention_backend(view: Any) -> dict:
             f"but you explicitly specified '{view.attention_backend}'."
         )
     return {}
+
+
+def _deterministic_dsa_accepted(view: Any) -> bool:
+    # Verified on gfx950 with GLM-5.3-Flash (MXFP4 checkpoint; DSA k-pool indexer) with
+    # the TileLang prefill and decode kernels, with the radix cache off. The check is
+    # about attention only; DSA models without the pooled indexer take another top-k
+    # path, not verified.
+    return (
+        is_gfx95_supported()
+        and _dsa_index_kpool(view) > 1
+        and view.dsa_prefill_backend == "tilelang"
+        and view.dsa_decode_backend == "tilelang"
+        and view.speculative_algorithm is None
+    )
+
+
+def _dsa_index_kpool(view: Any) -> int:
+    from sglang.srt.configs.model_config import get_dsa_index_kpool
+
+    return get_dsa_index_kpool(model_config_of(view).hf_config)
 
 
 @register_post_process
@@ -1973,15 +2002,24 @@ def _intel_xpu_pages_by_default(view: Any) -> bool:
     )
 
 
+def _intel_xpu_mamba_no_buffer(view: Any) -> bool:
+    # State-free decode caches only KV, so no_buffer's page limit does not apply.
+    if view.page_size is not None or decode_state_free_radix_of(view):
+        return False
+    # Mamba resolves after this snap, so predict its pick from the unsnapped view.
+    resolved = _mamba_radix_cache_resolution(view)
+    uses = view.uses_mamba_radix_cache or resolved.get("uses_mamba_radix_cache", False)
+    strategy = resolved.get(
+        "mamba_radix_cache_strategy", view.mamba_radix_cache_strategy
+    )
+    return uses and strategy == "no_buffer"
+
+
 @register_post_process
 def _intel_xpu_page_constraint(view: Any) -> dict:
     prefill_backend, decode_backend = attention_backends_of(view)
     if "intel_xpu" in (prefill_backend, decode_backend):
-        mamba_no_buffer = (
-            view.page_size is None
-            and view.uses_mamba_radix_cache
-            and view.mamba_radix_cache_strategy == "no_buffer"
-        )
+        mamba_no_buffer = _intel_xpu_mamba_no_buffer(view)
         if use_mla_backend(view):
             # sgl_kernel's mla_decode accepts only these; it has no page_size 1 path.
             supported_page_sizes = [16, 32, 64, 128]
@@ -2276,6 +2314,10 @@ def _a2a_fusion_adjustments(view: Any) -> dict:
     if view.moe_a2a_backend == "deepep_v2":
         # Fused shared experts are not validated with DeepEP v2.
         return {"disable_shared_experts_fusion": True}
+    if view.moe_a2a_backend == "mscclpp":
+        # The combine output is complete, so shared experts stay unfused and
+        # replicated; every rank adds the full shared output after combine.
+        return {"disable_shared_experts_fusion": True}
     return {}
 
 
@@ -2291,6 +2333,7 @@ _A2A_EP_SPANNING_BACKENDS = frozenset(
         "flashinfer_nvlink_one_sided",
         "flashinfer_megamoe",
         "mori",
+        "mscclpp",
         "pplx",
         "ascend_ops",
         "deepep_v2",
