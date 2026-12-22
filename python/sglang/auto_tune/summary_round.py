@@ -26,9 +26,11 @@ For each mode, ``summary_<mode>.csv`` has one row per backend and size:
 
 and ``summary_<mode>.json`` holds:
 
-    metadata           timestamp, mode, architecture, partition, tp_size, aiter_pin, sglang_pin, qr_env, allow_lossy
+    metadata           timestamp, mode, architecture, partition, tp_size, aiter_pin, sglang_pin, qr_env, fly_algorithm,
+                       allow_lossy
     champions_by_size  per-size {size, champion, runner_up, timing_champion, timing_runner_up,
                        median_error_champion, median_error_runner_up, gain_pct}
+    openers            per champion, how the tuner opened it (``ScannedParams``): the server opens it the same way
     notes              why backends are absent or ran with defaults (from ``notes.jsonl``), counted over rounds
 
 A lossy backend does not compete unless ``--allow-lossy``, and the ones the filter left out are printed under the
@@ -218,6 +220,18 @@ def _setups(raw_dirs: Sequence[str | Path]) -> Dict[str, Dict[str, str]]:
     return merged
 
 
+def _openers(raw_dirs: Sequence[str | Path]) -> Dict[str, Dict[str, Dict[str, Any]]]:
+    """mode -> backend -> how the worker opened it. ValueError when two rounds opened it differently."""
+    openers: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
+    for backend, mode, csv_path in csv_files(raw_dirs):
+        opener = read_meta(csv_path).get("opener")
+        if opener is None:
+            continue
+        if openers[mode].setdefault(backend, opener) != opener:
+            raise ValueError(f"{mode}: {backend} was opened differently between rounds")
+    return openers
+
+
 def _csvs_without_meta(raw_dirs: Sequence[str | Path]) -> List[Path]:
     """The raw CSVs with no ``.meta.json``, whose setup is unknown and so does not constrain the pool."""
     return [
@@ -291,11 +305,13 @@ def _summary_json(
     mode: str,
     champions: Sequence[Dict[str, Any]],
     setup: Dict[str, str],
+    openers: Dict[str, Dict[str, Any]],
     allow_lossy: bool,
     notes: Sequence[Dict[str, Any]],
     timestamp: str,
 ) -> Dict[str, Any]:
-    """One JSON payload per mode: metadata, per-size champion/runner-up records, and notes."""
+    """One JSON payload per mode: metadata, per-size champion/runner-up records, openers, and notes."""
+    winners = dict.fromkeys(row["champion"] for row in champions)
     mode_notes = [n for n in notes if n["mode"] in ("", mode)]
     return {
         "metadata": {
@@ -310,9 +326,11 @@ def _summary_json(
                 "qr_quant": setup.get("qr_quant", ""),
                 "qr_cast_bf16_to_fp16": setup.get("qr_cast_bf16_to_fp16", ""),
             },
+            "fly_algorithm": setup.get("fly_algorithm", ""),
             "allow_lossy": allow_lossy,
         },
         "champions_by_size": list(champions),
+        "openers": {name: openers[name] for name in winners if name in openers},
         "notes": mode_notes,
     }
 
@@ -408,6 +426,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     try:
         summaries = summarize(args.raw_dirs, args.max_precision_error)
         modes_setup = _setups(args.raw_dirs)
+        openers = _openers(args.raw_dirs)
     except ValueError as error:
         sys.exit(
             f"{error}. Summarize the raw directories of one setup and one version at a time."
@@ -449,6 +468,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             mode,
             table,
             modes_setup.get(mode, {}),
+            openers.get(mode, {}),
             args.allow_lossy,
             notes,
             timestamp,

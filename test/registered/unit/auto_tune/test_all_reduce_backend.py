@@ -336,7 +336,11 @@ class MainTest(CustomTestCase):
                 self.assertEqual(tuple(reader.fieldnames), COLUMNS)
             self.assertEqual(len(rows), 2 * 2)
             self.assertEqual({written["round"] for written in rows}, {"2"})
-            self.assertEqual(read_meta(files[0][2]), {"tp_size": "2"})
+            # The opener goes with the setup, so the server can open the champion the same way.
+            self.assertEqual(
+                read_meta(files[0][2]),
+                {"tp_size": "2", "opener": {"qualname": BACKEND}},
+            )
 
     def test_a_graph_run_says_whether_the_class_captured_in_a_scope_of_its_own(self):
         for capture, meta, said in (

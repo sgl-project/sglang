@@ -445,6 +445,16 @@ class MainTest(CustomTestCase):
             self.assertEqual(payload["champions_by_size"][0]["champion"], CLASS_A)
             self.assertEqual(payload["notes"], [])
 
+    def test_the_json_says_how_to_open_each_champion(self):
+        opener = {"qualname": CLASS_A, "method": "all_reduce"}
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_dir, out = Path(tmp, "raw"), Path(tmp, "out")
+            self.write_runs(raw_dir, meta={**META, "opener": opener})
+            main([str(raw_dir), "--output-dir", str(out)])
+            payload = json.loads((out / "summary_eager.json").read_text())
+            self.assertEqual(payload["openers"], {CLASS_A: opener})
+            self.assertEqual(payload["metadata"]["fly_algorithm"], "mesh")
+
     def test_runs_of_different_setups_or_timing_parameters_are_not_pooled(self):
         for other in ({"gfx": "gfx942", "aiter_pin": "581579ab"}, {"burst": "4"}):
             with tempfile.TemporaryDirectory() as tmp:
