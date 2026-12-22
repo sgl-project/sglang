@@ -2344,8 +2344,7 @@ fn caller_input_ids_visual_deltas(
                 },
             )
         } else {
-            let matches_expanded = (run <= tokens && tokens.saturating_sub(run) <= 2)
-                || (!is_exact && img_idx + run > per_image.len());
+            let matches_expanded = !is_exact || (run <= tokens && tokens.saturating_sub(run) <= 2);
             let as_expanded = if matches_expanded {
                 solve(runs, per_image, run_idx + 1, img_idx + 1, width, memo)
             } else {
