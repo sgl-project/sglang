@@ -3648,6 +3648,48 @@ class TestLing3Detector(unittest.TestCase):
         self.assertEqual(result.calls[0].name, "get_date")
         self.assertEqual(json.loads(result.calls[0].parameters), {})
 
+    def test_non_streaming_preserves_text_around_tool_calls(self):
+        weather = (
+            "<tool_call>get_weather"
+            "<arg_key>city</arg_key><arg_value>Beijing</arg_value>"
+            "</tool_call>"
+        )
+        date = "<tool_call>get_date</tool_call>"
+        chunks = ["\nBefore \n", weather, "\nBetween\t", date, "\nAfter.\n"]
+        source = "".join(chunks)
+
+        parser = FunctionCallParser(self.tools, "ling3")
+        text, calls = parser.parse_non_stream(source)
+        self.assertEqual(text, "\nBefore\nBetween\nAfter.\n")
+        self.assertEqual(
+            [(call.name, json.loads(call.parameters)) for call in calls],
+            [("get_weather", {"city": "Beijing"}), ("get_date", {})],
+        )
+
+        parser = FunctionCallParser(self.tools, "ling3")
+        streamed = [parser.parse_stream_chunk(chunk)[0] for chunk in chunks]
+        streamed.append(parser.parse_stream_end()[0])
+        self.assertEqual(text, "".join(streamed))
+
+    def test_non_streaming_preserves_text_at_end(self):
+        call = "<tool_call>get_date</tool_call>"
+        cases = [
+            (call + "Done.\n", "Done.\n"),
+            (call + "\n", ""),
+            (call + " Tail <tool_", " Tail <tool_"),
+            (call + " Tail \n<tool_call>get_da", " Tail"),
+            ("\nPlain text\n", "\nPlain text\n"),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                parser = FunctionCallParser(self.tools, "ling3")
+                text, calls = parser.parse_non_stream(source)
+                self.assertEqual(text, expected)
+                self.assertEqual(
+                    [call.name for call in calls],
+                    ["get_date"] if source.startswith(call) else [],
+                )
+
     def test_streaming_empty_args_emits_single_empty_object(self):
         tool_calls = _collect_tool_list(
             self.detector, self.tools, ["<tool_call>get_date", "</tool_call>"]
