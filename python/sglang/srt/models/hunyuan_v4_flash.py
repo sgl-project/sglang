@@ -589,16 +589,16 @@ class FlashIndexPool(nn.Module):
         """Top groups strictly before each query's group, expanded to tokens, plus
         the query's own group up to the query, packed at the front."""
         positions = layout.positions
-        if decode:
-            num_groups = layout.max_tokens // self.ratio
-        else:
-            seq_cpu = layout.seq_lens_cpu
-            if seq_cpu is not None and len(seq_cpu):
-                num_groups = max((int(seq_cpu.max()) - 1) // self.ratio, 1)
-            else:
-                num_groups = max(int(positions.max().item()) // self.ratio, 1)
-        # flashinfer's top-k needs aligned rows; padded columns score -inf.
         use_cuda = q_fp8.is_cuda and not is_npu()
+        seq_cpu = layout.seq_lens_cpu
+        is_capturing = is_npu() and torch.npu.is_current_stream_capturing()
+        if decode and (use_cuda or is_capturing or seq_cpu is None or not len(seq_cpu)):
+            num_groups = layout.max_tokens // self.ratio
+        elif seq_cpu is not None and len(seq_cpu):
+            num_groups = max((int(seq_cpu.max()) - 1) // self.ratio, 1)
+        else:
+            num_groups = max(int(positions.max().item()) // self.ratio, 1)
+        # flashinfer's top-k needs aligned rows; padded columns score -inf.
         if use_cuda:
             num_groups = triton.cdiv(num_groups, 128) * 128
         pages = layout.get_page_table()
@@ -606,7 +606,15 @@ class FlashIndexPool(nn.Module):
         buf, page_size = self._index_buffer()
         count = min(self.group_budget, num_groups)
         rows = positions.shape[0]
-        chunk = max(1, self._LOGITS_BUDGET // (4 * num_groups)) if not decode else rows
+        if not decode:
+            row_bytes = (
+                4 * num_groups
+                if use_cuda
+                else max(4 * num_groups, 2 * num_groups * INDEX_DIM)
+            )
+            chunk = max(1, self._LOGITS_BUDGET // max(row_bytes, 1))
+        else:
+            chunk = rows
 
         if decode and count > 0 and use_cuda:
             from flashinfer.topk import top_k_ragged_transform

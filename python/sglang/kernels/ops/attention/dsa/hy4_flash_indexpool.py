@@ -1244,13 +1244,18 @@ _HADAMARD_128_CACHE: dict[torch.device, torch.Tensor] = {}
 def _get_hadamard_128(device: torch.device) -> torch.Tensor:
     mat = _HADAMARD_128_CACHE.get(device)
     if mat is None:
-        rows = [[1.0]]
-        while len(rows) < INDEX_DIM:
-            rows = [r + r for r in rows] + [r + [-v for v in r] for r in rows]
-        mat = (
-            torch.tensor(rows, dtype=torch.float32, device=device) * (INDEX_DIM**-0.5)
-        ).contiguous()
-        _HADAMARD_128_CACHE[device] = mat
+        # Build purely on-device (no H2D torch.tensor(list) copy) so it is safe
+        # even if first invoked under ACLGraph/CUDAGraph capture.
+        mat = torch.ones((1, 1), dtype=torch.float32, device=device)
+        while mat.shape[0] < INDEX_DIM:
+            mat = torch.cat(
+                [torch.cat([mat, mat], dim=1), torch.cat([mat, -mat], dim=1)],
+                dim=0,
+            )
+        mat = (mat * (INDEX_DIM**-0.5)).contiguous()
+        capturing = is_npu() and torch.npu.is_current_stream_capturing()
+        if not capturing:
+            _HADAMARD_128_CACHE[device] = mat
     return mat
 
 
@@ -1326,13 +1331,15 @@ def _write_pooled_keys_eager(
     index_buf: torch.Tensor,
     page_size: int,
 ) -> None:
-    valid = write_slots >= 0
-    if not bool(valid.any()):
+    if write_slots.numel() == 0:
         return
-    dst = write_slots[valid].to(torch.int64)
-    vals = pooled_rot[valid]
+    valid = write_slots >= 0
     if index_buf.dtype == torch.uint8 and index_buf.ndim == 2:
-        pages = dst // page_size
+        if not bool(valid.any()):
+            return
+        dst = write_slots[valid].to(torch.int64)
+        vals = pooled_rot[valid]
+        pages = (dst // page_size).clamp(0, index_buf.shape[0] - 1)
         rows = dst % page_size
         amax = vals.abs().amax(dim=-1).clamp_min(1e-4)
         scale = torch.exp2(torch.ceil(torch.log2(amax / FP8_MAX)))
@@ -1340,22 +1347,25 @@ def _write_pooled_keys_eager(
         q_bytes = q.to(torch.float8_e4m3fn).view(torch.uint8)
         scale_bytes = scale.to(torch.float32).contiguous().view(torch.uint8).view(-1, 4)
         page_view = index_buf.view(index_buf.shape[0], -1)
-        for i in range(dst.shape[0]):
-            p = int(pages[i].item())
-            r = int(rows[i].item())
-            page_view[p, r * 128 : (r + 1) * 128] = q_bytes[i]
-            s_off = page_size * 128 + r * 4
-            page_view[p, s_off : s_off + 4] = scale_bytes[i]
+        d_col = torch.arange(INDEX_DIM, device=dst.device, dtype=torch.int64)
+        s_col = torch.arange(4, device=dst.device, dtype=torch.int64)
+        page_view[pages.unsqueeze(1), rows.unsqueeze(1) * INDEX_DIM + d_col] = q_bytes
+        page_view[
+            pages.unsqueeze(1), page_size * INDEX_DIM + rows.unsqueeze(1) * 4 + s_col
+        ] = scale_bytes
     else:
+        # Static-shape, zero-sync write for NPU BF16 index_k_buffer (ACLGraph-safe).
         flat = index_buf.view(-1, INDEX_DIM)
-        safe_dst = dst.clamp(0, flat.shape[0] - 1)
-        flat[safe_dst] = vals.to(flat.dtype)
+        safe_dst = write_slots.to(torch.int64).clamp(0, flat.shape[0] - 1)
+        vals = pooled_rot.to(flat.dtype)
+        flat[safe_dst] = torch.where(valid.unsqueeze(-1), vals, flat[safe_dst])
 
 
 def _read_pooled_keys_eager(
     slots: torch.Tensor,
     index_buf: torch.Tensor,
     page_size: int,
+    out_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     orig_shape = slots.shape
     flat_slots = slots.reshape(-1).to(torch.int64)
@@ -1363,22 +1373,22 @@ def _read_pooled_keys_eager(
         pages = (flat_slots // page_size).clamp(0, index_buf.shape[0] - 1)
         rows = flat_slots % page_size
         n = flat_slots.shape[0]
-        k_bytes = torch.empty((n, INDEX_DIM), dtype=torch.uint8, device=slots.device)
-        s_bytes = torch.empty((n, 4), dtype=torch.uint8, device=slots.device)
         page_view = index_buf.view(index_buf.shape[0], -1)
-        for i in range(n):
-            p = int(pages[i].item())
-            r = int(rows[i].item())
-            k_bytes[i] = page_view[p, r * 128 : (r + 1) * 128]
-            s_off = page_size * 128 + r * 4
-            s_bytes[i] = page_view[p, s_off : s_off + 4]
-        k = k_bytes.view(torch.float8_e4m3fn).to(torch.bfloat16).float()
+        d_col = torch.arange(INDEX_DIM, device=slots.device, dtype=torch.int64)
+        s_col = torch.arange(4, device=slots.device, dtype=torch.int64)
+        k_bytes = page_view[pages.unsqueeze(1), rows.unsqueeze(1) * INDEX_DIM + d_col]
+        s_bytes = page_view[
+            pages.unsqueeze(1), page_size * INDEX_DIM + rows.unsqueeze(1) * 4 + s_col
+        ]
+        k = k_bytes.contiguous().view(torch.float8_e4m3fn).to(torch.bfloat16).float()
         ks = s_bytes.contiguous().view(torch.float32).view(n, 1)
-        out = k * ks
+        out = (k * ks).to(out_dtype)
     else:
         flat = index_buf.view(-1, INDEX_DIM)
         safe = flat_slots.clamp(0, flat.shape[0] - 1)
-        out = flat[safe].float()
+        out = flat[safe]
+        if out.dtype != out_dtype:
+            out = out.to(out_dtype)
     return out.view(*orig_shape, INDEX_DIM)
 
 
@@ -1471,19 +1481,21 @@ def _indexpool_decode_update_eager(
     slots = out_loc.to(torch.int64).clamp(0, raw_keys.shape[0] - 1)
     raw_keys[slots] = key
 
+    # Static-shape, zero-sync group completion (no .any() / nonzero -> ACLGraph-safe).
     pos = seq_lens.to(torch.int64) - 1
     completed = (pos >= 0) & (pos % ratio == ratio - 1)
-    if not bool(completed.any()):
-        return
-    req_idx = torch.nonzero(completed, as_tuple=False).squeeze(-1)
-    first = pos[req_idx] - (ratio - 1)
-    tok = first.unsqueeze(-1) + torch.arange(ratio, device=pos.device)
+    req_idx = torch.arange(pos.shape[0], device=pos.device, dtype=torch.int64)
+    first = (pos - (ratio - 1)).clamp_min(0)
+    tok = first.unsqueeze(-1) + torch.arange(
+        ratio, device=pos.device, dtype=torch.int64
+    )
     page_col = (tok // kv_page_size).clamp(0, pages.shape[1] - 1)
     req_pages = pages[req_idx.unsqueeze(-1), page_col].to(torch.int64)
     member_slots = (req_pages * kv_page_size + tok % kv_page_size).clamp(
         0, raw_keys.shape[0] - 1
     )
     dst = member_slots[:, 0]
+    write_slots = torch.where(completed, dst, torch.full_like(dst, -1))
     if mrope_section is not None and rope_xyz is not None:
         first_positions = rope_xyz[dst]
     else:
@@ -1492,7 +1504,7 @@ def _indexpool_decode_update_eager(
         raw_keys,
         member_slots,
         first_positions,
-        dst,
+        write_slots,
         wv_t,
         wg_t,
         ape,
@@ -1516,40 +1528,52 @@ def _indexpool_logits_eager(
     num_groups: int,
     kv_page_size: int = TOKENS_PER_PAGE,
 ) -> torch.Tensor:
-    rows, _, _ = q_in.shape
+    rows = q_in.shape[0]
     device = q_in.device
     ratio = 4
-    out = torch.full(
-        (rows, num_groups), float("-inf"), dtype=torch.float32, device=device
+    if rows == 0 or num_groups <= 0:
+        return torch.full(
+            (rows, max(num_groups, 0)),
+            float("-inf"),
+            dtype=torch.float32,
+            device=device,
+        )
+    upper = torch.where(
+        positions >= 0,
+        positions.to(torch.int64) // ratio,
+        torch.zeros(rows, dtype=torch.int64, device=device),
     )
-    upper = torch.where(positions >= 0, positions // ratio, torch.zeros_like(positions))
-    max_upper = int(upper.max().item()) if rows > 0 else 0
-    if max_upper <= 0:
-        return out
-    g_active = min(max_upper, num_groups)
-    groups = torch.arange(g_active, device=device, dtype=torch.int64)
-    tok = groups * ratio
-    page_col = (tok // kv_page_size).clamp(0, pages.shape[1] - 1)
-
-    q_f = q_in.float()
+    use_bf16_bmm = (
+        q_in.dtype == torch.bfloat16
+        and index_buf.dtype == torch.bfloat16
+        and q_in.device.type != "cpu"
+    )
+    read_dtype = torch.bfloat16 if use_bf16_bmm else torch.float32
+    q_mat = q_in if use_bf16_bmm else q_in.float()
     w_f = weights.float()
-    unique_batches = torch.unique(row_to_batch)
-    for b_val in unique_batches.tolist():
-        row_mask = row_to_batch == b_val
-        r_idx = torch.nonzero(row_mask, as_tuple=False).squeeze(-1)
-        b_upper = upper[r_idx]
-        b_max = int(b_upper.max().item())
-        if b_max <= 0:
-            continue
-        b_g = min(b_max, g_active)
-        b_pages = pages[b_val, page_col[:b_g]].to(torch.int64)
-        b_slots = b_pages * kv_page_size + tok[:b_g] % kv_page_size
-        k_f = _read_pooled_keys_eager(b_slots, index_buf, page_size)
-        s = torch.matmul(q_f[r_idx], k_f.t())
-        s = torch.relu(s) * w_f[r_idx].unsqueeze(-1)
-        logits_b = s.sum(dim=1)
-        live = groups[:b_g].unsqueeze(0) < b_upper.unsqueeze(1)
-        out[r_idx, :b_g] = torch.where(live, logits_b, float("-inf"))
+    row_b = row_to_batch.to(torch.int64).unsqueeze(1)
+    max_page_col = pages.shape[1] - 1
+
+    # Chunk along G when rows * num_groups is large to bound peak memory while
+    # staying 100% static-shape (zero .item() / .tolist() / unique / nonzero).
+    g_chunk = 4096 if rows * num_groups > 65536 else num_groups
+    out = torch.empty((rows, num_groups), dtype=torch.float32, device=device)
+    for g0 in range(0, num_groups, g_chunk):
+        g1 = min(num_groups, g0 + g_chunk)
+        groups = torch.arange(g0, g1, device=device, dtype=torch.int64)
+        tok = groups * ratio
+        page_col = (tok // kv_page_size).clamp(0, max_page_col)
+        row_pages = pages[row_b, page_col.unsqueeze(0)].to(torch.int64)
+        slots = row_pages * kv_page_size + (tok % kv_page_size).unsqueeze(0)
+        k_g = _read_pooled_keys_eager(slots, index_buf, page_size, out_dtype=read_dtype)
+        s = torch.bmm(q_mat, k_g.transpose(1, 2))
+        if s.dtype != torch.float32:
+            s = s.float()
+        logits_g = (torch.relu(s) * w_f.unsqueeze(-1)).sum(dim=1)
+        live = groups.unsqueeze(0) < upper.unsqueeze(1)
+        out[:, g0:g1] = torch.where(
+            live, logits_g, torch.full_like(logits_g, float("-inf"))
+        )
     return out
 
 
@@ -1587,7 +1611,6 @@ def _indexpool_expand_eager(
     k = picked.shape[1]
     assert (k + 1) * ratio <= topk, f"{k} picked groups and the tail exceed topk {topk}"
     device = positions.device
-    out = torch.full((rows, topk), -1, dtype=torch.int32, device=device)
 
     pos = positions.to(torch.int64)
     upper = torch.where(pos >= 0, pos // ratio, torch.zeros_like(pos))
@@ -1599,20 +1622,27 @@ def _indexpool_expand_eager(
     dst_group = torch.cumsum(valid.to(torch.int64), dim=1) - 1
     n_hist = valid.to(torch.int64).sum(dim=1)
 
+    # Extra trash column at index `topk` absorbs masked writes via static-shape
+    # scatter_ (zero bool(.any()) syncs, zero boolean indexing -> ACLGraph-safe).
+    out = torch.full((rows, topk + 1), -1, dtype=torch.int32, device=device)
     offsets_r = torch.arange(ratio, device=device, dtype=torch.int64)
-    hist_tok = (group.unsqueeze(-1) * ratio + offsets_r).reshape(rows, k * ratio)
-    hist_vals = _tokens_to_output_indices_eager(
-        hist_tok, pages, row_to_batch, ragged_offsets, kv_page_size, logical_only
-    )
-    hist_valid = valid.unsqueeze(-1).expand(rows, k, ratio).reshape(rows, k * ratio)
-    hist_dst = (dst_group.unsqueeze(-1) * ratio + offsets_r).reshape(rows, k * ratio)
-    if bool(hist_valid.any()):
-        row_idx = (
-            torch.arange(rows, device=device, dtype=torch.int64)
-            .unsqueeze(1)
-            .expand(rows, k * ratio)
+
+    if k > 0:
+        hist_tok = (group.unsqueeze(-1) * ratio + offsets_r).reshape(rows, k * ratio)
+        hist_vals = _tokens_to_output_indices_eager(
+            hist_tok, pages, row_to_batch, ragged_offsets, kv_page_size, logical_only
         )
-        out[row_idx[hist_valid], hist_dst[hist_valid]] = hist_vals[hist_valid]
+        hist_valid = valid.unsqueeze(-1).expand(rows, k, ratio).reshape(rows, k * ratio)
+        hist_dst = (dst_group.unsqueeze(-1) * ratio + offsets_r).reshape(
+            rows, k * ratio
+        )
+        safe_hist_dst = torch.where(
+            hist_valid, hist_dst.clamp(0, topk - 1), torch.full_like(hist_dst, topk)
+        )
+        safe_hist_vals = torch.where(
+            hist_valid, hist_vals, torch.full_like(hist_vals, -1)
+        )
+        out.scatter_(1, safe_hist_dst, safe_hist_vals)
 
     tail_tok = upper.unsqueeze(1) * ratio + offsets_r.unsqueeze(0)
     tail_live = (pos.unsqueeze(1) >= 0) & (tail_tok <= pos.unsqueeze(1))
@@ -1620,14 +1650,12 @@ def _indexpool_expand_eager(
         tail_tok, pages, row_to_batch, ragged_offsets, kv_page_size, logical_only
     )
     tail_dst = n_hist.unsqueeze(1) * ratio + offsets_r.unsqueeze(0)
-    if bool(tail_live.any()):
-        row_idx_t = (
-            torch.arange(rows, device=device, dtype=torch.int64)
-            .unsqueeze(1)
-            .expand(rows, ratio)
-        )
-        out[row_idx_t[tail_live], tail_dst[tail_live]] = tail_vals[tail_live]
-    return out
+    safe_tail_dst = torch.where(
+        tail_live, tail_dst.clamp(0, topk - 1), torch.full_like(tail_dst, topk)
+    )
+    safe_tail_vals = torch.where(tail_live, tail_vals, torch.full_like(tail_vals, -1))
+    out.scatter_(1, safe_tail_dst, safe_tail_vals)
+    return out[:, :topk].contiguous()
 
 
 def _window_indices_eager(
