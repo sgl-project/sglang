@@ -2548,8 +2548,19 @@ class OpenAIServingChat(OpenAIServingBase):
         sends_text_only_prompt_as_ids: bool,
         has_media: bool,
     ) -> bool:
-        # No caller reads the text of a prompt that goes to the engine as ids.
-        return is_multimodal and not (
+        if not is_multimodal:
+            return False
+        # A prompt that goes to the engine as ids has one reader of its text left:
+        # _prompt_ends_with_open_reasoning, for a detector with an optional opener.
+        detector = self._reasoning_detector
+        tokenizer = self.tokenizer_manager.tokenizer
+        if (
+            isinstance(detector, BaseReasoningFormatDetector)
+            and tokenizer is not None
+            and detector.get_optional_think_start_token_id(tokenizer) is not None
+        ):
+            return True
+        return not (
             sends_text_only_prompt_as_ids
             and self._text_only_prompt_ids_are_reusable(
                 is_multimodal, has_media=has_media

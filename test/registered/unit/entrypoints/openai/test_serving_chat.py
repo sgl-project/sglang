@@ -62,11 +62,15 @@ from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.kimik3_format import TOOLS_CLOSE, TOOLS_OPEN
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.managers.req_types import InitialReasoningState
 from sglang.srt.parser.jinja_template_utils import (
     jinja_template_may_reorder_tool_results,
 )
 from sglang.srt.parser.python_chat_template import GLM53, install_python_chat_template
-from sglang.srt.parser.reasoning_parser import ReasoningParser
+from sglang.srt.parser.reasoning_parser import (
+    BaseReasoningFormatDetector,
+    ReasoningParser,
+)
 from sglang.srt.parser.response_template import (
     GRAMMAR_AFTER_REASONING,
     GRAMMAR_AT_ANSWER,
@@ -1055,6 +1059,35 @@ class ServingChatTestCase(CustomTestCase):
             adapted, _ = self.chat._convert_to_internal_request(_user_request("Hi!"))
             self.assertEqual(adapted.text, "decoded []")
             self.assertIsNone(adapted.input_ids)
+
+        # A detector with an optional opener reads the end of the text to tell a
+        # prompt that opened the reasoning block: the ids still go to the engine.
+        with self.subTest(reader="optional reasoning opener"):
+
+            class OptionalOpenerDetector(BaseReasoningFormatDetector):
+                def get_optional_think_start_token_id(self, tokenizer):
+                    return 7
+
+            self.chat.reasoning_parser = "mistral"
+            self.chat._reasoning_detector = OptionalOpenerDetector(
+                think_start_token="[THINK]", think_end_token="[/THINK]"
+            )
+            tokenizer.encode.return_value = [11, 12]
+            tokenizer.decode.side_effect = lambda ids: "rendered [THINK]"
+            request = _user_request("Think.")
+            processed = self.chat._process_messages(
+                request, is_multimodal=True, sends_text_only_prompt_as_ids=True
+            )
+            self.assertEqual(processed.prompt, "rendered [THINK]")
+            self.assertTrue(
+                self.chat._can_reuse_text_only_prompt_ids(processed, is_multimodal=True)
+            )
+            self.assertEqual(
+                self.chat._resolve_initial_reasoning_state(
+                    request, processed, require_reasoning=True
+                ),
+                InitialReasoningState.OPEN,
+            )
 
     def test_text_only_model_rejects_media_before_generation(self):
         media_parts = {
