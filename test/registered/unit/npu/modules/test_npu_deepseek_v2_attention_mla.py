@@ -839,10 +839,14 @@ class TestForwardDsaPrepare(CustomTestCase):
 
         stub = SimpleNamespace(
             stream=_NullStreamCtx,
-            current_stream=lambda: SimpleNamespace(),
+            # forward_dsa_prepare_npu syncs via _main_stream.wait_event(...)
+            # around the alt-stream overlap.
+            current_stream=lambda: SimpleNamespace(wait_event=MagicMock()),
         )
         return (
-            patch.object(torch, "npu", stub),
+            # create=True: CPU-only torch builds have no torch.npu attribute
+            # to replace — create the stub namespace and drop it on exit.
+            patch.object(torch, "npu", stub, create=True),
             # CPU tensors cannot record_stream; allocator semantics are not
             # under test here.
             patch.object(torch.Tensor, "record_stream", lambda self, s: None),
@@ -867,12 +871,14 @@ class TestForwardDsaPrepare(CustomTestCase):
         stream = self._alt_stream()
         gather = MagicMock()
 
+        npu_patch, record_patch = self._alt_patches()
         with (
             patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
             patch.object(mod, "is_mla_preprocess_enabled", return_value=False),
             patch.object(mod, "dsa_use_prefill_cp", return_value=False),
             patch.object(mod, "is_npu_arch35", return_value=True),
-            *self._alt_patches(),
+            npu_patch,
+            record_patch,
             patch.object(
                 mod.forward_context,
                 "get_attn_backend",
@@ -930,9 +936,18 @@ class TestForwardDsaPrepare(CustomTestCase):
             dcp_size=2,
             fused_qkv_a_proj_with_mqa=lambda h: (torch.cat([x, _zeros(_TOKENS, _KV_LORA + _ROPE)], dim=1), None),
         )
-        m.indexer = MagicMock(return_value="topk", rotary_emb=None)
+        m.indexer = MagicMock(
+            # A real int tensor: the partial path feeds it straight into
+            # dcp_layout.remap_dcp_sparse_indices, which needs tensor ops.
+            return_value=torch.arange(_TOKENS, dtype=torch.int64),
+            rotary_emb=None,
+        )
         m.is_dcp_q_replicate_phase = partial(MLA.is_dcp_q_replicate_phase, m)
         m.q_b_proj_replicated_forward = partial(MLA.q_b_proj_replicated_forward, m)
+        # None selects the F.linear(q_b_proj_qrep_weight) branch of
+        # q_b_proj_replicated_forward; a real q_b_proj_qrep module is not
+        # under test here.
+        m.q_b_proj_qrep = None
         m.q_b_proj_qrep_weight = weight
         m.w_kc_qrep = torch.stack([kc, 2 * kc])
         m.w_kc = kc.unsqueeze(0)
@@ -942,10 +957,12 @@ class TestForwardDsaPrepare(CustomTestCase):
             uses_dcp_partial_attention=lambda fb: True, page_size=1
         )
 
+        npu_patch, record_patch = self._alt_patches()
         with (
             patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
             patch.object(mod, "is_npu_arch35", return_value=True),
-            *self._alt_patches(),
+            npu_patch,
+            record_patch,
             patch.object(mod, "is_mla_preprocess_enabled", return_value=False),
             patch.object(mod, "dsa_use_prefill_cp", return_value=False),
             patch.object(mod.forward_context, "get_attn_backend", return_value=backend),
@@ -960,7 +977,12 @@ class TestForwardDsaPrepare(CustomTestCase):
                 "maybe_capture_indexer_topk",
                 side_effect=lambda layer_id, topk: topk,
             ),
-            mod.runtime_context.get_parallel().override(dcp_replicate_q_proj=True),
+            # attn_dcp_size/attn_dcp_rank are derived widths; nothing
+            # publishes them in a unit test, so state them via override —
+            # the remap call in the partial path reads both.
+            mod.runtime_context.get_parallel().override(
+                dcp_replicate_q_proj=True, attn_dcp_size=2, attn_dcp_rank=0
+            ),
         ):
             m.alt_stream = stream
             result = mod.forward_dsa_prepare_npu(
