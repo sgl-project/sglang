@@ -13,6 +13,7 @@ from unittest.mock import patch
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 from sglang.test.ascend import test_npu_rl_weights as weights
 from sglang.test.ascend.test_npu_rl_utils import (
     assert_logprob_signature_equal,
@@ -74,6 +75,11 @@ def _ids(signature):
     return [item[0] for item in signature]
 
 
+def _bucket_view(weight):
+    bucket = FlattenedTensorBucket(named_tensors=[("proj", weight.npu())])
+    return bucket.reconstruct_tensors()[0][1]
+
+
 class _CopyTrace(TorchDispatchMode):
     """Inspect the actual clone and NZ conversion sizes during loading."""
 
@@ -118,15 +124,12 @@ class TestNpuNzWeightCopy(CustomTestCase):
 
     def test_nz_copy_preserves_adjacent_weights(self):
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-        from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 
         weight = torch.arange(256 * 512).reshape(256, 512).remainder(127).bfloat16()
-        bucket = FlattenedTensorBucket(named_tensors=[("proj", weight.npu())])
-        _, bucket_src = bucket.reconstruct_tensors()[0]
         flat = torch.cat((weight, weight + 128)).flatten().npu()
         first, second = flat.view(2, 256, 512).unbind()
         for kind, src, ref in (
-            ("bucket", bucket_src, weight),
+            ("bucket", _bucket_view(weight), weight),
             ("full", weight.flatten().npu().view_as(weight).detach(), weight),
             ("first", first, weight),
             ("second", second, weight + 128),
@@ -140,12 +143,12 @@ class TestNpuNzWeightCopy(CustomTestCase):
                     torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
 
     def _check_stack(
-        self, *, tp, rows, budget, blocks, pad=0, windowed=False, flat_src=False
+        self, *, rows=256, tp=1, pad=0, windowed=False, flat_src=False, budget=2
     ):
         from sglang.srt.hardware_backend.npu import utils
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-        from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 
+        blocks = {2: (2, 1), 3: (3,), 4: (3,)}[budget]
         # Leave a sentinel expert on each side to catch out-of-window writes.
         expected = torch.full(
             (5 if windowed else 3, 2 * (rows + pad), 512), -1, dtype=torch.bfloat16
@@ -158,11 +161,9 @@ class TestNpuNzWeightCopy(CustomTestCase):
         for half, shard in enumerate(("w1", "w3")):
             with self.subTest(tp=tp, budget=budget, shard=shard):
                 ref = (weight + half * 128).view(3, rows * tp, 512)
-                if flat_src:
-                    src = ref.flatten().npu().view_as(ref)
-                else:
-                    bucket = FlattenedTensorBucket(named_tensors=[("proj", ref.npu())])
-                    _, src = bucket.reconstruct_tensors()[0]
+                src = (
+                    ref.flatten().npu().view_as(ref) if flat_src else _bucket_view(ref)
+                )
                 local = ref[:, -rows:]
                 size = local[0].nbytes
                 with (
@@ -179,25 +180,16 @@ class TestNpuNzWeightCopy(CustomTestCase):
 
     def test_nz_stacked_experts(self):
         for tp in (1, 2):
-            self._check_stack(tp=tp, rows=256, budget=2, blocks=[2, 1])
+            self._check_stack(tp=tp)
 
     def test_nz_logical_padding(self):
         # Each projection must zero its own tail and leave the other half intact.
-        self._check_stack(
-            tp=1, rows=240, pad=16, budget=2, blocks=[2, 1], windowed=True
-        )
+        self._check_stack(rows=240, pad=16, windowed=True)
 
     def test_nz_padded_expert_window(self):
         # NZ pads the two 255-row projections to 512 physical rows.
-        for budget, blocks in ((2, [2, 1]), (3, [3]), (4, [3])):
-            self._check_stack(
-                tp=1,
-                rows=255,
-                budget=budget,
-                blocks=blocks,
-                windowed=True,
-                flat_src=True,
-            )
+        for budget in (2, 3, 4):
+            self._check_stack(rows=255, windowed=True, flat_src=True, budget=budget)
 
 
 class _TensorSuite:

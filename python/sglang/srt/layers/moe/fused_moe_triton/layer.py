@@ -977,7 +977,9 @@ class FusedMoE(torch.nn.Module):
 
         loaded_weight = _maybe_copy_weight_view_before_h2d(loaded_weight)
         if _is_npu:
-            from sglang.srt.hardware_backend.npu.utils import copy_moe_w13
+            from sglang.srt.hardware_backend.npu.utils import load_moe_w13
+
+            return load_moe_w13(expert_data, loaded_weight, shard_dim)
 
         # loaded_weight may be smaller than expert_data along shard_dim when
         # the buffer is padded. Initialize padding even if a runner fallback
@@ -992,12 +994,7 @@ class FusedMoE(torch.nn.Module):
             expert_data.narrow(
                 shard_dim, loaded_size, expert_data.shape[shard_dim] - loaded_size
             ).zero_()
-            if _is_npu:
-                dst = expert_data.narrow(shard_dim, 0, loaded_size)
-                return copy_moe_w13(dst, loaded_weight)
             expert_data.narrow(shard_dim, 0, loaded_size).copy_(loaded_weight)
-        elif _is_npu:
-            copy_moe_w13(expert_data, loaded_weight)
         else:
             expert_data.copy_(loaded_weight)
 

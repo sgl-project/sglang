@@ -500,7 +500,29 @@ def _nz_expert_window(dst: torch.Tensor) -> torch.Tensor:
         ),
         storage[first * expert_bytes : end * expert_bytes],
     )
-    return window.narrow(1, row, dst.size(1))
+    window = window.narrow(1, row, dst.size(1))
+    logger.info_once("Using expert-windowed NZ conversion for MoE w13 weight updates.")
+    return window
+
+
+def load_moe_w13(
+    expert_data: torch.Tensor,
+    loaded_weight: torch.Tensor,
+    shard_dim: int,
+) -> None:
+    """Zero logical padding before handling the physical NZ layout."""
+    if (
+        loaded_weight.dim() == expert_data.dim()
+        and shard_dim < expert_data.dim()
+        and loaded_weight.shape[shard_dim] < expert_data.shape[shard_dim]
+    ):
+        loaded_size = loaded_weight.shape[shard_dim]
+        expert_data.narrow(
+            shard_dim, loaded_size, expert_data.shape[shard_dim] - loaded_size
+        ).zero_()
+        expert_data = expert_data.narrow(shard_dim, 0, loaded_size)
+
+    copy_moe_w13(dst=expert_data, src=loaded_weight)
 
 
 def copy_moe_w13(dst: torch.Tensor, src: torch.Tensor) -> None:
