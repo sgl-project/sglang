@@ -13,6 +13,7 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.common import ceil_div
 
 BS, NEXT_N, WIDTH, TOPK, POOL = 4, 6, 131072, 2048, 4
 ROUNDS = (
@@ -30,7 +31,14 @@ def inputs(lengths, requests):
 
 
 def make_backend(
-    mode, seq, req, *, fusion=True, index_kpool=POOL, hisparse_hicache_buffer=None
+    mode,
+    seq,
+    req,
+    *,
+    fusion=True,
+    index_kpool=POOL,
+    drop_wide=False,
+    hisparse_hicache_buffer=None,
 ):
     backend = object.__new__(DeepseekSparseAttnBackend)
     backend.device = torch.device("cuda")
@@ -47,7 +55,7 @@ def make_backend(
     backend.hisparse_coordinator = hisparse_hicache_buffer
     backend.use_fused_topk = True
     backend.speculative_num_draft_tokens = NEXT_N
-    backend.dsa_drop_wide_page_table = False
+    backend.dsa_drop_wide_page_table = drop_wide
     backend.dsa_packed_extend_topk = False
     backend._kv_shard_pool = None
     backend.dsa_decode_impl = "fa3"
@@ -71,8 +79,23 @@ def make_backend(
         BS * NEXT_N + 1, device="cuda", dtype=torch.int32
     )
     backend.decode_cuda_graph_metadata = {
-        "page_table": torch.zeros(
-            BS * NEXT_N, backend.req_to_token.shape[1], device="cuda", dtype=torch.int32
+        "page_table": (
+            None
+            if drop_wide
+            else torch.zeros(
+                BS * NEXT_N, backend.max_kv_len, device="cuda", dtype=torch.int32
+            )
+        ),
+        # The compact table a graph without the wide one fills from req_to_token.
+        "real_page_table": (
+            torch.zeros(
+                BS * NEXT_N,
+                ceil_div(backend.max_kv_len, backend.real_page_span),
+                device="cuda",
+                dtype=torch.int32,
+            )
+            if drop_wide
+            else None
         ),
         "cu_seqlens_q": backend._arange_buf,
     }
@@ -131,8 +154,11 @@ def _topk_v2_plan_lengths(metadata, name):
     return None
 
 
-def assert_metadata_equal(test, actual, expected):
+def assert_metadata_equal(test, actual, expected, *, ignore=()):
     actual_buffers, expected_buffers = tensor_buffers(actual), tensor_buffers(expected)
+    for name in ignore:
+        actual_buffers.pop(name, None)
+        expected_buffers.pop(name, None)
     test.assertEqual(actual_buffers.keys(), expected_buffers.keys())
     for name, value in actual_buffers.items():
         reference = expected_buffers[name]
