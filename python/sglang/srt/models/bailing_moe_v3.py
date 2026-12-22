@@ -42,7 +42,6 @@ from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     LinearParallelGroup,
     MergedColumnParallelLinear,
-    QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
 )
@@ -96,6 +95,10 @@ from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
+)
+from sglang.srt.models.bailing_moe_common import (
+    init_bailing_attention,
+    init_bailing_gate,
 )
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     clone_if_runai_streamed_tensor,
@@ -982,28 +985,7 @@ class BailingMoE(nn.Module):
         else:
             self.router_dtype = torch.bfloat16
 
-        self.num_expert_group = getattr(config, "n_group", 0)
-        self.topk_group = getattr(config, "topk_group", 0)
-        if self.num_expert_group > 0 or self.topk_group > 0:
-            assert (
-                self.num_expert_group > 0
-                and 0 < self.topk_group <= self.num_expert_group
-            )
-            self.use_grouped_topk = True
-        else:
-            self.num_expert_group = self.topk_group = None
-            self.use_grouped_topk = False
-
-        self.num_experts = config.num_experts
-
-        self.gate = BailingMoEGate(
-            config=config,
-            params_dtype=self.router_dtype,
-            prefix=add_prefix("gate", prefix),
-        )
-        self.correction_bias = (
-            self.gate.expert_bias.data if self.gate.expert_bias is not None else None
-        )
+        init_bailing_gate(self, config, prefix, BailingMoEGate)
 
         self.image_gate = None
         self.audio_gate = None
@@ -1737,60 +1719,7 @@ class BailingMoEAttention(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
-        self.layer_id = layer_id
-        self.alt_stream = alt_stream
-
-        self.hidden_size = config.hidden_size
-        tp_size = get_parallel().attn_tp_size
-        self.total_num_heads = config.num_attention_heads
-        assert self.total_num_heads % tp_size == 0
-        self.num_heads = self.total_num_heads // tp_size
-        self.total_num_kv_heads = config.num_key_value_heads
-        if self.total_num_kv_heads >= tp_size:
-            assert self.total_num_kv_heads % tp_size == 0
-        else:
-            assert tp_size % self.total_num_kv_heads == 0
-        self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
-        self.head_dim = getattr(config, "head_dim", None)
-        if self.head_dim is None:
-            self.head_dim = self.hidden_size // self.total_num_heads
-
-        self.q_size = self.num_heads * self.head_dim
-        self.kv_size = self.num_kv_heads * self.head_dim
-        self.scaling = self.head_dim**-0.5
-
-        self.split_qkv = getattr(config, "using_split_qkv_in_self_attention", False)
-        assert not self.split_qkv, "split_qkv is not supported for now"
-        self.use_qk_norm = getattr(config, "use_qk_norm", False)
-
-        self.query_key_value = QKVParallelLinear(
-            self.hidden_size,
-            self.head_dim,
-            self.total_num_heads,
-            self.total_num_kv_heads,
-            bias=(config.use_bias or config.use_qkv_bias),
-            quant_config=quant_config,
-            prefix=f"{prefix}.qkv_proj",
-        )
-        if self.use_qk_norm:
-            self.query_layernorm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-            self.key_layernorm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-
-        self.dense = RowParallelLinear(
-            self.total_num_heads * self.head_dim,
-            self.hidden_size,
-            bias=config.use_bias,
-            quant_config=quant_config,
-            prefix=f"{prefix}.o_proj",
-            reduce_results=False,
-        )
-        if hasattr(config, "rotary_dim"):
-            self.rotary_dim = config.rotary_dim
-        elif hasattr(config, "partial_rotary_factor"):
-            self.rotary_dim = int(self.head_dim * config.partial_rotary_factor)
-        else:
-            self.rotary_dim = self.head_dim
-        self.max_position_embeddings = config.max_position_embeddings
+        init_bailing_attention(self, config, layer_id, alt_stream, quant_config, prefix)
         self.rotary_emb = get_rope(
             self.head_dim,
             rotary_dim=self.rotary_dim,

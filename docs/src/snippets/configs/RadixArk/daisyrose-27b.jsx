@@ -13,11 +13,12 @@
 export const config = {
   modelName: "DaisyRose-27B",
 
-  supportedHardware: ["gb300", "h200", "rtxpro6000", "rtx5090", "dgx-spark"],
+  supportedHardware: ["gb300", "h200", "rtxpro6000", "rtx5090", "dgx-spark", "arc_b"],
 
   hardware: [
     { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "blackwell" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
 
   matchDims: [
@@ -37,12 +38,14 @@ export const config = {
   overlayDims: [
     {
       id: "spec",
-      title: "Speculative Decoding",
+      title: "Speculative",
       default: "dspark",
       options: [
         { id: "none", label: "None" },
         {
           id: "eagle", label: "EAGLE",
+          disabled: (sel) => sel.hw === "arc_b",
+          disableReason: "BMG only supports no speculative decoding",
           // EAGLE and DSPARK need opposite mem-fraction corrections on the
           // 32GB RTX 5090, so each option strips the cell's value and re-pins
           // its own.
@@ -68,6 +71,8 @@ export const config = {
         },
         {
           id: "dspark", label: "DSPARK",
+          disabled: (sel) => sel.hw === "arc_b",
+          disableReason: "BMG only supports no speculative decoding",
           // The draft model is trained on Qwen3.8-27B; on DaisyRose-27B it is
           // accepted for 3.4-3.5 tokens per step.
           stripPrefixes: (sel) =>
@@ -110,8 +115,12 @@ export const config = {
       stripPrefixes: ["--mamba-radix-cache-strategy"],
       options: [
         { id: "low-latency", label: "Low-Latency",
+          disabled: (sel) => sel.hw === "arc_b",
+          disableReason: "BMG does not support the GDN radix-cache serving strategy",
           flags: ["--mamba-radix-cache-strategy extra_buffer"] },
         { id: "high-throughput", label: "High-Throughput",
+          disabled: (sel) => sel.hw === "arc_b",
+          disableReason: "BMG does not support the GDN radix-cache serving strategy",
           flags: ["--mamba-radix-cache-strategy extra_buffer_lazy"] },
       ],
     },
@@ -120,8 +129,14 @@ export const config = {
       title: "Mamba SSM Dtype",
       default: "float32",
       options: [
-        { id: "float32",  label: "float32",  flags: ["--mamba-ssm-dtype float32"] },
-        { id: "bfloat16", label: "bfloat16", flags: ["--mamba-ssm-dtype bfloat16"] },
+        { id: "float32",  label: "float32",
+          disabled: (sel) => sel.hw === "arc_b",
+          disableReason: "BMG does not support selecting the Mamba SSM dtype",
+          flags: ["--mamba-ssm-dtype float32"] },
+        { id: "bfloat16", label: "bfloat16",
+          disabled: (sel) => sel.hw === "arc_b",
+          disableReason: "BMG does not support selecting the Mamba SSM dtype",
+          flags: ["--mamba-ssm-dtype bfloat16"] },
       ],
     },
   ],
@@ -169,6 +184,8 @@ export const config = {
     ["gsm8k_pct", "GSM8K", "%"],
   ],
 
+  runModes: (s) => s.hw === "arc_b" ? ["python"] : ["python", "docker"],
+
   dockerImages: {
     h200:    "lmsysorg/sglang:latest",
     rtxpro6000: "lmsysorg/sglang:latest",
@@ -198,9 +215,13 @@ export const config = {
         { id: "current", label: "Inherited from base" },
         { id: "off",     label: "Off (greedy)" },
         { id: "mtp",     label: "EAGLE / MTP",
+          disable: { hw: ["arc_b"] },
+          disableReason: "BMG only supports no speculative decoding",
           flags: ["--speculative-algorithm EAGLE", "--speculative-num-steps 3",
                   "--speculative-eagle-topk 1", "--speculative-num-draft-tokens 4"] },
         { id: "dspark",  label: "DSpark",
+          disable: { hw: ["arc_b"] },
+          disableReason: "BMG only supports no speculative decoding",
           flags: ["--speculative-algorithm DSPARK",
                   "--speculative-draft-model-path RadixArk/Qwen3.8-27B-DSpark",
                   "--speculative-draft-attention-backend flashinfer"] },
@@ -218,11 +239,20 @@ export const config = {
         id: "attnBackend", title: "Attention Backend",
         stripPrefixes: ["--attention-backend"],
         options: [
+          { id: "intel_xpu", label: "Intel XPU",
+            hide: { hw: ["gb300", "h200", "rtxpro6000", "rtx5090", "dgx-spark"] },
+            flags: ["--attention-backend intel_xpu"] },
           { id: "flashinfer", label: "FlashInfer (default)",
+            disable: { hw: ["arc_b"] },
+            disableReason: "BMG uses the intel_xpu attention backend",
             flags: ["--attention-backend flashinfer"] },
           { id: "fa3", label: "FlashAttention-3 (SM90 only)",
+            disable: { hw: ["arc_b"] },
+            disableReason: "FlashAttention-3 is NVIDIA SM90 only; BMG uses intel_xpu",
             flags: ["--attention-backend fa3"] },
           { id: "triton", label: "Triton — MTP fallback on older FlashInfer",
+            disable: { hw: ["arc_b"] },
+            disableReason: "BMG uses the intel_xpu attention backend",
             flags: ["--attention-backend triton"] },
         ],
       },
@@ -235,7 +265,10 @@ export const config = {
         stripPrefixes: ["--kv-cache-dtype"],
         options: [
           { id: "auto", label: "Auto (checkpoint-declared)" },
-          { id: "fp8",  label: "FP8 (E4M3) — halves KV memory", flags: ["--kv-cache-dtype fp8_e4m3"] },
+          { id: "fp8",  label: "FP8 (E4M3) — halves KV memory",
+            disable: { hw: ["arc_b"] },
+            disableReason: "Intel XPU attention backend does not support FP8 KV cache",
+            flags: ["--kv-cache-dtype fp8_e4m3"] },
           { id: "bf16", label: "BFloat16", flags: ["--kv-cache-dtype bfloat16"] },
         ],
       },
@@ -247,7 +280,10 @@ export const config = {
         stripPrefixes: ["--mamba-ssm-dtype"],
         options: [
           { id: "auto", label: "Auto (FP32)" },
-          { id: "bf16", label: "BFloat16 — halves state memory", flags: ["--mamba-ssm-dtype bfloat16"] },
+          { id: "bf16", label: "BFloat16 — halves state memory",
+            disable: { hw: ["arc_b"] },
+            disableReason: "BMG does not support selecting the Mamba SSM dtype",
+            flags: ["--mamba-ssm-dtype bfloat16"] },
         ],
       },
       {
@@ -272,8 +308,14 @@ export const config = {
         stripPrefixes: ["--mamba-radix-cache-strategy"],
         options: [
           { id: "auto",  label: "Auto (extra_buffer, S=5)" },
-          { id: "lazy",  label: "extra_buffer_lazy (S=4)", flags: ["--mamba-radix-cache-strategy extra_buffer_lazy"] },
-          { id: "nobuf", label: "no_buffer (S=3)",         flags: ["--mamba-radix-cache-strategy no_buffer"] },
+          { id: "lazy",  label: "extra_buffer_lazy (S=4)",
+            disable: { hw: ["arc_b"] },
+            disableReason: "BMG does not support selecting the GDN radix-cache strategy",
+            flags: ["--mamba-radix-cache-strategy extra_buffer_lazy"] },
+          { id: "nobuf", label: "no_buffer (S=3)",
+            disable: { hw: ["arc_b"] },
+            disableReason: "BMG does not support selecting the GDN radix-cache strategy",
+            flags: ["--mamba-radix-cache-strategy no_buffer"] },
         ],
       },
     ],
@@ -504,6 +546,36 @@ export const config = {
         "--chunked-prefill-size 2048",
         "--reasoning-parser qwen3",
         "--tool-call-parser qwen3_coder",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "default", quant: "bf16", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--linear-attn-backend intel_xpu",
+        "--tp 4",
+        "--mem-fraction-static 0.8",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "default", quant: "fp8", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--linear-attn-backend intel_xpu",
+        "--tp 2",
+        "--mem-fraction-static 0.8",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],

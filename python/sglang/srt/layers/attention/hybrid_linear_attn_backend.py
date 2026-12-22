@@ -53,10 +53,15 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.runtime_context import get_exec, get_memory, get_spec
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_memory,
+    get_spec,
+    mamba_cache_chunk_size,
+)
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.spec_info import SpecInput
-from sglang.srt.utils import is_pin_memory_available
+from sglang.srt.utils import is_hip, is_pin_memory_available
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.graph_variants import AttentionGraphVariants
@@ -72,10 +77,12 @@ _validate_mamba_replay_state_indices = (
 # use the portable form: a separate rounded multiply feeding an explicit fma.
 # Both are bit-exact against the verify kernel (H100 and MI325X).
 _REPLAY_USE_PTX = torch.version.hip is None
+_FULL_CG_PREFILL_MODES = (ForwardMode.EXTEND, ForwardMode.MIXED)
 
 
 class MambaAttnBackendBase(AttentionBackend):
     supports_mis: bool = False
+    supports_retained_recurrent_state: bool = False
 
     @classmethod
     def validate_mis_support(cls, server_args) -> None:
@@ -117,6 +124,14 @@ class MambaAttnBackendBase(AttentionBackend):
     # Most sequences the prefill graph tables hold (larger batches replay no
     # graph); set at init by backends whose supports_prefill_graph_extend holds.
     prefill_graph_max_seqs: int
+
+    # Whether full prefill CUDA graphs can capture the extend: it reads only
+    # forward_metadata's mamba_cache_indices, query_start_loc and track fields, and
+    # its launch grids depend only on the token count.
+    supports_full_prefill_cuda_graph: bool = False
+    # Forward metadata for full prefill CUDA graphs, created on the first capture
+    # and refilled in place before every replay.
+    full_cg_prefill_metadata: Optional[ForwardMetadata] = None
 
     def __init__(self, model_runner: ModelRunner):
         self.validate_mis_support(model_runner.server_args)
@@ -160,6 +175,8 @@ class MambaAttnBackendBase(AttentionBackend):
         self.retrieve_parent_token_list = []
         self.cached_cuda_graph_decode_query_start_loc: torch.Tensor = None
         self.cached_cuda_graph_verify_query_start_loc: torch.Tensor = None
+        # Set by each backend, with the conv window length (kernel_size - 1) last;
+        # extra_buffer conv state tracking reads it.
         self.conv_states_shape: tuple[int, int] = None
         # Constant (== 1) for mamba-like backends; hoisted so the replay path
         # skips the per-cycle method dispatch.
@@ -173,6 +190,45 @@ class MambaAttnBackendBase(AttentionBackend):
             if self.forward_metadata is None
             else self.forward_metadata.mamba_track_indices
         )
+
+    def extend_track_slots(self, forward_batch: ForwardBatch) -> Optional[torch.Tensor]:
+        """extra_buffer: each extend row's track slot (-1 if untracked), or None if
+        no row is tracked. The recurrent state after
+        ``forward_batch.mamba_track_aligned_lens()`` new tokens goes there."""
+        if not self.forward_metadata.has_mamba_track_mask:
+            return None
+        return torch.where(
+            forward_batch.mamba_track_mask, self.state_tracking_indices, -1
+        )
+
+    def track_conv_states_extend(
+        self,
+        forward_batch: ForwardBatch,
+        inputs: torch.Tensor,
+        conv_states: torch.Tensor,
+    ) -> None:
+        """extra_buffer: copy each tracked extend row's conv state at its tracked
+        position into its track slot.
+
+        ``inputs`` is ``[num_tokens, dim]`` and ``conv_states`` is
+        ``[num_slots, conv_window, dim]``. A pool stored as ``[dim, conv_window]``
+        (as in GDN) must copy itself."""
+        md = self.forward_metadata
+        if not md.has_mamba_track_mask:
+            return
+        if md.conv_states_mask_indices is None:
+            if md.mamba_track_mask_indices is None:
+                # nonzero syncs; once per forward, shared by every layer.
+                md.mamba_track_mask_indices = forward_batch.mamba_track_mask.nonzero(
+                    as_tuple=True
+                )[0]
+            md.conv_states_mask_indices = md.mamba_track_indices[
+                md.mamba_track_mask_indices
+            ]
+        tracked = inputs[md.track_conv_indices]
+        if tracked.dtype != conv_states.dtype:
+            tracked = tracked.to(conv_states.dtype)
+        conv_states[md.conv_states_mask_indices] = tracked
 
     def forward_state_slots(
         self, num_requests: int, track_ids: Optional[torch.Tensor]
@@ -470,6 +526,11 @@ class MambaAttnBackendBase(AttentionBackend):
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
+        # Only the full prefill graph runner passes EXTEND (and MIXED, which
+        # replays the EXTEND graphs).
+        if forward_batch.forward_mode in _FULL_CG_PREFILL_MODES:
+            self._init_full_cg_prefill_metadata(forward_batch)
+            return
         self.forward_metadata = self._replay_metadata(
             forward_batch.batch_size,
             forward_batch.req_pool_indices,
@@ -482,6 +543,101 @@ class MambaAttnBackendBase(AttentionBackend):
             in_capture=in_capture,
             mamba_track_indices=getattr(forward_batch, "mamba_track_indices", None),
             ragged_verify_layout=forward_batch.ragged_verify_layout,
+        )
+
+    def _init_full_cg_prefill_metadata(self, forward_batch: ForwardBatch) -> None:
+        """Metadata for plain EXTEND under full prefill CUDA graph. The runner pads
+        the request axis to its fixed slot count with zero-length sentinel requests;
+        the captured kernels read these buffers, refilled in place each replay."""
+        if self.full_cg_prefill_metadata is None:
+            if not self.supports_full_prefill_cuda_graph:
+                raise ValueError(
+                    f"{type(self).__name__} cannot run its extend inside full "
+                    "prefill CUDA graphs; use --cuda-graph-backend-prefill breakable"
+                )
+            req_slots = forward_batch.batch_size
+            m = ForwardMetadata(
+                query_start_loc=torch.zeros(
+                    (req_slots + 1,), dtype=torch.int32, device=self.device
+                ),
+                mamba_cache_indices=torch.empty(
+                    (req_slots,), dtype=torch.int32, device=self.device
+                ),
+                # The capture batch has the runner's track buffers iff it tracks.
+                has_mamba_track_mask=forward_batch.mamba_track_mask is not None,
+            )
+            if m.has_mamba_track_mask:
+                m.mamba_track_indices = torch.zeros(
+                    (req_slots,), dtype=torch.int64, device=self.device
+                )
+                m.mamba_track_mask_indices = torch.arange(req_slots, device=self.device)
+                # Set eagerly: graphs share this metadata, so a value that
+                # track_conv_states_extend caches lazily is computed only in the
+                # first captured graph. With arange mask indices it equals
+                # mamba_track_indices, which every replay refills.
+                m.conv_states_mask_indices = m.mamba_track_indices
+                m.track_conv_indices = torch.zeros(
+                    (req_slots, self.conv_states_shape[-1]),
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+            self.full_cg_prefill_metadata = m
+        m = self.full_cg_prefill_metadata
+        assert forward_batch.batch_size == m.mamba_cache_indices.shape[0], (
+            "full-CG prefill metadata must be created at capture with the same "
+            "fixed request-slot count used at replay"
+        )
+        extend_seq_lens = forward_batch.extend_seq_lens
+        mamba_indices = self._translate_mamba_indices(
+            self.req_to_token_pool.get_mamba_indices(forward_batch.req_pool_indices)
+        )
+        # Sentinels are empty sequences on PAD_SLOT_ID, which the kernels skip; the
+        # bucket's padding tokens follow the last sequence and belong to none.
+        m.mamba_cache_indices.copy_(
+            torch.where(extend_seq_lens > 0, mamba_indices, PAD_SLOT_ID)
+        )
+        torch.cumsum(
+            extend_seq_lens, dim=0, dtype=torch.int32, out=m.query_start_loc[1:]
+        )
+        if m.has_mamba_track_mask:
+            self._fill_full_cg_track_metadata(m, forward_batch)
+        self.forward_metadata = m
+
+    def _fill_full_cg_track_metadata(
+        self, m: ForwardMetadata, forward_batch: ForwardBatch
+    ) -> None:
+        """Track fields over every request slot, so the captured track writes do not
+        depend on which requests are tracked: untracked and sentinel rows write their
+        conv window to the padding slot 0 and checkpoint no state (their
+        mamba_track_mask rows are False)."""
+        track_mask = forward_batch.mamba_track_mask
+        # At replay the batch's track tensors cover only its live requests. Zero the
+        # rest: a stale conv index may lie past a smaller bucket's tokens.
+        live = track_mask.shape[0]
+        m.mamba_track_indices[live:].zero_()
+        m.track_conv_indices[live:].zero_()
+        m.mamba_track_indices[:live] = torch.where(
+            track_mask,
+            self._translate_mamba_indices(forward_batch.mamba_track_indices),
+            0,
+        )
+        # ForwardBatch.mamba_track_aligned_lens over the live rows.
+        chunk_size = mamba_cache_chunk_size()
+        lens_to_track = (
+            forward_batch.mamba_track_seqlens[:live]
+            - forward_batch.extend_prefix_lens[:live]
+        )
+        window_len = m.track_conv_indices.shape[1]
+        start_indices = (
+            m.query_start_loc[:live]
+            + lens_to_track // chunk_size * chunk_size
+            - window_len
+        )
+        window = start_indices.unsqueeze(-1) + torch.arange(
+            window_len, device=self.device
+        )
+        m.track_conv_indices[:live] = torch.minimum(
+            window.clamp(min=0), m.query_start_loc[-1] - 1
         )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
@@ -519,6 +675,11 @@ class MambaAttnBackendBase(AttentionBackend):
     ):
         """Flattened input positions of conv states to track during extend (up to
         the last complete chunk boundary, mamba_track_mask rows only)."""
+        if self.conv_states_shape is None:
+            raise ValueError(
+                f"{type(self).__name__} must set conv_states_shape to use the "
+                "extra_buffer mamba radix cache strategy"
+            )
         conv_state_len = self.conv_states_shape[-1]
 
         # Shared with the Qwen4-Exp PLE side states so the boundary can never
@@ -1179,7 +1340,7 @@ class MambaAttnBackendBase(AttentionBackend):
             cached = pools
         return cached
 
-    def _track_mamba_state_decode(
+    def track_mamba_state_decode(
         self,
         forward_batch: ForwardBatch,
         conv_states: torch.Tensor,
@@ -1245,7 +1406,10 @@ class MambaAttnBackendBase(AttentionBackend):
         if forward_metadata.has_mamba_track_mask:
             # Triton always returns h; FlashInfer returns it only when checkpoints
             # were requested. Aligned-only tracking reads the final state below.
-            if forward_metadata.track_ssm_h_src.numel() > 0:
+            if (
+                forward_metadata.track_ssm_h_src is not None
+                and forward_metadata.track_ssm_h_src.numel() > 0
+            ):
                 if h_track_buf is not None:
                     ssm_states[forward_metadata.track_ssm_h_dst] = h_track_buf[
                         forward_metadata.track_ssm_h_batch_src
@@ -1596,6 +1760,9 @@ def _reconstruct_ssm_from_tuples(
 class HybridLinearAttnBackend(AttentionBackend):
     """Manages a full and linear attention backend"""
 
+    # Off is main's cast path; __init__ turns it on for the ROCm Kimi-K3.1 master.
+    conv_scatter_raw_indices: bool = False
+
     def window_capacity_children(self) -> list:
         # Window layers attend through the full-attention child only.
         return [self.full_attn_backend]
@@ -1612,6 +1779,13 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.full_attn_layers = full_attn_layers
         self.full_attn_backend = full_attn_backend
         self.linear_attn_backend = linear_attn_backend
+        self.supports_retained_recurrent_state = getattr(
+            linear_attn_backend, "supports_retained_recurrent_state", False
+        )
+        # uncast conv-window scatter indices are verified on ROCm only
+        self.conv_scatter_raw_indices = (
+            is_hip() and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+        )
         self.attn_backend_list = [full_attn_backend, linear_attn_backend]
         self.token_to_kv_pool = full_attn_backend.token_to_kv_pool
         self.req_to_token_pool = full_attn_backend.req_to_token_pool
@@ -1771,6 +1945,8 @@ class HybridLinearAttnBackend(AttentionBackend):
             # linear/mamba metadata (it requires query_start_loc).
             self.full_attn_backend.init_forward_metadata(forward_batch)
             return
+        # Indexers such as DSA KPool read full-attention metadata before forward,
+        # even on an IDLE rank padded to TARGET_VERIFY.
         for attn_backend in self.attn_backend_list:
             attn_backend.init_forward_metadata(forward_batch)
 
@@ -1908,10 +2084,18 @@ class HybridLinearAttnBackend(AttentionBackend):
 
         if forward_batch.forward_mode.is_idle():
             if is_linear_attn:
-                return mixed_qkv.new_empty(
+                return mixed_qkv.new_zeros(
                     mixed_qkv.shape[0], layer.num_v_heads, layer.head_v_dim
                 )
-            return q.new_empty(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
+            return q.new_zeros(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
+        elif (
+            not is_linear_attn
+            and forward_batch._original_forward_mode == ForwardMode.IDLE
+        ):
+            # Rewritten idle batches can carry physical DP-padding rows. Their
+            # attention contribution must be zero; uninitialized rows would flow
+            # through o_proj/residual and poison the rank-synchronous MLP result.
+            return q.new_zeros(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
         elif dispatch_mode.is_decode():
             return self.forward_decode(
                 layer,
@@ -2016,17 +2200,13 @@ class HybridLinearAttnBackend(AttentionBackend):
         # only hit by the direct callers. Chain layout only (topk <= 1), so
         # accept_lens == last_correct_step_indices + 1.
         if mamba_pool.replayssm_is_kda:
-            from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
-                commit_kda_replayssm_after_verify,
-            )
-
             ring_indices = None
             if mamba_pool.replayssm_request_ring:
                 assert state_slots.request_units is not None, (
                     "request-scoped ring without rows"
                 )
                 ring_indices = state_slots.request_units[:request_number]
-            commit_kda_replayssm_after_verify(
+            self.linear_attn_backend.commit_replayssm_after_verify(
                 spec_state=mamba_caches,
                 state_batch_indices=state_indices_tensor,
                 accept_lens=last_correct_step_indices + 1,
@@ -2036,6 +2216,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                 src_indices_raw=src_indices_raw,
                 null_block_id=-1,
                 ring_indices=ring_indices,
+                conv_raw_indices=self.conv_scatter_raw_indices,
             )
             return
 
@@ -2050,11 +2231,7 @@ class HybridLinearAttnBackend(AttentionBackend):
             assert state_slots.request_units is not None, (
                 "the GDN ReplaySSM commit needs the ring rows its verify resolved"
             )
-            from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
-                commit_gdn_replayssm_after_verify,
-            )
-
-            commit_gdn_replayssm_after_verify(
+            self.linear_attn_backend.replayssm_dispatcher.commit_after_verify(
                 spec_state=mamba_caches,
                 write_pos=mamba_pool.replayssm_spec_write_pos,
                 cache_base=mamba_pool.replayssm_cache_base,
@@ -2068,6 +2245,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                 mamba_steps_to_track=mamba_steps_to_track,
                 src_indices_raw=src_indices_raw,
                 null_block_id=-1,
+                conv_raw_indices=self.conv_scatter_raw_indices,
             )
             self._update_ple_state_after_mtp_verify(
                 state_indices_tensor,
@@ -2099,6 +2277,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                     state_indices_tensor,
                     last_correct_step_indices,
                     src_indices_raw,
+                    raw_indices=self.conv_scatter_raw_indices,
                 )
             if mamba_pool.verify_scratch_by_request_unit:
                 assert state_slots.request_units is not None, (
@@ -2177,6 +2356,7 @@ class HybridLinearAttnBackend(AttentionBackend):
             mamba_steps_to_track,
             src_indices_raw=src_indices_raw,
             skip_ssm=u_tuple_cache is not None,
+            conv_raw_indices=self.conv_scatter_raw_indices,
         )
 
         self._update_ple_state_after_mtp_verify(
