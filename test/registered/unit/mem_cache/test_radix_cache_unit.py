@@ -1098,6 +1098,38 @@ class TestRadixCache(CustomTestCase):
         mock_allocator.free_segment.assert_called()
         self.assertLess(cache.total_size(), initial_size)
 
+    def test_lru_partial_hit_does_not_refresh_unmatched_suffix(self):
+        for operation in ("match", "insert"):
+            with self.subTest(operation=operation):
+                allocator = TokenToKVPoolAllocator(
+                    size=6,
+                    dtype=torch.float16,
+                    device="cpu",
+                    kvcache=None,
+                    need_sort=False,
+                )
+                cache = RadixCache.create_simulated(mock_allocator=allocator)
+                key = RadixKey(array("q", [1, 2, 3, 4]))
+                other = RadixKey(array("q", [5, 6]))
+                indices = allocator.alloc(4)
+                cache.insert(InsertParams(key=key, value=indices))
+                cache.insert(InsertParams(key=other, value=allocator.alloc(2)))
+
+                # Split the first entry by reusing only its first two tokens.
+                if operation == "match":
+                    cache.match_prefix(MatchPrefixParams(key=key[:2]))
+                else:
+                    cache.insert(InsertParams(key=key[:2], value=indices[:2]))
+
+                # The unused suffix is colder than the unrelated entry.
+                cache.evict(EvictParams(num_tokens=2))
+                torch.testing.assert_close(allocator.alloc(2), indices[2:])
+
+                # Once exposed as a leaf, the reused prefix is still the hottest.
+                cache.evict(EvictParams(num_tokens=2))
+                match = cache.match_prefix(MatchPrefixParams(key=key))
+                self.assertEqual(match.device_prefix_len, 2)
+
     def test_page_alignment_boundary(self):
         """Test page alignment with different sizes."""
         test_cases = [
