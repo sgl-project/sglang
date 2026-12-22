@@ -1473,7 +1473,7 @@ class KVCacheConfigurator:
             head_num=head_num,
             head_dim=mc.head_dim,
             v_head_dim=mc.v_head_dim,
-            swa_head_num=mc.get_swa_num_kv_heads(attn_tp),
+            swa_head_num=head_num,
             swa_head_dim=mc.swa_head_dim,
             swa_v_head_dim=mc.swa_v_head_dim,
         )

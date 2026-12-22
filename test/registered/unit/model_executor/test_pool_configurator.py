@@ -199,6 +199,28 @@ class TestHybridSWAConfigurator(CustomTestCase):
                 self.assertLessEqual(used, available)
                 self.assertGreater(used, available * 0.99)
 
+    def test_unified_swa_geometry_counts_dcp_replicated_swa_heads(self):
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+
+        total_kv_heads, attn_tp, dcp_size = 8, 4, 2
+        model = SimpleNamespace(
+            get_num_kv_heads=lambda tp, dcp=1: max(1, total_kv_heads // (tp // dcp)),
+            get_swa_num_kv_heads=lambda tp: max(1, total_kv_heads // tp),
+            head_dim=64,
+            v_head_dim=64,
+            swa_head_dim=64,
+            swa_v_head_dim=64,
+        )
+        configurator = SimpleNamespace(
+            model_config=model,
+            is_hybrid_swa_compress=False,
+        )
+        with get_parallel().override(attn_tp_size=attn_tp, attn_dcp_size=dcp_size):
+            geometry = KVCacheConfigurator._unified_swa_head_geometry(configurator)
+
+        self.assertEqual(geometry.head_num, 4)
+        self.assertEqual(geometry.swa_head_num, geometry.head_num)
+
     def test_step5_budget_leaves_room_for_request_slot_rings(self):
         from sglang.srt.configs.step5 import Step5Config
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
