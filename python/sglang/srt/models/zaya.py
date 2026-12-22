@@ -1710,7 +1710,11 @@ class ZayaForCausalLM(nn.Module):
             logits.mul_(lp.logit_scale)
         if lp.do_tensor_parallel_all_gather:
             if lp.use_attn_tp_group:
-                logits = lp._gather_attn_tp_logits(logits)
+                # This path bypasses _copy_logits_to_buffer, so flatten the
+                # rank-major shard view before trimming the padded vocabulary.
+                logits = lp._gather_attn_tp_logits(
+                    logits, lm_head.num_embeddings_padded
+                ).flatten(1)
             else:
                 logits = lp._logits_gatherer(logits)
         if logits.shape[-1] > self.config.vocab_size:

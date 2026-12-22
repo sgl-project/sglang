@@ -1,5 +1,6 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -31,6 +32,38 @@ class _FakeGroup:
                 ]
             )
         )
+
+
+class TestAttentionTPLogits(CustomTestCase):
+    def test_padded_head_gathers_all_columns_before_cropping(self):
+        """Padding must stay out of the vocabulary, including on non-divisible sizes."""
+        shards = torch.arange(4 * 3 * 128, dtype=torch.float32).view(4, 3, 128)
+        dense = shards.transpose(0, 1).reshape(3, 512)
+
+        def gather(out, local):
+            torch.testing.assert_close(local, shards[0])
+            out.copy_(shards)
+
+        head = SimpleNamespace(weight=shards[0].T, num_embeddings_padded=512)
+        metadata = SimpleNamespace(
+            logits_in_lm_head_dtype=False, next_token_logits_buffer=None
+        )
+        with (
+            published_topology(tp_size=8, attn_dp_size=2, enable_dp_lm_head=True),
+            patch(
+                "sglang.srt.layers.logits_processor.attn_tp_all_gather_into_tensor",
+                gather,
+            ),
+        ):
+            for vocab_size in (504, 503, 512):
+                # Construct without a process group and exercise the real gather
+                # with only the transport replaced.
+                processor = LogitsProcessor(
+                    SimpleNamespace(vocab_size=vocab_size), skip_all_gather=True
+                )
+                processor.do_tensor_parallel_all_gather = True
+                actual = processor._get_logits(torch.eye(3), head, metadata)
+                torch.testing.assert_close(actual, dense[:, :vocab_size])
 
 
 class TestRowAllToAll(CustomTestCase):

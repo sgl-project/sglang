@@ -1624,7 +1624,9 @@ class LogitsProcessor(nn.Module):
                 "tp_logits_gather_enter", logits_shape=tuple(logits.shape)
             )
             if self.use_attn_tp_group:
-                logits = self._gather_attn_tp_logits(logits)
+                logits = self._gather_attn_tp_logits(
+                    logits, getattr(lm_head, "num_embeddings_padded", self.vocab_size)
+                )
             elif self._can_use_tp_lm_head_all_to_all(
                 logits, local_hidden_states, lm_head, logits_metadata
             ):
@@ -1963,13 +1965,17 @@ class LogitsProcessor(nn.Module):
             return hidden_states, local_hidden_states
         return hidden_states, hidden_states
 
-    def _gather_attn_tp_logits(self, logits: torch.Tensor) -> torch.Tensor:
-        if self.vocab_size % self.attn_tp_size == 0:
+    def _gather_attn_tp_logits(
+        self, logits: torch.Tensor, padded_vocab_size: int
+    ) -> torch.Tensor:
+        # ParallelLMHead partitions the padded vocabulary. All ranks must use
+        # that same width to choose the collective, even for an uneven vocab.
+        if padded_vocab_size % self.attn_tp_size == 0:
             global_logits = torch.empty(
                 (
                     self.attn_tp_size,
                     logits.shape[0],
-                    self.vocab_size // self.attn_tp_size,
+                    padded_vocab_size // self.attn_tp_size,
                 ),
                 device=logits.device,
                 dtype=logits.dtype,
@@ -1977,7 +1983,9 @@ class LogitsProcessor(nn.Module):
             attn_tp_all_gather_into_tensor(global_logits, logits)
             global_logits = global_logits.permute(1, 0, 2)
             if not self._casts_gathered_shards(global_logits):
-                global_logits = global_logits.reshape(logits.shape[0], self.vocab_size)
+                global_logits = global_logits.reshape(
+                    logits.shape[0], padded_vocab_size
+                )[:, : self.vocab_size]
         else:
             global_logits = torch.empty(
                 (self.vocab_size, logits.shape[0]),
