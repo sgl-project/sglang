@@ -12,7 +12,6 @@
 # limitations under the License.
 # ==============================================================================
 
-import html
 import json
 import logging
 import re
@@ -47,7 +46,7 @@ def _convert_param_value(
     Convert parameter value based on its type in the schema.
     Adapted from vllm-project/vllm (vllm/entrypoints/openai/tool_parsers/qwen3coder_tool_parser.py)
     """
-    param_value = html.unescape(param_value)
+    # MiMo emits raw parameter values, including literal HTML entities and URL query strings.
 
     # Handle null value for any type
     if param_value.lower() == "null":
