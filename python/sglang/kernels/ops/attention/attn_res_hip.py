@@ -8,6 +8,7 @@ shape differs so much from the SM100 kernel's.
 
 from __future__ import annotations
 
+import os
 from functools import cache
 from typing import Optional
 
@@ -40,6 +41,8 @@ def _use_attn_res_gfx950_hip(
     prefix_out: Optional[torch.Tensor],
 ) -> bool:
     """Use native gfx950 streaming non-temporal HIP kernel for H=7168 prefill/large-batch."""
+    if os.environ.get("SGLANG_ROCM_ATTN_RES_HIP", "1") == "0":
+        return False
     if not (
         is_gfx95_supported()
         and prefix_sum.shape[1] == 7168
