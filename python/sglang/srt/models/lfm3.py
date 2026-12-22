@@ -74,16 +74,24 @@ from sglang.srt.utils.device import get_compiler_backend
 logger = logging.getLogger(__name__)
 
 _is_cuda = get_platform().is_cuda
+_is_hip = get_platform().is_hip
 
 # The SIMT kernel needs PDL, available on Hopper and Blackwell.
 # Gate on CUDA before probing SM support so ROCm/CPU keep the torch fallback.
 _use_cute_conv = _is_cuda and (
     get_platform().is_sm100 or get_platform().is_sm90 or get_platform().is_sm120
 )
+# ROCm uses the width-generic Triton gated-conv kernels instead of the torch loop.
+_use_triton_conv = (not _use_cute_conv) and _is_hip
 if _use_cute_conv:
     from sglang.kernels.ops.mamba.cutedsl_gated_conv import (
         gated_causal_conv1d_decode,
         gated_causal_conv1d_prefill,
+    )
+elif _use_triton_conv:
+    from sglang.kernels.ops.mamba.triton_gated_conv import (
+        gated_causal_conv1d_decode_triton,
+        gated_causal_conv1d_prefill_triton,
     )
 
 # Layer types that run attention (consume KV cache + RoPE); the conv layer type does
@@ -410,12 +418,12 @@ class Lfm3Attention(nn.Module):
 class Lfm3ShortConv(nn.Module):
     """Gated short conv: in_proj -> split(B, C, x) -> Bx -> conv1d -> C*conv_out.
 
-    Prefill and decode run a width-generic CuTe DSL causal-conv1d kernel
-    (`sglang.kernels.ops.mamba.cutedsl_gated_conv`) that matches the HF `slow_forward`
-    semantics exactly. LFM3 uses K=7, which the in-tree sgl_kernel C++ (widths
-    2-4) and shared Triton (2-5) conv kernels cannot serve; the CuTe DSL kernel
-    is width-generic and memory-bandwidth bound (SIMT, sm90/sm100). The hidden
-    dimension is sharded across TP ranks.
+    Prefill and decode run a width-generic gated causal-conv1d kernel: CuTe DSL
+    on CUDA sm90/sm100/sm120 (`sglang.kernels.ops.mamba.cutedsl_gated_conv`) and
+    Triton on ROCm (`sglang.kernels.ops.mamba.triton_gated_conv`), both matching
+    the HF `slow_forward` semantics. LFM3 uses K=7, which the in-tree sgl_kernel
+    C++ (widths 2-4) and shared Triton (2-5) conv kernels cannot serve. The
+    hidden dimension is sharded across TP ranks.
 
     Algorithm (per request):
       * The conv state holds the last `K-1` Bx tokens (zero-padded on first
@@ -485,7 +493,7 @@ class Lfm3ShortConv(nn.Module):
         max_seq_len: int | None = None,
     ) -> torch.Tensor:
         """Per-request causal depthwise conv1d with **fused B/C gating** via the CuTe
-        DSL kernel.
+        DSL kernel (CUDA) or the Triton kernel (ROCm).
 
         Inputs:
           proj:           (T_total, 3*D_local) packed in_proj output
@@ -503,7 +511,7 @@ class Lfm3ShortConv(nn.Module):
         D = self.hidden_size_per_partition
         if proj.shape[0] == 0:
             return proj.new_zeros(0, D)
-        if not _use_cute_conv:
+        if not _use_cute_conv and not _use_triton_conv:
             # Torch fallback: form Bx, run the channel-major F.conv1d
             # path on the transpose, then apply the C gate and return token-major.
             Bx, C_gate = _lfm3_conv_input_gate(proj)
@@ -522,7 +530,12 @@ class Lfm3ShortConv(nn.Module):
         # The flags are constant, so they come from a per-device cache instead of a
         # torch.ones fill per conv layer per prefill step.
         has_initial_state = _ones_flags(mamba_indices.shape[0], proj.device)
-        return gated_causal_conv1d_prefill(
+        conv_fn = (
+            gated_causal_conv1d_prefill
+            if _use_cute_conv
+            else gated_causal_conv1d_prefill_triton
+        )
+        return conv_fn(
             proj,
             conv_state,
             self.conv_weight.to(proj.dtype),
@@ -607,15 +620,25 @@ class Lfm3ShortConv(nn.Module):
         causal K-window for the new token is `[state || B_gate*x]`. The kernel
         computes the per-channel dot with `conv_weight` (+bias), multiplies by
         `C_gate`, writes the output, and advances `conv_state` to the last K-1 Bx
-        values of that window in place. Other devices use the compiled torch fallback.
+        values of that window in place. ROCm uses the Triton kernel; other
+        non-CUDA devices use the compiled torch fallback.
         """
-        if not _use_cute_conv:
+        if not _use_cute_conv and not _use_triton_conv:
             return _lfm3_conv_decode_torch(
                 proj, conv_state, self.conv_weight, self.conv_bias, mamba_indices
             )
         bias = self.conv_bias.to(proj.dtype) if self.conv_bias is not None else None
-        return gated_causal_conv1d_decode(
-            proj, conv_state, self.conv_weight.to(proj.dtype), bias, mamba_indices
+        conv_fn = (
+            gated_causal_conv1d_decode
+            if _use_cute_conv
+            else gated_causal_conv1d_decode_triton
+        )
+        return conv_fn(
+            proj,
+            conv_state,
+            self.conv_weight.to(proj.dtype),
+            bias,
+            mamba_indices,
         )
 
     def forward(
