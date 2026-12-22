@@ -1,0 +1,226 @@
+"""Unit tests for TP-deterministic Decode prealloc KV cap and aging."""
+
+from __future__ import annotations
+
+import unittest
+from types import SimpleNamespace
+
+from sglang.srt.disaggregation.decode import DecodePreallocQueue
+
+
+class _FakeQueue:
+    def __init__(self, items=None):
+        self._items = list(items or [])
+
+    def __bool__(self):
+        return bool(self._items)
+
+    def __len__(self):
+        return len(self._items)
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def items(self):
+        return list(self._items)
+
+    def extend(self, more):
+        self._items.extend(more)
+
+    def remove(self, item):
+        self._items.remove(item)
+
+
+class _FakeDecodeReq:
+    def __init__(self, rid: str, fill_len: int, l1_prefix_len: int = 0):
+        self.waiting_for_input = True
+        self.is_rebootstrap = False
+        self.host_staged = False
+        self.prefix_match = None
+        self.metadata_buffer_index = None
+        self.awaiting_publish = False
+        self.kv_receiver = SimpleNamespace(
+            supports_host_destination=False,
+            prefill_info=None,
+            poll=lambda: 0,
+            clear=lambda: None,
+        )
+        self.req = SimpleNamespace(
+            rid=rid,
+            origin_input_ids=[0] * fill_len,
+            fill_ids=[0] * fill_len,
+            output_ids=[],
+            finished_reason=None,
+            lock=None,
+            lora_id=None,
+            priority=0,
+            extend_end=fill_len,
+            _l1_prefix_len=l1_prefix_len,
+            kv=SimpleNamespace(protect_prefix=lambda _n: None),
+            time_stats=SimpleNamespace(set_decode_transfer_queue_entry_time=lambda: None),
+            sampling_params=SimpleNamespace(max_new_tokens=64),
+        )
+
+
+def _make_prealloc_queue(
+    total_kv_tokens: int,
+    initial_prealloc_used: int,
+    initial_inflight: int,
+    pending: list[_FakeDecodeReq],
+    *,
+    enable_radix: bool = True,
+):
+    q = object.__new__(DecodePreallocQueue)
+    q.pp_size = 1
+    q.queue = _FakeQueue(pending)
+    q.retracted_queue = _FakeQueue()
+    q.transfer_queue = SimpleNamespace(
+        queue=_FakeQueue([SimpleNamespace() for _ in range(initial_inflight)])
+    )
+    q.scheduler = SimpleNamespace(
+        max_total_num_tokens=total_kv_tokens,
+        running_batch=SimpleNamespace(reqs=[]),
+        enable_priority_scheduling=False,
+        enable_hisparse=False,
+        enable_lora=False,
+        enable_decode_hicache=False,
+    )
+    q._defer_publish = False
+    q.draft_kv_ring = None
+    q.corrector_context = None
+    q.req_to_metadata_buffer_idx_allocator = SimpleNamespace(available_size=lambda: 1024)
+    q.req_to_token_pool = SimpleNamespace(available_size=lambda: 1024)
+    q.token_to_kv_pool_allocator = SimpleNamespace(page_size=128, state=None)
+    q.kv_manager = SimpleNamespace(enable_deferred_decode_kv_release=False)
+
+    unlocked: list[str] = []
+    budget_refreshes = [0]
+    prealloc_used = [initial_prealloc_used]
+
+    q.tree_cache = SimpleNamespace(
+        unlock=lambda lock: unlocked.append(lock),
+    )
+
+    q._resolve_pending_reqs = lambda: None
+    q._update_handshake_waiters = lambda *_a, **_kw: None
+    q._uses_swa_tail_prealloc = lambda: False
+    q._uses_swa_reservation = lambda: False
+    q._hicache_pending_restore_tokens = lambda: 0
+    q.pre_allocated_token_counts = lambda windows=(): (prealloc_used[0], {})
+
+    def _budgets(**_kw):
+        budget_refreshes[0] += 1
+        return total_kv_tokens - prealloc_used[0]
+
+    q._allocatable_token_budgets = _budgets
+    q._match_prefix_and_lock = lambda req: (
+        setattr(req, "lock", f"lock:{req.rid}") or None,
+        SimpleNamespace(
+            prefix_indices=None,
+            l1_prefix_len=req._l1_prefix_len,
+            decode_prefix_len=req._l1_prefix_len,
+            restore_token_count=0,
+        ),
+    )[1]
+    q._required_alloc_tokens = lambda *, fill_len, prefix_len: max(0, fill_len - prefix_len)
+    q._required_admission_tokens = lambda _req, req_alloc, _pl, _rt: req_alloc
+    q._pending_state_slots = lambda _req: 0
+    q._prealloc_demand = lambda _req, full, **_kw: full
+    q._prealloc_reservation_fits = (
+        lambda demand, *, full_allocatable_tokens, **_kw: demand <= full_allocatable_tokens
+    )
+    q._reclaim_prealloc_capacity = lambda *_a, **_kw: None
+
+    def _pre_alloc(req, _pi, pl, _tpl):
+        prealloc_used[0] += max(0, len(req.origin_input_ids) - pl)
+        return []
+
+    q._pre_alloc = _pre_alloc
+    q._publish_destination = lambda **_kw: None
+    q.note_destinations_queued = lambda _n: None
+    q._enable_radix = enable_radix
+    return q, unlocked, budget_refreshes, prealloc_used
+
+
+class TestDecodePreallocCap(unittest.TestCase):
+    def _run_pop(self, q, dst, *, enable_radix: bool = True):
+        from unittest.mock import patch
+
+        disagg_cfg = SimpleNamespace(
+            disaggregation_decode_host_receive_threshold=1.0,
+            disaggregation_decode_enable_radix_cache=enable_radix,
+        )
+        with (
+            patch("sglang.srt.disaggregation.decode.get_disagg", return_value=disagg_cfg),
+            patch("sglang.srt.disaggregation.decode.ensure_mamba_capacity", return_value=True),
+            patch("sglang.srt.disaggregation.decode._is_fake_transfer", return_value=False),
+            patch("sglang.srt.disaggregation.decode.pre_alloc_fill_len", side_effect=lambda r: len(r.origin_input_ids)),
+            patch(
+                "sglang.srt.disaggregation.decode.move",
+                side_effect=lambda items, target: (
+                    [q.queue.remove(x) for x in items],
+                    target.extend(items),
+                ),
+            ),
+        ):
+            return q.move_preallocated(dst)
+
+    def test_cap_bypasses_long_heads_for_short_and_warm_and_ages_to_progress(self):
+        total = 1_000_000
+        # Already at 500K prealloc (50%), cap is 550K (55%), 4 inflight.
+        long_cold = _FakeDecodeReq("long_cold", 300_000, l1_prefix_len=128)
+        short_req = _FakeDecodeReq("short_req", 8_000, l1_prefix_len=0)
+        warm_long = _FakeDecodeReq("warm_long", 250_000, l1_prefix_len=246_000)
+        q, unlocked, refreshes, _ = _make_prealloc_queue(
+            total, 500_000, 4, [long_cold, short_req, warm_long]
+        )
+        dst = q.transfer_queue.queue
+
+        admitted, failed = self._run_pop(q, dst)
+        self.assertEqual(failed, [])
+        # long_cold skipped & unlocked (with budget refresh), short_req + warm_long admitted!
+        self.assertEqual([r.req.rid for r in admitted], ["short_req", "warm_long"])
+        self.assertEqual(unlocked, ["lock:long_cold"])
+        self.assertIsNone(long_cold.req.lock)
+        self.assertEqual(long_cold._prealloc_aging_skips, 1)
+        self.assertGreaterEqual(refreshes[0], 3)
+
+        # After 255 more ticks (total 256 skips), long_cold ages out and makes progress!
+        for _ in range(255):
+            adm, _ = self._run_pop(q, dst)
+            self.assertEqual(adm, [])
+        self.assertEqual(long_cold._prealloc_aging_skips, 256)
+
+        adm, _ = self._run_pop(q, dst)
+        self.assertEqual([r.req.rid for r in adm], ["long_cold"])
+
+    def test_over_64_long_heads_short_bypasses_and_single_head_ages_without_stampede(self):
+        total = 10_000_000
+        # 65 long heads (>64) followed by a short follower.
+        longs = [_FakeDecodeReq(f"long_{i}", 300_000) for i in range(65)]
+        short_tail = _FakeDecodeReq("short_tail", 4_000)
+        q, _, _, prealloc_used = _make_prealloc_queue(
+            total, 5_400_000, 4, [*longs, short_tail], enable_radix=False
+        )
+        dst = q.transfer_queue.queue
+
+        # Tick 1: all 65 longs skip, short_tail admits immediately, and ONLY long_0 ages.
+        admitted, _ = self._run_pop(q, dst, enable_radix=False)
+        self.assertEqual([r.req.rid for r in admitted], ["short_tail"])
+        self.assertEqual(longs[0]._prealloc_aging_skips, 1)
+        self.assertEqual(getattr(longs[1], "_prealloc_aging_skips", 0), 0)
+        self.assertEqual(getattr(longs[64], "_prealloc_aging_skips", 0), 0)
+
+        # After 255 more ticks, ONLY long_0 ages out (no stampede of long_1..long_64!).
+        for _ in range(255):
+            adm, _ = self._run_pop(q, dst, enable_radix=False)
+            self.assertEqual(adm, [])
+        prealloc_used[0] = 5_400_000  # keep cap active
+        admitted, _ = self._run_pop(q, dst, enable_radix=False)
+        self.assertEqual([r.req.rid for r in admitted], ["long_0"])
+        self.assertEqual(longs[1]._prealloc_aging_skips, 1)
+        self.assertEqual(getattr(longs[2], "_prealloc_aging_skips", 0), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

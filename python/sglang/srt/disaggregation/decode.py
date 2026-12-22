@@ -1836,7 +1836,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         prealloc_kv_used = self.pre_allocated_token_counts()[0]
         prealloc_inflight = len(self.transfer_queue.queue)
         long_req_threshold = 65536
-        max_hol_skips_per_tick = 64
+        max_hol_skips_per_tick = 256
         max_aging_skips = 256
         hol_skips_this_tick = 0
 
@@ -2014,7 +2014,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     and aging_skips < max_aging_skips
                     and hol_skips_this_tick < max_hol_skips_per_tick
                 ):
-                    decode_req._prealloc_aging_skips = aging_skips + 1
+                    # Age only the headmost skipped long request per tick so a wave
+                    # of cold prompts cannot expire on the same tick and stampede KV.
+                    if hol_skips_this_tick == 0:
+                        decode_req._prealloc_aging_skips = aging_skips + 1
                     hol_skips_this_tick += 1
                     continue
                 break
