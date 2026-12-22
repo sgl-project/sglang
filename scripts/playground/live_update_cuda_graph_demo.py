@@ -42,11 +42,18 @@ def main():
     p.add_argument("--out-dir", default="/tmp/live_update_cuda_graph_demo")
     args = p.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
+    engine_kwargs = json.loads(args.engine_kwargs)
+    # Submit the accuracy prompts together to reduce variation in batch sizes.
+    if not engine_kwargs.get("enable_dynamic_batch_tokenizer") and all(
+        engine_kwargs.get(key, 1) == 1
+        for key in ("dp_size", "attn_dp_size", "dwdp_size")
+    ):
+        engine_kwargs.setdefault("enable_tokenizer_batch_encode", True)
     llm = sgl.Engine(
         model_path=args.model_path,
         tp_size=args.tp_size,
         disable_flashinfer_autotune=True,
-        **json.loads(args.engine_kwargs),
+        **engine_kwargs,
     )
     try:
         run_demo(llm, args)
@@ -60,6 +67,10 @@ def run_demo(llm, args):
     log = {}
 
     def generate():
+        # Match the cold baseline even after a repeated call or a failed update.
+        result = llm.flush_cache()
+        if not result.success:
+            raise RuntimeError(result.message or "Cache flush failed before generation")
         return [
             o["text"]
             for o in llm.generate(PROMPTS, {"temperature": 0, "max_new_tokens": 32})
