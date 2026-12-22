@@ -102,7 +102,10 @@ def _call_server_info_with(
         published = True
         tokenizer_manager.record_config_updates("test", **config_updates)
     try:
-        chat = SimpleNamespace(supports_inline_system=supports_inline_system)
+        chat = SimpleNamespace(
+            supports_inline_system=supports_inline_system,
+            supports_mistral_common_thinking=False,
+        )
         request = SimpleNamespace(
             app=SimpleNamespace(state=SimpleNamespace(openai_serving_chat=chat))
         )
@@ -175,6 +178,7 @@ class TestServerInfoTransportParity(CustomTestCase):
                     "version",
                     "frontend",
                     "supports_inline_system",
+                    "supports_mistral_common_thinking",
                 ):
                     self.assertIn(field, http_info)
                     http_info.pop(field)
@@ -328,7 +332,10 @@ class TestModelInfoTransportParity(CustomTestCase):
         scheduler = SimpleNamespace(
             server_args=server_args,
             model_config=model_config,
-            kv_events_publisher=SimpleNamespace(local_kv_event_sources=lambda _: []),
+            kv_events_publisher=SimpleNamespace(
+                local_kv_event_sources=lambda _: [],
+                local_kv_event_relay=lambda _: None,
+            ),
             page_size=1,
             tree_cache=None,
             # The server loads the scheduler's tokenizer copy but reports the

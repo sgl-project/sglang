@@ -214,7 +214,6 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
             head_dim=128,
             block_size=128,
             rocm_nope_prologue=None,
-            use_prefill_lite_topk=True,
         )
         kimi_indexer = SimpleNamespace(
             skip_rope=True,
@@ -224,7 +223,6 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
             block_size=128,
             n_heads=32,
             rocm_nope_prologue=None,
-            use_prefill_lite_topk=True,
         )
         bad_heads_indexer = SimpleNamespace(
             skip_rope=True,
@@ -234,7 +232,6 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
             block_size=128,
             n_heads=24,
             rocm_nope_prologue=None,
-            use_prefill_lite_topk=True,
         )
         hadamard_indexer = SimpleNamespace(
             skip_rope=True,
@@ -244,7 +241,6 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
             block_size=128,
             n_heads=32,
             rocm_nope_prologue=None,
-            use_prefill_lite_topk=True,
         )
         with (
             published_topology(),
@@ -273,7 +269,6 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
                 dsa_indexer_hip.init_indexer_hip(kimi_indexer, config=SimpleNamespace())
             self.assertIsInstance(kimi_indexer.rocm_nope_prologue, RocmNoPEPrologue)
             self.assertTrue(kimi_indexer.fp4_index_k)
-            self.assertFalse(kimi_indexer.use_prefill_lite_topk)
             self.assertIsNone(kimi_indexer._hist_topk)
 
             self.assertTrue(kimi_indexer.rocm_nope_prologue.allow_draft_extend_v2)
@@ -693,6 +688,7 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
             linear = SimpleNamespace(
                 needs_cpu_seq_lens=False,
                 supports_prefill_graph_extend=lambda: False,
+                supports_retained_recurrent_state=False,
             )
             attn_backend = HybridLinearAttnBackend(dsa, linear, [0])
         else:

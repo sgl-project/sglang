@@ -6,7 +6,6 @@ import datetime
 import logging
 from typing import Optional, Union
 
-import orjson
 from openai.types.responses import (
     ResponseCodeInterpreterToolCall,
     ResponseOutputItem,
@@ -49,6 +48,7 @@ from sglang.srt.entrypoints.openai.responses_adapters import (
     encode_custom_tool_input,
 )
 from sglang.srt.utils import random_uuid
+from sglang.srt.utils.json_response import dumps_json, loads_json
 
 logger = logging.getLogger(__name__)
 
@@ -225,7 +225,7 @@ def parse_response_input(
             else response_msg.get("arguments") or "{}"
         )
         if isinstance(arguments, dict):
-            arguments = orjson.dumps(arguments).decode()
+            arguments = dumps_json(arguments).decode()
         msg = Message.from_role_and_content(Role.ASSISTANT, arguments)
         msg = msg.with_channel("commentary")
         msg = msg.with_recipient(f"functions.{response_msg['name']}")
@@ -264,7 +264,7 @@ def parse_output_message(message: Message):
         if len(message.content) != 1:
             raise ValueError("Invalid number of contents in browser message")
         content = message.content[0]
-        browser_call = orjson.loads(content.text)
+        browser_call = loads_json(content.text)
         # TODO: translate to url properly!
         if recipient == "browser.search":
             action = ActionSearch(
