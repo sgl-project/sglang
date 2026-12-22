@@ -28,6 +28,8 @@ def check(case):
     req = decode_request([1, 2] if text else EXPANDED_IDS)
     req.rid = "other" if faulty and case == "rid" else "r"
     req.bootstrap_room = 42 if faulty and case == "room" else 41
+    if case == "prompt":
+        req.origin_input_ids[-1] += 1
     original = list(req.origin_input_ids)
 
     def read():
@@ -55,7 +57,10 @@ def check(case):
             group=dist.group.WORLD,
         )
     except ValueError as exc:
-        assert "ranks disagree" in str(exc)
+        expected = (
+            "expanded prompt does not match" if case == "prompt" else "ranks disagree"
+        )
+        assert expected in str(exc)
         assert case not in ("image", "text", "recovery")
         assert req.multimodal_inputs is None
         assert list(req.origin_input_ids) == original
@@ -80,6 +85,7 @@ if __name__ == "__main__":
             "mixed",
             "invalid",
             "slot",
+            "prompt",
             "rid",
             "room",
             "identity",

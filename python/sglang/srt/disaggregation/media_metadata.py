@@ -217,7 +217,9 @@ def _agree_on_media(req, prepared: PreparedMedia | None, valid: bool, group) -> 
         )
         votes = [torch.empty_like(vote) for _ in range(dist.get_world_size(group))]
         dist.all_gather(votes, vote, group=group)
-    if not valid or any(not torch.equal(vote, other) for other in votes):
+    # If all ranks reject the same request, propagate the original local
+    # validation error (e.g. a prompt mismatch) rather than a disagreement.
+    if any(not torch.equal(vote, other) for other in votes):
         raise ValueError("Decode ranks disagree on media metadata or transfer identity")
 
 
