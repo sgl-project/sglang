@@ -431,9 +431,7 @@ class TestEncoderImageBudget(CustomTestCase):
 
     def test_peer_staging_failure_stops_next_forward(self):
         self.ctx.image_forward_ends = self.plan(patches=12)
-        group = SimpleNamespace(
-            world_size=2, cpu_group=None, all_gather_object=lambda _: [None, "oom"]
-        )
+        group = SimpleNamespace(world_size=2, cpu_group=None)
         parallel = SimpleNamespace(tp_size=2, tp_group=group)
 
         def gather(statuses, local, group):
@@ -445,6 +443,7 @@ class TestEncoderImageBudget(CustomTestCase):
         with (
             patch.object(encoder_server, "get_parallel", return_value=parallel),
             patch.object(torch.distributed, "all_gather", side_effect=gather),
+            patch.object(encoder_server, "gather_errors", return_value=[None, "oom"]),
             self.assertRaisesRegex(MMError, "TP rank 1") as failure,
         ):
             self.encoder._encode_image_ranges(self.ctx)
