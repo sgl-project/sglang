@@ -5577,12 +5577,12 @@ class Scheduler(
                 self._add_request_to_queue(req)
 
         # SGLANG_1093_DECODE_PREFER_V2
-        # Prefill-first scheduling: any prefill batch (including chunked_req
-        # continuation) fully preempts decode. Under speculative + !mixed_chunk,
-        # defer ALL prefills while decode is running so multi-turn ITL/TPOT
-        # stays stable for small numPrompts samples.
+        # On NPU only: while speculative decode is running and mixed chunk is
+        # off, defer new prefills so multi-turn TPOT stays stable. CUDA keeps
+        # the existing prefill admission path.
         if (
-            not self.spec_algorithm.is_none()
+            self.device == "npu"
+            and not self.spec_algorithm.is_none()
             and not self.is_mixed_chunk
             and not running_batch.is_empty()
         ):

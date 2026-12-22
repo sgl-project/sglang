@@ -1769,11 +1769,10 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             "--speculative-draft-model-path."
         )
 
-    # EAGLE/NEXTN: if chunked prefill is disabled (None/<=0), default it to
-    # 1024. Otherwise multi-turn decode bubbles appear (prefill starves
-    # speculative decode). This is a section marker, not a runtime variable.
+    # EAGLE/NEXTN on NPU: if chunked prefill is disabled (None/<=0), default
+    # it to 1024. CUDA keeps a disabled chunked_prefill_size unchanged.
     _cps = cfg.chunked_prefill_size
-    if _cps is None or _cps <= 0:
+    if cfg.device == "npu" and (_cps is None or _cps <= 0):
         declare_resolution(
             server_args,
             "_handle_eagle_family",
