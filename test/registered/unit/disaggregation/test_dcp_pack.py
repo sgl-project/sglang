@@ -102,6 +102,47 @@ class TestDcpCollapsedDraftPlan(CustomTestCase):
         self.assertEqual(plan.draft_src_token_indices.tolist(), [4, 8])
         self.assertEqual(plan.draft_dst_token_indices.tolist(), [14, 15])
 
+    def test_draft_only_transfer_is_not_empty(self):
+        # Single-token tail window: absolute token 8 + 7 * 2 = 22 belongs to rank 2.
+        # Non-owner ranks still send replicated draft rows and must not be empty().
+        common = dict(
+            src=[4],
+            dst=[3, 1],
+            page_size=2,
+            dcp_size=4,
+            src_page_offset=7,
+            decode_prefix_len=8,
+        )
+        cases = [
+            # (dcp_rank, collapsed, num_tokens, target_rows, draft_rows, is_empty)
+            (0, False, 1, 0, 1, False),
+            (0, True, 1, 0, 0, True),
+            (2, True, 1, 1, 1, False),
+            (0, False, 0, 0, 0, True),
+        ]
+        for (
+            dcp_rank,
+            collapsed,
+            num_tokens,
+            target_rows,
+            draft_rows,
+            is_empty,
+        ) in cases:
+            with self.subTest(
+                dcp_rank=dcp_rank,
+                draft_rows_collapsed=collapsed,
+                num_kv_tokens=num_tokens,
+            ):
+                plan = _plan(
+                    dcp_rank=dcp_rank,
+                    num_kv_tokens=num_tokens,
+                    draft_rows_collapsed=collapsed,
+                    **common,
+                )
+                self.assertEqual(plan.target_src_token_indices.size, target_rows)
+                self.assertEqual(plan.draft_src_token_indices.size, draft_rows)
+                self.assertIs(plan.empty(), is_empty)
+
 
 class TestDcpPackWindows(CustomTestCase):
     def test_windows_split_the_chunk_from_its_first_token(self):
