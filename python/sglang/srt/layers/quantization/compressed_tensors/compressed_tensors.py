@@ -1170,15 +1170,11 @@ class CompressedTensorsConfig(QuantizationConfig):
                         return CompressedTensorsWNA16TritonMoE(
                             self, weight_quant=weight_quant
                         )
-                    if _is_xpu and (
-                        moe_backend.is_auto() or moe_backend.is_intel_xpu()
+                    if (
+                        _is_xpu
+                        and (moe_backend.is_auto() or moe_backend.is_intel_xpu())
+                        and triton_supported
                     ):
-                        if not triton_supported:
-                            raise ValueError(
-                                "W4A16 MoE on XPU only supports symmetric INT4 group "
-                                "quantization with group_size=32 or 128 and no "
-                                "actorder."
-                            )
                         logger.info_once(
                             "Using CompressedTensorsWNA16TritonMoE "
                             "(XPU W4A16 grouped GEMM)"
