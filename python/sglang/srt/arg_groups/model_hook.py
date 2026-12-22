@@ -831,6 +831,12 @@ def handle_model_capability_adjustments(server_args: Any):
         embedding_model_spec is not None
         and embedding_model_spec.family == "jina_ranking"
     ):
+        # Attention DP pads each rank's tokens, so the prompts no longer split by seq_lens.
+        if cfg.attn_dp_size > 1:
+            raise ValueError(
+                "JinaForRanking does not support attention data parallelism; "
+                f"got --attn-dp-size {cfg.attn_dp_size}."
+            )
         declare_resolution(
             server_args,
             "_handle_model_capability_adjustments",

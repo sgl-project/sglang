@@ -50,6 +50,7 @@ if "sgl_kernel" not in sys.modules:
 
 from fastapi import Request
 
+from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
 from sglang.srt.entrypoints.openai.protocol import (
     EmbeddingRequest,
     MultimodalEmbeddingInput,
@@ -348,6 +349,19 @@ class ServingEmbeddingTestCase(unittest.TestCase):
             "encoding_format must be either",
             self.serving_embedding._validate_request(invalid_request),
         )
+
+    def test_rejects_embedding_requests_for_jina_listwise_reranker(self):
+        """JinaForRanking has no per-text embedding; /v1/embeddings must not return an empty one."""
+        self.tokenizer_manager.model_config.embedding_model_spec = (
+            resolve_embedding_model_spec(
+                ["JinaForRanking"],
+                is_embedding_requested=False,
+                is_embedding_gemma=False,
+            )
+        )
+        handler = OpenAIServingEmbedding(self.tokenizer_manager, self.template_manager)
+
+        self.assertIn("/v1/rerank", handler._validate_request(self.basic_req))
 
 
 if __name__ == "__main__":

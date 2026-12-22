@@ -85,14 +85,9 @@ class JinaForRanking(Qwen3ForPooledOutput):
     ) -> torch.Tensor:
         doc_states = hidden_states[token_ids == DOC_EMBED_TOKEN_ID]
         query_states = hidden_states[token_ids == QUERY_EMBED_TOKEN_ID]
-        if query_states.shape[0] == 0 and doc_states.shape[0] == 0:
-            # Not a rerank prompt (e.g. the startup warmup request).
-            return hidden_states.new_zeros(0, dtype=torch.float32)
         if query_states.shape[0] != 1 or doc_states.shape[0] == 0:
-            raise ValueError(
-                "A Jina rerank prompt needs one query token and at least one "
-                f"document token; got {query_states.shape[0]} and {doc_states.shape[0]}"
-            )
+            # Not a rerank prompt (warmup or raw /encode input); raising would stop the scheduler.
+            return hidden_states.new_zeros(0, dtype=torch.float32)
         doc_embeds = self.projector(doc_states)
         query_embed = self.projector(query_states)
         return F.cosine_similarity(doc_embeds, query_embed, dim=-1).float()

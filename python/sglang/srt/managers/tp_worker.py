@@ -630,8 +630,14 @@ class TpModelWorker(BaseTpWorker):
             single_token_read=single_token_read,
             kv_page_overhead=kv_page_overhead,
         )
+        embedding_model_spec = self.model_config.embedding_model_spec
+        # These run each prompt in one unchunked prefill, so it must fit the SWA pool.
+        needs_unchunked_swa_limit = is_beam_classifier or (
+            embedding_model_spec is not None
+            and embedding_model_spec.family == "jina_ranking"
+        )
         if (
-            is_beam_classifier
+            needs_unchunked_swa_limit
             and isinstance(allocator, SWATokenToKVPoolAllocator)
             and not allocator.swa_req_ring
         ):
