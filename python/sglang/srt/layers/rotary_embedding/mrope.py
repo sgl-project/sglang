@@ -286,6 +286,8 @@ class MRotaryEmbedding(RotaryEmbedding):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         assert self.mrope_section
         self._match_cos_sin_cache_dtype(query)
+        if self.axis_map is not None and self.axis_map.device != query.device:
+            self.axis_map = self.axis_map.to(query.device)
         triton_mrope_fused(
             query,
             key,
@@ -297,7 +299,7 @@ class MRotaryEmbedding(RotaryEmbedding):
             self.mrope_interleaved,
             self.mrope_interleaved_glm,
             self.is_neox_style,
-            self._legacy_axis_map,
+            self.axis_map,
         )
         return query, key
 
