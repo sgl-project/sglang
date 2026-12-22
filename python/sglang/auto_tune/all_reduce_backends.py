@@ -63,7 +63,8 @@ SCAN_DIRS: Tuple[str, ...] = (
 SKIP_CLASSES = frozenset(
     {
         "FlyDSLQuickAllReduce",  # wrapper around ops.flydsl.quick_allreduce.FlyQuickAllReduce
-        "DeviceCommunicatorBase",  # abstract base class
+        "CudaCommunicator",  # dispatcher: calls the first of the other AITER classes that accepts
+        "DeviceCommunicatorBase",  # base class of CudaCommunicator, plain torch.distributed
     }
 )
 

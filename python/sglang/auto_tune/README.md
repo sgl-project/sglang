@@ -65,7 +65,7 @@ Options:
 | `--skip` | Class names to mark as skipped, as a full name or the class name alone.  |
 | `--output` | CSV file to write, or a directory to write `scan_comms.csv` into; a missing directory is created. Default `scan_comms.csv` in the current directory. |
 
-A tree is parsed only when its option names it, so the example above, which names both, lists the classes of AITER and SGLang together. Drop `--aiter-dir` and only the SGLang classes are listed; giving neither option is refused, because there is nothing to scan. In each tree the scan reads the fixed `SCAN_DIRS` (`aiter/dist/device_communicators`, `aiter/ops/flydsl`, and `sglang/srt/distributed/device_communicators`), skips `kernels/` and `__pycache__/`, and filters out private classes (`_*`) and non-competitors in `_SKIP_CLASSES` (`FlyDSLQuickAllReduce`, `DeviceCommunicatorBase`).
+A tree is parsed only when its option names it, so the example above, which names both, lists the classes of AITER and SGLang together. Drop `--aiter-dir` and only the SGLang classes are listed; giving neither option is refused, because there is nothing to scan. In each tree the scan reads the fixed `SCAN_DIRS` (`aiter/dist/device_communicators`, `aiter/ops/flydsl`, and `sglang/srt/distributed/device_communicators`), skips `kernels/` and `__pycache__/`, and filters out private classes (`_*`) and non-competitors in `SKIP_CLASSES` (`CudaCommunicator`, `DeviceCommunicatorBase`, `FlyDSLQuickAllReduce`).
 
 The script prints the scan (the communicators of each tree with the commit that tree is checked out at, the QuickReduce regimes and the FlyDSL quantizations), then a table with one row per class, then the number of rows written.
 
@@ -74,7 +74,7 @@ The script prints the scan (the communicators of each tree with the commit that 
 ```mermaid
 flowchart TD
     args(["python3 scan_comms.py --qr-quant INT4 ..."]) --> files["_scan_files: walk SCAN_DIRS, skip kernels/ and __pycache__/"]
-    files --> parse["ast.parse: skip classes named _* or in _SKIP_CLASSES"]
+    files --> parse["ast.parse: skip classes named _* or in SKIP_CLASSES"]
     parse --> found["FoundComm: qualname, selected methods, quant, ctor_quant, regimes, env, cast_env"]
     found --> commit["tree_commit and unscanned_source: check installed aiter/sglang match scanned trees"]
     commit --> each["for every class found"]
@@ -148,7 +148,7 @@ from the source instead of knowing the class by name, and builds the class at th
 opt-in: a class built while `AITER_FLY_AR` is not `1` disables itself, so the worker sets it while it constructs one
 and puts the previous value back. A champion that wins there needs the same variable set on the server.
 
-All other classes (`CudaCommunicator`, `CustomAllreduce`, `PyNcclCommunicator`, ...) have no regimes.
+All other classes (`CustomAllreduce`, `PyNcclCommunicator`, ...) have no regimes.
 
 Examples:
 
@@ -228,9 +228,6 @@ python3 -m sglang.auto_tune.all_reduce_tuner \
   --devices 0,1,2,3,4,5,6,7 \
   --qr-quant INT4 \
   --sizes 2048 4096 8192 12288 16384 24576 32768 40960 49152 65536 98304 131072 196608 262144 393216 524288 786432 1048576 1572864 2097152 3145728 4194304 6291456 8388608 12582912 16777216 25165824 33554432 50331648 67108864 100663296 134217728 201326592 268435456 \
-  --skip aiter.dist.device_communicators.communicator_cuda.CudaCommunicator \
-  --skip aiter.dist.device_communicators.base_device_communicator.DeviceCommunicatorBase \
-  --skip aiter.dist.device_communicators.flydsl_backends.FlyDSLQuickAllReduce \
   --skip aiter.ops.flydsl.quick_allreduce.QuickAllReduceInt4 \
   --aiter-dir /sgl-workspace/aiter \
   --sglang-dir /sgl-workspace/sglang/python \
@@ -241,11 +238,26 @@ python3 -m sglang.auto_tune.all_reduce_tuner \
   --output-dir /workspace/tune_tp8_n256_r4_graph
 ```
 
-**Why these four AITER classes are skipped here.** None of them is a kernel of its own. `CudaCommunicator` is the dispatcher that owns the others: its `all_reduce` takes the first of Gluon, quick reduce, custom all-reduce, symmetric memory and pynccl whose gate accepts the tensor. `DeviceCommunicatorBase` is its base class, whose `all_reduce` is plain `torch.distributed.all_reduce` on the device group, so it times the same RCCL transport the two `PyNcclCommunicator` entries already cover, through one more layer of PyTorch. Left in, the dispatcher wins the sizes where the stock order is already the best choice, and the table then names "whatever the order picks" instead of a kernel: a champion the server cannot improve on, and a row that hides which kernel actually ran. Skipping both makes every row a named kernel, which is what a table meant for the server should hold. Leave `CudaCommunicator` in when the question is the opposite one, whether any single kernel beats the stock order at a size.
+```bash
+python3 -m sglang.auto_tune.all_reduce_tuner \
+  --devices 0,1,2,3,4,5,6,7 \
+  --aiter-dir /sgl-workspace/aiter \
+  --sglang-dir /sgl-workspace/sglang/python \
+  --skip aiter.ops.flydsl.quick_allreduce.QuickAllReduceInt4 \
+  --qr-quant INT4 \
+  --sizes 2048 268435456 \
+  --modes graph \
+  --n-rounds 2 \
+  --n-iter 16 \
+  --allow-lossy \
+  --output-dir /workspace/tune_tp8_test_graph
+```
 
-`FlyDSLQuickAllReduce` and `QuickAllReduceInt4` are the other two: both reach `FlyQuickAllReduce`, so at one algorithm and one codec the three time the same binary to within 0.2% and the champion flips between them for no reason. `QuickAllReduceInt4` only changes two defaults for vLLM, and `FlyDSLQuickAllReduce` adds the policy's schedule choice and a floor on top of the engine. Keeping the engine alone leaves one FlyDSL row per size.
+**Why dispatchers and wrappers are left out.** Three AITER classes are never timed (`SKIP_CLASSES` in `all_reduce_backends.py`), because none of them is a kernel of its own. `CudaCommunicator` is the dispatcher that owns the others: its `all_reduce` takes the first of Gluon, quick reduce, custom all-reduce, symmetric memory and pynccl whose gate accepts the tensor. `DeviceCommunicatorBase` is its base class, whose `all_reduce` is plain `torch.distributed.all_reduce` on the device group, so it times the same RCCL transport the two `PyNcclCommunicator` entries already cover, through one more layer of PyTorch. Left in, the dispatcher wins the sizes where the stock order is already the best choice, and the table then names "whatever the order picks" instead of a kernel: a champion the server cannot improve on, and a row that hides which kernel actually ran. Skipping both makes every row a named kernel, which is what a table meant for the server should hold.
 
-None of this is a default: the tuner skips nothing on its own, and the four names above are the choice this example makes. Another question wants another list — put the communicators back to ask whether a single kernel beats the stock order, or skip something else entirely.
+`FlyDSLQuickAllReduce` is the third. The example above also skips `QuickAllReduceInt4` by name. Both reach `FlyQuickAllReduce`, so at one algorithm and one codec the three time the same binary to within 0.2% and the champion flips between them for no reason. `QuickAllReduceInt4` only changes two defaults for vLLM, and `FlyDSLQuickAllReduce` adds the policy's schedule choice and a floor on top of the engine. Keeping the engine alone leaves one FlyDSL row per size.
+
+`CustomAllReduceV2` stays in: it chooses between its own kernels and does not call another class of the table. To time a skipped class anyway, for example to ask whether a single kernel beats the stock order, take it out of `SKIP_CLASSES`.
 
 
 ```bash

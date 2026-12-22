@@ -491,12 +491,12 @@ def _add_scan_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "Communicators to leave out of the timing. Each value is a full "
             "class name, for example "
-            "aiter.ops.flydsl.quick_allreduce_int4.QuickAllReduceInt4, or "
+            "aiter.ops.flydsl.quick_allreduce.QuickAllReduceInt4, or "
             "the class name alone. Use it when a class is obsolete on this "
             "AITER pin, or when its accuracy is not acceptable. Repeat the "
             "flag, or pass several names after one --skip. Without it every "
             "class the scan plans is timed; the scan itself never plans "
-            "FlyDSLQuickAllReduce or DeviceCommunicatorBase (all_reduce_backends.SKIP_CLASSES)."
+            "the dispatchers and wrappers in all_reduce_backends.SKIP_CLASSES."
         ),
     )
     parser.add_argument(
