@@ -31,5 +31,5 @@ pub(super) fn encode(tokenizer: &Tokenizer, segments: &[EncodeSegment<'_>]) -> R
             segment.allow_special,
         ));
     }
-    Ok(tokenizer.encode_segments(&chunks)?.token_ids().to_vec())
+    Ok(tokenizer.encode_segments(&chunks)?.into_token_ids())
 }
