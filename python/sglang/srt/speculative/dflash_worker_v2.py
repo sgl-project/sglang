@@ -4,6 +4,7 @@ import math
 import os
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.memory.small_copy import try_small_copy
@@ -68,6 +69,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
     get_schedule,
+    get_serving,
     get_spec,
     mamba_track_grid,
 )
@@ -103,6 +105,7 @@ from sglang.srt.speculative.dflash_utils import (
     block_accept_tokens,
     can_dflash_use_fused_qkv_proj,
     compute_dflash_sampling_correct_drafts_and_bonus,
+    dspark_split_accept_group,
     get_dflash_attention_sliding_window_size,
     is_dense_head_weight,
     is_dflash_sampling_verify_available,
@@ -598,6 +601,7 @@ class DFlashWorkerV2(BaseSpecWorker):
     _megakernel_dflash_runtime = None
     _verify_planner: Optional[DSparkVerifyPlanner] = None
     _aux_pending: bool = False
+    _split_accept_group = None
     _selector_sampler_cls = _SelectorDraftSampler
 
     @property
@@ -643,11 +647,13 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         self._warned_sampling_fallback = False
         self._warned_lilicorr_eager = False
+        self._streaming_session_enabled = bool(get_serving().enable_streaming_session)
         self._draft_probs_buf = None
         self._full_embed_gpu: Optional[torch.Tensor] = None
         # Under dp attention, peer DP ranks run different (idle) paths, so
         # spec broadcasts must stay within the attn-TP group.
         self._tp_sync = SpecTpSync(get_dp_tp_group())
+        self._split_accept_group = dspark_split_accept_group()
         check_simulate_acc_token_mode()
         # The forced lengths overwrite accept_len after its broadcast, so every rank
         # draws them from the same server-seeded stream.
@@ -697,6 +703,24 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        if hasattr(self.draft_model, "prepare_refinement"):
+            from sglang.srt.arg_groups.model_override_base import resolved_view
+            from sglang.srt.configs.dspine import validate_dspine_runtime
+
+            if not is_cuda():
+                raise ValueError("DSPINE currently requires NVIDIA CUDA")
+            validate_dspine_runtime(resolved_view(server_args), self.draft_model.config)
+            # Keep the prefill anchor and sampled commit identical across TP.
+            # They draw independently of the proposal walk's shared uniforms.
+            self._tp_sync.require(
+                SpecTpSyncSite.DFLASH_TARGET, SpecTpSyncSite.DFLASH_SELECTOR
+            )
+            target_model = self.target_worker.model_runner.model
+            with draft_tp_context(self.draft_parallel_layout), draft_model_scope():
+                self.draft_model.prepare_refinement(
+                    unwrap_lora_layer(getattr(target_model, "lm_head", None)),
+                    tp_group=get_parallel().tp_group,
+                )
         # A sequence-parallel Muse Spark target projects its packed captures with the draft's fc itself and gathers
         # the projected rows (ROCm only, where the Muse Spark target is the ROCm model).
         if (
@@ -723,6 +747,16 @@ class DFlashWorkerV2(BaseSpecWorker):
         # The sampled commit rides the selector's accept path.
         self._lilicorr_sampling_enabled = self.lilicorr is not None and (
             resolve_sampling_enabled(device_supported=self._selector_sampling_enabled)
+        )
+        self._target_only_sampling_verify_available = (
+            is_dflash_sampling_verify_available()
+        )
+        self._needs_sampled_proposal_rows = (
+            not self._target_only_sampling_verify_available
+            and (
+                (self.selector is not None and self._selector_sampling_enabled)
+                or self._lilicorr_sampling_enabled
+            )
         )
         self._lilicorr_anchor: Optional[torch.Tensor] = None
         draft_config = parse_dflash_draft_config(
@@ -825,15 +859,16 @@ class DFlashWorkerV2(BaseSpecWorker):
             if model_block_size is None:
                 model_block_size = getattr(self.draft_model, "block_size", None)
             if model_block_size is not None and int(model_block_size) != int(
-                self.block_size
+                self._resolve_draft_block_size()
             ):
                 logger.warning(
                     "DFLASH block size mismatch: using speculative_num_draft_tokens=%s but draft config block_size=%s.",
                     self.block_size,
                     model_block_size,
                 )
+        self.draft_block_size = self._resolve_draft_block_size()
         with draft_model_scope():
-            self.draft_model.set_block_size(self.block_size)
+            self.draft_model.set_block_size(self.draft_block_size)
         self.speculative_num_draft_tokens = int(self.block_size)
         if self._is_domino and self.block_size <= 1:
             raise ValueError(
@@ -899,7 +934,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._selector_sample: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         self._draft_seq_lens_cpu_buf: Optional[torch.Tensor] = None  # [cap_bs] on CPU
         self._draft_block_spec_info = make_draft_block_spec_info(
-            draft_token_num=int(self.block_size), device=self.device
+            draft_token_num=self.draft_block_size, device=self.device
         )
         self._draft_greedy_gathered_max_buf: Optional[torch.Tensor] = None
         self._draft_greedy_gathered_ids_buf: Optional[torch.Tensor] = None
@@ -946,8 +981,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._logged_aux_graph_mismatch = False
         self._mamba_commit_buffers = None
         self._use_commit_metadata = (
-            is_cuda() and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
-        )
+            is_cuda() or is_hip()
+        ) and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
         self._use_aux_graph = (
             is_cuda()
             and get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
@@ -1225,6 +1260,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             return HiCacheDraftPlan()
         return super()._build_hicache_draft_plan()
 
+    def _resolve_draft_block_size(self) -> int:
+        return int(self.block_size)
+
     def init_attention_backends(self):
         if not self._hosts_draft:
             return
@@ -1303,6 +1341,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                         self.draft_model_runner.capture_head_hooks.append(
                             self._draft_sampler.capture_head_hook
                         )
+                elif getattr(
+                    self.draft_model, "requires_draft_sampler_for_graph", False
+                ):
+                    # DSpine publishes refinement tensors during forward. A replay
+                    # cannot refresh that Python state for an out-of-graph sampler.
+                    capture_decode_cuda_graph = False
+            if capture_decode_cuda_graph:
                 runtime = self._megakernel_dflash_runtime
                 if runtime is not None and runtime.draft_graph_tail_hook is not None:
                     self.draft_model_runner.capture_tail_hooks.append(
@@ -1479,7 +1524,16 @@ class DFlashWorkerV2(BaseSpecWorker):
     def _maybe_build_draft_sampler(self):
         def _eager(reason):
             if self._target_tp_rank == 0:
-                logger.info("DFLASH draft greedy head kept eager (reason=%s).", reason)
+                if getattr(self.draft_model, "requires_draft_sampler_for_graph", False):
+                    logger.warning(
+                        "DSpine draft CUDA graph disabled because its sampler must "
+                        "be captured (eager sampler reason: %s).",
+                        reason,
+                    )
+                else:
+                    logger.info(
+                        "DFLASH draft greedy head kept eager (reason=%s).", reason
+                    )
             return None
 
         if envs.SGLANG_DFLASH_EAGER_DRAFT_SAMPLER.get():
@@ -2003,6 +2057,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         slot; overwrite it with the learned vector. VocabParallelEmbedding-aware:
         each rank only updates the row if the token falls within its shard.
         """
+        if getattr(self.draft_model, "mask_embedding", None) is not None:
+            # draft owns a standalone mask vector; leave the target token table untouched
+            return
         from sglang.srt.arg_groups.model_override_base import resolving_view
 
         draft_model_path = resolving_view(self.server_args).speculative_draft_model_path
@@ -2281,6 +2338,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 verify_num_draft_tokens=block,
                 cutoff_verify_lens=cutoff_verify_lens,
                 block_verification=self._block_verification,
+                split_group=self._split_accept_group,
             )
         finally:
             # Here, not before the next write: candidate_ids may be a view of a
@@ -2804,11 +2862,29 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ctx_swa_cache_loc=swa_cache_loc,
             )
 
+    def _draft_writes_window_kv(self) -> bool:
+        """Whether a draft layer writes a window sub-pool, at write ids the
+        attention backend bundles per batch rather than the request's token ids."""
+        router = self.draft_model_runner.token_to_kv_pool.layer_router
+        for layer_id in router.layer_ids():
+            kv_layer = router.layer(layer_id)
+            if not kv_layer.plain and not kv_layer.owner:
+                return True
+        return False
+
     @in_draft_model_scope
     def _init_aux_graph_runner(self) -> None:
         target_runner = self.target_worker.model_runner
         decode_bs = sorted(target_runner.decode_cuda_graph_capture_bs)
         if not decode_bs:
+            return
+        if self._draft_writes_window_kv():
+            # The aux graphs hold no sliding-window write ids, and such drafts
+            # append eagerly when serving; capturing would write a window layer
+            # without its ids.
+            logger.info(
+                "DFLASH aux CUDA graphs skipped: the draft writes sliding-window KV"
+            )
             return
         # A verify step holds at most the running limit of this rank; past the
         # largest decode bucket the target decode is eager and so is the append.
@@ -2941,6 +3017,38 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._aux_pending:
             torch.cuda.current_stream(self.device).wait_event(self._aux_done)
             self._aux_pending = False
+
+    def _should_skip_draft_forward(self, batch: ScheduleBatch) -> bool:
+        """Skip the draft forward when every request needs at most one final token."""
+        if (
+            self.corrector is not None
+            or self._acceptance_estimator is not None
+            or self._verify_planner is not None
+            or not batch.reqs
+        ):
+            return False
+        if (
+            self._needs_sampled_proposal_rows
+            and not batch.sampling_info.facts.all_greedy
+        ):
+            return False
+        if not all(
+            req.sampling_params.max_new_tokens is not None
+            and req.sampling_params.max_new_tokens - len(req.output_ids) <= 1
+            for req in batch.reqs
+        ):
+            return False
+        if (
+            self._target_only_sampling_verify_available
+            and not batch.sampling_info.facts.all_greedy
+        ):
+            spec = get_spec()
+            if (
+                float(spec.speculative_accept_threshold_single) < 1.0
+                or float(spec.speculative_accept_threshold_acc) < 1.0
+            ):
+                return False
+        return True
 
     @in_draft_model_scope
     def _append_target_hidden_sequential(
@@ -3240,7 +3348,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, num_correct_drafts)
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus_tokens)
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, cap_trim_lens)
+            if cutoff_verify_lens is not None:
+                self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, cap_trim_lens)
         elif target_predict is None and (
             not sampling_info.facts.all_greedy and is_dflash_sampling_verify_available()
         ):
@@ -3358,6 +3467,84 @@ class DFlashWorkerV2(BaseSpecWorker):
             tokens=accept_tokens,
             cap_trim_lens=cap_trim_lens,
             new_seq_lens=new_seq_lens,
+        )
+
+    @staticmethod
+    def _eviction_clamped_accept_len(
+        req, accepted_tokens: List[int], model_config=None
+    ) -> int:
+        """Cap a verify accept length so recurrent state never advances past req's finish."""
+        limit = len(accepted_tokens)
+        max_new = req.sampling_params.max_new_tokens
+        if max_new is not None:
+            remaining = max_new - len(req.output_ids)
+            if remaining < limit:
+                limit = max(1, remaining)
+        for idx, tok in enumerate(accepted_tokens[:limit]):
+            if tok < 0 or (req.vocab_size is not None and tok >= req.vocab_size):
+                limit = idx + 1
+                break
+        if limit > 1:
+            str_stop_len = req.find_str_stop_accepted_len(
+                accepted_tokens[:limit], model_config=model_config
+            )
+            if str_stop_len is not None and str_stop_len < limit:
+                limit = str_stop_len
+        if not req.sampling_params.ignore_eos:
+            stop_ids = req.get_stop_token_ids()
+            if stop_ids:
+                for idx, tok in enumerate(accepted_tokens[:limit]):
+                    if tok in stop_ids:
+                        limit = idx + 1
+                        break
+        return limit
+
+    def _clamp_eviction_verify_accept(
+        self,
+        *,
+        batch: ScheduleBatch,
+        accept: BlockAccept,
+        prefix_lens: torch.Tensor,
+    ) -> BlockAccept:
+        if not self._streaming_session_enabled:
+            return accept
+        eviction_rows = [
+            i for i, req in enumerate(batch.reqs) if req.eviction_request is not None
+        ]
+        if not eviction_rows:
+            return accept
+        accept_lens_cpu = accept.accept_lens.tolist()
+        accept_tokens_cpu = accept.tokens.tolist()
+        clamped_lens = list(accept_lens_cpu)
+        changed = False
+        for i in eviction_rows:
+            orig_len = int(accept_lens_cpu[i])
+            if orig_len <= 1:
+                continue
+            new_len = self._eviction_clamped_accept_len(
+                batch.reqs[i],
+                accept_tokens_cpu[i][:orig_len],
+                model_config=batch.model_config,
+            )
+            if new_len < orig_len:
+                clamped_lens[i] = new_len
+                changed = True
+        if not changed:
+            return accept
+        device = accept.accept_lens.device
+        new_accept_lens = torch.tensor(
+            clamped_lens, dtype=accept.accept_lens.dtype, device=device
+        )
+        cut = new_accept_lens < accept.accept_lens
+        row_idx = torch.arange(len(clamped_lens), device=device)
+        clamped_bonus = accept.tokens[
+            row_idx, (new_accept_lens - 1).to(torch.int64)
+        ].to(accept.bonus_tokens.dtype)
+        return msgspec.structs.replace(
+            accept,
+            accept_lens=new_accept_lens,
+            bonus_tokens=torch.where(cut, clamped_bonus, accept.bonus_tokens),
+            new_seq_lens=prefix_lens + new_accept_lens.to(prefix_lens.dtype),
         )
 
     def _validate_phase1_sampling_support(self, batch: ScheduleBatch) -> None:
@@ -3661,6 +3848,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         block_size = int(self.block_size)
+        draft_block_size = self.draft_block_size
         self._ensure_draft_block_buffers(bs)
         assert self._draft_block_ids_buf is not None
         assert self._draft_block_positions_buf is not None
@@ -3673,8 +3861,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         prefix_lens = batch.seq_lens
         positions_2d = self._draft_block_positions_buf[:bs]
         verify_out_cache_loc_2d = self._draft_verify_out_cache_loc_buf[:bs]
+        ring_block_locs = None
         if self._use_triton_prepare_block:
             try:
+                ring_kwargs = {}
+                if self.draft_kv_ring is not None:
+                    ring_block_locs = torch.empty(
+                        bs * block_size, dtype=torch.int64, device=device
+                    )
+                    ring_kwargs = self.draft_kv_ring.prepare_block_kwargs(
+                        ring_block_locs
+                    )
                 _prepare_dflash_draft_block_unchecked(
                     bonus_tokens=draft_input.bonus_tokens.view(-1),
                     prefix_lens=prefix_lens.view(-1),
@@ -3684,8 +3881,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                     positions_out=positions_2d,
                     cache_loc_out=verify_out_cache_loc_2d,
                     mask_token_id=int(self._mask_token_id),
+                    **ring_kwargs,
                 )
             except Exception as e:
+                ring_block_locs = None
                 self._use_triton_prepare_block = False
                 logger.warning(
                     "DFLASH Triton prepare_block failed; falling back to eager path: %s",
@@ -3730,16 +3929,35 @@ class DFlashWorkerV2(BaseSpecWorker):
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
         self._fill_draft_block(batch, block_ids)
 
-        if self._full_embed_gpu is not None:
-            # A borrowed embedding may use target-wide collectives, while
-            # other DP replicas are idle or looking up different token IDs.
-            noise_embedding = torch.nn.functional.embedding(
-                block_ids, self._full_embed_gpu
+        draft_ids = block_ids[:, :draft_block_size]
+        draft_mask_embedding = getattr(self.draft_model, "mask_embedding", None)
+        if draft_mask_embedding is not None:
+            anchor_ids = block_ids[:, :1]
+            if self._full_embed_gpu is not None:
+                anchor_embed = torch.nn.functional.embedding(
+                    anchor_ids, self._full_embed_gpu
+                )
+            else:
+                anchor_embed = embed_module(anchor_ids)
+            if self._noise_embed_scale != 1.0:
+                anchor_embed = anchor_embed * self._noise_embed_scale
+            mask_embeds = (
+                draft_mask_embedding.to(anchor_embed.dtype)
+                .view(1, 1, -1)
+                .expand(bs, draft_block_size - 1, -1)
             )
+            noise_embedding = torch.cat((anchor_embed, mask_embeds), dim=1)
         else:
-            noise_embedding = embed_module(block_ids)
-        if self._noise_embed_scale != 1.0:
-            noise_embedding = noise_embedding * self._noise_embed_scale
+            if self._full_embed_gpu is not None:
+                # A borrowed embedding may use target-wide collectives, while
+                # other DP replicas are idle or looking up different token IDs.
+                noise_embedding = torch.nn.functional.embedding(
+                    draft_ids, self._full_embed_gpu
+                )
+            else:
+                noise_embedding = embed_module(draft_ids)
+            if self._noise_embed_scale != 1.0:
+                noise_embedding = noise_embedding * self._noise_embed_scale
         input_embeds = self._condition_draft_embeds(
             noise_embedding.view(-1, noise_embedding.shape[-1])
         )
@@ -3787,7 +4005,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             if batch.seq_lens_cpu is not None:
                 # Host bound = committed prefix + one verify block.
                 seq_lens_cpu.copy_(batch.seq_lens_cpu)
-                seq_lens_cpu.add_(block_size)
+                seq_lens_cpu.add_(draft_block_size)
                 draft_seq_lens_sum = int(seq_lens_cpu.sum())
             elif draft_input.nxt_kv_lens_cpu is not None:
                 # GPU-only backend: reserved is a safe over-estimate.
@@ -3802,23 +4020,23 @@ class DFlashWorkerV2(BaseSpecWorker):
         forward_batch = ForwardBatch(
             forward_mode=ForwardMode.TARGET_VERIFY,
             batch_size=bs,
-            input_ids=block_ids.flatten(),
+            input_ids=draft_ids.flatten(),
             req_pool_indices=batch.req_pool_indices,
             seq_lens=draft_seq_lens,
             out_cache_loc=verify_out_cache_loc,
             seq_lens_sum=draft_seq_lens_sum,
             seq_lens_cpu=seq_lens_cpu,
-            positions=positions,
+            positions=positions_2d[:, :draft_block_size].reshape(-1),
             input_embeds=input_embeds,
             spec_algorithm=SpeculativeAlgorithm.DFLASH,
             spec_info=self._draft_block_spec_info,
             capture_hidden_mode=CaptureHiddenMode.NULL,
             num_token_non_padded=(
-                torch.full((), bs * block_size, dtype=torch.int32, device=device)
+                torch.full((), bs * draft_block_size, dtype=torch.int32, device=device)
                 if enable_num_token_non_padded()
                 else None
             ),
-            global_num_token_non_padded_cpu=bs * block_size,
+            global_num_token_non_padded_cpu=bs * draft_block_size,
             can_run_decode_cuda_graph=batch.can_run_decode_cuda_graph,
         )
         # The draft block writes the whole window. A compact draft reads its
@@ -3829,17 +4047,21 @@ class DFlashWorkerV2(BaseSpecWorker):
                 draft_translator,
                 seq_lens=draft_seq_lens,
                 seq_lens_cpu=seq_lens_cpu,
-                read_extent=block_size,
+                read_extent=draft_block_size,
             )
-            if self.use_compact_draft_cache
+            if self.use_compact_draft_cache or draft_block_size != block_size
             else iteration_ids
         )
-        draft_plan.bind(forward_batch, draft_translator)
-        ring_block_locs = None
+        draft_plan.bind(
+            forward_batch,
+            draft_translator,
+            cols=slice(0, draft_block_size) if draft_block_size != block_size else None,
+        )
         if self.draft_kv_ring is not None:
-            ring_block_locs = self.draft_kv_ring.block_locs(
-                batch.req_pool_indices, positions, block_size
-            )
+            if ring_block_locs is None:
+                ring_block_locs = self.draft_kv_ring.block_locs(
+                    batch.req_pool_indices, positions, block_size
+                )
             forward_batch.out_cache_loc = ring_block_locs
             forward_batch.out_cache_loc_virtual = None
 
@@ -3855,14 +4077,21 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._draft_sampler.prepare_step(bs=bs, sampling_info=batch.sampling_info)
 
         self._join_aux()
-        with (
-            torch.inference_mode(),
-            draft_tp_context(self.draft_parallel_layout),
-        ):
-            draft_out = self.draft_model_runner.forward(forward_batch)
-        draft_logits_output = draft_out.logits_output
+        skip_draft_forward = self._should_skip_draft_forward(batch)
+        if skip_draft_forward:
+            draft_out = None
+            draft_logits_output = None
+        else:
+            with (
+                torch.inference_mode(),
+                draft_tp_context(self.draft_parallel_layout),
+            ):
+                draft_out = self.draft_model_runner.forward(forward_batch)
+            draft_logits_output = draft_out.logits_output
 
-        if (
+        if skip_draft_forward:
+            draft_next = block_ids[:, :1].expand(bs, int(self.block_size) - 1)
+        elif (
             self.corrector is not None
             and self._draft_sampler is not None
             and draft_out.can_run_graph
@@ -4178,6 +4407,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_predict=target_predict,
             cutoff_verify_lens=None if layout is None else layout.verify_lens,
             sparse_support=sparse_support,
+        )
+        accept = self._clamp_eviction_verify_accept(
+            batch=batch, accept=accept, prefix_lens=prefix_lens
         )
         accept = verify.commit(accept, logits_output=logits_output)
         if argmax_on_shard or sparse_on_shard:

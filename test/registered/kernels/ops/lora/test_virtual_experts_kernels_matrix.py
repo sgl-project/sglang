@@ -242,16 +242,15 @@ class TestVirtualExpertsRoutingMatrix(CustomTestCase):
                     (tokens, topk, width), device=self.device, dtype=a.dtype
                 )
 
+                def prewarm(cache, **options):
+                    return temp._prewarm_per_expert_lora_routes(
+                        x, a, b, ids, mapping, cache, shrink_lora_b=shared_b, **options
+                    )
+
                 def prepare(cache):
                     self.assertTrue(
-                        temp._prewarm_per_expert_lora_routes(
-                            x,
-                            a,
-                            b,
-                            ids,
-                            mapping,
+                        prewarm(
                             cache,
-                            shrink_lora_b=shared_b,
                             adapter_enabled=enabled,
                             include_inactive_routes=True,
                             local_num_experts=experts,
@@ -345,50 +344,21 @@ class TestVirtualExpertsRoutingMatrix(CustomTestCase):
 
                 # Enabled identity and inactive-route mode retain their distinct keys.
                 other_enabled = enabled.clone().zero_()
-                self.assertTrue(
-                    temp._prewarm_per_expert_lora_routes(
-                        x,
-                        a,
-                        b,
-                        ids,
-                        mapping,
-                        cache,
-                        shrink_lora_b=shared_b,
-                        adapter_enabled=other_enabled,
-                        include_inactive_routes=True,
+                for mask, include_inactive in ((other_enabled, True), (enabled, False)):
+                    self.assertTrue(
+                        prewarm(
+                            cache,
+                            adapter_enabled=mask,
+                            include_inactive_routes=include_inactive,
+                        )
                     )
-                )
-                self.assertTrue(
-                    temp._prewarm_per_expert_lora_routes(
-                        x,
-                        a,
-                        b,
-                        ids,
-                        mapping,
-                        cache,
-                        shrink_lora_b=shared_b,
-                        adapter_enabled=enabled,
-                        include_inactive_routes=False,
-                    )
-                )
                 self.assertEqual(len(cache), 6)
                 for key, value in cache.items():
                     if key[4] == id(other_enabled):
                         self.assertFalse(bool(value[3].any()))
                 # Global-ID EP keeps the existing staged/merged provider path.
                 untouched = {}
-                self.assertFalse(
-                    temp._prewarm_per_expert_lora_routes(
-                        x,
-                        a,
-                        b,
-                        ids,
-                        mapping,
-                        untouched,
-                        shrink_lora_b=shared_b,
-                        local_num_experts=experts - 1,
-                    )
-                )
+                self.assertFalse(prewarm(untouched, local_num_experts=experts - 1))
                 self.assertEqual(untouched, {})
                 self.assertTrue(
                     temp._prewarm_per_expert_lora_routes(
