@@ -52,10 +52,8 @@ def family_block(
 ) -> np.ndarray:
     """Descriptors for every layer of ``family``: shape ``[L, 3, T * R]``.
 
-    With ``zero_source`` (H2D only) run ``s`` reads pinned zero row ``s``
-    instead of canonical row ``s``: fresh request slots start from zero state
-    without any host-side clear or synchronization, and no two descriptors of
-    a unit share a source interval.  With ``source_rows`` (H2D only, single
+    With ``zero_source`` (H2D only), fresh slots share a pinned zero row
+    without a host-side clear or synchronization. With ``source_rows`` (H2D only, single
     rows) run ``i`` reads canonical row ``source_rows[i]`` instead of its own
     row: a request slot seeded from a radix prefix's donated recurrent state.
     """
@@ -81,9 +79,7 @@ def family_block(
         if zero_source:
             if tensor.zero_base == 0:
                 raise ValueError("SCALA family has no zero row")
-            host = np.broadcast_to(
-                tensor.zero_base + offsets[None, :], (layer_count, run_count)
-            )
+            host = tensor.zero_base
         elif source_rows is not None:
             host = tensor.host_base[:, None] + (source_rows * tensor.row_bytes)[None, :]
         else:

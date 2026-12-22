@@ -109,6 +109,49 @@ class TestEngineCUDA(unittest.TestCase):
         )
         self.engine = ScalaEngine(families=(family,), machine=self.machine)
 
+    def test_fragmented_prefill_bounds_match_checked_endpoints(self):
+        from sglang.kernels.ops.kvcache.scala_transfer import endpoint_bounds
+
+        self.engine._update_blocks(
+            _snapshot(pages=[1, 4, 7], rows=[4, 5, 16, 28], version=1, mode="prefill")
+        )
+        for copies in self.engine._layer_copies().values():
+            for src, dst, bounds in (
+                (copies.h2d_sources, copies.h2d_destinations, copies.h2d_bounds),
+                (copies.d2h_sources, copies.d2h_destinations, copies.d2h_bounds),
+            ):
+                checked, device = endpoint_bounds(src, dst)
+                self.assertEqual(bounds[1], device)
+                torch.testing.assert_close(bounds[0], checked)
+
+    def test_batch_allows_shared_reads_and_checks_unsorted_writes(self):
+        from sglang.kernels.ops.kvcache.scala_transfer import scala_memcpy_batch
+
+        src, dst = self.host.layers[0], self.arenas[0]
+        n = src[0].nbytes
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+
+        def submit(offsets):
+            descriptors = torch.tensor(
+                [
+                    [src.data_ptr() + n] * 3,
+                    [dst.data_ptr() + offset for offset in offsets],
+                    [n] * 3,
+                ],
+                dtype=torch.uint64,
+            )
+            scala_memcpy_batch([src] * 3, [dst] * 3, descriptors)
+
+        with torch.cuda.stream(stream):
+            submit([2 * n, 0, n])
+            stream.synchronize()
+            torch.testing.assert_close(dst[:3].cpu(), src[1].expand(3, -1))
+            with self.assertRaisesRegex(RuntimeError, "destination intervals overlap"):
+                submit([2 * n, 0, 2 * n - 1])
+            with self.assertRaisesRegex(RuntimeError, "out of bounds"):
+                submit([0, n, dst.nbytes - n + 1])
+
     def test_prefill_unit_then_two_decode_graph_replays(self):
         stream = torch.cuda.Stream()
         with torch.cuda.stream(stream):

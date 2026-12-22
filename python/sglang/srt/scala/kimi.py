@@ -205,7 +205,7 @@ def build_kimi_families(
     ``mla_layer_ids`` order; ``kda_arena_tensors[t][a]`` is state tensor ``t``
     (conv windows..., temporal) in arena ``a`` with ``[slots, ...]`` rows;
     ``kda_hosts[t]`` its canonical copy; ``kda_zero_rows[t]`` pinned
-    ``[slots, ...]`` zeros (fresh-slot H2D source).
+    ``[1, ...]`` zeros shared by fresh slots.
     """
     if not (len(kda_arena_tensors) == len(kda_hosts) == len(kda_zero_rows)):
         raise ValueError("SCALA Kimi KDA state tensor counts differ")

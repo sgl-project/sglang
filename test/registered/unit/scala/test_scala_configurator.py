@@ -676,6 +676,17 @@ class TestScalaPrefillGraphExtend(CustomTestCase):
         ):
             build.check_scala_prefill_graph_extend(hf_config)
 
+    def test_decode_only_skips_prefill_extend_requirements(self):
+        with (
+            rc.get_context().override_server_args(
+                disaggregation_mode="decode", enable_pd_role_switch=False
+            ),
+            envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.override(False),
+            envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.override(True),
+        ):
+            for model in (KIMI_LINEAR, KIMI_K3, QWEN38):
+                self._check(model)
+
     def test_kda_models_need_the_kill_switch_unless_dcp_disables_capture(self):
         for hf_config in (KIMI_LINEAR, KIMI_K3):
             with self.subTest(model=hf_config.model_type):

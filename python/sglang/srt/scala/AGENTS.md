@@ -106,7 +106,7 @@ use of the released pages before new prefills. Base admission decisions in
 Recurrent slots need more than a list of IDs. A recycled slot may need zeros
 for a fresh request or a donor checkpoint for copy-on-write (COW). In
 `_FamilyBlocks._update_request_slots`, multiple destinations seeded from the
-same donor require separate batches for repeated source ranges. Preserve the
+same donor can share a read-only source. Keep writes disjoint. Preserve the
 tracked checkpoint destinations even when they are not active request slots.
 
 ## Transfer construction and synchronization
@@ -173,7 +173,9 @@ CONSUMED means the **GPU consumer** finished, not that D2H finished. For
 disaggregated serving, inspect `_join_canonical_writeback`,
 `drain_canonical_writeback` and `nixl.py` before changing when a peer can
 read host state or when pages can be released. A stream join orders GPU
-work; a host reader may need an explicit drain.
+work. PD decode records the joined completion for each written recurrent
+slot. Before publishing a recycled slot to the peer, wait for its last
+writer. Other host readers may still need an explicit drain.
 
 If a unit fails after submission, `abort_unit` marks the engine unusable.
 Do not clear that flag or retry the graph: a copy stream may be waiting

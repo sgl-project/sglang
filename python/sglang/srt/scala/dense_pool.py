@@ -5,7 +5,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
-from sglang.srt.scala.arena_alloc import ScalaArenaAllocMixin
+from sglang.srt.scala.arena_alloc import ScalaArenaStorage
 
 
 def dense_arena_count() -> int:
@@ -15,7 +15,7 @@ def dense_arena_count() -> int:
     return count
 
 
-class ScalaDenseMHATokenToKVPool(ScalaArenaAllocMixin, MHATokenToKVPool):
+class ScalaDenseMHATokenToKVPool(MHATokenToKVPool):
     """Native KV address space backed by ``arena_count`` alternating layer arenas.
 
     Logical layer ids remain unchanged. Layers assigned to the same arena
@@ -28,6 +28,34 @@ class ScalaDenseMHATokenToKVPool(ScalaArenaAllocMixin, MHATokenToKVPool):
     flows through the same arena binding, with the recipe still owning its own
     packed-data, scale and workspace shapes.
     """
+
+    scala_arenas = True
+
+    @property
+    def scala_device(self) -> torch.device:
+        return self.scala_storage.device
+
+    def scala_arena_bytes(self) -> int:
+        return self.scala_storage.arena_bytes()
+
+    def scala_host_bytes(self) -> int:
+        return self.scala_storage.host_bytes()
+
+    def set_scala_paged_state_layout(self, layout) -> None:
+        self.scala_storage.layout = layout
+
+    def scala_buffer_names(self) -> tuple[str, ...]:
+        return tuple(self.scala_storage.arenas)
+
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        return self.scala_storage.get_cpu_copy(self.scala_storage.cpu_rows(indices))
+
+    def load_cpu_copy(
+        self, canonical_copy, indices, mamba_indices=None, req_pool_index=None
+    ):
+        self.scala_storage.load_cpu_copy(
+            canonical_copy, self.scala_storage.cpu_rows(indices)
+        )
 
     def scala_layer_buffers(self) -> dict[str, list[torch.Tensor]]:
         buffers = {"k_buffer": self.k_buffer, "v_buffer": self.v_buffer}
@@ -57,7 +85,18 @@ class ScalaDenseMHATokenToKVPool(ScalaArenaAllocMixin, MHATokenToKVPool):
             self.layer_num = layer_num
         if self.native_k_scale_buffer is not None:
             raise ValueError("SCALA does not bind native FP4 KV scale buffers")
-        self._scala_bind_arenas(self.scala_layer_buffers())
+        self.scala_storage = ScalaArenaStorage(
+            arena_count=self.arena_count,
+            arena_of_layer=tuple(i % self.arena_count for i in range(self.layer_num)),
+            canonical_layers=self.layer_num,
+        )
+        bind = self.scala_storage.bind
+        self.k_buffer = bind("k_buffer", self.k_buffer)
+        self.v_buffer = bind("v_buffer", self.v_buffer)
+        if self.k_scale_buffer is not None:
+            self.k_scale_buffer = bind("k_scale_buffer", self.k_scale_buffer)
+        if self.v_scale_buffer is not None:
+            self.v_scale_buffer = bind("v_scale_buffer", self.v_scale_buffer)
         # Descriptors and data pointers were derived from the pre-alias buffers.
         self._kv_buffer_descs = self._build_kv_buffer_descs()
         self._init_data_ptrs_and_strides()
@@ -66,15 +105,15 @@ class ScalaDenseMHATokenToKVPool(ScalaArenaAllocMixin, MHATokenToKVPool):
     # arenas are no longer required to be one contiguous allocation.
     @property
     def canonical_k(self):
-        return self._scala_canonical["k_buffer"]
+        return self.scala_storage.canonical["k_buffer"]
 
     @property
     def canonical_v(self):
-        return self._scala_canonical["v_buffer"]
+        return self.scala_storage.canonical["v_buffer"]
 
     def get_kv_size_bytes(self):
-        k = self._scala_arena_lists["k_buffer"]
-        v = self._scala_arena_lists["v_buffer"]
+        k = self.scala_storage.arenas["k_buffer"]
+        v = self.scala_storage.arenas["v_buffer"]
         size = lambda ts: sum(t.numel() * t.element_size() for t in ts)  # noqa: E731
         return (size(k), size(v))
 
@@ -84,4 +123,4 @@ class ScalaDenseMHATokenToKVPool(ScalaArenaAllocMixin, MHATokenToKVPool):
 
     def _clear_buffers(self):
         super()._clear_buffers()
-        self._scala_release_arenas()
+        self.scala_storage.release()

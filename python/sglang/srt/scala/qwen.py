@@ -42,8 +42,8 @@ def build_qwen_family(
     layer_ids = tuple(range(pool.layer_num)) if layer_ids is None else layer_ids
     if len(layer_ids) != pool.layer_num:
         raise ValueError("SCALA paged K/V topology does not match its logical pool")
-    arenas = pool.scala_arena_lists()
-    canonical = pool.scala_canonical()
+    arenas = pool.scala_storage.arenas
+    canonical = pool.scala_storage.canonical
     if not arenas:
         raise RuntimeError("SCALA dense pool exposed no arenas")
     tensors = tuple(

@@ -13,7 +13,6 @@ copy. All pools retain SGLang's physical slot identities.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -26,7 +25,7 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.runtime_context import get_exec, get_memory
 from sglang.srt.scala import state as scala_state
-from sglang.srt.scala.arena_alloc import ScalaArenaAllocMixin
+from sglang.srt.scala.arena_alloc import ScalaArenaStorage
 from sglang.srt.scala.canonical import CanonicalHostStorage
 from sglang.srt.scala.kimi import (
     KIMI_ARENA_COUNT,
@@ -42,29 +41,40 @@ from sglang.srt.scala.kimi_k3 import (
     kimi_k3_mla_resident_layer_ids,
     kimi_k3_resident_layer_ids,
 )
-from sglang.srt.scala.numa import membind_to_gpu_node
 from sglang.srt.scala.qwen38 import QWEN38_27B_GDN_LAYER_IDS, QWEN38_GDN_ARENA_COUNT
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
 
 
-class ScalaKimiMLATokenToKVPool(ScalaArenaAllocMixin, MLATokenToKVPool):
+class ScalaKimiMLATokenToKVPool(MLATokenToKVPool):
     """Logical MLA layers over streamed arenas plus one arena per resident layer.
 
     Streamed layers alternate over ``streamed_arena_count`` arenas and keep a
     canonical DRAM copy.  Each MLA layer listed in ``--scala-resident-layers``
     owns its own arena, exactly as the native pool would hold it: no canonical
     copy, no transfers, never gated by the state machine.  Allocation and dtype
-    handling are the native pool's; the mixin only trims the physical layer
+    handling are the native pool's; the pool only trims the physical layer
     count and aliases the logical layers, so BF16 and FP8 (uint8-stored) KV take
     the same path.
     """
 
+    scala_arenas = True
     logical_layer_ids = KIMI_LINEAR_48B_MLA_LAYER_IDS
-    # No residents until _create_buffers reads the selection; a pool whose
-    # buffers were never created (fakes, exports) backs up canonical rows only.
     resident_layer_ids: tuple[int, ...] = ()
+
+    @property
+    def scala_device(self) -> torch.device:
+        return self.scala_storage.device
+
+    def scala_arena_bytes(self) -> int:
+        return self.scala_storage.arena_bytes()
+
+    def scala_host_bytes(self) -> int:
+        return self.scala_storage.host_bytes()
+
+    def set_scala_paged_state_layout(self, layout) -> None:
+        self.scala_storage.layout = layout
 
     def layer_buffer_rows(self, layer_index: int) -> int:
         # Only the arenas hold rows; the logical layers alias them once bound.
@@ -91,7 +101,7 @@ class ScalaKimiMLATokenToKVPool(ScalaArenaAllocMixin, MLATokenToKVPool):
             else 0
         )
         self.arena_count = len(self.resident_layer_ids) + self.streamed_arena_count
-        self._arena_of_layer = tuple(
+        arena_of_layer = tuple(
             (
                 self.resident_layer_ids.index(layer)
                 if layer in self.resident_layer_ids
@@ -101,7 +111,14 @@ class ScalaKimiMLATokenToKVPool(ScalaArenaAllocMixin, MLATokenToKVPool):
             for layer in self.logical_layer_ids
         )
         super()._create_buffers()
-        self._scala_bind_arenas({"kv_buffer": self.kv_buffer[: self.arena_count]})
+        self.scala_storage = ScalaArenaStorage(
+            arena_count=self.arena_count,
+            arena_of_layer=arena_of_layer,
+            canonical_layers=len(self.streamed_layer_ids),
+        )
+        self.kv_buffer = self.scala_storage.bind(
+            "kv_buffer", self.kv_buffer[: self.arena_count]
+        )
 
     def _resident_layer_ids(self) -> tuple[int, ...]:
         selection = get_memory().scala_resident_layers
@@ -109,16 +126,10 @@ class ScalaKimiMLATokenToKVPool(ScalaArenaAllocMixin, MLATokenToKVPool):
             return kimi_k3_mla_resident_layer_ids(selection)
         return mla_resident_layer_ids(selection)
 
-    def _scala_arena_of_layer(self, layer: int) -> int:
-        return self._arena_of_layer[layer]
-
-    def _scala_canonical_layer_count(self) -> int:
-        return len(self.streamed_layer_ids)
-
     @property
     def arenas(self) -> list[torch.Tensor]:
         """Every physical arena: residents first (in layer order), then streamed."""
-        return list(self._scala_arena_lists["kv_buffer"])
+        return list(self.scala_storage.arenas["kv_buffer"])
 
     @property
     def resident_arenas(self) -> list[torch.Tensor]:
@@ -137,7 +148,7 @@ class ScalaKimiMLATokenToKVPool(ScalaArenaAllocMixin, MLATokenToKVPool):
     @property
     def canonical_host(self) -> CanonicalHostStorage | None:
         """Canonical copy of the streamed layers; ``None`` when all are resident."""
-        return self._scala_canonical.get("kv_buffer")
+        return self.scala_storage.canonical.get("kv_buffer")
 
     def get_kv_size_bytes(self):
         return self.scala_arena_bytes()
@@ -158,11 +169,11 @@ class ScalaKimiMLATokenToKVPool(ScalaArenaAllocMixin, MLATokenToKVPool):
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         """Back up streamed rows from canonical DRAM and resident rows from HBM.
 
-        One entry per canonical storage, as the mixin returns, plus one
+        One entry per canonical storage plus one
         ``resident_layer_<id>`` entry per resident layer.
         """
-        backup = super().get_cpu_copy(indices, mamba_indices, req_pool_index)
-        rows = self._scala_cpu_rows(indices)
+        rows = self.scala_storage.cpu_rows(indices)
+        backup = self.scala_storage.get_cpu_copy(rows)
         for layer_id, ordinal in zip(
             self.resident_layer_ids, self._resident_ordinals()
         ):
@@ -176,7 +187,7 @@ class ScalaKimiMLATokenToKVPool(ScalaArenaAllocMixin, MLATokenToKVPool):
         self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
     ):
         """Restore streamed rows to canonical DRAM and resident rows to HBM."""
-        rows = self._scala_cpu_rows(indices)
+        rows = self.scala_storage.cpu_rows(indices)
         canonical = {}
         for name, values in kv_cache_cpu.items():
             if name.startswith("resident_layer_"):
@@ -185,11 +196,11 @@ class ScalaKimiMLATokenToKVPool(ScalaArenaAllocMixin, MLATokenToKVPool):
                 buffer[rows.to(buffer.device)] = values.to(buffer.device)
             else:
                 canonical[name] = values
-        super().load_cpu_copy(canonical, indices, mamba_indices, req_pool_index)
+        self.scala_storage.load_cpu_copy(canonical, rows)
 
     def _clear_buffers(self):
         super()._clear_buffers()
-        self._scala_release_arenas()
+        self.scala_storage.release()
 
 
 class ScalaHybridLinearKVPool(HybridLinearKVPool):
@@ -291,18 +302,18 @@ class ScalaHybridMambaPool(MambaPool):
             )
             for tensor in self.arena_tensors_by_state
         )
-        # Pinned zero rows per state tensor, one per slot: fresh slot s streams
-        # its first H2D from zero row s (distinct source per descriptor).
-        with membind_to_gpu_node() if pin_memory else nullcontext():
-            self.zero_rows = tuple(
-                torch.zeros(
-                    tuple(tensor.shape[1:]),
-                    dtype=tensor.dtype,
-                    device="cpu",
-                    pin_memory=pin_memory,
-                )
-                for tensor in self.arena_tensors_by_state
-            )
+        # All fresh slots can read the same row. The layer view owns its
+        # exact-size pinned allocation just like a canonical layer.
+        self.zero_rows = tuple(
+            CanonicalHostStorage(
+                layer_count=1,
+                rows=1,
+                row_shape=tuple(tensor.shape[2:]),
+                dtype=tensor.dtype,
+                pin_memory=pin_memory,
+            ).buffer[0]
+            for tensor in self.arena_tensors_by_state
+        )
 
     @property
     def arena_tensors_by_state(self) -> tuple[torch.Tensor, ...]:

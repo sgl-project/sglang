@@ -18,7 +18,12 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
-from sglang.srt.runtime_context import get_memory, get_parallel
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_memory,
+    get_parallel,
+    is_pure_pd_decode,
+)
 from sglang.srt.scala.arena import ArenaTransferMachine
 from sglang.srt.scala.dense_pool import ScalaDenseMHATokenToKVPool
 from sglang.srt.scala.engine import ScalaEngine
@@ -269,6 +274,8 @@ def _build_qwen(token_to_kv_pool) -> ScalaEngine:
 def check_scala_prefill_graph_extend(hf_config) -> None:
     """Fail at startup if SGLang would capture the linear-attention prefill
     extend: a batch above its sequence cap runs eagerly, which SCALA rejects."""
+    if is_pure_pd_decode():
+        return
     if is_kimi_linear_48b_architecture(hf_config) or is_kimi_k3_architecture(hf_config):
         # Under DCP the prefill graph backend is off and nothing is captured.
         if (
@@ -294,14 +301,17 @@ def build_scala_engine(
     token_to_kv_pool,
     req_to_token_pool,
     ledger,
-    capture_batch_sizes: Sequence[int],
+    capture_batch_sizes: Sequence[int] | None,  # None on PD prefill only
     max_running_requests: int,
 ) -> ScalaEngine:
     if ledger is None:
         raise RuntimeError("SCALA requires the paged allocator host membership ledger")
     # One transfer program has one state cycle per real decode unit, so every
     # batch size the scheduler can form must replay its own exact graph.
-    if list(capture_batch_sizes) != list(range(1, max_running_requests + 1)):
+    if capture_batch_sizes is None:
+        if get_disagg().disaggregation_mode != "prefill":
+            raise RuntimeError("SCALA requires effective decode graph coverage")
+    elif list(capture_batch_sizes) != list(range(1, max_running_requests + 1)):
         raise RuntimeError(
             "SCALA requires exact effective decode graph coverage through "
             f"runtime capacity {max_running_requests}; got {list(capture_batch_sizes)}"

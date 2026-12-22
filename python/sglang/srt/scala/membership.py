@@ -284,10 +284,6 @@ class MembershipLedger:
             raise ValueError("SCALA PD decode fill length must be nonnegative")
         if self.track_request_slots and kv.mamba_cow_src_index is not None:
             raise RuntimeError("SCALA PD decode does not support radix state COW")
-        if self.track_request_slots:
-            # The recurrent slot may have been freed while a step that still
-            # writes it back is in flight; the caller publishes it to the peer next.
-            scala_state.drain_canonical_writeback()
         pages = allocator.take_scala_allocated_pages()
         expected = (fill_len + self.page_size - 1) // self.page_size
         if len(pages) != expected:
@@ -296,15 +292,19 @@ class MembershipLedger:
                 f"got {len(pages)} pages, expected {expected}"
             )
         last_slot = last_slot_of_prefix(list(pages), fill_len, self.page_size)
-        set_request_pages(req, pages=list(pages), last_slot=last_slot)
         if self.track_request_slots:
             if self.request_table is None:
                 raise RuntimeError("SCALA PD decode import needs the request table")
             self.request_table.record_scala_request_slots([req])
+            runtime = scala_state.get_runtime()
+            if runtime is not None:
+                slot = self.request_table.get_scala_mamba_slot(kv.req_pool_idx)
+                runtime.wait_for_recurrent_slot(slot)
             # NIXL will populate this request's canonical recurrent row.  The
             # request cannot enter a decode batch before native transfer
             # completion, so the first H2D must read it instead of fresh zeros.
             kv.mamba_needs_clear = False
+        set_request_pages(req, pages=list(pages), last_slot=last_slot)
 
     def _own(self, pages, added: list[int]) -> None:
         refcounts = self._refcounts

@@ -166,7 +166,7 @@ class TestFamilyBlock(unittest.TestCase):
         self.assertEqual(kda.slot_of_ordinal(3), 3)
         self.assertEqual(kda.slots, (2, 3))
 
-    def test_zero_source_rows_read_the_device_zero_row_for_every_layer(self):
+    def test_zero_source_rows_share_one_pinned_row_for_every_layer(self):
         """Fresh request slots are filled from zeros, never from canonical rows."""
         kda = _family(
             "kda",
@@ -187,13 +187,9 @@ class TestFamilyBlock(unittest.TestCase):
             zero_source=True,
         )
         self.assertEqual(block.shape, (3, 3, 4))
-        # fresh slot s reads zero row s: distinct sources within one job
-        self.assertEqual(
-            block[:, 0, :2].tolist(), [[0xABC000 + 2 * 4096, 0xABC000 + 5 * 4096]] * 3
-        )
-        self.assertEqual(
-            block[:, 0, 2:].tolist(), [[0xDEF000 + 2 * 8192, 0xDEF000 + 5 * 8192]] * 3
-        )
+        self.assertEqual(block[:, 0, :2].tolist(), [[0xABC000] * 2] * 3)
+        self.assertEqual(block[:, 0, 2:].tolist(), [[0xDEF000] * 2] * 3)
+        self.assertEqual(int(block[1, 1, 1] - block[1, 1, 0]), 3 * 4096)
         self.assertEqual(
             int(block[1, 1, 1]), int(kda.tensors[0].arena_base[1]) + 5 * 4096
         )

@@ -267,31 +267,35 @@ def _configure_cuda_graph(server_args, cfg, model: _ScalaModel) -> None:
         "radix_cache_backend": _SCALA_RADIX_BACKEND,
     }
     # One transfer program has exactly one state cycle per real decode unit.
-    graph = with_phase(cfg.cuda_graph_config, Phase.DECODE, backend=Backend.FULL)
-    locked.add((Phase.DECODE, "backend"))
-    if cfg.max_running_requests is not None:
-        decode_max_bs = cfg.max_running_requests
-        graph = with_phase(
-            graph,
-            Phase.DECODE,
-            max_bs=decode_max_bs,
-            bs=list(range(1, decode_max_bs + 1)),
-        )
-        locked.update({(Phase.DECODE, "max_bs"), (Phase.DECODE, "bs")})
+    # Leave the unused PD phase to the native role resolver.
+    graph = cfg.cuda_graph_config
+    if cfg.disaggregation_mode != "prefill":
+        graph = with_phase(graph, Phase.DECODE, backend=Backend.FULL)
+        locked.add((Phase.DECODE, "backend"))
+        if cfg.max_running_requests is not None:
+            decode_max_bs = cfg.max_running_requests
+            graph = with_phase(
+                graph,
+                Phase.DECODE,
+                max_bs=decode_max_bs,
+                bs=list(range(1, decode_max_bs + 1)),
+            )
+            locked.update({(Phase.DECODE, "max_bs"), (Phase.DECODE, "bs")})
+    serves_prefill = cfg.disaggregation_mode != "decode"
     eager_dcp_prefill = model in (_KIMI_LINEAR_48B, _KIMI_K3) and cfg.dcp_size > 1
-    if eager_dcp_prefill:
+    if serves_prefill and eager_dcp_prefill:
         # Native SGLang's eager extend path builds live DCP metadata. Its
         # prefill graph capture still uses a dummy batch without that metadata.
         graph = with_phase(graph, Phase.PREFILL, backend=Backend.DISABLED)
         locked.add((Phase.PREFILL, "backend"))
-    elif not cfg.disable_prefill_cuda_graph:
+    elif serves_prefill and not cfg.disable_prefill_cuda_graph:
         graph = with_phase(graph, Phase.PREFILL, backend=Backend.BREAKABLE)
         locked.add((Phase.PREFILL, "backend"))
     chunked_prefill_size = cfg.chunked_prefill_size
     if chunked_prefill_size is None:
         chunked_prefill_size = 4096
         declared["chunked_prefill_size"] = chunked_prefill_size
-    if not eager_dcp_prefill:
+    if serves_prefill and not eager_dcp_prefill:
         if (Phase.PREFILL, "max_bs") not in locked:
             prefill_max_bs = max(
                 graph.prefill.max_bs or 0,
@@ -461,11 +465,8 @@ def _validate_final_runtime(cfg) -> None:
     _validate_unsupported_features(cfg)
 
 
-def _validate_final_cuda_graph(cfg, model: _ScalaModel) -> None:
-    """Validate graph coverage after all generic resolvers have run."""
+def _validate_prefill_graph(cfg, model: _ScalaModel) -> None:
     eager_dcp_prefill = model in (_KIMI_LINEAR_48B, _KIMI_K3) and cfg.dcp_size > 1
-    if cfg.disable_cuda_graph:
-        raise ValueError("SCALA requires decode CUDA graphs to remain enabled")
     prefill = cfg.cuda_graph_config.prefill
     if eager_dcp_prefill:
         if prefill.backend != Backend.DISABLED:
@@ -479,7 +480,7 @@ def _validate_final_cuda_graph(cfg, model: _ScalaModel) -> None:
             capture_tokens=_prefill_capture_tokens(cfg, cfg.chunked_prefill_size),
             prefill_bs=prefill.bs,
         )
-        if cfg.disable_prefill_cuda_graph:
+        if cfg.disable_cuda_graph or cfg.disable_prefill_cuda_graph:
             raise ValueError("SCALA requires prefill CUDA graphs to remain enabled")
         if prefill.backend != Backend.BREAKABLE:
             raise ValueError("SCALA requires the breakable prefill CUDA graph backend")
@@ -489,7 +490,17 @@ def _validate_final_cuda_graph(cfg, model: _ScalaModel) -> None:
                 "SCALA does not support prefill CUDA graph sequence-length or "
                 "context-size limits"
             )
-    if cfg.disable_decode_cuda_graph:
+
+
+def _validate_final_cuda_graph(cfg, model: _ScalaModel) -> None:
+    """Validate graph coverage after all generic resolvers have run."""
+    if cfg.debug_cuda_graph:
+        raise ValueError("SCALA does not support CUDA graph debug mode")
+    if cfg.disaggregation_mode != "decode":
+        _validate_prefill_graph(cfg, model)
+    if cfg.disaggregation_mode == "prefill":
+        return
+    if cfg.disable_cuda_graph or cfg.disable_decode_cuda_graph:
         raise ValueError("SCALA requires decode CUDA graphs to remain enabled")
     if cfg.cuda_graph_config.decode.backend != Backend.FULL:
         raise ValueError("SCALA requires the full decode CUDA graph backend")
@@ -513,8 +524,6 @@ def _validate_final_cuda_graph(cfg, model: _ScalaModel) -> None:
             f"{max(decode_batch_sizes)}, below max running requests "
             f"{required_max_bs}"
         )
-    if cfg.debug_cuda_graph:
-        raise ValueError("SCALA does not support CUDA graph debug mode")
 
 
 def _validate_declarations(cfg) -> None:

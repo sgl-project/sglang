@@ -123,20 +123,35 @@ class ScalaStats(msgspec.Struct):
 def _endpoints(
     tensors: Sequence[TensorGeometry],
     *,
-    runs: int,
+    runs: tuple[int, ...],
     ordinal: int,
     arena: int,
     h2d: bool,
-    zero: bool = False,
 ):
-    """Tensor lists matching ``family_block``'s column order (tensor-major, runs-minor)."""
+    """Expand validated tensor geometry in family_block order, before replay."""
     sources, destinations = [], []
-    for geometry in tensors:
-        host = geometry.zero_rows if zero else geometry.host_tensors[ordinal]
-        device = geometry.arena_tensors[arena]
-        sources.extend([host if h2d else device] * runs)
-        destinations.extend([device if h2d else host] * runs)
-    return sources, destinations
+    bounds = np.empty((4, len(tensors) * sum(runs)), dtype=np.int64)
+    start = 0
+    for group, count in enumerate(runs):
+        if not count:
+            continue
+        zero = group == 1  # canonical, fresh, COW
+        for tensor in tensors:
+            host = tensor.zero_rows if zero else tensor.host_tensors[ordinal]
+            device = tensor.arena_tensors[arena]
+            sources.extend([host if h2d else device] * count)
+            destinations.extend([device if h2d else host] * count)
+            size = tensor.rows * tensor.row_bytes
+            host_base = tensor.zero_base if zero else tensor.host_base[ordinal]
+            host_size = tensor.row_bytes if zero else size
+            device_base = tensor.arena_base[arena]
+            bounds[:, start : start + count] = np.asarray(
+                (host_base, host_size, device_base, size)
+                if h2d
+                else (device_base, size, host_base, host_size)
+            )[:, None]
+            start += count
+    return sources, destinations, (torch.from_numpy(bounds), tensors[0].device_id)
 
 
 class _FamilyBlocks:
@@ -151,9 +166,6 @@ class _FamilyBlocks:
             0,
             0,
         )  # canonical, zero-source, redirected runs
-        self.h2d_extra: list[
-            np.ndarray
-        ] = []  # one [L, 3, T] block per duplicate-donor slot
         self.h2d_bytes = 0
         self.d2h = self.h2d
         self.d2h_runs = 0
@@ -231,14 +243,9 @@ class _FamilyBlocks:
             dtype=np.int64,
             count=len(snapshot.fresh_request_slots),
         )
-        pairs = np.array(snapshot.cow_request_slots, dtype=np.int64).reshape(-1, 2)
-        # One native batch may not read a source interval twice: the first slot
-        # seeded from each donor rides the main batch, the others get their own.
-        _, first = np.unique(pairs[:, 1], return_index=True)
-        cow = pairs[np.sort(first)]
-        duplicates = np.delete(pairs, first, axis=0)
+        cow = np.array(snapshot.cow_request_slots, dtype=np.int64).reshape(-1, 2)
         resident = np.setdiff1d(
-            slots, np.concatenate((fresh, pairs[:, 0])), assume_unique=True
+            slots, np.concatenate((fresh, cow[:, 0])), assume_unique=True
         )
         starts, lengths = coalesce_rows(resident, granule=1)
         blocks = [
@@ -266,52 +273,22 @@ class _FamilyBlocks:
             )
         self.h2d = np.concatenate(blocks, axis=2) if len(blocks) > 1 else blocks[0]
         self.h2d_runs = (starts.size, fresh.size, cow.shape[0])
-        self.h2d_extra = [
-            family_block(
-                family,
-                h2d=True,
-                run_starts=duplicate[:1],
-                run_lengths=np.ones(1, dtype=np.int64),
-                source_rows=duplicate[1:],
-            )
-            for duplicate in duplicates
-        ]
         self.h2d_bytes = slots.size * self.row_bytes * family.layer_count
 
     def layer_copies(self, ordinal: int) -> LayerCopies:
         """Per-layer copy batches with the tensors backing every descriptor."""
         family = self.family
         arena = family.arena_of_ordinal(ordinal)
-        canonical, zero, redirected = self.h2d_runs
-        h2d_src, h2d_dst = _endpoints(
-            family.tensors, runs=canonical, ordinal=ordinal, arena=arena, h2d=True
+        h2d_src, h2d_dst, h2d_bounds = _endpoints(
+            family.tensors, runs=self.h2d_runs, ordinal=ordinal, arena=arena, h2d=True
         )
-        if zero:
-            zero_src, zero_dst = _endpoints(
-                family.tensors,
-                runs=zero,
-                ordinal=ordinal,
-                arena=arena,
-                h2d=True,
-                zero=True,
-            )
-            h2d_src += zero_src
-            h2d_dst += zero_dst
-        if redirected:  # COW: canonical host rows of the donor slot
-            cow_src, cow_dst = _endpoints(
-                family.tensors, runs=redirected, ordinal=ordinal, arena=arena, h2d=True
-            )
-            h2d_src += cow_src
-            h2d_dst += cow_dst
-        d2h_src, d2h_dst = _endpoints(
-            family.tensors, runs=self.d2h_runs, ordinal=ordinal, arena=arena, h2d=False
+        d2h_src, d2h_dst, d2h_bounds = _endpoints(
+            family.tensors,
+            runs=(self.d2h_runs,),
+            ordinal=ordinal,
+            arena=arena,
+            h2d=False,
         )
-        extra = []
-        for block in self.h2d_extra:
-            src, dst = _endpoints(
-                family.tensors, runs=1, ordinal=ordinal, arena=arena, h2d=True
-            )
-            extra.append((block[ordinal], src, dst))
         return LayerCopies(
             h2d=self.h2d[ordinal],
             h2d_sources=h2d_src,
@@ -319,7 +296,8 @@ class _FamilyBlocks:
             d2h=self.d2h[ordinal],
             d2h_sources=d2h_src,
             d2h_destinations=d2h_dst,
-            h2d_extra=extra,
+            h2d_bounds=h2d_bounds,
+            d2h_bounds=d2h_bounds,
         )
 
 
@@ -352,6 +330,12 @@ class ScalaEngine:
         self._launched = False
         self._poisoned = False
         self.pd_enabled = False
+        # At most one completion reference per physical recurrent slot.
+        slot_count = max(
+            (f.rows for f in self.families if f.ownership is Ownership.REQUEST_SLOTS),
+            default=0,
+        )
+        self._slot_writers = np.empty(slot_count, dtype=object)
         self.profile_nvtx = envs.SGLANG_SCALA_PROFILE_NVTX.get()
         self._profiler_started = False
         self.stats = ScalaStats(
@@ -466,6 +450,9 @@ class ScalaEngine:
         self.stats.build_ns += time.perf_counter_ns() - started
         if self.profile_nvtx:
             torch.cuda.nvtx.range_pop()
+        if self.pd_enabled and is_decode and self._slot_writers.size:
+            self._write_slots = snapshot.request_slots
+            self._track_slots = snapshot.tracked_request_slots
         self.unit_mode = snapshot.mode
         self._launched = not is_decode  # prefill submits from the layer breaks
         self._account(snapshot, forward_batch.batch_size)
@@ -508,6 +495,24 @@ class ScalaEngine:
         compute_stream = torch.cuda.current_stream(self.machine.device)
         for stream in self.machine.transfer_streams:
             compute_stream.wait_stream(stream)
+        if self.unit_mode == "decode" and self._slot_writers.size:
+            # The join covers every layer, including checkpoint writes. A later
+            # writer of the same slot subsumes earlier ones by transfer FIFO.
+            done = compute_stream.record_event()
+            self._slot_writers[self._write_slots] = done
+            if self._track_slots:
+                self._slot_writers[list(self._track_slots)] = done
+
+    def wait_for_recurrent_slot(self, slot: int) -> None:
+        """Fence only this slot's last write before exposing it to a PD peer."""
+        if self._poisoned or self.unit_active:
+            raise RuntimeError(
+                "Cannot export a slot from a poisoned or active SCALA engine"
+            )
+        done = self._slot_writers[slot]
+        if done is not None:
+            done.synchronize()
+            self._slot_writers[slot] = None
 
     def drain_canonical_writeback(self) -> None:
         """Host wait until no queued transfer can still write canonical rows.
@@ -540,7 +545,7 @@ class ScalaEngine:
         return rebuilt
 
     def _build_program(self, rebuilt: bool) -> None:
-        if any(blocks.h2d_extra for blocks in self._blocks.values()):
+        if any(blocks.h2d_runs[2] for blocks in self._blocks.values()):
             raise RuntimeError(
                 "SCALA radix COW slots are admitted by prefill units only"
             )
@@ -591,9 +596,8 @@ class ScalaEngine:
             stats.fresh_slot_units += 1
         if snapshot.cow_request_slots:
             stats.cow_slot_units += 1
-            stats.cow_duplicate_slots += sum(
-                len(b.h2d_extra) for b in self._blocks.values()
-            )
+            donors = [src for _, src in snapshot.cow_request_slots]
+            stats.cow_duplicate_slots += len(donors) - len(set(donors))
         if snapshot.tracked_request_slots:
             stats.tracked_slot_units += 1
         if mode == "decode":

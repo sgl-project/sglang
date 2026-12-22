@@ -66,7 +66,10 @@ class TestQwen38EngineCUDA(CustomTestCase):
             return
         self._check_queued_replays(6)
 
-    def _check_queued_replays(self, gdn_count):
+    def test_pd_slot_fence_covers_all_recurrent_layers(self):
+        self._check_queued_replays(2, pd=True)
+
+    def _check_queued_replays(self, gdn_count, *, pd=False):
         device = torch.device("cuda")
 
         gdn_hosts = (
@@ -84,7 +87,7 @@ class TestQwen38EngineCUDA(CustomTestCase):
             for width in (2, 3)
         )
         gdn_zero_rows = tuple(
-            torch.zeros((ROWS, width), pin_memory=True) for width in (2, 3)
+            torch.zeros((1, width), pin_memory=True) for width in (2, 3)
         )
         for tensor_index, host in enumerate(gdn_hosts):
             for ordinal in range(48):
@@ -139,6 +142,7 @@ class TestQwen38EngineCUDA(CustomTestCase):
         machine = _machine((gdn, gqa), device)
         engine = ScalaEngine(families=(gdn, gqa), machine=machine)
 
+        engine.pd_enabled = pd
         expected_slots = tuple(
             (
                 gdn.slot_of_ordinal(QWEN38_27B_GDN_LAYER_IDS.index(layer_id))
@@ -192,7 +196,11 @@ class TestQwen38EngineCUDA(CustomTestCase):
                 engine.launch_unit()
                 graph.replay()
                 engine.finish_unit()
-        torch.cuda.synchronize()
+        if pd:
+            # Read canonical rows after only the slot fence, with no device drain.
+            engine.wait_for_recurrent_slot(1)
+        else:
+            torch.cuda.synchronize()
 
         for tensor_index, host in enumerate(gdn_hosts):
             for ordinal in range(48):

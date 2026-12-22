@@ -406,7 +406,7 @@ class TestResidentLayers(CustomTestCase):
                     [torch.zeros(4, 2, dtype=torch.bfloat16) for _ in range(2)]
                 ],
                 kda_hosts=[kda_host],
-                kda_zero_rows=[torch.zeros(4, 2, dtype=torch.bfloat16)],
+                kda_zero_rows=[torch.zeros(1, 2, dtype=torch.bfloat16)],
                 page_size=4,
                 kda_layer_ids=k3_kda,
                 mla_layer_ids=streamed,

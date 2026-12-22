@@ -42,7 +42,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
     enable_breakable_cuda_graph,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
-from sglang.srt.runtime_context import override_platform
+from sglang.srt.runtime_context import get_context, override_platform
 from sglang.srt.scala.kimi import (
     KIMI_LINEAR_48B_KDA_LAYER_IDS,
     KIMI_LINEAR_48B_MLA_LAYER_IDS,
@@ -130,7 +130,6 @@ class TestScalaServerArgsSelection(unittest.TestCase):
             )
             for stage in (
                 "apply_cuda_graph_compatibility",
-                "apply_cuda_graph_disaggregation_roles",
                 "validate_cuda_graph_config",
             ):
                 stack.enter_context(
@@ -174,6 +173,41 @@ class TestScalaServerArgsSelection(unittest.TestCase):
                 self.assertEqual(graph.decode.bs, list(range(1, capacity + 1)))
                 self.assertTrue(resolution_result(args, "disable_cuda_graph_padding"))
                 validate_scala_final_configuration(args)
+
+    def test_pd_only_requires_graphs_for_the_served_phase(self):
+        for role in ("prefill", "decode"):
+            for limit in (None, 4):
+                with self.subTest(role=role, limit=limit):
+                    args = self._args(
+                        kimi_config(),
+                        disaggregation_mode=role,
+                        disaggregation_transfer_backend="nixl",
+                        device="cuda",
+                        max_running_requests=limit,
+                    )
+                    args._model_config.attention_arch = AttentionArch.MLA
+                    args.resolve_once()
+                    self._handle(args)
+                    with patch(
+                        "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                        return_value=192 * 1024,
+                    ):
+                        handle_gpu_memory_settings(args)
+                    apply_scala_prefill_buckets(args)
+                    graph = resolution_result(args, "cuda_graph_config")
+                    self.assertEqual(
+                        resolution_result(args, "max_running_requests"), limit or 512
+                    )
+                    if role == "prefill":
+                        self.assertEqual(graph.decode.backend, Backend.DISABLED)
+                        self.assertEqual(graph.prefill.backend, Backend.BREAKABLE)
+                    else:
+                        self.assertEqual(graph.prefill.backend, Backend.DISABLED)
+                        self.assertEqual(graph.decode.backend, Backend.FULL)
+                        self.assertEqual(
+                            graph.decode.bs, list(range(1, (limit or 512) + 1))
+                        )
+                    validate_scala_final_configuration(args)
 
     def test_unset_running_limit_follows_materialized_decode_graphs(self):
         """Pre-capture pool sizing would otherwise admit more rows than can replay."""
@@ -747,6 +781,7 @@ class TestScalaModelRunnerSelection(unittest.TestCase):
                     finish_decode_graph_capture=tail_hook, launch_unit=launch_hook
                 )
                 with (
+                    get_context().override_server_args(disaggregation_mode="null"),
                     patch(BUILD_TARGET, return_value=engine) as build,
                     patch(
                         "sglang.srt.model_executor.model_runner.get_batch_sizes_to_capture",
@@ -767,6 +802,21 @@ class TestScalaModelRunnerSelection(unittest.TestCase):
                 self.assertEqual(runner.pre_launch_hooks, [launch_hook])
                 self.assertIs(runner.scala_runtime, engine)
                 install_runtime.assert_called_once_with(engine)
+
+    def test_prefill_runner_does_not_materialize_decode_sizes(self):
+        runner = self._runner(kimi_config())
+        with (
+            get_context().override_server_args(disaggregation_mode="prefill"),
+            patch(BUILD_TARGET) as build,
+            patch(
+                "sglang.srt.model_executor.model_runner.get_batch_sizes_to_capture"
+            ) as sizes,
+            patch("sglang.srt.scala.state.install_runtime") as install,
+        ):
+            ModelRunner.maybe_init_scala_runtime(runner)
+        sizes.assert_not_called()
+        self.assertIsNone(build.call_args.kwargs["capture_batch_sizes"])
+        install.assert_called_once_with(build.return_value)
 
     def test_disabled_runner_is_a_noop(self):
         disabled = self._runner(SimpleNamespace(), enable_scala=False)

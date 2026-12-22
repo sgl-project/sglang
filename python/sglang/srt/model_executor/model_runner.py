@@ -264,6 +264,7 @@ from sglang.srt.runtime_context import (
     assert_published,
     get_context,
     get_device,
+    get_disagg,
     get_exec,
     get_forward,
     get_global_dwdp_manager,
@@ -1274,14 +1275,17 @@ class ModelRunner:
         from sglang.srt.scala.build import build_scala_engine
         from sglang.srt.scala.state import install_runtime
 
+        capture_batch_sizes = None
+        if get_disagg().disaggregation_mode != "prefill":
+            capture_batch_sizes = get_batch_sizes_to_capture(
+                self, self.decode_num_tokens_per_req()
+            )[0]
         self.scala_runtime = build_scala_engine(
             hf_config=self.model_config.hf_config,
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token_pool=self.req_to_token_pool,
             ledger=self.token_to_kv_pool_allocator.scala_ledger,
-            capture_batch_sizes=get_batch_sizes_to_capture(
-                self, self.decode_num_tokens_per_req()
-            )[0],
+            capture_batch_sizes=capture_batch_sizes,
             max_running_requests=self.max_running_requests,
         )
         self.capture_tail_hooks.append(self.scala_runtime.finish_decode_graph_capture)

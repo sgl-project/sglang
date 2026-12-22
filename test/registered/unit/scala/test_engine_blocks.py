@@ -202,7 +202,7 @@ class TestRequestSlotBlocks(unittest.TestCase):
             host = int(geometry.host_base[layer])
             # canonical run for slot 7, then zero row for slot 2, then donor row 9 for slot 5
             self.assertEqual(
-                sources, [host + 7 * ROW, geometry.zero_base + 2 * ROW, host + 9 * ROW]
+                sources, [host + 7 * ROW, geometry.zero_base, host + 9 * ROW]
             )
             self.assertEqual(
                 destinations, [arena + 7 * ROW, arena + 2 * ROW, arena + 5 * ROW]
@@ -227,33 +227,30 @@ class TestRequestSlotBlocks(unittest.TestCase):
         )  # zero run reads the pinned zero rows
         self.assertEqual(len(copies.d2h_sources), 4)
 
-    def test_slots_sharing_one_donor_get_separate_batches(self):
-        """A native batch may not read one source twice: duplicates ride follow-up batches."""
+        self.assertEqual(copies.h2d_bounds[0][0, 1].item(), geometry.zero_base)
+        self.assertEqual(copies.h2d_bounds[0][1, 1].item(), ROW)
+        self.assertEqual(copies.d2h_bounds[0][3].tolist(), [geometry.rows * ROW] * 4)
+
+    def test_slots_sharing_one_donor_write_distinct_rows_in_one_batch(self):
         family = _family()
         geometry = family.tensors[0]
         blocks = _FamilyBlocks(family)
         blocks.update(_snapshot([2, 5, 6, 8], cow=((5, 9), (6, 9), (8, 12))))
-        self.assertEqual(
-            blocks.h2d_runs, (1, 0, 2)
-        )  # slot 2 canonical; 5<-9 and 8<-12 in the main batch
-        self.assertEqual(len(blocks.h2d_extra), 1)
-        extra = blocks.h2d_extra[0]
-        self.assertEqual(extra.shape, (LAYERS, 3, 1))
-        self.assertEqual(int(extra[0, 0, 0]), int(geometry.host_base[0]) + 9 * ROW)
-        self.assertEqual(int(extra[0, 1, 0]), int(geometry.arena_base[0]) + 6 * ROW)
-        copies = blocks.layer_copies(2)
-        self.assertEqual(len(copies.h2d_extra), 1)
-        block, sources, destinations = copies.h2d_extra[0]
-        self.assertEqual(
-            int(block[0, 0]), int(geometry.host_base[2]) + 9 * ROW
-        )  # donor row
-        self.assertEqual(
-            int(block[1, 0]), int(geometry.arena_base[0]) + 6 * ROW
-        )  # layer 2 -> arena 0
-        self.assertEqual(sources, ["host2"])
-        self.assertEqual(destinations, ["arena0"])
-        # every main-batch source interval is unique
-        self.assertEqual(len(set(blocks.h2d[0, 0].tolist())), blocks.h2d.shape[2])
+        self.assertEqual(blocks.h2d_runs, (1, 0, 3))
+        self.assertEqual(blocks.h2d.shape, (LAYERS, 3, 4))
+        for ordinal in range(LAYERS):
+            copies = blocks.layer_copies(ordinal)
+            arena = ordinal % family.arena_count
+            self.assertEqual(
+                copies.h2d[0].tolist(),
+                [int(geometry.host_base[ordinal]) + s * ROW for s in (2, 9, 9, 12)],
+            )
+            self.assertEqual(
+                copies.h2d[1].tolist(),
+                [int(geometry.arena_base[arena]) + s * ROW for s in (2, 5, 6, 8)],
+            )
+            self.assertEqual(copies.h2d_sources, [f"host{ordinal}"] * 4)
+            self.assertEqual(copies.h2d_destinations, [f"arena{arena}"] * 4)
 
     def test_blocks_rebuild_only_when_slot_sets_change(self):
         blocks = _FamilyBlocks(_family())

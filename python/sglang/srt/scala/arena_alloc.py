@@ -26,126 +26,79 @@ from sglang.srt.scala import state as scala_state
 from sglang.srt.scala.canonical import CanonicalHostStorage
 
 
-class ScalaArenaAllocMixin:
-    """Alias logical layers onto a small set of arenas and mirror them to host."""
+class ScalaArenaStorage:
+    """Own physical buffers and the canonical mirrors of streamed layers."""
 
-    arena_count: int = 2
-    scala_arenas: bool = True
-    _scala_arena_lists: dict[str, list[torch.Tensor]] | None = None
-    _scala_paged_state_layout = None
+    def __init__(
+        self,
+        *,
+        arena_count: int,
+        arena_of_layer: tuple[int, ...],
+        canonical_layers: int,
+    ) -> None:
+        self.arena_count = arena_count
+        self.arena_of_layer = arena_of_layer
+        self.canonical_layers = canonical_layers
+        self.arenas: dict[str, list[torch.Tensor]] = {}
+        self.canonical: dict[str, CanonicalHostStorage] = {}
+        self.layout = None
 
-    def _scala_arena_of_layer(self, layer: int) -> int:
-        """Arena index of pool-local layer ``layer``; alternating by default."""
-        return layer % self.arena_count
+    def bind(self, name: str, arenas: list[torch.Tensor]) -> list[torch.Tensor]:
+        """Register physical arenas and return the pool's logical layer list."""
+        if len(arenas) != self.arena_count:
+            raise ValueError(
+                f"SCALA expected {self.arena_count} arenas for {name!r}, "
+                f"got {len(arenas)}"
+            )
+        first = arenas[0]
+        for other in arenas[1:]:
+            if other.shape != first.shape or other.dtype != first.dtype:
+                raise ValueError(f"SCALA arenas for {name!r} must be uniformly shaped")
+        self.arenas[name] = list(arenas)
+        if self.canonical_layers:
+            self.canonical[name] = CanonicalHostStorage.like(
+                first,
+                layer_count=self.canonical_layers,
+                pin_memory=first.device.type == "cuda",
+            )
+        return [arenas[index] for index in self.arena_of_layer]
 
-    def _scala_canonical_layer_count(self) -> int:
-        """Logical layers with a canonical DRAM copy: all, unless a pool keeps
-        some resident (those own their arena and are never staged)."""
-        return self.layer_num
+    def release(self) -> None:
+        self.arenas.clear()
+        self.canonical.clear()
 
     @property
-    def scala_device(self) -> torch.device:
-        """Device of the arenas; the engine builds its state machine on it."""
-        lists = self._scala_arena_lists
-        if not lists:
+    def device(self) -> torch.device:
+        if not self.arenas:
             raise RuntimeError("SCALA arenas have not been bound yet")
-        return next(iter(lists.values()))[0].device
+        return next(iter(self.arenas.values()))[0].device
 
-    def scala_buffer_names(self) -> tuple[str, ...]:
-        """Bound buffer names, in the order the family lists its tensors.
+    def host_bytes(self) -> int:
+        return sum(storage.nbytes for storage in self.canonical.values())
 
-        The family builder and the kernel-binding check must agree on this
-        order, so both read it from here rather than assuming (K, V).
-        """
-        return tuple(self._scala_arena_lists)
-
-    def scala_arena_lists(self) -> dict[str, list[torch.Tensor]]:
-        """Per-buffer-name arena tensors, ``arena_count`` each."""
-        return dict(self._scala_arena_lists)
-
-    def scala_canonical(self) -> dict[str, CanonicalHostStorage]:
-        """Per-buffer-name pinned host mirrors of the streamed layers."""
-        return dict(self._scala_canonical)
-
-    def scala_host_bytes(self) -> int:
-        return sum(storage.nbytes for storage in self._scala_canonical.values())
-
-    def scala_arena_bytes(self) -> int:
+    def arena_bytes(self) -> int:
         return sum(
-            tensor.numel() * tensor.element_size()
-            for arenas in self._scala_arena_lists.values()
-            for tensor in arenas
+            tensor.nbytes for arenas in self.arenas.values() for tensor in arenas
         )
 
-    def set_scala_paged_state_layout(self, layout) -> None:
-        self._scala_paged_state_layout = layout
-
-    def _scala_cpu_rows(self, indices) -> torch.Tensor:
+    def cpu_rows(self, indices) -> torch.Tensor:
         rows = indices.detach().to(device="cpu", dtype=torch.int64)
-        layout = self._scala_paged_state_layout
+        layout = self.layout
         if layout is not None and layout.dcp_size > 1:
             rows = rows[rows % layout.dcp_size == layout.dcp_rank]
             rows = rows // layout.dcp_size
         return rows
 
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+    def get_cpu_copy(self, rows):
         """Back up canonical rows through SGLang's retraction interface."""
         scala_state.drain_canonical_writeback()
-        rows = self._scala_cpu_rows(indices)
         return {
             name: storage.buffer[:, rows].clone()
-            for name, storage in self._scala_canonical.items()
+            for name, storage in self.canonical.items()
         }
 
-    def load_cpu_copy(
-        self, canonical_copy, indices, mamba_indices=None, req_pool_index=None
-    ):
+    def load_cpu_copy(self, canonical_copy, rows):
         """Restore retracted rows directly into canonical storage."""
         scala_state.drain_canonical_writeback()
-        rows = self._scala_cpu_rows(indices)
         for name, values in canonical_copy.items():
-            self._scala_canonical[name].buffer.index_copy_(1, rows, values)
-
-    def _scala_bind_arenas(self, buffers: dict[str, list[torch.Tensor]]) -> None:
-        """Alias ``buffers`` onto arenas and build their canonical mirrors.
-
-        Each name must currently hold exactly ``arena_count`` per-layer tensors
-        -- what the pool kept of the parent's allocation.  Afterwards
-        it holds ``layer_num`` entries, where layers of the same parity
-        deliberately share one address-stable tensor; SCALA serializes their use
-        with the READY/CONSUMED state words and fixed-stream FIFO order.
-        """
-        self._scala_arena_lists = {}
-        self._scala_canonical: dict[str, CanonicalHostStorage] = {}
-        pin_memory = torch.device(self.device).type == "cuda"
-
-        for name, arenas in buffers.items():
-            if len(arenas) != self.arena_count:
-                raise ValueError(
-                    f"SCALA expected {self.arena_count} arenas for {name!r}, "
-                    f"got {len(arenas)}"
-                )
-            first = arenas[0]
-            for other in arenas[1:]:
-                if other.shape != first.shape or other.dtype != first.dtype:
-                    raise ValueError(
-                        f"SCALA arenas for {name!r} must be uniformly shaped"
-                    )
-            self._scala_arena_lists[name] = list(arenas)
-            setattr(
-                self,
-                name,
-                [
-                    arenas[self._scala_arena_of_layer(layer)]
-                    for layer in range(self.layer_num)
-                ],
-            )
-            canonical_layers = self._scala_canonical_layer_count()
-            if canonical_layers:
-                self._scala_canonical[name] = CanonicalHostStorage.like(
-                    first, layer_count=canonical_layers, pin_memory=pin_memory
-                )
-
-    def _scala_release_arenas(self) -> None:
-        self._scala_arena_lists = {}
-        self._scala_canonical = {}
+            self.canonical[name].buffer.index_copy_(1, rows, values)

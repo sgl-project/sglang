@@ -23,11 +23,14 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
 #include <limits>
+#include <utility>
+#include <vector>
 
 #if !defined(CUDART_VERSION) || CUDART_VERSION < 12080
 #error "SCALA batched KV transfer requires a CUDA 12.8 or newer toolkit"
@@ -190,6 +193,10 @@ struct ScalaTransfer {
         "SCALA byte batch endpoint counts must equal the descriptor count and be nonzero");
     const uint64_t* data = static_cast<const uint64_t*>(descriptors.data_ptr());
     const int64_t* ends = static_cast<const int64_t*>(endpoints.data_ptr());
+    // Each batch has one direction across host/device memory. Reads can
+    // share a zero row or COW donor. Only writes must be disjoint.
+    std::vector<std::pair<uint64_t, uint64_t>> writes;
+    writes.reserve(count);
     for (size_t index = 0; index < count; ++index) {
       const uint64_t source = data[index];
       const uint64_t destination = data[count + index];
@@ -211,17 +218,15 @@ struct ScalaTransfer {
           "SCALA byte-copy destination descriptor ",
           index,
           " is out of bounds");
-      for (size_t prior = 0; prior < index; ++prior) {
-        const uint64_t prior_source = data[prior];
-        const uint64_t prior_destination = data[count + prior];
-        const uint64_t prior_bytes = data[2 * count + prior];
-        host::RuntimeCheck(
-            source + bytes <= prior_source || prior_source + prior_bytes <= source,
-            "SCALA byte-copy source intervals overlap");
-        host::RuntimeCheck(
-            destination + bytes <= prior_destination || prior_destination + prior_bytes <= destination,
-            "SCALA byte-copy destination intervals overlap");
-      }
+      writes.emplace_back(destination, bytes);
+    }
+    if (!std::is_sorted(writes.begin(), writes.end())) {
+      std::sort(writes.begin(), writes.end());
+    }
+    for (size_t i = 1; i < count; ++i) {
+      host::RuntimeCheck(
+          writes[i].first - writes[i - 1].first >= writes[i - 1].second,
+          "SCALA byte-copy destination intervals overlap");
     }
     host::RuntimeCheck(device_id >= 0, "SCALA byte batch needs a CUDA device id");
     // Both tensor arguments live on the host, so the FFI call carries no device stream.

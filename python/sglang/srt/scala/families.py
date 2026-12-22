@@ -43,12 +43,13 @@ class TensorGeometry(msgspec.Struct, frozen=True, eq=False):
     arena_base: np.ndarray
     row_bytes: int
     rows: int
-    zero_base: int = 0  # pinned zero rows [rows, ...]; fresh slot s reads row s
+    zero_base: int = 0  # shared pinned zero row [1, ...]
     # The tensors behind the addresses (per-job copy submission validates
     # descriptors against them).
     host_tensors: tuple = ()
     arena_tensors: tuple = ()
     zero_rows: Optional[torch.Tensor] = None
+    device_id: int = -1
 
     @staticmethod
     def from_layers(
@@ -60,9 +61,7 @@ class TensorGeometry(msgspec.Struct, frozen=True, eq=False):
         """Describe per-logical-layer host rows and per-arena device rows.
 
         Every tensor is ``[rows, ...]`` and contiguous; hosts are pinned.
-        ``zero_rows`` is a pinned host ``[rows, ...]`` tensor of zeros with the
-        layer geometry: fresh slot ``s`` streams from zero row ``s`` so one
-        unit's descriptors never share a source interval.
+        ``zero_rows`` is one pinned, read-only row shared by fresh slots.
         """
         if not host_layers or not arena_layers:
             raise ValueError("SCALA state tensors need host layers and arenas")
@@ -73,23 +72,24 @@ class TensorGeometry(msgspec.Struct, frozen=True, eq=False):
             if not tensor.is_contiguous():
                 raise ValueError("SCALA state tensors must be contiguous")
         for tensor in host_layers:
-            if not tensor.is_pinned():
+            if tensor.device.type != "cpu" or not tensor.is_pinned():
                 raise ValueError("SCALA canonical host storage must be pinned")
         for tensor in arena_layers:
-            if not tensor.is_cuda:
-                raise ValueError("SCALA arenas must be CUDA tensors")
+            if not tensor.is_cuda or tensor.device != arena_layers[0].device:
+                raise ValueError("SCALA arenas must be on one CUDA device")
         rows = reference.shape[0]
         row_bytes = reference[0].numel() * reference.element_size()
         zero_base = 0
         if zero_rows is not None:
             if (
-                not zero_rows.is_pinned()
+                zero_rows.device.type != "cpu"
+                or not zero_rows.is_pinned()
                 or not zero_rows.is_contiguous()
-                or zero_rows.shape != reference.shape
+                or zero_rows.shape != (1, *reference.shape[1:])
                 or zero_rows.dtype != reference.dtype
             ):
                 raise ValueError(
-                    "SCALA zero rows must be a pinned host copy of the layer geometry"
+                    "SCALA needs one pinned zero row matching the state geometry"
                 )
             zero_base = zero_rows.data_ptr()
         return TensorGeometry(
@@ -101,6 +101,7 @@ class TensorGeometry(msgspec.Struct, frozen=True, eq=False):
             host_tensors=tuple(host_layers),
             arena_tensors=tuple(arena_layers),
             zero_rows=zero_rows,
+            device_id=arena_layers[0].get_device(),
         )
 
 
@@ -133,6 +134,8 @@ class StateFamily(msgspec.Struct, frozen=True, eq=False):
             raise ValueError(f"state family {self.name!r} geometry is invalid")
         layer_count = len(self.layer_ids)
         for tensor in self.tensors:
+            if tensor.device_id != self.tensors[0].device_id:
+                raise ValueError("SCALA family tensors must share a CUDA device")
             if tensor.host_base.shape != (layer_count,):
                 raise ValueError(
                     f"state family {self.name!r} host layers do not match layer_ids"

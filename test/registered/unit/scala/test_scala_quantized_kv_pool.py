@@ -72,7 +72,7 @@ class TestScalaQuantizedKVPool(CustomTestCase):
             self.assertEqual(len(buffers), 16)
             self.assertEqual(len({t.data_ptr() for t in buffers}), 2)
             self.assertEqual(buffers[0].dtype, torch.uint8)
-            host = pool.scala_canonical()[name]
+            host = pool.scala_storage.canonical[name]
             self.assertEqual(host.buffer.shape, (16, *buffers[0].shape))
             self.assertEqual(host.buffer.dtype, torch.uint8)
 

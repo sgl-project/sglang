@@ -7,6 +7,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import numpy as np
 import torch
 
 from sglang.srt.managers.req import ReqKvInfo
@@ -32,6 +33,7 @@ class TestUnitWritebackJoin(unittest.TestCase):
         engine = SimpleNamespace(
             _poisoned=False,
             pd_enabled=pd_enabled,
+            _slot_writers=np.empty(0, dtype=object),
             unit_mode=unit_mode,
             _launched=True,
             machine=SimpleNamespace(
@@ -69,6 +71,43 @@ class TestUnitWritebackJoin(unittest.TestCase):
 
 
 class TestCanonicalWritebackDrain(unittest.TestCase):
+    def test_pd_slot_reuse_waits_only_for_its_last_writer(self):
+        stream, compute = Mock(), Mock()
+        first, second = Mock(), Mock()
+        compute.record_event.side_effect = [first, second]
+        engine = ScalaEngine.__new__(ScalaEngine)
+        engine._poisoned = False
+        engine.pd_enabled = True
+        engine.machine = SimpleNamespace(device="cuda:0", transfer_streams=[stream])
+        engine._slot_writers = np.empty(8, dtype=object)
+        with patch("torch.cuda.current_stream", return_value=compute):
+            for slots, checkpoints in (([1, 3], (4,)), ([3, 5], ())):
+                engine.unit_mode = "decode"
+                engine._launched = True
+                engine._write_slots = np.array(slots)
+                engine._track_slots = checkpoints
+                engine.finish_unit()
+        self.assertEqual(
+            [op[0] for op in compute.mock_calls],
+            ["wait_stream", "record_event"] * 2,
+        )
+        engine.wait_for_recurrent_slot(7)
+        first.synchronize.assert_not_called()
+        second.synchronize.assert_not_called()
+        engine.wait_for_recurrent_slot(1)
+        engine.wait_for_recurrent_slot(1)
+        first.synchronize.assert_called_once_with()
+        second.synchronize.assert_not_called()
+        engine.wait_for_recurrent_slot(4)
+        self.assertEqual(first.synchronize.call_count, 2)
+        engine.wait_for_recurrent_slot(3)
+        second.synchronize.assert_called_once_with()
+        stream.synchronize.assert_not_called()
+        engine._poisoned = True
+        with self.assertRaisesRegex(RuntimeError, "poisoned"):
+            engine.wait_for_recurrent_slot(5)
+        second.synchronize.assert_called_once_with()
+
     def test_engine_drain_synchronizes_every_transfer_stream(self):
         order = []
         streams = [Mock(name="kv"), Mock(name="state")]
@@ -211,7 +250,7 @@ class TestHostAccessDrainsFirst(unittest.TestCase):
             device="cpu",
             enable_memory_saver=False,
         )
-        pool._scala_canonical["k_buffer"] = storage
+        pool.scala_storage.canonical["k_buffer"] = storage
         rows = torch.tensor([1, 3], dtype=torch.int64)
         expected = storage.rows[:, rows].clone()
 
@@ -243,7 +282,9 @@ class TestHostAccessDrainsFirst(unittest.TestCase):
             self.events.append("take")
             return (3, 7)
 
-        request_table = SimpleNamespace(record_scala_request_slots=Mock())
+        request_table = SimpleNamespace(
+            record_scala_request_slots=Mock(), get_scala_mamba_slot=Mock(return_value=6)
+        )
         ledger = MembershipLedger(
             page_size=4,
             track_request_slots=track_request_slots,
@@ -253,12 +294,20 @@ class TestHostAccessDrainsFirst(unittest.TestCase):
             take_scala_allocated_pages=take_scala_allocated_pages
         )
         req = SimpleNamespace(rid="decode", kv=ReqKvInfo(mamba_needs_clear=True))
-        ledger.import_pd_decode_preallocation(req, allocator, fill_len=8)
+
+        def wait(slot):
+            self.assertFalse(req.kv.scala_membership_registered)
+            self.events.append(("wait", slot))
+
+        runtime = SimpleNamespace(wait_for_recurrent_slot=wait)
+        with patch.object(scala_state, "_runtime", runtime):
+            ledger.import_pd_decode_preallocation(req, allocator, fill_len=8)
         self.assertEqual(req.kv.scala_kv_pages, [3, 7])
 
-    def test_tracked_preallocation_import_drains_before_taking_pages(self):
+    def test_tracked_preallocation_fences_slot_before_publishing_membership(self):
         self._import_preallocation(track_request_slots=True)
-        self._assert_drained_before("take")
+        self.assertEqual(self.events, ["take", ("wait", 6)])
+        self.drain.assert_not_called()
 
     def test_dense_preallocation_import_never_drains(self):
         self._import_preallocation(track_request_slots=False)

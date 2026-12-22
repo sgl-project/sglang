@@ -27,7 +27,7 @@ producer and one FIFO consumer; the state words are untouched by prefill.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Callable, Optional
+from typing import Callable, NamedTuple, Optional
 
 import numpy as np
 import torch
@@ -45,45 +45,17 @@ from sglang.srt.scala.program import TransferProgram
 StateOp = Callable[[torch.Tensor, int, int], None]
 
 
-class LayerCopies:
-    """One layer's H2D and D2H copy batches: descriptors plus their tensors.
+class LayerCopies(NamedTuple):
+    """Keep endpoint tensors alive alongside their validated byte ranges."""
 
-    ``h2d_extra`` holds follow-up H2D batches issued right after the main one
-    on the same stream: request slots seeded from a donor whose canonical rows
-    already feed another slot in this unit (one native batch may not read the
-    same source interval twice).
-    """
-
-    __slots__ = (
-        "h2d",
-        "h2d_sources",
-        "h2d_destinations",
-        "h2d_extra",
-        "d2h",
-        "d2h_sources",
-        "d2h_destinations",
-    )
-
-    def __init__(
-        self,
-        *,
-        h2d: np.ndarray,
-        h2d_sources: Sequence[torch.Tensor],
-        h2d_destinations: Sequence[torch.Tensor],
-        d2h: np.ndarray,
-        d2h_sources: Sequence[torch.Tensor],
-        d2h_destinations: Sequence[torch.Tensor],
-        h2d_extra: Sequence[
-            tuple[np.ndarray, Sequence[torch.Tensor], Sequence[torch.Tensor]]
-        ] = (),
-    ) -> None:
-        self.h2d = h2d
-        self.h2d_sources = list(h2d_sources)
-        self.h2d_destinations = list(h2d_destinations)
-        self.h2d_extra = list(h2d_extra)
-        self.d2h = d2h
-        self.d2h_sources = list(d2h_sources)
-        self.d2h_destinations = list(d2h_destinations)
+    h2d: np.ndarray
+    h2d_sources: list[torch.Tensor]
+    h2d_destinations: list[torch.Tensor]
+    h2d_bounds: tuple[torch.Tensor, int]
+    d2h: np.ndarray
+    d2h_sources: list[torch.Tensor]
+    d2h_destinations: list[torch.Tensor]
+    d2h_bounds: tuple[torch.Tensor, int]
 
 
 class ArenaTransferMachine:
@@ -203,13 +175,21 @@ class ArenaTransferMachine:
         self._prefill = None
 
     def _submit_copy(
-        self, stream: torch.cuda.Stream, block: np.ndarray, sources, destinations
+        self,
+        stream: torch.cuda.Stream,
+        block: np.ndarray,
+        sources,
+        destinations,
+        bounds,
     ) -> None:
         if block.shape[1] == 0:
             return
         with torch.cuda.stream(stream):
             self._copy_batch(
-                sources, destinations, torch.from_numpy(np.ascontiguousarray(block))
+                sources,
+                destinations,
+                torch.from_numpy(np.ascontiguousarray(block)),
+                bounds=bounds,
             )
 
     def _submit_h2d(self, slot: int, layer_id: int) -> None:
@@ -217,10 +197,12 @@ class ArenaTransferMachine:
         stream = self.transfer_streams[slot]
         # FIFO after this slot's previous D2H (same stream): the arena is free.
         self._submit_copy(
-            stream, copies.h2d, copies.h2d_sources, copies.h2d_destinations
+            stream,
+            copies.h2d,
+            copies.h2d_sources,
+            copies.h2d_destinations,
+            copies.h2d_bounds,
         )
-        for block, sources, destinations in copies.h2d_extra:
-            self._submit_copy(stream, block, sources, destinations)
         self._ready[slot].record(stream)
 
     @eager_on_graph(True)
@@ -259,7 +241,11 @@ class ArenaTransferMachine:
         stream.wait_event(self._consumed[slot])
         copies = self._prefill[layer_id]
         self._submit_copy(
-            stream, copies.d2h, copies.d2h_sources, copies.d2h_destinations
+            stream,
+            copies.d2h,
+            copies.d2h_sources,
+            copies.d2h_destinations,
+            copies.d2h_bounds,
         )
         layers = self._slot_layers[slot]
         position = layers.index(layer_id)

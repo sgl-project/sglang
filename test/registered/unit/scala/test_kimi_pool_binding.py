@@ -574,7 +574,7 @@ class TestKimiPoolBinding(unittest.TestCase):
         for zero_row, tensor in zip(
             req_pool.mamba_pool.zero_rows, req_pool.mamba_pool.arena_tensors_by_state
         ):
-            self.assertEqual(tuple(zero_row.shape), tuple(tensor.shape[1:]))
+            self.assertEqual(tuple(zero_row.shape), (1, *tensor.shape[2:]))
             self.assertEqual(zero_row.dtype, tensor.dtype)
             self.assertEqual(zero_row.device.type, "cpu")
             self.assertEqual(torch.count_nonzero(zero_row), 0)
