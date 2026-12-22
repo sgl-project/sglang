@@ -406,7 +406,13 @@ To model variation between requests, supply equal-frequency profiles, e.g.
 `"spec_correct_drafts_histogram": {"request_profiles": [[8, 1, 1], [1, 1, 8]]}`.
 Each scheduler shuffles the profiles, assigns each once per cycle, and uses
 the same profile for every verify round of a request. Each profile has the
-same width and its own 1,000 slots. To calibrate, sort measured requests by
+same width and its own 1,000 slots. To model per-request length-dependent
+acceptance (a fixed initial phase with a different acceptance histogram before
+reaching steady state), pair `"histogram"` or `"request_profiles"` with
+`"initial_steps"` and `"initial_histogram"` of the same width; each request
+samples `"initial_histogram"` for its first `initial_steps` verify steps
+before switching to the steady distribution. To
+calibrate, sort measured requests by
 their mean number of correct drafts, split them into equal-sized groups, and sum
 the per-request verify histograms in each group. For fake-PD benchmarks,
 validate on separate prompts with the same warm-up sequence and client
@@ -416,8 +422,8 @@ The last round is capped by the remaining budget. Only committed tokens advance
 the request's KV positions. The replay or ML predictor receives the full
 verify width and the preceding KV length. The width defaults to the array
 length. Set `--speculative-num-draft-tokens` to model a wider verify pass,
-including its bonus token. Linear NEXTN/EAGLE settings with top-k 1 are
-supported. With pipeline parallelism, the ingress leader samples the output budget
+including its bonus token. Linear NEXTN/EAGLE settings with top-k 1 and DFLASH
+block verification are supported. With pipeline parallelism, the ingress leader samples the output budget
 once and forwards it with the request. For each verify step the first stage
 samples one correct-draft count per request. Each stage reserves the KV slots
 it can provide, and the final counts travel back with the output so every
