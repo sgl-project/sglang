@@ -198,6 +198,7 @@ def _prefill_kernel(
     K: cutlass.Constexpr,
     CHUNK: cutlass.Constexpr,
     BLOCK_D: cutlass.Constexpr,
+    UNROLL: cutlass.Constexpr,
 ):
     """One thread per channel, gridded over (d-tile, token-chunk, request) for varlen
     prefill.
@@ -243,6 +244,28 @@ def _prefill_kernel(
         if cend > treq:
             cend = treq
         t = c0
+        # Issue UNROLL tokens' loads before their stores: the compiler must assume the
+        # store may alias mProj, though the wrapper always gives out its own storage.
+        # UNROLL == 1 is the plain per-token loop below.
+        if cutlass.const_expr(UNROLL > 1):
+            bxs = cute.make_rmem_tensor(UNROLL, cutlass.Float32)
+            cgs = cute.make_rmem_tensor(UNROLL, cutlass.Float32)
+            while t + UNROLL <= cend:
+                for u in cutlass.range_constexpr(UNROLL):
+                    bxs[u] = mProj[s + t + u, d].to(cutlass.Float32) * mProj[
+                        s + t + u, 2 * dim + d
+                    ].to(cutlass.Float32)
+                    cgs[u] = mProj[s + t + u, dim + d].to(cutlass.Float32)
+                for u in cutlass.range_constexpr(UNROLL):
+                    acc = bias
+                    for j in cutlass.range_constexpr(K - 1):
+                        acc = acc + win[j] * wv[j]
+                    acc = acc + bxs[u] * wv[K - 1]
+                    mOut[s + t + u, d] = (acc * cgs[u]).to(mOut.element_type)
+                    for j in cutlass.range_constexpr(K - 2):
+                        win[j] = win[j + 1]
+                    win[K - 2] = bxs[u]
+                t = t + UNROLL
         while t < cend:
             bxv = mProj[s + t, d].to(cutlass.Float32) * mProj[s + t, 2 * dim + d].to(
                 cutlass.Float32
@@ -281,6 +304,7 @@ def _prefill_host(
     K: cutlass.Constexpr,
     CHUNK: cutlass.Constexpr,
     BLOCK_D: cutlass.Constexpr,
+    UNROLL: cutlass.Constexpr,
     stream: cuda.CUstream,
 ):
     grid_d = (dim + BLOCK_D - 1) // BLOCK_D
@@ -299,9 +323,30 @@ def _prefill_host(
         K,
         CHUNK,
         BLOCK_D,
+        UNROLL,
     ).launch(
         grid=[grid_d, n_chunks, B], block=[BLOCK_D, 1, 1], stream=stream, use_pdl=True
     )
+
+
+_sm_count_cache: dict = {}
+# CUDA caps grid.y, which holds the token chunks of the longest request.
+_MAX_GRID_Y = 65535
+
+
+def _pick_chunk(total_tokens, dim, block_d, device):
+    # Largest chunk whose grid still gives >= 6 CTAs per SM by total tokens (varlen
+    # grids are sized by max_seq_len, but the CTAs past a short request exit at once).
+    # Measured on B300 with LFM3-1.7B dims; re-tune when the kernel changes.
+    sms = _sm_count_cache.get(device)
+    if sms is None:
+        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        _sm_count_cache[device] = sms
+    d_tiles = (dim + block_d - 1) // block_d
+    for chunk in (128, 64, 32):
+        if d_tiles * ((total_tokens + chunk - 1) // chunk) >= 6 * sms:
+            return chunk
+    return 16
 
 
 def gated_causal_conv1d_prefill(
@@ -312,9 +357,10 @@ def gated_causal_conv1d_prefill(
     query_start_loc,
     slot_idx,
     has_initial_state,
-    chunk=256,
+    chunk=None,
     block_d=128,
     max_seq_len: int | None = None,
+    unroll=8,
 ):
     """C-gated depthwise conv prefill (varlen, token-major).
 
@@ -326,9 +372,11 @@ def gated_causal_conv1d_prefill(
         query_start_loc: (B+1,) cumulative token offsets [0, t0, t0+t1, ...].
         slot_idx: (B,) state-slot index per request.
         has_initial_state: (B,) 1 if conv_state holds a real prefix (chunked prefill).
-        chunk: tokens streamed per block along the token axis.
+        chunk: tokens streamed per block along the token axis; None picks it from
+            the token count (`_pick_chunk`).
         block_d: threads per block (channels per d-tile).
         max_seq_len: longest request length; defaults to the total token count.
+        unroll: tokens whose loads are issued together before their stores.
 
     Returns:
         (T_total, dim) the C_gate-gated conv output. Bx=B_gate*x and the C_gate output
@@ -341,7 +389,22 @@ def gated_causal_conv1d_prefill(
     slots = conv_state.shape[0]
     out = proj.new_empty(T, dim)
     bias_t = bias if bias is not None else _zero_bias(dim, proj.device, proj.dtype)
-    n_chunks = ((T if max_seq_len is None else max_seq_len) + chunk - 1) // chunk
+    if unroll < 1:
+        raise ValueError(f"unroll must be positive, got {unroll}")
+    if chunk is not None and chunk < 1:
+        raise ValueError(f"chunk must be positive, got {chunk}")
+    if T == 0:
+        return out
+    max_len = T if max_seq_len is None else max_seq_len
+    if chunk is None:
+        chunk = _pick_chunk(
+            total_tokens=T, dim=dim, block_d=block_d, device=proj.device
+        )
+        while (max_len + chunk - 1) // chunk > _MAX_GRID_Y:
+            chunk *= 2
+    elif (max_len + chunk - 1) // chunk > _MAX_GRID_Y:
+        raise ValueError(f"chunk={chunk} needs over {_MAX_GRID_Y} chunks for {max_len}")
+    n_chunks = (max_len + chunk - 1) // chunk
     qsl32 = query_start_loc.detach().to(torch.int32)
     slot64 = slot_idx.detach().to(torch.int64)
     hi32 = has_initial_state.detach().to(torch.int32)
@@ -364,7 +427,17 @@ def gated_causal_conv1d_prefill(
     mSlot = from_dlpack(slot64, assumed_align=32).mark_layout_dynamic(leading_dim=0)
     mHI = from_dlpack(hi32, assumed_align=32).mark_layout_dynamic(leading_dim=0)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    key = ("prefill", dim, K, slots, chunk, block_d, proj.dtype, conv_state.dtype)
+    key = (
+        "prefill",
+        dim,
+        K,
+        slots,
+        chunk,
+        block_d,
+        unroll,
+        proj.dtype,
+        conv_state.dtype,
+    )
     _compiled(
         key,
         _prefill_host,
@@ -384,6 +457,7 @@ def gated_causal_conv1d_prefill(
         K,
         chunk,
         block_d,
+        unroll,
         stream,
     )(mProj, mW, mB, mO, mS, mInit, mQ, mSlot, mHI, dim, n_chunks, B, stream)
     return out
