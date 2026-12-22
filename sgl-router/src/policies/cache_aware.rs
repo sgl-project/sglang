@@ -249,4 +249,23 @@ mod tests {
         assert_eq!(cap_matched_prefix_blocks(8, 3), 3);
         assert_eq!(cap_matched_prefix_blocks(0, 3), 0);
     }
+
+    #[test]
+    fn cache_gate_uses_prefix_query_tokens_for_multimodal_match_ratio() {
+        let config = AffinityConfig {
+            cache_affinity_min_matched_tokens: None,
+            cache_affinity_min_match_ratio: Some(0.2),
+            ..Default::default()
+        };
+        let policy = CacheAwarePolicy::new(config);
+        // 200 text tokens + 2600 unhashed visual tokens: full text prefix hit
+        // (200 / 200 = 1.0 >= 0.2) must pass the ratio gate rather than being
+        // diluted to 200 / 2800 = 7.1%.
+        let prefix_tokens = 200;
+        let matched = estimate_matched_prefix_tokens(prefix_tokens, 8, 8);
+        assert_eq!(matched, 200);
+        assert!(policy.passes_cache_gate(prefix_tokens, matched, false));
+        assert!(policy.passes_cache_gate(prefix_tokens, matched, true));
+        assert!(!policy.passes_cache_gate(2800, matched, false));
+    }
 }

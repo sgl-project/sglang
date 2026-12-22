@@ -4002,4 +4002,36 @@ mod tests {
         let huge_est = make_est(vec![(10, true); 10_000]);
         assert_eq!(caller_input_ids_visual_deltas(&huge_runs, &huge_est), None);
     }
+
+    #[test]
+    fn round_robin_passes_through_out_of_range_float_with_input_ids_or_images() {
+        let ctx = crate::server::app_context::AppContext::stub();
+        let preprocessor = Preprocessor::new(
+            &ctx.config.model,
+            Arc::clone(ctx.preprocessor.tokenizers()),
+            Arc::clone(&ctx.metrics),
+        );
+        // Out-of-range float `1e400` with caller `input_ids` and an image URL:
+        // round-robin does not require request tokens, so preparation must not
+        // reject the body with 400.
+        let body = Bytes::from_static(
+            br#"{"model":"m","temperature":1e400,"input_ids":[1,2,3],"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.test/a.png"}}]}]}"#,
+        );
+        let fields = parse_routing_fields(&body).expect("routing fields parse tolerates 1e400");
+        let req = preprocessor
+            .openai(
+                None,
+                false,
+                None,
+                CHAT_PATH,
+                ModelId("m".into()),
+                fields,
+                &HeaderMap::new(),
+                body,
+                false,
+                false,
+            )
+            .expect("round-robin should pass through 1e400 body to engine");
+        assert_eq!(req.media.images, 1);
+    }
 }
