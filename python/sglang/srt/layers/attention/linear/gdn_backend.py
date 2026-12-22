@@ -22,6 +22,12 @@ from sglang.kernels.ops.mamba.gdn_prefill_track import (
     gdn_track_conv_window,
     gdn_track_ssm_state,
 )
+from sglang.kernels.ops.mamba.gdn_verify_conv import (
+    _jit_gdn_verify_conv_module,
+    gdn_verify_conv,
+    gdn_verify_conv_supported,
+    gdn_verify_conv_window,
+)
 from sglang.kernels.ops.mamba.kda_prefill_track import kda_track_ssm_state
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
@@ -679,7 +685,7 @@ class GDNKernelDispatcher:
 
 
 # The CUDA verify conv is measured and prewarmed with this many draft tokens.
-_CUDA_VERIFY_CONV_DRAFT_TOKENS = 4
+_CUDA_VERIFY_CONV_NUM_DRAFT_TOKENS = 4
 
 
 def _uses_cuda_verify_conv(
@@ -700,7 +706,7 @@ def _uses_cuda_verify_conv(
     HV, V, K = temporal_shape[-3:]
     H = (conv_dim - HV * V) // (2 * K)
     return (
-        draft_token_num == _CUDA_VERIFY_CONV_DRAFT_TOKENS
+        draft_token_num == _CUDA_VERIFY_CONV_NUM_DRAFT_TOKENS
         and state_dtype == torch.bfloat16
         and conv_dtype == torch.bfloat16
         and is_measured_gdn_layout(H=H, HV=HV, K=K, V=V)
@@ -844,10 +850,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
             conv_dtype=self.state_pool.mamba_cache.conv[0].dtype,
         )
         if self._verify_conv_cuda:
-            from sglang.kernels.ops.mamba.gdn_verify_conv import (
-                _jit_gdn_verify_conv_module,
-            )
-
             _jit_gdn_verify_conv_module(draft_token_num)
         # The kernel's KernelSpec admits SM100 and SM103 only; other GPUs keep Triton.
         self._replayssm_verify_cuda = (
@@ -1830,7 +1832,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # An adaptive worker can switch widths; other widths keep the Triton conv.
             if (
                 self._verify_conv_cuda
-                and draft_token_num == _CUDA_VERIFY_CONV_DRAFT_TOKENS
+                and draft_token_num == _CUDA_VERIFY_CONV_NUM_DRAFT_TOKENS
             ):
                 verify_conv_out = self._verify_conv_cuda_or_none(
                     layer=layer,
@@ -2020,12 +2022,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
         retrieve_next_token: Optional[torch.Tensor],
     ) -> Optional[torch.Tensor]:
         """The target-verify conv by the CUDA kernel, or None where it does not apply."""
-        from sglang.kernels.ops.mamba.gdn_verify_conv import (
-            gdn_verify_conv,
-            gdn_verify_conv_supported,
-            gdn_verify_conv_window,
-        )
-
         window = gdn_verify_conv_window(intermediate_conv_window)
         if not gdn_verify_conv_supported(
             x=mixed_qkv,

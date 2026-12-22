@@ -972,7 +972,16 @@ def _compact_commit_tile(
     tl.store(dst, combined.to(dst.dtype.element_ty), mask=mask_v[:, None])
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "ssm_state_indices",
+        "replay_indices",
+        "is_flush_flags",
+        "mamba_track_indices",
+        "mamba_steps_to_track",
+        "n_rows",
+    ]
+)
 def _gdn_replayssm_commit_rows_kernel(
     ssm_state_indices,
     replay_indices,

@@ -652,12 +652,7 @@ def _use_attn_tp_ngram() -> bool:
 
 
 # The one-pass verify conv is measured with this many draft tokens per request.
-_ONE_PASS_VERIFY_CONV_TOKENS = 4
-
-
-def _one_pass_verify_conv_width(tokens_per_seq: int) -> bool:
-    # An adaptive worker can switch widths between batches.
-    return tokens_per_seq == _ONE_PASS_VERIFY_CONV_TOKENS
+_ONE_PASS_VERIFY_CONV_NUM_DRAFT_TOKENS = 4
 
 
 def _uses_one_pass_verify_conv(*, channels: int, kernel: int, dilation: int) -> bool:
@@ -1747,8 +1742,9 @@ class Qwen4ExpPLELayer(nn.Module):
                 output = fused_qwen4_verify_conv(
                     *conv_args,
                     intermediate_state_indices=batch.intermediate_state_indices,
+                    # An adaptive worker can switch widths between batches.
                     one_pass=self._verify_conv_one_pass
-                    and _one_pass_verify_conv_width(batch.tokens_per_seq),
+                    and batch.tokens_per_seq == _ONE_PASS_VERIFY_CONV_NUM_DRAFT_TOKENS,
                 )
                 return _pad_token_rows(output, batch.physical_tokens)
         if sp_active:

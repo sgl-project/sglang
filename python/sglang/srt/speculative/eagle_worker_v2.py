@@ -182,7 +182,7 @@ def _qsa_index_share_requested(hf_config) -> bool:
 
 
 # BF16 draft logits are measured with this many draft tokens per request.
-_BF16_DRAFT_LOGITS_TOKENS = 4
+_BF16_LOGITS_NUM_DRAFT_TOKENS = 4
 
 
 def resolve_bf16_draft_logits_processor(
@@ -1030,7 +1030,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         use_bf16_logits = (
             draft_logits_processor is not None
-            and self.speculative_num_draft_tokens == _BF16_DRAFT_LOGITS_TOKENS
+            and self.speculative_num_draft_tokens == _BF16_LOGITS_NUM_DRAFT_TOKENS
         )
         bf16_logits_ctx = (
             _keep_decode_logits_dtype(draft_logits_processor)
