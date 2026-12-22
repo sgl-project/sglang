@@ -1666,10 +1666,16 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
+        # fp16 cannot hold the wide concat fc output: a few entries overflow to
+        # +/-inf, and hidden_norm turns inf into NaN, poisoning the draft KV
+        # cache. Divide the input by 64 (exact in fp16, ~64x headroom) and undo
+        # it in fp32 before the norm, which keeps the norm's eps unchanged.
+        fp16 = target_hidden.dtype == torch.float16
+        fc_input = target_hidden * (1.0 / 64.0) if fp16 else target_hidden
         if self._fc_is_quantized:
-            projected = self.fc(target_hidden)[0]
+            projected = self.fc(fc_input)[0]
         elif self.fc_tp_columns is not None:
-            projected = self._gather_fc_columns(self.fc(target_hidden))
+            projected = self._gather_fc_columns(self.fc(fc_input))
         elif (
             self.shards_context_fc
             and muse_gfx95_like
@@ -1677,10 +1683,13 @@ class DFlashDraftModel(nn.Module):
             and not get_parallel().attn_dp_enabled
             and self.fc.out_features % get_parallel().tp_size == 0
         ):
-            projected = self._project_target_hidden_tp(target_hidden)
+            projected = self._project_target_hidden_tp(fc_input)
         else:
-            projected = self.fc(target_hidden)
-        return self.hidden_norm(projected)
+            projected = self.fc(fc_input)
+        if not fp16:
+            return self.hidden_norm(projected)
+        out_dtype = projected.dtype
+        return self.hidden_norm.forward_native(projected.float() * 64.0).to(out_dtype)
 
     def _resolve_fc_tp_columns(self) -> Optional[Tuple[int, int]]:
         hidden_size = int(self.config.hidden_size)
