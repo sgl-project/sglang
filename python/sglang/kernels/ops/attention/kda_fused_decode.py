@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import json
 import os
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, AbstractSet, Optional
 
 import torch
 
@@ -99,21 +99,42 @@ def covered(
     cache_indices: torch.Tensor,
     onorm_g: torch.Tensor,
 ) -> bool:
-    """The kernel is compiled for the K3 KDA decode regime: H heads of 128,
-    packed [T, 3*H*128] qkv rows, transposed [slots, 3, 3*H*128] conv pool, fp32 or
-    bf16 [slots, H, 128, 128] ssm pool (inner-contiguous, any 16B-aligned slot pitch — the
-    kernel reads the real slot stride), one token per request."""
-    # JIT-compiled CUDA kernel: reject anything the launch cannot run. The
-    # shape/dtype/stride checks below say nothing about the device.
-    if not mixed_qkv.is_cuda:
-        return False
     # The mbarrier waits and TMA state staging need SM90+; the build fails below.
-    if not current_arch().is_sm_at_least(9):
+    if not mixed_qkv.is_cuda or not current_arch().is_sm_at_least(9):
         return False
+    if ssm_states.dtype not in (torch.float32, torch.bfloat16):
+        return False
+    return layout_covered(
+        mixed_qkv,
+        a,
+        b,
+        conv_states,
+        ssm_states,
+        cache_indices,
+        onorm_g,
+        SUPPORTED_HEADS,
+    )
+
+
+def layout_covered(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    conv_states: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    onorm_g: torch.Tensor,
+    supported_heads: AbstractSet[int],
+) -> bool:
+    """Check the packed K3 decode layout shared by fused kernels.
+
+    Each kernel checks its device and state dtype before calling this helper.
+    The state pool has shape [slots, H, 128, 128] with a 16B-aligned slot pitch.
+    """
     if ssm_states.ndim < 4:
         return False
     H, V, K = ssm_states.shape[-3:]
-    if H not in SUPPORTED_HEADS:
+    if H not in supported_heads:
         return False
     seg = H * 128
     conv_dim = 3 * seg
@@ -135,7 +156,6 @@ def covered(
         and b.dtype == torch.bfloat16
         and onorm_g.dtype == torch.bfloat16
         and conv_states.dtype == torch.bfloat16
-        and ssm_states.dtype in (torch.float32, torch.bfloat16)
         and cache_indices.dtype == torch.int32
         and mixed_qkv.stride(-1) == 1
         and a.stride(-1) == 1
