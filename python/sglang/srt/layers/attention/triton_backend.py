@@ -1991,9 +1991,30 @@ class TritonAttnBackend(AttentionBackend):
             window_locs = self._window_write_locs()
             if window_locs is not None and sub_pool in window_locs:
                 cache_loc = window_locs[sub_pool]
-            k_buffer, v_buffer = self.kv_layers.read(layer.layer_id).kv()
-            k = k_buffer[cache_loc]
-            v = v_buffer[cache_loc]
+            raw_fp4 = self._get_fp4_block16_raw_kv(layer.layer_id)
+            if (
+                raw_fp4 is not None
+                and forward_batch.forward_mode.is_extend()
+                and cache_loc.numel() < raw_fp4[0].shape[0]
+            ):
+                from sglang.kernels.ops.attention.fp4_block16_attention import (
+                    gather_dequant_fp4_block16_kv,
+                )
+
+                k_fp4, v_fp4, k_scale, v_scale, is_ue8m0, out_dtype = raw_fp4
+                k, v = gather_dequant_fp4_block16_kv(
+                    k_fp4,
+                    k_scale,
+                    v_fp4,
+                    v_scale,
+                    cache_loc,
+                    is_ue8m0=is_ue8m0,
+                    out_dtype=out_dtype,
+                )
+            else:
+                k_buffer, v_buffer = self.kv_layers.read(layer.layer_id).kv()
+                k = k_buffer[cache_loc]
+                v = v_buffer[cache_loc]
         elif k is None or v is None:
             raise ValueError("Both k and v should be None or not None")
         else:
@@ -2300,17 +2321,22 @@ class TritonAttnBackend(AttentionBackend):
             )
             return (o, lse) if return_lse else o
 
+        k_buffer, v_buffer, extend_kv_indices, extend_page_size = (
+            self._read_extend_kv_for_indices(
+                layer.layer_id, kv_indices, forward_batch.forward_mode
+            )
+        )
         self._forward_extend_kernel(
             layer,
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
             k.contiguous() if self.dllm_attention is None else k,
             v.contiguous() if self.dllm_attention is None else v,
             o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
-            self.kv_layers.read(layer.layer_id).key(),
-            self.kv_layers.read(layer.layer_id).value(),
+            k_buffer,
+            v_buffer,
             self.forward_metadata.qo_indptr,
             kv_indptr,
-            kv_indices,
+            extend_kv_indices,
             custom_mask,
             causal,
             mask_indptr,
@@ -2323,7 +2349,7 @@ class TritonAttnBackend(AttentionBackend):
             sinks=sinks,
             window_kv_offsets=window_kv_offsets,
             xai_temperature_len=layer.xai_temperature_len,
-            page_size=self.page_size,
+            page_size=extend_page_size,
             score_mod=score_mod,
             aux_tensors=aux_tensors,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
@@ -2331,6 +2357,73 @@ class TritonAttnBackend(AttentionBackend):
             **({"lse_extend": lse} if lse is not None else {}),
         )
         return (o, lse) if return_lse else o
+
+    def _get_fp4_block16_raw_kv(self, layer_id: int):
+        """Return raw packed FP4 block-16 KV buffers when plain reads would
+        otherwise dequantize the entire KV pool."""
+        kv_layer = self.kv_layers.read(layer_id)
+        view = kv_layer.view
+        quant_method = getattr(view, "quant_method", None)
+        if not (
+            getattr(view, "is_quantized_kv_cache", False)
+            and quant_method is not None
+            and quant_method.needs_plain_kv_dequant_read()
+            and hasattr(view, "get_raw_kv_buffer")
+        ):
+            return None
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            FP4E4M3Block16KVCacheMethod,
+            FP4MXBlock16KVCacheMethod,
+        )
+
+        if isinstance(quant_method, FP4MXBlock16KVCacheMethod):
+            is_ue8m0 = True
+        elif isinstance(quant_method, FP4E4M3Block16KVCacheMethod):
+            is_ue8m0 = False
+        else:
+            return None
+        if getattr(view, "layer_transfer_counter", None) is not None:
+            view.layer_transfer_counter.wait_until(
+                kv_layer.view_layer_id - getattr(view, "start_layer", 0)
+            )
+        k_fp4, v_fp4, k_scale, v_scale = view.get_raw_kv_buffer(kv_layer.view_layer_id)
+        if k_fp4.ndim != 3 or v_fp4.ndim != 3 or not k_fp4.is_cuda:
+            return None
+        out_dtype = quant_method.plain_attention_kv_dtype() or torch.bfloat16
+        return k_fp4, v_fp4, k_scale, v_scale, is_ue8m0, out_dtype
+
+    def _read_extend_kv_for_indices(
+        self,
+        layer_id: int,
+        kv_indices: torch.Tensor,
+        forward_mode: ForwardMode,
+    ):
+        raw_fp4 = self._get_fp4_block16_raw_kv(layer_id)
+        if (
+            raw_fp4 is not None
+            and forward_mode.is_extend()
+            and kv_indices.numel() < raw_fp4[0].shape[0]
+        ):
+            from sglang.kernels.ops.attention.fp4_block16_attention import (
+                gather_dequant_fp4_block16_kv,
+            )
+
+            k_fp4, v_fp4, k_scale, v_scale, is_ue8m0, out_dtype = raw_fp4
+            compact_k, compact_v = gather_dequant_fp4_block16_kv(
+                k_fp4,
+                k_scale,
+                v_fp4,
+                v_scale,
+                kv_indices,
+                is_ue8m0=is_ue8m0,
+                out_dtype=out_dtype,
+            )
+            compact_indices = torch.arange(
+                kv_indices.numel(), dtype=kv_indices.dtype, device=kv_indices.device
+            )
+            return compact_k, compact_v, compact_indices, 1
+        kv_layer = self.kv_layers.read(layer_id)
+        return kv_layer.key(), kv_layer.value(), kv_indices, self.page_size
 
     def _forward_extend_kernel(self, layer, *args, **kwargs):
         if self.dllm_attention is not None:
@@ -2697,11 +2790,16 @@ class TritonAttnBackend(AttentionBackend):
             aux_tensors = _hip.unified_window_aux(aux_tensors, sliding_window_size)
 
         # Call unified kernel
+        k_buffer, v_buffer, unified_kv_indices, unified_page_size = (
+            self._read_extend_kv_for_indices(
+                layer.layer_id, unified_kv_indices, forward_batch.forward_mode
+            )
+        )
         self.extend_attention_fwd_unified(
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
             o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
-            self.kv_layers.read(layer.layer_id).key(),
-            self.kv_layers.read(layer.layer_id).value(),
+            k_buffer,
+            v_buffer,
             k_descale,
             v_descale,
             self.forward_metadata.qo_indptr,
@@ -2718,7 +2816,7 @@ class TritonAttnBackend(AttentionBackend):
             sinks=sinks,
             window_start_pos=window_start_pos,
             xai_temperature_len=layer.xai_temperature_len,
-            page_size=self.page_size,
+            page_size=unified_page_size,
             score_mod=score_mod,
             aux_tensors=aux_tensors,
             lse=lse,
@@ -2904,31 +3002,61 @@ class TritonAttnBackend(AttentionBackend):
                 device=q.device,
             )
             self.forward_metadata.attn_lse.fill_(-float("inf"))
-            self.decode_attention_fwd(
-                q_for_decode,
-                self.kv_layers.read(layer.layer_id).key(),
-                self.kv_layers.read(layer.layer_id).value(),
-                o_for_decode,
-                kv_indptr,
-                kv_indices,
-                attn_logits,
-                self.forward_metadata.attn_lse,
-                self.forward_metadata.num_kv_splits,
-                self.max_kv_splits,
-                layer.scaling,
-                k_descale,
-                v_descale,
-                logit_cap=logits_soft_cap,
-                sinks=sinks,
-                xai_temperature_len=layer.xai_temperature_len,
-                enable_lean=enable_lean,
-                lean_Mp=self.forward_metadata.lean_Mp,
-                lean_Lp=self.forward_metadata.lean_Lp,
-                lean_Op=self.forward_metadata.lean_Op,
-                lean_locks=self.forward_metadata.lean_locks,
-                uneven_batch=self.forward_metadata.uneven_batch,
-                stop_at_request_splits=self.enable_deterministic,
-            )
+            raw_fp4 = self._get_fp4_block16_raw_kv(layer.layer_id)
+            if raw_fp4 is not None and not self.use_mla:
+                from sglang.kernels.ops.attention.fp4_block16_attention import (
+                    decode_attention_fp4_block16_fwd,
+                )
+
+                k_fp4, v_fp4, k_scale_buf, v_scale_buf, is_ue8m0, _ = raw_fp4
+                decode_attention_fp4_block16_fwd(
+                    q_for_decode,
+                    k_fp4,
+                    k_scale_buf,
+                    v_fp4,
+                    v_scale_buf,
+                    o_for_decode,
+                    kv_indptr,
+                    kv_indices,
+                    attn_logits,
+                    self.forward_metadata.attn_lse,
+                    self.forward_metadata.num_kv_splits,
+                    self.max_kv_splits,
+                    layer.scaling,
+                    k_descale,
+                    v_descale,
+                    is_ue8m0=is_ue8m0,
+                    logit_cap=logits_soft_cap,
+                    sinks=sinks,
+                    xai_temperature_len=layer.xai_temperature_len,
+                    stop_at_request_splits=self.enable_deterministic,
+                )
+            else:
+                self.decode_attention_fwd(
+                    q_for_decode,
+                    self.kv_layers.read(layer.layer_id).key(),
+                    self.kv_layers.read(layer.layer_id).value(),
+                    o_for_decode,
+                    kv_indptr,
+                    kv_indices,
+                    attn_logits,
+                    self.forward_metadata.attn_lse,
+                    self.forward_metadata.num_kv_splits,
+                    self.max_kv_splits,
+                    layer.scaling,
+                    k_descale,
+                    v_descale,
+                    logit_cap=logits_soft_cap,
+                    sinks=sinks,
+                    xai_temperature_len=layer.xai_temperature_len,
+                    enable_lean=enable_lean,
+                    lean_Mp=self.forward_metadata.lean_Mp,
+                    lean_Lp=self.forward_metadata.lean_Lp,
+                    lean_Op=self.forward_metadata.lean_Op,
+                    lean_locks=self.forward_metadata.lean_locks,
+                    uneven_batch=self.forward_metadata.uneven_batch,
+                    stop_at_request_splits=self.enable_deterministic,
+                )
             local_lse = torch.logsumexp(
                 self.forward_metadata.attn_lse[
                     : q_for_decode.shape[0], : q_for_decode.shape[1], :
@@ -2957,6 +3085,42 @@ class TritonAttnBackend(AttentionBackend):
                 max_kv_splits = _hip.decode_split_bound(self, q.shape[0])
             attn_logits = attn_logits[:, :, :max_kv_splits]
             attn_lse = attn_lse[:, :, :max_kv_splits]
+        raw_fp4 = self._get_fp4_block16_raw_kv(layer.layer_id)
+        if raw_fp4 is not None and not self.use_mla:
+            from sglang.kernels.ops.attention.fp4_block16_attention import (
+                decode_attention_fp4_block16_fwd,
+            )
+
+            k_fp4, v_fp4, k_scale_buf, v_scale_buf, is_ue8m0, _ = raw_fp4
+            decode_attention_fp4_block16_fwd(
+                q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
+                k_fp4,
+                k_scale_buf,
+                v_fp4,
+                v_scale_buf,
+                o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
+                kv_indptr,
+                kv_indices,
+                attn_logits,
+                attn_lse,
+                num_kv_splits,
+                max_kv_splits,
+                layer.scaling,
+                k_descale,
+                v_descale,
+                is_ue8m0=is_ue8m0,
+                logit_cap=logits_soft_cap,
+                sinks=sinks,
+                xai_temperature_len=layer.xai_temperature_len,
+                use_pdl=self.use_pdl,
+                score_mod=score_mod,
+                aux_tensors=aux_tensors,
+                stop_at_request_splits=self.enable_deterministic,
+                lse_out=lse,
+                gate_sink=gate_sink,
+            )
+            return (o, lse) if return_lse else o
+
         self.decode_attention_fwd(
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
             self.kv_layers.read(layer.layer_id).key(),

@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 # (module, public_fn) migrated from layers/attention/triton_ops + model_executor.
 _TRITON_KERNELS = [
     ("decode_attention", "decode_attention_fwd"),
+    ("fp4_block16_attention", "decode_attention_fp4_block16_fwd"),
+    ("fp4_block16_attention", "gather_dequant_fp4_block16_kv"),
     ("extend_attention", "extend_attention_fwd"),
     ("extend_attention", "build_unified_kv_indices"),
     ("prefill_attention", "context_attention_fwd"),
