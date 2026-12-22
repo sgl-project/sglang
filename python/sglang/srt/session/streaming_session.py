@@ -272,6 +272,10 @@ class StreamingSession:
             if req.kv.holds_mamba
             and req.eviction_request is None
             and get_spec().speculative_algorithm is None
+            and (
+                req.decode_batch_idx == 0
+                or self.cache.token_to_kv_pool_allocator.state.can_resume_after_decode
+            )
             else None
         )
         self._trim_overshoot(req, finished_len, kv_end=kv_end)

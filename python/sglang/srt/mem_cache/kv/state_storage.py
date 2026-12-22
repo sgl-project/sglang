@@ -108,6 +108,18 @@ class StateStorage:
 
     # -- slot lifecycle --
 
+    @property
+    def can_resume_after_decode(self) -> bool:
+        """Whether the working slot alone contains every decode update.
+
+        ReplaySSM can leave temporal updates in a device ring while convolution
+        is already current. An extend reads neither ring. Reading a cursor
+        back here would also race an overlapping launch.
+        """
+        # Speculative replay folds at every commit, only ordinary decode
+        # may carry an outstanding update into the next extend.
+        return self.pool is not None and self.pool.replayssm_write_pos is None
+
     def resume_points(
         self, table, kv, working_depth: int | None
     ) -> Iterator[ResumePoint]:

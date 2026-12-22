@@ -501,6 +501,28 @@ def test_only_exact_recurrent_sources_are_usable():
     assert select(slot, turn, 15) is None
 
 
+@pytest.mark.parametrize("decode_steps", [0, 1])
+def test_replay_ring_needs_a_complete_working_state(decode_steps):
+    cache, _, turn = _recurrent_slot()
+    cache.session.slots.clear()
+    previous = _FakeReq("session-a", 0, 5, 5)
+    previous.decode_batch_idx = decode_steps
+    previous.kv.mamba_pool_idx = torch.tensor(1)
+    state = cache.token_to_kv_pool_allocator.state
+    state.pool = SimpleNamespace(
+        replayssm_write_pos=object(), replayssm_spec_write_pos=None
+    )
+    assert not state.can_resume_after_decode
+    reset_context()
+    publish(ServerArgs(model_path="dummy"), role="scheduler")
+    try:
+        parked = _finished_turn(cache, previous)
+        point = cache.session.resume_point(parked, turn, 5)
+        assert point == (None if decode_steps else ResumePoint(5))
+    finally:
+        reset_context()
+
+
 def test_page_rewind_never_relabels_consumed_state(monkeypatch):
     cache, slot, turn = _recurrent_slot()
     monkeypatch.setattr("sglang.srt.session.streaming_session.is_npu", lambda: True)
