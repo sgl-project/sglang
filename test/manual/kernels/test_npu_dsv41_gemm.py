@@ -202,10 +202,14 @@ def check_model_entrypoints():
     draft._use_npu_fp8_main_proj = True
     draft.setup_npu_main_proj()
     expected = stage.main_norm(apply_fp8_projection(stage.main_proj, x)[0])
-    torch.testing.assert_close(draft._project_main_hidden(x, False), expected)
-    graph, result = capture(lambda: draft._project_main_hidden(x, False))
+    torch.testing.assert_close(
+        stage.main_norm(draft._project_main_hidden(x, False)), expected
+    )
+    graph, result = capture(
+        lambda: stage.main_norm(draft._project_main_hidden(x, False))
+    )
     x.mul_(0.5)
-    expected = draft._project_main_hidden(x, False).clone()
+    expected = stage.main_norm(draft._project_main_hidden(x, False)).clone()
     graph.replay()
     torch.npu.synchronize()
     torch.testing.assert_close(result, expected)
@@ -214,7 +218,9 @@ def check_model_entrypoints():
     assert stage.main_proj._npu_deepgemm_weight is None
     draft._use_npu_fp8_main_proj = True
     draft.setup_npu_main_proj()
-    torch.testing.assert_close(draft._project_main_hidden(x, False), expected)
+    torch.testing.assert_close(
+        stage.main_norm(draft._project_main_hidden(x, False)), expected
+    )
     print(json.dumps({"model_entrypoints": "passed"}), flush=True)
 
 
