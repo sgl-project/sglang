@@ -54,7 +54,7 @@ See [Performance Optimization](/docs/sglang-diffusion/performance-optimization) 
 - `--ulysses-degree`: The degree of DeepSpeed-Ulysses-style SP in USP
 - `--ring-degree`: The degree of ring attention-style SP in USP
 
-**AMD ROCm Notes**: Requires SGLang >= v0.5.8.
+**AMD ROCm Notes**: Requires SGLang >= v0.5.8. On ROCm, Z-Image-Turbo uses the fused QKNorm+RoPE kernel by default (set `SGLANG_ENABLE_FUSED_QKNORM_ROPE=0` to disable) and chunks large VAE attention (head_dim > 256) with math SDPA to avoid materializing the full score matrix.
 
 ## 4. API Usage
 
