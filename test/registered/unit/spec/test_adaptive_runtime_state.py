@@ -1,6 +1,7 @@
 import unittest
 
 from sglang.srt.speculative.adaptive_runtime_state import (
+    DP_CONSENSUS_ABSTAIN_SENTINEL,
     AdaptiveController,
     SpecRuntimeState,
 )
@@ -49,6 +50,7 @@ class _FakePolicy:
         self.candidate_steps = [1, 3]
         self.cuda_graph_bs = None
         self.feedback_step = None
+        self.observed_calls = []
 
     def set_cuda_graph_bs(self, cuda_graph_bs: list[int] | None) -> None:
         self.cuda_graph_bs = cuda_graph_bs
@@ -57,8 +59,14 @@ class _FakePolicy:
         return 1 if batch_size >= 8 else 3
 
     def on_verify_complete(
-        self, num_correct_drafts_per_req: list[int], batch_size: int
+        self,
+        num_correct_drafts_per_req: list[int],
+        batch_size: int,
+        executed_steps: int | None = None,
     ) -> int | None:
+        self.observed_calls.append(
+            (num_correct_drafts_per_req, batch_size, executed_steps)
+        )
         return self.feedback_step
 
     def cuda_graph_bs_for_step(self, step: int) -> list[int] | None:
@@ -87,6 +95,83 @@ class TestAdaptiveController(unittest.TestCase):
             ValueError, "Missing adaptive runtime state for steps=1"
         ):
             controller.activate_step_by_batch(batch_size=8)
+
+    def test_activate_step_is_idempotent(self):
+        worker = _FakeWorker(initial_steps=3)
+        controller = AdaptiveController(worker, _FakePolicy())
+        controller.init_states()
+
+        controller.activate_step(1)
+        controller.activate_step(1)
+        self.assertEqual(worker.applied_steps, [3, 1])
+
+    def test_on_verify_complete_defer_activate_and_executed_steps(self):
+        worker = _FakeWorker(initial_steps=3)
+        policy = _FakePolicy()
+        policy.feedback_step = 1
+        controller = AdaptiveController(worker, policy)
+        controller.init_states()
+
+        # Under attention DP, verify updates EMA without activating asynchronously.
+        controller.on_verify_complete(
+            [0, 0], batch_size=8, defer_activate=True, executed_steps=0
+        )
+        self.assertEqual(worker.applied_steps, [3])
+        self.assertEqual(worker.speculative_num_steps, 3)
+        self.assertEqual(policy.observed_calls[-1], ([0, 0], 8, 0))
+
+        # Normal (non-DP) path still activates immediately.
+        controller.on_verify_complete(
+            [0, 0], batch_size=8, defer_activate=False, executed_steps=3
+        )
+        self.assertEqual(worker.applied_steps, [3, 1])
+        self.assertEqual(worker.speculative_num_steps, 1)
+        self.assertEqual(policy.observed_calls[-1], ([0, 0], 8, 3))
+
+    def test_sync_dp_step_min_consensus_and_sentinel(self):
+        worker = _FakeWorker(initial_steps=3)
+        controller = AdaptiveController(worker, _FakePolicy())
+        controller.init_states()
+
+        # Case 1: Active local rank (bs=2 -> step 3) vs peer voting step 1 -> MIN=1.
+        seen_votes = []
+
+        def _reduce_min_with_peer_1(local_vote: int) -> int:
+            seen_votes.append(local_vote)
+            return min(local_vote, 1)
+
+        step = controller.sync_dp_step(
+            batch_size=2,
+            is_active_decode=True,
+            all_reduce_min=_reduce_min_with_peer_1,
+        )
+        self.assertEqual(seen_votes[-1], 3)
+        self.assertEqual(step, 1)
+        self.assertEqual(worker.speculative_num_steps, 1)
+
+        # Case 2: Local rank idle/prefill abstains with sentinel; peer votes 3 -> MIN=3.
+        def _reduce_idle_peer_3(local_vote: int) -> int:
+            seen_votes.append(local_vote)
+            return min(local_vote, 3)
+
+        step = controller.sync_dp_step(
+            batch_size=1,
+            is_active_decode=False,
+            all_reduce_min=_reduce_idle_peer_3,
+        )
+        self.assertEqual(seen_votes[-1], DP_CONSENSUS_ABSTAIN_SENTINEL)
+        self.assertEqual(step, 3)
+        self.assertEqual(worker.speculative_num_steps, 3)
+
+        # Case 3: All ranks prefill/idle -> sentinel preserved -> no tier switch.
+        prev_calls = list(worker.applied_steps)
+        step = controller.sync_dp_step(
+            batch_size=4,
+            is_active_decode=False,
+            all_reduce_min=lambda v: v,
+        )
+        self.assertIsNone(step)
+        self.assertEqual(worker.applied_steps, prev_calls)
 
 
 if __name__ == "__main__":

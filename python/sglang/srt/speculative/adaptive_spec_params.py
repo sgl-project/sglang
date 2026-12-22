@@ -74,10 +74,13 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
             f"speculative_eagle_topk={cfg.speculative_eagle_topk} "
             "(only topk=1 is supported)"
         )
-    if attn_dp_enabled_of(resolved_view(server_args)):
+    if (
+        attn_dp_enabled_of(resolved_view(server_args))
+        and resolved_view(server_args).elastic_ep_backend is not None
+    ):
         return (
-            "attention DP is not supported "
-            "(adaptive tier decisions are not synchronized across DP ranks)"
+            "attention DP with elastic EP is not supported "
+            "(adaptive DP consensus uses tp_group.cpu_group)"
         )
     if resolved_view(server_args).enable_multi_layer_eagle:
         return (
@@ -176,13 +179,24 @@ class AdaptiveStepSlot:
         self.ema_accept_len = float(self.current_steps - 1)
         self._batch_count = 0
 
-    def update(self, num_correct_drafts_per_req: list[int]) -> bool:
+    def update(
+        self,
+        num_correct_drafts_per_req: list[int],
+        executed_steps: int | None = None,
+    ) -> bool:
         """Update EMA with observed accept lengths. Returns True if params changed.
 
         Args:
             num_correct_drafts_per_req: Per-request accepted draft token counts from last verify.
+            executed_steps: Actual speculative steps executed for this batch. When
+                cross-rank DP consensus runs at a lower step than ``self.current_steps``,
+                observations are right-censored (or zero-step) and must be ignored so
+                they do not poison this slot's EMA.
         """
         if not num_correct_drafts_per_req:
+            return False
+
+        if executed_steps is not None and executed_steps < self.current_steps:
             return False
 
         if self.current_steps > 0:
@@ -274,11 +288,13 @@ class AdaptiveSpeculativeParams:
         self,
         initial_steps: int,
         cfg_path: str | None = None,
+        attn_dp_enabled: bool = False,
     ):
         cfg, bs_entries = _load_adaptive_config(cfg_path)
         self._bs_list: list[int] = sorted(bs_entries)
         self._slots: dict[int, AdaptiveStepSlot] = {}
         self._cuda_graph_bs: list[int] | None = None
+        self._attn_dp_enabled: bool = attn_dp_enabled
 
         for bs, entry in sorted(bs_entries.items()):
             self._slots[bs] = AdaptiveStepSlot(
@@ -306,14 +322,17 @@ class AdaptiveSpeculativeParams:
         return self._route(batch_size).current_steps
 
     def on_verify_complete(
-        self, num_correct_drafts_per_req: list[int], batch_size: int
+        self,
+        num_correct_drafts_per_req: list[int],
+        batch_size: int,
+        executed_steps: int | None = None,
     ) -> int | None:
         """Feed verify results to the matching BS slot's EMA.
 
         Returns the new step if a switch is warranted, else ``None``.
         """
         params = self._route(batch_size)
-        if params.update(num_correct_drafts_per_req):
+        if params.update(num_correct_drafts_per_req, executed_steps=executed_steps):
             return params.current_steps
         return None
 
@@ -325,6 +344,20 @@ class AdaptiveSpeculativeParams:
         """
         if self._cuda_graph_bs is None:
             return None
+        if self._attn_dp_enabled:
+            # Under attention DP, MIN consensus can pull any active rank down to
+            # any candidate step <= max(slot.candidate_steps) (even under
+            # non-monotonic custom configs), and idle ranks at the smallest
+            # graph BS can be pulled to any candidate step.
+            if step not in self.candidate_steps:
+                return []
+            min_bs = self._cuda_graph_bs[0]
+            return [
+                v
+                for v in self._cuda_graph_bs
+                if v == min_bs
+                or step <= max(self._slots[self._find_closest_bs(v)].candidate_steps)
+            ]
         return [
             v
             for v in self._cuda_graph_bs

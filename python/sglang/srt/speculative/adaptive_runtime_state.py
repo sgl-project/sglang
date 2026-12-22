@@ -1,5 +1,8 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
+
+DP_CONSENSUS_ABSTAIN_SENTINEL = 1 << 20
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -60,7 +63,10 @@ class AdaptiveSpecPolicy(Protocol):
     def get_steps_for_batch(self, batch_size: int) -> int: ...
 
     def on_verify_complete(
-        self, num_correct_drafts_per_req: list[int], batch_size: int
+        self,
+        num_correct_drafts_per_req: list[int],
+        batch_size: int,
+        executed_steps: int | None = None,
     ) -> int | None: ...
 
     def cuda_graph_bs_for_step(self, step: int) -> list[int] | None: ...
@@ -131,19 +137,59 @@ class AdaptiveController:
         # Start on the initial step.
         self._activate(self.worker.speculative_num_steps)
 
+    def activate_step(self, speculative_num_steps: int) -> None:
+        """Activate a specific step tier if it differs from the worker's active tier."""
+        if speculative_num_steps != self.worker.speculative_num_steps:
+            self._activate(speculative_num_steps)
+
+    def sync_dp_step(
+        self,
+        batch_size: int,
+        is_active_decode: bool,
+        all_reduce_min: Callable[[int], int],
+    ) -> int | None:
+        """Synchronize adaptive speculative depth across attention-DP ranks.
+
+        Active decode ranks vote their local slot's step; idle and prefill ranks
+        abstain with ``DP_CONSENSUS_ABSTAIN_SENTINEL``. The minimum active vote
+        is activated atomically on every rank. Returns the consensus step, or
+        ``None`` when all ranks abstained.
+        """
+        local_vote = (
+            self.params.get_steps_for_batch(batch_size)
+            if is_active_decode
+            else DP_CONSENSUS_ABSTAIN_SENTINEL
+        )
+        consensus_step = all_reduce_min(local_vote)
+        if consensus_step < DP_CONSENSUS_ABSTAIN_SENTINEL:
+            self.activate_step(consensus_step)
+            return consensus_step
+        return None
+
     def activate_step_by_batch(self, batch_size: int) -> None:
         target = self.params.get_steps_for_batch(batch_size)
         if target != self.worker.speculative_num_steps:
             self._activate(target)
 
     def on_verify_complete(
-        self, num_correct_drafts_per_req: list[int], batch_size: int
+        self,
+        num_correct_drafts_per_req: list[int],
+        batch_size: int,
+        defer_activate: bool = False,
+        executed_steps: int | None = None,
     ) -> None:
-        """Feed verify results; switch runtime state if the policy requests it."""
+        """Feed verify results; switch runtime state if the policy requests it.
+
+        When *defer_activate* is ``True`` (used under attention DP), only the
+        local slot EMA is updated; tier activation is deferred to the next
+        synchronized cross-rank consensus step.
+        """
         new_step = self.params.on_verify_complete(
-            num_correct_drafts_per_req, batch_size
+            num_correct_drafts_per_req,
+            batch_size,
+            executed_steps=executed_steps,
         )
-        if new_step is not None:
+        if new_step is not None and not defer_activate:
             self._activate(new_step)
 
     def _activate(self, speculative_num_steps: int) -> None:
