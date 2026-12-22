@@ -415,6 +415,20 @@ class Sampler(nn.Module):
                         logprobs = logprobs_via_logsoftmax_kernel
                     del probs
 
+        if (
+            sampling_info.grammars
+            and tp_sync_world_size > 1
+            and batch_next_token_ids.dtype != torch.int64
+        ):
+            # Normalize backend output dtype (e.g. FlashInfer int32 vs PyTorch int64)
+            # so leader and follower buffers match across dist.broadcast.
+            batch_next_token_ids = batch_next_token_ids.to(torch.int64)
+
+        # Sync before scoring so every rank scores the token it returns.
+        _trace_e2e_sampler("token_sync_enter")
+        self._sync_token_ids_across_tp(batch_next_token_ids, sampling_info)
+        _trace_e2e_sampler("token_sync_returned")
+
         if return_logprob:
             if target_logprobs is not None:
                 logprobs = target_logprobs
@@ -427,19 +441,6 @@ class Sampler(nn.Module):
                 batch_next_token_ids,
             )
             logprob_result.write_output_to(logits_output)
-
-        if (
-            sampling_info.grammars
-            and tp_sync_world_size > 1
-            and batch_next_token_ids.dtype != torch.int64
-        ):
-            # Normalize backend output dtype (e.g. FlashInfer int32 vs PyTorch int64)
-            # so leader and follower buffers match across dist.broadcast.
-            batch_next_token_ids = batch_next_token_ids.to(torch.int64)
-
-        _trace_e2e_sampler("token_sync_enter")
-        self._sync_token_ids_across_tp(batch_next_token_ids, sampling_info)
-        _trace_e2e_sampler("token_sync_returned")
 
         if return_sampling_mask:
             assert sampling_mask_batch_indices is not None

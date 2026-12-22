@@ -153,6 +153,8 @@ def _make_processor(
 ) -> SchedulerBatchResultProcessor:
     tree_cache = SimpleNamespace(
         supports_mamba=lambda: False,
+        supports_swa=lambda: False,
+        supports_prefix_sharing=lambda: True,
         request_mamba_only=False,
         checkpoint=lambda *a, **k: None,
         lease_checkpoint_state_slots=lambda _reqs: nullcontext(),

@@ -282,6 +282,39 @@ def _two_rank_worker(rank: int, rendezvous: str) -> None:
         assert gathered_plain[0] == gathered_plain[1], (
             f"Plain non-greedy draw diverged across TP ranks: {gathered_plain}"
         )
+
+        # 6. With return_logprob=True, every rank scores the synced token it returns,
+        # not its own pre-sync draw: the leader picks 0, the follower would pick 1.
+        lp_vocab = 16
+        lp_logits = torch.zeros((2, lp_vocab), dtype=torch.float32)
+        lp_logits[:, 0 if rank == 0 else 1] = 10.0
+        expected_lp = torch.log_softmax(lp_logits, dim=-1)[:, 0]
+        follower_grammars = (
+            ("grammar", BaseGrammarObject()),
+            ("proxy", FollowerGrammarProxy()),
+        )
+        for case, follower_grammar in follower_grammars:
+            grammar = BaseGrammarObject() if rank == 0 else follower_grammar
+            greedy_info = SimpleNamespace(
+                grammars=[grammar, grammar],
+                sampling_mask_batch_indices=None,
+                sampling_support_logprobs_capture_indices=None,
+                facts=SimpleNamespace(all_greedy=True),
+            )
+            scored = LogitsProcessorOutput(next_token_logits=lp_logits.clone())
+            scored_ids = sampler.forward(
+                scored,
+                greedy_info,
+                return_logprob=True,
+                top_logprobs_nums=[0, 0],
+                token_ids_logprobs=[None, None],
+                positions=torch.zeros((2,), dtype=torch.int32),
+            )
+            assert scored_ids.tolist() == [0, 0], f"{case} rank {rank}: {scored_ids}"
+            assert torch.allclose(scored.next_token_logprobs, expected_lp), (
+                f"{case} rank {rank} scored {scored.next_token_logprobs}, "
+                f"expected token 0 logprob {expected_lp}"
+            )
         dist.barrier()
     finally:
         reset_context()
