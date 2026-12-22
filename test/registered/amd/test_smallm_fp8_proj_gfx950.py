@@ -161,6 +161,28 @@ class TestSmallMFp8ProjGfx950(CustomTestCase):
                     use_per_token_if_dynamic=True,
                 )
 
+    def test_empty_batch_preserves_operand_validation(self):
+        fp8 = self.fp8_utils
+        weight = torch.empty(64, 32, device="cuda", dtype=torch.float8_e4m3fn).t()
+        weight_scale = torch.ones((), device=weight.device)
+        x = torch.empty(0, 32, device=weight.device, dtype=weight.dtype)
+        scalar = torch.ones((), device=x.device)
+        wrong_k = torch.empty(0, 48, device=x.device, dtype=x.dtype)
+        bad_bias = torch.empty(63, device=x.device, dtype=torch.bfloat16)
+        bad_static_scale = torch.ones(2, device=x.device)
+
+        for invalid_input, kwargs in (
+            (wrong_k, {"input_scale": scalar}),
+            (x, {"input_scale": scalar, "bias": bad_bias}),
+        ):
+            with self.subTest(shape=invalid_input.shape, bias="bias" in kwargs):
+                with self.assertRaises((RuntimeError, ValueError)):
+                    fp8.apply_fp8_linear(invalid_input, weight, weight_scale, **kwargs)
+        with self.assertRaises(AssertionError):
+            fp8.apply_fp8_linear(
+                x.to(torch.bfloat16), weight, weight_scale, input_scale=bad_static_scale
+            )
+
     def test_empty_fp8_linear_without_aiter(self):
         fp8 = self.fp8_utils
         weight = torch.empty(8, 16, device="cuda", dtype=torch.float8_e4m3fn).t()
@@ -176,6 +198,7 @@ class TestSmallMFp8ProjGfx950(CustomTestCase):
         ):
             for activation, scale in (
                 (x.to(torch.bfloat16), None),
+                (x, torch.ones((), device=x.device)),
                 (x, torch.empty(0, 1, device=x.device)),
             ):
                 out = fp8.apply_fp8_linear(
