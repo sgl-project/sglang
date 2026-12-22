@@ -5018,6 +5018,24 @@ class TestQwen25Detector(unittest.TestCase):
         self.assertEqual(len(result.calls), 1)
         self.assertIn("let me check", result.normal_text)
 
+    def test_compact_close_before_another_call(self):
+        """A missing newline before the closing tag used to swallow both calls."""
+        text = (
+            '<tool_call>\n{"name":"get_current_weather","arguments":'
+            '{"city":"literal </tool_call>","state":"NY","unit":"celsius"}}</tool_call>\n'
+            '<tool_call>\n{"name":"get_current_weather","arguments":'
+            '{"city":"LA","state":"CA","unit":"celsius"}}\n</tool_call>'
+        )
+        for model in ("qwen", "trinity"):
+            with self.subTest(model=model):
+                parser = FunctionCallParser(self.tools, model)
+                content, calls = parser.parse_non_stream(text)
+                self.assertEqual(content, "")
+                self.assertEqual(
+                    [json.loads(call.parameters)["city"] for call in calls],
+                    ["literal </tool_call>", "LA"],
+                )
+
     # -- Streaming tests --
 
     def test_streaming_multiple_tool_calls(self):
@@ -5070,6 +5088,44 @@ class TestQwen25Detector(unittest.TestCase):
         self.assertEqual(len(result), 2, f"Expected 2 tool calls, got {len(result)}")
         cities = [json.loads(result[i]["parameters"])["city"] for i in sorted(result)]
         self.assertEqual(cities, ["NYC", "LA"])
+
+    def test_streaming_keeps_literal_closing_tags(self):
+        """Streaming used to remove closing tags from ordinary assistant text."""
+        text = "Write </tool_call> or\n</tool_call> here."
+        for model in ("qwen", "trinity"):
+            for chunks in ([text], list(text)):
+                with self.subTest(model=model, chunks=len(chunks)):
+                    parser = FunctionCallParser(self.tools, model)
+                    output = [parser.parse_stream_chunk(chunk) for chunk in chunks]
+                    output.append(parser.parse_stream_end())
+                    self.assertEqual("".join(part for part, _ in output), text)
+                    self.assertFalse(any(calls for _, calls in output))
+
+    def test_streaming_split_compact_close(self):
+        """Only the closing tag attached to a call is markup, even when split."""
+        start = (
+            '<tool_call>\n{"name":"get_current_weather","arguments":'
+            '{"city":"NYC","state":"NY","unit":"celsius"}}</tool_'
+        )
+        for model in ("qwen", "trinity"):
+            for suffix, expected in (
+                ("\n", ""),
+                ("Write </tool_call>", "Write </tool_call>"),
+            ):
+                with self.subTest(model=model, suffix=suffix):
+                    parser = FunctionCallParser(self.tools, model)
+                    output = [
+                        parser.parse_stream_chunk(start),
+                        parser.parse_stream_chunk("call>" + suffix),
+                        parser.parse_stream_end(),
+                    ]
+                    self.assertEqual("".join(part for part, _ in output), expected)
+                    calls = [call for _, deltas in output for call in deltas]
+                    self.assertEqual(
+                        [c.name for c in calls if c.name], ["get_current_weather"]
+                    )
+                    args = json.loads("".join(c.parameters for c in calls))
+                    self.assertEqual(args["city"], "NYC")
 
     def test_finish_releases_held_back_end_token_prefix(self):
         """Text held back as a possible end-token prefix is released at stream end."""
