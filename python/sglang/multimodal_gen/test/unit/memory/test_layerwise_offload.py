@@ -1,6 +1,7 @@
 import gc
 import os
 import pathlib
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -20,33 +21,16 @@ from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     _ModelOptFp8OffloadAdapter,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers import (
-    component_residency_strategies as component_residency_strategies_mod,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers import (
-    host_memory_budget,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers import (
     layerwise_offload as layerwise_offload_mod,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
-    component_runtime_weight_bytes,
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget import (
+    host as host_memory_budget,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentResidencyManager,
     ComponentUse,
     ResidencyState,
     build_component_residency_strategy,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
-    COMPONENT_OFFLOAD,
-    LAYERWISE_OFFLOAD,
-    RESIDENT,
-    ComponentResidencyError,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
-    ComponentOffloadStrategy,
-    LayerwiseOffloadStrategy,
-    ResidentStrategy,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
@@ -64,6 +48,23 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
     RESIDENCY_LIFETIME_STAGE,
     RESIDENCY_POLICY_LEADING,
     RESIDENCY_POLICY_STRIDED,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
+    strategies as component_residency_strategies_mod,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    COMPONENT_OFFLOAD,
+    LAYERWISE_OFFLOAD,
+    RESIDENT,
+    ComponentResidencyError,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
+    ComponentOffloadStrategy,
+    LayerwiseOffloadStrategy,
+    ResidentStrategy,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets import (
+    component_runtime_weight_bytes,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
@@ -3897,6 +3898,47 @@ def test_permanent_residents_are_placed_at_load_without_a_host_store(monkeypatch
     for i in (4, 5):
         assert i in manager._weight_metadata
         assert tuple(model.blocks[i].weight.shape) == (1,)
+
+
+def test_permanent_residents_are_not_marked_layerwise_offloaded(monkeypatch):
+    """Only host-backed layers opt out of weight caches and stay in manager targets.
+
+    Permanent resident layers are never swapped or released, so they should keep
+    weight caches (such as FP8 dequant promotion) and let replaced parameters be
+    freed. Stage-lifetime resident layers still swap between requests and must
+    remain marked.
+    """
+    _patch_fake_device(monkeypatch)
+    perm_model = _MultiBlockModel(4)
+    perm_manager = _permanent_manager(perm_model, num_layers=4, resident_layers=2)
+    for i in (0, 1):
+        assert not getattr(
+            perm_model.blocks[i].weight, "_sglang_layerwise_offloaded", False
+        )
+        assert f"blocks.{i}.weight" not in perm_manager._named_parameters
+    for i in (2, 3):
+        assert getattr(
+            perm_model.blocks[i].weight, "_sglang_layerwise_offloaded", False
+        )
+        assert f"blocks.{i}.weight" in perm_manager._named_parameters
+
+    # Replacing a permanent resident parameter (as FP8 promotion does) must not
+    # be kept alive by the offload manager.
+    old_ref = weakref.ref(perm_model.blocks[0].weight)
+    perm_model.blocks[0].weight = torch.nn.Parameter(
+        perm_model.blocks[0].weight.detach().clone(), requires_grad=False
+    )
+    gc.collect()
+    assert old_ref() is None
+
+    # Stage-lifetime resident layers have host stores and still swap on release.
+    stage_model = _MultiBlockModel(4)
+    stage_manager = _resident_manager(stage_model, num_layers=4, resident_layers=2)
+    for i in range(4):
+        assert getattr(
+            stage_model.blocks[i].weight, "_sglang_layerwise_offloaded", False
+        )
+        assert f"blocks.{i}.weight" in stage_manager._named_parameters
 
 
 def test_permanent_residents_survive_every_release_path(monkeypatch):

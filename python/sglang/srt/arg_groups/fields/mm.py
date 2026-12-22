@@ -115,9 +115,11 @@ class Mm(msgspec.Struct):
         "value overlaps decoding with processing at the cost of up to one more "
         "decoded set in memory per slot. 0 selects the default: the processor "
         "worker count, plus one when the processor's GPU temporaries are freed "
-        "between calls (2 with the CPU feature transport, 1 with CUDA IPC). "
-        "Applies to video requests of the Qwen-VL processors, Intern-S1-Pro "
-        "included; not used with --enable-token-space-processor.",
+        "between calls. Applies to video requests of the Qwen-VL processors, "
+        "Intern-S1-Pro included (2 with the CPU feature transport, 1 with CUDA "
+        "IPC; not used with --enable-token-space-processor), and of the "
+        "MiniMax-M3 processor (which preprocesses video on the CPU and so "
+        "defaults to one slot per processor worker).",
     ] = 0
     allowed_media_domains: A[
         List[str],

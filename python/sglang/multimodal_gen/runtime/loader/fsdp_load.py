@@ -61,7 +61,7 @@ from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     safetensors_weights_iterator,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     host_copies_are_redundant,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform

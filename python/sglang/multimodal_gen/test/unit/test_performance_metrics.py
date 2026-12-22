@@ -14,15 +14,15 @@ from sglang.multimodal_gen.runtime.disaggregation.orchestrator import (
     _deserialize_request_metrics,
 )
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
-from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
-    estimate_allocator_headroom_bytes,
-    estimate_default_workload_timing,
-)
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     WarmupPhasePeak,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload import (
+    estimate_allocator_headroom_bytes,
+    estimate_default_workload_timing,
 )
 from sglang.multimodal_gen.runtime.observability.perf_logger import (
     MemorySnapshot,

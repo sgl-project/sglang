@@ -13,7 +13,7 @@ from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.loader.utils import MappedRegions
-from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     HostPinBudget,
     host_copies_would_not_fit,
     module_weight_bytes,

@@ -183,6 +183,13 @@ for _mod, _fn in (
 del _mod, _fn
 
 
+register_op(
+    "attention.native_bf16_rope",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="rotary_triton",
+)
+
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
 for _mod, _fn, _backend, _caps in [
     ("attn_res", "attn_res_fused_tma", KernelBackend.JIT, spec.CUDA_ONLY),
@@ -337,7 +344,13 @@ register_op(
     "attention.tlx_qk_norm_rope_kv_cache",
     KernelBackend.TLX,
     spec.HIP_ONLY,
-    target="sglang.kernels.ops.attention.tlx_qk_norm_rope_kv_cache:qk_norm_rope_kv_cache",
+    target="sglang.kernels.ops.attention.tlx:qk_norm_rope_kv_cache",
+)
+register_op(
+    "attention.tlx_paged_attention_decode",
+    KernelBackend.TLX,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.tlx:paged_attention_decode",
 )
 for _mod, _fn in [
     ("mla_qk_prep", "concat_and_cast_q_fp8_pad"),

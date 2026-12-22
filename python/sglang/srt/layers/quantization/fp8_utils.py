@@ -85,6 +85,11 @@ _is_gfx1250_supported = is_gfx1250_supported()
 _is_musa = is_musa()
 _is_npu = is_npu()
 _is_sail = is_sail()
+_sail_channelwise_fp8_linear = None
+if _is_sail:
+    from sglang.srt.hardware_backend.sail.quantization.fp8 import (
+        try_channelwise_fp8_linear as _sail_channelwise_fp8_linear,
+    )
 
 # gfx1250 (RDNA4) cannot compile the AITER CK quant/GEMM kernels, and even when
 # CK builds it lacks the MFMA/WMMA instructions those kernels rely on. Force the
@@ -3536,28 +3541,24 @@ def apply_fp8_linear(
                     qinput, x_scale = per_token_group_quant_fp8(
                         input_2d, group_size=input_2d.shape[1]
                     )
-    # SAIL: use DeepGEMM for channelwise fp8 (no bias support)
     if (
-        _is_sail
+        _sail_channelwise_fp8_linear is not None
         and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
         and envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
-        and get_device_sm() >= 89
-        and weight_scale.numel() == weight.shape[1]
-        and bias is None
     ):
-        out = torch.empty(
-            output_shape,
-            dtype=torch.bfloat16,
-            device=qinput.device,
-        )
-        gemm_nt_f8f8bf16(
+        out = _sail_channelwise_fp8_linear(
             qinput,
             x_scale,
-            weight.t(),
+            weight,
             weight_scale,
-            out,
+            bias,
+            input_2d.shape[0],
+            output_shape,
+            output_dtype,
+            gemm=gemm_nt_f8f8bf16,
         )
-        return out.view(*output_shape).to(output_dtype)
+        if out is not None:
+            return out
 
     if channelwise_cutlass:
         # A tuned config exists only for shapes where tuned Triton beat the

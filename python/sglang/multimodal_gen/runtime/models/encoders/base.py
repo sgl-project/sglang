@@ -264,6 +264,16 @@ class TextEncoder(
     def supported_attention_backends(self) -> set[AttentionBackendEnum]:
         return self._supported_attention_backends
 
+    def validate_weight_update_source(self, *, weights_path: str | None) -> None:
+        """Reject a weight update this encoder cannot stay coherent under.
+
+        Called before any weight is written, so a rejection leaves the served
+        model untouched. ``weights_path`` is the new on-disk source, or None
+        for in-memory (tensor RPC) updates. Default no-op; encoders that hold
+        load-time quantization state or weight-derived state override this.
+        """
+        return None
+
 
 class ImageEncoder(
     EncoderTensorParallelMixin, nn.Module, ABC, LayerwiseOffloadableModuleMixin

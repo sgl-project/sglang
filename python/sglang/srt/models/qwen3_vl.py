@@ -67,6 +67,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -93,7 +94,12 @@ from sglang.srt.multimodal.vision_geometry_cache import (
 )
 from sglang.srt.multimodal.vision_warmup import qwen_vl_warmup_items
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
-from sglang.srt.runtime_context import get_exec, get_mm, get_parallel
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_mm,
+    get_parallel,
+    should_skip_vision_tower,
+)
 from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_npu, round_up
 
 _is_npu = is_npu()
@@ -1383,6 +1389,7 @@ def check_not_image_generation_head(name: str) -> None:
 
 class Qwen3VLForConditionalGeneration(nn.Module):
     supports_cuda_vmm_feature_transport = True
+    vision_weight_prefixes = ("visual.",)
     # Vision attention, position embedding and rotary are per temporal patch, so
     # a long video is encoded one temporal patch per frame group. Read from this
     # class only: a subclass declares it once validated.
@@ -1417,7 +1424,7 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
 
         self.language_model_only = getattr(config, "language_model_only", False)
-        if self.language_model_only:
+        if should_skip_vision_tower(config):
             self.visual = None
         else:
             vision_quant_config = None
@@ -1514,7 +1521,8 @@ class Qwen3VLForConditionalGeneration(nn.Module):
 
     def video_embedding_bytes_per_token(self) -> int:
         # The weights' element size; a quantized tower can only make this an underestimate.
-        return self.visual.out_hidden_size * self.visual.dtype.itemsize
+        visual = require_vision_tower(self.visual, type(self).__name__)
+        return visual.out_hidden_size * visual.dtype.itemsize
 
     # Opt-in for the prefill graph runner's DeepStack replay slot; 0 means no slot.
     def get_num_deepstack_embeddings(self) -> int:
@@ -1558,12 +1566,12 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         )
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        _require_vision(self)
+        require_vision_tower(self.visual, type(self).__name__)
         image_grid_thw = torch.concat([item.image_grid_thw for item in items], dim=0)
         return self._get_visual_feature(items, image_grid_thw)
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        _require_vision(self)
+        require_vision_tower(self.visual, type(self).__name__)
         video_grid_thw = torch.concat([item.video_grid_thw for item in items], dim=0)
         return self._get_visual_feature(items, video_grid_thw)
 
@@ -1831,6 +1839,8 @@ class Qwen3VLForConditionalGeneration(nn.Module):
                     weight_loader(lm_head_param, loaded_weight)
 
             is_visual = "visual" in name
+            if is_visual and self.visual is None:
+                continue
             if (
                 not is_visual
                 and layer_id is not None

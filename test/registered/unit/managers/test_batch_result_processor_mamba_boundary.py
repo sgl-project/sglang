@@ -123,6 +123,8 @@ def _make_processor(
             page_size=TRACK_INTERVAL,
             window_slots=lambda: (ComponentType.SWA,),
             lease_checkpoint_state_slots=lambda reqs: nullcontext(),
+            supports_swa=lambda: False,
+            supports_prefix_sharing=lambda: False,
         ),
         hisparse_coordinator=None,
         beam_coordinator=MagicMock(),

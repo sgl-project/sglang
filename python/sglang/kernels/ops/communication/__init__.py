@@ -114,3 +114,17 @@ for _fn in ("all_gather_matmul", "matmul_reduce_scatter"):
         module="sp_collective_gemm",
     )
 del _fn
+
+# gfx950 TLX kernels; see "TLX kernel backend" in kernels/README.md.
+for _fn in (
+    "all_reduce",
+    "all_reduce_norm_residual_norm",
+    "mm_all_reduce_norm_residual_norm",
+):
+    register_op(
+        f"communication.tlx_{_fn}",
+        KernelBackend.TLX,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.communication.tlx:{_fn}",
+    )
+del _fn

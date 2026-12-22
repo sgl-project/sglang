@@ -9,11 +9,15 @@ from unittest.mock import MagicMock, patch
 import torch
 from test_declared_parts import _build
 
+from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+    GDNReplaySSMDispatcher,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
     MambaAttnBackendBase,
 )
+from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
 from sglang.srt.layers.attention.linear.utils import (
     request_scratch_rows,
     select_verify_intermediate_state_indices,
@@ -85,6 +89,10 @@ class _Forward:
         backend.token_to_kv_pool = pool
         backend.state_pool = alloc.state.pool
         backend.accept_count = None
+        backend.replayssm_dispatcher = GDNReplaySSMDispatcher
+        backend.commit_replayssm_after_verify = (
+            KDAAttnBackend.commit_replayssm_after_verify
+        )
         backend._state_ids = self.reader.state_ids(self.req.state_sub_pool)
         backend._request_ids = self.reader.request_ids()
         backend._fused_state_indices_ok = False
@@ -961,7 +969,8 @@ class TestVerifyScratchSource(CustomTestCase):
         branches = {
             "circular": (
                 dict(replayssm_spec_fold=False, replayssm_is_kda=False),
-                kernels + "gdn_replayssm_spec_decode.commit_gdn_replayssm_after_verify",
+                kernels
+                + "gdn_replayssm_spec_decode.GDNReplaySSMDispatcher.commit_after_verify",
                 "replay_indices",
             ),
             "fold": (
@@ -1002,7 +1011,8 @@ class TestVerifyScratchSource(CustomTestCase):
         branches = {
             "gdn": (
                 False,
-                kernels + "gdn_replayssm_spec_decode.commit_gdn_replayssm_after_verify",
+                kernels
+                + "gdn_replayssm_spec_decode.GDNReplaySSMDispatcher.commit_after_verify",
                 "replay_indices",
             ),
             "kda": (

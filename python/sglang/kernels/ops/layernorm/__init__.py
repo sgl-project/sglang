@@ -103,6 +103,7 @@ for _op, _target in (
         "sglang.kernels.ops.layernorm.tlx:norm_residual_norm",
     ),
     ("layernorm.tlx_rmsnorm", "sglang.kernels.ops.layernorm.tlx_rmsnorm:rmsnorm"),
+    ("layernorm.tlx_rmsnorm_gate", "sglang.kernels.ops.layernorm.tlx:rmsnorm_gate"),
 ):
     register_op(_op, KernelBackend.TLX, spec.HIP_ONLY, target=_target)
 del _op, _target

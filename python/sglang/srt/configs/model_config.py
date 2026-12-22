@@ -857,6 +857,7 @@ class ModelConfig:
         # Parse args
         self.model_path = model_path
         self.revision = revision
+        self.trust_remote_code = trust_remote_code
         self.quantization = quantization
         self.is_draft_model = is_draft_model
         self.is_draft_quantization_explicit = is_draft_quantization_explicit
@@ -2713,6 +2714,22 @@ class ModelConfig:
                 "Config list contains configs from 2 methods, must be only 1"
             )
         quant_cfg = cfg_list[0] if cfg_list else None
+
+        # Auto-detect checkpoints carrying per-row FP8 weights (ora_precision)
+        # without a standard HF quantization_config block, and prevent a draft
+        # model from inheriting an incompatible target quantization when the
+        # user did not set --speculative-draft-model-quantization explicitly.
+        if quant_cfg is None:
+            from sglang.srt.layers.quantization.row_fp8_weights import (
+                resolve_row_fp8_quantization,
+            )
+
+            self.quantization = resolve_row_fp8_quantization(
+                self.hf_config,
+                self.quantization,
+                is_draft_model=self.is_draft_model,
+                is_draft_quantization_explicit=self.is_draft_quantization_explicit,
+            )
 
         if quant_cfg is not None:
             quant_method = quant_cfg.get(

@@ -87,7 +87,7 @@ from sglang.multimodal_gen.registry import (
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints.cli import generate as cli_generate
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
     LAYERWISE_OFFLOAD,
     RESIDENT,
@@ -2576,12 +2576,20 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             select("audio_vae", ["audio_vae/a.safetensors"]),
             ["audio_vae/a.safetensors"],
         )
-        for pipeline_config, kwargs, subfolder in (
+        cases = [
             (MiniMaxH3PipelineConfig(), {"model_variant": "ref2va"}, "Ref2VA"),
             (MiniMaxH3PipelineConfig(), {"model_subfolder": "Ref2VA"}, "Ref2VA"),
-            # a derivative pipeline keeps its own default, not H3's FL2VA
-            (VDNH3PipelineConfig(), {"model_path": "openvdn/VDN-MiniMax-H3"}, None),
-        ):
+        ]
+        if current_platform.is_cuda_static():
+            # A derivative pipeline keeps its own default, not H3's FL2VA. The
+            # VDN config pins hybrid_window_attn_h3, whose backend class only
+            # exists on CUDA, and validation resolves it against the real
+            # platform rather than this test's patched one. The class mocks
+            # is_cuda(), so only the static enum tells the two apart here.
+            cases.append(
+                (VDNH3PipelineConfig(), {"model_path": "openvdn/VDN-MiniMax-H3"}, None)
+            )
+        for pipeline_config, kwargs, subfolder in cases:
             with self.subTest(config=type(pipeline_config).__name__, **kwargs):
                 call = sizer_call(pipeline_config, **{"model_path": h3, **kwargs})
                 self.assertEqual(call["subfolder"], subfolder)

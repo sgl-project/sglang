@@ -3661,7 +3661,10 @@ class OpenAIServingChat(OpenAIServingBase):
                         modalities,
                     )
         elif self.chat_encoding_spec is not None:
-            # dsv32 encoding path
+            # DeepSeek V3.2 DSML omits tool call IDs and pairs results by position.
+            messages = self._canonicalize_tool_message_order(
+                messages, sort_text_runs=True
+            )
             messages = copy.deepcopy(messages)
             for msg in messages:
                 if msg.get("content") is None:
@@ -3693,7 +3696,8 @@ class OpenAIServingChat(OpenAIServingBase):
 
             # An empty system message hosts the tools the prompt renders, which
             # a web-search wrap-up turn trims to the ones the model may call.
-            if messages[0]["role"] != "system":
+            # Continuing a lone assistant message leaves no messages at all.
+            if not messages or messages[0]["role"] != "system":
                 messages.insert(0, {"role": "system", "content": ""})
             if tools:
                 messages[0]["tools"] = tools

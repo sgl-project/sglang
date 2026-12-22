@@ -13,6 +13,7 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.models.nemotron_parse import (
     NemotronParseVision,
+    RadioMBartPrefixForCausalLM,
     content_normalized_positions,
 )
 from sglang.srt.multimodal.modality import Modality
@@ -131,6 +132,48 @@ class TestParseProcessor(CustomTestCase):
                 )
             )
         self.processor.load_mm_data.assert_not_called()
+
+
+class TestParseDraftCapture(CustomTestCase):
+    def test_draft_receives_decoder_outputs_in_checkpoint_order(self):
+        class AddLayer(torch.nn.Module):
+            def __init__(self, delta):
+                super().__init__()
+                self.delta = torch.tensor(delta, dtype=torch.float32)
+
+            def forward(self, hidden_states, forward_batch):
+                return hidden_states + self.delta
+
+        with (
+            patch("sglang.srt.models.nemotron_parse.NemotronParseVision"),
+            patch("sglang.srt.models.nemotron_parse.LogitsProcessor") as logits,
+            patch("sglang.srt.models.nemotron_parse.NemotronParseEmbedding"),
+            patch(
+                "sglang.srt.models.nemotron_parse.NemotronParseDecoderLayer",
+                side_effect=[AddLayer([1, 0]), AddLayer([2, 1]), AddLayer([3, 2])],
+            ),
+        ):
+            model = RadioMBartPrefixForCausalLM(
+                config=SimpleNamespace(
+                    legacy_causal_vision_prefix=True,
+                    decoder=SimpleNamespace(
+                        add_cross_attention=False, d_model=2, decoder_layers=3
+                    ),
+                )
+            )
+        inputs = torch.zeros(1, 2)
+        model(None, None, None, input_embeds=inputs)
+        _, normal_output, _, _, no_aux = logits.return_value.call_args.args
+
+        model.set_dflash_layers_to_capture([2, 0])
+        model(None, None, None, input_embeds=inputs)
+        _, output, _, _, aux = logits.return_value.call_args.args
+
+        self.assertIsNone(no_aux)
+        torch.testing.assert_close(output, normal_output, rtol=0, atol=0)
+        torch.testing.assert_close(
+            torch.cat(aux, dim=-1), torch.tensor([[6.0, 3.0, 1.0, 0.0]])
+        )
 
 
 class TestParseVisionBatch(CustomTestCase):

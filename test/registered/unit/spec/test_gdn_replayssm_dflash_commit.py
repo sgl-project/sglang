@@ -13,6 +13,9 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+    GDNReplaySSMDispatcher,
+)
 from sglang.srt.configs.mamba_utils import (
     Mamba2CacheParams,
     Mamba2StateDType,
@@ -35,7 +38,7 @@ register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 _KERNELS = "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode"
 _BACKEND = "sglang.srt.layers.attention.hybrid_linear_attn_backend"
 _LINEAR_UTILS = "sglang.srt.layers.attention.linear.utils"
-_GDN_COMMIT = f"{_KERNELS}.commit_gdn_replayssm_after_verify"
+_GDN_COMMIT = f"{_KERNELS}.GDNReplaySSMDispatcher.commit_after_verify"
 DRAFT_TOKENS = 8
 
 
@@ -95,6 +98,7 @@ def _hybrid_backend(mamba_pool, spec_state, cache_indices, track_slots=None):
     hybrid = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
     hybrid.linear_attn_backend = SimpleNamespace(
         state_pool=mamba_pool,
+        replayssm_dispatcher=GDNReplaySSMDispatcher,
         forward_state_slots=forward_state_slots,
         # The ring rows the verify resolved; on static pools, the request rows.
         request_units=None,

@@ -63,7 +63,7 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.auto_loader import AutoWeightsLoader, WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 from sglang.srt.utils import get_device
 from sglang.srt.utils.custom_op import direct_register_custom_op
 
@@ -117,6 +117,8 @@ def _resolve_attention_backend_model_cls(config: PretrainedConfig):
     )
     if model_cls is not None:
         return model_cls
+    if not get_model().trust_remote_code:
+        return None
 
     auto_map = getattr(config, "auto_map", {}) or {}
     for key in ("AutoModel", "AutoModelForCausalLM"):
@@ -623,7 +625,7 @@ class TransformersBase(nn.Module):
                 self.model: PreTrainedModel = AutoModel.from_config(
                     self.config,
                     torch_dtype=torch.get_default_dtype(),
-                    trust_remote_code=True,
+                    trust_remote_code=get_model().trust_remote_code,
                 )
         else:
             raise ValueError(

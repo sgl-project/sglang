@@ -269,7 +269,10 @@ class TestGetDcpLens(CustomTestCase):
 
             def all_gather(self, tensor, dim):
                 self.all_gather_calls += 1
-                return torch.cat((tensor, tensor + 10), dim=dim)
+                return torch.cat([tensor] * self.world_size, dim=dim)
+
+            def all_reduce(self, tensor):
+                return tensor * self.world_size
 
         group = FakeDcpGroup()
         backend = TritonAttnBackend.__new__(TritonAttnBackend)
@@ -289,8 +292,11 @@ class TestGetDcpLens(CustomTestCase):
 
         kernel_q_shapes = []
         kernel_k = []
+        prefix = []
 
-        def fake_extend_attention(q, k, _v, out, *_args, lse_extend, **_kwargs):
+        def fake_extend_attention(q, k, v, out, *_args, lse_extend, **kwargs):
+            if kwargs.get("skip_extend"):
+                prefix.append((q.shape, k.shape, v.shape))
             kernel_q_shapes.append(q.shape)
             kernel_k.append(k.clone())
             out.copy_(q.float())
@@ -312,8 +318,8 @@ class TestGetDcpLens(CustomTestCase):
         q = torch.arange(4, dtype=torch.bfloat16).view(1, 4)
         k = torch.tensor([[[0.0, 1.0], [10.0, 11.0]]])
 
-        with rc.get_parallel().override(dcp_group=group):
-            out = backend._forward_extend_dcp(
+        def forward():
+            return backend._forward_extend_dcp(
                 q=q,
                 k=k,
                 v=k.clone(),
@@ -324,11 +330,21 @@ class TestGetDcpLens(CustomTestCase):
                 sinks=None,
             )
 
+        with rc.get_parallel().override(dcp_group=group):
+            out = forward()
+
         self.assertEqual(group.all_gather_calls, 0)
         self.assertEqual(kernel_q_shapes, [torch.Size([1, 2, 2])])
         # In TP4/DCP4 with two KV heads, ranks 0 and 1 both belong to KV head 0.
         self.assertTrue(torch.equal(kernel_k[0], k[:, 0:1]))
         self.assertTrue(torch.equal(out, q))
+
+        # Prefix attention needs both KV heads for the gathered queries.
+        backend.forward_metadata.kv_indptr = torch.tensor([0, 1], dtype=torch.int32)
+        backend.forward_metadata.kv_indices = torch.tensor([0], dtype=torch.int64)
+        with rc.get_parallel().override(dcp_group=group):
+            forward()
+        self.assertEqual(prefix, [((1, 8, 2), (0, 2, 2), (0, 2, 2))])
 
     def test_dense_q_indptr_matches_the_arange_it_replaces(self):
         from sglang.srt.layers.attention.trtllm_mla_backend import TRTLLMMLABackend

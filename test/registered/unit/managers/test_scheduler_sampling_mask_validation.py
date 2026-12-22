@@ -178,6 +178,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                         session_id="s",
                         capacity_of_str_len=0,
                         streaming=True,
+                        attention_eviction=False,
                         timeout=None,
                     )
                 )
@@ -195,6 +196,9 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                         replace=False,
                         drop_previous_output=False,
                         share_history=None,
+                        evict_attention_to=None,
+                        evict_attention_keep_first_token_ids=None,
+                        mrope_positions=None,
                     ),
                     # The default top_k is invalid together with a sampling mask.
                     sampling_params=SamplingParams(max_new_tokens=8),
