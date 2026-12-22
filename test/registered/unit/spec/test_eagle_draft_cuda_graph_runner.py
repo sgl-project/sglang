@@ -36,7 +36,7 @@ from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 CAPTURE_BS = 4
 SEQ_LEN_FILL_VALUE = 1
@@ -288,16 +288,16 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
                     if guarded
                     else None
                 )
-                shard = object()
+                layout = object()
                 out = SimpleNamespace(
                     next_token_logits=torch.zeros((2, 4)),
-                    next_token_logits_vocab_shard=shard,
+                    next_token_logits_layout=layout,
                     hidden_states=torch.zeros((2, 2)),
                 )
                 runner._replay_graph = lambda key, fb: order.append("replay") or out
                 ret = runner.execute(forward_batch, select_index)
                 # A draft whose logits stay vocab shards reads the marker off the replay.
-                self.assertIs(ret.next_token_logits_vocab_shard, shard)
+                self.assertIs(ret.next_token_logits_layout, layout)
                 read_done = runner.model_runner.shared_read_done_event
                 if published is None:
                     self.assertIsNone(read_done)

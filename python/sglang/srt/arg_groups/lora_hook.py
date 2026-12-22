@@ -6,10 +6,19 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from sglang.srt.arg_groups.model_override_base import resolving_view
-from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
+from sglang.srt.arg_groups.overrides import declare_resolution, register_post_process
 from sglang.srt.environ import envs
+from sglang.srt.lora.lora_config import (
+    get_normalized_target_modules,
+    load_adapter_config,
+)
 from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.lora.moe.families import (
+    CONFIG_QUANTIZATIONS,
+    default_vendor,
+    family_of_config,
+)
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -30,7 +39,7 @@ def _check_v2_lora_modes(cfg: Any, option: str):
 def check_lora_server_args(server_args: Any):
     cfg = resolving_view(server_args)
 
-    assert cfg.max_loras_per_batch > 0, "max_loras_per_batch must be positive"
+    assert cfg.max_device_loras > 0, "max_device_loras must be positive"
 
     # Enable LoRA if any LoRA paths are provided for backward compatibility.
     if cfg.lora_paths:
@@ -57,19 +66,17 @@ def check_lora_server_args(server_args: Any):
 
         if cfg.enable_lora_overlap_loading:
             # TODO (glenliu21): use some sort of buffer with eviction instead of enforcing a limit
-            max_loaded_loras_limit = cfg.max_loras_per_batch * 2
+            max_host_loras_limit = cfg.max_device_loras * 2
             assert (
-                cfg.max_loaded_loras is not None
-                and cfg.max_loaded_loras <= max_loaded_loras_limit
+                cfg.max_host_loras is not None
+                and cfg.max_host_loras <= max_host_loras_limit
             ), (
                 "Enabling LoRA overlap loading requires pinning LoRA adapter weights in CPU memory, "
-                f"so --max-loaded-loras must be less than or equal to double --max-loras-per-batch: {max_loaded_loras_limit}"
+                f"so --max-host-loras must be less than or equal to double --max-device-loras: {max_host_loras_limit}"
             )
 
-        # Validate compatibility with speculative decoding
         check_lora_speculative_compatibility(server_args)
 
-        # Parse lora_paths
         if isinstance(cfg.lora_paths, list):
             parsed_lora_paths = []
             for lora_path in cfg.lora_paths:
@@ -145,20 +152,18 @@ def check_lora_server_args(server_args: Any):
                     "If 'all' is specified in --lora-target-modules, it should be the only module specified."
                 )
 
-        # Ensure sufficient information is provided for LoRA initialization.
         assert cfg.lora_paths or (cfg.max_lora_rank and cfg.lora_target_modules), (
             "When no initial --lora-paths is provided, you need to specify both --max-lora-rank and --lora-target-modules for LoRA initialization."
         )
 
-        # Validate max_loaded_loras
-        if cfg.max_loaded_loras is not None:
-            assert cfg.max_loaded_loras >= cfg.max_loras_per_batch, (
-                "max_loaded_loras should be greater than or equal to max_loras_per_batch. "
-                f"max_loaded_loras={cfg.max_loaded_loras}, max_loras_per_batch={cfg.max_loras_per_batch}"
+        if cfg.max_host_loras is not None:
+            assert cfg.max_host_loras >= cfg.max_device_loras, (
+                "max_host_loras should be greater than or equal to max_device_loras. "
+                f"max_host_loras={cfg.max_host_loras}, max_device_loras={cfg.max_device_loras}"
             )
-            assert len(cfg.lora_paths) <= cfg.max_loaded_loras, (
-                "The number of LoRA paths should not exceed max_loaded_loras. "
-                f"max_loaded_loras={cfg.max_loaded_loras}, lora_paths={len(cfg.lora_paths)}"
+            assert len(cfg.lora_paths) <= cfg.max_host_loras, (
+                "The number of LoRA paths should not exceed max_host_loras. "
+                f"max_host_loras={cfg.max_host_loras}, lora_paths={len(cfg.lora_paths)}"
             )
 
         if cfg.max_lora_chunk_size is not None:
@@ -175,6 +180,96 @@ def check_lora_server_args(server_args: Any):
         )
 
     check_lora_moe_runner_args(server_args)
+
+
+def _adapter_paths(lora_paths: Any) -> list[str]:
+    if isinstance(lora_paths, dict):
+        return list(lora_paths.values())
+    paths = []
+    for entry in lora_paths or ():
+        if isinstance(entry, str):
+            paths.append(entry.split("=", 1)[-1])
+        elif isinstance(entry, dict):
+            paths.append(entry.get("lora_path"))
+        elif isinstance(entry, LoRARef):
+            # Python callers (model_batch resolves without check_server_args).
+            paths.append(entry.lora_path)
+    return [path for path in paths if path]
+
+
+def resolve_lora_targets(cfg: Any, base_hf_config=None) -> set[str]:
+    """Use the server target list (including hot loads), or the preload union."""
+    if cfg.lora_target_modules:
+        return get_normalized_target_modules(cfg.lora_target_modules, base_hf_config)
+    names = set()
+    for path in _adapter_paths(cfg.lora_paths):
+        # The LoRA manager reports an adapter without a target list.
+        names |= get_normalized_target_modules(
+            load_adapter_config(path).get("target_modules") or [], base_hf_config
+        )
+    return names
+
+
+def _targets_routed_experts(cfg: Any) -> bool:
+    names = resolve_lora_targets(cfg)
+    return "all" in names or {"gate_up_proj", "down_proj"} <= names
+
+
+# Text model types treated as dense regardless of expert-count fields.
+_DENSE_TEXT_MODEL_TYPES = frozenset({"qwen3_5_text"})
+
+
+def _has_routed_experts(model_config: Any) -> bool:
+    text_config = model_config.hf_text_config
+    text_model_type = getattr(text_config, "model_type", None)
+    if text_model_type in _DENSE_TEXT_MODEL_TYPES:
+        return False
+    # Dense configs of these models still carry an expert count.
+    if text_model_type in ("nemotron_h", "nemotron_h_puzzle"):
+        return "moe" in text_config.layers_block_type
+    if text_model_type in ("gemma4", "gemma4_text"):
+        return bool(getattr(text_config, "enable_moe_block", False))
+    for config in (text_config, model_config.hf_config):
+        for field in (
+            "num_experts",
+            "num_local_experts",
+            "n_routed_experts",
+            "moe_num_experts",
+        ):
+            value = getattr(config, field, None)
+            if isinstance(value, int) and value > 0:
+                return True
+    return False
+
+
+@register_post_process
+def resolve_lora_moe_runner_backend(view: Any) -> dict:
+    """Pick the family's default lora_* runner for expert-targeted v2 LoRA."""
+    if (
+        view.moe_runner_backend != "auto"
+        or view.lora_backend != "triton_v2"
+        or not (view.enable_lora or (view.enable_lora is None and view.lora_paths))
+    ):
+        return {}
+    model_config = model_config_of(view)
+    if not _has_routed_experts(model_config) or not _targets_routed_experts(view):
+        return {}
+    family = family_of_config(model_config)
+    if family is None:
+        logger.info(
+            "--moe-runner-backend stays auto: MoE LoRA has no base-GEMM provider "
+            "for quantization %r",
+            model_config.quantization,
+        )
+        return {}
+    backend = f"lora_{default_vendor(family)}"
+    logger.info(
+        "--moe-runner-backend auto -> %s: --lora-backend triton_v2 serves the %s "
+        "MoE experts through the LoRA runner",
+        backend,
+        family,
+    )
+    return {"moe_runner_backend": backend}
 
 
 def check_lora_moe_runner_args(server_args: Any):
@@ -203,16 +298,13 @@ def check_lora_moe_runner_args(server_args: Any):
             f"--moe-runner-backend {backend} requires --lora-backend triton_v2"
         )
     _check_v2_lora_modes(cfg, f"--moe-runner-backend {backend}")
-    # Layer attachment checks the specific weight layout within each scheme.
-    if cfg.quantization not in (None, "fp8", "modelopt_fp4"):
+    # The checkpoint's resolved method, not the flag (often unset or an alias).
+    quantization = model_config_of(cfg).quantization
+    if quantization not in CONFIG_QUANTIZATIONS:
+        supported = ", ".join(q or "unquantized" for q in CONFIG_QUANTIZATIONS)
         raise ValueError(
-            f"--moe-runner-backend {backend} supports unquantized BF16, 128-block "
-            f"FP8 and ModelOpt NVFP4 MoE, got --quantization {cfg.quantization}"
-        )
-    if cfg.quantization == "modelopt_fp4" and backend != "lora_marlin":
-        raise ValueError(
-            f"--moe-runner-backend {backend} cannot run ModelOpt NVFP4 MoE; "
-            "use --moe-runner-backend lora_marlin"
+            f"--moe-runner-backend {backend} cannot serve {quantization} MoE "
+            f"weights. Checkpoint methods accepted at startup are {supported}."
         )
     if cfg.moe_a2a_backend != "none":
         raise ValueError(

@@ -20,7 +20,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import operator
-from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -33,6 +33,9 @@ from sglang.srt.utils.device import (
     is_npu,
     rows_where,
 )
+
+if TYPE_CHECKING:
+    from sglang.srt.sampling.verify_rows import VerifyRows
 
 _is_cuda = is_cuda()
 # The verify kernel stages rows with cp.async, which needs sm_80.
@@ -453,18 +456,12 @@ class PenaltyRows:
         out[self.rows] = values
         return out
 
-    def apply_verify(
-        self,
-        logits: torch.Tensor,
-        draft_tokens: torch.Tensor,
-        next_child: Optional[torch.Tensor] = None,
-        next_sibling: Optional[torch.Tensor] = None,
-    ) -> None:
+    def apply_verify(self, logits: torch.Tensor, verify_rows: VerifyRows) -> None:
         """Apply each verify row's own penalties to `logits` in place.
 
         A row's history adds the tokens from the root (exclusive; the history
         already counts it) to its node (inclusive), along the tree, or along the
-        columns when `next_child` and `next_sibling` are None.
+        columns of a block.
         """
         tables = self.pool.live_tables()
         if tables is None:
@@ -478,9 +475,9 @@ class PenaltyRows:
 
             apply_verify_penalties(
                 logits,
-                draft_tokens,
-                next_child,
-                next_sibling,
+                verify_rows.draft_tokens,
+                verify_rows.next_child,
+                verify_rows.next_sibling,
                 self.rows,
                 self.penalty_indices,
                 tables.counts,
@@ -490,9 +487,7 @@ class PenaltyRows:
         else:
             self._apply_verify_torch(
                 logits,
-                draft_tokens,
-                next_child,
-                next_sibling,
+                verify_rows,
                 tables,
                 params.gather(self.penalty_indices),
             )
@@ -500,21 +495,21 @@ class PenaltyRows:
     def _apply_verify_torch(
         self,
         logits: torch.Tensor,
-        draft_tokens: torch.Tensor,
-        next_child: Optional[torch.Tensor],
-        next_sibling: Optional[torch.Tensor],
+        verify_rows: VerifyRows,
         tables: PenaltyTables,
         params: _PenaltyParams,
     ) -> None:
         vocab_size = self.pool.vocab_size
         num_requests = self.penalty_indices.numel()
-        width = draft_tokens.shape[1]
+        width = verify_rows.width
         device = logits.device
-        tokens = draft_tokens[self.rows].long()
-        if next_child is None:
+        tokens = verify_rows.draft_tokens[self.rows].long()
+        if verify_rows.is_block:
             parents = (torch.arange(width, device=device) - 1).expand_as(tokens)
         else:
-            parents = _tree_parents(next_child[self.rows], next_sibling[self.rows])
+            parents = _tree_parents(
+                verify_rows.next_child[self.rows], verify_rows.next_sibling[self.rows]
+            )
         in_vocab = (tokens >= 0) & (tokens < vocab_size)
         tokens = tokens.clamp(0, vocab_size - 1)
 
@@ -622,16 +617,13 @@ def _tree_parents(next_child: torch.Tensor, next_sibling: torch.Tensor) -> torch
 
 
 def _stop_token_ids(req, vocab_size: int) -> List[int]:
-    stop_ids = (
-        (req.sampling_params.stop_token_ids or set())
-        | (req.eos_token_ids or set())
-        | (req.tokenizer.additional_stop_token_ids or set())
-        | (
-            {req.tokenizer.eos_token_id}
-            if req.tokenizer.eos_token_id is not None
-            else set()
-        )
-    )
+    stop_ids = set(req.sampling_params.stop_token_ids or ())
+    if not getattr(req.sampling_params, "stop_token_ids_only", False):
+        stop_ids.update(req.eos_token_ids or ())
+        if req.tokenizer is not None:
+            if req.tokenizer.eos_token_id is not None:
+                stop_ids.add(req.tokenizer.eos_token_id)
+            stop_ids.update(req.tokenizer.additional_stop_token_ids or ())
     # Out-of-vocab ids would index outside the penalty tensor.
     return [
         token_id

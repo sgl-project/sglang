@@ -12,6 +12,7 @@ from sglang.srt.environ import envs
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL, SamplingParams
 from sglang.srt.sampling.verify_accept import BlockAccept
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.sampling.watermarking.config import load_watermark_config
 from sglang.srt.sampling.watermarking.redaction import redact_watermark_secrets
 from sglang.srt.sampling.watermarking.synthid import adapter
@@ -22,7 +23,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.synthid_utils import assert_synthid_state_equal, synthid_state
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 _KEYS = [11, 22, 33]
 
@@ -138,13 +139,17 @@ class TestSynthIDConfig(CustomTestCase):
             "speculative_eagle_topk": 1,
             "speculative_num_steps": 3,
             "speculative_num_draft_tokens": 4,
-            "speculative_use_rejection_sampling": True,
         }
         _resolve({"keys": _KEYS, "default_enabled": True}, **eagle)
+        _resolve({"keys": _KEYS}, **eagle, speculative_use_rejection_sampling=True)
         refused = {
-            "requires --speculative-use-rejection-sampling": (
+            "requires --speculative-eagle-topk 1": (
                 {"keys": _KEYS},
-                {**eagle, "speculative_use_rejection_sampling": False},
+                {**eagle, "speculative_eagle_topk": 2},
+            ),
+            "acceptance thresholds of 1": (
+                {"keys": _KEYS},
+                {**eagle, "speculative_accept_threshold_single": 0.5},
             ),
             r"\['key'\] are not supported with --watermark-algorithm synthid": (
                 {"keys": _KEYS, "key": "abcd"},
@@ -160,6 +165,23 @@ class TestSynthIDConfig(CustomTestCase):
             with self.subTest(message=message):
                 with self.assertRaisesRegex(ValueError, message):
                     _resolve(config, **kwargs)
+
+    def test_eagle_live_acceptance_threshold(self):
+        from sglang.srt import runtime_context as rc
+        from sglang.srt.managers.io_struct import SetInternalStateReq
+        from sglang.srt.managers.scheduler_components import internal_state
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        self.addCleanup(rc.reset_context)
+        args = ServerArgs(
+            model_path="dummy", enable_watermark=True, watermark_algorithm="synthid"
+        )
+        rc.publish(args, role="test")
+        scheduler = SimpleNamespace(spec_algorithm=SpeculativeAlgorithm.EAGLE)
+        controller = internal_state.SchedulerInternalStateController(scheduler, False)
+        req = SetInternalStateReq(server_args={"speculative_accept_threshold_acc": 0.5})
+        self.assertFalse(controller.set_internal_state(req).updated)
+        self.assertEqual(rc.get_spec().speculative_accept_threshold_acc, 1.0)
 
 
 class TestSynthIDRequestPolicy(CustomTestCase):
@@ -282,6 +304,39 @@ class TestSynthIDEngine(CustomTestCase):
             synthid_state(watermark.state), synthid_state(twin.state)
         )
 
+    def test_verify_preserves_rows_already_filtered_by_synthid(self):
+        from sglang.srt.sampling.sampling_pipeline import _without_request_filters
+        from sglang.srt.speculative import dflash_utils, eagle_utils
+
+        width = 2
+        batch_size = 3
+        base = torch.tensor([[0.9, 0.1]]).repeat(batch_size * width, 1)
+        info = _info(batch_size, top_ps=torch.tensor([1.0, 0.75, 0.75]))
+        info.temperatures = torch.ones(batch_size, 1)
+
+        def renorm(probs, top_ps):
+            # FlashInfer can discard a positive tail even when passed p=1.
+            return torch.tensor([[1.0, 0.0]]).expand_as(probs)
+
+        baseline = eagle_utils._apply_joint_top_k_top_p(base, info, width, None, renorm)
+        for rows in (torch.tensor([1]), torch.arange(batch_size)):
+            with self.subTest(rows=rows.tolist()):
+                adjusted = _without_request_filters(info, rows)
+                expected = baseline.clone().view(batch_size, width, 2)
+                expected[rows] = base.view_as(expected)[rows]
+                eagle = eagle_utils._apply_joint_top_k_top_p(
+                    base, adjusted, width, None, renorm
+                )
+                with patch.object(dflash_utils, "_dflash_top_p_renorm_prob", renorm):
+                    dflash = dflash_utils.build_speculative_verify_target_probs(
+                        next_token_logits=base.log(),
+                        sampling_info=adjusted,
+                        draft_token_num=width,
+                        bs=batch_size,
+                    )
+                torch.testing.assert_close(eagle.view_as(expected), expected)
+                torch.testing.assert_close(dflash, expected)
+
     def test_verify_watermarks_on_rows_and_appends_their_tokens(self):
         watermark, twin = _watermarks()
         engine = adapter.SynthIDEngine(watermark, allow_fused_sample=False)
@@ -293,15 +348,12 @@ class TestSynthIDEngine(CustomTestCase):
         logits = torch.randn(9, 16)
         original = logits.clone()
 
-        verify = engine.bind_verify(rows, full_mask=True)
+        verify = engine.bind_verify(rows)
         verified = verify.apply(
             logits,
             sampling_info=info,
             req_pool_indices=req_pool_indices,
-            draft_tokens=draft_tokens.view(-1),
-            positions=torch.zeros(9, dtype=torch.int64),
-            draft_token_num=3,
-            custom_mask=torch.ones(27, dtype=torch.bool),
+            verify_rows=VerifyRows.block(draft_tokens),
             keep_logits=True,
         )
 
@@ -340,7 +392,7 @@ class TestSynthIDEngine(CustomTestCase):
         engine = adapter.SynthIDEngine(watermark, allow_fused_sample=False)
         logits = torch.randn(3, 16)
         logits[1, 0] = float("nan")
-        verify = engine.bind_verify(_rows([True]), full_mask=True)
+        verify = engine.bind_verify(_rows([True]))
         # The NaN probe would raise first when a run enables it (rerun CI does).
         with (
             envs.SGLANG_SANITIZE_NAN_LOGITS.override(True),
@@ -351,10 +403,7 @@ class TestSynthIDEngine(CustomTestCase):
                 logits,
                 sampling_info=_info(1),
                 req_pool_indices=torch.tensor([5]),
-                draft_tokens=torch.tensor([1, 2, 3]),
-                positions=torch.zeros(3, dtype=torch.int64),
-                draft_token_num=3,
-                custom_mask=torch.ones(9, dtype=torch.bool),
+                verify_rows=VerifyRows.block(torch.tensor([[1, 2, 3]])),
                 keep_logits=True,
             )
 

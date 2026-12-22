@@ -7,7 +7,14 @@ from unittest.mock import patch
 import torch
 
 from sglang.kernels.ops.speculative.topk1 import draft_topk1_postprocess
-from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
+from sglang.srt.distributed.device_communicators.vocab_exchange import (
+    gather_full_logits,
+)
+from sglang.srt.layers.logits_layout import LogitsLayout
+from sglang.srt.layers.logits_processor import (
+    LogitsMetadata,
+    LogitsProcessor,
+)
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
@@ -15,15 +22,15 @@ from sglang.srt.speculative import eagle_worker_common, eagle_worker_v2, sharded
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
-    gather_full_logits,
     key_splits,
     keys_to_tokens,
     shard_keys,
 )
+from sglang.srt.speculative.spec_utils import draft_top1_proposal
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
 
 VOCAB = 248320
@@ -90,15 +97,12 @@ class TestShardedDraftTop1(CustomTestCase):
             shard_keys(logits=s, shard=shard(r), splits=key_splits(width))
             for r, s in enumerate(shards)
         ]
-        output = SimpleNamespace(
-            next_token_logits=shards[0], next_token_logits_vocab_shard=shard(0)
-        )
-        parallel = SimpleNamespace(tp_group=_FakeGroup(keys))
+        layout = LogitsLayout(kind="vocab", vocab=shard(0))
         with (
             patch.multiple(sharded_verify, _ll_keys=_none, _mc_gather_keys=_none),
-            patch.object(eagle_worker_v2, "get_parallel", return_value=parallel),
+            patch.object(LogitsLayout, "process_group", return_value=_FakeGroup(keys)),
         ):
-            got = eagle_worker_v2._vocab_shard_top1(output)
+            got = draft_top1_proposal(shards[0], logits_layout=layout)
         want = draft_topk1_postprocess(
             next_token_logits=full,
             positions=torch.zeros(8, dtype=torch.long).cuda(),
@@ -106,24 +110,10 @@ class TestShardedDraftTop1(CustomTestCase):
         self.assertTrue(all(torch.equal(g, w) for g, w in zip(got, want)))
 
 
-def _logits_processor():
-    processor = LogitsProcessor.__new__(LogitsProcessor)
-    torch.nn.Module.__init__(processor)
-    processor._sharded_verify_eligible = True
-    processor.sharded_verify = processor.sharded_draft = False
-    processor.defer_verify_gather = False
-    processor.final_logit_softcapping = None
-    processor.vocab_size = 64
-    return processor
-
-
 class TestShardedDraftGate(CustomTestCase):
     def test_only_the_stock_draft_top1_forwards_keep_vocab_shards(self):
-        lm_head = VocabParallelEmbedding.__new__(VocabParallelEmbedding)
-        torch.nn.Module.__init__(lm_head)
-        lm_head.shard_indices = SimpleNamespace(
-            num_added_elements_padded=0, org_vocab_start_index=0, num_org_elements=32
-        )
+        with published_topology():
+            lm_head = VocabParallelEmbedding(64, 2, enable_tp=False)
 
         def keeps_shards(
             mode=ForwardMode.DECODE,
@@ -135,29 +125,39 @@ class TestShardedDraftGate(CustomTestCase):
             draft_vocab=64,
         ):
             target_model = type(target, (torch.nn.Module,), {})()
-            target_model.logits_processor = _logits_processor()
-            worker = EagleDraftWorker.__new__(EagleDraftWorker)
-            worker.hot_token_id = hot_token_id
-            worker.parallel_layout = SimpleNamespace(tp_group=tp_group)
-            config = SimpleNamespace(vocab_size=draft_vocab)
-            worker.draft_runner = SimpleNamespace(
-                model=torch.nn.Module(), model_config=config
-            )
-            worker.draft_runner.model.logits_processor = processor = _logits_processor()
-            worker.target_worker = SimpleNamespace(
+            draft = torch.nn.Module()
+            with published_topology():
+                target_model.logits_processor = LogitsProcessor(
+                    SimpleNamespace(vocab_size=64)
+                )
+                draft.logits_processor = processor = LogitsProcessor(
+                    SimpleNamespace(vocab_size=draft_vocab)
+                )
+            # The topology fixture is single-rank. Model the TP-eligible LM head.
+            processor._sharded_verify_eligible = True
+            target_worker = SimpleNamespace(
                 model_config=SimpleNamespace(vocab_size=64),
                 model_runner=SimpleNamespace(model=target_model),
+            )
+            worker = SimpleNamespace(
+                hot_token_id=hot_token_id,
+                parallel_layout=SimpleNamespace(tp_group=tp_group),
+                draft_runner=SimpleNamespace(
+                    model=draft, model_config=processor.config
+                ),
+                target_worker=target_worker,
             )
             spec = SimpleNamespace(speculative_use_rejection_sampling=rejection)
             with patch.multiple(
                 eagle_worker_v2,
+                _is_cuda=True,
                 get_spec=lambda: spec,
                 built_megakernel=lambda model: megakernel,
             ):
                 eagle_worker_common.bind_eagle_runtime_hooks(
-                    worker.target_worker,
+                    target_worker,
                     supports_sharded_verify=True,
-                    sharded_draft_model=worker.sharded_top1_model(),
+                    sharded_draft_model=EagleDraftWorker.sharded_top1_model(worker),
                 )
             shards = processor._batch_vocab_shards(SimpleNamespace(forward_mode=mode))
             metadata = LogitsMetadata(forward_mode=mode, verify_vocab_shards=shards)
