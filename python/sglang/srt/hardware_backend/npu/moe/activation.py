@@ -37,10 +37,16 @@ class NPUSwigluWithLimit(BaseActivation):
         self.limit = float(limit)
 
     def _apply_activation(self, hidden_states: torch.Tensor):
-        gate, up = hidden_states.float().chunk(2, dim=-1)
-        gate = gate.clamp(max=self.limit)
-        up = up.clamp(min=-self.limit, max=self.limit)
-        return (F.silu(gate) * up).to(hidden_states.dtype), None
+        return (
+            torch.ops.npu.npu_clipped_swiglu(
+                hidden_states,
+                alpha=1.0,
+                limit=self.limit,
+                bias=0.0,
+                interleaved=False,
+            ),
+            None,
+        )
 
 
 def _clipped_swiglu_quant(

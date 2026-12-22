@@ -1,15 +1,25 @@
 import itertools
+import random
 import unittest
 from array import array
 from unittest.mock import DEFAULT, patch
 
+import torch
+
+from sglang.srt.environ import envs
+from sglang.srt.managers.mm_cache_proof import MM_PAGE_PROOF_NAMESPACE
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.managers.schedule_policies import planner as planner_mod
 from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
-from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.schedule_policies.planner import (
+    FORCED_SKIP_MAX_IN_A_ROW,
+    SchedulePlanner,
+)
 from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
-from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -97,14 +107,16 @@ class TestPolicyOrder(_ServerArgsTestCase):
             self.assertCountEqual(map(id, order), map(id, queue))
 
     def test_priority_scheduling_puts_the_chosen_priority_first(self):
-        for policy in ("fcfs", "lof", "lpm"):
+        for policy in ("fcfs", "lof", "lpm", "random", "routing-key"):
             for low_first in (False, True):
                 for n in (8, 200):
                     with self.subTest(policy=policy, low_first=low_first, n=n):
                         planner = _make_planner(
                             policy, priority=True, low_first=low_first
                         )
-                        order = planner.calc_priority(_mixed_queue(n))
+                        order = planner.calc_priority(
+                            _mixed_queue(n), running_reqs=_running()
+                        )
                         priorities = [r.priority for r in order]
                         self.assertEqual(
                             priorities, sorted(priorities, reverse=not low_first)
@@ -319,7 +331,7 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         continuation = self.make_req("continuation", 16384)
 
         def limit(waiting, budget, planner=self.planner, processed_tokens=0):
-            return planner.chunked_req_limit(
+            return planner.next_chunk_tokens(
                 continuation, waiting, budget, page, processed_tokens=processed_tokens
             )
 
@@ -345,16 +357,40 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
             ("budget below two pages", [self.make_req("short", 1)], 256),
         ]:
             with self.subTest(name):
-                self.assertIsNone(limit(waiting, budget))
+                self.assertEqual(limit(waiting, budget), budget)
         with self.subTest("aging ranks the old continuation ahead"):
             aging = _make_planner(
                 "shortest-prefill-first", shortest_prefill_aging_factor=0.5
             )
             fresh_short = self.make_req("fresh_short", 10)
             fresh_short.arrival_processed_tokens = 40000
-            self.assertIsNone(
-                limit([fresh_short], 4096, planner=aging, processed_tokens=40000)
+            self.assertEqual(
+                limit([fresh_short], 4096, planner=aging, processed_tokens=40000),
+                4096,
             )
+
+
+class TestForcedChunkSkip(_ServerArgsTestCase):
+    def skips(self, planner, passes):
+        chunked = _make_req("chunked", "", list(range(64)))
+        return [
+            planner.next_chunk_tokens(chunked, [], 4096, 16, processed_tokens=0) == 0
+            for _ in range(passes)
+        ]
+
+    def test_forced_skips_agree_across_ranks_and_end(self):
+        for prob in (0.5, 1.0):
+            with (
+                self.subTest(prob=prob),
+                envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.override(prob),
+            ):
+                skips = self.skips(_make_planner("fcfs"), 64)
+                self.assertEqual(skips, self.skips(_make_planner("fcfs"), 64))
+                self.assertIn(True, skips)
+                runs = [
+                    len(list(g)) for skipped, g in itertools.groupby(skips) if skipped
+                ]
+                self.assertLessEqual(max(runs), FORCED_SKIP_MAX_IN_A_ROW)
 
 
 class TestAdmissionMatchedPrefixTokens(CustomTestCase):
@@ -371,6 +407,75 @@ class TestAdmissionMatchedPrefixTokens(CustomTestCase):
         self.assertEqual(req.num_matched_prefix_tokens, 0)
         req.init_next_round_input(tree_cache)
         self.assertEqual(req.num_matched_prefix_tokens, len(self.PREFIX))
+
+
+class TestDfsWeightWithPriority(_ServerArgsTestCase):
+    def setUp(self):
+        super().setUp()
+        self.prefix_a = list(range(100, 164))
+        self.prefix_b = list(range(200, 264))
+        self.tree_cache = RadixCache.create_simulated()
+        for prefix in (self.prefix_a, self.prefix_b):
+            self.tree_cache.insert(
+                InsertParams(key=RadixKey(token_ids=array("q", prefix)))
+            )
+
+    def make_policy(self, *, enable_priority, low_values_first=False):
+        return _make_planner(
+            "dfs-weight",
+            tree_cache=self.tree_cache,
+            priority=enable_priority,
+            low_first=low_values_first,
+        )
+
+    def make_queue(self):
+        # Prefix A holds four requests and B one, so depth-first visits A first.
+        queue = [
+            _make_req("high_b", "", self.prefix_b + [1], priority=10),
+            _make_req("low_a0", "", self.prefix_a + [2], priority=0),
+            _make_req("high_a", "", self.prefix_a + [3], priority=10),
+            _make_req("low_a1", "", self.prefix_a + [4], priority=0),
+            _make_req("low_a2", "", self.prefix_a + [5], priority=0),
+        ]
+        for i, req in enumerate(queue):
+            req.time_stats.wait_queue_entry_time = float(i)
+        return queue
+
+    def sort(self, policy):
+        return [r.rid for r in policy.calc_priority(self.make_queue())]
+
+    def test_priority_outranks_subtree_weight(self):
+        self.assertEqual(
+            self.sort(self.make_policy(enable_priority=False)),
+            ["low_a0", "high_a", "low_a1", "low_a2", "high_b"],
+        )
+        # Within a priority the depth-first order holds: high_a's subtree is heavier.
+        self.assertEqual(
+            self.sort(self.make_policy(enable_priority=True)),
+            ["high_a", "high_b", "low_a0", "low_a1", "low_a2"],
+        )
+        self.assertEqual(
+            self.sort(self.make_policy(enable_priority=True, low_values_first=True)),
+            ["low_a0", "low_a1", "low_a2", "high_a", "high_b"],
+        )
+
+    def test_decode_server_keeps_prealloc_prefix(self):
+        """A PD decode server sorts by priority only; matching would overwrite
+        the prefix_len and last_node set at prealloc or retraction."""
+        policy = self.make_policy(enable_priority=True)
+        queue = self.make_queue()
+        for req in queue:
+            req.prefix_len = 0
+        last_nodes = [req.last_node for req in queue]
+
+        with get_context().override_server_args(disaggregation_mode="decode"):
+            order = policy.calc_priority(queue)
+
+        self.assertEqual(
+            [r.rid for r in order], ["high_b", "high_a", "low_a0", "low_a1", "low_a2"]
+        )
+        self.assertEqual([r.prefix_len for r in queue], [0] * len(queue))
+        self.assertEqual([r.last_node for r in queue], last_nodes)
 
 
 class TestShortestPrefillFirstWithPriority(CustomTestCase):
@@ -435,18 +540,19 @@ class TestShortestPrefillFirstWithPriority(CustomTestCase):
     def test_chunk_limit_reserves_for_higher_priority_only(self):
         policy = self.make_policy()
         # A shorter lower-priority request does not rank ahead of the chunk.
-        self.assertIsNone(
-            policy.chunked_req_limit(
+        self.assertEqual(
+            policy.next_chunk_tokens(
                 self.make_req("high_chunk", 16384, priority=10),
                 [self.make_req("low_short", 512, priority=0)],
                 4096,
                 256,
                 processed_tokens=0,
-            )
+            ),
+            4096,
         )
         # A longer higher-priority request does.
         self.assertEqual(
-            policy.chunked_req_limit(
+            policy.next_chunk_tokens(
                 self.make_req("low_chunk", 1024, priority=0),
                 [self.make_req("high_long", 2048, priority=10)],
                 4096,
@@ -564,6 +670,138 @@ class TestLpmWithPriority(_ServerArgsTestCase):
                 for req, (prefix_len, last_node) in zip(queue, before):
                     self.assertEqual(req.prefix_len, prefix_len, req.rid)
                     self.assertIs(req.last_node, last_node, req.rid)
+
+
+class TestInBatchPrefixCaching(_ServerArgsTestCase):
+    def test_host_hits_do_not_deprioritize_cold_requests(self):
+        """A host-only hit must not take the cold group's first slot."""
+        planner = _make_planner("lpm")
+        cache = planner.tree_cache
+        match = cache.match_prefix
+        hits = {"host": 64, "cold": 0, "boundary": 32}
+        queue = [
+            _make_req(rid, "", list(range(32)) + [i] * 40) for i, rid in enumerate(hits)
+        ]
+
+        def host_match(params):
+            return match(params)._replace(host_hit_length=hits[params.req.rid])
+
+        with patch.object(cache, "match_prefix", side_effect=host_match):
+            self.assertEqual(planner._compute_prefix_matches(queue), {"boundary"})
+
+    def test_differential_equivalence_against_simulated_radix_cache(self):
+        rng = random.Random(2026)
+        t_deprio = planner_mod.IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+        planner = _make_planner("shortest-prefill-first")
+        salts = (None, "", "s1", "s2")
+        extras = (None, "lora_a", "lora_b")
+        imgs = (b"\x01" * 32, b"\x02" * 32, b"\x03" * 32)
+        media_opts = (
+            None,
+            MediaPrefixIdentity(((2, imgs[0]),)),
+            MediaPrefixIdentity(((2, imgs[1]),)),
+            MediaPrefixIdentity(((2, imgs[0]), (t_deprio + 1, imgs[2]))),
+        )
+
+        for trial in range(200):
+            shared_pool = [
+                [rng.randrange(4) for _ in range(t_deprio + 4)] for _ in range(3)
+            ]
+            queue = []
+            for i in range(rng.randint(1, 14)):
+                shared = rng.choice(shared_pool)
+                share_len = rng.choice([0, t_deprio - 1, t_deprio, t_deprio + 2])
+                total_len = rng.choice([max(1, t_deprio - 2), t_deprio, t_deprio + 4])
+                tokens = shared[: min(share_len, total_len)]
+                while len(tokens) < total_len:
+                    tokens.append(rng.randrange(4))
+                split = (
+                    rng.randint(1, len(tokens)) if rng.random() < 0.3 else len(tokens)
+                )
+                req = _make_req(
+                    f"t{trial}_r{i}", "", tokens[:split], extra_key=rng.choice(extras)
+                )
+                req.output_ids = array("q", tokens[split:])
+                if (salt := rng.choice(salts)) is not None:
+                    req.cache_salt = salt
+                if (media := rng.choice(media_opts)) is not None:
+                    req.media_prefix_identity = media
+                queue.append(req)
+
+            actual = planner._compute_prefix_matches(queue)
+
+            ref_tree = RadixCache.create_simulated()
+            expected = set()
+            for r in queue:
+                key_ids = (r.origin_input_ids + r.output_ids)[:t_deprio]
+                key = RadixKey.from_req(r, key_ids)
+                res = ref_tree.match_prefix(MatchPrefixParams(key=key))
+                if res.device_prefix_len >= t_deprio:
+                    expected.add(r.rid)
+                else:
+                    ref_tree.insert(
+                        InsertParams(
+                            key=key,
+                            value=torch.empty(len(key_ids), dtype=torch.bool),
+                        )
+                    )
+            self.assertEqual(actual, expected, f"mismatch at trial {trial}")
+
+    def test_edge_modes_and_mm_page_proof(self):
+        t_deprio = planner_mod.IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+        base = list(range(200, 200 + t_deprio + 4))
+        planner = _make_planner("shortest-prefill-first")
+        pair = [_make_req("a", "", base + [1]), _make_req("b", "", base + [2])]
+
+        with self.subTest("force_miss"):
+            with patch.object(envs.SGLANG_RADIX_FORCE_MISS, "get", return_value=True):
+                self.assertEqual(planner._compute_prefix_matches(pair), set())
+
+        for non_pos in (0, -1):
+            with self.subTest("non_positive_threshold", threshold=non_pos):
+                with patch.object(
+                    planner_mod,
+                    "IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD",
+                    non_pos,
+                ):
+                    self.assertEqual(planner._compute_prefix_matches(pair), {"a", "b"})
+
+        with self.subTest("disabled_check_threshold"):
+            with patch.object(
+                planner_mod, "IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD", -1
+            ):
+                self.assertEqual(planner._compute_prefix_matches(pair), set())
+
+        with self.subTest("mm_page_proof_alignment_and_projection"):
+            page_size = t_deprio - 8 if t_deprio > 8 else t_deprio + 1
+            aligned_t = ceil_div(t_deprio, page_size) * page_size
+            mm_planner = _make_planner(
+                "shortest-prefill-first",
+                tree_cache=RadixCache.create_simulated(page_size=page_size),
+            )
+            mm_salt = f"{MM_PAGE_PROOF_NAMESPACE}test"
+            short_toks = list(range(300, 300 + t_deprio))
+            full_toks = list(range(300, 300 + aligned_t + 4))
+            reqs = [
+                _make_req("s1", "", short_toks),
+                _make_req("s2", "", short_toks),
+                _make_req("a", "", full_toks),
+                _make_req("b", "", full_toks),
+                _make_req("c", "", full_toks),
+            ]
+            for req in reqs:
+                req.cache_salt = mm_salt
+            reqs[2].cache_key_token_ids = lambda ids: array("q", [1] * len(ids))
+            reqs[3].cache_key_token_ids = lambda ids: array("q", [2] * len(ids))
+            reqs[4].cache_key_token_ids = lambda ids: array("q", [1] * len(ids))
+            self.assertEqual(mm_planner._compute_prefix_matches(reqs), {"c"})
+
+        with self.subTest("spf_end_to_end_order"):
+            leader = _make_req("leader", "", base[:t_deprio] + [1])
+            dup = _make_req("dup", "", base[:t_deprio] + [2, 3])
+            unique = _make_req("unique", "", list(range(900, 900 + t_deprio + 20)))
+            ordered = planner.calc_priority([dup, unique, leader])
+            self.assertEqual([r.rid for r in ordered], ["leader", "unique", "dup"])
 
 
 if __name__ == "__main__":

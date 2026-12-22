@@ -82,11 +82,12 @@ from sglang.srt.utils import (
     BAR_FORMAT,
     find_local_repo_dir,
     is_cpu,
+    is_cuda_alike,
     is_hip,
+    is_xpu,
     log_info_on_rank0,
     print_warning_once,
 )
-from sglang.srt.utils.device import is_cuda_alike
 
 try:
     from fastsafetensors import SafeTensorsFileLoader, SingleGroup
@@ -621,11 +622,11 @@ def _get_quant_config(
                     for key in quant_section[exclude_key]
                 ]
         config["packed_modules_mapping"] = packed_modules_mapping
+        if getattr(quant_cls, "needs_hf_config_for_sidecar", False):
+            config["hf_config"] = model_config.hf_config
 
         if model_config.quantization == "bitsandbytes":
             config["adapter_name_or_path"] = model_name_or_path
-        elif model_config.quantization == "modelslim":
-            config["hf_config"] = model_config.hf_config
         elif model_config.quantization.startswith("modelopt") and (
             config.get("producer", {}).get("name", "").startswith("modelopt")
         ):
@@ -2015,7 +2016,7 @@ def runai_safetensors_weights_iterator(
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
-    device = device if is_distributed and is_cuda_alike() else "cpu"
+    device = device if is_distributed and (is_cuda_alike() or is_xpu()) else "cpu"
 
     with SafetensorsStreamer() as streamer:
         streamer.stream_files(
