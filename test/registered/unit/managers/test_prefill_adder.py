@@ -1025,16 +1025,55 @@ class TestPrefillAdder(CustomTestCase):
         )
 
     def test_image_span_crossing_chunk_boundary_stays_atomic(self):
-        req = self._make_image_req("image", 400, [(32, 287)])
-        adder = self._image_chunk_adder(128)
+        from sglang.srt.models import gemma3_mm
 
+        # Exercise the model opt-in rather than setting the flag in the fixture.
+        model = gemma3_mm.Gemma3ForConditionalGeneration
+        req = self.create_mock_req("image", priority=0, max_new_tokens=8)
+        mm = MultimodalInputs(
+            im_start_id=1,
+            im_end_id=2,
+            mm_items=[
+                MultimodalDataItem(
+                    modality=Modality.IMAGE, offsets=[(32, 287)], pad_value=42
+                )
+            ],
+        )
+        ids = array("q", [0] * 400)
+        ids[31], ids[288] = mm.im_start_id, mm.im_end_id
+        req.multimodal_inputs = mm
+        req.origin_input_ids = model.pad_input_ids(None, ids, mm)
+        req.full_untruncated_fill_ids = req.origin_input_ids
+        adder = self._image_chunk_adder(128)
         adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
 
         self.assertEqual(req.extend_end, 288)
         self.assertIs(adder.new_chunked_req, req)
+        # The first image query must see the last image key. Text stays causal.
+        backend = MagicMock(spec=gemma3_mm.TritonAttnBackend)
+        backend.forward_metadata = SimpleNamespace()
+        batch = SimpleNamespace(
+            forward_mode=gemma3_mm.ForwardMode.EXTEND,
+            batch_size=1,
+            extend_seq_lens=[req.extend_end],
+            extend_prefix_lens=[0],
+            mm_inputs=[mm],
+        )
+        with patch.object(gemma3_mm, "get_attn_backend", return_value=backend):
+            model.prepare_attn_masks(
+                None,
+                batch,
+                torch.tensor(req.origin_input_ids[: req.extend_end]),
+                torch.bool,
+            )
+        mask = backend.forward_metadata.custom_mask.view(req.extend_end, -1)
+        self.assertTrue(mask[32:288, 32:288].all())
+        self.assertFalse(mask[31, 32])
         req.prefix_len = req.extend_end
         continuation = self._image_chunk_adder(128)
-        self.assertIsNone(continuation.add_chunked_req(req, continuation.chunk_budget(req)))
+        self.assertIsNone(
+            continuation.add_chunked_req(req, continuation.chunk_budget(req))
+        )
         self.assertEqual(req.extend_end, 400)
 
     def test_each_image_in_a_multi_image_prompt_stays_atomic(self):
@@ -1045,12 +1084,16 @@ class TestPrefillAdder(CustomTestCase):
 
         req.prefix_len = req.extend_end
         continuation = self._image_chunk_adder(128)
-        self.assertIs(continuation.add_chunked_req(req, continuation.chunk_budget(req)), req)
+        self.assertIs(
+            continuation.add_chunked_req(req, continuation.chunk_budget(req)), req
+        )
         self.assertEqual(req.extend_end, 320)
 
         req.prefix_len = req.extend_end
         final_chunk = self._image_chunk_adder(128)
-        self.assertIsNone(final_chunk.add_chunked_req(req, final_chunk.chunk_budget(req)))
+        self.assertIsNone(
+            final_chunk.add_chunked_req(req, final_chunk.chunk_budget(req))
+        )
         self.assertEqual(req.extend_end, 400)
 
     def test_text_and_large_chunks_keep_existing_boundaries(self):
