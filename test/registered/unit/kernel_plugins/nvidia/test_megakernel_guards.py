@@ -272,6 +272,7 @@ class TestMegakernelHooks(CustomTestCase):
         self.device_target = self.start(
             binding, "_device_target_before_cuda", return_value=ISA
         )
+        self.msa_serves = self.start(binding, "msa_serves", return_value=False)
         self.model_config_of = self.start(
             binding,
             "model_config_of",
@@ -287,13 +288,14 @@ class TestMegakernelHooks(CustomTestCase):
         self.addCleanup(patcher.stop)
         return patcher.start()
 
-    def install(self, spec="HOOKED", route="nvidia"):
+    def install(self, spec="HOOKED", enabled=True):
         registry.register(architecture=ARCH, path=f"{__name__}:{spec}")
-        binding.install_megakernel_hooks(server_args(megakernel_route=route), gpu_id=0)
+        with patch.object(binding, "megakernel_enabled", return_value=enabled):
+            binding.install_megakernel_hooks(server_args=None, gpu_id=0)
 
     def test_without_the_flag_no_hook_is_registered(self):
         with patch.object(binding, "find_spec") as find:
-            self.install(route=None)
+            self.install(enabled=False)
         find.assert_not_called()
         self.model_config_of.assert_not_called()
         self.device_target.assert_not_called()
@@ -307,8 +309,9 @@ class TestMegakernelHooks(CustomTestCase):
         self.assertNotIn(TARGET, HookRegistry.applied_targets())
 
     def test_a_model_msa_serves_looks_up_no_nvidia_spec(self):
+        self.msa_serves.return_value = True
         with patch.object(binding, "find_spec") as find:
-            self.install(route="msa")
+            self.install()
         find.assert_not_called()
         self.device_target.assert_not_called()
         self.assertEqual(HookRegistry.hook_counts(), {})

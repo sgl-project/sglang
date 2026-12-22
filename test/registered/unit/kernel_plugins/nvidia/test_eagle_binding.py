@@ -685,11 +685,11 @@ class TestEagleEntries(CustomTestCase):
         ReplaySSM on, and unified memory as given."""
         memory = SimpleNamespace(enable_unified_memory=unified_memory)
         exec_ = SimpleNamespace(
-            kernel=SimpleNamespace(megakernel_route="nvidia"),
-            mamba=SimpleNamespace(enable_linear_replayssm_spec=True),
+            mamba=SimpleNamespace(enable_linear_replayssm_spec=True)
         )
         with (
             patch.object(runtime, "megakernel_enabled", return_value=True),
+            patch.object(runtime, "msa_serves", return_value=False),
             patch.object(runtime, "_requirement_reasons", return_value=[]),
             patch.object(runtime, "_model_disable_reasons", return_value=[]),
             patch.object(runtime, "get_memory", return_value=memory),

@@ -26,6 +26,7 @@ from sglang.srt.arg_groups.overrides import (
 )
 from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.settings import nvidia_megakernel_requested
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
@@ -1353,7 +1354,6 @@ def _resolve_dflash_mla_draft_window(server_args: ServerArgs) -> None:
     from sglang.srt.speculative.dflash_utils import (
         parse_dflash_draft_config,
         resolve_mla_draft_compact_window,
-        supports_dflash_compact_window_narrowing,
     )
 
     cfg = resolving_view(server_args)
@@ -1372,7 +1372,7 @@ def _resolve_dflash_mla_draft_window(server_args: ServerArgs) -> None:
         window_size=window_size,
         dcp_size=cfg.dcp_size,
         page_size=cfg.page_size,
-        megakernel=supports_dflash_compact_window_narrowing(cfg.megakernel_route),
+        megakernel=nvidia_megakernel_requested(cfg),
     )
     if kept is None:
         logger.warning(

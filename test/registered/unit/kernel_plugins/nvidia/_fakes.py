@@ -118,8 +118,6 @@ def batch(rows):
 
 def server_args(**kw):
     """Arguments as the resolution step sees them, with the graph config resolved."""
-    if kw.get("enable_megakernel"):
-        kw.setdefault("megakernel_route", "nvidia")
     defaults = {
         "model_path": "dummy",
         "tp_size": 4,

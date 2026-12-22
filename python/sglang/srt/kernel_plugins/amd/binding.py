@@ -39,6 +39,7 @@ from sglang.srt.arg_groups.model_override_base import (
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.settings import FLAG as NVIDIA_FLAG
+from sglang.srt.kernel_plugins.nvidia.settings import nvidia_megakernel_requested
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.runtime_context import (
@@ -78,7 +79,7 @@ def selected_monokernel(cfg: Any) -> Optional[tuple[str, str]]:
         return BACKEND, FLAG
     if getattr(cfg, "enable_xpu_monokernel", False):
         return XPU_BACKEND, XPU_FLAG
-    if cfg.megakernel_route == "msa":
+    if nvidia_megakernel_requested(cfg):
         return MSA_BACKEND, NVIDIA_FLAG
     return None
 
@@ -265,6 +266,8 @@ def handle_monokernel(server_args: ServerArgs) -> None:
             f"{XPU_FLAG}: --enable-amd-monokernel is also set; use one of the two"
         )
     model_config = model_config_of(server_args)
+    if backend == MSA_BACKEND and not msa_serves(model_config.hf_config.architectures):
+        return  # sgl-nvidia-mega serves this model
     isa = device_isa(backend)
     spec, reasons = monokernel_disable_reasons(
         cfg=cfg, backend=backend, model_config=model_config, isa=isa
