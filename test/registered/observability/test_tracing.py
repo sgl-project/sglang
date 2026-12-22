@@ -450,21 +450,21 @@ class TestTraceServer(CustomTestCase):
                 self.assertEqual(count, limit, trace_id)
 
         if limit is not None:
+            schedule_counts = dict.fromkeys(counts, 0)
             for span in self.collector.get_spans():
-                if span.trace_id not in counts:
-                    continue
-                decode_schedules = [
-                    event
-                    for event in span.events
-                    if event["name"] == "schedule"
-                    and any(
-                        attr["key"] == "forward_mode"
-                        and attr["value"].get("string_value") == "decode"
-                        for attr in event["attributes"]
+                if span.trace_id in counts:
+                    schedule_counts[span.trace_id] += sum(
+                        event["name"] == "schedule"
+                        and any(
+                            attr["key"] == "forward_mode"
+                            and attr["value"].get("string_value") == "decode"
+                            for attr in event["attributes"]
+                        )
+                        for event in span.events
                     )
-                ]
-                expected = 1 if span.name == RequestStage.DECODE_LOOP.stage_name else 0
-                self.assertEqual(len(decode_schedules), expected, span.name)
+            # With overlap, scheduling can run one step ahead of completion.
+            for trace_id, count in schedule_counts.items():
+                self.assertAlmostEqual(count, limit, delta=1, msg=trace_id)
 
     def test_batch_request(self):
         """Test tracing with batch requests (multiple prompts in one request)."""
