@@ -1343,6 +1343,26 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 # See _force_track_h() for more details.
                 mamba_track_seqlen = _force_track_h(branch)
                 mamba_track_seqlen_aligned = branch
+            elif (
+                getattr(self.tree_cache, "enable_storage", False)
+                and getattr(self.tree_cache, "host_memory_mode", None) == "buffer_only"
+                and not getattr(self.tree_cache, "supports_swa", lambda: False)()
+                and req.bidir_prefix_len < 0
+                and mamba_track_seqlen_aligned == seq_end == len(req.origin_input_ids)
+                and (earlier := mamba_track_seqlen_aligned - checkpoint_grid)
+                > prefix_len
+                and (earlier - prefix_len) % cache_chunk_size == 0
+                and (earlier - prefix_len) % state_chunk_size == 0
+            ):
+                # Identical-prompt lookup caps reuse at input_len - 1. Under
+                # HiCache buffer_only external storage, a cold reload after
+                # eviction has no in-memory radix branch; persisting only the
+                # prompt-end state leaves every reload stuck at the previous
+                # chunk (or 0 at level 2). Step back one grid when an interior
+                # snapshot exists so the first wave stores a reusable near-tail
+                # checkpoint (a subsequent single-grid wave still keeps seq_end).
+                mamba_track_seqlen = _force_track_h(earlier)
+                mamba_track_seqlen_aligned = earlier
             self._advance_state_tracking(
                 req, boundary=mamba_track_seqlen_aligned, track_position=track_position
             )
