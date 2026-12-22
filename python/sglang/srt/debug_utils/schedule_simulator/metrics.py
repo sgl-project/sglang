@@ -36,7 +36,9 @@ class BalancednessRecorder(MetricRecorder):
 
 
 def BatchSizeBalancednessRecorder() -> BalancednessRecorder:
-    return BalancednessRecorder("batch_size_balancedness", lambda gpu: gpu.batch_size())
+    return BalancednessRecorder(
+        "batch_size_balancedness", lambda gpu: gpu.executed_batch_size()
+    )
 
 
 def AttentionComputeBalancednessRecorder() -> BalancednessRecorder:
@@ -52,7 +54,7 @@ class AvgBatchSizeRecorder(MetricRecorder):
 
     def on_step_end(self, step: int, gpu_states: List[GPUState]) -> None:
         for gpu in gpu_states:
-            self._total_running += gpu.batch_size()
+            self._total_running += gpu.executed_batch_size()
             self._num_records += 1
 
     def get_summary(self) -> Dict[str, Any]:

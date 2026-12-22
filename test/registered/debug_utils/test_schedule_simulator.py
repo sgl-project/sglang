@@ -6,6 +6,7 @@ import unittest
 
 from sglang.srt.debug_utils.schedule_simulator import (
     AttentionComputeBalancednessRecorder,
+    AvgBatchSizeRecorder,
     BatchSizeBalancednessRecorder,
     FIFOScheduler,
     GPUState,
@@ -383,6 +384,23 @@ class TestDataSynthesis(CustomTestCase):
 
 
 class TestSimulator(CustomTestCase):
+    def test_executed_batch_includes_finishing_requests(self):
+        """Step-end queue snapshots miss the last token of every request."""
+        sim = Simulator(
+            2,
+            RoundRobinRouter(2),
+            FIFOScheduler(),
+            recorders=[AvgBatchSizeRecorder(), BatchSizeBalancednessRecorder()],
+        )
+        result = sim.run(
+            [SimRequest("a", 2, 1), SimRequest("b", 2, 2), SimRequest("c", 2, 1)]
+        )
+
+        # Executed batches are [2, 1] then [0, 1], producing four tokens.
+        self.assertEqual(result.summary["avg_batch_size"], 1.0)
+        self.assertEqual(result.summary["batch_size_balancedness_mean"], 0.625)
+        self.assertEqual([r.running_count for r in result.step_records], [0, 1, 0, 0])
+
     def test_basic_run(self):
         requests = [
             SimRequest(request_id=f"r{i}", input_len=10, output_len=5)
