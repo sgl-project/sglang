@@ -33,11 +33,13 @@ from sglang.srt.model_executor.weight_checker_comparator import (
 )
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.utils import is_hip
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.layer_ut_utils import init_single_process_dist
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd")
 
 E, H, I, TOPK, TP, BLOCK = 8, 512, 640, 2, 2, 128
 DEVICE = torch.device("cuda")
@@ -208,6 +210,7 @@ class TestFp8MoETpBlockRefine(CustomTestCase):
                 tp_size=4,
             )
 
+    @unittest.skipIf(is_hip(), "TMA is a CUDA feature")
     def test_triton_down_tma(self):
         # A tuned down config with USE_TMA pre-quantizes the down activation;
         # its groups must follow w2's refined K block.
@@ -235,6 +238,7 @@ class TestFp8MoETpBlockRefine(CustomTestCase):
         ):
             self._build()
 
+    @unittest.skipIf(is_hip(), "AITER pads such shards, so the check is off")
     def test_startup_check_defers_to_fp8_moe(self):
         # The startup check runs after weights load; for fp8 checkpoints
         # Fp8MoEMethod decides at weight creation instead.
