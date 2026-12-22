@@ -42,7 +42,15 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.capture
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
     checkCudaErrors,
 )
-from sglang.srt.utils import get_device_module, is_hip, is_mlu, is_musa, is_npu, is_xpu
+from sglang.srt.utils import (
+    get_device_module,
+    is_cuda_alike,
+    is_hip,
+    is_mlu,
+    is_musa,
+    is_npu,
+    is_xpu,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
@@ -376,6 +384,7 @@ class BreakableCUDAGraph:
     ) -> None:
         self._segments: list[Any] = []
         self._break_fns: list[Callable[[], Any]] = []
+        self._last_pool = None
         self._deduped_cuda_graph = deduped_cuda_graph
         self._hicache_graph_events = hicache_graph_events
         self._hicache_wait_nodes = []
@@ -407,6 +416,17 @@ class BreakableCUDAGraph:
                 self._hicache_graph_events.find_wait_nodes(graph)
             )
 
+    def reset(self) -> None:
+        """Release segments even when cyclic GC is frozen."""
+        for seg in self._segments:
+            # A closed dedup registry already reset and dropped original_graph.
+            graph = seg if self._deduped_cuda_graph is None else seg.original_graph
+            if graph is not None:
+                graph.reset()
+        self._segments.clear()
+        self._break_fns.clear()
+        self._hicache_wait_nodes.clear()
+
 
 class BreakableCUDAGraphCapture:
     """Context manager that captures the enclosed code as one or more
@@ -426,6 +446,9 @@ class BreakableCUDAGraphCapture:
         stream: torch.Stream | None = None,
         capture_error_mode: str = "global",
         segment_capture: Optional[Callable[..., AbstractContextManager]] = None,
+        segment_graph_factory: Optional[Callable[[], Any]] = None,
+        *,
+        flush_cache: bool = False,
     ):
         assert isinstance(cuda_graph, BreakableCUDAGraph), (
             "cuda_graph must be a BreakableCUDAGraph"
@@ -434,6 +457,7 @@ class BreakableCUDAGraphCapture:
         self._pool = pool if pool is not None else (0, 0)
         self._stream = stream
         self._capture_error_mode = capture_error_mode
+        self._flush_cache = flush_cache
         # A torch.cuda.graph-compatible context factory that captures each
         # segment, such as the memory saver's pauseable capture; None calls
         # capture_begin/capture_end directly.
@@ -445,8 +469,21 @@ class BreakableCUDAGraphCapture:
         self._forked_token = None
         self._current_graph = None
         self._current_graph_needs_instantiate = False
+        self._arc_capture_ctx = None
+        # Makes each segment's graph on the plain path; None: the device graph class.
+        self._segment_graph_factory = segment_graph_factory
 
     def __enter__(self):
+        # A reset graph needs both allocators to drop its drained pool. On a
+        # retained pool, flush after each shape's warmups to limit fragmentation.
+        reuse_after_reset = (
+            self._pool != (0, 0)
+            and self._pool == self.cuda_graph._last_pool
+            and not self.cuda_graph._segments
+        )
+        if (self._flush_cache or reuse_after_reset) and is_cuda_alike():
+            get_device_module().empty_cache()
+            torch._C._host_emptyCache()
         _install_wait_stream_hook()
         if self._stream is not None:
             self._stream_ctx = get_device_module().stream(self._stream)
@@ -458,11 +495,12 @@ class BreakableCUDAGraphCapture:
         )
         self._forked_token = _forked_streams_var.set(set())
         self._begin_new_segment()
+        self.cuda_graph._last_pool = self._pool
         return self
 
     def __exit__(self, *args: object):
         try:
-            self._end_current_segment()
+            self._end_current_segment(exc_info=args if args[0] is not None else None)
         finally:
             _forked_streams_var.reset(self._forked_token)
             _current_stream_var.reset(self._stream_token)
@@ -501,6 +539,9 @@ class BreakableCUDAGraphCapture:
             except TypeError:
                 graph = graph_cls()
                 self._current_graph_needs_instantiate = False
+        elif self._segment_graph_factory is not None:
+            graph = self._segment_graph_factory()
+            self._current_graph_needs_instantiate = False
         else:
             graph = graph_cls()
             self._current_graph_needs_instantiate = False
@@ -516,13 +557,19 @@ class BreakableCUDAGraphCapture:
         elif _is_xpu:
             # torch.xpu.XPUGraph.capture_begin takes only an optional pool.
             graph.capture_begin(pool=self._pool)
+            from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
+                arc_allreduce_graph_capture,
+            )
+
+            self._arc_capture_ctx = arc_allreduce_graph_capture()
+            self._arc_capture_ctx.__enter__()
         else:
             graph.capture_begin(
                 pool=self._pool, capture_error_mode=self._capture_error_mode
             )
         self._current_graph = graph
 
-    def _end_current_segment(self) -> None:
+    def _end_current_segment(self, exc_info=None) -> None:
         # Auto-join any side streams forked during this segment but not joined.
         main_stream = get_current_stream()
         forked = _forked_streams_var.get()
@@ -532,6 +579,13 @@ class BreakableCUDAGraphCapture:
                 if _is_stream_capturing(side):
                     _original_wait_stream(main_stream, side)
             forked.clear()
+        if self._arc_capture_ctx is not None:
+            ctx = self._arc_capture_ctx
+            self._arc_capture_ctx = None
+            if exc_info is not None:
+                ctx.__exit__(*exc_info)
+            else:
+                ctx.__exit__(None, None, None)
         graph = self._current_graph
         assert graph is not None
         # A segment that enqueued no kernels (back-to-back breaks, or a segment
