@@ -2066,6 +2066,246 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                             arch, ServerArgs(model_path="dummy", **invalid), config
                         )
 
+    def test_deterministic_bf16_moe_runner_selection_and_guards(self):
+        """Under --enable-deterministic-inference on SM100/103/107, unquantized
+        BF16 MoE models resolve auto -> flashinfer_batch_invariant (and disable
+        shared-expert fusion), falling back to triton when opted out or on
+        unsupported archs/configs."""
+        from sglang.srt.environ import envs
+
+        moe_extra = {"num_experts": 16, "num_experts_per_tok": 2}
+        with (
+            override_platform(
+                is_cuda=True,
+                is_hip=False,
+                is_sail=False,
+                is_sm100=True,
+                device_sm=100,
+                has_flashinfer=True,
+            ),
+            patch(
+                "sglang.srt.batch_invariant_ops.flashinfer_support.has_flashinfer_bi_moe_bf16",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.batch_invariant_ops.flashinfer_support.flashinfer_bi_moe_bf16_sm_supported",
+                side_effect=lambda sm: sm in (100, 103, 107),
+            ),
+        ):
+            # Model override sets flashinfer_trtllm on SM100 by default; under
+            # deterministic inference it resolves to flashinfer_batch_invariant.
+            default = self._construct(
+                "Qwen3MoeForCausalLM", "qwen3_moe", config_extra=moe_extra
+            )
+            det = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=moe_extra,
+                enable_deterministic_inference=True,
+            )
+            self.assertEqual(
+                self._resolved(default, "moe_runner_backend"), "flashinfer_trtllm"
+            )
+            self.assertEqual(
+                self._resolved(det, "moe_runner_backend"), "flashinfer_batch_invariant"
+            )
+            self.assertTrue(self._resolved(det, "disable_shared_experts_fusion"))
+
+            # Models without an SM100 trtllm override (e.g. Mixtral) also select
+            # flashinfer_batch_invariant under deterministic inference.
+            mixtral_det = self._construct(
+                "MixtralForCausalLM",
+                "mixtral",
+                config_extra={"num_local_experts": 8, "num_experts_per_tok": 2},
+                enable_deterministic_inference=True,
+            )
+            self.assertEqual(
+                self._resolved(mixtral_det, "moe_runner_backend"),
+                "flashinfer_batch_invariant",
+            )
+
+            # Dense models keep moe_runner_backend untouched ("auto").
+            dense_det = self._construct(
+                "Qwen3ForCausalLM",
+                "qwen3",
+                enable_deterministic_inference=True,
+            )
+            self.assertEqual(self._resolved(dense_det, "moe_runner_backend"), "auto")
+
+            # Attention-only LoRA still allows flashinfer_batch_invariant on MoE,
+            # while MoE-targeted LoRA falls back off it.
+            attn_lora = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=moe_extra,
+                enable_deterministic_inference=True,
+                enable_lora=True,
+                max_lora_rank=8,
+                lora_target_modules=["q_proj", "v_proj"],
+            )
+            self.assertEqual(
+                self._resolved(attn_lora, "moe_runner_backend"),
+                "flashinfer_batch_invariant",
+            )
+            moe_lora = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=moe_extra,
+                enable_deterministic_inference=True,
+                enable_lora=True,
+                max_lora_rank=8,
+                lora_backend="triton",
+                lora_target_modules=["gate_proj", "down_proj"],
+            )
+            self.assertEqual(self._resolved(moe_lora, "moe_runner_backend"), "triton")
+
+            # Opt-out env var restores the triton fallback.
+            with envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.override(False):
+                opted_out = self._construct(
+                    "Qwen3MoeForCausalLM",
+                    "qwen3_moe",
+                    config_extra=moe_extra,
+                    enable_deterministic_inference=True,
+                )
+                self.assertEqual(
+                    self._resolved(opted_out, "moe_runner_backend"), "triton"
+                )
+
+            # --rl-on-policy-target keeps auto on triton for trainer bitwise
+            # parity, while still honoring an explicit flashinfer_batch_invariant.
+            rl_auto = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=moe_extra,
+                rl_on_policy_target="fsdp",
+            )
+            self.assertEqual(self._resolved(rl_auto, "moe_runner_backend"), "triton")
+            rl_explicit = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=moe_extra,
+                rl_on_policy_target="fsdp",
+                moe_runner_backend="flashinfer_batch_invariant",
+            )
+            self.assertEqual(
+                self._resolved(rl_explicit, "moe_runner_backend"),
+                "flashinfer_batch_invariant",
+            )
+
+            # Unsupported SM10x sub-arch (e.g. SM101) falls back to triton.
+            with override_platform(device_sm=101):
+                sm101 = self._construct(
+                    "Qwen3MoeForCausalLM",
+                    "qwen3_moe",
+                    config_extra=moe_extra,
+                    enable_deterministic_inference=True,
+                )
+                self.assertEqual(self._resolved(sm101, "moe_runner_backend"), "triton")
+
+            # Checkpoint-owned quantization (server_args.quantization left None,
+            # e.g. MiMoV2 FP8 or compressed-tensors FP8) is NOT misclassified as
+            # BF16: it keeps its FP8 runner and rejects explicit
+            # flashinfer_batch_invariant.
+            mimo_fp8_extra = {
+                **moe_extra,
+                "hybrid_layer_pattern": [1, 1],
+                "quantization_config": {"quant_method": "fp8"},
+            }
+            mimo_fp8_det = self._construct(
+                "MiMoV2ForCausalLM",
+                "qwen3_moe",
+                config_extra=mimo_fp8_extra,
+                enable_deterministic_inference=True,
+            )
+            self.assertEqual(
+                self._resolved(mimo_fp8_det, "moe_runner_backend"),
+                "flashinfer_trtllm",
+            )
+            ct_fp8_extra = {**moe_extra, "quantization_config": self._FP8_QUANT}
+            with self.assertRaisesRegex(ValueError, "unquantized bfloat16 MoE only"):
+                self._construct(
+                    "Qwen3MoeForCausalLM",
+                    "qwen3_moe",
+                    config_extra=ct_fp8_extra,
+                    enable_deterministic_inference=True,
+                    moe_runner_backend="flashinfer_batch_invariant",
+                )
+
+            # Explicit flashinfer_trtllm with deterministic BF16 MoE raises.
+            with self.assertRaisesRegex(ValueError, "batch-size dependent"):
+                self._construct(
+                    "Qwen3MoeForCausalLM",
+                    "qwen3_moe",
+                    config_extra=moe_extra,
+                    enable_deterministic_inference=True,
+                    moe_runner_backend="flashinfer_trtllm",
+                )
+
+            # Inkling bypasses FusedMoE.forward for unquantized BF16 experts and
+            # reads w13_weight directly in checkpoint order, so auto stays off BI
+            # and explicit flashinfer_batch_invariant is rejected.
+            inkling_extra = {**moe_extra, "local_layer_ids": [0]}
+            inkling_det = self._construct(
+                "InklingForConditionalGeneration",
+                "qwen3_moe",
+                config_extra=inkling_extra,
+                enable_deterministic_inference=True,
+            )
+            self.assertEqual(self._resolved(inkling_det, "moe_runner_backend"), "auto")
+            with self.assertRaisesRegex(
+                ValueError,
+                "does not support architecture 'InklingForConditionalGeneration'",
+            ):
+                self._construct(
+                    "InklingForConditionalGeneration",
+                    "qwen3_moe",
+                    config_extra=inkling_extra,
+                    enable_deterministic_inference=True,
+                    moe_runner_backend="flashinfer_batch_invariant",
+                )
+
+            # Explicit flashinfer_batch_invariant rejects invalid combinations.
+            for bad_kwargs, err in (
+                (
+                    {"enable_deterministic_inference": False},
+                    "requires --enable-deterministic-inference",
+                ),
+                (
+                    {
+                        "enable_deterministic_inference": True,
+                        "tp_size": 2,
+                        "ep_size": 2,
+                    },
+                    "expert parallelism",
+                ),
+                (
+                    {
+                        "enable_deterministic_inference": True,
+                        "quantization": "fp8",
+                    },
+                    "unquantized bfloat16 MoE only",
+                ),
+                (
+                    {
+                        "enable_deterministic_inference": True,
+                        "enable_lora": True,
+                        "max_lora_rank": 8,
+                        "lora_backend": "triton",
+                        "lora_target_modules": ["gate_proj", "down_proj"],
+                    },
+                    "LoRA targeting MoE expert modules",
+                ),
+            ):
+                with self.subTest(bad_kwargs=bad_kwargs):
+                    with self.assertRaisesRegex(ValueError, err):
+                        self._construct(
+                            "Qwen3MoeForCausalLM",
+                            "qwen3_moe",
+                            config_extra=moe_extra,
+                            moe_runner_backend="flashinfer_batch_invariant",
+                            **bad_kwargs,
+                        )
+
 
 class TestDeclarationValidation(CustomTestCase):
     def test_declarations_never_mutate_server_args(self):
