@@ -1,7 +1,8 @@
 """Sequence-parallel Muse Spark prefill on ROCm, with Ulysses all-to-all attention.
 
-Plain EXTEND batches of at least ``SP_MIN_TOKENS`` tokens run the norms, residuals, router and the replicated
-pooler / unpooler on 1/TP of the tokens (each rank keeps a contiguous shard, padded to a multiple of TP).
+Plain EXTEND batches of at least ``SP_MIN_TOKENS`` tokens (``SGLANG_ROCM_MUSE_SP_MIN_TOKENS``, 2048 by default) run
+the norms, residuals, router and the replicated pooler / unpooler on 1/TP of the tokens (each rank keeps a contiguous
+shard, padded to a multiple of TP).
 Attention and the experts still see every token:
 
 * Ulysses (``SGLANG_ROCM_MUSE_PREFILL_ULYSSES``): each rank projects its own token shard for every head with the
@@ -44,10 +45,16 @@ from sglang.kernels.ops.gemm.fp8w_small_m_gemm import quantize_weight
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.rocm_muse_spark.mxfp4_moe import _mx_ru_quant
+
+try:
+    from sglang.srt.rocm_muse_spark.mxfp4_moe import _mx_ru_quant
+except ImportError:  # no aiter (CPU-only hosts / unit tests): the MX gather kernels below are never launched
+    _mx_ru_quant = None
 from sglang.srt.runtime_context import get_parallel
 
-SP_MIN_TOKENS = 2048
+# Token cutoff of a sequence-parallel EXTEND forward; below it the batch runs replicated under TP. 2048 by default;
+# the eager TP path is 20-25 ms slower than SP at 1024 tokens on gfx1250, so a recipe may set 1024.
+SP_MIN_TOKENS = envs.SGLANG_ROCM_MUSE_SP_MIN_TOKENS.get()
 # Pipelined Ulysses row chunks, measured on MI355X per layer (check_ulysses_pipeline.py): shards from
 # ULYSSES_PIPELINE_MIN_ROWS (2048-row shards in two chunks run 7 % slower, 3072-row ones 9 % faster) are cut into
 # 2..ULYSSES_MAX_CHUNKS near-equal chunks of about ULYSSES_CHUNK_ROWS (whole waves of the [8192, 8192] O GEMM).
