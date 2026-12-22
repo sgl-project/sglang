@@ -41,6 +41,10 @@ class Memory(msgspec.Struct):
                 "https://www.alphaxiv.org/abs/2611.flashstate, code "
                 "https://github.com/FutureMLS-Lab/FlashStates, project page "
                 "https://flashstates.ai), and acts as 'lru' on other models. "
+                "'flash_gdsf' extends 'state_cost' across both L1 (device) and "
+                "L2 (host) recurrent-state tiers with frequency/fork-aware GDSF "
+                "scoring, L2 nursery protection, and orphan-KV unit reclamation, "
+                "and acts as 'lru' on non-hybrid models. "
                 "See "
                 "https://docs.sglang.io/docs/advanced_features/radix_eviction_policy "
                 "for what each policy optimizes for."
@@ -63,7 +67,9 @@ class Memory(msgspec.Struct):
                 "next_prompt_estimate (ints, tokens), e.g. "
                 "'{\"threshold\": 4096, \"next_prompt_estimate\": 512}'; 'state_cost' "
                 "takes the prefill cost coefficients d and e (floats, only their ratio "
-                'matters), e.g. \'{"d": 1.862e-5, "e": 3.33e-6}\'. An '
+                'matters), e.g. \'{"d": 1.862e-5, "e": 3.33e-6}\'; \'flash_gdsf\' '
+                "takes d, e, alpha, alpha_l1, alpha_l2, init_weight, fork_bonus, "
+                "freq_cap, l1_nursery_frac, and l2_nursery_frac. An "
                 "unrecognized key fails at startup, naming the key and the "
                 "policy. See "
                 "https://docs.sglang.io/docs/advanced_features/radix_eviction_policy#policy-parameters "

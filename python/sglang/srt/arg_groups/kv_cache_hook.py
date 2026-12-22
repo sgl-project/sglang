@@ -727,6 +727,16 @@ def handle_cache_compatibility(server_args: Any) -> None:
         # Building the strategy checks its cost coefficients.
         StateCostStrategy(**(cfg.radix_eviction_policy_config or {}))
 
+    if cfg.radix_eviction_policy == "flash_gdsf":
+        from sglang.srt.mem_cache.evict_policy import FlashGDSFStrategy
+
+        FlashGDSFStrategy(**(cfg.radix_eviction_policy_config or {}))
+        if cfg.enable_hierarchical_cache and cfg.hicache_write_policy == "write_back":
+            raise ValueError(
+                "--radix-eviction-policy flash_gdsf with --enable-hierarchical-cache "
+                "requires --hicache-write-policy write_through or write_through_selective"
+            )
+
     if cfg.enable_hierarchical_cache and cfg.disable_radix_cache:
         raise ValueError(
             "The arguments enable-hierarchical-cache and disable-radix-cache are mutually exclusive "

@@ -39,6 +39,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
     _dfs_weight_order,
 )
+from sglang.srt.mem_cache.evict_policy import FlashGDSFStrategy
 from sglang.srt.mem_cache.events import KVCacheEventRecorder
 from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
@@ -72,6 +73,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
     node_component_records,
     windows_stand_alone,
 )
+from sglang.srt.mem_cache.unified_cache.flash_gdsf import FlashGDSFTracker
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BufferBackupSnapshot,
     BufferBackupState,
@@ -117,9 +119,54 @@ class StorageBackupSpec(NamedTuple):
 
 
 class UnifiedTreeNode:
+    __slots__ = (
+        "children",
+        "parent",
+        "key",
+        "component_types",
+        "component_data",
+        "last_access_time",
+        "creation_time",
+        "hash_value",
+        "event_hash_value",
+        "hit_count",
+        "_tlru_cached_prefix_len",
+        "_tlru_history_len",
+        "external_cache_stored",
+        "priority",
+        "lru_prev",
+        "lru_next",
+        "id",
+        "write_through_pending_id",
+        "write_back_queued",
+        "load_back_pending_id",
+        "rotation_base",
+        "_fgdsf_holds_state",
+        "_fgdsf_states_below",
+        "_fgdsf_state_branches",
+        "_fgdsf_mamba_hits",
+        "_fgdsf_ever_forked",
+        "_fgdsf_stamp_l1",
+        "_fgdsf_stamp_l2",
+        "_fgdsf_host_enter_seq",
+        "_fgdsf_depth",
+        "_fgdsf_live_l1",
+        "_fgdsf_live_l2",
+    )
     counter = 0
 
     def __init__(self, tree_components: tuple[ComponentType, ...], priority: int = 0):
+        self._fgdsf_holds_state = False
+        self._fgdsf_states_below = 0
+        self._fgdsf_state_branches = 0
+        self._fgdsf_mamba_hits = 0
+        self._fgdsf_ever_forked = False
+        self._fgdsf_stamp_l1 = 0.0
+        self._fgdsf_stamp_l2 = 0.0
+        self._fgdsf_host_enter_seq = 0
+        self._fgdsf_depth = 0
+        self._fgdsf_live_l1: Optional[float] = None
+        self._fgdsf_live_l2: Optional[float] = None
         # Plain dict (not defaultdict): a missing-key read must raise, never
         # silently mint an unregistered node outside the TreeCore arena.
         self.children: dict[Any, UnifiedTreeNode] = {}
@@ -269,6 +316,18 @@ class _JointEvictionWalk:
 
 
 class UnifiedLRUList:
+    __slots__ = (
+        "component_type",
+        "_pt",
+        "head",
+        "tail",
+        "cache",
+        "_score_index",
+        "_is_referenced",
+        "mid",
+        "cursor",
+    )
+
     def __init__(
         self,
         component_type: ComponentType,
@@ -285,6 +344,7 @@ class UnifiedLRUList:
         self.head.lru_next[self._pt] = self.tail
         self.tail.lru_prev[self._pt] = self.head
         self.cache: dict[int, UnifiedTreeNode] = {}
+        self._score_index = None
         # Session partition: [head .. mid) holds session-referenced nodes and
         # (mid .. tail] unreferenced ones, so evictions directly walks (tail -> head).
         self._is_referenced = is_referenced
@@ -323,16 +383,22 @@ class UnifiedLRUList:
     def insert_mru(self, node: UnifiedTreeNode):
         assert node.id not in self.cache
         self.cache[node.id] = node
+        if self._score_index is not None:
+            self._score_index.add(node.id)
         self._add_node(node)
 
     def insert_after(self, prev_node: UnifiedTreeNode, node: UnifiedTreeNode):
         assert prev_node.id in self.cache
         assert node.id not in self.cache
         self.cache[node.id] = node
+        if self._score_index is not None:
+            self._score_index.add(node.id)
         self._add_node_after(prev_node, node)
 
     def remove_node(self, node: UnifiedTreeNode):
         assert node.id in self.cache
+        if self._score_index is not None:
+            self._score_index.remove(node.id)
         del self.cache[node.id]
         self._remove_node(node)
 
@@ -548,6 +614,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self.joint_window_type: Optional[ComponentType] = (
             self.slot_id(TREE_WINDOW) if self._keeps_joint_lru else None
         )
+        self.flash_gdsf: Optional[FlashGDSFTracker] = (
+            FlashGDSFTracker(self, self.eviction_strategy)
+            if isinstance(self.eviction_strategy, FlashGDSFStrategy)
+            and ComponentType.MAMBA in components
+            else None
+        )
 
         self.kv_events = KVCacheEventRecorder(
             enabled=params.enable_kv_cache_events,
@@ -575,6 +647,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 component.evict_device_end()
         # Internal victims awaiting the controller's backup and finish call.
         self._pending_internal_evictions: dict[ComponentType, NodeId] = {}
+        if self.flash_gdsf is not None:
+            self.flash_gdsf.reset()
         # Maintains the NodeId -> active tree node mapping.
         self._node_arena: dict[NodeId, UnifiedTreeNode] = {}
         self.joint_lru = JointLRU() if self._keeps_joint_lru else None
@@ -618,6 +692,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             )
             for ct in self.component_types
         }
+        if self.flash_gdsf is not None and not self.enable_session_radix_cache:
+            ct = self.flash_gdsf.state_component
+            self.flash_gdsf.bind_lrus(self.lru_lists[ct], self.host_lru_lists[ct])
         # Full KV on both tiers -> redundant host copy, reclaimed first by
         # write_back; insertion-ordered dict keeps victims TP-deterministic.
         self.full_host_duplicates: dict[NodeId, UnifiedTreeNode] = {}
@@ -1713,6 +1790,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         for component in self.components:
             component.redistribute_on_node_split(new_parent=new_node, child=child)
+        if self.flash_gdsf is not None:
+            self.flash_gdsf.split(new_node, child)
         new_node.parent.children[key.child_key(self.page_size)] = new_node
 
         # Buffer-mode dependencies are tracked by the cache, without an ack here.
@@ -1762,6 +1841,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         new_node = self._new_node(priority=priority)
         new_node.parent = parent
         new_node.key = key
+        if self.flash_gdsf is not None:
+            new_node._fgdsf_depth = parent._fgdsf_depth + len(key)
         if self.tlru_bookkeeping:
             _set_tlru_lens_and_raise_history(new_node, parent)
         # Chain-constant under sharding: the pre-flight decline in
@@ -1771,6 +1852,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         new_node.rotation_base = rotation_base
         new_node.component_data[BASE_COMPONENT_TYPE].value = value.clone()
         parent.children[key.child_key(self.page_size)] = new_node
+        if self.flash_gdsf is not None and len(parent.children) > 1:
+            self.flash_gdsf.on_node_forked(parent)
         self.component_evictable_size_[BASE_COMPONENT_TYPE] += self.components_by_type[
             BASE_COMPONENT_TYPE
         ].reclaimable_value_len(new_node)
@@ -1814,6 +1897,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Update both device and host leaf sets for a node."""
         if self._is_device_leaf(node):
             self.evictable_device_leaves.add(node)
+            if self.flash_gdsf is not None:
+                self.flash_gdsf.evictable_leaf(node)
         else:
             self.evictable_device_leaves.discard(node)
 
@@ -2244,8 +2329,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         device_frees: dict[ComponentType, list[torch.Tensor]],
         host_frees: dict[ComponentType, list[torch.Tensor]],
         cache_actions: list[CacheAction | ComponentAction],
+        delete_ancestors: bool = True,
     ) -> None:
-        """Delete a device leaf that has no host backup, freeing all layers."""
+        """Delete a device leaf that has no host backup, freeing all layers,
+        and the tombstone ancestors it leaves childless unless the caller is
+        already walking up."""
         self._release_all_component_layers(
             node,
             StorageMedium.GPU,
@@ -2257,6 +2345,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         parent = node.parent
         self._remove_leaf_from_parent(node)
         self._update_evictable_leaf_sets(parent)
+        if not delete_ancestors:
+            return
         self._iteratively_delete_tombstone_leaf(
             node,
             tracker,
@@ -2517,6 +2607,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._for_each_component_lru(
             node, UnifiedLRUList.insert_mru, target=EvictLayer.HOST, skip_existing=True
         )
+        if (
+            self.flash_gdsf is not None
+            and node.component_data[self.flash_gdsf.state_component].host_value
+            is not None
+        ):
+            self.flash_gdsf.on_mamba_host_enter(node)
         self._update_evictable_leaf_sets(node.parent)
 
     def _cascade_evict(
@@ -2565,6 +2661,85 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             node.component_data[BASE_COMPONENT_TYPE].value = None
 
         self._update_evictable_leaf_sets(node)
+
+        fgdsf = self.flash_gdsf
+        if (
+            fgdsf is not None
+            and target is EvictLayer.DEVICE
+            and trigger.component_type == fgdsf.state_component
+            and not fgdsf.holds(node)
+        ):
+            self._release_unit_kv(
+                node, tracker, device_frees, host_frees, cache_actions
+            )
+
+    def _release_unit_kv(
+        self,
+        node: UnifiedTreeNode,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+        host_frees: dict[ComponentType, list[torch.Tensor]],
+        cache_actions: list[CacheAction | ComponentAction],
+    ) -> None:
+        """Unit eviction: ``node`` lost its state. Reclaim device KV that no
+        live state serves anymore: ``node``'s subtree when stateless, plus its
+        stateless ancestors up to the nearest one whose subtree still holds a
+        state. Locked nodes retain their KV and that of their ancestors."""
+        fgdsf = self.flash_gdsf
+        if (
+            fgdsf is None
+            or node is self.root_node
+            or fgdsf.subtree_holds(node)
+            or (self.enable_hicache and self.is_write_back)
+        ):
+            return
+        top = node
+        while top.parent is not self.root_node and not fgdsf.subtree_holds(top.parent):
+            top = top.parent
+        subtree = [top]
+        for cur in subtree:
+            subtree.extend(cur.children.values())
+        if self.enable_hicache:
+            for leaf in reversed(subtree):
+                if not self.can_reclaim_unit_device_leaf(leaf):
+                    continue
+                if leaf.backuped:
+                    self._demote(
+                        leaf,
+                        tracker,
+                        device_frees,
+                        host_frees,
+                        cache_actions=cache_actions,
+                    )
+                else:
+                    self._delete_unbacked_device_leaf(
+                        leaf,
+                        tracker,
+                        device_frees,
+                        host_frees,
+                        cache_actions=cache_actions,
+                        delete_ancestors=False,
+                    )
+            return
+        for leaf in [cur for cur in subtree if not cur.children]:
+            if not any(cd.lock_ref > 0 for cd in leaf.component_data):
+                self._delete_unbacked_device_leaf(
+                    leaf, tracker, device_frees, host_frees, cache_actions=cache_actions
+                )
+
+    def can_reclaim_unit_device_leaf(self, node: UnifiedTreeNode) -> bool:
+        if (
+            not self._is_device_leaf(node)
+            or node.write_through_pending_id is not None
+            or node.load_back_pending_id is not None
+            or any(cd.host_lock_ref > 0 for cd in node.component_data)
+        ):
+            return False
+        if node.backuped:
+            return True
+        return not node.children and not any(
+            cd.host_value is not None for cd in node.component_data
+        )
 
     def _is_cascade_evict_leaf(self, node: UnifiedTreeNode, target: EvictLayer) -> bool:
         if target == EvictLayer.DEVICE:
@@ -2713,6 +2888,21 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             has_device = cur.component_data[ct].value is not None
             has_host = cur.component_data[ct].host_value is not None
 
+            fgdsf = self.flash_gdsf
+            if fgdsf is not None and not self.enable_hicache and not fgdsf.holds(cur):
+                # A childless node without a live state serves no future prefix.
+                parent = cur.parent
+                self._delete_unbacked_device_leaf(
+                    cur,
+                    tracker,
+                    device_frees,
+                    host_frees,
+                    cache_actions=cache_actions,
+                    delete_ancestors=False,
+                )
+                cur = parent
+                continue
+
             if has_device:
                 self._update_evictable_leaf_sets(cur)
                 break
@@ -2824,6 +3014,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if len(node.children) > 0:
             return False
         return True
+
+    def live_ancestor(self, node: UnifiedTreeNode) -> UnifiedTreeNode:
+        """Nearest ancestor of ``node`` still in the tree (unit eviction may
+        delete stateless ancestors together with a leaf)."""
+        parent = node.parent
+        while parent is not self.root_node and parent.id not in self._node_arena:
+            parent = parent.parent
+        return parent
 
     # ==== HiCache ====
 
@@ -2939,11 +3137,15 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         new_node.parent = node
         new_node.key = key
         new_node.rotation_base = rotation_base
+        if self.flash_gdsf is not None:
+            new_node._fgdsf_depth = node._fgdsf_depth + len(key)
         if self.tlru_bookkeeping:
             _set_tlru_lens_and_raise_history(new_node, node)
         new_node.hash_value = hash_value
         new_node.component_data[BASE_COMPONENT_TYPE].host_value = host_value.clone()
         node.children[child_key] = new_node
+        if self.flash_gdsf is not None and len(node.children) > 1:
+            self.flash_gdsf.on_node_forked(node)
         self._update_evictable_leaf_sets(new_node)
         self._update_evictable_leaf_sets(node)
         result.inserted_host_node = new_node.id
@@ -3464,6 +3666,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             self.component_protected_size_[component_type] += ledger
         else:
             self.component_evictable_size_[component_type] += ledger
+        fgdsf = self.flash_gdsf
+        if fgdsf is not None and component_type == fgdsf.state_component:
+            fgdsf.state_changed(node)
+            fgdsf.on_mamba_insert(node, reused_prefix=False)
 
     def adjust_component_size(
         self, node_id: NodeId, component_type: ComponentType, delta: int
@@ -3766,6 +3972,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     f"[Ongoing] node {node.id} load_back_pending_id="
                     f"{node.load_back_pending_id} has no live load-back"
                 )
+
+        # ── PART 6: Flash-GDSF bookkeeping ──
+        if self.flash_gdsf is not None:
+            self.flash_gdsf.check(E)
 
         if errors:
             msg = (

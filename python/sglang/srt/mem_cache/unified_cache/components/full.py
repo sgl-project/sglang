@@ -193,11 +193,21 @@ class FullComponent(TreeComponent):
         self._ensure_eviction_strategy()
         self._evict_device_request_cnt = request_cnt
         self._evict_device_last_node = None
-        self._evict_device_heap = [
+        # Flash-GDSF drains unserved orphan KV leaves first and builds the live
+        # leaf heap only if orphan reclamation alone is insufficient.
+        self._evict_device_heap = (
+            None
+            if getattr(self.tree_core, "flash_gdsf", None) is not None
+            else self._device_leaf_heap()
+        )
+
+    def _device_leaf_heap(self) -> list:
+        heap = [
             (self.session_ref_eviction_strategy(n), n)
             for n in self.tree_core.evictable_device_leaves
         ]
-        heapq.heapify(self._evict_device_heap)
+        heapq.heapify(heap)
+        return heap
 
     def _evict_device_next_node(
         self,
@@ -208,16 +218,28 @@ class FullComponent(TreeComponent):
     ) -> Optional[NodeId]:
         ct = self.component_type
         lv = self._evict_device_last_node
+        parent = None if lv is None else lv.parent
+        fgdsf = getattr(self.tree_core, "flash_gdsf", None)
+        if fgdsf is not None and parent is not None:
+            parent = self.tree_core.live_ancestor(lv)
         if (
-            lv is not None
-            and lv.parent is not None
-            and self.tree_core._is_device_walk_candidate(lv.parent)
+            parent is not None
+            and self._evict_device_heap is not None
+            and self.tree_core._is_device_walk_candidate(parent)
         ):
             heapq.heappush(
                 self._evict_device_heap,
-                (self.session_ref_eviction_strategy(lv.parent), lv.parent),
+                (self.session_ref_eviction_strategy(parent), parent),
             )
         self._evict_device_last_node = None
+        if fgdsf is not None and tracker[ct] < self._evict_device_request_cnt:
+            # Unserved orphan KV leaves always go before live leaves.
+            x = fgdsf.next_dead_leaf()
+            if x is not None:
+                self._evict_device_last_node = x
+                return x.id
+            if self._evict_device_heap is None:
+                self._evict_device_heap = self._device_leaf_heap()
         while tracker[ct] < self._evict_device_request_cnt and self._evict_device_heap:
             _, x = heapq.heappop(self._evict_device_heap)
             if not self.tree_core._is_device_walk_candidate(x):
@@ -231,11 +253,20 @@ class FullComponent(TreeComponent):
         self._evict_device_last_node = None
         self._host_eviction_heap = None
 
+    def _host_evict_key(self, n: UnifiedTreeNode):
+        fgdsf = getattr(self.tree_core, "flash_gdsf", None)
+        if fgdsf is not None:
+            return (
+                fgdsf.host_kv_eviction_tier(n),
+                self.session_ref_eviction_strategy(n),
+            )
+        return self.session_ref_eviction_strategy(n)
+
     def on_host_leaf_added(self, node: UnifiedTreeNode) -> None:
         if self._host_eviction_heap is not None:
             heapq.heappush(
                 self._host_eviction_heap,
-                (self.session_ref_eviction_strategy(node), node),
+                (self._host_evict_key(node), node),
             )
 
     def drive_host_eviction(
@@ -252,7 +283,7 @@ class FullComponent(TreeComponent):
             return
         if self._host_eviction_heap is None:
             self._host_eviction_heap = [
-                (self.session_ref_eviction_strategy(n), n)
+                (self._host_evict_key(n), n)
                 for n in self.tree_core.evictable_host_leaves
             ]
             heapq.heapify(self._host_eviction_heap)

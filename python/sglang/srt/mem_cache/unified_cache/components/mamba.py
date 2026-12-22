@@ -185,9 +185,16 @@ class MambaComponent(TreeComponent):
             case LRURefreshPhase.WALKDOWN:
                 return
             case LRURefreshPhase.MATCH_END:
-                if node.component_data[ct].value is not None:
+                cd = node.component_data[ct]
+                if cd.value is not None:
                     self.tree_core.lru_lists[ct].reset_node_mru(node)
                     self._cost_mark_used(node)
+                fgdsf = getattr(self.tree_core, "flash_gdsf", None)
+                if fgdsf is not None and (
+                    cd.value is not None
+                    or (self.tree_core.enable_hicache and cd.host_value is not None)
+                ):
+                    fgdsf.on_mamba_hit(node)
             case LRURefreshPhase.INSERT_END:
                 return
             case _:
@@ -464,11 +471,14 @@ class MambaComponent(TreeComponent):
         if cd.host_value is not None or cd.value is not None:
             result.mamba_exist = True
             return
-        cd.host_value = params.mamba_host_value.clone()
+        self._publish_host_state(node, params.mamba_host_value.clone())
         cd.value = None
         host_lru = self.tree_core.host_lru_lists[ct]
         if not host_lru.in_list(node):
             host_lru.insert_mru(node)
+            fgdsf = getattr(self.tree_core, "flash_gdsf", None)
+            if fgdsf is not None:
+                fgdsf.on_mamba_host_enter(node)
         node.last_access_time = get_and_increase_time_counter()
         result.mamba_exist = False
         self._emit_excess_path_states_eviction(node, cache_actions)
@@ -490,10 +500,8 @@ class MambaComponent(TreeComponent):
             return
         assert params.mamba_value is not None
         if is_new_leaf:
-            node.component_data[self.component_type].value = params.mamba_value
-            self.tree_core.lru_lists[self.component_type].insert_mru(node)
-            self.tree_core.component_evictable_size_[self.component_type] += (
-                self.reclaimable_value_len(node)
+            self.tree_core.set_component_device_value(
+                node.id, self.component_type, params.mamba_value
             )
             self._cost_mark_used(node)
             self._emit_excess_path_states_eviction(node, cache_actions)
@@ -502,12 +510,18 @@ class MambaComponent(TreeComponent):
             self.tree_core.set_component_device_value(
                 node.id, self.component_type, params.mamba_value
             )
+            fgdsf = getattr(self.tree_core, "flash_gdsf", None)
+            if fgdsf is not None:
+                fgdsf.on_mamba_insert(node, reused_prefix=True)
             node.last_access_time = get_and_increase_time_counter()
             self._cost_mark_used(node)
             self._cost_forget_gains(node)
             self._emit_excess_path_states_eviction(node, cache_actions)
             return
         self.tree_core.lru_lists[self.component_type].reset_node_mru(node)
+        fgdsf = getattr(self.tree_core, "flash_gdsf", None)
+        if fgdsf is not None:
+            fgdsf.on_mamba_insert(node, reused_prefix=True)
         node.last_access_time = get_and_increase_time_counter()
         self._cost_mark_used(node)
         result.mamba_exist = True
@@ -644,6 +658,7 @@ class MambaComponent(TreeComponent):
                 host_lru.remove_node(node)
 
         # After device tombstone: if only host_value remains, insert into host LRU
+        fgdsf = getattr(self.tree_core, "flash_gdsf", None)
         if (
             target is EvictLayer.DEVICE
             and cd.value is None
@@ -651,12 +666,33 @@ class MambaComponent(TreeComponent):
         ):
             if not host_lru.in_list(node):
                 host_lru.insert_mru(node)
+                if fgdsf is not None:
+                    fgdsf.on_mamba_host_enter(node)
+
+        if fgdsf is not None:
+            fgdsf.state_changed(node)
 
         return freed, host_freed
+
+    def _publish_host_state(
+        self, node: UnifiedTreeNode, host_value: torch.Tensor
+    ) -> None:
+        node.component_data[self.component_type].host_value = host_value
+        fgdsf = getattr(self.tree_core, "flash_gdsf", None)
+        if fgdsf is not None:
+            fgdsf.state_changed(node)
 
     def _evict_device_start(self, request_cnt: int) -> None:
         """Begin the device-eviction walk from this component's LRU cursor."""
         self._evict_device_request_cnt = request_cnt
+        self._evict_device_use_flash_gdsf = (
+            getattr(self.tree_core, "flash_gdsf", None) is not None
+        )
+        if self._evict_device_use_flash_gdsf:
+            self._evict_device_cursor = None
+            self._evict_device_visited = set()
+            return
+        self._evict_device_visited = None
         if self.state_cost is not None:
             self._cost_begin_walk()
             self._evict_device_cursor = None
@@ -684,6 +720,24 @@ class MambaComponent(TreeComponent):
         from the partition sentinel with session refs on, else it restarts at
         the LRU tail.
         """
+        if getattr(self, "_evict_device_use_flash_gdsf", False):
+            ct = self.component_type
+            if tracker[ct] >= self._evict_device_request_cnt:
+                return None
+            lru = self.tree_core.lru_lists[ct]
+            fgdsf = self.tree_core.flash_gdsf
+            x = fgdsf.pick_mamba_victim(
+                lru, host=False, exclude=self._evict_device_visited
+            )
+            if x is None:
+                return None
+            self._evict_device_visited.add(x)
+            assert x.component_data[ct].value is not None
+            if x in self.tree_core.evictable_device_leaves:
+                return x.id
+            return self._evict_internal_state(
+                x, tracker, device_frees, host_frees, cache_actions
+            )
         if self.state_cost is not None:
             return self._cost_next_node(
                 tracker, device_frees, host_frees, cache_actions
@@ -765,11 +819,14 @@ class MambaComponent(TreeComponent):
 
     def _evict_device_end(self) -> None:
         """Clear the device-eviction walk cursor state."""
-        if self.state_cost is not None:
-            self._cost_heap = []
-        elif self.tree_core.enable_session_radix_cache:
-            self.tree_core.lru_lists[self.component_type].cursor_end()
+        if not getattr(self, "_evict_device_use_flash_gdsf", False):
+            if self.state_cost is not None:
+                self._cost_heap = []
+            elif self.tree_core.enable_session_radix_cache:
+                self.tree_core.lru_lists[self.component_type].cursor_end()
         self._evict_device_cursor = None
+        self._evict_device_use_flash_gdsf = False
+        self._evict_device_visited = None
 
     def _cost_mark_used(self, node: UnifiedTreeNode) -> None:
         """Stamp a state at the watermark: cached, resumed, or released by its
@@ -924,6 +981,9 @@ class MambaComponent(TreeComponent):
                     host_lru = self.tree_core.host_lru_lists[ct]
                     if not host_lru.in_list(node):
                         host_lru.insert_mru(node)
+                        fgdsf = getattr(self.tree_core, "flash_gdsf", None)
+                        if fgdsf is not None:
+                            fgdsf.on_mamba_host_enter(node)
                 self.tree_core._update_evictable_leaf_sets(node)
             return
 
@@ -935,6 +995,9 @@ class MambaComponent(TreeComponent):
         cd.lock_ref -= 1
         if cd.lock_ref == 0:
             if value is not None:
+                fgdsf = getattr(self.tree_core, "flash_gdsf", None)
+                if fgdsf is not None:
+                    fgdsf.on_mamba_release(node)
                 self._cost_mark_used(node)
             self.tree_core._update_evictable_leaf_sets(node)
 
@@ -1611,7 +1674,7 @@ class MambaComponent(TreeComponent):
             if transfers and transfers[0].host_indices is not None:
                 cd = node.component_data[ct]
                 if cd.host_value is None:
-                    cd.host_value = transfers[0].host_indices.clone()
+                    self._publish_host_state(node, transfers[0].host_indices.clone())
                     if cd.value is not None:
                         self.tree_core.mamba_host_duplicates += 1
 
@@ -1660,13 +1723,16 @@ class MambaComponent(TreeComponent):
                     insert_result.mamba_exist = True
                 return
 
-            target_node.component_data[ct].host_value = host_indices.clone()
+            self._publish_host_state(target_node, host_indices.clone())
             if target_node.component_data[ct].value is not None:
                 self.tree_core.mamba_host_duplicates += 1
             else:
                 host_lru = self.tree_core.host_lru_lists[ct]
                 if not host_lru.in_list(target_node):
                     host_lru.insert_mru(target_node)
+                    fgdsf = getattr(self.tree_core, "flash_gdsf", None)
+                    if fgdsf is not None:
+                        fgdsf.on_mamba_host_enter(target_node)
             if insert_result is not None:
                 insert_result.mamba_exist = False
 
@@ -1684,6 +1750,42 @@ class MambaComponent(TreeComponent):
         ct = self.component_type
         host_lru = self.tree_core.host_lru_lists[ct]
         enabled = self.tree_core.enable_session_radix_cache
+        fgdsf = getattr(self.tree_core, "flash_gdsf", None)
+        if fgdsf is not None:
+            visited: set[UnifiedTreeNode] = set()
+            while tracker[ct] < num_tokens:
+                x = fgdsf.pick_mamba_victim(host_lru, host=True, exclude=visited)
+                if x is None:
+                    break
+                visited.add(x)
+                cd = x.component_data[ct]
+                if x in self.tree_core.evictable_host_leaves:
+                    self.tree_core._evict_host_leaf(
+                        x, tracker, device_frees, host_frees, cache_actions=cache_actions
+                    )
+                else:
+                    assert cd.host_value is not None
+                    self.tree_core._evict_component_and_detach_lru(
+                        x,
+                        self,
+                        target=EvictLayer.HOST,
+                        tracker=tracker,
+                        device_frees=device_frees,
+                        host_frees=host_frees,
+                        cache_actions=cache_actions,
+                    )
+                    self.tree_core._cascade_evict(
+                        x,
+                        self,
+                        tracker,
+                        device_frees=device_frees,
+                        host_frees=host_frees,
+                        target=EvictLayer.HOST,
+                        cache_actions=cache_actions,
+                    )
+                    self.tree_core._update_evictable_leaf_sets(x)
+            return
+
         if enabled:
             host_lru.cursor_begin()
             x = host_lru.cursor_next(host_lock=True)
