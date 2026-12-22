@@ -86,6 +86,7 @@ from sglang.srt.mem_cache.layout.token_major import (
     build_mamba_entry_views,
     mamba_entry_bytes,
 )
+from sglang.srt.mem_cache.state_vmm_backing import SlotStateVmmOwner
 from sglang.srt.mem_cache.utils import maybe_init_custom_mem_pool
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_platform
@@ -557,9 +558,12 @@ class ReqToTokenPool:
         # Indices of reqs that already have a req_pool_idx and will reuse
         # their existing slot (e.g. chunked prefill continuing across chunks).
         reusing = [i for i, r in enumerate(reqs) if r.kv.holds_kv]
-        assert all(reqs[i].kv.kv_allocated_len > 0 for i in reusing), (
-            "a reused row must carry allocated KV"
-        )
+        # a streaming row can retain initialized recurrent state after its full-attention tail is evicted
+        assert all(
+            reqs[i].kv.kv_allocated_len > 0
+            or (reqs[i].kv.holds_mamba and not reqs[i].kv.mamba_needs_clear)
+            for i in reusing
+        ), "a reused row must carry allocated KV or initialized recurrent state"
 
         select_index = self.alloc_rows(len(reqs) - len(reusing))
         if select_index is None:
@@ -803,22 +807,23 @@ class MambaPool:
         hv, v_dim, k_dim = cache_params.shape.temporal
         ring_len = mamba2_replayssm_ring_len(num_draft_tokens)
         lead = (num_mamba_layers, num_slots)
-        x_ring = torch.zeros(
-            lead + (hv, ring_len, v_dim),
-            dtype=torch.bfloat16,
-            device=self.device,
-        )
-        b_ring = torch.zeros(
+        backing = self._slot_backing
+
+        def alloc(shape, dtype):
+            if backing is None:
+                return torch.zeros(shape, dtype=dtype, device=self.device)
+            return backing.alloc(shape, dtype, slot_dim=1)
+
+        x_ring = alloc(lead + (hv, ring_len, v_dim), torch.bfloat16)
+        b_ring = alloc(
             lead + (cache_params.mamba2_local_groups, ring_len, k_dim),
-            dtype=torch.bfloat16,
-            device=self.device,
+            torch.bfloat16,
         )
-        dt_ring = torch.zeros(
-            lead + (hv, ring_len), dtype=torch.float32, device=self.device
-        )
-        cursor = torch.zeros(lead, dtype=torch.int32, device=self.device)
+        dt_ring = alloc(lead + (hv, ring_len), torch.float32)
+        cursor = alloc(lead, torch.int32)
         logger.info(
-            "Mamba2 ReplaySSM spec ring allocated (slots=%d, ring_len=%d): %.3fGB",
+            "Mamba2 ReplaySSM spec ring %s (slots=%d, ring_len=%d): %.3fGB",
+            "VA upper bound" if backing is not None else "allocated",
             num_slots,
             ring_len,
             get_tensor_size_bytes([x_ring, b_ring, dt_ring, cursor]) / GB,
@@ -843,6 +848,7 @@ class MambaPool:
         enable_linear_lossless_verify: bool = False,
         replayssm_request_ring: bool = False,
         allocate_intermediate_ssm: bool = True,
+        slot_backing: Optional[SlotStateVmmOwner] = None,
     ):
         conv_state_shape = cache_params.shape.conv
         temporal_state_shape = cache_params.shape.temporal
@@ -856,6 +862,15 @@ class MambaPool:
 
         self.size = size
         self.device = device
+        # With a backing owner, ``size`` is the reserved slot count and the
+        # slot-indexed tensors below are backed after capture (finalize_slots).
+        self._slot_backing = slot_backing
+
+        def slot_zeros(shape, dtype, slot_dim=1):
+            if slot_backing is None:
+                return torch.zeros(size=shape, dtype=dtype, device=device)
+            return slot_backing.alloc(shape, dtype, slot_dim=slot_dim)
+
         self.debug_memory_pool = envs.SGLANG_DEBUG_MEMORY_POOL.get()
         self.enable_linear_replayssm = enable_linear_replayssm
         self.linear_replayssm_cache_len = linear_replayssm_cache_len
@@ -906,9 +921,9 @@ class MambaPool:
                     temporal_state_shape=temporal_state_shape,
                     temporal_dtype=ssm_dtype,
                 )
-                self._raw = torch.zeros(
-                    max_slots * entry_bytes, dtype=torch.uint8, device=device
-                )
+                self._raw = slot_zeros(
+                    (max_slots, entry_bytes), torch.uint8, slot_dim=0
+                ).view(-1)
                 conv_state, temporal_state = build_mamba_entry_views(
                     self._raw,
                     layer_num=num_mamba_layers,
@@ -920,11 +935,7 @@ class MambaPool:
                 )
             else:
                 conv_state = [
-                    torch.zeros(
-                        size=(num_mamba_layers, size + 1) + conv_shape,
-                        dtype=conv_dtype,
-                        device=device,
-                    )
+                    slot_zeros((num_mamba_layers, size + 1) + conv_shape, conv_dtype)
                     for conv_shape in conv_state_shape
                 ]
 
@@ -946,10 +957,8 @@ class MambaPool:
                     # CPU uses a different layout of conv_state for kernel optimization
                     conv_state = _init_amx_conv_state(conv_state)
 
-                temporal_state = torch.zeros(
-                    size=(num_mamba_layers, size + 1) + temporal_state_shape,
-                    dtype=ssm_dtype,
-                    device=device,
+                temporal_state = slot_zeros(
+                    (num_mamba_layers, size + 1) + temporal_state_shape, ssm_dtype
                 )
 
             # GDN ReplaySSM ring buffers (slice 1a). Allocated only when the
@@ -1008,6 +1017,12 @@ class MambaPool:
                 num_slots = (
                     spec_state_size + 1 if self.replayssm_request_ring else size + 1
                 )
+
+                def ring_zeros(shape, dtype):
+                    if self.replayssm_request_ring:
+                        return torch.zeros(size=shape, dtype=dtype, device=device)
+                    return slot_zeros(shape, dtype)
+
                 # Decode records follow the SSM dtype. Spec-verify compact d/k
                 # records follow the activation dtype; g stays fp32.
                 ring_dtype = conv_dtype if enable_linear_replayssm_spec else ssm_dtype
@@ -1028,15 +1043,11 @@ class MambaPool:
                 else:
                     record_len = L
                 if not self.replayssm_spec_fold or cache_params.is_kda:
-                    replayssm_d = torch.zeros(
-                        size=(num_mamba_layers, num_slots, hv, L, v_dim),
-                        dtype=ring_dtype,
-                        device=device,
+                    replayssm_d = ring_zeros(
+                        (num_mamba_layers, num_slots, hv, L, v_dim), ring_dtype
                     )
-                    replayssm_k = torch.zeros(
-                        size=(num_mamba_layers, num_slots, h_k, L, k_dim),
-                        dtype=ring_dtype,
-                        device=device,
+                    replayssm_k = ring_zeros(
+                        (num_mamba_layers, num_slots, h_k, L, k_dim), ring_dtype
                     )
                 # The log-decay gate ring (fp32): per-head SCALAR for the GDN
                 # gate -> [.., record_len]; per-K VECTOR for the KDA gate ->
@@ -1046,11 +1057,7 @@ class MambaPool:
                     if cache_params.is_kda
                     else (num_mamba_layers, num_slots, hv, record_len)
                 )
-                replayssm_g = torch.zeros(
-                    size=g_shape,
-                    dtype=torch.float32,
-                    device=device,
-                )
+                replayssm_g = ring_zeros(g_shape, torch.float32)
                 # KDA still uses raw-input fold-every-commit. GDN materializes
                 # its compact d/k/g history directly and needs no duplicate ring.
                 if enable_linear_replayssm_spec and cache_params.is_kda:
@@ -1069,34 +1076,26 @@ class MambaPool:
                             raise ValueError(
                                 f"spec-verify ring too small: {L} < {min_ring_len}"
                             )
-                    replayssm_rawv = torch.zeros(
-                        size=(num_mamba_layers, num_slots, hv, record_len, v_dim),
-                        dtype=conv_dtype,
-                        device=device,
+                    replayssm_rawv = ring_zeros(
+                        (num_mamba_layers, num_slots, hv, record_len, v_dim), conv_dtype
                     )
-                    replayssm_rawk = torch.zeros(
-                        size=(num_mamba_layers, num_slots, h_k, record_len, k_dim),
-                        dtype=conv_dtype,
-                        device=device,
+                    replayssm_rawk = ring_zeros(
+                        (num_mamba_layers, num_slots, h_k, record_len, k_dim),
+                        conv_dtype,
                     )
-                    replayssm_beta = torch.zeros(
-                        size=(num_mamba_layers, num_slots, hv, record_len),
-                        dtype=torch.float32,
-                        device=device,
+                    replayssm_beta = ring_zeros(
+                        (num_mamba_layers, num_slots, hv, record_len), torch.float32
                     )
                 elif enable_linear_replayssm_spec and ring_dtype != torch.float32:
                     # Low parts of compact D and normalized K. The rings follow
                     # the activation dtype regardless of checkpoint dtype, so
                     # materialization always needs both parts.
-                    replayssm_rawv = torch.zeros(
-                        size=(num_mamba_layers, num_slots, hv, record_len, v_dim),
-                        dtype=conv_dtype,
-                        device=device,
+                    replayssm_rawv = ring_zeros(
+                        (num_mamba_layers, num_slots, hv, record_len, v_dim), conv_dtype
                     )
-                    replayssm_rawk = torch.zeros(
-                        size=(num_mamba_layers, num_slots, h_k, record_len, k_dim),
-                        dtype=conv_dtype,
-                        device=device,
+                    replayssm_rawk = ring_zeros(
+                        (num_mamba_layers, num_slots, h_k, record_len, k_dim),
+                        conv_dtype,
                     )
 
             if speculative_num_draft_tokens is not None:
@@ -1263,7 +1262,7 @@ class MambaPool:
                     else 0.0
                 )
                 logger.info(
-                    f"Mamba Cache is allocated. "
+                    f"Mamba Cache {'VA upper bound' if slot_backing is not None else 'is allocated'}. "
                     f"max_mamba_cache_size: {size}, "
                     f"conv_state size: {get_tensor_size_bytes(conv_state) / GB:.2f}GB, "
                     f"ssm_state size: {get_tensor_size_bytes(temporal_state) / GB:.2f}GB "
@@ -1292,7 +1291,7 @@ class MambaPool:
                     replayssm_cursor=replayssm_cursor,
                 )
                 logger.info(
-                    f"Mamba Cache is allocated. "
+                    f"Mamba Cache {'VA upper bound' if slot_backing is not None else 'is allocated'}. "
                     f"max_mamba_cache_size: {size}, "
                     f"conv_state size: {get_tensor_size_bytes(conv_state) / GB:.2f}GB, "
                     f"ssm_state size: {get_tensor_size_bytes(temporal_state) / GB:.2f}GB "
@@ -1323,7 +1322,7 @@ class MambaPool:
             self.replayssm_is_kda = bool(_replayssm_on and cache_params.is_kda)
             # Decode ReplaySSM remains keyed by persistent mamba slots.
             self.replayssm_write_pos = (
-                torch.zeros((size + 1,), dtype=torch.int32, device=device)
+                slot_zeros((size + 1,), torch.int32, slot_dim=0)
                 if enable_linear_replayssm
                 else None
             )
@@ -1342,25 +1341,28 @@ class MambaPool:
                 if enable_linear_replayssm_spec and not self.replayssm_spec_fold
                 else None
             )
-            mem_usage_bytes = self.mamba_cache.mem_usage_bytes()
-            if isinstance(self.mamba_cache, self.SpeculativeState):
-                # `intermediate_conv_window` is an as_strided view whose logical
-                # shape over-reports its real footprint; charge the physical buffers
-                # instead. No-op for the dense layout, where the view and the
-                # physical tensors coincide.
-                mem_usage_bytes -= get_tensor_size_bytes(
-                    self.mamba_cache.intermediate_conv_window
-                )
-                mem_usage_bytes += get_tensor_size_bytes(
-                    self._intermediate_conv_window_phys
-                )
-            self.mem_usage = mem_usage_bytes / GB
+            self.mem_usage = self._mem_usage_bytes() / GB
             self.num_mamba_layers = num_mamba_layers
         # Full (unsharded) conv sub-block dims for PD transfer across different
         # attn_tp_size (GDN: [key_dim, key_dim, value_dim]); None otherwise.
         self.conv_shard_groups = getattr(cache_params.shape, "conv_shard_groups", None)
         self.conv_slice_axis = getattr(cache_params.shape, "conv_slice_axis", 0)
         self._warmup_fused_copy_slot_kernel()
+
+    def _mem_usage_bytes(self) -> int:
+        mem_usage_bytes = self.mamba_cache.mem_usage_bytes()
+        if isinstance(self.mamba_cache, self.SpeculativeState):
+            # `intermediate_conv_window` is an as_strided view whose logical
+            # shape over-reports its real footprint; charge the physical buffers
+            # instead. No-op for the dense layout, where the view and the
+            # physical tensors coincide.
+            mem_usage_bytes -= get_tensor_size_bytes(
+                self.mamba_cache.intermediate_conv_window
+            )
+            mem_usage_bytes += get_tensor_size_bytes(
+                self._intermediate_conv_window_phys
+            )
+        return mem_usage_bytes
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
         """Checkpoint buffers for host transfer, excluding speculative work space."""
@@ -1394,21 +1396,49 @@ class MambaPool:
     def mamba2_layer_cache(self, layer_id: int):
         return self.mamba_cache.at_layer_idx(layer_id)
 
+    def finalize_slots(self, size: int) -> None:
+        """Serve ``size`` slots after the backing owner backed them. The state
+        tensors are narrowed to the live rows: pointers and strides stay those
+        the graphs captured, and shapes again give the pool size."""
+        backing = self._slot_backing
+        assert backing is not None and backing.final_slots == size
+        narrowed = {}
+        for field in fields(self.mamba_cache):
+            value = getattr(self.mamba_cache, field.name)
+            if isinstance(value, list):
+                if value and backing.owns(value[0]):
+                    narrowed[field.name] = [backing.live_view(t) for t in value]
+            elif backing.owns(value):
+                narrowed[field.name] = backing.live_view(value)
+        if getattr(self, "_raw", None) is not None:
+            # Envelope views are carved out of one slot-major buffer.
+            narrowed.update(
+                conv=[c[:, : size + 1] for c in self.mamba_cache.conv],
+                temporal=self.mamba_cache.temporal[:, : size + 1],
+            )
+            self._raw = self._raw[: (size + 1) * (self._raw.numel() // (self.size + 1))]
+        self.mamba_cache = dataclasses.replace(self.mamba_cache, **narrowed)
+        if backing.owns(self.replayssm_write_pos):
+            self.replayssm_write_pos = backing.live_view(self.replayssm_write_pos)
+        self.size = size
+        self.mem_usage = self._mem_usage_bytes() / GB
+
     # Pool-stable (conv tensors don't move after allocation) so cached per instance
     # on first use. A cached_property rather than set in __init__ because
     # Subclasses may skip super().__init__.
     @cached_property
     def _conv_fuse_ok(self) -> bool:
-        """Whether clear/copy may use the fused kernel: CUDA bf16 contiguous conv.
-        Strided (page-major / unified envelope) or non-bf16 conv fall back to the
-        per-tensor Python loop."""
+        """Whether clear/copy may use the fused kernel: CUDA bf16 conv whose slots
+        are dense within each layer (the kernel reads the layer stride, so a
+        post-capture pool's padded layer stride qualifies). Slot-strided (page-major
+        / unified envelope) or non-bf16 conv fall back to the per-tensor Python loop."""
         convs = self.mamba_cache.conv
         return (
             not _is_npu
             and len(convs) > 0
             and convs[0].shape[0] > 0
             and convs[0].is_cuda
-            and all(c.dtype == torch.bfloat16 and c.is_contiguous() for c in convs)
+            and all(c.dtype == torch.bfloat16 and c[0].is_contiguous() for c in convs)
         )
 
     @cached_property
@@ -1675,6 +1705,12 @@ class HybridReqToTokenPool(ReqToTokenPool):
     # The state sub-pool the slot ids in `req_index_to_mamba_index_mapping`
     # name; the allocator's id space for it says how the pool indexes them.
     state_sub_pool: str = "mamba"
+    # Post-capture state sizing: the mamba size passed in is a VA reservation and
+    # finalize_mamba_slots() backs the final slot count after capture.
+    mamba_post_capture: bool = False
+    mamba_backing: Optional[SlotStateVmmOwner] = None
+    # The fewest slots the running requests need (the post-capture lower bound).
+    mamba_min_slots: int = 1
 
     def __init__(
         self,
@@ -1704,6 +1740,8 @@ class HybridReqToTokenPool(ReqToTokenPool):
         ngram_context_len: int = 0,
         ngram_eos_token_id: int = 0,
         replayssm_request_ring: bool = False,
+        mamba_post_capture: bool = False,
+        mamba_min_slots: int = 1,
     ):
         super().__init__(
             size=size,
@@ -1711,6 +1749,8 @@ class HybridReqToTokenPool(ReqToTokenPool):
             device=device,
             enable_memory_saver=enable_memory_saver,
         )
+        self.mamba_post_capture = mamba_post_capture
+        self.mamba_min_slots = mamba_min_slots
 
         self.mamba_ping_pong_track_buffer_size = get_mamba_tracking_slots(
             extra_buffer=True, overlap=enable_overlap_schedule
@@ -1770,6 +1810,11 @@ class HybridReqToTokenPool(ReqToTokenPool):
         replayssm_request_ring: bool = False,
     ):
         self.state = StateStorage.empty(self.state_sub_pool)
+        self.mamba_backing = (
+            SlotStateVmmOwner(device=device, reserved_slots=mamba_size)
+            if self.mamba_post_capture
+            else None
+        )
         self.mamba_pool = self.mamba_pool_cls(
             size=mamba_size,
             spec_state_size=mamba_spec_state_size,
@@ -1786,6 +1831,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             enable_linear_lossless_verify=enable_linear_lossless_verify,
             replayssm_request_ring=replayssm_request_ring,
             allocate_intermediate_ssm=allocate_intermediate_ssm,
+            slot_backing=self.mamba_backing,
         )
         self.mamba_allocator = MambaSlotAllocator(
             size=mamba_size,
@@ -1806,6 +1852,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             device=device,
             enable_memory_saver=self.enable_memory_saver,
             speculative_num_draft_tokens=speculative_num_draft_tokens,
+            slot_backing=self.mamba_backing,
         )
         self.ngram_pool = NGramPool(
             size=mamba_size,
@@ -1815,6 +1862,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             device=device,
             enable_memory_saver=self.enable_memory_saver,
             speculative_num_draft_tokens=speculative_num_draft_tokens,
+            slot_backing=self.mamba_backing,
         )
         # Disabled pools stay off the sibling list so the host-offload payload
         # keeps its legacy shape for every non-PLE hybrid model.
@@ -1835,6 +1883,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             cache_params=cache_params,
             mamba_layer_ids=mamba_layer_ids,
             device=device,
+            slot_backing=self.mamba_backing,
         )
         if self.mamba_ckpt_pool is not None and (
             self.short_conv_pool.enabled or self.ngram_pool.enabled
@@ -1859,6 +1908,27 @@ class HybridReqToTokenPool(ReqToTokenPool):
                     device=self.device,
                 )
             )
+
+    @property
+    def mamba_backed_bytes(self) -> int:
+        return self.mamba_backing.backed_bytes if self.mamba_backing else 0
+
+    def mamba_bytes_for(self, slots: int) -> int:
+        """Physical bytes of the post-capture state tensors at ``slots`` slots."""
+        return self.mamba_backing.bytes_for(slots)
+
+    def finalize_mamba_slots(self, slots: int) -> None:
+        """After capture: back ``slots`` state slots and serve them."""
+        self.mamba_backing.finalize(slots)
+        self.mamba_pool.finalize_slots(slots)
+        self.short_conv_pool.finalize_slots(slots)
+        self.ngram_pool.finalize_slots(slots)
+        if (
+            self.mamba_ckpt_pool is not None
+            and self.mamba_ckpt_pool._slot_backing is not None
+        ):
+            self.mamba_ckpt_pool.finalize_slots(2 * slots)
+        self.mamba_allocator.resize(slots)
 
     def clone_with_new_mamba(
         self,
@@ -2216,6 +2286,10 @@ class KVCache(abc.ABC):
     def ensure_backed_tokens(self, num_tokens: int) -> None:
         """Back the first ``num_tokens`` slots of a post-capture pool before
         finalization."""
+        raise NotImplementedError(type(self).__name__)
+
+    def get_post_capture_buffer_spans(self) -> dict[int, int]:
+        """Return the finalized spans of the pool's post-capture allocations."""
         raise NotImplementedError(type(self).__name__)
 
     # Prepared before final KV sizing; reused by the host pool after resizing.
@@ -3134,6 +3208,9 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         """Token-count primitive shared by composite pools (e.g. SWA sub-pools)."""
         self._post_capture_owner.finalize(final_num_tokens)
         self.size = int(final_num_tokens)
+
+    def get_post_capture_buffer_spans(self) -> dict[int, int]:
+        return self._post_capture_owner.get_final_buffer_spans()
 
     @property
     def post_capture_backed_bytes(self) -> int:
@@ -5417,6 +5494,13 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         for owner, tokens_for in self._post_capture_owners:
             owner.finalize(tokens_for(final_num_tokens))
         self.size = int(final_num_tokens)
+
+    def get_post_capture_buffer_spans(self) -> dict[int, int]:
+        return {
+            ptr: span
+            for owner in self._post_capture_owners
+            for ptr, span in owner.get_final_buffer_spans().items()
+        }
 
     @property
     def post_capture_backed_bytes(self) -> int:

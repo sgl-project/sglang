@@ -536,18 +536,23 @@ def resample_forward(self, x):
     if self.mode == "upsample3d":
         if _feat_cache is not None:
             idx = _feat_idx
-            if _feat_cache[idx] is None:
+            initial = _feat_cache[idx] is None
+            if initial and not self.upsample_first_frame:
                 _feat_cache[idx] = "Rep"
-                _feat_idx += 1
             else:
                 x = _run_cached_causal_conv(self.time_conv, x, _feat_cache, idx)
-                _feat_idx += 1
                 x = _interleave_time_pairs(self, x, b, c, t, h, w)
+                if initial:
+                    x = x[:, :, 1:]
             feat_cache.set(_feat_cache)
-            feat_idx.set(_feat_idx)
-        elif not first_frame and hasattr(self, "time_conv"):
+            feat_idx.set(idx + 1)
+        elif (not first_frame or self.upsample_first_frame) and hasattr(
+            self, "time_conv"
+        ):
             x = self.time_conv(x)
             x = _interleave_time_pairs(self, x, b, c, t, h, w)
+            if first_frame:
+                x = x[:, :, 1:]
     t = x.shape[2]
     x = x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w)
     x = self.resample(x)
@@ -805,6 +810,9 @@ class WanResample(nn.Module):
             - 'downsample2d': 2D downsampling with zero-padding and convolution.
             - 'downsample3d': 3D downsampling with zero-padding, convolution, and causal 3D convolution.
     """
+
+    # Iris also convolves the initial frame and keeps the second temporal output.
+    upsample_first_frame = False
 
     def __init__(
         self,
