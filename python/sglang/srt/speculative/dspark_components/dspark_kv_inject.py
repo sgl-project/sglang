@@ -431,12 +431,8 @@ class TargetHiddenKvInjector:
             and final_pos is None
             and commit_lens is not None
             and cache_loc_2d is not None
-            and positions.numel() > 0
             and positions.numel() == state_slot.numel() == cache_loc_2d.numel()
             and commit_lens.numel() == cache_loc_2d.shape[0]
-            and positions.is_contiguous()
-            and state_slot.is_contiguous()
-            and commit_lens.is_contiguous()
         ):
             return committed_ring_swa_locations(
                 state_slots=state_slot,
