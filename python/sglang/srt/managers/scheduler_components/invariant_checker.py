@@ -19,6 +19,7 @@ from typing import (
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.ring_swa import ring_regions_of
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     PoolStats,
@@ -268,11 +269,11 @@ class SchedulerInvariantChecker:
         """Conservation of one window sub-pool, by the counts of the tree slot
         that keeps it."""
         allocator = self.token_to_kv_pool_allocator
-        if is_swa_req_ring(allocator):
+        if is_swa_req_ring(allocator) or ring_regions_of(allocator) is not None:
             # Per-request window ring: there is no token pool to conserve;
             # ring-slot leaks are caught by the req_to_token check instead.
             return False, (
-                f"[{window.name}] unified ring (leak-check skipped): "
+                f"[{window.name}] per-request ring (leak-check skipped): "
                 f"available={window.available_size}, "
                 f"evictable={window.evictable_size}, "
                 f"total={window.capacity}"

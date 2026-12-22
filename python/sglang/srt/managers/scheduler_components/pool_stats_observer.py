@@ -10,6 +10,7 @@ from typing import (
     Tuple,
 )
 
+from sglang.srt.hardware_backend.npu.ring_swa import ring_regions_of
 from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
@@ -397,7 +398,10 @@ class SchedulerPoolStatsObserver:
             full_token_usage = full_num_used / full_capacity
         # Per-request window ring: released with the req slot, yet cached radix
         # prefixes still report window evictable; counting it drives usage negative.
-        req_ring = is_swa_req_ring(self.token_to_kv_pool_allocator)
+        req_ring = (
+            is_swa_req_ring(self.token_to_kv_pool_allocator)
+            or ring_regions_of(self.token_to_kv_pool_allocator) is not None
+        )
         window_stats = []
         for window in self._in_tree_order(windows):
             capacity, available = window.capacity, window.available

@@ -29,6 +29,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (  # noqa: 
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (  # noqa: E402
     NPUDecodeContextParallelMetadata,
 )
+from sglang.srt.hardware_backend.npu.ring_swa import RingRegionAllocator  # noqa: E402
 from sglang.srt.layers.radix_attention import RadixAttention  # noqa: E402
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
@@ -936,6 +937,24 @@ class TestPadTopkIndices(CustomTestCase):
 class TestCudaGraphFillValue(CustomTestCase):
     def test_returns_zero(self):
         self.assertEqual(_bare().get_cuda_graph_seq_len_fill_value(), 0)
+
+
+class TestRingWriteSlots(CustomTestCase):
+    def test_eager_write_slots_do_not_require_graph_state(self):
+        regions = RingRegionAllocator(page_size=4, window=4, total_pages=16)
+        base = regions.alloc(10)
+        self.assertIsNotNone(base)
+        regions.base_by_row[1] = base
+        backend = _bare(
+            device="cpu",
+            sliding_window_size=4,
+            reference_lens=torch.tensor([10, 10], dtype=torch.int32),
+            token_to_kv_pool=SimpleNamespace(_uocr_ring_regions=regions),
+        )
+        self.assertFalse(hasattr(backend, "cuda_graph_swa_out_cache_loc"))
+        slots = backend._ring_write_slots([1], torch.tensor([11]), 1)
+        self.assertEqual(slots.dtype, torch.int64)
+        self.assertEqual(slots.tolist(), [base + 10])
 
 
 class TestGenerateAlibiBias(CustomTestCase):
