@@ -178,15 +178,7 @@ class DllmConfig:
             block_size = algorithm_config.get("block_size", block_size)
 
         if algorithm_cls.requires_separate_context_encoding:
-            min_block_size = 2 if arch == "NemotronLabsDiffusionModel" else 1
-            if (
-                isinstance(block_size, bool)
-                or not isinstance(block_size, int)
-                or block_size < min_block_size
-            ):
-                raise ValueError(
-                    f"{cfg.dllm_algorithm} block_size must be an integer >= {min_block_size}"
-                )
+            algorithm_cls.validate_block_size(block_size)
             # Context can span passes, but a denoising canvas must fit in one.
             if (
                 cfg.max_prefill_tokens is not None
