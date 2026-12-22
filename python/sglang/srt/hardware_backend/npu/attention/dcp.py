@@ -9,6 +9,7 @@ from sglang.srt.layers.dcp.comm import (
     dcp_a2a_lse_reduce,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.device import is_device_stream_capturing
 
 
 def get_mla_dcp_backend(backend):
@@ -114,9 +115,31 @@ def forward_mla_attention_npu(
             module.kv_lora_rank,
         )
         if backend.use_dsa:
-            attn_output = cp_lse_ag_out_rs_mla_npu(
-                attn_output, lse, get_parallel().dcp_group
-            )
+            group = get_parallel().dcp_group
+            if (
+                attn_output.shape[0] >= 512
+                and module.dcp_v_preproject
+                and (
+                    forward_batch.forward_mode.is_decode()
+                    or forward_batch.forward_mode.is_target_verify()
+                )
+                and module.w_vc.dtype == torch.bfloat16
+                and module.v_head_dim < module.kv_lora_rank
+            ):
+                weights = module._dcp_v_weights
+                # Gather once during warmup or eager execution, outside graph capture.
+                if weights is None and not is_device_stream_capturing(
+                    attn_output.device
+                ):
+                    weights = module._prepare_dcp_v_weights(group)
+                if weights is not None:
+                    from sgl_kernel_npu.operators.matmul import batch_matmul_transpose
+
+                    # Per-head V projection commutes with the LSE-weighted merge.
+                    attn_output = batch_matmul_transpose(
+                        attn_output, weights, impl="torch_npu"
+                    )
+            return cp_lse_ag_out_rs_mla_npu(attn_output, lse, group)
         else:
             attn_output = dcp_a2a_lse_reduce(
                 attn_output,
