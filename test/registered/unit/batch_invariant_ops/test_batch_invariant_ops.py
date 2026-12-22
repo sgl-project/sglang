@@ -361,6 +361,25 @@ class TestBatchInvariantOps(CustomTestCase):
             batch_invariant_ops._can_use_flashinfer_mm_bf16(a, b, torch.bfloat16)
         )
 
+    def test_fp32_gemms_with_tf32_disabled(self):
+        # TF32 rounds this value to 1. Multiplying by the identity is exact in FP32.
+        a = torch.full((128, 128), 1.0 + 2**-12, dtype=torch.float32)
+        b = torch.eye(128, dtype=torch.float32)
+        bias = torch.ones(128, dtype=torch.float32)
+        prev = torch.backends.cuda.matmul.allow_tf32
+        try:
+            torch.backends.cuda.matmul.allow_tf32 = False
+            with set_batch_invariant_mode(True):
+                self.assertTrue(torch.equal(torch.mm(a, b), a))
+                out = torch.empty_like(a)
+                torch.mm(a, b, out=out)
+                self.assertTrue(torch.equal(out, a))
+                self.assertTrue(torch.equal(torch.addmm(bias, a, b), a + bias))
+                batched = torch.bmm(a.unsqueeze(0), b.unsqueeze(0))
+                self.assertTrue(torch.equal(batched, a.unsqueeze(0)))
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev
+
     def test_small_matrices(self):
         """Test batch invariance with small matrix sizes"""
         test_cases = [
