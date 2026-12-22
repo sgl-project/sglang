@@ -29,7 +29,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
     AttentionRequirements,
 )
-from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
+from sglang.multimodal_gen.runtime.loader.checkpoints.minimax_h3 import (
     validate_minimax_h3_checkpoint_variant,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
