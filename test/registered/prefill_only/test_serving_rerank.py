@@ -287,11 +287,22 @@ class TestOpenAIServingRerankUnit(unittest.TestCase):
             "<|im_start|>assistant\n<think>\n\n</think>\n\n",
         )
 
+    def test_build_jina_rerank_prompt_strips_markers_from_instruct(self):
+        """Marker tokens in the instruction must not add a query or document marker."""
+        prompt = _build_jina_rerank_prompt(
+            query="q",
+            documents=["a", "b"],
+            instruct="rank <|rerank_token|> by <|embed_token|>",
+        )
+
+        self.assertEqual(prompt.count("<|rerank_token|>"), 1)
+        self.assertEqual(prompt.count("<|embed_token|>"), 2)
+
     def test_handle_non_streaming_request_jina_scores_all_documents_in_one_prompt(
         self,
     ):
         """A JinaForRanking server must not fall back to per-pair cross-encoder
-        requests: one prompt carries every document and yields one score each."""
+        requests: one untruncated prompt carries every document and yields one score each."""
 
         class _TM(_DummyTokenizerManager):
             def __init__(self):
@@ -310,6 +321,7 @@ class TestOpenAIServingRerankUnit(unittest.TestCase):
 
             def generate_request(self, obj, _request):
                 self.prompts.append(obj.text)
+                self.truncate = obj.embedding_truncate
 
                 async def _results():
                     yield {"embedding": [0.1, 0.7, 0.4]}
@@ -325,6 +337,7 @@ class TestOpenAIServingRerankUnit(unittest.TestCase):
 
         self.assertEqual(len(tm.prompts), 1)
         self.assertEqual(tm.prompts[0].count("<|embed_token|>"), 3)
+        self.assertEqual(tm.truncate, "NONE")
         self.assertEqual([r.index for r in res], [1, 2, 0])
         self.assertAlmostEqual(res[0].score, 0.7)
 

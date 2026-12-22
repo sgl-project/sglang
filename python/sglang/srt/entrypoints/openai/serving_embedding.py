@@ -37,12 +37,21 @@ class OpenAIServingEmbedding(OpenAIServingBase):
     ):
         super().__init__(tokenizer_manager)
         self.template_manager = template_manager
+        embedding_model_spec = tokenizer_manager.model_config.embedding_model_spec
+        self._is_jina_listwise = (
+            embedding_model_spec is not None
+            and embedding_model_spec.family == "jina_ranking"
+        )
 
     def _request_id_prefix(self) -> str:
         return "embd-"
 
     def _validate_request(self, request: EmbeddingRequest) -> Optional[str]:
         """Validate that the input is not empty or whitespace only."""
+        if self._is_jina_listwise:
+            return (
+                "JinaForRanking scores a query against its documents; use /v1/rerank."
+            )
         if request.encoding_format not in ("float", "base64"):
             return (
                 "encoding_format must be either 'float' or 'base64', "

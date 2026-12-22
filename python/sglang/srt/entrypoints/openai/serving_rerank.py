@@ -119,7 +119,7 @@ def _build_jina_rerank_prompt(
         f"query: {query}\n"
     )
     if instruct:
-        body += f"<instruct>\n{instruct}\n</instruct>\n"
+        body += f"<instruct>\n{_strip_jina_special_tokens(instruct)}\n</instruct>\n"
     body += "\n".join(
         f'<passage id="{i}">\n{doc}{_JINA_DOC_EMBED_TOKEN}\n</passage>'
         for i, doc in enumerate(docs)
@@ -520,8 +520,9 @@ class OpenAIServingRerank(OpenAIServingBase):
             instruct=request.instruct,
         )
         try:
+            # Truncating would cut the trailing query marker, so an over-long prompt is rejected.
             ret = await self.tokenizer_manager.generate_request(
-                EmbeddingReqInput(text=prompt), raw_request
+                EmbeddingReqInput(text=prompt, embedding_truncate="NONE"), raw_request
             ).__anext__()
         except ValueError as e:
             return self.create_error_response(str(e))

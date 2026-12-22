@@ -743,6 +743,15 @@ class Engine(EngineScoreMixin, EngineBase):
         The arguments of this function is the same as `sglang/srt/managers/io_struct.py::EmbeddingReqInput`.
         Please refer to `EmbeddingReqInput` for the documentation.
         """
+        embedding_model_spec = self.tokenizer_manager.model_config.embedding_model_spec
+        if (
+            embedding_model_spec is not None
+            and embedding_model_spec.family == "jina_ranking"
+        ):
+            raise ValueError(
+                "JinaForRanking scores all documents in one prompt and does not take "
+                "query/document pairs; use the /v1/rerank endpoint."
+            )
         obj = EmbeddingReqInput(text=prompt, is_cross_encoder_request=True)
         generator = self.tokenizer_manager.generate_request(obj, None)
         ret = self.loop.run_until_complete(generator.__anext__())
