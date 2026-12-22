@@ -952,8 +952,15 @@ class TestDecodePreallocReclaim(CustomTestCase):
         from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
         from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 
-        for pages_freed_by_eviction, resumes in ((1, True), (0, False)):
-            with self.subTest(pages_freed_by_eviction=pages_freed_by_eviction):
+        for pages_freed_by_eviction, backend, states, skip_insert in (
+            (0, "cpu_tensor", [StateType.QSA_COMPRESSED], False),
+            (1, "cpu_tensor", [StateType.QSA_COMPRESSED], True),
+            (1, "host_pool", [StateType.QSA_COMPRESSED], False),
+            (1, "cpu_tensor", [StateType.MAMBA], False),
+        ):
+            with self.subTest(
+                pages=pages_freed_by_eviction, backend=backend, states=states
+            ):
                 allocator = PagedTokenToKVPoolAllocator(
                     size=64,
                     page_size=16,
@@ -973,12 +980,16 @@ class TestDecodePreallocReclaim(CustomTestCase):
                 req = FakeReq(
                     rid="r",
                     is_retracted=True,
+                    skip_radix_cache_insert=False,
                     origin_input_ids=[0] * 31,
                     output_ids=[1, 2],
                     kv=SimpleNamespace(req_pool_idx=3),
                 )
                 queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
                 queue.retracted_queue = IndexedReqList(ListKind.PD_RETRACTED)
+                queue.kv_manager = SimpleNamespace(
+                    kv_args=SimpleNamespace(state_types=states)
+                )
                 move([req], queue.retracted_queue)
                 queue.req_to_token_pool = SimpleNamespace(available_size=lambda: 4)
                 queue.token_to_kv_pool_allocator = allocator
@@ -1010,7 +1021,8 @@ class TestDecodePreallocReclaim(CustomTestCase):
                 )
                 with (
                     get_disagg().override(
-                        disaggregation_decode_enable_radix_cache=True
+                        disaggregation_decode_enable_radix_cache=True,
+                        disaggregation_decode_retraction_backup=backend,
                     ),
                     patch(
                         "sglang.srt.disaggregation.decode.ensure_mamba_capacity",
@@ -1025,7 +1037,8 @@ class TestDecodePreallocReclaim(CustomTestCase):
                     resumed = queue.move_resumed(IndexedReqList(ListKind.WAITING))
 
                 tree_cache.evict_for_alloc.assert_called_once()
-                if resumes:
+                self.assertEqual(req.skip_radix_cache_insert, skip_insert)
+                if pages_freed_by_eviction:
                     self.assertEqual(resumed, [req])
                     queue._pre_alloc.assert_called_once_with(req)
                 else:

@@ -1606,13 +1606,21 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.scheduler.schedule_stream.wait_stream(
                     self.scheduler.forward_stream
                 )
+            backend = get_disagg().disaggregation_decode_retraction_backup
             restore_kv_cache(
                 req,
                 self.tree_cache,
                 self.req_to_token_pool,
                 self.token_to_kv_pool_allocator,
-                get_disagg().disaggregation_decode_retraction_backup,
+                backend,
             )
+            # Until CPU snapshots carry QSA index keys (#45864), a later
+            # prefix hit must not reuse these newly allocated pages.
+            if (
+                backend == "cpu_tensor"
+                and StateType.QSA_COMPRESSED in self.kv_manager.kv_args.state_types
+            ):
+                req.skip_radix_cache_insert = True
 
         move(resumed_reqs, dst)
 
