@@ -67,13 +67,18 @@ def update_trtllm_mha_graph_metadata_kernel(
     # 1: the page tables are refreshed out-of-graph, so rebuild only the
     # seqlen metadata. Otherwise rebuild live pages from the current rows.
     SKIP_PAGE_TABLE: tl.constexpr = 0,
+    ROW_TILES: tl.constexpr = 1,
 ):
     pid = tl.program_id(axis=0)
+    # The final program is still the prefix sum. Only translated reads
+    # use multiple tiles and they never launch SWA write programs.
+    tile = pid % ROW_TILES
+    pid = pid // ROW_TILES
 
     if pid < bs:
-        # One program per batch row: cache_seqlens + page table row(s).
         seqlen = (tl.load(seq_lens_ptr + pid) + seqlen_offset).to(tl.int32)
-        tl.store(cache_seqlens_ptr + pid, seqlen)
+        if tile == 0:
+            tl.store(cache_seqlens_ptr + pid, seqlen)
 
         if not SKIP_PAGE_TABLE:
             req_pool_index = tl.load(req_pool_indices_ptr + pid).to(tl.int64)
@@ -86,7 +91,7 @@ def update_trtllm_mha_graph_metadata_kernel(
             # Self-guard on the device-side seqlen: pages past cdiv(cache_seqlen,
             # PAGE_SIZE) keep stale values the attention kernels never read.
             num_live_pages = tl.minimum(tl.cdiv(seqlen, PAGE_SIZE), max_seq_pages)
-            for i in range(tl.cdiv(num_live_pages, PAGE_BLOCK)):
+            for i in range(tile, tl.cdiv(num_live_pages, PAGE_BLOCK), ROW_TILES):
                 page_idx = i * PAGE_BLOCK + tl.arange(0, PAGE_BLOCK)
                 mask = page_idx < num_live_pages
                 token = tl.load(
@@ -203,7 +208,12 @@ def update_trtllm_mha_graph_metadata(
         out_cache_loc = swa_out_cache_loc
 
     grid_extra = triton.cdiv(swa_out_len, PAGE_BLOCK) if has_swa_out else 0
-    grid = (bs + 1 + grid_extra,)
+    # Parallelize dependent token and mapping loads on long rows. Bound the
+    # number of idle programs when short requests replay a wide capture.
+    row_tiles = 1
+    if full_v2p is not None:
+        row_tiles = max(1, min(triton.cdiv(max_seq_pages, PAGE_BLOCK), 1024 // bs))
+    grid = (bs * row_tiles + 1 + grid_extra,)
 
     update_trtllm_mha_graph_metadata_kernel[grid](
         req_pool_indices,
@@ -236,6 +246,7 @@ def update_trtllm_mha_graph_metadata(
         PAGE_BLOCK=PAGE_BLOCK,
         BS_BLOCK=triton.next_power_of_2(bs),
         SKIP_PAGE_TABLE=1 if skip_page_table else 0,
+        ROW_TILES=row_tiles,
     )
 
 

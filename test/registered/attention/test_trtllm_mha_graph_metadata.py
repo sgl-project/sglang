@@ -1140,6 +1140,38 @@ def test_decode_graph_rereads_virtual_pages_and_sinks_padding(window):
         assert md.swa_page_table[1, 0].item() == 0
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_translated_decode_long_rows_preserve_inactive_columns():
+    # Rows span different numbers of tiles, including a final partial tile.
+    width = 1537
+    table = torch.arange(1, 3 * width + 1, device=DEVICE, dtype=torch.int32).view(
+        3, width
+    )
+    mapping = torch.arange(table.numel() + 1, device=DEVICE) * 3
+    rows = torch.tensor([2, 0, 1], device=DEVICE)
+    lengths = torch.tensor([513, 1, width], device=DEVICE, dtype=torch.int32)
+    pages = torch.full_like(table, -1)
+    cache = torch.empty_like(lengths)
+    cu = torch.zeros(4, device=DEVICE, dtype=torch.int32)
+    update_trtllm_mha_graph_metadata(
+        req_pool_indices=rows,
+        seq_lens=lengths,
+        req_to_token=table,
+        cache_seqlens=cache,
+        cu_seqlens_k=cu,
+        page_table=pages,
+        bs=3,
+        seqlen_offset=0,
+        max_seq_pages=width,
+        page_size=1,
+        full_v2p=mapping,
+    )
+    live = torch.arange(width, device=DEVICE) < lengths[:, None]
+    torch.testing.assert_close(pages, torch.where(live, table[rows] * 3, -1))
+    torch.testing.assert_close(cache, lengths)
+    assert cu.tolist() == [0, 513, 514, 514 + width]
+
+
 def test_graph_read_done_event_fences_slot_mutation():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
