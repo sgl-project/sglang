@@ -6384,17 +6384,10 @@ class Scheduler(
                 else None
             )
 
-            self.metrics_reporter.record_retractions(retracted_reqs)
-            self.new_token_ratio_tracker.current = new_token_ratio
-            # 503: nothing resumes the request (no KV backup, no recompute).
-            num_unresumable = sum(
-                req.to_finish.status_code == HTTPStatus.SERVICE_UNAVAILABLE
-                for req in reqs_to_abort
+            self.metrics_reporter.record_retractions(
+                retracted_reqs, aborted=reqs_to_abort
             )
-            if self.metrics_reporter.enable_metrics and num_unresumable:
-                self.metrics_reporter.metrics_collector.increment_retraction_aborts(
-                    num_unresumable
-                )
+            self.new_token_ratio_tracker.current = new_token_ratio
             for req in reqs_to_abort:
                 # retract_decode recorded the reason and freed any member rows.
                 self.request_retirer.abort_retracted(req, reason=req.to_finish)

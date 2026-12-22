@@ -406,6 +406,7 @@ class SchedulerDllmMixin:
                 "dLLM KV stall. Retracted one of %d active requests.", len(holders)
             )
         else:
+            self.metrics_reporter.record_retractions([], aborted=[victim])
             logger.warning("dLLM KV stall. The retracted request cannot resume.")
             self.request_retirer.abort_retracted(victim, reason=victim.to_finish)
 

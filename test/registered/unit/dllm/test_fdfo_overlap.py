@@ -27,6 +27,9 @@ from sglang.srt.dllm.overlap import (
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler_components.metrics_reporter import (
+    SchedulerMetricsReporter,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
@@ -38,7 +41,8 @@ from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_context, override_platform
+from sglang.srt.observability.metrics_collector import SchedulerMetricsCollectorContext
+from sglang.srt.runtime_context import get_context, get_parallel, override_platform
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -797,6 +801,36 @@ class TestFdfoOverlap(CustomTestCase):
         self.scheduler._process_dllm_batches(adder, running)
         self.assertEqual(adder.can_run_list, [first])
         self.assertEqual(first.extend_end, 4)
+
+    def test_stalled_retraction_without_backup_counts_an_abort(self):
+        """An unrecoverable row counts only toward the 503 abort metric."""
+        first, second = self.req([1]), self.req([2])
+        first.kv.req_pool_idx, second.kv.req_pool_idx = 0, 1
+        self.scheduler.tree_cache = RadixCache.create_simulated()
+        self.scheduler.request_retirer.retract.return_value = False
+        collector = Mock()
+        context = SchedulerMetricsCollectorContext(
+            enable_metrics=True,
+            is_stats_logging_rank=True,
+            current_scheduler_metrics_enabled=True,
+            collector=collector,
+        )
+        self.enterContext(
+            get_parallel().override(attn_dp_rank=0, attn_tp_rank=0, attn_cp_rank=0)
+        )
+        reporter = SchedulerMetricsReporter(
+            scheduler=self.scheduler,
+            metrics_collector_context=context,
+            metrics_collector=collector,
+        )
+        self.scheduler.metrics_reporter = reporter
+
+        self.scheduler._retract_stalled_dllm_request()
+
+        self.assertEqual(second.to_finish.status_code, 503)
+        self.assertEqual(reporter.num_retracted_reqs, 0)
+        collector.increment_retraction_aborts.assert_called_once_with(1)
+        collector.increment_retracted_reqs.assert_not_called()
 
     def test_last_holder_waits_for_transfers_but_not_parked_rows(self):
         holder = self.req([1])
