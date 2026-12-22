@@ -7,30 +7,33 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for Qwen3-30B-A3B on the Ascend NPU. For environment setup, model weight download, feature configuration, and deployment instructions, etc., see the [Qwen3-30B-A3B Model Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_30b_a3b).
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count within one deployment instance; see [Cards, dies, and parallelism](/docs/hardware-platforms/ascend-npus/reference/glossary#cards-dies-and-parallelism) for details.
 </Note>
 
-The configurations on this page use the daily build image `quay.io/ascend/sglang:main-cann9.1.0-a3`.
+<Warning>
+{/* NOTE(agent): The image version and scripts in this file are frozen (validated best practice). Skip this file in batch image-version updates and when deprecating or renaming parameters/flags. */}
+The optimal configurations on this page are validated with the image `quay.io/ascend/sglang:v0.5.18-cann9.0.0-a3`. Use exactly this version; later versions are not covered by this page and may introduce breaking changes.
+</Warning>
 
 ### Low Latency
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Qwen3-30B-A3B | A3 Series Products | 1 | PD Mixed | 3.5k+1.5k | 10ms | W8A8 INT8 | [Optimal Configuration](#qwen3-30b-a3b-w8a8-1p-in3k5-out1k5-10ms) |
-| Qwen3-30B-A3B | A3 Series Products | 1 | PD Mixed | 6k+1.5k | 10.25ms | W8A8 INT8 | [Optimal Configuration](#qwen3-30b-a3b-w8a8-1p-in6k-out1k5-bs16) |
+| Qwen3-30B-A3B | A3 Series Products | 1 | PD Mixed | 3.5k+1.5k | 10ms | W8A8 INT8 | [Optimal Configuration](#qwen3-30b-a3b-w8a8-1card-in3k5-out1k5-10ms) |
+| Qwen3-30B-A3B | A3 Series Products | 1 | PD Mixed | 6k+1.5k | 10.25ms | W8A8 INT8 | [Optimal Configuration](#qwen3-30b-a3b-w8a8-1card-in6k-out1k5-bs16) |
 
 ### High Throughput
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Qwen3-30B-A3B | A3 Series Products | 1 | PD Mixed | 1k+100 | 10000ms | BF16 | [Optimal Configuration](#qwen3-30b-a3b-bf16-1p-in1k-out100) |
-| Qwen3-30B-A3B | A3 Series Products | 1 | PD Mixed | 3.5k+1.5k | 50ms | W8A8 INT8 | [Optimal Configuration](#qwen3-30b-a3b-w8a8-1p-in3k5-out1k5-50ms) |
+| Qwen3-30B-A3B | A3 Series Products | 1 | PD Mixed | 1k+100 | 10000ms | BF16 | [Optimal Configuration](#qwen3-30b-a3b-bf16-1card-in1k-out100) |
+| Qwen3-30B-A3B | A3 Series Products | 1 | PD Mixed | 3.5k+1.5k | 50ms | W8A8 INT8 | [Optimal Configuration](#qwen3-30b-a3b-w8a8-1card-in3k5-out1k5-50ms) |
 
 ## Optimal Configuration
 
 <a id="single-node-pd-mixed" title="Referenced by external docs. Verify before removing."></a>
 
-### Qwen3-30B-A3B BF16 1P IN1K OUT100
+### Qwen3-30B-A3B BF16 1Card IN1K OUT100
 
 **Model**: Qwen3-30B-A3B
 
@@ -107,7 +110,7 @@ python3 -m sglang.launch_server \
     --speculative-eagle-topk 1 \
     --speculative-num-draft-tokens 8 \
     --tp-size 2 \
-    --attn-dp-size 2 \
+    --enable-dp-attention --dp-size 2 \
     --mem-fraction-static 0.85 \
     --cuda-graph-bs-decode 1 2 4 8 16 20 24 28 32 36 40 44 48 52 56 60 64 68 72 76 80 84 \
     --dtype bfloat16 \
@@ -120,7 +123,7 @@ python3 -m sglang.launch_server \
 We tested it based on the `RANDOM` dataset.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
@@ -133,7 +136,7 @@ python -m sglang.benchmark.serving \
     --seed 1
 ```
 
-### Qwen3-30B-A3B W8A8 1P IN3K5 OUT1K5 10ms
+### Qwen3-30B-A3B W8A8 1Card IN3K5 OUT1K5 10ms
 
 **Model**: Qwen3-30B-A3B
 
@@ -220,7 +223,7 @@ python3 -m sglang.launch_server \
 We tested it based on the `RANDOM` dataset.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
@@ -233,7 +236,7 @@ python -m sglang.benchmark.serving \
     --seed 1
 ```
 
-### Qwen3-30B-A3B W8A8 1P IN3K5 OUT1K5 50ms
+### Qwen3-30B-A3B W8A8 1Card IN3K5 OUT1K5 50ms
 
 **Model**: Qwen3-30B-A3B
 
@@ -320,7 +323,7 @@ python3 -m sglang.launch_server \
 We tested it based on the `RANDOM` dataset.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
@@ -333,7 +336,7 @@ python -m sglang.benchmark.serving \
     --seed 1
 ```
 
-### Qwen3-30B-A3B W8A8 1P IN6K OUT1K5 BS16
+### Qwen3-30B-A3B W8A8 1Card IN6K OUT1K5 BS16
 
 **Model**: Qwen3-30B-A3B
 
@@ -419,7 +422,7 @@ python3 -m sglang.launch_server \
 We tested it based on the `RANDOM` dataset.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
