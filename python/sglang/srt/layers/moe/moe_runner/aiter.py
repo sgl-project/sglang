@@ -134,6 +134,17 @@ def aiter_swiglu_oai_limit(config: MoeRunnerConfig) -> Optional[float]:
     return float(config.gemm1_clamp_limit)
 
 
+def aiter_drops_activation_clamp(config: MoeRunnerConfig) -> bool:
+    """True for a clamped gated SiLU that AITER would run as plain SiLU. The clamp
+    without an alpha applies after SiLU; AITER's own swiglu_limit applies before it."""
+    return (
+        config.activation == "silu"
+        and config.is_gated
+        and config.gemm1_clamp_limit is not None
+        and aiter_swiglu_oai_limit(config) is None
+    )
+
+
 def _aiter_activation(config: MoeRunnerConfig):
     from aiter import ActivationType
 
