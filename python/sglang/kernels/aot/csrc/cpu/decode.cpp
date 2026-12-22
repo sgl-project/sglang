@@ -2,6 +2,7 @@
 #include "gemm.h"
 #include "vec.h"
 #include "vec_pack.h"
+#include "workspace.h"
 
 namespace {
 
@@ -367,7 +368,7 @@ struct tinygemm_kernel_nt<at::BFloat16, at::Float8_e4m3fn, index_t, BLOCK_M, BLO
         int64_t b_idx = indices[col];
         TORCH_CHECK(b_idx < max_tokens, "token index out of scope!");
         __m256i s8 = _mm256_loadu_si256((__m256i const*)(B + b_idx * ldb + k));
-        vb[col] = CVT_FP8_TO_BF16_EXT(s8);
+        vb[col] = CVT_FP8_TO_BF16(s8);
         vscales[col] = _mm512_mul_ps(_mm512_set1_ps(B_scale[0] * scale), vexp);
       }
       vc[i] = _mm512_dpbf16_ps(vc[i], va, vb[col]);
@@ -385,7 +386,7 @@ struct tinygemm_kernel_nt<at::BFloat16, at::Float8_e4m3fn, index_t, BLOCK_M, BLO
         int64_t b_idx = indices[col];
         TORCH_CHECK(b_idx < max_tokens, "token index out of scope!");
         __m256i s8 = _mm256_maskz_loadu_epi8(mask, B + b_idx * ldb + k);
-        vb[col] = CVT_FP8_TO_BF16_EXT(s8);
+        vb[col] = CVT_FP8_TO_BF16(s8);
         vscales[col] = _mm512_mul_ps(_mm512_set1_ps(B_scale[0] * scale), vexp);
       }
       vc[i] = _mm512_dpbf16_ps(vc[i], va, vb[col]);
@@ -702,7 +703,7 @@ struct tinygemm_kernel_nn<at::Float8_e4m3fn, index_t, BLOCK_M, BLOCK_N> {
           if constexpr (col % 2 == 0) {
             const __m512 b_scale = _mm512_mul_ps(_mm512_set1_ps(B_scale[0]), vexp);
             __m256i s8 = _mm256_loadu_si256((__m256i const*)(B + b_idx * ldb + col * 16));
-            __m512bh bf16 = CVT_FP8_TO_BF16_EXT(s8);
+            __m512bh bf16 = CVT_FP8_TO_BF16(s8);
             __m512 f_lo = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32((__m512i)bf16, 0));
             __m512 f_hi = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32((__m512i)bf16, 1));
             vb[col + 0] = _mm512_mul_ps(f_lo, b_scale);
@@ -711,7 +712,7 @@ struct tinygemm_kernel_nn<at::Float8_e4m3fn, index_t, BLOCK_M, BLOCK_N> {
         } else {
           const __m512 b_scale = _mm512_mul_ps(_mm512_set1_ps(B_scale[0]), vexp);
           __m256i s8 = _mm256_loadu_si256((__m256i const*)(B + b_idx * ldb + col * 16));
-          __m512bh bf16 = CVT_FP8_TO_BF16_EXT(s8);
+          __m512bh bf16 = CVT_FP8_TO_BF16(s8);
           __m512 f_lo = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32((__m512i)bf16, 0));
           vb[col] = _mm512_mul_ps(f_lo, b_scale);
         }
@@ -1993,7 +1994,8 @@ void decode_attention_cpu(
         } else if (is_mla) {
           // MLA
           TORCH_CHECK(key.has_value() && value.has_value(), "MLA requires key and value tensors");
-          auto buffer = at::empty({num_threads, size_per_thread}, key.value().options());
+          cpu::Workspace ws;
+          scalar_t* buffer = ws.alloc<scalar_t>(num_threads * size_per_thread);
           decode_attention_mla_kernel_impl<scalar_t, packed_t, index_t, BLOCK_N>(
               output.data_ptr<scalar_t>(),
               attn_logits.data_ptr<float>(),
@@ -2005,7 +2007,7 @@ void decode_attention_cpu(
               req_to_token.data_ptr<index_t>(),
               req_pool_indices.data_ptr<int64_t>(),
               seq_lens.data_ptr<int64_t>(),
-              buffer.data_ptr<scalar_t>(),
+              buffer,
               sinks_tensor.data_ptr<scalar_t>(),
               num_seqs,
               num_heads,

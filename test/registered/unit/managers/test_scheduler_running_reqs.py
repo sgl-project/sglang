@@ -184,8 +184,9 @@ class TestRunningReqsHooks(CustomTestCase):
         waiting = SimpleNamespace(
             owner_list=None,
             beam_group=None,
+            session=None,
             init_next_round_input=Mock(),
-            kv=SimpleNamespace(holds_mamba=False),
+            kv=SimpleNamespace(holds_kv=False, holds_mamba=False),
         )
 
         class _Adder(PrefillAdder):
@@ -194,6 +195,8 @@ class TestRunningReqsHooks(CustomTestCase):
                 self.running_batch = batch
                 self.can_run_list = []
                 self.preempt_list = []
+                self.chunked_req_waits = False
+                self.counted_reqs = []
 
             def budget_state(self):
                 return AddReqResult.CONTINUE
