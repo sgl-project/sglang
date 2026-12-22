@@ -16,7 +16,7 @@ from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.sana_video
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGBranch, CFGPolicy
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     RESIDENT,
 )
 from sglang.multimodal_gen.runtime.models.dits.sana_video import (

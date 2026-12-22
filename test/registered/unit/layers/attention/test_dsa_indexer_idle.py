@@ -8,15 +8,56 @@ from sglang.srt.layers.attention.dsa.dsa_indexer import (
     Indexer,
     _skips_eager_idle,
 )
+from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+    HybridLinearAttnBackend,
+)
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _INDEXER = "sglang.srt.layers.attention.dsa.dsa_indexer"
 
 
-class TestDSAIndexerIdle(unittest.TestCase):
+class TestDSAIndexerIdle(CustomTestCase):
+    def test_padded_verify_refreshes_indexer_metadata_before_zero_output(self):
+        """KPool reads the verify plan before the hybrid backend skips idle rows."""
+
+        class Metadata:
+            token_to_kv_pool = req_to_token_pool = runner_ids = None
+            needs_cpu_seq_lens = False
+
+            def supports_prefill_graph_extend(self):
+                return False
+
+            def init_forward_metadata(self, batch):
+                self.mode = batch.forward_mode
+
+        full, linear = Metadata(), Metadata()
+        backend = HybridLinearAttnBackend(full, linear, [0])
+        batch = ForwardBatch(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=1,
+            input_ids=torch.arange(3),
+            req_pool_indices=torch.tensor([0]),
+            seq_lens=torch.tensor([3]),
+            out_cache_loc=torch.arange(3),
+            seq_lens_sum=3,
+        )
+        backend.init_forward_metadata(batch)
+
+        batch._original_forward_mode = ForwardMode.IDLE
+        batch.forward_mode = ForwardMode.TARGET_VERIFY
+        backend.init_forward_metadata(batch)
+        self.assertEqual(full.mode, ForwardMode.TARGET_VERIFY)
+        self.assertEqual(linear.mode, ForwardMode.TARGET_VERIFY)
+        layer = SimpleNamespace(layer_id=0, tp_q_head_num=2, v_head_dim=4)
+        q = torch.full((3, 2, 4), float("nan"))
+        output = backend.forward(q=q, layer=layer, forward_batch=batch)
+        torch.testing.assert_close(output, torch.zeros(3, 8))
+
     def test_capture_and_active_modes_keep_the_normal_path(self):
         for is_cuda, is_hip in ((True, False), (False, True), (False, False)):
             for mode in (ForwardMode.IDLE, ForwardMode.DECODE, ForwardMode.EXTEND):
