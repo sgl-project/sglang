@@ -105,12 +105,11 @@ class ModelSlimMXFP8Scheme(ModelSlimLinearScheme):
         )
         # Register the checkpoint key before the loader collects named_parameters.
         if self.scale_name == "weight_scale_inv":
-            # Keep the metadata and zero-filled scale slots of the native FP8 loader.
+            # Preserve the layer metadata set by the native FP8 loader.
             layer.logical_widths = output_partition_sizes
             layer.input_size_per_partition = input_size_per_partition
             layer.output_size_per_partition = output_size_per_partition
             layer.orig_dtype = params_dtype
-            weight_scale.zero_()
             weight_scale.format_ue8m0 = True
         layer.register_parameter(self.scale_name, weight_scale)
 
