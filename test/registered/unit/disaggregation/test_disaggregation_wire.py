@@ -3791,6 +3791,7 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
                     "draft_rows_dcp_collapsed: bool = False",
                     "num_draft_entries: Optional[int] = None",
                     "needs_full_draft_kv: bool = True",
+                    "dsa_index_k_replicated: bool = False",
                     "staging_total_size: int = 0",
                     "staging_slot_layer_ids: List[int] = []",
                 ],
