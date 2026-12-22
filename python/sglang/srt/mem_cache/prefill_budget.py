@@ -281,11 +281,8 @@ class PrefillBudget:
         return self._state.pending_request_slots(self.tree_cache.req_to_token_pool, req)
 
     def state_slots_with_load_back(self, req) -> int:
-        """Price the working state and the current restore together.
-
-        Continuing chunks need only the request slots. The cache allocates
-        future copy-on-write checkpoints when it saves them.
-        """
+        """Charge the request and its current restore. The cache allocates
+        copy-on-write slots only when it saves a checkpoint."""
         if not self.has_state_slots:
             return 0
         slots = self.request_state_slots(req)
