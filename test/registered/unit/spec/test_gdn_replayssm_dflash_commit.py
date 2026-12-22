@@ -42,7 +42,17 @@ _KERNELS = "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode"
 _BACKEND = "sglang.srt.layers.attention.hybrid_linear_attn_backend"
 _LINEAR_UTILS = "sglang.srt.layers.attention.linear.utils"
 _GDN_COMMIT = f"{_KERNELS}.GDNReplaySSMDispatcher.commit_after_verify"
+_HOOK = "sglang.srt.arg_groups.attention_hook"
 DRAFT_TOKENS = 8
+
+
+def _model_config(hf_config):
+    """The hook reads the model config to route Mamba2 SSD and KDA models, and
+    "dummy" has none."""
+    return patch(
+        f"{_HOOK}.model_config_of",
+        return_value=SimpleNamespace(hf_config=hf_config, is_draft_model=False),
+    )
 
 
 def _gdn_cache_params(num_layers=2):
@@ -302,17 +312,10 @@ class TestGDNReplaySSMLazyFoldRefusal(CustomTestCase):
             "DFLASH": dict(speculative_algorithm="DFLASH"),
         }
 
-        # The checks read the model config to route Mamba2 SSD and KDA models,
-        # and "dummy" has none.
-        def model_config():
-            return patch(
-                "sglang.srt.arg_groups.attention_hook.model_config_of",
-                return_value=SimpleNamespace(
-                    hf_config=Qwen3NextConfig(), is_draft_model=False
-                ),
-            )
-
-        with model_config(), envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.override(True):
+        with (
+            _model_config(Qwen3NextConfig()),
+            envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.override(True),
+        ):
             handle_linear_attn_backend(ServerArgs(**served))
             for name, extra in refused.items():
                 with (
@@ -322,30 +325,25 @@ class TestGDNReplaySSMLazyFoldRefusal(CustomTestCase):
                     ),
                 ):
                     handle_linear_attn_backend(ServerArgs(**{**served, **extra}))
-        with model_config():
+        with _model_config(Qwen3NextConfig()):
             for name, extra in refused.items():
                 with self.subTest(name, opt_in=False):
                     handle_linear_attn_backend(ServerArgs(**{**served, **extra}))
 
     def test_kda_ignores_the_lazy_fold(self):
         """The KDA commit folds every accepted window, so the GDN opt-in does not
-        refuse a KDA configuration."""
+        refuse a KDA configuration or change its warning."""
         from sglang.srt.arg_groups.attention_hook import handle_linear_attn_backend
         from sglang.srt.server_args import ServerArgs
 
-        kda_model = patch(
-            "sglang.srt.arg_groups.attention_hook.model_config_of",
-            return_value=SimpleNamespace(
-                hf_config=KimiLinearConfig(), is_draft_model=False
-            ),
-        )
         for algorithm, lazy_fold in itertools.product(
             ("DSPARK", "DFLASH"), (False, True)
         ):
             with (
                 self.subTest(algorithm=algorithm, lazy_fold=lazy_fold),
-                kda_model,
+                _model_config(KimiLinearConfig()),
                 envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.override(lazy_fold),
+                self.assertLogs(_HOOK, "WARNING") as logs,
             ):
                 handle_linear_attn_backend(
                     ServerArgs(
@@ -356,6 +354,7 @@ class TestGDNReplaySSMLazyFoldRefusal(CustomTestCase):
                         speculative_algorithm=algorithm,
                     )
                 )
+                self.assertNotIn("would not fit", "\n".join(logs.output))
 
 
 class TestGDNRaggedVerifyRefusal(CustomTestCase):
