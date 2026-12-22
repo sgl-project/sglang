@@ -13,6 +13,7 @@ import torch
 
 from sglang.srt.mem_cache import l2_transfer
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
+from sglang.srt.mem_cache.device_pool_info import IndexKeyLayout
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -46,6 +47,8 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host import dsa as pool_host_dsa
+from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
+from sglang.srt.mem_cache.pool_host.sdsa import SdsaIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -414,6 +417,44 @@ class TestPackedDraftPairing(CustomTestCase):
                 packed_draft_device_pools=(partial,),
             )
 
+    def _target_with_optional_indexer(self, layer_num=2):
+        # The target allows a draft to omit its index keys, as SDSA's pool does.
+        target = _dsa_pool_stub(layer_num=layer_num)
+        infos = DSATokenToKVPool.get_device_pool_infos(target)
+        target.get_device_pool_infos = lambda: tuple(
+            msgspec.structs.replace(
+                info, draft_may_omit=info.pool_name is PoolName.INDEXER
+            )
+            for info in infos
+        )
+        return target
+
+    def _prepare(self, target, drafts):
+        return prepare_host_pool_config(
+            root=target,
+            full_layer_mapping={i: i for i in range(target.layer_num)},
+            transfer_layer_id_max=target.layer_num,
+            transfer_page_size=64,
+            packed_draft_device_pools=drafts,
+        )
+
+    def test_draft_may_omit_a_sidecar_the_target_allows(self):
+        target = self._target_with_optional_indexer()
+        no_index = _dsa_pool_stub(layer_num=1)
+        no_index.index_key_cache = SimpleNamespace(buffer=[])
+        config = self._prepare(target, (no_index,))
+        self.assertEqual([s.pool_name for s in config.sidecars], [PoolName.INDEXER])
+
+    def test_drafts_must_agree_on_an_optional_sidecar(self):
+        # Sidecar layers are numbered by position among the drafts that carry
+        # them, so a mixed set would map keys to the wrong draft layer.
+        target = self._target_with_optional_indexer()
+        with_index = _dsa_pool_stub(layer_num=1)
+        no_index = _dsa_pool_stub(layer_num=1)
+        no_index.index_key_cache = SimpleNamespace(buffer=[])
+        with self.assertRaisesRegex(ValueError, "some packed drafts"):
+            self._prepare(target, (with_index, no_index))
+
     def test_index_key_layout_mismatch_is_rejected(self):
         target = _dsa_pool_stub(layer_num=2)
         wide = _dsa_pool_stub(layer_num=1)
@@ -433,6 +474,74 @@ class TestPackedDraftPairing(CustomTestCase):
         self.assertEqual(
             [d.pool_name for d in pool.get_device_pool_infos()], [PoolName.KV]
         )
+
+
+class TestKeyRowSidecarHosts(CustomTestCase):
+    """Uncompressed key rows (SDSA) and compressed ones (QSA) build different hosts,
+    and QSA keeps rejecting an uncompressed ratio."""
+
+    def _config(self, compress_ratio):
+        info = SimpleNamespace(
+            key_layout=IndexKeyLayout.KEY_ROWS,
+            compress_ratio=compress_ratio,
+            page_size=64,
+        )
+        return SimpleNamespace(
+            pool_name=PoolName.INDEXER,
+            buffer_info=info,
+            device_to_host_layer={0: 0},
+        )
+
+    def test_dispatch_follows_the_compress_ratio(self):
+        root = SimpleNamespace(page_size=64)
+        with (
+            patch.object(
+                hybrid_pool_assembler, "_build_sdsa_indexer_host_pool"
+            ) as sdsa,
+            patch.object(hybrid_pool_assembler, "_build_qsa_indexer_host_pool") as qsa,
+        ):
+            hybrid_pool_assembler._build_sidecar_host_pool(
+                config=self._config(1), root=None, root_host_pool=root
+            )
+            sdsa.assert_called_once()
+            qsa.assert_not_called()
+            hybrid_pool_assembler._build_sidecar_host_pool(
+                config=self._config(4), root=None, root_host_pool=root
+            )
+            qsa.assert_called_once()
+
+    def test_qsa_host_rejects_uncompressed_rows(self):
+        with self.assertRaisesRegex(ValueError, "QSA indexer host"):
+            hybrid_pool_assembler._build_qsa_indexer_host_pool(
+                config=self._config(1), root_host_pool=SimpleNamespace(page_size=64)
+            )
+
+    def test_sdsa_host_rejects_compressed_rows(self):
+        with self.assertRaisesRegex(ValueError, "one key row per KV token"):
+            SdsaIndexerPoolHost(self._config(4).buffer_info)
+
+    def test_host_pool_names_follow_the_subclass(self):
+        info = self._config(1).buffer_info
+        info.validate = lambda: None
+        info.page_views = lambda: []
+        info.page_bytes = 64
+        seen = {}
+
+        def fake_init(self, **kw):
+            seen[type(self).__name__] = kw["pool_name"]
+
+        with (
+            patch(
+                "sglang.srt.mem_cache.pool_host.qsa.DeepSeekV4PagedHostPool.__init__",
+                fake_init,
+            ),
+            patch.object(QSAIndexerPoolHost, "get_size_per_token", return_value=0),
+        ):
+            kw = dict(num_host_pages=1, layout="layer_first")
+            QSAIndexerPoolHost(info, **kw)
+            SdsaIndexerPoolHost(info, **kw)
+        self.assertEqual(seen["QSAIndexerPoolHost"], "qsa_indexer")
+        self.assertEqual(seen["SdsaIndexerPoolHost"], "sdsa_indexer")
 
 
 class TestKvHostPoolRow(CustomTestCase):
