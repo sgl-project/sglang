@@ -1385,10 +1385,32 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         def process_layers(
             layers_params: List[Tuple[int, int, int]], units: tuple
         ) -> int:
-            return self._transfer_copies(
+            t0 = time.perf_counter()
+            ret = self._transfer_copies(
                 mooncake_session_id,
                 [make_layer_copy(*params, units) for params in layers_params],
             )
+            dt = time.perf_counter() - t0
+            if dt >= 0.25:
+                now = time.monotonic()
+                if now - getattr(self, "_last_slow_xfer_log", 0.0) >= 2.0:
+                    self._last_slow_xfer_log = now
+                    kv_u = units[0]
+                    n_runs = int(len(kv_u))
+                    n_entries = len(layers_params)
+                    n_pages = int(prefill_data_indices.size)
+                    kind = state_type.name if state_type is not None else "KV"
+                    logger.warning(
+                        "[PD_SLOW_XFER] kind=%s dt=%.3fs pages=%d runs=%d entries=%d wqes=%d peer=%s",
+                        kind,
+                        dt,
+                        n_pages,
+                        n_runs,
+                        n_entries,
+                        n_runs * n_entries,
+                        mooncake_session_id,
+                    )
+            return ret
 
         if (
             self.enable_custom_mem_pool
