@@ -120,6 +120,33 @@ class TestWebToolContract(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(empty.error_code, "url_not_accessible")
 
+    async def test_a_filter_with_a_path_applies_to_the_pages_below_it(self):
+        """An allowlisted path must not empty the results, and a blocklisted one
+        must not let its pages through; a fetch still matches the domain alone."""
+        urls = [f"https://example.com/{path}" for path in ("blog", "blog/a", "blogs")]
+        backend = Mock(
+            search=AsyncMock(return_value={"results": [{"url": url} for url in urls]})
+        )
+        for filters, expected in (
+            ({"allowed_domains": ["example.com/blog"]}, urls[:2]),
+            ({"allowed_domains": ["example.com/*/a"]}, urls[1:2]),
+            ({"blocked_domains": ["example.com/blog/"]}, urls[2:]),
+        ):
+            with self.subTest(filters=filters):
+                (search,) = await web_tools.execute_web_tool_calls(
+                    backend,
+                    [("c1", "web_search", '{"query": "a"}')],
+                    web_tools.WebToolConfig(**filters),
+                )
+                self.assertEqual([r["url"] for r in search.results], expected)
+
+        (fetch,) = await web_tools.execute_web_tool_calls(
+            backend,
+            [("c2", "web_fetch", json.dumps({"url": urls[1]}))],
+            web_tools.WebToolConfig(allowed_domains=["example.com/blog"]),
+        )
+        self.assertEqual(fetch.error_code, "url_not_allowed")
+
     def test_what_the_loop_reports_and_replays_survives_the_next_render(self):
         """A pair of parentheses balanced inside a URL belongs to it: cutting
         the URL at ``(`` cited ``/report``, a different page the same search

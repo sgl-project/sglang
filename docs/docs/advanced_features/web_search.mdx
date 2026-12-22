@@ -57,7 +57,7 @@ print(response.choices[0].message.annotations)
 
 `web_search_options` fields:
 - `search_context_size`: `"low"` (5 results), `"medium"` (10 results), or `"high"` (20 results).
-- `allowed_domains` / `blocked_domains` *(SGLang extension)*: domain allowlist and blocklist, enforced on search results and on page fetches, including the URL a fetch redirects to.
+- `allowed_domains` / `blocked_domains` *(SGLang extension)*: domain allowlist and blocklist, enforced on search results and on page fetches, including the URL a fetch redirects to. An entry with a path, such as `example.com/blog` or `example.com/*/articles`, filters search results by that path and never matches a page fetch.
 - `user_location`: geographic hint, for example `{"type": "approximate", "approximate": {"country": "US"}}`.
 
 ## Responses API (`/v1/responses`)
