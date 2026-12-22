@@ -590,14 +590,30 @@ class TestGenerateAlibiBias(CustomTestCase):
 
 class TestPrefillMetadata(CustomTestCase):
     def test_prefill_metadata_uses_host_lengths(self):
-        backend = AscendAttnBackend.__new__(AscendAttnBackend)
-        backend.use_quant_flash_attn = False
-        backend.dense_mla_dcp_target = backend.dsa_dcp_target = False
-        backend.is_hybrid_swa = backend.use_sliding_window_kv_pool = False
-        backend.use_mla = backend.use_flash_mla = backend.use_paged_mtp = False
-        backend.page_size = 64
-        mapping = torch.arange(384).reshape(2, 192)
-        backend.req_to_token_pool = SimpleNamespace(req_to_token=mapping)
+        from sglang.srt.hardware_backend.npu.attention import ascend_backend as mod
+
+        runner = MagicMock(device="cpu", is_draft_worker=True, page_size=64)
+        runner.model_config.attention_arch = mod.AttentionArch.MHA
+        runner.model_config.hf_config = SimpleNamespace(
+            architectures=["LlamaForCausalLM"]
+        )
+        runner.kv_cache_configurator.modelslim_cache_layout = None
+        runner.req_to_token_pool.req_to_token = torch.arange(384).reshape(2, 192)
+        runner.is_hybrid_swa = runner.use_mla_backend = False
+        runner.spec_algorithm.is_dspark.return_value = False
+        parallel = SimpleNamespace(attn_tp_size=1, attn_cp_size=1)
+        # Keep the constructor's NPU-only speculative offset on CPU.
+        offset = torch.tensor(1)
+        with (
+            patch.object(mod.torch, "tensor", return_value=offset),
+            patch.object(mod, "AscendAttnMaskBuilder"),
+            patch.object(mod, "get_parallel", return_value=parallel),
+            patch.object(mod, "get_flags"),
+            patch.object(mod, "get_spec"),
+            patch.object(mod, "get_sparse_kv_offload_mode", return_value=None),
+            patch.object(mod.DllmConfig, "from_server_args", return_value=None),
+        ):
+            backend = AscendAttnBackend(runner)
 
         lengths = torch.tensor([128, 129], dtype=torch.int32)
         device_lengths = MagicMock(wraps=lengths.clone())
@@ -606,6 +622,7 @@ class TestPrefillMetadata(CustomTestCase):
         device_extend_lengths.cpu.side_effect = AssertionError("device copy to host")
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
+            spec_info=None,
             seq_lens=device_lengths,
             seq_lens_cpu=lengths,
             extend_seq_lens=device_extend_lengths,
