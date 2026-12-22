@@ -430,7 +430,7 @@ def test_cutedsl_paged_mqa_logits_reads_strided_view():
 
     if not is_sm100_supported():
         pytest.skip("CuTe DSL paged MQA logits needs SM100")
-    from sglang.kernels.ops.attention.dsa.cutedsl_paged_mqa_logits import (
+    from sglang.kernels.ops.attention.dsa.cutedsl_paged_mqa_logits_runner import (
         CuteDSLPagedMQALogitsRunner,
     )
 

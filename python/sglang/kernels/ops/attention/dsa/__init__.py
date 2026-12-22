@@ -11,7 +11,7 @@ from .paged_mqa_logits import (
 
 
 def pick_dsl_expand(*args, **kwargs):
-    from .cutedsl_paged_mqa_logits import pick_dsl_expand as _pick_dsl_expand
+    from .cutedsl_paged_mqa_logits_runner import pick_dsl_expand as _pick_dsl_expand
 
     return _pick_dsl_expand(*args, **kwargs)
 
