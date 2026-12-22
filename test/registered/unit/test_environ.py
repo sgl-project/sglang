@@ -199,6 +199,21 @@ class TestEnvField(unittest.TestCase):
             with self.subTest(name=field.name), field.override(""):
                 self.assertTrue(field.is_set())
 
+    def test_validation_order_does_not_depend_on_environment_order_or_size(self):
+        for count in (0, 1024):
+            unrelated = {f"OTHER_{i}": "1" for i in range(count)}
+            with (
+                self.subTest(count=count),
+                patch.dict(os.environ, unrelated, clear=True),
+                envs.SGLANG_PORT.override("bad-port"),
+                envs.SGLANG_WARMUP_TIMEOUT.override("bad-timeout"),
+            ):
+                with self.assertRaisesRegex(ValueError, "SGLANG_WARMUP_TIMEOUT"):
+                    validate_env_values()
+                with envs.SGLANG_WARMUP_TIMEOUT.override(""):
+                    with self.assertRaisesRegex(ValueError, "SGLANG_PORT"):
+                        validate_env_values()
+
 
 class TestKernelSelection(unittest.TestCase):
     def test_legacy_launch_with_warnings_as_errors(self):

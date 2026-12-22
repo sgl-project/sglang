@@ -2871,18 +2871,19 @@ def _registered_fields() -> Iterator[EnvField]:
 
 
 def _configured_fields() -> Iterator[EnvField]:
-    yield from _registered_fields()
+    # Keep validation in declaration order. In a sparse environment, decode
+    # its names once instead of encoding every possible field for a lookup.
+    names = set(os.environ) if len(os.environ) < len(vars(Envs)) else os.environ
+    for field in _registered_fields():
+        if field.name in names:
+            yield field
     for name in _LEGACY_SWITCH_DEFAULTS:
-        if name in os.environ:
+        if name in names:
             yield _legacy_switch(name)
 
 
 def exportable_env_vars() -> dict[str, str]:
-    names = (
-        field.name
-        for field in _configured_fields()
-        if not field.secret and field.name in os.environ
-    )
+    names = (field.name for field in _configured_fields() if not field.secret)
     return {name: _exportable_value(os.environ[name]) for name in sorted(names)}
 
 
