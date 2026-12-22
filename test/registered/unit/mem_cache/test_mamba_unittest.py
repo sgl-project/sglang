@@ -8,7 +8,7 @@ import torch
 from sglang.kernels.ops.attention.fla.chunk_delta_h import CHUNK_SIZE as FLA_CHUNK_SIZE
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams, Mamba2StateShape
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache import memory_pool as memory_pool_module
 from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.memory_pool import (
@@ -82,11 +82,12 @@ class TestMamba(unittest.TestCase):
             for group_count in (2, 3):
                 with self.subTest(group_count=group_count):
                     pool.full_kv_pool = SimpleNamespace(
+                        get_kv_layer_ids=lambda count=group_count: [0, 1] * count,
                         get_contiguous_buf_infos=lambda: (
                             list(range(2 * group_count)),
                             [],
                             [],
-                        )
+                        ),
                     )
                     self.assertEqual(pool.get_kv_layer_ids(), [3, 7] * group_count)
 
@@ -470,8 +471,8 @@ class TestMamba(unittest.TestCase):
         pool.mamba_pool.load_cpu_copy(payload, src)
 
     def test_mamba_track_aligned_lens_math(self):
-        """Floor division must swallow the scheduler's `aligned + 1` (_force_track_h),
-        or the PLE side states snapshot one token past the mamba state."""
+        """Floor division must undo the interior snapshot selector's +1 so the
+        PLE side state and Mamba state cover the same tokens."""
         from types import SimpleNamespace
 
         from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -492,7 +493,7 @@ class TestMamba(unittest.TestCase):
             aligned_for(64, [100 + 64, 100 + 100, 100 + 127], [100, 100, 100]),
             [64, 64, 64],
         )
-        # _force_track_h with chunk > 64: track_seqlens = aligned + 1
+        # An interior snapshot uses aligned + 1 even for chunks larger than 64.
         self.assertEqual(aligned_for(128, [100 + 128 + 1], [100]), [128])
         self.assertEqual(aligned_for(128, [100 + 256 + 1], [100]), [256])
         # branching point inside the chunk, also handed over as +1
