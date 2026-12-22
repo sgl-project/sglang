@@ -99,7 +99,7 @@ tests belong in `test/registered/unit/kernels/`.
 When moving an operator, update its callers, lazy `KernelSpec` targets and op
 ids, tests, benchmark imports, and tuning-data paths together. Preserve CI
 stage/runner registrations and test cases when splitting files. See the
-[kernel organization skill](../../../.claude/skills/kernel-organization/SKILL.md)
+[kernel organization skill](../../../.agents/skills/kernel-organization/SKILL.md)
 for the review checklist.
 
 ## Agent-generated kernel backends: `kda_kernels/` and `cake_kernels/`
@@ -184,28 +184,15 @@ installed is not a capability; callers opt in.
 kernel is registered as `TLX`.
 
 TLX code lives in the operator groups as `ops/<group>/tlx_<op>.py` (kernels) and
-`ops/<group>/tlx.py` (SGLang wrappers). The kernel files below target gfx950
+`ops/<group>/tlx.py` (SGLang wrappers). The kernel files target gfx950
 (MI350X/MI355X) and are copied from the `tlx.ops` kernel library
 (`third_party/tlx/ops/` in facebookexperimental/triton, MIT license); each
 starts with a line naming its upstream path and commit, and the pre-commit
-config excludes them so their formatting stays upstream's. To re-sync one, copy the upstream file, re-apply
-the header and the import edits listed here, and update its commit.
+config excludes them so their formatting stays upstream's. To re-sync one, diff it against that commit to find its
+local edits (mostly imports of sibling files), copy the new upstream file, and re-apply the header and those edits.
 
-| File | Upstream (`third_party/tlx/ops/`) | Commit | Local edits |
-|---|---|---|---|
-| `gemm/tlx_mm.py` | `kernels/mm/gfx950.py` | `2e8256a9b` | `InvalidInput` from `jit/utils/tlx_runtime.py`; `gemm_fixed_split_k` from `gemm/tlx_mm_invariance.py` |
-| `gemm/tlx_mm_invariance.py` | `_invariance.py` | `2e8256a9b` | `InvalidInput` from `jit/utils/tlx_runtime.py` |
-| `gemm/tlx_router_gemm.py` | `kernels/router_gemm/gfx950.py` | `87abb3f5a` | none |
-| `layernorm/tlx_rmsnorm.py` | `kernels/norm/gfx950.py` | `87abb3f5a` | `UnsupportedOp` from `jit/utils/tlx_runtime.py` |
-| `layernorm/tlx_norm_residual_norm.py` | `kernels/fused/norm_residual_norm/gfx950.py` | `87abb3f5a` | none |
-| `attention/tlx_qk_norm_rope_kv_cache.py` | `kernels/fused/qk_norm_rope_kv_cache/gfx950.py` | `87abb3f5a` | none |
-| `moe/tlx_moe.py` | `kernels/moe/gfx950.py` | `2e8256a9b` | `_register_matmul_core` from `gemm/tlx_mm.py` |
-
-`InvalidInput` and `UnsupportedOp` are the two exception classes of upstream's
-`_catalog.py`, whose op table SGLang does not use. Upstream's
-`kernels/moe/routing_gfx950.py` (`tlx.ops.moe_routing`) is not vendored: with
-triton-utlx 3.9.0.post4 and post5, its `tl.where` on a `tlx.require_layout`
-tensor and a plain one fails `arith.select` verification on stock Triton.
+The runtime requirements (uTLX version, fbtriton-only primitives) are in `jit/utils/tlx_runtime.py` and the
+docstrings of the `tlx.py` wrappers.
 
 ## How it works
 
@@ -214,13 +201,18 @@ backend, and every backend is described by a `KernelSpec` in the registry so
 alternatives can be inventoried and compared:
 
 - `register_kernel(KernelSpec(...))` records metadata only — an operator id
-  (`"<group>.<name>"`), a backend, and an import path (`"module:attr"`). No
-  `torch` or kernel backend is imported, and no JIT compilation is triggered,
-  until a kernel is actually called.
-- Within an operator group, `_register_op("group.name", backend)`
+  (`"<group>.<name>"`), a backend, and an import path (`"module:attr"`). Registration
+  does not resolve the target or trigger a JIT build.
+- Import `register_op` from `sglang.kernels.registry` for group-local
+  functions. Calling `register_op("group.name", backend)`
   constructs the target `sglang.kernels.ops.group.name:name`. Pass
-  `module="submodule"` when the file and function names differ. Use an
-  explicit `KernelSpec` for aliases, bound methods and external targets.
+  `module="submodule"` when the file and function names differ. Pass
+  `target="package.module:attr"` for aliases, bound methods and external targets.
+  Import `spec` from `sglang.kernels` for shared capability sets, e.g.
+  `register_op("group.name", KernelBackend.JIT, spec.CUDA_ONLY)`.
+- For a fused class or instance with a native reference and CUDA variants,
+  `register_cuda_fused_op` in `sglang.kernels.fused_op` takes the op id, the
+  class or instance target, and the CUDA backends in registration order.
 - `select_kernel(op, backend=None)` resolves an op to its fixed call path.
   There is **no** priority ranking or heuristic auto-selection: an op with a
   single backend resolves to it; an op with several backends must be resolved

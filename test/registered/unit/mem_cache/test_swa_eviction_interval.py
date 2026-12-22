@@ -65,6 +65,17 @@ class _SwaCache(RadixCache):
         return super().swa_retain_floor(req)
 
 
+def _single_req_batch(req, cache, mode, **options):
+    return ScheduleBatch(
+        reqs=[req],
+        tree_cache=cache,
+        req_to_token_pool=cache.req_to_token_pool,
+        token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
+        forward_mode=mode,
+        **options,
+    )
+
+
 class TestSWAEvictionInterval(unittest.TestCase):
     def test_scheduler_gates_on_request_cursor_before_protected_prefix(self):
         for protected, shield in [(256, 0), (0, 249)]:
@@ -83,13 +94,7 @@ class TestSWAEvictionInterval(unittest.TestCase):
                         window_evict_floor=shield,
                     ),
                 )
-                batch = ScheduleBatch(
-                    reqs=[req],
-                    tree_cache=cache,
-                    req_to_token_pool=cache.req_to_token_pool,
-                    token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
-                    forward_mode=ForwardMode.DECODE,
-                )
+                batch = _single_req_batch(req, cache, ForwardMode.DECODE)
                 free = cache.token_to_kv_pool_allocator.free_swa_segment
 
                 # The raw cursor makes eviction due; the protected prefix only
@@ -131,13 +136,7 @@ class TestSWAEvictionInterval(unittest.TestCase):
                 req = SimpleNamespace(
                     seqlen=401, decode_batch_idx=1, kv=ReqKvInfo(req_pool_idx=0)
                 )
-                batch = ScheduleBatch(
-                    reqs=[req],
-                    tree_cache=cache,
-                    req_to_token_pool=cache.req_to_token_pool,
-                    token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
-                    forward_mode=ForwardMode.DECODE,
-                )
+                batch = _single_req_batch(req, cache, ForwardMode.DECODE)
                 batch.maybe_evict_swa()
                 self.assertEqual(req.kv.get_evicted_seqlen("swa"), cursor)
 
@@ -148,14 +147,7 @@ class TestSWAEvictionInterval(unittest.TestCase):
             decode_batch_idx=1,
             kv=ReqKvInfo(req_pool_idx=0),
         )
-        batch = ScheduleBatch(
-            reqs=[req],
-            tree_cache=cache,
-            req_to_token_pool=cache.req_to_token_pool,
-            token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
-            forward_mode=ForwardMode.DECODE,
-            forward_iter=127,
-        )
+        batch = _single_req_batch(req, cache, ForwardMode.DECODE, forward_iter=127)
         free = cache.token_to_kv_pool_allocator.free_swa_segment
         with (
             patch("sglang.srt.utils.is_hip", return_value=True),
@@ -420,13 +412,7 @@ class TestForwardCadenceRetirementIsPriced(unittest.TestCase):
                     kv=ReqKvInfo(req_pool_idx=0 if held else None),
                     session=session,
                 )
-                batch = ScheduleBatch(
-                    reqs=[req],
-                    tree_cache=cache,
-                    req_to_token_pool=cache.req_to_token_pool,
-                    token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
-                    forward_mode=ForwardMode.EXTEND,
-                )
+                batch = _single_req_batch(req, cache, ForwardMode.EXTEND)
                 batch.prefix_lens = [800]
                 free = cache.token_to_kv_pool_allocator.free_swa_segment
 
@@ -470,13 +456,7 @@ class TestForwardCadenceRetirementIsPriced(unittest.TestCase):
                     kv=ReqKvInfo(req_pool_idx=0),
                     session=None,
                 )
-                batch = ScheduleBatch(
-                    reqs=[req],
-                    tree_cache=cache,
-                    req_to_token_pool=cache.req_to_token_pool,
-                    token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
-                    forward_mode=ForwardMode.EXTEND,
-                )
+                batch = _single_req_batch(req, cache, ForwardMode.EXTEND)
                 batch.prefix_lens = [800]
 
                 batch.maybe_evict_swa()
