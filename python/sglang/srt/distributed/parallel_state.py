@@ -1282,21 +1282,33 @@ class GroupCoordinator:
         output: torch.Tensor,
         input: torch.Tensor,
     ) -> torch.Tensor:
+        # PyTorch assumes contiguous tensors: ProcessGroupNCCL2 fails on non-contiguous
+        # ones, ProcessGroupNCCL returns wrong results; pynccl ignores strides too.
+        # See https://github.com/pytorch/pytorch/issues/209788
+        out_c = (
+            output
+            if output.is_contiguous()
+            else torch.empty_like(output, memory_format=torch.contiguous_format)
+        )
+        input = input.contiguous()
+
         pynccl_comm = self.get_available_pynccl_comm()
         if pynccl_comm is not None and (
             not pynccl_comm.disabled or self.is_symmetric_memory_enabled()
         ):
             self.debug_check_symmetric_mempool(
-                self, {"output": output, "input": input}, "reduce_scatter_tensor"
+                self, {"output": out_c, "input": input}, "reduce_scatter_tensor"
             )
             with pynccl_comm.change_state(enable=True):
-                pynccl_comm.reduce_scatter(output, input)
+                pynccl_comm.reduce_scatter(out_c, input)
         elif _is_cpu and is_shm_available(
             input.dtype, self.world_size, self.local_size
         ):
-            torch.ops.sgl_kernel.shm_reduce_scatter_tensor(output, input, REDUCE_OP_SUM)
+            torch.ops.sgl_kernel.shm_reduce_scatter_tensor(out_c, input, REDUCE_OP_SUM)
         else:
-            reduce_scatter_single(output, input, group=self.device_group)
+            reduce_scatter_single(out_c, input, group=self.device_group)
+        if out_c is not output:
+            output.copy_(out_c)
         return output
 
     def reduce_scatter_tensor(self, output: torch.Tensor, input: torch.Tensor):
@@ -1386,7 +1398,18 @@ class GroupCoordinator:
         input_list: List[torch.Tensor],
     ) -> None:
         # TODO(ch-wan): support other backends
-        torch.distributed.reduce_scatter(output, input_list, group=self.device_group)
+        # See _reduce_scatter_tensor (https://github.com/pytorch/pytorch/issues/209788):
+        # torch NCCL process groups need contiguous tensors.
+        out_c = (
+            output
+            if output.is_contiguous()
+            else torch.empty_like(output, memory_format=torch.contiguous_format)
+        )
+        torch.distributed.reduce_scatter(
+            out_c, [t.contiguous() for t in input_list], group=self.device_group
+        )
+        if out_c is not output:
+            output.copy_(out_c)
         return output
 
     def _deterministic_reduce_scatterv(
@@ -2068,6 +2091,10 @@ class GroupCoordinator:
             if all_gather_group is not None and tensor.numel() % all_gather_size == 0:
                 tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
 
+            # P2P sends the raw storage: make it contiguous so the receiver's
+            # contiguous buffer sees the right element order
+            # (see https://github.com/pytorch/pytorch/issues/209788).
+            tensor = tensor.contiguous()
             if tensor.is_cpu:
                 work = host_send_func(tensor, self.ranks[dst], group=metadata_group)
             else:
@@ -2283,6 +2310,7 @@ class GroupCoordinator:
                 send_t = send_t.reshape(send_all_gather_group.world_size, -1)[
                     send_all_gather_group.rank_in_group
                 ]
+            send_t = send_t.contiguous()  # see send_tensor_dict
             comm_group = metadata_group if send_t.is_cpu else group
             tensor_ops.append(
                 torch.distributed.P2POp(

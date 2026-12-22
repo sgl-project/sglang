@@ -21,33 +21,16 @@ from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     _ModelOptFp8OffloadAdapter,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers import (
-    component_residency_strategies as component_residency_strategies_mod,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers import (
-    host_memory_budget,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers import (
     layerwise_offload as layerwise_offload_mod,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
-    component_runtime_weight_bytes,
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget import (
+    host as host_memory_budget,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentResidencyManager,
     ComponentUse,
     ResidencyState,
     build_component_residency_strategy,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
-    COMPONENT_OFFLOAD,
-    LAYERWISE_OFFLOAD,
-    RESIDENT,
-    ComponentResidencyError,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
-    ComponentOffloadStrategy,
-    LayerwiseOffloadStrategy,
-    ResidentStrategy,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
@@ -65,6 +48,23 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
     RESIDENCY_LIFETIME_STAGE,
     RESIDENCY_POLICY_LEADING,
     RESIDENCY_POLICY_STRIDED,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
+    strategies as component_residency_strategies_mod,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    COMPONENT_OFFLOAD,
+    LAYERWISE_OFFLOAD,
+    RESIDENT,
+    ComponentResidencyError,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
+    ComponentOffloadStrategy,
+    LayerwiseOffloadStrategy,
+    ResidentStrategy,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets import (
+    component_runtime_weight_bytes,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
