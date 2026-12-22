@@ -172,6 +172,7 @@ class TestSamplingParamsVerify(CustomTestCase):
         valid_values = [
             {},
             {"thinking_budget": 512},
+            {"ids": [-(2**63), 2**64 - 1]},
             {"token_ids": [1, 2]},
             {REQUEST_REASONING_END_TOKEN_IDS_KEY: [17, 18]},
             {"simulation": {"created_time_ms": 1.0, "total_request": 3}},
@@ -201,6 +202,13 @@ class TestSamplingParamsVerify(CustomTestCase):
                 self.assertRaisesRegex(ValueError, "custom_params must be an object"),
             ):
                 self._make(custom_params=value).verify(self.VOCAB_SIZE)
+
+        for value in (2**64, [-(2**63) - 1], {"id": 2**64}):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValueError, "MessagePack"),
+            ):
+                self._make(custom_params={"doc": value}).verify(self.VOCAB_SIZE)
 
     def test_negative_temperature_raises(self):
         """Test that verify() rejects negative temperature (must be >= 0)."""
