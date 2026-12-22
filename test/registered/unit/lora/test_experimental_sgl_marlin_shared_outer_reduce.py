@@ -835,6 +835,53 @@ def test_marlin_lora_direct_inactive_routes():
                 assert torch.count_nonzero(expected_down[0]) > 0
 
 
+def test_direct_decode_and_fused_tail_gates_allow_sm103(monkeypatch):
+    import types
+
+    from sglang.srt.lora.marlin_lora_temp.moe_runner import (
+        _use_fused_shared_outer_tail,
+        _use_multi_shared_outer_decode_factorization,
+    )
+
+    hidden_states = torch.empty((8, 6144), dtype=torch.bfloat16, device="cuda")
+    lora_info = types.SimpleNamespace(
+        max_lora_rank=32,
+        experts_shared_outer_loras=True,
+        gate_up_lora_a_weights=torch.empty((2, 1, 64, 6144), dtype=torch.bfloat16),
+        gate_up_lora_b_weights=torch.empty((2, 256, 768, 32), dtype=torch.bfloat16),
+        down_lora_a_weights=torch.empty((2, 256, 32, 384), dtype=torch.bfloat16),
+        down_lora_b_weights=torch.empty((2, 1, 6144, 32), dtype=torch.bfloat16),
+    )
+
+    for cc, expected in (((10, 0), True), ((10, 3), True), ((9, 0), False)):
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda _dev=None, c=cc: c
+        )
+        assert (
+            _use_multi_shared_outer_decode_factorization(
+                lora_info,
+                hidden_states,
+                num_tokens=8,
+                hidden_size=6144,
+                router_topk=6,
+                num_experts=256,
+                intermediate_size=384,
+                ep_active=False,
+            )
+            is expected
+        )
+        assert (
+            _use_fused_shared_outer_tail(
+                lora_info,
+                hidden_states,
+                num_tokens=8,
+                hidden_size=6144,
+                router_topk=6,
+            )
+            is expected
+        )
+
+
 if __name__ == "__main__":
     import sys
 
