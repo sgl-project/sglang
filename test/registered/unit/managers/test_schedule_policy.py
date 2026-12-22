@@ -1,9 +1,12 @@
 import unittest
 from array import array
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.schedule_policy import CacheAwarePolicy, SchedulePolicy
+from sglang.srt.mem_cache.base_prefix_cache import MatchResult
+from sglang.srt.mem_cache.dsv4_swa_recompute import MODE_BOUNDED, SwaRecomputeConfig
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -151,6 +154,88 @@ class TestShortestPrefillFirst(CustomTestCase):
         with patch.object(self.policy, "_compute_prefix_matches", return_value=set()):
             self.policy.calc_priority(queue)
         self.assertEqual([req.rid for req in queue], ["cached", "short", "long"])
+
+    def setup_replay(self, *, host=False):
+        cache = self.policy.tree_cache
+        cache.swa_recompute_config = SwaRecomputeConfig(
+            replay_len=128,
+            exact_offset=0,
+            min_gain=256,
+            page_size=256,
+            mode=MODE_BOUNDED,
+            alloc_len=256,
+        )
+        cache.tree_core = SimpleNamespace(is_full_device_evicted=lambda node: host)
+        cache.cache_controller = object()
+        cache.buffer_pipeline = cache.linker = None
+        cache.is_write_back = False
+        return MatchResult(
+            device_prefix_len=256,
+            last_device_node=1,
+            last_host_node=1,
+            best_match_node=1,
+            full_kv_hit_length=2048,
+            last_visited_node_id=2,
+        )
+
+    def test_replay_sort_and_reservation_share_one_match(self):
+        hit = self.setup_replay()
+        replay = self.make_req("replay", 2048 + 64)
+        other = self.make_req("other", 256 + 240)
+        queue = [other, replay]
+        with patch.object(
+            self.policy.tree_cache, "match_prefix", side_effect=[hit, hit]
+        ) as match:
+            self.policy.calc_priority(queue)
+            # Replay costs 128 + 64, not the 256-row allocation plus 64.
+            self.assertEqual(queue, [replay, other])
+            self.assertEqual(self.policy._shortest_prefill_work(replay), 192)
+            self.assertEqual(replay.num_matched_prefix_tokens, 256)
+            self.assertEqual((replay.prefix_len, replay.last_node), (256, 1))
+            self.assertEqual(
+                self.policy.shortest_prefill_chunk_limit(
+                    self.make_req("active", 4096), queue, 1024, 256
+                ),
+                512,
+            )
+            self.assertEqual(match.call_count, 2)
+
+    def test_host_replay_refreshes_on_load_block_and_miss(self):
+        hit = self.setup_replay(host=True)
+        req = self.make_req("host", 2112)
+        miss = hit._replace(full_kv_hit_length=0, last_visited_node_id=None)
+        with patch.object(
+            self.policy.tree_cache, "match_prefix", side_effect=[hit, hit, miss]
+        ):
+            for blocked, expected in [(False, 192), (True, 1856), (False, 1856)]:
+                req.swa_recompute_no_load = blocked
+                self.policy.calc_priority([req])
+                self.assertEqual(self.policy._shortest_prefill_work(req), expected)
+
+    def test_pd_replay_estimate_requires_private_decode_and_fresh_suffix(self):
+        from dataclasses import replace
+
+        hit = self.setup_replay()
+        cache = self.policy.tree_cache
+        cache.swa_recompute_config = replace(cache.swa_recompute_config, pd_min_suffix=256)
+        with patch.object(cache, "match_prefix", return_value=hit):
+            for suffix, private, prefix in [(64, True, 256), (256, False, 256), (256, True, 1920)]:
+                req = self.make_req("pd", 2048 + suffix)
+                req.pd_private_decode = private
+                req.pending_bootstrap = False
+                req.disagg_decode_prefix_len = 0
+                self.policy.calc_priority([req])
+                self.assertEqual(self.policy._shortest_prefill_work(req), 2048 + suffix - prefix)
+
+    def test_replay_respects_prefix_cap_and_min_gain(self):
+        hit = self.setup_replay()
+        req = self.make_req("capped", 2112)
+        req.return_logprob = True
+        with patch.object(self.policy.tree_cache, "match_prefix", return_value=hit):
+            for limit, prefix in [(767, 256), (768, 640)]:
+                req.logprob_start_len = limit
+                self.policy.calc_priority([req])
+                self.assertEqual(self.policy._shortest_prefill_work(req), 2112 - prefix)
 
     def test_equal_work_uses_arrival_time(self):
         older = self.make_req("z", 32, arrived=1)

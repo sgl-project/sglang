@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Sequence
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache import dsv4_swa_recompute
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     EvictParams,
@@ -1003,6 +1004,15 @@ class SWAComponent(TreeComponent):
         token_ids_len: int,
         is_finished: bool,
     ) -> Optional[int]:
+        recompute_cfg = dsv4_swa_recompute.get_config(self.cache)
+        if recompute_cfg is not None:
+            dsv4_swa_recompute.trim_unexact_swa(
+                req,
+                page_size=self.cache.page_size,
+                req_to_token_pool=self.cache.req_to_token_pool,
+                allocator=self.cache.token_to_kv_pool_allocator,
+                cfg=recompute_cfg,
+            )
         # Unfinished requests can already have an SWA-evicted prefix; preserve
         # that boundary so insertion creates a tombstone instead of live SWA KV.
         insert_params.set_evicted_seqlen(

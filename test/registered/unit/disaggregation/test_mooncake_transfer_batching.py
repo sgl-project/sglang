@@ -12,12 +12,63 @@ import torch
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
-from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
+from sglang.srt.disaggregation.mooncake.conn import (
+    MooncakeKVManager,
+    MooncakeKVSender,
+    TransferInfo,
+)
 from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+
+
+class TestPrivateDecode(CustomTestCase):
+    def test_dummy_cp_rank_uses_group_vote(self):
+        from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
+
+        queue = MagicMock()
+        queue.scheduler.tp_size = 4
+        queue.scheduler.tree_cache.swa_recompute_config.pd_min_suffix = 256
+        for remote, expected in [((0, 0), False), ((1, 2), False), ((0, 1), True)]:
+            req = MagicMock(pending_bootstrap=True)
+            req.disagg_kv_sender.pop_decode_prefix_len.return_value = 0
+            req.disagg_kv_sender.private_decode_vote.return_value = (0, 0)
+
+            def reduce(votes, group):
+                self.assertIs(group, queue.scheduler.tp_cpu_group)
+                votes.add_(torch.tensor(remote))
+
+            with patch("torch.distributed.all_reduce", side_effect=reduce):
+                self.assertTrue(PrefillBootstrapQueue.finalize_bootstrap(queue, req))
+            self.assertIs(req.pd_private_decode, expected)
+            self.assertFalse(req.pending_bootstrap)
+
+    def test_receiver_capability(self):
+        manager = SimpleNamespace(
+            local_ip="localhost", rank_port=1234, get_session_id=lambda: "session",
+            is_dummy_cp_rank=False, transfer_infos={7: {}},
+        )
+        sender = SimpleNamespace(kv_mgr=manager, bootstrap_room=7)
+        peers = manager.transfer_infos[7]
+        for radix in (False, True):
+            with get_context().override_server_args(
+                disaggregation_decode_enable_radix_cache=radix
+            ):
+                msg = MooncakeKVManager.build_receiver_metadata_message(
+                    manager, bootstrap_room=7, required_dst_info_num=1,
+                    kv_indices=np.array([1, 2], dtype=np.int32), aux_index=1,
+                    state_indices=None, decode_prefix_len=0, is_dummy=False,
+                )
+            peers.clear()
+            peers["new"] = TransferInfo.from_zmq(msg)
+            self.assertEqual(MooncakeKVSender.private_decode_vote(sender), (int(radix), 1))
+            peers["legacy"] = TransferInfo.from_zmq(msg[:10])
+            self.assertEqual(MooncakeKVSender.private_decode_vote(sender), (1, 1))
+        manager.is_dummy_cp_rank = True
+        self.assertEqual(MooncakeKVSender.private_decode_vote(sender), (0, 0))
 
 
 class TestMooncakeTransferBatching(unittest.TestCase):

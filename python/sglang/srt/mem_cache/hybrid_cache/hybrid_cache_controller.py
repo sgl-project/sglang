@@ -177,6 +177,7 @@ class PrefetchOperation(StorageOperation):
         # pages) up to which the pool is present; rank-reduced with the
         # folded hit count. Empty until the query ran on this rank.
         self.query_pool_hit_pages: dict[PoolName, int] = {}
+        self.query_full_prefix = False
         self.buffer_host_occupied_units: Optional[int] = None
         # The Python transfer worker leaves the unfinished tail to the ACK drain;
         # a controller that releases it itself must set this False.
@@ -1075,6 +1076,7 @@ class HybridCacheController(BaseHiCacheController):
         prefix_keys: Optional[List[str]] = None,
         extra_pools: Optional[list[PoolTransfer]] = None,
         assume_stored: bool = False,
+        query_full_prefix: bool = False,
     ) -> PrefetchOperation:
         operation = PrefetchOperation(
             handle,
@@ -1084,6 +1086,7 @@ class HybridCacheController(BaseHiCacheController):
             pool_transfers=extra_pools,
             assume_stored=assume_stored,
         )
+        operation.query_full_prefix = query_full_prefix
         self.prefetch_queue.put(operation)
         return operation
 
@@ -1110,6 +1113,7 @@ class HybridCacheController(BaseHiCacheController):
         matched_prefix_tokens: Optional[List[int]],
         pool_transfers: Optional[list[PoolTransfer]],
         assume_stored: bool = False,
+        query_full_prefix: bool = False,
     ) -> PrefetchSubmission:
         if self.pp_prefetch_command_group is None:
             return PrefetchSubmission(
@@ -1120,6 +1124,7 @@ class HybridCacheController(BaseHiCacheController):
                     prefix_keys,
                     extra_pools=pool_transfers,
                     assume_stored=assume_stored,
+                    query_full_prefix=query_full_prefix,
                 )
             )
 
@@ -1422,7 +1427,7 @@ class HybridCacheController(BaseHiCacheController):
         )
         operation.all_hash_values = hash_value
 
-        if operation.assume_stored:
+        if operation.assume_stored and not operation.query_full_prefix:
             # A prior hit on a suffix of this span proved it stored, and writes
             # are prefix-covered, so re-querying only adds a round trip. Nothing
             # is verified now, so no pool gets a verdict to learn from.
@@ -1433,6 +1438,7 @@ class HybridCacheController(BaseHiCacheController):
 
         extra_info = HiCacheStorageExtraInfo(
             prefix_keys=operation.prefix_keys.copy() if operation.prefix_keys else None,
+            query_full_prefix=operation.query_full_prefix,
         )
         if operation.pool_transfers:
             hit_result = self.storage_backend.batch_exists_v2(

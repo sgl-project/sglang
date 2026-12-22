@@ -744,6 +744,19 @@ class Envs:
     SGLANG_OPT_RELEASE_PREFILL_SWA = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_OPT_SWA_RELEASE_LEAF_LOCK_AFTER_WINDOW"
     )
+    # DeepSeek V4: reuse a Full-KV hit whose SWA window is gone by rebuilding
+    # the trailing window in front of the hit.  MODE is the authoritative
+    # three-state switch (disabled | exact | bounded); when it is unset, the
+    # legacy boolean enables exact mode.
+    SGLANG_DSV4_SWA_RECOMPUTE_MODE = EnvStr("")
+    SGLANG_DSV4_SWA_RECOMPUTE = EnvBool(False)
+    # Minimum tokens a recompute must save over the SWA-valid hit; None means
+    # one page.
+    SGLANG_DSV4_SWA_RECOMPUTE_MIN_GAIN = EnvInt(None)
+    # Bounded mode only: at request finish, publish complete newly computed
+    # suffix FULL pages (compressed KV + indexer keys) to the shared radix
+    # tree without publishing private SWA state. Requires mode=bounded.
+    SGLANG_DSV4_SWA_RECOMPUTE_BOUNDED_PUBLISH_FULL = EnvBool(False)
 
     # ===================================================================
     # PD disaggregation runtime

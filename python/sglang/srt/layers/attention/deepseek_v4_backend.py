@@ -2279,6 +2279,23 @@ class DeepseekV4AttnBackend(
                     req_pool_indices=req_pool_indices,
                 )
             )
+            padded_num_tokens = out_cache_loc.shape[0]
+            if padded_num_tokens > num_q_tokens:
+                # MLP-sync/attn-TP can pad the write locations past the real
+                # verify rows. Mirror expand_prefill_causally's padding: a
+                # dummy causal position of 1 and the last row's request slot;
+                # padded out_cache_loc entries are 0 (the compressor sink).
+                pad = padded_num_tokens - num_q_tokens
+                seq_lens_casual = torch.nn.functional.pad(
+                    seq_lens_casual, (0, pad), value=1
+                )
+                req_pool_indices_repeated = torch.cat(
+                    (
+                        req_pool_indices_repeated,
+                        req_pool_indices_repeated[-1:].expand(pad),
+                    ),
+                    dim=0,
+                )
         core_attn_metadata = self.make_core_attn_metadata(
             req_to_token=self.req_to_token,
             req_pool_indices_repeated=req_pool_indices_repeated,
@@ -4852,6 +4869,16 @@ class DeepseekV4AttnBackend(
                     req_pool_indices_repeated=req_pool_indices_repeated,
                 )
         else:
+            if (
+                swa_replay_start is None
+                and is_prefill
+                and self.encoder_row_floor is not None
+            ):
+                # Rows extending from below an SWA-recomputed hit never read
+                # below its replay start; other rows have floor 0.
+                swa_replay_start = _pad_rows(
+                    self.encoder_row_floor, num_rows=raw_positions.shape[0]
+                )
             swa_page_indices = BuildCausalSwaPageIndices.execute(
                 req_to_token=self.req_to_token,
                 full_to_swa_mapping=self.token_to_kv_pool.full_to_swa_index_mapping,

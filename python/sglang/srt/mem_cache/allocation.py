@@ -17,6 +17,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
     maybe_write_dsv4_decode,
     maybe_write_dsv4_extend,
 )
+from sglang.srt.mem_cache import dsv4_swa_recompute
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache, EvictParams
 from sglang.srt.mem_cache.common import (
@@ -363,12 +364,17 @@ def _alloc_page_size(batch: ScheduleBatch) -> int:
 def _prefix_kv_indices(batch: ScheduleBatch, req: Req) -> torch.Tensor:
     # A request holding its row (a later chunk, a borrowed session record)
     # already has its prefix there; a new one reads its match off the tree.
+    alloc_prefix_len = dsv4_swa_recompute.alloc_prefix_len(req)
     if req.kv.holds_kv:
         row = batch.req_to_token_pool.req_to_token[req.kv.req_pool_idx]
-        return row[: req.prefix_len].to(torch.int64)
-    if req.prefix_len == 0:
+        return row[:alloc_prefix_len].to(torch.int64)
+    if alloc_prefix_len == 0:
         return _EMPTY_PREFIX
-    return batch.tree_cache.prefix_device_indices(req)
+    prefix = batch.tree_cache.prefix_device_indices(req)
+    if alloc_prefix_len != req.prefix_len:
+        # Bounded replay allocates from the enclosing page start A.
+        return prefix[:alloc_prefix_len]
+    return prefix
 
 
 def alloc_for_extend(
@@ -401,6 +407,32 @@ def alloc_for_extend(
     prefix_lens_device = prefix_lens_cpu.to(batch.device, non_blocking=True)
     extend_lens_device = extend_lens_cpu.to(batch.device, non_blocking=True)
 
+    # Bounded replay starts its forward in the middle of a private FULL page,
+    # so allocation starts at the page-aligned A while batch.prefix_lens stays
+    # at the forward start s.
+    alloc_prefix_lens_list = [
+        dsv4_swa_recompute.alloc_prefix_len(r) for r in batch.reqs
+    ]
+    alloc_extend_lens_list = [
+        int(seq_len) - prefix_len
+        for seq_len, prefix_len in zip(
+            batch.seq_lens_cpu.tolist(), alloc_prefix_lens_list
+        )
+    ]
+    alloc_extend_num_tokens = sum(alloc_extend_lens_list)
+    alloc_prefix_lens_cpu = torch.tensor(
+        alloc_prefix_lens_list, dtype=torch.int64, pin_memory=pin_memory
+    )
+    alloc_extend_lens_cpu = torch.tensor(
+        alloc_extend_lens_list, dtype=torch.int64, pin_memory=pin_memory
+    )
+    alloc_prefix_lens_device = alloc_prefix_lens_cpu.to(
+        batch.device, non_blocking=True
+    )
+    alloc_extend_lens_device = alloc_extend_lens_cpu.to(
+        batch.device, non_blocking=True
+    )
+
     # Allocate req slots (raises RuntimeError if the pool is exhausted)
     req_pool_indices = alloc_req_slots(
         batch.req_to_token_pool, batch.reqs, batch.tree_cache
@@ -418,7 +450,10 @@ def alloc_for_extend(
     # Allocate KV cache (throws exception on failure)
     alloc_page_size = _alloc_page_size(batch)
     if reuse_kv is not None and any(reuse_kv):
-        out_cache_loc = _alloc_extend_loc_with_kv_reuse(
+        assert alloc_extend_num_tokens == batch.extend_num_tokens, (
+            "dLLM KV reuse cannot carry a bounded recompute allocation"
+        )
+        out_cache_loc_alloc = _alloc_extend_loc_with_kv_reuse(
             batch,
             reuse_kv,
             prefix_tensors,
@@ -429,38 +464,58 @@ def alloc_for_extend(
             alloc_page_size,
         )
     elif alloc_page_size == 1:
-        out_cache_loc = alloc_token_slots(batch.tree_cache, batch.extend_num_tokens)
+        out_cache_loc_alloc = alloc_token_slots(
+            batch.tree_cache, alloc_extend_num_tokens
+        )
     else:
         # Paged allocation - build last_loc
         last_loc = [
             (t[-1:] if len(t) > 0 else torch.full((1,), -1, device=batch.device))
             for t in prefix_tensors
         ]
-        out_cache_loc = alloc_paged_token_slots_extend(
+        out_cache_loc_alloc = alloc_paged_token_slots_extend(
             tree_cache=batch.tree_cache,
-            prefix_lens=prefix_lens_device,
-            prefix_lens_cpu=prefix_lens_cpu,
+            prefix_lens=alloc_prefix_lens_device,
+            prefix_lens_cpu=alloc_prefix_lens_cpu,
             seq_lens=batch.seq_lens,
             seq_lens_cpu=batch.seq_lens_cpu,
             last_loc=torch.cat(last_loc),
-            extend_num_tokens=batch.extend_num_tokens,
+            extend_num_tokens=alloc_extend_num_tokens,
             req_pool_indices=req_pool_indices_device,
             batch=batch,
         )
 
-    # Write to req_to_token_pool
+    # Write to req_to_token_pool. Bounded rows are mapped from A, including
+    # the unforwarded first half of the privately copied page.
     write_cache_indices(
-        out_cache_loc,
+        out_cache_loc_alloc,
         req_pool_indices_device,
         req_pool_indices_cpu,
-        prefix_lens_device,
-        prefix_lens_cpu,
+        alloc_prefix_lens_device,
+        alloc_prefix_lens_cpu,
         batch.seq_lens,
         batch.seq_lens_cpu,
-        extend_lens_device,
-        extend_lens_cpu,
+        alloc_extend_lens_device,
+        alloc_extend_lens_cpu,
         prefix_tensors,
         batch.req_to_token_pool,
+    )
+    if alloc_extend_num_tokens == batch.extend_num_tokens:
+        out_cache_loc = out_cache_loc_alloc
+    else:
+        # Expose only the actually forwarded rows [s, seq_len) for each request.
+        parts = []
+        offset = 0
+        for req, alloc_extend_len in zip(batch.reqs, alloc_extend_lens_list):
+            skip = dsv4_swa_recompute.allocation_overhead(req)
+            parts.append(
+                out_cache_loc_alloc[offset + skip : offset + alloc_extend_len]
+            )
+            offset += alloc_extend_len
+        out_cache_loc = torch.cat(parts) if parts else out_cache_loc_alloc
+    assert out_cache_loc.numel() == batch.extend_num_tokens, (
+        out_cache_loc.shape,
+        batch.extend_num_tokens,
     )
     try:
         batch.req_to_token_pool.alloc_aux_to_lengths(
@@ -468,7 +523,7 @@ def alloc_for_extend(
             target_seq_lens_cpu=batch.seq_lens_cpu,
         )
     except Exception:
-        batch.tree_cache.token_to_kv_pool_allocator.free(out_cache_loc)
+        batch.tree_cache.token_to_kv_pool_allocator.free(out_cache_loc_alloc)
         raise
 
     # DSV4-NPU hook: no-op on non-DSV4 paths.
@@ -484,6 +539,8 @@ def alloc_for_extend(
         req.kv.kv_allocated_len = seq_len
         req.kv.kv_committed_len = seq_len
         batch.tree_cache.maybe_hand_to_session(req)
+
+    batch.swa_recompute_work = dsv4_swa_recompute.collect_work(batch)
 
     return out_cache_loc, req_pool_indices_device, req_pool_indices_cpu
 

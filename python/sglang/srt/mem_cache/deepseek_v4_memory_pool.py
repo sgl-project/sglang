@@ -1407,6 +1407,100 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
 
         return data_ptrs, data_lens, item_lens
 
+    def compressed_page_row_buffers(self) -> List[Tuple[torch.Tensor, int]]:
+        """``(buffer, rows per FULL page)`` of every buffer addressed by FULL page
+        id -- the compressed KV and indexer keys, the set
+        get_contiguous_buf_infos registers -- as 2D byte rows."""
+        assert not self._unified_kv, "unified_kv compressed pages are not paged rows"
+        bufs: List[Tuple[torch.Tensor, int]] = []
+        for ratio, kv_pool in self.kv_pools.items():
+            if kv_pool is not None:
+                bufs.extend((buf, 1) for buf in kv_pool.kv_buffer)
+            indexer_pool = self.index_pools.get(ratio)
+            if indexer_pool is None:
+                continue
+            rows = 1
+            if ratio in (1, 2):
+                rows = (self.page_size // ratio) // indexer_pool.page_size
+            bufs.extend(
+                (buf, rows) for buf in indexer_pool.contiguous_page_row_buffers()
+            )
+        return bufs
+
+    def copy_compressed_pages(
+        self, src_pages: torch.Tensor, dst_pages: torch.Tensor
+    ) -> None:
+        """Copy the compressed pages ``src_pages`` onto ``dst_pages`` (FULL page
+        ids, disjoint) for every compressed layer, on the current stream."""
+        if src_pages.numel() == 0:
+            return
+        assert src_pages.shape == dst_pages.shape, (src_pages.shape, dst_pages.shape)
+        rows_cache: dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+        for buf, rows in self.compressed_page_row_buffers():
+            if rows not in rows_cache:
+                if rows == 1:
+                    rows_cache[rows] = (src_pages, dst_pages)
+                else:
+                    step = torch.arange(rows, device=src_pages.device)
+                    rows_cache[rows] = (
+                        (src_pages[:, None] * rows + step).flatten(),
+                        (dst_pages[:, None] * rows + step).flatten(),
+                    )
+            src_rows, dst_rows = rows_cache[rows]
+            raw = buf.view(torch.uint8)
+            raw.index_copy_(0, dst_rows, raw.index_select(0, src_rows))
+
+    def reset_bounded_swa_state(self, full_pages: torch.Tensor) -> None:
+        """Clear page-scoped C4 overlap state for bounded replay's private pages.
+
+        Bounded replay starts at P - 128, inside the last FULL page. Its first
+        C4 group reads the previous group's raw state from the same private SWA
+        page, but the first half of that page was never forwarded. Reset those
+        state rows to the canonical empty (kv=0, score=-inf) value so replay
+        never consumes a previous owner's bytes. Request-scoped C128 state is
+        not page-scoped and is rebuilt by the aligned 128-row replay group.
+        """
+        if full_pages.numel() == 0:
+            return
+        if self.full_to_swa_index_mapping is None:
+            raise RuntimeError("bounded replay requires a FULL-to-SWA mapping")
+        if self.swa_page_size <= 0 or self.page_size % self.swa_page_size:
+            raise RuntimeError("bounded replay has an invalid SWA page size")
+        # A private FULL page may cover multiple SWA state pages. Validate
+        # each peer before clearing; never silently skip a stale mapping.
+        offsets = torch.arange(self.page_size, device=full_pages.device)
+        indices = full_pages.long()[:, None] * self.page_size + offsets
+        mapped = self.full_to_swa_index_mapping[indices].long()
+        starts = mapped[:, :: self.swa_page_size]
+        expected = starts[:, :, None] + offsets[: self.swa_page_size]
+        torch._assert_async(
+            (starts > 0).all()
+            & (starts % self.swa_page_size == 0).all()
+            & (mapped == expected.reshape_as(mapped)).all(),
+            "invalid bounded FULL-to-SWA page mapping",
+        )
+        swa_pages = starts.flatten() // self.swa_page_size
+        rows_by_layout = {}
+        for pool in self.compress_state_pools + self.indexer_compress_state_pools:
+            if pool is None or pool.ratio != 4 or pool.request_scoped:
+                continue
+            swa_page_size = pool.swa_page_size
+            if swa_page_size != self.swa_page_size or swa_page_size % pool.ring_size:
+                raise RuntimeError("incompatible bounded C4 state page layout")
+            state = pool.kv_score_buffer.kv_score
+            layout = (pool.ring_size, state.shape[0])
+            if layout not in rows_by_layout:
+                ring = torch.arange(pool.ring_size, device=swa_pages.device)
+                rows = (swa_pages[:, None] * pool.ring_size + ring).reshape(-1)
+                torch._assert_async(
+                    (rows < state.shape[0] - 1).all(), "bounded C4 ring out of range"
+                )
+                rows_by_layout[layout] = rows
+            rows = rows_by_layout[layout]
+            half = state.shape[-1] // 2
+            state[rows, :half] = 0
+            state[rows, half:] = float("-inf")
+
     def get_unified_swa_ring_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
         # StateType.SWA_RING transfers [0, swa_pages) of each unified_kv layer;
         # its indices address individual ring rows.

@@ -80,6 +80,7 @@ class HiCacheStorageExtraInfo:
     # prefix_keys + keys is one contiguous chain for KV batches and sidecars.
     prefix_keys: Optional[List[str]] = None
     extra_info: Optional[dict] = None
+    query_full_prefix: bool = False
 
 
 class PoolName(str, Enum):

@@ -1246,6 +1246,8 @@ class Req(ReqDllmMixin):
         self.host_hit_is_storage = False
         self.storage_prefetch_retry_attempts = 0
         self.staged_prefetch_plan: Optional[StagedPrefetchPlan] = None
+        # DSV4 SWA recompute of this admission (dsv4_swa_recompute.SwaRecomputePlan).
+        self.swa_recompute = None
         # The tree lock this request holds; None while it runs on a session
         # slot's record or holds no lock.
         self.lock: Optional[TreeLock] = None
@@ -2084,6 +2086,10 @@ class Req(ReqDllmMixin):
         self.kv.mamba_needs_clear = False
         self.already_computed = 0
         assert not self.kv.holds_kv, "expect it is already released"
+        self.swa_recompute = None
+        self.swa_recompute_full_hit = None
+        self.swa_recompute_no_load = False
+        self.swa_recompute_deferrals = 0
         self.kv.kv_committed_len = 0
         self.extend_batch_idx = 0
         self.decode_batch_idx = 0
@@ -2541,6 +2547,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Per engram layer, the rows the scheduler staged (EngramRowStager).
     engram_staged_rows: Optional[StagedRows] = None
     encoder_swa_reset: Optional[List[bool]] = None
+    # DSV4 SWA recompute inputs of this extend (dsv4_swa_recompute.SwaRecomputeWork).
+    swa_recompute_work: Optional[Any] = None
 
     req_pool_indices: torch.Tensor = None  # shape: [b], int64
     seq_lens: torch.Tensor = None  # shape: [b], int64

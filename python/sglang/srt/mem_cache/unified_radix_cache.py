@@ -24,6 +24,7 @@ import torch
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import CacheOperation
+from sglang.srt.mem_cache import dsv4_swa_recompute
 from sglang.srt.mem_cache.allocator.page_interleave import (
     page_interleave_shard_size,
 )
@@ -177,6 +178,8 @@ class _OngoingLoadBack(NamedTuple):
     node_id: NodeId
     lock_params: DecLockRefParams
     host_lock_params: DecLockRefParams
+    recompute_rid: Optional[str] = None
+    submitted_at: float = 0.0
 
 
 class _StoragePrefetchWait(msgspec.Struct):
@@ -1337,6 +1340,10 @@ class UnifiedRadixCache(BasePrefixCache):
     @rank_consensus(same_params=["req.rid"])
     def advance_unpublished_req(self, req: Req) -> None:
         assert not self.supports_mamba()
+        if req.skip_radix_cache_insert:
+            for comp in self._components_tuple:
+                comp.cleanup_after_caching_req(req, is_finished=False)
+            return
         token_ids = req.get_fill_ids()
         insert_params = InsertParams(
             prev_prefix_len=req.kv.cache_protected_len,
@@ -1936,6 +1943,67 @@ class UnifiedRadixCache(BasePrefixCache):
 
         return True
 
+    def load_back_full_only(self, node_id: NodeId, req=None) -> bool:
+        """Load the host-only FULL of the path to ``node_id`` (and its KV-indexed
+        sidecars) without any auxiliary component, for a request that rebuilds
+        the window itself (dsv4_swa_recompute). All-or-nothing, like load_back."""
+        if (
+            self.cache_controller is None
+            or self.buffer_pipeline is not None
+            or self.linker is not None
+        ):
+            return False
+
+        host_anchor_params = self.inc_host_lock_ref(node_id).to_dec_params()
+        ancestor_lock_params = self.inc_lock_ref(node_id).to_dec_params()
+
+        def give_up() -> bool:
+            self.dec_lock_ref(node_id, ancestor_lock_params)
+            self.dec_host_lock_ref(node_id, host_anchor_params)
+            return False
+
+        xfers = self.tree_core.build_hicache_transfers(
+            ComponentType.FULL, node_id, CacheTransferPhase.LOAD_BACK
+        )
+        if not xfers or xfers[0].host_indices is None:
+            return give_up()
+        kv_xfer = xfers[0]
+        kv_tokens = len(kv_xfer.host_indices)
+        if kv_tokens == 0:
+            return give_up()
+        sidecar_xfers = self._build_sidecar_transfers(
+            CacheTransferPhase.LOAD_BACK, kv_xfer, {}
+        )
+
+        if self._component_available_size(ComponentType.FULL) < kv_tokens:
+            needed = kv_tokens - self._component_available_size(ComponentType.FULL)
+            self.evict_for_alloc(EvictParams(num_tokens=needed))
+            if self._component_available_size(ComponentType.FULL) < kv_tokens:
+                return give_up()
+
+        submitted_at = time.monotonic()
+        device_indices = self.cache_controller.load(
+            host_indices=kv_xfer.host_indices,
+            node_id=node_id,
+            extra_pools=sidecar_xfers or None,
+        )
+        self.dec_lock_ref(node_id, ancestor_lock_params)
+        if device_indices is None:
+            self.dec_host_lock_ref(node_id, host_anchor_params)
+            return False
+
+        self._apply_cache_actions(
+            self.tree_core.commit_load_back(node_id, device_indices, kv_xfer, {})
+        )
+        self.ongoing_load_back[node_id] = _OngoingLoadBack(
+            node_id,
+            self.inc_lock_ref(node_id).to_dec_params(),
+            host_anchor_params,
+            recompute_rid=req.rid if req is not None else None,
+            submitted_at=submitted_at,
+        )
+        return True
+
     def _build_sidecar_transfers(
         self,
         phase: CacheTransferPhase,
@@ -2209,6 +2277,26 @@ class UnifiedRadixCache(BasePrefixCache):
 
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
+        cfg = dsv4_swa_recompute.get_config(self)
+        query_full_prefix = (
+            cfg is not None
+            and cfg.is_bounded
+            and cfg.publish_bounded_full
+            and not buffer_mode
+            and self.cache_controller.storage_backend_type == "mooncake"
+            and dsv4_swa_recompute._can_load(self)
+            and ComponentType.SWA in comp_xfers
+            and any(t.indices_from_pool == PoolName.KV for t in sidecar_xfers)
+            and all(
+                t.name == PoolName.SWA
+                or t.indices_from_pool == PoolName.SWA
+                or (
+                    t.indices_from_pool == PoolName.KV
+                    and t.hit_policy == PoolHitPolicy.ALL_PAGES
+                )
+                for t in aux_xfers
+            )
+        )
         submission = self.cache_controller.submit_prefetch(
             request,
             prefetch_key,
@@ -2216,7 +2304,9 @@ class UnifiedRadixCache(BasePrefixCache):
             prefix_keys,
             matched_prefix_tokens,
             aux_xfers or None,
-            assume_stored=assume_stored,
+            # A previous FULL-only hit does not prove the SWA window exists.
+            assume_stored=assume_stored and not query_full_prefix,
+            **({"query_full_prefix": True} if query_full_prefix else {}),
         )
         operation = submission.operation
         if operation is None:
@@ -2616,6 +2706,35 @@ class UnifiedRadixCache(BasePrefixCache):
                     ).heal_from_transfer(
                         beliefs.pool(transfer.name), transfer.keys, count
                     )
+            if (
+                dsv4_swa_recompute.get_config(self) is not None
+                and self.buffer_pipeline is None
+                and completed_tokens >= self.page_size
+                and operation.pool_storage_result is not None
+            ):
+                # The FULL prefix alone is usable: admission rebuilds the window.
+                if operation.pool_transfers_done:
+                    # Zero hits make every window pool release its staging on commit.
+                    for transfer in pool_transfers:
+                        hit_pages[transfer.name] = 0
+                else:
+                    # The controller still owns the window staging and releases
+                    # it on the final ack; the commit must not see it.
+                    self.ongoing_prefetch[request].comp_xfers.clear()
+                logger.info(
+                    "HiCache hybrid prefetch kept FULL only for SWA recompute "
+                    "req=%s timeout=%s completed=%d requested=%d "
+                    "aux_pool_hit_pages=%s",
+                    request.rid,
+                    operation.deadline_expired,
+                    completed_tokens,
+                    expected_tokens,
+                    {
+                        getattr(transfer.name, "value", transfer.name): count
+                        for transfer, count in zip(pool_transfers, pool_hit_pages)
+                    },
+                )
+                return True
             reason = "deadline" if operation.deadline_expired else "storage_transfer"
             self._finish_storage_prefetch(request, fulfilled_tokens=0, reason=reason)
             # The controller's prefetch IO thread already releases the untransferred
@@ -2911,6 +3030,51 @@ class UnifiedRadixCache(BasePrefixCache):
             return len(host_indices) if host_indices is not None else 0
         return len(prefetch_key)
 
+    def _select_bounded_prefetch(self, operation, info: _OngoingPrefetch) -> None:
+        # The controller has intersected sparse hybrid endpoints and reduced
+        # each pool boundary by MIN. A missing verdict on any rank means zero
+        # proven pages, even for a logical KV anchor with no physical object.
+        cfg = dsv4_swa_recompute.get_config(self)
+        verdicts = operation.query_pool_hit_pages
+        full = [
+            t for t in operation.pool_transfers if t.indices_from_pool == PoolName.KV
+        ]
+        pages = min(
+            verdicts.get(PoolName.KV, 0),
+            *(verdicts.get(t.name, 0) for t in full),
+        )
+        if cfg.pd_min_suffix:
+            # Prefetch runs before admission. Leave enough fresh input for
+            # the PD window even when storage contains the entire prompt.
+            pages = min(
+                pages,
+                max(0, len(info.prefetch_key) - cfg.pd_min_suffix) // self.page_size,
+            )
+        full_tokens = pages * self.page_size
+        hybrid_tokens = operation.storage_hit_count
+        gain = full_tokens - cfg.replay_len - hybrid_tokens
+        use_full = gain > 0 and gain >= cfg.min_gain
+        logger.info(
+            "HiCache bounded L3 req=%s hybrid_tokens=%d full_tokens=%d "
+            "replay_tokens=%d gain=%d full_only=%s full_pools=%d skipped_pools=%d",
+            operation.handle.rid,
+            hybrid_tokens,
+            full_tokens,
+            cfg.replay_len,
+            gain,
+            use_full,
+            len(full),
+            len(operation.pool_transfers) - len(full) if use_full else 0,
+        )
+        if use_full:
+            # No staging has been allocated yet. Remove both the component
+            # staging/commit spec and its dependent IO descriptors.
+            info.comp_xfers.pop(ComponentType.SWA)
+            operation.pool_transfers = full
+            operation.storage_hit_count = full_tokens
+            operation.hash_value = operation.all_hash_values[:pages]
+            operation.pool_storage_result.kv_hit_pages = pages
+
     def _alloc_prefetch_aux_staging(
         self, info: _OngoingPrefetch, hit_tokens: int
     ) -> bool:
@@ -3161,8 +3325,10 @@ class UnifiedRadixCache(BasePrefixCache):
             for operation in _drain_queue(cc.prefetch_hit_queue, n_storage_hit):
                 self._invalidate_absent_from_hit_query(operation)
                 request = operation.handle
-                hit_tokens = operation.storage_hit_count
                 info = self.ongoing_prefetch.get(request)
+                if info is not None and getattr(operation, "query_full_prefix", False):
+                    self._select_bounded_prefetch(operation, info)
+                hit_tokens = operation.storage_hit_count
                 if info is None:
                     if hit_tokens > 0:
                         self.discard_storage_prefetch_accounting(request)
@@ -3553,15 +3719,31 @@ class UnifiedRadixCache(BasePrefixCache):
         while finish_count > 0:
             ack = cc.ack_load_queue.pop(0)
             ack.finish_event.synchronize()
+            duration_ms = None
             for ack_id in ack.node_ids:
                 if (
                     self.buffer_pipeline is not None
                     and self.buffer_pipeline.try_finish_load_back(ack_id)
                 ):
                     continue
-                node, lock_params, host_lock_params = self.ongoing_load_back.pop(ack_id)
-                self.dec_lock_ref(node, lock_params)
-                self.dec_host_lock_ref(node, host_lock_params)
+                load = self.ongoing_load_back.pop(ack_id)
+                node = load.node_id
+                if load.recompute_rid is not None:
+                    # One transfer can serve multiple requests. Its device
+                    # duration is shared, not an additive per-request cost.
+                    if ack.timing_enabled and duration_ms is None:
+                        duration_ms = ack.start_event.elapsed_time(ack.finish_event)
+                    logger.info(
+                        "DSV4 SWA recompute H2D rid=%s node=%s submit_to_ack_ms=%.3f "
+                        "h2d_batch_ms=%s batch_nodes=%d",
+                        load.recompute_rid,
+                        node,
+                        (time.monotonic() - load.submitted_at) * 1000,
+                        duration_ms,
+                        len(ack.node_ids),
+                    )
+                self.dec_lock_ref(node, load.lock_params)
+                self.dec_host_lock_ref(node, load.host_lock_params)
                 # Unpin the loaded nodes; host copies stay as reclaimable duplicates.
                 self.tree_core.finish_load_back(node)
 
@@ -3573,8 +3755,9 @@ class UnifiedRadixCache(BasePrefixCache):
                         )
                 if ack.num_bytes > 0:
                     self.metrics_collector.increment_load_back_num_bytes(ack.num_bytes)
-                if ack.timing_enabled:
+                if ack.timing_enabled and duration_ms is None:
                     duration_ms = ack.start_event.elapsed_time(ack.finish_event)
+                if duration_ms is not None:
                     self.metrics_collector.observe_load_back_duration(
                         duration_ms / 1000.0
                     )
