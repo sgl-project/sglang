@@ -982,6 +982,11 @@ class KVCRDirectLinker(UnifiedCacheLinker):
         stream = torch.cuda.current_stream()
         if first == 0:
             ready.wait(stream)
+            # The row tables were allocated on the scheduler stream and are
+            # dropped after the last layer is enqueued; without this the
+            # allocator could reuse them before this stream reads them.
+            for padded, _, _ in prepared.values():
+                padded.record_stream(stream)
         # A layer may be waited on more than once or skipped: gather each layer
         # once, in order, on the forward stream.
         for layer in range(first, threshold + 1):

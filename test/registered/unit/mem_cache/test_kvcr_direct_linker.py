@@ -1301,6 +1301,28 @@ class TestKVCRDirectLinker(CustomTestCase):
             self.assertEqual(KVCRDirectLinker._prepare_gather(linker), ({}, {}))
         self.assertEqual(all_reduce.call_count, 1)
 
+    def test_gather_row_tables_are_recorded_on_the_forward_stream(self):
+        from sglang.srt.mem_cache.storage.kvcr.kvcr_direct_linker import (
+            KVCRDirectLinker,
+        )
+
+        used, gathered = [], []
+        stream, padded = object(), SimpleNamespace(record_stream=used.append)
+        ready = SimpleNamespace(wait=lambda s: None)
+        linker = SimpleNamespace(
+            _gather_loads={0: [0, {PoolName.KV: (padded, [1], 1)}, ready]},
+            _gather=SimpleNamespace(
+                gather_layer=lambda layer, prepared: gathered.append(layer)
+            ),
+            pool_group=SimpleNamespace(num_layers=3),
+        )
+        with patch.object(torch.cuda, "current_stream", return_value=stream):
+            KVCRDirectLinker._gather_loaded_layers(linker, 0, 0)
+            KVCRDirectLinker._gather_loaded_layers(linker, 0, 1)
+        # Recorded once, before the tables can be dropped after the last layer.
+        self.assertEqual(used, [stream])
+        self.assertEqual(gathered, [0, 1])
+
     def test_empty_queue_start_skips_the_plan_check(self):
         """Every rank sees the same empty queue, so no rank joins a collective."""
         with (
