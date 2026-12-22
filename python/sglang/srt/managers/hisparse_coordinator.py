@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import weakref
 from typing import (
     TYPE_CHECKING,
@@ -840,18 +841,44 @@ class HiSparseCoordinator:
         self._prefetch_groups, self._prefetch_slot = _build_prefetch_groups(
             self._is_shared_index_layer
         )
-        if not self.enable_prefetch:
+
+        self._rdma_0sm = None
+        self._rdma_0sm_mode_cfg = os.environ.get("SGLANG_HISPARSE_0SM_MODE", "").strip()
+        _max_grp_sz = (
+            max((len(g) for g in self._prefetch_groups.values()), default=0)
+            if self.enable_prefetch
+            else 0
+        )
+        _want_0sm = (
+            self._rdma_0sm_mode_cfg
+            in (
+                "v11_sync",
+                "v11_online_softmax",
+                "v11_direct_staging",
+                "sync",
+                "online_softmax",
+                "direct_staging",
+            )
+            and self.item_size_bytes == 656
+            and not self.is_dsv4_hisparse
+            and not self.is_m3_hisparse
+            and not self.skip_io
+            and getattr(self.mem_pool_host, "kv_buffer", None) is not None
+            and (_max_grp_sz + 1) <= 4
+            and max_num_req_slots <= 1024
+        )
+        if not self.enable_prefetch and not _want_0sm:
             return
 
-        # Small fixed grid for the copy-only kernel: low SM footprint so the
-        # copies overlap compute with little contention.
-        self._prefetch_copy_blocks = 4
-        max_group_size = max(len(g) for g in self._prefetch_groups.values())
-        self.prefetch_stream = device_module.Stream()
-        self._prefetch_events = [device_module.Event() for _ in range(max_group_size)]
-        # Plan recorded by the current anchor, replayed by its skip layers. One
-        # buffer set suffices: the last skip layer's event wait orders the next
-        # anchor's writes after this group's copies.
+        if self.enable_prefetch:
+            # Small fixed grid for the copy-only kernel: low SM footprint so the
+            # copies overlap compute with little contention.
+            self._prefetch_copy_blocks = 4
+            max_group_size = max(len(g) for g in self._prefetch_groups.values())
+            self.prefetch_stream = device_module.Stream()
+            self._prefetch_events = [device_module.Event() for _ in range(max_group_size)]
+        # Plan recorded by the current anchor, replayed by its skip layers (and
+        # consumed by the 0-SM GDR engine on both anchor and non-shared-index layers).
         miss_plan_capacity = self.spec_swap.miss_plan_capacity
         self._miss_src = torch.zeros(
             (max_num_req_slots, miss_plan_capacity),
@@ -866,13 +893,50 @@ class HiSparseCoordinator:
         self._miss_count = torch.zeros(
             (max_num_req_slots,), dtype=torch.int32, device=self.device
         )
-        logger.info(
-            "HiSparse: shared-index prefetch (plan-then-IO) enabled; %d anchor "
-            "group(s), %d skip layer(s) of %d total.",
-            len(self._prefetch_groups),
-            sum(self._is_shared_index_layer),
-            layer_num,
-        )
+        if self.enable_prefetch:
+            logger.info(
+                "HiSparse: shared-index prefetch (plan-then-IO) enabled; %d anchor "
+                "group(s), %d skip layer(s) of %d total.",
+                len(self._prefetch_groups),
+                sum(self._is_shared_index_layer),
+                layer_num,
+            )
+        if _want_0sm:
+            from sglang.srt.managers.hisparse_0sm_gdr.loader import (
+                load_hisparse_rdma_0sm_v11,
+                resolve_rdma_nic_and_cpu,
+            )
+
+            _v11_mod = load_hisparse_rdma_0sm_v11()
+            _dev_id = torch.cuda.current_device()
+            _rdma_threads = int(os.environ.get("SGLANG_HISPARSE_RDMA_THREADS", "4"))
+            _nic_name, _base_cpu = resolve_rdma_nic_and_cpu(_dev_id, _rdma_threads)
+            _rdma_qps = int(os.environ.get("SGLANG_HISPARSE_RDMA_QPS", "17"))
+            _eng = _v11_mod.HiSparseRdma0SMV11Engine(
+                _dev_id, _nic_name, _rdma_qps, _base_cpu
+            )
+            for _lid in range(layer_num):
+                _h = self.mem_pool_host.kv_buffer[_lid]
+                _d = self.mem_pool_device.kv_buffer[_lid]
+                assert _h.stride(0) * _h.element_size() == 656
+                assert _d.stride(0) * _d.element_size() == 656
+                _eng.register_layer(
+                    _lid,
+                    _h.data_ptr(),
+                    _h.numel() * _h.element_size(),
+                    _d.data_ptr(),
+                    _d.numel() * _d.element_size(),
+                )
+            self._rdma_0sm = _eng
+            logger.info(
+                "[HiSparse 0-SM GDR v11] Initialized mode=%s dev=%d nic=%s cpu=%d qps=%d layers=%d",
+                self._rdma_0sm_mode_cfg,
+                _dev_id,
+                _nic_name,
+                _base_cpu,
+                _rdma_qps,
+                layer_num,
+            )
 
     def set_decode_producer_stream(self, stream) -> None:
         self.decode_producer_stream = stream
@@ -889,6 +953,12 @@ class HiSparseCoordinator:
         if self.enable_prefetch:
             # Skip-layer copies read the pinned host pool on the prefetch stream.
             self.prefetch_stream.synchronize()
+        if getattr(self, "_rdma_0sm", None) is not None:
+            try:
+                self._rdma_0sm.shutdown()
+            except Exception:
+                pass
+            self._rdma_0sm = None
         self.mem_pool_host.destroy()
 
     def get_token_stats(self) -> HiSparseTokenStats:
@@ -1592,6 +1662,31 @@ class HiSparseCoordinator:
         if self._pool_layer_index is not None:
             layer_id = self._pool_layer_index[layer_id]
         if not self.enable_prefetch:
+            rdma_eng = getattr(self, "_rdma_0sm", None)
+            if (
+                rdma_eng is not None
+                and getattr(self, "_rdma_0sm_mode_cfg", "")
+                in ("v11_sync", "v11_online_softmax", "v11_direct_staging", "sync", "online_softmax", "direct_staging")
+                and top_k_result.ndim in (2, 3)
+            ):
+                num_reqs = req_pool_indices.size(0)
+                anchor_locs = self._run_swap_in_kernel(
+                    req_pool_indices,
+                    compressed_seq_lens,
+                    top_k_result,
+                    layer_id,
+                    record_plan=True,
+                    force_skip_io=True,
+                )
+                rdma_eng.skip_group_enqueue_0sm(
+                    self._miss_src[:num_reqs],
+                    self._miss_dst[:num_reqs],
+                    self._miss_count[:num_reqs],
+                    self.num_real_reqs,
+                    [layer_id],
+                )
+                rdma_eng.skip_layer_wait_and_scatter_0sm(0, layer_id, True)
+                return anchor_locs
             return self._run_swap_in_kernel(
                 req_pool_indices,
                 compressed_seq_lens,
@@ -1609,9 +1704,39 @@ class HiSparseCoordinator:
                 return self.spec_swap.output_locs(top_k_result, num_reqs)
             return self.top_k_device_locs_buffer[:num_reqs, : self.top_k]
 
-        # Anchor: swap in synchronously (recording the plan), then prefetch the
-        # skip layers' copies on the side stream.
         group = self._prefetch_groups.get(layer_id)
+        rdma_eng = getattr(self, "_rdma_0sm", None)
+        rdma_cfg = getattr(self, "_rdma_0sm_mode_cfg", "")
+        if rdma_eng is not None and rdma_cfg in ("v11_sync", "v11_online_softmax", "v11_direct_staging", "sync", "online_softmax", "direct_staging") and top_k_result.ndim in (2, 3):
+            # Pure 0-SM GDR for ALL layers (Anchor + Skip group)!
+            anchor_locs = self._run_swap_in_kernel(
+                req_pool_indices,
+                compressed_seq_lens,
+                top_k_result,
+                layer_id,
+                record_plan=True,
+                force_skip_io=True,
+            )
+            all_layers = [layer_id] + (list(group) if group else [])
+            cur_stream = device_module.current_stream()
+            rdma_eng.skip_group_enqueue_0sm(
+                self._miss_src[:num_reqs],
+                self._miss_dst[:num_reqs],
+                self._miss_count[:num_reqs],
+                self.num_real_reqs,
+                all_layers,
+            )
+            if group:
+                self.prefetch_stream.wait_stream(cur_stream)
+                with device_module.stream(self.prefetch_stream):
+                    for k, skip_layer in enumerate(group):
+                        rdma_eng.skip_layer_wait_and_scatter_0sm(1 + k, skip_layer, False)
+                        self._prefetch_events[self._prefetch_slot[skip_layer]].record(
+                            self.prefetch_stream
+                        )
+            rdma_eng.skip_layer_wait_and_scatter_0sm(0, layer_id, True)
+            return anchor_locs
+
         anchor_locs = self._run_swap_in_kernel(
             req_pool_indices,
             compressed_seq_lens,
@@ -1620,8 +1745,6 @@ class HiSparseCoordinator:
             record_plan=group is not None,
         )
         if group:
-            # Fork: the prefetch stream must observe the anchor's plan (produced
-            # on the current stream) before replaying it.
             self.prefetch_stream.wait_stream(device_module.current_stream())
             with device_module.stream(self.prefetch_stream):
                 for skip_layer in group:
