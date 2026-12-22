@@ -432,6 +432,7 @@ def verify_width_unsupported_reason(
     simulate_acc_len: float,
     debug_observers: bool,
     megakernel_runtime: bool,
+    draft_kv_ring: bool,
     forced_width: Optional[int] = None,
 ) -> Optional[str]:
     """Why per-step verify widths cannot run here, or None. The debug observers read
@@ -457,6 +458,12 @@ def verify_width_unsupported_reason(
         return "not supported with the DSpark debug observers"
     if megakernel_runtime:
         return "not supported with a megakernel DSpark runtime"
+    if draft_kv_ring:
+        # The ring's draft rows cover the full width; a narrowed window would keep them.
+        return (
+            "not supported with the DSpark draft KV ring "
+            "(SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0 turns it off)"
+        )
     return None
 
 

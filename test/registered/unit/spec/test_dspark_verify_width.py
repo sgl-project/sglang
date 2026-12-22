@@ -83,6 +83,7 @@ class TestHelpers(unittest.TestCase):
             simulate_acc_len=-1.0,
             debug_observers=False,
             megakernel_runtime=False,
+            draft_kv_ring=False,
         )
         self.assertIsNone(vw.verify_width_unsupported_reason(**ok))
         for key, value in (
@@ -93,6 +94,7 @@ class TestHelpers(unittest.TestCase):
             ("simulate_acc_len", 1.0),
             ("debug_observers", True),
             ("megakernel_runtime", True),
+            ("draft_kv_ring", True),
         ):
             with self.subTest(key=key):
                 self.assertIsNotNone(
@@ -619,7 +621,8 @@ class TestWorkerHelpers(unittest.TestCase):
                 worker_mod,
                 "get_spec",
                 return_value=SimpleNamespace(
-                    speculative_dspark_sps_table_path=table_path
+                    speculative_dspark_sps_table_path=table_path,
+                    speculative_dflash_draft_kv_ring=False,
                 ),
             ),
             mock.patch.object(worker_mod, "mambaish_config", return_value=None),

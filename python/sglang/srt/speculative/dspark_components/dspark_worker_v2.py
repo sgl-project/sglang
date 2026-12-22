@@ -732,6 +732,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 or envs.SGLANG_DSPARK_BLOCK_ACCEPT_ESTIMATE_PATH.get()
             ),
             megakernel_runtime=self._runtime is not None,
+            draft_kv_ring=get_spec().speculative_dflash_draft_kv_ring,
             forced_width=forced_width,
         )
         if unsupported:
