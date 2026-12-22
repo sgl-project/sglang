@@ -70,6 +70,7 @@ pub struct TreePathNodeInfo {
     pub full_value_len: Option<usize>,
     /// Number of immediate children at the time of the snapshot.
     pub num_children: usize,
+    pub full_lock_ref: u32,
 }
 
 /// Receipt returned by `inc_lock_ref` and replayed by `dec_lock_ref`.
@@ -751,6 +752,32 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Ok(())
     }
 
+    /// Count resident tokens protected only by this FULL or window segment.
+    /// The caller pins the replacement path before asking for the delta.
+    pub fn evictable_on_unlock(
+        &self,
+        node_id: NodeId,
+        component: ComponentType,
+        boundary: Option<i64>,
+    ) -> Result<usize, NodeAccessError> {
+        let mut current = self.arena.resolve(node_id)?;
+        let mut tokens = 0;
+        loop {
+            let node = self.arena.node(current);
+            if node.is_root() {
+                break;
+            }
+            if node.device_lock_ref(component) == 1 && node.has_device_value(component) {
+                tokens += self.component_reclaimable_value_len_(current, component);
+            }
+            if boundary.is_some() && node.swa_uuid == boundary {
+                break;
+            }
+            current = node.parent();
+        }
+        Ok(tokens)
+    }
+
     /// Copy root-to-node paths in input order, keeping duplicates and excluding roots.
     /// An invalid node id fails the whole call.
     pub fn collect_path_info(
@@ -777,6 +804,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                             .has_device_value(FULL)
                             .then(|| node.device_value_len(FULL)),
                         num_children: node.children.len(),
+                        full_lock_ref: node.device_lock_ref(FULL),
                     });
                     current = parent;
                 }

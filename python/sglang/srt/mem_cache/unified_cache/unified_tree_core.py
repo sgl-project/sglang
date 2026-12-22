@@ -819,6 +819,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                         end,
                         None if value is None else len(value),
                         len(node.children),
+                        node.component_data[BASE_COMPONENT_TYPE].lock_ref,
                     )
                 )
                 start = end
@@ -3782,6 +3783,21 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def component_protected_size(self, component_type: ComponentType) -> int:
         return self.component_protected_size_.get(component_type, 0)
+
+    def evictable_on_unlock(
+        self, node_id: NodeId, component_type: ComponentType, boundary: Optional[int]
+    ) -> int:
+        component = self.components_by_type[component_type]
+        node = self.node_by_id(node_id)
+        tokens = 0
+        while node is not self.root_node:
+            data = node.component_data[component_type]
+            if data.lock_ref == 1 and data.value is not None:
+                tokens += component.reclaimable_value_len(node)
+            if boundary is not None and data.metadata.get("uuid") == boundary:
+                break
+            node = node.parent
+        return tokens
 
     def full_evictable_size(self) -> int:
         return self.evictable_size()

@@ -217,6 +217,7 @@ fn assert_path_info<K: ChildKeyType>() {
             path_end: 2,
             full_value_len: Some(2),
             num_children: 1,
+            full_lock_ref: 0,
         },
         TreePathNodeInfo {
             node_id: tail_id,
@@ -225,6 +226,7 @@ fn assert_path_info<K: ChildKeyType>() {
             path_end: total,
             full_value_len: Some(total - 2),
             num_children: 0,
+            full_lock_ref: 0,
         },
     ];
     let snapshot = core
@@ -242,6 +244,7 @@ fn assert_path_info<K: ChildKeyType>() {
                 path_end: other_len,
                 full_value_len: Some(other_len),
                 num_children: 0,
+                full_lock_ref: 0,
             }],
             full_path.clone(),
         ]

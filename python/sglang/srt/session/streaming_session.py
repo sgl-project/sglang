@@ -114,7 +114,16 @@ class SessionOffer(msgspec.Struct, kw_only=True):
             lo = max(start, kv.window_dead_lo(page))
             hi = min(end, kv.get_evicted_seqlen(window))
             dead = max(0, ceil_align(hi, page) - lo)
-        return max(0, end - start - dead)
+        private = max(0, end - start - dead)
+        if (
+            self.point is not None
+            or not kv.cache_protected_len
+            or self.slot.lock is None
+        ):
+            return private
+        # A rebuild also gives up the old tree path. Count only nodes that
+        # the pinned replacement and every other reader leave unprotected.
+        return private + self.session.cache.evictable_on_unlock(self.slot.lock, window)
 
     def accept(self) -> None:
         if not self.valid():

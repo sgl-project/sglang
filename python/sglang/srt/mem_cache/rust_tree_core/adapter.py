@@ -917,6 +917,13 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     def component_protected_size(self, component_type: ComponentType) -> int:
         return self._binding.component_protected_size(self._ids.core(component_type))
 
+    def evictable_on_unlock(
+        self, node_id: NodeId, component_type: ComponentType, boundary: Optional[int]
+    ) -> int:
+        return self._binding.evictable_on_unlock(
+            node_id, self._ids.core(component_type), boundary
+        )
+
     def full_evictable_size(self) -> int:
         return self._binding.full_evictable_size()
 

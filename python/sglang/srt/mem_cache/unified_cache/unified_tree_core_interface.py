@@ -120,6 +120,7 @@ class TreePathNodeInfo(msgspec.Struct, frozen=True):
     # Logical FULL device indices; None when the value is absent.
     full_value_len: Optional[int]
     num_children: int
+    full_lock_ref: int = 0
 
 
 class InsertStepResult(msgspec.Struct, frozen=True):
@@ -539,6 +540,14 @@ class UnifiedTreeCoreInterface(ABC):
         rejects fixed-width overflow; Python integers are unbounded.
         """
         ...
+
+    def evictable_on_unlock(
+        self, node_id: NodeId, component_type: ComponentType, boundary: Optional[int]
+    ) -> int:
+        """Device tokens a single FULL or window release makes evictable.
+        The replacement path is already pinned. A core without a quote
+        supplies no credit."""
+        return 0
 
     @abstractmethod
     def full_evictable_size(self) -> int: ...

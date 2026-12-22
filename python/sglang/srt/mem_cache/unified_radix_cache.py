@@ -7,7 +7,7 @@ import threading
 import time
 import zlib
 from array import array
-from collections import deque
+from collections import Counter, deque
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import replace
 from http import HTTPStatus
@@ -1754,6 +1754,24 @@ class UnifiedRadixCache(BasePrefixCache):
         result = self.tree_core.dec_swa_lock_only(lock.node, lock.receipt)
         self._apply_eviction_result(result)
         lock.swa_released = True
+
+    def evictable_on_unlock(self, lock: TreeLock, window: str | None) -> int:
+        """Quote a parked lock's release while admission pins its replacement."""
+        component = BASE_COMPONENT_TYPE
+        boundary = None
+        if window is not None:
+            if lock.swa_released:
+                return 0
+            try:
+                component = self.window_slot_of(window)
+            except KeyError:
+                return 0
+            if component not in lock.receipt.component_lock_uuids:
+                return 0
+            boundary = lock.receipt.get_lock_uuid(component)
+        if component in lock.receipt.skipped_lock_components:
+            return 0
+        return self.tree_core.evictable_on_unlock(lock.node, component, boundary)
 
     def session_windows_cover(
         self, kv: ReqKvInfo, lock: Optional[TreeLock], depth: int
@@ -6386,8 +6404,16 @@ class UnifiedRadixCache(BasePrefixCache):
             if node is not None and not is_virtual_node(node)
         ]
         infos = self.tree_core.collect_path_info([nodes[i] for i in shown])
+        # Even the last projected reader cannot release a segment held
+        # by a parked session, a virtual row or a pending transfer. The
+        # request's protected length still excludes it from private KV.
+        readers = Counter(info.node_id for path in infos for info in path)
         for i, path in zip(shown, infos):
-            paths[i] = tuple((info.node_id, info.full_value_len or 0) for info in path)
+            paths[i] = tuple(
+                (info.node_id, info.full_value_len or 0)
+                for info in path
+                if info.full_lock_ref <= readers[info.node_id]
+            )
         return paths
 
     def root_node_handle(self, extra_key: Optional[str] = None) -> NodeId:

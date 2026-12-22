@@ -1092,7 +1092,7 @@ impl HostEvictionResultBinding {
     }
 }
 
-pub type TreePathNodeInfoTuple = (NodeId, NodeId, usize, usize, Option<usize>, usize);
+pub type TreePathNodeInfoTuple = (NodeId, NodeId, usize, usize, Option<usize>, usize, u32);
 
 // Send + Sync lets detach release the GIL around core calls.
 #[doc(hidden)]
@@ -1376,6 +1376,18 @@ macro_rules! __tree_core_methods {
                 Ok(IncLockRefResultBinding::from_result(result))
             }
 
+            fn evictable_on_unlock(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                component_type: u8,
+                boundary: Option<i64>,
+            ) -> PyResult<usize> {
+                let ct = parse_component_type(component_type)?;
+                py.detach(|| self.core().evictable_on_unlock(node_id, ct, boundary))
+                    .map_err(node_access_error)
+            }
+
             /// Pin only the FULL device values on a node's root path.
             fn inc_full_pin(&self, py: Python<'_>, node_id: NodeId) -> PyResult<()> {
                 py.detach(|| self.core().inc_full_pin(node_id))
@@ -1503,6 +1515,7 @@ macro_rules! __tree_core_methods {
                                     node.path_end,
                                     node.full_value_len,
                                     node.num_children,
+                                    node.full_lock_ref,
                                 )
                             })
                             .collect()
@@ -3022,6 +3035,16 @@ macro_rules! tree_core_binding {
                 skip_lock_components: Vec<u8>,
             ) -> PyResult<IncLockRefResultBinding> {
                 catch_native_panic(|| self.inner.inc_lock_ref(py, node_id, skip_lock_components))
+            }
+
+            fn evictable_on_unlock(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                component_type: u8,
+                boundary: Option<i64>,
+            ) -> PyResult<usize> {
+                catch_native_panic(|| self.inner.evictable_on_unlock(py, node_id, component_type, boundary))
             }
 
             /// Pin only the FULL device values on a node's root path.

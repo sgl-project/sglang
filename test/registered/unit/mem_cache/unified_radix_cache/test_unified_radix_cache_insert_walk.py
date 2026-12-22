@@ -1037,6 +1037,80 @@ class TestStreamingSessionLockLifecycle(
         cache.session.release_session("s")
         cache.sanity_check()
 
+    def test_replacement_credits_only_the_last_reader_of_a_segment(self):
+        for limit in (0, 4):
+            with self.subTest(limit=limit):
+                # Keep the first half readable for the shorter shared hit.
+                cfg = replace(self.cfg, sliding_window_size=8) if limit else self.cfg
+                cache, allocator, pool = build_fixture(cfg)
+                session = self._session("s")
+                tokens = list(range(1, 9))
+                first = self._admitted_turn(cache, allocator, pool, tokens, session)
+                cache.maybe_hand_to_session(first)
+                cache.checkpoint(first, up_to=8)
+                first.finished_reason = FINISH_LENGTH(length=0)
+                self.assertTrue(cache.session.try_cache_finished_req(first))
+                parked = cache.session.slots["s"]
+                req = self._turn(tokens + [9], session)
+                req.load_back_limit = limit
+                window = cache.window_sub_pool_of_slot(ComponentType.SWA)
+
+                with cache.prefill_scan(
+                    mock.Mock(has_state_slots=False), num_candidates=1
+                ) as scan:
+                    for accept in (False, True):
+                        with scan.match(req) as scope:
+                            self.assertIsNone(scope.offer.point)
+                            self.assertEqual(req.prefix_len, limit)
+                            selected = cache.lock(req.last_node)
+                            reader = cache.lock(parked.lock.node)
+                            self.assertEqual(scope.offer.returned_tokens(1), 0)
+                            self.assertEqual(scope.offer.returned_tokens(1, window), 0)
+                            cache.unlock(reader)
+
+                            before = cache.full_evictable_size()
+                            window_before = cache.window_evictable_size(window)
+                            full_delta = scope.offer.returned_tokens(1)
+                            window_delta = scope.offer.returned_tokens(1, window)
+                            self.assertEqual(full_delta, 8 - req.prefix_len)
+                            self.assertGreater(window_delta, 0)
+                            self.assertEqual(cache.full_evictable_size(), before)
+                            if accept:
+                                scope.keep()
+                                self.assertEqual(
+                                    cache.full_evictable_size(), before + full_delta
+                                )
+                                self.assertEqual(
+                                    cache.window_evictable_size(window),
+                                    window_before + window_delta,
+                                )
+                            else:
+                                self.assertIs(cache.session.slots["s"], parked)
+                            cache.unlock(selected)
+                cache.sanity_check()
+
+    def test_projected_finish_cannot_release_a_session_prefix(self):
+        cache, allocator, pool = build_fixture(self.cfg)
+        first = self._admitted_turn(
+            cache, allocator, pool, list(range(8)), self._session("s")
+        )
+        cache.maybe_hand_to_session(first)
+        cache.checkpoint(first, up_to=8)
+        first.finished_reason = FINISH_LENGTH(length=0)
+        self.assertTrue(cache.session.try_cache_finished_req(first))
+        parked = cache.session.slots["s"]
+        node = parked.lock.node
+        reader = cache.lock(node)
+        # The ordinary request finishes first. The session may be either
+        # parked or present in the projection under its virtual node.
+        self.assertEqual(cache.path_token_lens([node]), [()])
+        self.assertEqual(cache.path_token_lens([node, parked.virtual_node]), [(), ()])
+        cache.session.release_session("s")
+        (path,) = cache.path_token_lens([node])
+        self.assertEqual(sum(length for _, length in path), 8)
+        cache.unlock(reader)
+        cache.sanity_check()
+
     def test_session_turn_releases_slot_swa_prefix_lock_once(self):
         cache, allocator, pool = build_fixture(self.cfg)
         tokens = list(range(1, 9))
