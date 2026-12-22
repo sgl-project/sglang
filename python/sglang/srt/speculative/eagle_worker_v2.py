@@ -1687,6 +1687,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 AdaptiveSpeculativeParams(
                     initial_steps=self.speculative_num_steps,
                     cfg_path=get_spec().speculative_adaptive_config,
+                    attn_dp_enabled=get_parallel().attn_dp_enabled,
                 ),
             )
 
@@ -1817,11 +1818,25 @@ class EAGLEWorkerV2(BaseSpecWorker):
                         batch, on_publish, pp_proxy_tensors
                     )
                 else:
+                    if (
+                        self.adaptive_controller is not None
+                        and get_parallel().attn_dp_enabled
+                    ):
+                        self._sync_dp_adaptive_step(batch)
+                        plan = DPSpecPrefillCoordinationPlan(
+                            *batch.dp_spec_prefill_coordination_metadata,
+                            draft_width=self.topk,
+                            verify_width=self.speculative_num_draft_tokens,
+                        )
                     return self._forward_dp_spec_prefill_coordination(
                         batch, plan, on_publish, pp_proxy_tensors
                     )
         else:
-            self.activate_step_by_batch(batch.seq_lens.shape[0])
+            if get_parallel().attn_dp_enabled:
+                if self.adaptive_controller is not None:
+                    self._sync_dp_adaptive_step(batch)
+            else:
+                self.activate_step_by_batch(batch.seq_lens.shape[0])
 
             if batch.spec_info is None:
                 capture_mode = (
@@ -1994,55 +2009,67 @@ class EAGLEWorkerV2(BaseSpecWorker):
             else len(batch.draft_global_num_tokens) == 1
         ) or self.draft_worker.parallel_layout.local_dp
         is_prefill = batch.forward_mode.is_extend()
-        draft_batch = batch
-        if is_prefill:
-            draft_batch = ScheduleBatch.init_new(
-                [],
-                batch.req_to_token_pool,
-                batch.token_to_kv_pool_allocator,
-                batch.tree_cache,
-                batch.model_config,
-                batch.spec_algorithm,
+        draft_batch = None
+        if self.speculative_num_steps == 0:
+            # All DP ranks agreed on steps=0, so skip drafting uniformly and
+            # route decode ranks through the 1-token trivial verify path.
+            verify_input = (
+                None if is_prefill else self._build_trivial_verify_input(batch)
             )
-            draft_batch.prepare_for_idle()
-            draft_batch.global_num_tokens = batch.global_num_tokens
-            draft_batch.global_num_tokens_for_logprob = (
-                batch.global_num_tokens_for_logprob
-            )
-        if draft_batch.spec_info is None:
-            hidden_size, hidden_dtype = get_draft_recurrent_hidden_state_spec(
-                self.draft_worker.draft_runner
-            )
-            draft_batch.spec_info = EagleDraftInput.create_idle_input(
-                device=self.device,
-                hidden_size=hidden_size,
-                dtype=hidden_dtype,
-                topk=self.topk,
-                capture_hidden_mode=CaptureHiddenMode.LAST,
-            )
-        plan.apply(draft_batch, "draft", rank, local_only=draft_local_only)
-        with (
-            draft_tp_context(self.draft_worker.parallel_layout),
-            draft_model_scope(),
-            spec_stage_span("draft"),
-        ):
-            verify_input = self.draft_worker.draft(draft_batch)
+        else:
+            draft_batch = batch
+            if is_prefill:
+                draft_batch = ScheduleBatch.init_new(
+                    [],
+                    batch.req_to_token_pool,
+                    batch.token_to_kv_pool_allocator,
+                    batch.tree_cache,
+                    batch.model_config,
+                    batch.spec_algorithm,
+                )
+                draft_batch.prepare_for_idle()
+                draft_batch.global_num_tokens = batch.global_num_tokens
+                draft_batch.global_num_tokens_for_logprob = (
+                    batch.global_num_tokens_for_logprob
+                )
+            if draft_batch.spec_info is None:
+                hidden_size, hidden_dtype = get_draft_recurrent_hidden_state_spec(
+                    self.draft_worker.draft_runner
+                )
+                draft_batch.spec_info = EagleDraftInput.create_idle_input(
+                    device=self.device,
+                    hidden_size=hidden_size,
+                    dtype=hidden_dtype,
+                    topk=self.topk,
+                    capture_hidden_mode=CaptureHiddenMode.LAST,
+                )
+            plan.apply(draft_batch, "draft", rank, local_only=draft_local_only)
+            with (
+                draft_tp_context(self.draft_worker.parallel_layout),
+                draft_model_scope(),
+                spec_stage_span("draft"),
+            ):
+                verify_input = self.draft_worker.draft(draft_batch)
 
         plan.apply(batch, "target", rank, local_only=target_local_only)
         if is_prefill:
             result = self._forward_prefill_batch(
                 batch, on_publish, pp_proxy_tensors, coordination_plan=plan
             )
-            # Pin the temporary idle tensors through the overlap lifetime.
-            result.extra_keep_alive_refs = list(result.extra_keep_alive_refs or ()) + [
-                draft_batch
-            ]
+            if draft_batch is not None:
+                # Pin the temporary idle tensors through the overlap lifetime.
+                result.extra_keep_alive_refs = list(
+                    result.extra_keep_alive_refs or ()
+                ) + [draft_batch]
             return result
 
         batch.spec_info = verify_input
         result = self.verify(batch)
         if on_publish is not None:
             on_publish(result.new_seq_lens)
+        # Keep draft_extend active even at steps=0 under DP prefill coordination
+        # so decode ranks participate in the draft collective alongside prefill
+        # ranks running _draft_extend_for_prefill.
         plan.apply(batch, "draft_extend", rank, local_only=draft_local_only)
         with (
             draft_tp_context(self.draft_worker.parallel_layout),
@@ -2143,12 +2170,39 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
 
     def on_verify_complete_cpu(
-        self, num_correct_drafts_per_req: list[int], batch_size: int = 0
+        self,
+        num_correct_drafts_per_req: list[int],
+        batch_size: int = 0,
+        executed_steps: int | None = None,
     ) -> None:
         if self.adaptive_controller is not None:
             self.adaptive_controller.on_verify_complete(
-                num_correct_drafts_per_req, batch_size=batch_size
+                num_correct_drafts_per_req,
+                batch_size=batch_size,
+                defer_activate=get_parallel().attn_dp_enabled,
+                executed_steps=executed_steps,
             )
+
+    def _sync_dp_adaptive_step(self, batch: ScheduleBatch) -> None:
+        """Synchronize adaptive speculative depth across attention-DP ranks."""
+        cpu_group = get_parallel().tp_group.cpu_group
+
+        def _all_reduce_min(local_vote: int) -> int:
+            vote = torch.tensor([local_vote], dtype=torch.int64)
+            torch.distributed.all_reduce(
+                vote,
+                op=torch.distributed.ReduceOp.MIN,
+                group=cpu_group,
+            )
+            return int(vote.item())
+
+        self.adaptive_controller.sync_dp_step(
+            batch_size=batch.seq_lens.shape[0],
+            is_active_decode=(
+                batch.forward_mode.is_decode() and not batch.forward_mode.is_idle()
+            ),
+            all_reduce_min=_all_reduce_min,
+        )
 
     def activate_step_by_batch(self, batch_size: int) -> None:
         if self.adaptive_controller is not None:
