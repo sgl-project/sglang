@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
@@ -21,9 +21,11 @@ from sglang.srt.layers.communication.dense_dwdp.layout import (
     tp_replica_group_layout,
 )
 from sglang.srt.layers.communication.dense_dwdp.prefetch import SlotPrefetcher
-from sglang.srt.layers.communication.dense_dwdp.store import ShardStore
+from sglang.srt.layers.communication.dense_dwdp.store import (
+    _ONLINE_UPDATE_ERROR,
+    ShardStore,
+)
 from sglang.srt.layers.linear import LinearBase, MergedColumnParallelLinear
-from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
     eager_on_graph,
@@ -35,85 +37,16 @@ logger = logging.getLogger(__name__)
 # The running layer's slot and the next sharded layer's, gathered while it runs.
 NUM_SLOTS = 2
 _PURE_TP_WAIT_MIN_TOKENS = 8193
-_SUPPORTED_BLOCK_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
 
 
 def _block_fp8_block_size(proj) -> Optional[Tuple[int, int]]:
-    """Return ``(block_n, block_k)`` if ``proj`` uses DWDP-compatible block-FP8, else ``None``.
-
-    Block-FP8 stores ``weight`` in plain checkpoint layout ``[N, K]`` (``float8_e4m3fn``)
-    and ``weight_scale_inv`` as ``[ceil(N / block_n), ceil(K / block_k)]`` (~0.024% of
-    weight bytes for ``[128, 128]``). Keeping ``weight_scale_inv`` replicated per layer
-    and sharding only ``weight`` preserves a single-dtype ``ShardStore`` while saving
-    ~99.97% of dense weight HBM.
-
-    Rejects layouts that require post-load weight mutation or transposes over shared
-    rotating slots (non-block FP8, MXFP8, Marlin, NPU block FP8, ROCm FNUZ conversion,
-    or in-place DeepGEMM UE8M0 weight requantization).
-    """
+    """Return ``(block_n, block_k)`` if ``proj``'s quantization method opts into
+    DWDP block-FP8 sharding, else ``None``."""
     if not isinstance(proj, LinearBase):
         return None
     qm = getattr(proj, "quant_method", None)
-    if not isinstance(qm, Fp8LinearMethod):
-        return None
-    if (
-        not getattr(qm, "block_quant", False)
-        or not getattr(qm, "is_checkpoint_fp8_serialized", False)
-        or getattr(qm, "use_mxfp8", False)
-        or getattr(qm, "block_fp8_as_mxfp8", False)
-        or getattr(qm, "convert_mxfp8_to_block", False)
-        or getattr(qm, "use_marlin", False)
-        or getattr(qm, "use_npu_block_fp8", False)
-    ):
-        return None
-    block_size = getattr(qm, "weight_block_size", None)
-    if (
-        not isinstance(block_size, (list, tuple))
-        or len(block_size) != 2
-        or block_size[0] <= 0
-        or block_size[1] <= 0
-    ):
-        return None
-    w = getattr(proj, "weight", None)
-    scale = getattr(proj, "weight_scale_inv", None)
-    if (
-        not isinstance(w, torch.Tensor)
-        or w.ndim != 2
-        or w.dtype not in _SUPPORTED_BLOCK_FP8_DTYPES
-        or not isinstance(scale, torch.Tensor)
-    ):
-        return None
-    # Skip if post-load processing would mutate the FP8 weight tensor in place
-    # (e.g. ROCm FNUZ normalization or SM100 DeepGEMM UE8M0 requantization of
-    # non-UE8M0 float32 scales when the DeepGEMM runner is active).
-    from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
-
-    if is_fp8_fnuz():
-        return None
-    from sglang.srt.layers.quantization.fp8_utils import (
-        deepgemm_w8a8_block_fp8_linear_with_fallback,
-    )
-
-    linear_fn = getattr(qm, "w8a8_block_fp8_linear", None)
-    use_deepgemm_runner = (
-        getattr(linear_fn, "func", linear_fn)
-        is deepgemm_w8a8_block_fp8_linear_with_fallback
-    )
-    if (
-        use_deepgemm_runner
-        and list(block_size) == [128, 128]
-        and not getattr(scale, "format_ue8m0", False)
-    ):
-        from sglang.srt.model_loader.utils import should_deepgemm_weight_requant_ue8m0
-
-        if should_deepgemm_weight_requant_ue8m0(
-            weight_block_size=list(block_size),
-            output_dtype=getattr(proj, "orig_dtype", None),
-            weight_shape=w.shape,
-            grouped_moe=False,
-        ):
-            return None
-    return (int(block_size[0]), int(block_size[1]))
+    check = getattr(qm, "dense_dwdp_block_size", None)
+    return check(proj) if check is not None else None
 
 
 def _rebind_parameter(
@@ -142,73 +75,86 @@ def _override_weight_loader(param: torch.nn.Parameter, loader: Callable) -> None
         param.weight_loader = loader
 
 
-def _materialize_meta_param(
-    module: torch.nn.Module,
-    attr: str,
-    device: torch.device,
-    *,
-    init_scale: bool = False,
-) -> torch.nn.Parameter:
-    param = getattr(module, attr)
-    if not param.is_meta:
-        return param
-    if init_scale and param.dtype == torch.uint8:
-        data = torch.zeros(param.shape, dtype=param.dtype, device=device)
-    else:
-        data = torch.empty(param.shape, dtype=param.dtype, device=device)
-        if init_scale and param.dtype == torch.float32:
-            data.fill_(torch.finfo(torch.float32).min)
-    return _rebind_parameter(module, attr, data)
-
-
-def _materialize_meta_module(
+def _materialize_deferred_scales(
     module: torch.nn.Module,
     device: torch.device,
-    *,
-    include_weights: bool,
 ) -> None:
-    """Materialize meta buffers and parameters of ``module`` onto ``device``.
+    """Materialize per-layer block-FP8 ``weight_scale_inv`` on ``device``.
 
-    When ``include_weights=False``, unaliased ``weight`` parameters stay on
-    ``meta`` until ``DenseDwdp.build()`` binds them to rotating slots (or
-    materializes them if skipped), while per-layer scales
-    (``weight_scale_inv``), biases, buffers, and any parameter aliased under
-    another name (such as W4A16 ``weight_packed``) are materialized once and
-    rebound across every alias.
+    Deferral is restricted to unquantized and block-FP8 linear methods whose
+    only parameters are uninitialized ``weight`` and ``weight_scale_inv``. Any
+    other meta parameter or buffer raises instead of substituting ``torch.empty``
+    over constructor defaults.
     """
-    rebound: Dict[int, Tuple[torch.nn.Parameter, torch.nn.Parameter]] = {}
     for sub in module.modules():
         for name, param in list(sub._parameters.items()):
-            if param is None or not param.is_meta:
+            if param is None or not param.is_meta or name == "weight":
                 continue
-            if not include_weights and name == "weight":
-                continue
-            old_id = id(param)
-            if old_id in rebound and rebound[old_id][0] is param:
-                setattr(sub, name, rebound[old_id][1])
-                continue
-            rebound[old_id] = (
-                param,
-                _materialize_meta_param(
+            if name != "weight_scale_inv":
+                raise RuntimeError(
+                    f"Dense DWDP cannot materialize deferred parameter {name!r} on "
+                    f"{type(sub).__name__}: restrict deferral to supported linear methods"
+                )
+            if param.dtype == torch.uint8:
+                data = torch.zeros(param.shape, dtype=param.dtype, device=device)
+            elif param.dtype.is_floating_point:
+                data = torch.full(
+                    param.shape,
+                    torch.finfo(param.dtype).min,
+                    dtype=param.dtype,
+                    device=device,
+                )
+            else:
+                raise RuntimeError(
+                    f"Dense DWDP: unexpected weight_scale_inv dtype {param.dtype}"
+                )
+            _rebind_parameter(sub, name, data)
+        for name, buf in list(sub._buffers.items()):
+            if buf is not None and buf.is_meta:
+                raise RuntimeError(
+                    f"Dense DWDP cannot materialize deferred buffer {name!r} on "
+                    f"{type(sub).__name__}: restrict deferral to supported linear methods"
+                )
+
+
+def _materialize_deferred_weight(proj, device: torch.device) -> None:
+    """Materialize a deferred ``weight`` tensor on ``device`` when a projection is skipped."""
+    if isinstance(proj, torch.nn.Module):
+        for sub in proj.modules():
+            for name, param in list(sub._parameters.items()):
+                if param is None or not param.is_meta:
+                    continue
+                if name != "weight":
+                    raise RuntimeError(
+                        f"Dense DWDP cannot materialize deferred parameter {name!r} on "
+                        f"{type(sub).__name__}: restrict deferral to supported linear methods"
+                    )
+                _rebind_parameter(
                     sub,
                     name,
-                    device,
-                    init_scale=(name == "weight_scale_inv"),
-                ),
-            )
-        for name, buf in list(sub._buffers.items()):
-            if buf is None or not buf.is_meta:
-                continue
-            sub._buffers[name] = torch.empty(buf.shape, dtype=buf.dtype, device=device)
-    if rebound:
-        for sub in module.modules():
-            for name, param in list(sub._parameters.items()):
-                if (
-                    param is not None
-                    and id(param) in rebound
-                    and rebound[id(param)][0] is param
-                ):
-                    setattr(sub, name, rebound[id(param)][1])
+                    torch.empty(param.shape, dtype=param.dtype, device=device),
+                )
+            for name, buf in list(sub._buffers.items()):
+                if buf is not None and buf.is_meta:
+                    raise RuntimeError(
+                        f"Dense DWDP cannot materialize deferred buffer {name!r} on "
+                        f"{type(sub).__name__}: restrict deferral to supported linear methods"
+                    )
+    elif (
+        isinstance(getattr(proj, "weight", None), torch.nn.Parameter)
+        and proj.weight.is_meta
+    ):
+        w = proj.weight
+        _rebind_parameter(
+            proj, "weight", torch.empty(w.shape, dtype=w.dtype, device=device)
+        )
+
+
+def _mark_online_update_unsupported(module) -> None:
+    """Declare that online weight updates (normal and direct) are unsupported."""
+    if module is not None:
+        module._derived_weight_cache_error = _ONLINE_UPDATE_ERROR
+        module._direct_weight_update_error = _ONLINE_UPDATE_ERROR
 
 
 def _is_supported_quant_method(proj) -> bool:
@@ -219,12 +165,14 @@ def _is_supported_quant_method(proj) -> bool:
     return _block_fp8_block_size(proj) is not None
 
 
-_ONLINE_UPDATE_ERROR = (
-    "Online weight updates are not supported with dense DWDP: the sharded "
-    "dense projections live in per-rank shards that are loaded once at "
-    "startup and gathered into reused slots. Restart without --dense-dwdp-size or "
-    "--shared-experts-dwdp-size to allow online updates."
-)
+class _PendingUnit(NamedTuple):
+    owner: object
+    # (label, kind, proj, blocks_override): bind_pair pre-computes blocks_override;
+    # register leaves it None so commit_registered() resolves eligibility across layers.
+    projs: List[Tuple[str, str, object, Optional[int]]]
+    on_bind: Optional[Callable[[Sequence[str]], None]] = None
+    tp_pair: Optional[Tuple[object, object]] = None
+    strict: bool = False
 
 
 class DwdpWeights:
@@ -250,17 +198,7 @@ class DwdpWeights:
         self._group, self._group_rank, self._group_size = group, group_rank, group_size
         self._device, self._dummy_load = device, dummy_load
         self._release_after_attn = release_after_attn
-        self._candidates: Dict[
-            int, Tuple[object, List[Tuple[str, str, object]], Optional[Callable]]
-        ] = {}
-        self._pending_pairs: Dict[
-            int,
-            Tuple[
-                object,
-                List[Tuple[str, object, int]],
-                Optional[Tuple[object, object]],
-            ],
-        ] = {}
+        self._pending: Dict[int, _PendingUnit] = {}
         self._store: Optional[ShardStore] = None
         self._prefetch: Optional[SlotPrefetcher] = None
         self._running: Optional[int] = None
@@ -327,107 +265,124 @@ class DwdpWeights:
         """Register candidate ``(label, kind, proj)`` entries for all-or-nothing commit in ``build()``."""
         if layer_idx not in self._unit_index:
             raise ValueError(f"DWDP {self.name}: unexpected layer {layer_idx}")
-        self._candidates[layer_idx] = (owner, list(projs), on_bind)
+        self._pending[layer_idx] = _PendingUnit(
+            owner=owner,
+            projs=[(label, kind, proj, None) for label, kind, proj in projs],
+            on_bind=on_bind,
+            strict=False,
+        )
 
-    def _materialize_skipped_candidates(
+    def _materialize_skipped(
         self, skipped_indices: Optional[Sequence[int]] = None
     ) -> None:
-        """Ensure deferred meta weights for any unsharded projection are materialized."""
-        for _owner, projs, _on_bind in self._candidates.values():
-            indices = range(len(projs)) if skipped_indices is None else skipped_indices
+        """Materialize deferred ``weight`` tensors for any skipped projections."""
+        for unit in self._pending.values():
+            indices = (
+                range(len(unit.projs)) if skipped_indices is None else skipped_indices
+            )
             for idx in indices:
-                proj = projs[idx][2]
-                if isinstance(proj, torch.nn.Module):
-                    _materialize_meta_module(proj, self._device, include_weights=True)
+                _materialize_deferred_weight(unit.projs[idx][2], self._device)
 
     def commit_registered(self) -> None:
-        """Bind every registered projection slot eligible across all layers of this family."""
-        if self._pending_pairs:
-            self._commit_pending_pairs()
-        if not self._candidates:
+        """Atomically plan, validate, and bind all pending layers (from ``register()`` or ``bind_pair()``)."""
+        if not self._pending:
             return
-        if len(self._candidates) != len(self.layers):
-            missing = [l for l in self.layers if l not in self._candidates]
+        strict = any(unit.strict for unit in self._pending.values())
+        if len(self._pending) != len(self.layers):
+            missing = [l for l in self.layers if l not in self._pending]
+            if strict:
+                raise RuntimeError(
+                    f"DWDP {self.name}: layers {missing} were never bound"
+                )
             logger.info(
                 "Dense DWDP %s: skipping family (layers %s not registered)",
                 self.name,
                 missing[:4],
             )
-            self._materialize_skipped_candidates()
+            self._materialize_skipped()
+            self._pending.clear()
             return
-        first_projs = self._candidates[self.layers[0]][1]
-        slot_schema = [(label, kind) for label, kind, _ in first_projs]
-        if any(
-            [(label, kind) for label, kind, _ in self._candidates[li][1]] != slot_schema
+
+        first_projs = self._pending[self.layers[0]].projs
+        slot_schema = [(label, kind) for label, kind, _, _ in first_projs]
+        if not strict and any(
+            [(label, kind) for label, kind, _, _ in self._pending[li].projs]
+            != slot_schema
             for li in self.layers[1:]
         ):
             logger.info(
                 "Dense DWDP %s: skipping family (projection layout differs across layers)",
                 self.name,
             )
-            self._materialize_skipped_candidates()
+            self._materialize_skipped()
+            self._pending.clear()
             return
 
         family_dtype: Optional[torch.dtype] = None
         committed_indices: List[int] = []
         skipped_indices: List[int] = []
-        skipped: List[str] = []
-        for idx, (label, kind) in enumerate(slot_schema):
-            first_proj = first_projs[idx][2]
-            if self._proj_blocks(first_proj, kind, dtype=family_dtype) is None:
-                skipped.append(label)
-                skipped_indices.append(idx)
-                continue
-            cand_dtype = (
-                first_proj.weight.dtype if family_dtype is None else family_dtype
-            )
-            if all(
-                self._proj_blocks(
-                    self._candidates[li][1][idx][2], kind, dtype=cand_dtype
+        skipped_labels: List[str] = []
+        if strict:
+            committed_indices = list(range(len(first_projs)))
+            for li in self.layers:
+                for _label, _kind, proj, _blocks in self._pending[li].projs:
+                    w_dtype = proj.weight.dtype
+                    if family_dtype is None:
+                        family_dtype = w_dtype
+                    elif w_dtype != family_dtype:
+                        raise ValueError(f"DWDP {self.name}: mixed weight dtypes")
+        else:
+            for idx, (label, kind) in enumerate(slot_schema):
+                first_proj = first_projs[idx][2]
+                if self._proj_blocks(first_proj, kind, dtype=family_dtype) is None:
+                    skipped_labels.append(label)
+                    skipped_indices.append(idx)
+                    continue
+                cand_dtype = (
+                    first_proj.weight.dtype if family_dtype is None else family_dtype
                 )
-                is not None
-                for li in self.layers
-            ):
-                family_dtype = cand_dtype
-                committed_indices.append(idx)
-            else:
-                skipped.append(label)
-                skipped_indices.append(idx)
+                if all(
+                    self._proj_blocks(
+                        self._pending[li].projs[idx][2], kind, dtype=cand_dtype
+                    )
+                    is not None
+                    for li in self.layers
+                ):
+                    family_dtype = cand_dtype
+                    committed_indices.append(idx)
+                else:
+                    skipped_labels.append(label)
+                    skipped_indices.append(idx)
 
-        if skipped_indices:
-            self._materialize_skipped_candidates(skipped_indices)
-        if skipped:
-            logger.info(
-                "Dense DWDP %s: skipping %s (quantized, incompatible shape, or mixed dtype)",
-                self.name,
-                ", ".join(skipped),
-            )
-        if not committed_indices:
-            return
+            if skipped_indices:
+                self._materialize_skipped(skipped_indices)
+            if skipped_labels:
+                logger.info(
+                    "Dense DWDP %s: skipping %s (quantized, incompatible shape, or mixed dtype)",
+                    self.name,
+                    ", ".join(skipped_labels),
+                )
+            if not committed_indices:
+                self._pending.clear()
+                return
+
         committed_labels = tuple(slot_schema[idx][0] for idx in committed_indices)
 
         # Validate every layer's layout and non-meta FP8 scales across the entire
         # family before allocating ShardStore or mutating any layer parameter.
         planned: List[
-            Tuple[
-                int,
-                object,
-                List[Tuple[str, object, int]],
-                UnitLayout,
-                Optional[Callable],
-            ]
+            Tuple[int, _PendingUnit, List[Tuple[str, object, int]], UnitLayout]
         ] = []
         for li in self.layers:
-            owner, projs, on_bind = self._candidates[li]
-            entries = [
-                (
-                    projs[idx][1],
-                    projs[idx][2],
-                    self._proj_blocks(projs[idx][2], projs[idx][1], dtype=family_dtype),
+            unit = self._pending[li]
+            entries: List[Tuple[str, object, int]] = []
+            for idx in committed_indices:
+                _label, kind, proj, blocks_override = unit.projs[idx]
+                blocks = (
+                    blocks_override
+                    if blocks_override is not None
+                    else self._proj_blocks(proj, kind, dtype=family_dtype)
                 )
-                for idx in committed_indices
-            ]
-            for _kind, proj, _blocks in entries:
                 if _block_fp8_block_size(proj) is not None:
                     scale = getattr(proj, "weight_scale_inv", None)
                     if isinstance(scale, torch.Tensor) and scale.is_meta:
@@ -435,16 +390,23 @@ class DwdpWeights:
                             f"DWDP {self.name}: layer {li} block-FP8 weight_scale_inv "
                             "must be materialized on the target device (not meta)"
                         )
+                entries.append((kind, proj, blocks))
             layout = UnitLayout(
                 [(tuple(p.weight.shape), blocks) for _, p, blocks in entries],
                 self._group_size,
             )
-            planned.append((li, owner, entries, layout, on_bind))
+            planned.append((li, unit, entries, layout))
 
-        planned_layouts = [layout for _, _, _, layout, _ in planned]
+        planned_layouts = [layout for _, _, _, layout in planned]
         max_slot_numel = max(layout.slot_numel for layout in planned_layouts)
         is_heterogeneous = len({layout.slot_numel for layout in planned_layouts}) > 1
         if is_heterogeneous and not DenseDwdp.layouts_save_memory(planned_layouts):
+            has_tp_views = any(unit.tp_pair is not None for _, unit, _, _ in planned)
+            if has_tp_views:
+                raise ValueError(
+                    f"DWDP {self.name}: heterogeneous pair layouts do not save memory "
+                    f"with TP views (max slot {max_slot_numel} elements)"
+                )
             total_shard = sum(layout.shard_numel for layout in planned_layouts)
             total_replicated = sum(
                 spec.shape[0] * spec.shape[1]
@@ -460,99 +422,24 @@ class DwdpWeights:
                 max_slot_numel,
                 total_replicated,
             )
-            self._materialize_skipped_candidates()
+            self._materialize_skipped()
+            self._pending.clear()
             return
 
-        for li, owner, entries, layout, on_bind in planned:
+        for li, unit, entries, layout in planned:
             self._bind_entries(
                 li,
-                owner=owner,
+                owner=unit.owner,
                 entries=entries,
                 layout=layout,
                 slot_numel=max_slot_numel,
             )
-            if on_bind is not None:
-                on_bind(committed_labels)
-
-    def _commit_pending_pairs(self) -> None:
-        """Atomically validate and bind all layers queued via ``bind_pair()``."""
-        if not self._pending_pairs:
-            return
-        if len(self._pending_pairs) != len(self.layers):
-            missing = [l for l in self.layers if l not in self._pending_pairs]
-            raise RuntimeError(f"DWDP {self.name}: layers {missing} were never bound")
-
-        planned: List[
-            Tuple[
-                int,
-                object,
-                List[Tuple[str, object, int]],
-                UnitLayout,
-                Optional[Tuple[object, object]],
-            ]
-        ] = []
-        family_dtype: Optional[torch.dtype] = None
-        for li in self.layers:
-            owner, entries, tp_pair = self._pending_pairs[li]
-            for _kind, proj, _blocks in entries:
-                w = proj.weight
-                if family_dtype is None:
-                    family_dtype = w.dtype
-                elif w.dtype != family_dtype:
-                    raise ValueError(f"DWDP {self.name}: mixed weight dtypes")
-                if _block_fp8_block_size(proj) is not None:
-                    scale = getattr(proj, "weight_scale_inv", None)
-                    if isinstance(scale, torch.Tensor) and scale.is_meta:
-                        raise ValueError(
-                            f"DWDP {self.name}: layer {li} block-FP8 weight_scale_inv "
-                            "must be materialized on the target device (not meta)"
-                        )
-            layout = UnitLayout(
-                [(tuple(p.weight.shape), blocks) for _, p, blocks in entries],
-                self._group_size,
-            )
-            planned.append((li, owner, entries, layout, tp_pair))
-
-        planned_layouts = [layout for _, _, _, layout, _ in planned]
-        max_slot_numel = max(layout.slot_numel for layout in planned_layouts)
-        is_heterogeneous = len({layout.slot_numel for layout in planned_layouts}) > 1
-        has_tp_views = any(tp_pair is not None for _, _, _, _, tp_pair in planned)
-        if is_heterogeneous and not DenseDwdp.layouts_save_memory(planned_layouts):
-            if has_tp_views:
-                raise ValueError(
-                    f"DWDP {self.name}: heterogeneous pair layouts do not save memory "
-                    f"with TP views (max slot {max_slot_numel} elements)"
-                )
-            logger.info(
-                "Dense DWDP %s: skipping heterogeneous pair family (does not save memory)",
-                self.name,
-            )
-            for _li, _owner, entries, _layout, _tp_pair in planned:
-                for _kind, proj, _blocks in entries:
-                    if isinstance(proj, torch.nn.Module):
-                        _materialize_meta_module(
-                            proj, self._device, include_weights=True
-                        )
-                    elif (
-                        isinstance(getattr(proj, "weight", None), torch.nn.Parameter)
-                        and proj.weight.is_meta
-                    ):
-                        _materialize_meta_param(proj, "weight", self._device)
-            self._pending_pairs.clear()
-            return
-
-        for li, owner, entries, layout, tp_pair in planned:
-            self._bind_entries(
-                li,
-                owner=owner,
-                entries=entries,
-                layout=layout,
-                slot_numel=max_slot_numel,
-            )
-            if tp_pair is not None:
-                tp_in_proj, tp_out_proj = tp_pair
+            if unit.on_bind is not None:
+                unit.on_bind(committed_labels)
+            if unit.tp_pair is not None:
+                tp_in_proj, tp_out_proj = unit.tp_pair
                 self._tp_views.append((self._unit_index[li], tp_in_proj, tp_out_proj))
-        self._pending_pairs.clear()
+        self._pending.clear()
 
     def bind_pair(
         self,
@@ -566,13 +453,16 @@ class DwdpWeights:
     ) -> None:
         if layer_idx not in self._unit_index:
             raise ValueError(f"DWDP {self.name}: unexpected layer {layer_idx}")
-        if layer_idx in self._pending_pairs or (
+        if layer_idx in self._pending or (
             self._store is not None
             and self._store.layouts[self._unit_index[layer_idx]] is not None
         ):
             raise RuntimeError(f"DWDP {self.name}: layer {layer_idx} bound twice")
-        entries: List[Tuple[str, object, int]] = []
-        for kind, proj in (("col", in_proj), ("row", out_proj)):
+        projs: List[Tuple[str, str, object, Optional[int]]] = []
+        for label, kind, proj in (
+            ("in_proj", "col", in_proj),
+            ("out_proj", "row", out_proj),
+        ):
             if not _is_supported_quant_method(proj):
                 raise ValueError(
                     f"Dense DWDP supports unquantized or block-FP8 weights only: layer "
@@ -580,11 +470,8 @@ class DwdpWeights:
                 )
             blocks = self._proj_blocks(proj, kind)
             if blocks is not None and kind == "row" and tp_in_proj is not None:
-                block_k = (
-                    _block_fp8_block_size(proj)[1]
-                    if _block_fp8_block_size(proj) is not None
-                    else 1
-                )
+                block_size = _block_fp8_block_size(proj)
+                block_k = block_size[1] if block_size is not None else 1
                 blocks = (
                     0
                     if proj.weight.shape[1] % (self._group_size * block_k) == 0
@@ -595,7 +482,7 @@ class DwdpWeights:
                     f"DWDP {self.name}: layer {layer_idx} {kind} projection "
                     f"cannot be sharded across {self._group_size} ranks"
                 )
-            entries.append((kind, proj, blocks))
+            projs.append((label, kind, proj, blocks))
         tp_pair = None
         if tp_in_proj is not None:
             if tp_in_proj.tp_group is None or get_group_rank_size(
@@ -607,7 +494,7 @@ class DwdpWeights:
             tp_pair = (tp_in_proj, tp_out_proj)
         # Release staged GPU weight storage immediately (e.g. 69 Kimi-K3 KDA
         # pairs) until build() binds slots or materializes a skipped family.
-        for _kind, proj, _blocks in entries:
+        for _label, _kind, proj, _blocks in projs:
             w = proj.weight
             if not w.is_meta:
                 _rebind_parameter(
@@ -624,7 +511,12 @@ class DwdpWeights:
                         "weight",
                         torch.empty(w.shape, dtype=w.dtype, device="meta"),
                     )
-        self._pending_pairs[layer_idx] = (owner, entries, tp_pair)
+        self._pending[layer_idx] = _PendingUnit(
+            owner=owner,
+            projs=projs,
+            tp_pair=tp_pair,
+            strict=True,
+        )
 
     def _bind_entries(
         self,
@@ -657,12 +549,13 @@ class DwdpWeights:
             )
         store = self._store
         store.add_unit(u, layout)
-        owner._derived_weight_cache_error = _ONLINE_UPDATE_ERROR
+        _mark_online_update_unsupported(owner)
 
         for idx, (kind, proj, _blocks) in enumerate(entries):
             w = proj.weight
             if w.dtype != store.dtype:
                 raise ValueError(f"DWDP {self.name}: mixed weight dtypes")
+            _mark_online_update_unsupported(proj)
             if _block_fp8_block_size(proj) is not None:
                 # Prevent post-load quantization hooks from mutating the shared
                 # rotating slot or materializing a stale BF16 weight cache.
@@ -727,8 +620,8 @@ class DwdpWeights:
                 _override_weight_loader(w, _make_rep())
 
     def build(self) -> None:
-        if self._pending_pairs:
-            self._commit_pending_pairs()
+        if self._pending:
+            self.commit_registered()
         if self._store is None:
             raise RuntimeError(f"DWDP {self.name}: no layer was bound")
         self._store.map_shards(self._group, self._group_rank)
@@ -740,6 +633,7 @@ class DwdpWeights:
                         f"DWDP {self.name}: layer {self.layers[u]} TP weight "
                         f"{tuple(w.shape)} {w.dtype} vs shard view {tuple(view.shape)}"
                     )
+                _mark_online_update_unsupported(proj)
                 _rebind_parameter(proj, "weight", view)
         self._prefetch = SlotPrefetcher(
             self._store.copy_unit, num_slots=NUM_SLOTS, device=self._device
@@ -854,6 +748,7 @@ class DenseDwdp:
             dummy_load=dummy_load,
         )
         self._built = False
+        self._load_complete = False
         self._families: List[DwdpWeights] = []
         self._families_by_name: Dict[str, DwdpWeights] = {}
 
@@ -937,6 +832,36 @@ class DenseDwdp:
     def get_family(self, name: str) -> Optional[DwdpWeights]:
         return self._families_by_name.get(name)
 
+    @property
+    def is_bound(self) -> bool:
+        return bool(self._families)
+
+    @property
+    def load_complete(self) -> bool:
+        return self._load_complete
+
+    def check_can_load(self) -> None:
+        """Reject post-startup reloads before any model parameter is mutated."""
+        if self._load_complete and self._families:
+            raise RuntimeError(_ONLINE_UPDATE_ERROR)
+
+    @staticmethod
+    def can_defer(
+        quant_config,
+        prefixes: Sequence[str],
+        *,
+        has_bias: bool = False,
+    ) -> bool:
+        """Whether linear layers under ``prefixes`` may safely construct on ``meta``."""
+        if has_bias:
+            return False
+        if quant_config is None:
+            return True
+        check = getattr(quant_config, "supports_dense_dwdp_defer", None)
+        if check is None:
+            return False
+        return all(check(prefix) for prefix in prefixes)
+
     @contextlib.contextmanager
     def defer_weights(self, enabled: bool = True):
         """Construct DWDP-candidate modules on ``meta`` so full weights are not allocated before ``build()``."""
@@ -947,11 +872,11 @@ class DenseDwdp:
             yield
 
     def materialize_non_weights(self, *modules: Optional[torch.nn.Module]) -> None:
-        """Materialize per-layer scales, biases, and buffers of deferred modules onto target device."""
+        """Materialize per-layer block-FP8 scales of deferred modules onto target device."""
         device = self._family_kwargs["device"]
         for mod in modules:
             if mod is not None:
-                _materialize_meta_module(mod, device, include_weights=False)
+                _materialize_deferred_scales(mod, device)
 
     def build(self) -> None:
         self._built = True
@@ -972,6 +897,7 @@ class DenseDwdp:
     def finish_load(self) -> None:
         for w in self._families:
             w.finish_load()
+        self._load_complete = True
 
     def needs_layer_hook(self, layer_idx: int) -> bool:
         return any(w.needs_layer_hook(layer_idx) for w in self._families)

@@ -680,6 +680,12 @@ class _DirectWeightUpdateRefreshable(Protocol):
 
 
 def _model_load_weights_direct(model, named_tensors: List[Tuple[str, torch.Tensor]]):
+    if isinstance(model, torch.nn.Module):
+        error = _unsupported_derived_weight_cache_error(
+            model
+        ) or _direct_weight_update_error(model)
+        if error is not None:
+            raise RuntimeError(error)
     params_dict = dict(model.named_parameters())
     resolved: List[Tuple[torch.nn.Parameter, torch.Tensor]] = []
     for name, tensor in named_tensors:

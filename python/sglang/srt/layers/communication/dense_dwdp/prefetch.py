@@ -61,9 +61,7 @@ class SlotPrefetcher:
         if unit not in self._pending:
             self._issue(unit)
         ev = self._pending.pop(unit)
-        slot = unit % self.num_slots
-        if self._slot_unit[slot] == unit:
-            self._slot_unit[slot] = None
+        self._slot_unit[unit % self.num_slots] = None
         torch.cuda.current_stream(self._device).wait_event(ev)
 
     def release(self, unit: int) -> None:

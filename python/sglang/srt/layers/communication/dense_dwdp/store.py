@@ -13,6 +13,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.layers.communication.dense_dwdp.layout import UnitLayout
+from sglang.srt.layers.parameter import copy_with_check
 from sglang.srt.utils.cuda_vmm_utils import (
     VmmReservation,
     align_up,
@@ -26,6 +27,13 @@ from sglang.srt.utils.cuda_vmm_utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+_ONLINE_UPDATE_ERROR = (
+    "Online weight updates are not supported with dense DWDP: the sharded "
+    "dense projections live in per-rank shards that are loaded once at "
+    "startup and gathered into reused slots. Restart without --dense-dwdp-size or "
+    "--shared-experts-dwdp-size to allow online updates."
+)
 
 
 class ShardStore:
@@ -46,6 +54,7 @@ class ShardStore:
         self.shard: Optional[torch.Tensor] = None
         self.peers: List[torch.Tensor] = []
         self.dummy_load = dummy_load
+        self._load_complete = False
         # Per unit: piece index -> disjoint row ranges [x, y) loaded so far.
         self._loaded: List[Dict[int, List[Tuple[int, int]]]] = [
             {} for _ in self.unit_layers
@@ -155,6 +164,8 @@ class ShardStore:
         return in_view, self._piece(u, outs[0])
 
     def load(self, u: int, i: int, loaded: torch.Tensor, row_offset: int = 0) -> None:
+        if self._load_complete:
+            raise RuntimeError(_ONLINE_UPDATE_ERROR)
         layout = self.layouts[u]
         spec = layout.specs[i]
         rows, cols = spec.shape
@@ -169,6 +180,11 @@ class ShardStore:
                 f"DWDP layer {self.unit_layers[u]} param {i}: rows "
                 f"[{row_offset}, +{n}) outside {spec.shape}"
             )
+        if loaded.dtype != self.dtype:
+            # Enforce copy_with_check dtype rules (e.g. reject BF16 -> FP8
+            # downcasting) uniformly on every rank before mutating _loaded or
+            # shard storage, even when this rank owns none of [row_offset, +n).
+            copy_with_check(self.slots[0, :0], loaded.reshape(-1)[:0])
         r = self.group_rank
         for j, pc in enumerate(layout.pieces):
             if pc.param != i:
@@ -179,13 +195,15 @@ class ShardStore:
                 x, y = max(lo, row_offset), min(lo + pc.rows, row_offset + n)
                 if x < y:
                     self._mark_loaded(u, j, x - lo, y - lo)
-                    piece[x - lo : y - lo].copy_(
-                        loaded[x - row_offset : y - row_offset]
+                    copy_with_check(
+                        piece[x - lo : y - lo],
+                        loaded[x - row_offset : y - row_offset],
                     )
             else:
                 self._mark_loaded(u, j, row_offset, row_offset + n)
-                piece[row_offset : row_offset + n].copy_(
-                    loaded[:, r * pc.cols : (r + 1) * pc.cols]
+                copy_with_check(
+                    piece[row_offset : row_offset + n],
+                    loaded[:, r * pc.cols : (r + 1) * pc.cols],
                 )
 
     def _mark_loaded(self, u: int, j: int, x: int, y: int) -> None:
@@ -236,6 +254,7 @@ class ShardStore:
         # A peer must not pull this shard before its host-to-device copies land.
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
+        self._load_complete = True
 
     def _build_ops(self, u: int) -> list:
         from cuda.bindings import driver as drv

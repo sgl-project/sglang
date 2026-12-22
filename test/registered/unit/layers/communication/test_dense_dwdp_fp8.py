@@ -16,16 +16,20 @@ from sglang.srt.layers.communication.dense_dwdp.manager import (
     DenseDwdp,
     DwdpWeights,
     _block_fp8_block_size,
-    _materialize_meta_module,
+    _materialize_deferred_scales,
+    _materialize_deferred_weight,
 )
 from sglang.srt.layers.communication.dense_dwdp.prefetch import SlotPrefetcher
-from sglang.srt.layers.communication.dense_dwdp.store import ShardStore
+from sglang.srt.layers.communication.dense_dwdp.store import (
+    _ONLINE_UPDATE_ERROR,
+    ShardStore,
+)
 from sglang.srt.layers.linear import LinearBase, MergedColumnParallelLinear
 from sglang.srt.layers.parameter import (
     BlockQuantScaleParameter,
     ModelWeightParameter,
 )
-from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     deepgemm_w8a8_block_fp8_linear_with_fallback,
 )
@@ -1455,44 +1459,411 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, "CPU weight offloading"):
                     _validate_dwdp(object(), flag=flag, size=4)
 
-    def test_materialize_meta_module_rebinds_aliased_weight_packed_once(self):
-        # W4A16 linear layers alias layer.weight -> layer.weight_packed.
-        # Materializing non-weights must rebind both names to the same parameter
-        # so fallback never allocates a second copy of the weight tensor.
-        for order in (("weight", "weight_packed"), ("weight_packed", "weight")):
-            with self.subTest(order=order):
-                with torch.device("meta"):
-                    mod = nn.Module()
-                    shared = nn.Parameter(
-                        torch.empty((64, 32), dtype=torch.int32), requires_grad=False
-                    )
-                    for attr in order:
-                        setattr(mod, attr, shared)
+    def test_deferral_restricted_to_supported_methods_and_preserves_defaults(self):
+        # Unquantized (None) without bias can defer; bias=True cannot.
+        self.assertTrue(DenseDwdp.can_defer(None, ("layers.0.self_attn.o_proj",)))
+        self.assertFalse(
+            DenseDwdp.can_defer(None, ("layers.0.self_attn.o_proj",), has_bias=True)
+        )
 
-                alloc_shapes = []
-                orig_empty = torch.empty
+        # Unsupported quant configs (e.g. W4A16, NVFP4, custom methods without
+        # supports_dense_dwdp_defer) must NOT defer onto meta, preserving all
+        # constructor-initialized parameters and buffers natively.
+        class _UnsupportedQuantConfig:
+            pass
 
-                def _counting_empty(*args, **kwargs):
-                    alloc_shapes.append(args[0])
-                    return orig_empty(*args, **kwargs)
+        self.assertFalse(
+            DenseDwdp.can_defer(
+                _UnsupportedQuantConfig(), ("layers.0.mlp.shared_experts.down_proj",)
+            )
+        )
 
-                with patch(
-                    "sglang.srt.layers.communication.dense_dwdp.manager.torch.empty",
-                    side_effect=_counting_empty,
-                ):
-                    _materialize_meta_module(
-                        mod, torch.device("cpu"), include_weights=False
+        # Block-FP8 Fp8Config defers; per-tensor FP8 and MXFP8 do not, unless the
+        # layer prefix is in ignored_layers (which resolves to UnquantizedLinearMethod).
+        with (
+            patch(
+                "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.layers.quantization.fp8.Fp8LinearMethod.__init__",
+                lambda self, qcfg: (
+                    (
+                        setattr(self, "quant_config", qcfg),
+                        setattr(
+                            self, "block_quant", qcfg.weight_block_size is not None
+                        ),
+                        setattr(
+                            self,
+                            "is_checkpoint_fp8_serialized",
+                            qcfg.is_checkpoint_fp8_serialized,
+                        ),
+                        setattr(self, "use_mxfp8", qcfg.use_mxfp8),
+                        setattr(self, "block_fp8_as_mxfp8", False),
+                        setattr(self, "convert_mxfp8_to_block", False),
+                        setattr(self, "use_marlin", False),
+                        setattr(self, "use_npu_block_fp8", False),
+                        setattr(self, "use_xpu_w8a16", False),
+                        setattr(
+                            self,
+                            "weight_block_size",
+                            qcfg.weight_block_size,
+                        ),
+                        setattr(
+                            self,
+                            "w8a8_block_fp8_linear",
+                            deepgemm_w8a8_block_fp8_linear_with_fallback,
+                        ),
+                    )[-1]
+                    and None
+                ),
+            ),
+        ):
+            block_cfg = Fp8Config(
+                is_checkpoint_fp8_serialized=True,
+                activation_scheme="dynamic",
+                weight_block_size=[128, 128],
+            )
+            self.assertTrue(
+                DenseDwdp.can_defer(block_cfg, ("layers.0.self_attn.o_proj",))
+            )
+
+            per_tensor_cfg = Fp8Config(
+                is_checkpoint_fp8_serialized=True,
+                activation_scheme="dynamic",
+                weight_block_size=None,
+                ignored_layers=["layers.0.self_attn.o_proj"],
+            )
+            self.assertFalse(
+                DenseDwdp.can_defer(per_tensor_cfg, ("layers.1.self_attn.o_proj",))
+            )
+            self.assertTrue(
+                DenseDwdp.can_defer(per_tensor_cfg, ("layers.0.self_attn.o_proj",))
+            )
+
+            mxfp8_cfg = Fp8Config(
+                is_checkpoint_fp8_serialized=True,
+                activation_scheme="dynamic",
+                use_mxfp8=True,
+            )
+            self.assertFalse(
+                DenseDwdp.can_defer(mxfp8_cfg, ("layers.0.self_attn.o_proj",))
+            )
+
+        # Any unexpected meta parameter or buffer must raise instead of silently
+        # substituting uninitialized torch.empty() over constructor defaults.
+        with torch.device("meta"):
+            mod_with_buf = nn.Module()
+            mod_with_buf.register_buffer("weight_shape", torch.tensor([64, 32]))
+            mod_with_param = nn.Module()
+            mod_with_param.bias = nn.Parameter(
+                torch.zeros(64, dtype=torch.bfloat16), requires_grad=False
+            )
+        with self.assertRaisesRegex(RuntimeError, "deferred buffer 'weight_shape'"):
+            _materialize_deferred_scales(mod_with_buf, torch.device("cpu"))
+        with self.assertRaisesRegex(RuntimeError, "deferred parameter 'bias'"):
+            _materialize_deferred_scales(mod_with_param, torch.device("cpu"))
+        with self.assertRaisesRegex(RuntimeError, "deferred buffer 'weight_shape'"):
+            _materialize_deferred_weight(mod_with_buf, torch.device("cpu"))
+        with self.assertRaisesRegex(RuntimeError, "deferred parameter 'bias'"):
+            _materialize_deferred_weight(mod_with_param, torch.device("cpu"))
+
+    def test_fp8_shard_store_enforces_copy_with_check_dtype_rules(self):
+        # Mismatched BF16 checkpoint weights must NOT silently downcast into an
+        # FP8 ShardStore on any rank or any loader path (merged col, col, row 1D,
+        # row 2D col-split, replicated), and must leave _loaded/shard untouched.
+        params = [((1024, 256), 2), ((256, 512), 0), ((512, 256), 1)]
+        layout = UnitLayout(params, group_size=4)
+        for rank in (0, 3):
+            with self.subTest(rank=rank):
+                store = ShardStore(
+                    unit_layers=[0],
+                    slot_numel=layout.slot_numel,
+                    num_slots=2,
+                    dtype=torch.float8_e4m3fn,
+                    device=torch.device("cpu"),
+                    dummy_load=False,
+                )
+                store.add_unit(0, layout)
+                store.group_rank = rank
+                store._unit_offset = [0]
+                store.shard = torch.zeros(layout.shard_numel, dtype=torch.float8_e4m3fn)
+
+                # Even when rank 3 owns none of [0, 128) on param 0, BF16 -> FP8
+                # must still raise ValueError before mutating _loaded or shard.
+                bad_bf16_slice = torch.ones((128, 256), dtype=torch.bfloat16)
+                with self.assertRaisesRegex(ValueError, "Downcasting not allowed"):
+                    store.load(0, 0, bad_bf16_slice, row_offset=0)
+                with self.assertRaisesRegex(ValueError, "Downcasting not allowed"):
+                    store.load(0, 1, torch.ones((256, 512), dtype=torch.bfloat16))
+                with self.assertRaisesRegex(ValueError, "Downcasting not allowed"):
+                    store.load(0, 2, torch.ones((512, 256), dtype=torch.bfloat16))
+                self.assertEqual(store._loaded[0], {})
+                self.assertTrue(
+                    torch.equal(
+                        store.shard.view(torch.uint8),
+                        torch.zeros(layout.shard_numel, dtype=torch.uint8),
                     )
-                    self.assertIs(mod.weight, mod.weight_packed)
-                    self.assertFalse(mod.weight.is_meta)
-                    self.assertEqual(mod.weight.device, torch.device("cpu"))
-                    self.assertEqual(len(alloc_shapes), 1)
-                    # Fallback pass with include_weights=True allocates nothing extra.
-                    _materialize_meta_module(
-                        mod, torch.device("cpu"), include_weights=True
-                    )
-                    self.assertEqual(len(alloc_shapes), 1)
-                    self.assertIs(mod.weight, mod.weight_packed)
+                )
+
+                # Subsequent valid FP8 loads succeed cleanly.
+                fp8_w0 = torch.ones((512, 256), dtype=torch.float8_e4m3fn)
+                fp8_w1 = torch.ones((256, 512), dtype=torch.float8_e4m3fn)
+                fp8_w2 = torch.ones((512, 256), dtype=torch.float8_e4m3fn)
+                store.load(0, 0, fp8_w0, row_offset=0)
+                store.load(0, 0, fp8_w0, row_offset=512)
+                store.load(0, 1, fp8_w1)
+                store.load(0, 2, fp8_w2)
+                store.check_loaded()
+
+        # Respect SGLANG_QUANT_ALLOW_DOWNCASTING opt-in via copy_with_check.
+        store_opt = ShardStore(
+            unit_layers=[0],
+            slot_numel=layout.slot_numel,
+            num_slots=2,
+            dtype=torch.float8_e4m3fn,
+            device=torch.device("cpu"),
+            dummy_load=False,
+        )
+        store_opt.add_unit(0, layout)
+        store_opt.group_rank = 0
+        store_opt._unit_offset = [0]
+        store_opt.shard = torch.zeros(layout.shard_numel, dtype=torch.float8_e4m3fn)
+        with patch(
+            "sglang.srt.layers.parameter.envs.SGLANG_QUANT_ALLOW_DOWNCASTING.get",
+            return_value=True,
+        ):
+            store_opt.load(0, 2, torch.ones((512, 256), dtype=torch.bfloat16))
+        self.assertTrue(
+            torch.equal(
+                store_opt._piece(0, len(layout.pieces) - 1).float(),
+                torch.ones((128, 256), dtype=torch.float32),
+            )
+        )
+
+    def test_online_weight_updates_and_reloads_rejected_before_mutation(self):
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            WeightUpdater,
+            _model_load_weights_direct,
+        )
+
+        fake_tp = types.SimpleNamespace(
+            ranks=[0, 1, 2, 3], rank_in_group=0, world_size=4
+        )
+        fake_par = types.SimpleNamespace(tp_group=fake_tp, attn_tp_size=1)
+        with (
+            patch(
+                "sglang.srt.layers.communication.dense_dwdp.manager.get_parallel",
+                return_value=fake_par,
+            ),
+            patch("torch.distributed.new_group", return_value="fake_group"),
+            patch("torch.cuda.current_device", return_value=0),
+            patch(
+                "sglang.srt.layers.communication.dense_dwdp.manager.torch.device",
+                return_value=torch.device("cpu"),
+            ),
+            patch(
+                "sglang.srt.layers.communication.dense_dwdp.manager.get_group_rank_size",
+                return_value=(0, 1),
+            ),
+            patch(
+                "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.model_loader.utils.should_deepgemm_weight_requant_ue8m0",
+                return_value=False,
+            ),
+        ):
+            dwdp = DenseDwdp(
+                group_size=4,
+                mla_layers=[0],
+                dummy_load=False,
+            )
+            model = nn.Module()
+            model.sibling = nn.Linear(8, 8, bias=False)
+            model.sibling.weight.data.fill_(3.0)
+            model.owner = nn.Module()
+            model.owner.proj = _FakeLinear(
+                512,
+                256,
+                dtype=torch.float8_e4m3fn,
+                quant_method=_FakeFp8Method(),
+                with_scale=True,
+            )
+            dwdp.mla.register(
+                0,
+                owner=model.owner,
+                projs=[("proj", "replicated", model.owner.proj)],
+            )
+            dwdp.mla.commit_registered()
+            self.assertTrue(dwdp.is_bound)
+
+            # Complete initial startup load on the backing shard store.
+            store = dwdp.mla._store
+            store.group = None
+            store.group_rank = 0
+            store._unit_offset = [0]
+            store.shard = torch.zeros(store.layouts[0].shard_numel, dtype=store.dtype)
+            init_w = torch.ones((512, 256), dtype=torch.float8_e4m3fn)
+            model.owner.proj.weight.weight_loader(model.owner.proj.weight, init_w)
+            with (
+                patch("torch.cuda.synchronize"),
+                patch("torch.distributed.barrier"),
+            ):
+                dwdp.finish_load()
+            self.assertTrue(dwdp.load_complete)
+
+        # Even if owner clears its own _derived_weight_cache_error (as Kimi-K3's
+        # _merge_front_weights does), the bound projection retains the guard.
+        model.owner._derived_weight_cache_error = None
+
+        sibling_before = model.sibling.weight.detach().clone()
+        slot_before = store.slots.detach().clone()
+        shard_before = store.shard.detach().clone()
+
+        updater = WeightUpdater(
+            tp_rank=0,
+            device="cpu",
+            gpu_id=0,
+            model_config=None,
+            custom_weight_loaders={},
+            get_model=lambda: model,
+            update_model_fields=lambda *a, **kw: None,
+            recapture_cuda_graph=lambda: None,
+            get_model_runner=lambda: None,
+        )
+        with patch(
+            "sglang.srt.weight_cache.utils.get_model",
+            return_value=types.SimpleNamespace(weight_cache_mode="off"),
+        ):
+            self.assertEqual(
+                updater.load_rejection("begin_weight_update"), _ONLINE_UPDATE_ERROR
+            )
+            # Direct online update via WeightUpdater must reject before mutation.
+            self.assertEqual(
+                updater.update_weights_from_tensor(
+                    [
+                        ("sibling.weight", torch.zeros_like(sibling_before)),
+                        (
+                            "owner.proj.weight",
+                            torch.zeros((512, 256), dtype=torch.float8_e4m3fn),
+                        ),
+                    ],
+                    load_format="direct",
+                ),
+                (False, _ONLINE_UPDATE_ERROR),
+            )
+            # Standard tensor / disk / distributed / IPC updates must reject before mutation.
+            self.assertEqual(
+                updater.update_weights_from_tensor(
+                    [("sibling.weight", torch.zeros_like(sibling_before))],
+                    load_format=None,
+                ),
+                (False, _ONLINE_UPDATE_ERROR),
+            )
+            self.assertEqual(
+                updater.update_weights_from_disk("/tmp/unused", "auto"),
+                (False, _ONLINE_UPDATE_ERROR),
+            )
+            self.assertEqual(
+                updater.load_weights_from_distributed(
+                    [("sibling.weight", torch.zeros_like(sibling_before))]
+                ),
+                (False, _ONLINE_UPDATE_ERROR),
+            )
+            self.assertEqual(
+                updater.update_weights_from_ipc(types.SimpleNamespace(zmq_handles=[])),
+                (False, _ONLINE_UPDATE_ERROR),
+            )
+
+        # Direct bypass of WeightUpdater via _model_load_weights_direct must also
+        # reject before mutating sibling or rotating slot storage.
+        with self.assertRaisesRegex(RuntimeError, "Online weight updates"):
+            _model_load_weights_direct(
+                model,
+                [
+                    ("sibling.weight", torch.zeros_like(sibling_before)),
+                    (
+                        "owner.proj.weight",
+                        torch.zeros((512, 256), dtype=torch.float8_e4m3fn),
+                    ),
+                ],
+            )
+
+        # Post-startup reload via DenseDwdp.check_can_load() or ShardStore.load()
+        # must reject cleanly with _ONLINE_UPDATE_ERROR rather than mutating or
+        # tripping _mark_loaded() mid-reload.
+        with self.assertRaisesRegex(RuntimeError, "Online weight updates"):
+            dwdp.check_can_load()
+        with self.assertRaisesRegex(RuntimeError, "Online weight updates"):
+            model.owner.proj.weight.weight_loader(
+                model.owner.proj.weight,
+                torch.zeros((512, 256), dtype=torch.float8_e4m3fn),
+            )
+
+        self.assertTrue(torch.equal(model.sibling.weight, sibling_before))
+        self.assertTrue(
+            torch.equal(store.slots.view(torch.uint8), slot_before.view(torch.uint8))
+        )
+        self.assertTrue(
+            torch.equal(store.shard.view(torch.uint8), shard_before.view(torch.uint8))
+        )
+
+    def test_consolidated_commit_and_fp8_method_owns_eligibility(self):
+        # DwdpWeights consolidates register() and bind_pair() into one commit path.
+        self.assertFalse(hasattr(DwdpWeights, "_commit_pending_pairs"))
+
+        # Fp8LinearMethod.dense_dwdp_block_size() is the single source of truth
+        # for block-FP8 DWDP compatibility (both config-level and layer-level).
+        with (
+            patch(
+                "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.model_loader.utils.should_deepgemm_weight_requant_ue8m0",
+                return_value=False,
+            ),
+        ):
+            qm_ok = _FakeFp8Method()
+            proj_ok = _FakeLinear(
+                512, 512, dtype=torch.float8_e4m3fn, quant_method=qm_ok, with_scale=True
+            )
+            self.assertEqual(qm_ok.dense_dwdp_block_size(None), (128, 128))
+            self.assertEqual(qm_ok.dense_dwdp_block_size(proj_ok), (128, 128))
+            self.assertEqual(_block_fp8_block_size(proj_ok), (128, 128))
+
+            # Static activation scheme (creates input_scale) must be rejected.
+            qm_static = _FakeFp8Method()
+            qm_static.quant_config = types.SimpleNamespace(activation_scheme="static")
+            proj_static = _FakeLinear(
+                512,
+                512,
+                dtype=torch.float8_e4m3fn,
+                quant_method=qm_static,
+                with_scale=True,
+            )
+            self.assertIsNone(qm_static.dense_dwdp_block_size(None))
+            self.assertIsNone(_block_fp8_block_size(proj_static))
+
+            # XPU W8A16 path must be rejected.
+            qm_xpu = _FakeFp8Method()
+            qm_xpu.use_xpu_w8a16 = True
+            self.assertIsNone(qm_xpu.dense_dwdp_block_size(None))
+
+    def test_deepseek_v3_dense_dwdp_excludes_first_k_dense_mlp_family(self):
+        import inspect
+
+        from sglang.srt.models.deepseek_v2 import (
+            DeepseekV2DecoderLayer,
+            DeepseekV2Model,
+        )
+
+        model_src = inspect.getsource(DeepseekV2Model.__init__)
+        layer_src = inspect.getsource(DeepseekV2DecoderLayer.__init__)
+        self.assertNotIn("dense_mlp", model_src)
+        self.assertNotIn("dense_mlp", layer_src)
 
     def test_dwdp_managed_block32_fp8_sets_power_of_two_on_b200_deepgemm(self):
         # On B200 with DeepGEMM UE8M0 enabled, [32, 32] block-FP8 scales must

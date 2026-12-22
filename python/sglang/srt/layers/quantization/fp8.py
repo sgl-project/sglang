@@ -410,6 +410,17 @@ class Fp8Config(QuantizationConfig):
             scale_fmt=scale_fmt,
         )
 
+    def supports_dense_dwdp_defer(self, prefix: str) -> bool:
+        """Whether a linear layer under ``prefix`` may defer weight allocation
+        onto ``meta`` for dense DWDP without losing constructor defaults."""
+        if is_layer_skipped(
+            prefix, self.ignored_layers, fused_mapping=self.packed_modules_mapping
+        ):
+            return True
+        if is_npu() and self.use_mxfp8:
+            return False
+        return Fp8LinearMethod(self).dense_dwdp_block_size(None) is not None
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> Optional[QuantizeMethodBase]:
@@ -839,13 +850,95 @@ class Fp8LinearMethod(LinearMethodBase):
             params_dtype=params_dtype,
         )
 
+    def _uses_deepgemm_block_fp8_runner(self) -> bool:
+        linear_fn = getattr(self, "w8a8_block_fp8_linear", None)
+        return (
+            getattr(linear_fn, "func", linear_fn)
+            is deepgemm_w8a8_block_fp8_linear_with_fallback
+        )
+
+    def dense_dwdp_block_size(
+        self, layer: Optional[Module] = None
+    ) -> Optional[tuple[int, int]]:
+        """Return ``(block_n, block_k)`` if this block-FP8 linear can be sharded
+        by dense DWDP without post-load weight mutation, else ``None``.
+
+        Co-located with ``process_weights_after_loading_block_quant`` so
+        eligibility stays in sync with post-load weight transformations. When
+        ``layer`` is ``None``, runs config- and platform-level checks to decide
+        whether meta weight deferral is safe before layer construction.
+        """
+        if (
+            not getattr(self, "block_quant", False)
+            or not getattr(self, "is_checkpoint_fp8_serialized", False)
+            or getattr(self, "use_mxfp8", False)
+            or getattr(self, "block_fp8_as_mxfp8", False)
+            or getattr(self, "convert_mxfp8_to_block", False)
+            or getattr(self, "use_marlin", False)
+            or getattr(self, "use_npu_block_fp8", False)
+            or getattr(self, "use_xpu_w8a16", False)
+            or _is_xpu
+        ):
+            return None
+        qcfg = getattr(self, "quant_config", None)
+        if getattr(qcfg, "activation_scheme", "dynamic") != "dynamic":
+            return None
+        block_size = getattr(self, "weight_block_size", None)
+        if (
+            not isinstance(block_size, (list, tuple))
+            or len(block_size) != 2
+            or block_size[0] <= 0
+            or block_size[1] <= 0
+        ):
+            return None
+        # Reject platforms whose post-load path mutates FP8 weights or scales in
+        # place in ways incompatible with shared rotating DWDP slots.
+        from sglang.kernels.ops.quantization import fp8_kernel
+
+        if fp8_kernel.is_fp8_fnuz():
+            return None
+        if (
+            _is_npu
+            and is_npu_arch35()
+            and (
+                getattr(qcfg, "scale_fmt", None) == "ue8m0"
+                or envs.SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8.get()
+            )
+        ):
+            return None
+        if layer is None:
+            return (int(block_size[0]), int(block_size[1]))
+        w = getattr(layer, "weight", None)
+        scale = getattr(layer, "weight_scale_inv", None)
+        if (
+            not isinstance(w, torch.Tensor)
+            or w.ndim != 2
+            or w.dtype not in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+            or not isinstance(scale, torch.Tensor)
+        ):
+            return None
+        if (
+            self._uses_deepgemm_block_fp8_runner()
+            and list(block_size) == [128, 128]
+            and not getattr(scale, "format_ue8m0", False)
+        ):
+            from sglang.srt.model_loader.utils import (
+                should_deepgemm_weight_requant_ue8m0,
+            )
+
+            if should_deepgemm_weight_requant_ue8m0(
+                weight_block_size=list(block_size),
+                output_dtype=getattr(layer, "orig_dtype", None),
+                weight_shape=w.shape,
+                grouped_moe=False,
+            ):
+                return None
+        return (int(block_size[0]), int(block_size[1]))
+
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
         # Per layer, not on self: a DCP q_b_proj replica shares this method.
         layer.small_m_w8a16 = False
-        use_deepgemm_runner = (
-            getattr(self.w8a8_block_fp8_linear, "func", self.w8a8_block_fp8_linear)
-            is deepgemm_w8a8_block_fp8_linear_with_fallback
-        )
+        use_deepgemm_runner = self._uses_deepgemm_block_fp8_runner()
         if getattr(layer, "_dwdp_managed_weight", False):
             # Dense DWDP aliases layer.weight to a shared rotating gather slot that
             # is unpopulated at load time; leave slot storage untouched, but keep
