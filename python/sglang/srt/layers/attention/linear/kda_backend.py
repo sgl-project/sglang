@@ -916,7 +916,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
     def supports_prefill_graph_extend(self) -> bool:
         return (
-            not envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.get()
+            envs.kernel_enabled("kda_prefill_graph_extend")
             and (
                 isinstance(self.kernel_dispatcher.extend_kernel, TritonKDAKernel)
                 or getattr(

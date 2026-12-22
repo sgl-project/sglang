@@ -287,7 +287,7 @@ class GeluAndMul(BaseFusedOp):
         return self._forward_impl(x)
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
-        if envs.SGLANG_NPU_FORWARD_NATIVE_GELUTANH.get():
+        if envs.kernel_enabled("npu_native_gelu_tanh"):
             return self.forward_native(x)
         y_npu, gelu_npu = npu_activation_ops.geglu(
             x,

@@ -1521,7 +1521,7 @@ def _dispatch_auto_backend(act_scale_ue8m0: bool = False) -> Callable:
         #   act_scale_ue8m0 is bound through deepgemm_w8a8_block_fp8_linear_with_fallback
         #     (this callable has no such parameter and quantizes the activation
         #     itself with fp32 scales), so returning the hybrid would drop it.
-        #   SGLANG_ENABLE_FP8_BLOCK_GEMV routes M=1 to hopper_fp8_block_gemv inside
+        #   fp8_block_gemv routes M=1 to hopper_fp8_block_gemv inside
         #     deepgemm_w8a8_block_fp8_linear_with_fallback; taking the hybrid here
         #     would silently skip that opt-in.
         #   batch-invariant / deterministic inference promises that a request's
@@ -1849,7 +1849,7 @@ def _ue8m0_deepgemm_skips_block32(
 
 
 def _fp8_block_gemv_enabled() -> bool:
-    return envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get() and get_platform().is_sm90
+    return envs.kernel_enabled("fp8_block_gemv") and get_platform().is_sm90
 
 
 def _use_fp8_block_gemv(

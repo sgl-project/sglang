@@ -117,7 +117,7 @@ class TestUnifiedGLM53HiCacheSlowLoadBCG(CustomTestCase):
                     "python",
                     SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES=str(DELAY_CYCLES),
                     SGLANG_ENABLE_CUDA_GRAPH_DEDUP="0",
-                    SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND="0",
+                    SGLANG_KERNEL_OVERRIDES="kda_prefill_graph_extend=1",
                     SGLANG_KDA_PREFILL_GRAPH_MAX_SEQS="1",
                 ),
             )

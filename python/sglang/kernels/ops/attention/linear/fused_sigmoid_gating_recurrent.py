@@ -764,7 +764,7 @@ def fused_sigmoid_gating_delta_rule_update(
         target_verify=(target_verify or u_states_buffer is not None),
         cache_steps=cache_steps,
     )
-    if is_kda and _is_sm90 and envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get():
+    if is_kda and _is_sm90 and envs.kernel_enabled("fp8_block_gemv"):
         BV = _select_bv(V, N * HV, v.device)
     BK = triton.next_power_of_2(K)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)

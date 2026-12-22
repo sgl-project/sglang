@@ -19,7 +19,7 @@ def _load_metal_rope_pool_fused():
     except ImportError as exc:
         raise ImportError(
             "sgl_kernel.metal is not importable. Install sgl-kernel in the "
-            "active environment before enabling SGLANG_MLX_USE_CUSTOM_ROPE."
+            "active environment before enabling mlx_custom_rope."
         ) from exc
 
     import_error = getattr(metal, "_IMPORT_ERROR", None)
@@ -182,7 +182,7 @@ MLX_AOT_KERNEL_REGISTRY = MlxAOTKernelRegistry(
         MlxAOTKernelSpec(
             name="metal_rope_pool_fused",
             kernel_attr="rope",
-            is_enabled=lambda: envs.SGLANG_MLX_USE_CUSTOM_ROPE.get(),
+            is_enabled=lambda: envs.kernel_enabled("mlx_custom_rope"),
             build=_build_rope_kernel,
         ),
     )

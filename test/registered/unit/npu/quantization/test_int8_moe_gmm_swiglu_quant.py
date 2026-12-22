@@ -28,9 +28,12 @@ class TestInt8MoEFusion(unittest.TestCase):
         loader = utils.get_grouped_matmul_swiglu_quant
         loader.cache_clear()
         self.addCleanup(loader.cache_clear)
-        flag = envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT
-        self.assertFalse(flag.default)
-        with flag.override(False), patch.object(utils, "is_npu_arch22") as is_arch22:
+        with (
+            envs.SGLANG_KERNEL_OVERRIDES.override(""),
+            envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.override(""),
+            patch.object(utils, "is_npu_arch22") as is_arch22,
+        ):
+            self.assertFalse(envs.kernel_enabled("npu_fused_gmm_swiglu_quant"))
             self.assertIsNone(loader(require_w4a8=False))
             self.assertIsNone(loader(require_w4a8=True))
             is_arch22.assert_not_called()
@@ -56,7 +59,7 @@ class TestInt8MoEFusion(unittest.TestCase):
                 },
             ),
             patch.object(utils, "is_npu_arch22") as is_arch22,
-            envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.override(True),
+            envs.override_kernel("npu_fused_gmm_swiglu_quant", True),
         ):
             for arch22, native, ops, op, expected_w8, expected_w4 in (
                 (False, True, [op_name], w4a8_op, None, None),
@@ -105,7 +108,7 @@ class TestInt8MoEFusion(unittest.TestCase):
             use_tp_all_gather_activation=False,
             swiglu_limit=10.0,
         )
-        self.enterContext(envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.override(True))
+        self.enterContext(envs.override_kernel("npu_fused_gmm_swiglu_quant", True))
         self.enterContext(
             patch.object(ascend, "get_moe_a2a_backend", return_value=MoeA2ABackend.NONE)
         )
@@ -343,7 +346,7 @@ class TestInt8MoEFusion(unittest.TestCase):
         apply_activation.assert_called_once_with(self.w13.apply.return_value)
 
     def test_default_off_skips_fused_operator_lookup(self):
-        with envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.override(False):
+        with envs.override_kernel("npu_fused_gmm_swiglu_quant", False):
             runner = self._make_runner()
         runner_input = ascend.AscendRunnerInput(
             self.x, self.scale, torch.tensor([2, 0, 1]), 1

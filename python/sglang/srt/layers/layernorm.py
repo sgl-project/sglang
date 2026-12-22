@@ -1442,7 +1442,7 @@ class GemmaRMSNorm(BaseFusedOp):
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-        if envs.SGLANG_NPU_FORWARD_NATIVE_GEMMA_RMS_NORM.get():
+        if envs.kernel_enabled("npu_native_gemma_rms_norm"):
             return self.forward_native(x, residual)
         if residual is not None:
             if post_residual_addition is not None:
@@ -1631,7 +1631,7 @@ class Gemma3RMSNorm(BaseFusedOp):
         return self.forward_native(x, residual)
 
     def forward_npu(self, x, residual: Optional[torch.Tensor] = None):
-        if envs.SGLANG_NPU_FORWARD_NATIVE_GEMMA_RMS_NORM.get():
+        if envs.kernel_enabled("npu_native_gemma_rms_norm"):
             return self.forward_native(x, residual)
         if residual is not None:
             return self.forward_native(x, residual)

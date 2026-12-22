@@ -104,13 +104,22 @@ common tuning options. A default of `true` allows the path when eligible.
 | `aiter_paged_prefill_asm` | Let gfx950 fp8 hd256 chunked prefill read the KV pool in place through AITER's paged-varlen ASM kernel, instead of gathering the prefix into a contiguous buffer first. The ASM kernel is compiled for a 4D LINEAR `[N, 64, H, D]` KV cache, so it serves `--page-size 64` on the NHD pool and nothing else; at any other page size this variable has no effect whichever way it is set. Where it does apply, the gain grows with context and is flat to marginally negative at moderate ISL, so set it to `false` for workloads that are not long-context. | `true` |
 | `beam_decode_gemv` | Run single-token Beam MoE decode through a fused GEMV on SM103 (GB300) for BF16 experts with MoE TP4 and EP1, where Beam fuses the expert sum into its all-reduce (Triton MoE runner). Requires `SGLANG_OPT_FUSE_SWIGLU_INTERLEAVED=1`. Unsupported setups and forwards keep their normal MoE path. Only a failed static check (device, BF16 experts, MoE TP/EP or expert shape) logs that the switch is unused. | `false` |
 | `beam_fast_vocab_selection` | Beam search on a model without a trie: a faster selection of each step's candidates from the whole vocabulary. It normalizes each row's logits with the row logsumexp kernel and takes the per-row top-k in the logits' dtype, instead of `torch.logsumexp` and a top-k on an fp32 copy of the logits. Decode batches that hold only beam requests and run shared-context attention then return their logits in the LM head's dtype, without the fp32 copy (not with tensor parallelism or logit softcapping). Same candidates. A score can differ in its last fp32 bits, so beams with nearly equal scores may swap; which of several tokens with equal logits comes first is left to `torch.topk`. Set to `false` for the previous selection and the fp32 copy. | `true` |
-| `fused_kda_output_quant` | Fuse the KDA output gated RMSNorm with per-token-group FP8 quantization for small-M target-verify batches feeding a blockwise-FP8 output projection. Takes effect only on SM90 with `SGLANG_ENABLE_FP8_BLOCK_GEMV=1`; otherwise it stays off. | `false` |
+| `fp8_block_gemv` | On SM90, route small-M (decode) blockwise-FP8 linears and router-gate logits to the Hopper GEMV kernels, and tune the KDA recurrent decode tiling. | `false` |
+| `fused_kda_output_quant` | Fuse the KDA output gated RMSNorm with per-token-group FP8 quantization for small-M target-verify batches feeding a blockwise-FP8 output projection. Requires SM90 and `fp8_block_gemv=1`. | `false` |
 | `fused_mla_enable_rope_fusion` | Apply RoPE inside the ROCm fused MLA decode kernel (`SGLANG_ROCM_FUSED_DECODE_MLA`) instead of before it | `true` |
 | `fused_rope_kv_tiled` | On gfx1250, use the tiled fused RoPE and KV-cache write once T is at least 256. Set to `false` to keep the per-token kernel. The tile shape is fixed. | `true` |
 | `fused_wo_b_ar` | ROCm gfx950, TP only: fuse DeepSeek-V4.1-Flash `wo_b`'s GEMM with its all-reduce through mori cco (needs `MORI_ENABLE_SDMA=1`). It reserves memory outside torch's allocator, about 560-700 MiB of symmetric window per rank plus a re-laid-out copy of every `wo_b` weight (about 840 MiB at TP2), so lower `--mem-fraction-static` when enabling it. Online weight updates (`update_weights_from_tensor` / `_from_distributed`) are refused while it is on, because the copies would go stale. Off under Megatron SP, data-parallel attention and LoRA, where `wo_b` does not perform this all-reduce. | `false` |
 | `gdn_replayssm_verify_cuda` | Run the GDN ReplaySSM target verify of batches over 8 requests (using the padded graph batch size during CUDA graph replay) in a tcgen05 CUDA kernel instead of the Triton kernel. Applies on SM100 and SM103 with `--enable-linear-replayssm-spec`, bf16 activations and SSM state, head dim 128, a 16-entry ring and at most 4 draft tokens. Other GPUs and layouts keep the Triton kernel. The CUDA kernel also reads the low bf16 parts of the ring, which the Triton kernel skips. Outputs match the Triton kernel to a tolerance, not bit for bit. | `false` |
+| `kda_prefill_graph_extend` | Capture eligible KDA extend kernels in breakable prefill CUDA graphs. Set to `0` to run each KDA layer eagerly. | `true` |
+| `mlx_custom_rope` | Use the custom RoPE kernel on MLX. | `false` |
+| `mlx_fuse_swiglu` | Fuse the SwiGLU activation on MLX. | `false` |
 | `native_move_kv_cache` | Use the native implementation to move KV cache entries. | `false` |
+| `npu_fused_gmm_swiglu_quant` | Fuse MoE GMM1, SwiGLU and INT8 quantization on Ascend A2/A3. | `false` |
+| `npu_fused_indexer_prep` | Fuse Q/K preprocessing for the Ascend DSA indexer. | `false` |
+| `npu_native_gelu_tanh` | Use the native gelu-tanh activation forward (for Skywork-Reward-Gemma-2-27B-v0.2). | `false` |
+| `npu_native_gemma_rms_norm` | Use the native Gemma RMSNorm forward (for Skywork-Reward-Gemma-2-27B-v0.2). | `false` |
 | `quack_swiglu_gemm` | On SM120 (RTX Blackwell), fuse SiLU-and-mul into the gate/up GEMM of unquantized BF16 dense MLPs that dispatch through `DualGemm`. Deterministic inference, on-policy RL, torch.compile, LoRA and sequence parallelism keep the unfused path. | `false` |
+| `rocm_k3_fuse_kda_inproj` | On ROCm, fold the Kimi-K3 KDA `[f_a\|b]` tail into the wide `[q,k,v,g]` projection so the whole input projection is one GEMM. Quantized weights keep the split projection. | `true` |
 | `triton_decode_attn_static_kv_splits` | Use static KV splits in the Triton decode-attention kernel. | `false` |
 
 The deprecated `SGLANG_MUSA_FA3_FORCE_UPDATE_METADATA` setting has no effect. MUSA FA3 manages its metadata updates automatically.
@@ -448,7 +457,6 @@ The deprecated `SGLANG_MUSA_FA3_FORCE_UPDATE_METADATA` setting has no effect. MU
 | `SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH` | The requests' `beam_width` for those graphs under shared-context attention; requests of another width run eagerly, and without it shared-context beam batches get no graph. Decode graph sizes (`--cuda-graph-bs-decode`) count rows, so only multiples of this width get a beam graph: list the width times each number of requests that decode together. An explicit list replaces the default sizes. Not read with a variable-width `SGLANG_BEAM_SHARED_CONTEXT_KERNEL`. | Not set |
 | `SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY` | Tokens such a graph holds per beam request when the model bundles no trie. It is a capacity, not a request limit: a longer request decodes eagerly from the next token on. Set it to the requests' `max_new_tokens`; a model with a trie uses its codebook count. Not read with a variable-width `SGLANG_BEAM_SHARED_CONTEXT_KERNEL`. | Not set |
 | `SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK` | Skip the sgl-kernel version compatibility check. | `false` |
-| `SGLANG_ENABLE_FP8_BLOCK_GEMV` | On SM90, route small-M (decode) blockwise-FP8 linears and router-gate logits to the Hopper GEMV kernels, and tune the KDA recurrent decode tiling. | `false` |
 | `SGLANG_BEAM_SHARED_CONTEXT_KERNEL` | The kernel of shared-context beam attention (`SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION=1`). `default` and `split_kv` (splits each prompt across CTAs) launch once per beam width in a batch; their beam decode graphs replay only batches of `SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH`. `variable_width` launches once for any mix of beam widths, so with `SGLANG_ENABLE_BEAM_DECODE_GRAPH` any batch of beam requests replays, padded to the next captured size (sizes count rows, one per beam). It captures a graph at every decode graph size, so graphs take more memory (14.8 GB vs 5.5 GB measured with a trie head), and beams near a tie can differ from `default`'s. `variable_width_stream_k` shares a batch's attention work evenly over the GPU, which helps when one or two long-prompt requests decode alone; a request's beams can differ from one batch to another. Any other value stops the server at startup. | `default` |
 
 ## Deterministic Inference
@@ -496,8 +504,7 @@ The deprecated `SGLANG_MUSA_FA3_FORCE_UPDATE_METADATA` setting has no effect. MU
 | `SGLANG_ROCM_FUSED_DECODE_MLA` | Use the fused decode MLA kernel on ROCm. | `false` |
 | `SGLANG_ROCM_DISABLE_LINEARQUANT` | Disable linear-layer quantization on ROCm. | `false` |
 | `SGLANG_HACK_FLASHMLA_BACKEND` | DeepSeek-V4 HIP decode attention kernel: `auto` takes aiter's gluon sparse kernel on gfx950 and the tilelang partial + combine elsewhere; `aiter_sparse`, `tilelang`, `triton`, `torch`, `comparison` or `unified_kv_triton` force one. | `auto` |
-| `SGLANG_ROCM_K3_FUSE_KDA_INPROJ` | Kimi-K3 on ROCm: fold the KDA `[f_a\|b]` tail into the wide `[q,k,v,g]` projection so the whole input projection is one GEMM. Applies to unquantized weights only; falls back to the split projection otherwise. | `true` |
-| `SGLANG_ROCM_K3_FUSE_KDA_INPROJ_MAX_TOKENS` | Token count above which `SGLANG_ROCM_K3_FUSE_KDA_INPROJ` stops applying and the split projection runs instead. The merged shape is only faster while the projection is bandwidth bound. | `256` |
+| `SGLANG_ROCM_K3_FUSE_KDA_INPROJ_MAX_TOKENS` | Token count above which `rocm_k3_fuse_kda_inproj` stops applying and the split projection runs instead. The merged shape is only faster while the projection is bandwidth bound. | `256` |
 | `SGLANG_ROCM_GDN_ONLINE_MXFP4` | On gfx95x with `SGLANG_USE_AITER=1`, quantize the BF16 GDN `in_proj_qkvz` and `out_proj` of a quantized Qwen3.5 / Qwen3.8 checkpoint (for example Quark MXFP4) to MXFP4 after load. A BF16 checkpoint keeps its BF16 projections. Projections with N or K not a multiple of 256 stay BF16. Batches of up to 64 rows run the AITER preshuffled MXFP4 GEMM if AITER has a tuned config for the shape. All other batches run the ASM `gemm_a4w4`. Set to `0` to keep the BF16 projections. | `true` |
 
 ## NPU (Ascend)
@@ -507,8 +514,6 @@ The deprecated `SGLANG_MUSA_FA3_FORCE_UPDATE_METADATA` setting has no effect. MU
 | `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT` | Disable ACL-format weight conversion on NPU. | `false` |
 | `SGLANG_NPU_USE_MULTI_STREAM` | Use multiple streams on NPU. | `false` |
 | `SGLANG_NPU_USE_MLAPO` | Use the MLAPO path on NPU. | `false` |
-| `SGLANG_NPU_FORWARD_NATIVE_GELUTANH` | Use the native gelu-tanh activation forward (for Skywork-Reward-Gemma-2-27B-v0.2). | `false` |
-| `SGLANG_NPU_FORWARD_NATIVE_GEMMA_RMS_NORM` | Use the native Gemma RMSNorm forward (for Skywork-Reward-Gemma-2-27B-v0.2). | `false` |
 | `SGLANG_NPU_ENABLE_STATIC_KERNEL` | Compile static-shape kernels for the captured decode buckets. Requires `--enable-torch-compile` and decode graph capture, and `LOCAL_WORLD_SIZE` on more than one rank. Off by default because it adds a large startup cost. | `false` |
 | `SGLANG_USE_AG_AFTER_QLORA` | Delay all-gather until after QLoRA for better DeepSeek V3.2 performance. | `false` |
 | `SGLANG_EXPERIMENTAL_LORA_OPTI` | Master switch for the experimental TRT-LLM LoRA fast path. When off, all fine-grained opt switches read false. | `false` |
@@ -524,8 +529,6 @@ MPS and does not read them.
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
 | `SGLANG_USE_MLX` | Use the MLX backend on Apple Silicon. | `false` |
-| `SGLANG_MLX_USE_CUSTOM_ROPE` | Use the custom RoPE kernel on MLX. | `false` |
-| `SGLANG_MLX_FUSE_SWIGLU` | Fuse the SwiGLU activation on MLX. | `false` |
 | `SGLANG_MLX_CLEAR_CACHE_STEPS` | Number of decode steps between `mx.clear_cache()` calls. `0` disables cache clearing. | `256` |
 
 ## Multimodal (VLM)

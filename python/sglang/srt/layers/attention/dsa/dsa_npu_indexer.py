@@ -510,7 +510,7 @@ def _try_fused_prep_qwk(
 ) -> Optional[_FusedPrepOutput]:
     """Fast-path fused Q/W/K prep; returns None to fall back to native paths."""
     if not (
-        _HAS_TRITON_FUSED_INDEXER_PREP and envs.SGLANG_NPU_FUSED_INDEXER_PREP.get()
+        _HAS_TRITON_FUSED_INDEXER_PREP and envs.kernel_enabled("npu_fused_indexer_prep")
     ):
         return None
     static_ok, _, _, _ = _get_fused_prep_static_meta(indexer)

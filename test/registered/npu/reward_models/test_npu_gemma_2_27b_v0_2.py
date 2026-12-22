@@ -1,10 +1,10 @@
 import logging
 import multiprocessing as mp
-import os
 import unittest
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.runners import HFRunner, SRTRunner
 from sglang.test.test_utils import CustomTestCase
@@ -82,6 +82,8 @@ class TestRewardModels(CustomTestCase):
 
 
 if __name__ == "__main__":
-    os.environ["SGLANG_NPU_FORWARD_NATIVE_GELUTANH"] = "1"
-    os.environ["SGLANG_NPU_FORWARD_NATIVE_GEMMA_RMS_NORM"] = "1"
-    unittest.main()
+    with (
+        envs.override_kernel("npu_native_gelu_tanh", True),
+        envs.override_kernel("npu_native_gemma_rms_norm", True),
+    ):
+        unittest.main()

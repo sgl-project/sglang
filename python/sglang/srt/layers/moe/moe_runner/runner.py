@@ -102,7 +102,7 @@ class MoeRunner:
                 a2a_backend.is_ascend_ops()
                 and get_moe_ascend_ops_config().uses_fused_op
             )
-        ) and envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.get():
+        ) and envs.kernel_enabled("npu_fused_gmm_swiglu_quant"):
             from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
                 NPUW4A8Int8MoEMethod,
                 NPUW8A8Int8MoEMethod,
@@ -118,7 +118,7 @@ class MoeRunner:
                     else "ascend_ops fused_op (MegaMoE)"
                 )
                 raise RuntimeError(
-                    "SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT=1 is incompatible "
+                    "npu_fused_gmm_swiglu_quant=1 is incompatible "
                     f"with {backend}, which executes its own expert GEMMs"
                 )
 

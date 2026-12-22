@@ -117,7 +117,7 @@ def router_gate_matvec(
     )
     if (
         _is_sm90
-        and envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get()
+        and envs.kernel_enabled("fp8_block_gemv")
         and use_router_gate_matvec_cuda(hidden_states, weight)
     ):
         return router_gate_matvec_cuda(hidden_states, weight)

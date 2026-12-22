@@ -1067,7 +1067,7 @@ def _takes_fp8_group_pair(linear) -> bool:
         and method.w8a8_block_fp8_linear is deepgemm_w8a8_block_fp8_linear_with_fallback
         and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
         # The opt-in M <= 16 GEMV reads row-major scales.
-        and not envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get()
+        and not envs.kernel_enabled("fp8_block_gemv")
     )
 
 

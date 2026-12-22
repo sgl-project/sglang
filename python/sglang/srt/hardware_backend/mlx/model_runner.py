@@ -578,12 +578,10 @@ class MlxModelRunner:
                 type(self.model).__name__,
             )
 
-        # Optional: Path B fusion — keep up_proj/gate_proj weights separate
-        # (no matmul-kernel tile regression) but fuse the swiglu activation
-        # into the gate matmul via a custom Metal kernel. Activated by
-        # SGLANG_MLX_FUSE_SWIGLU=1. Mutually exclusive with FUSE_SWITCHGLU.
+        # Fuse SwiGLU into the gate matmul on Metal. Keep the gate and up
+        # weights separate. This path is mutually exclusive with FUSE_SWITCHGLU.
         # See: python/sglang/srt/hardware_backend/mlx/moe/fused_swiglu.py
-        if envs.SGLANG_MLX_FUSE_SWIGLU.get():
+        if envs.kernel_enabled("mlx_fuse_swiglu"):
             from sglang.srt.hardware_backend.mlx.moe.fused_swiglu import (
                 patch_switch_glu_with_fused_swiglu,
             )
@@ -731,7 +729,7 @@ class MlxModelRunner:
             # Allocating it anyway would burn the whole auto-sized KV budget
             # (_compute_pool_size fills mem_fraction_static) on a write-only
             # buffer.  This also disables the fused AOT RoPE + pool-scatter
-            # kernel, which is opt-in (SGLANG_MLX_USE_CUSTOM_ROPE, default off).
+            # kernel, which is opt-in (mlx_custom_rope, default off).
             logger.info(
                 "Model has %d sliding-window attention layers; skipping the "
                 "shared attention KV pool (an SWA prefix hit recomputes the "

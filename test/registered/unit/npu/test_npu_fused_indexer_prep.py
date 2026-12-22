@@ -355,9 +355,7 @@ class TestNpuFusedIndexerPrep(CustomTestCase):
             mock.patch.object(torch, "npu", fake_npu, create=True),
             mock.patch.object(torch.Tensor, "record_stream", lambda self, s: None),
             mock.patch.object(npu_indexer, "_HAS_TRITON_FUSED_INDEXER_PREP", True),
-            mock.patch.object(
-                envs.SGLANG_NPU_FUSED_INDEXER_PREP, "get", return_value=fused
-            ),
+            envs.override_kernel("npu_fused_indexer_prep", fused),
             mock.patch.object(
                 envs.SGLANG_NPU_USE_MULTI_STREAM, "get", return_value=True
             ),
@@ -608,9 +606,7 @@ class TestNpuFusedIndexerPrep(CustomTestCase):
         pos = torch.zeros((1,), dtype=torch.int64)
         with (
             mock.patch.object(npu_indexer, "_HAS_TRITON_FUSED_INDEXER_PREP", False),
-            mock.patch.object(
-                envs.SGLANG_NPU_FUSED_INDEXER_PREP, "get", return_value=True
-            ),
+            envs.override_kernel("npu_fused_indexer_prep", True),
             mock.patch.object(npu_indexer, "get_token_to_kv_pool", return_value=pool),
         ):
             self.assertIsNone(

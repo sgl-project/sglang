@@ -359,6 +359,7 @@ _DEFAULT_KERNELS = {
         "qsa_fp4_kv_native_decode",
         "qsa_hip_splitk_decode",
         "rocm_dspark_split_accept",
+        "rocm_k3_fuse_kda_inproj",
         "rocm_muse_a4w4_moe",
         "rocm_muse_compact_a4_verify",
         "rocm_muse_dense_fp8",
@@ -463,6 +464,7 @@ _DEFAULT_KERNELS = {
         "gfx115_kernels",
         # Diagnostic opt-out only. The library fallback can fail to lower torch._scaled_mm.
         "gfx1250_fp8_gemm",
+        "kda_prefill_graph_extend",
         "lean_attention",
         "m3_fp8_attn_gemm",
         "silu_fp4_quant_fusion",
@@ -497,7 +499,9 @@ _OPT_IN_KERNELS = {
         "minimax_m3_fused_swiglu_mxfp8",
         "minimax_npu_native_attn",
         "minimax_npu_native_indexer",
+        "mlx_fuse_swiglu",
         "native_move_kv_cache",
+        "npu_fused_indexer_prep",
         "rocm_muse_prefill_fp8_preshuffle",
         # The gfx950 FlyDSL mix can differ by a BF16 ULP.
         "rocm_opt_qwen4_fused_hc",
@@ -554,11 +558,16 @@ _OPT_IN_KERNELS = {
         "SGLANG_ENABLE_",
         "dsa_dcp_fused_topk",
         "dsa_q8kv8_qprep_overlap",
+        "fp8_block_gemv",
         "fused_kda_output_quant",
         "gdn_replayssm_verify_cuda",
         # Split-K changes rounding. Deterministic mode excludes this path.
         "lora_csgmv_split_k",
     ),
+    "mlx_custom_rope": "SGLANG_MLX_USE_CUSTOM_ROPE",
+    "npu_fused_gmm_swiglu_quant": "SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT",
+    "npu_native_gelu_tanh": "SGLANG_NPU_FORWARD_NATIVE_GELUTANH",
+    "npu_native_gemma_rms_norm": "SGLANG_NPU_FORWARD_NATIVE_GEMMA_RMS_NORM",
 }
 
 _KERNEL_SWITCHES = {
@@ -1603,10 +1612,7 @@ class Envs:
     # FlyDSL kernel behind the "aiter" fused KDA decode: "sglang" or "aiter" pins one;
     # "auto" prefers the vendored copy, and AITER's for a state dtype only it takes.
     SGLANG_USE_HIP_K3_FLYDSL_SOURCE = EnvStr("auto")
-    # Fold the KDA [f_a|b] tail into the wide [q,k,v,g] projection so the whole
-    # in-proj is one GEMM. Decode is bandwidth bound there, so the 144 extra
-    # output columns ride along nearly free.
-    SGLANG_ROCM_K3_FUSE_KDA_INPROJ = EnvBool(True)
+    # Above this many tokens Kimi K3 runs separate KDA input projections.
     SGLANG_ROCM_K3_FUSE_KDA_INPROJ_MAX_TOKENS = EnvInt(256)
     # On gfx95x with SGLANG_USE_AITER=1, quantize the BF16 GDN in_proj_qkvz and
     # out_proj of a quantized Qwen3.5/3.8 checkpoint (e.g. Quark MXFP4) to MXFP4
@@ -1654,8 +1660,6 @@ class Envs:
     # Apple Silicon and MLX
     # ===================================================================
     SGLANG_USE_MLX = EnvBool(False)
-    SGLANG_MLX_USE_CUSTOM_ROPE = EnvBool(False)
-    SGLANG_MLX_FUSE_SWIGLU = EnvBool(False)
     # Number of decode steps between periodic mx.clear_cache() calls.
     # Set to 0 to disable cache clearing entirely.
     SGLANG_MLX_CLEAR_CACHE_STEPS = EnvInt(256)
@@ -1678,12 +1682,10 @@ class Envs:
     # explicitly for performance after validating workload accuracy.
     SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
-    SGLANG_NPU_FUSED_INDEXER_PREP = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)
     SGLANG_NPU_USE_MLAPO = EnvBool(False)
-    SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT = EnvBool(False)
     SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD = EnvBool(False)
     # Resident KV tokens per request (0 defaults to max query width * model TopK).
     SGLANG_NPU_SPARSE_KV_CACHE_SIZE = EnvInt(0)
@@ -1691,10 +1693,6 @@ class Envs:
     # Use FIAS V2 for DSpark MLA target verify and MHA draft paths. Graph
     # replay requires torch_npu's V2 handler to update actual_seq_kvlen.
     SGLANG_NPU_USE_FIAS_V2_BSND = EnvBool(False)
-    # Forward native implementation for activation gelu tanh for model Skywork-Reward-Gemma-2-27B-v0.2
-    SGLANG_NPU_FORWARD_NATIVE_GELUTANH = EnvBool(False)
-    # Forward native implementation for gemma rms norm for model Skywork-Reward-Gemma-2-27B-v0.2
-    SGLANG_NPU_FORWARD_NATIVE_GEMMA_RMS_NORM = EnvBool(False)
     # Delay all-gather after qlora for better performance for Deepseek v3.2
     SGLANG_USE_AG_AFTER_QLORA = EnvBool(False)
     # DCP extend on NPU: rows per prefix-gather collective, capping the scratch.
@@ -1919,7 +1917,6 @@ class Envs:
     SGLANG_USE_DEEPGEMM_BMM = EnvBool(False)
     SGLANG_DEEPGEMM_SANITY_CHECK = EnvBool(False)
     SGLANG_DEEPGEMM_PDL = EnvBool(True)
-    SGLANG_ENABLE_FP8_BLOCK_GEMV = EnvBool(False)
     SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP = EnvBool(False)
 
     # ===================================================================
@@ -2369,10 +2366,6 @@ class Envs:
     # Eager forward wraps the ForwardBatch's own tensors instead of copying them
     # into the CUDA graph buffer registry (no per-iter device-to-device copy).
     SGLANG_EAGER_INPUT_NO_COPY = EnvBool(False)
-    # Breakable prefill CUDA graphs capture the Triton KDA extend instead of
-    # breaking the graph at every KDA layer (layers/attention/linear/
-    # kda_prefill_graph.py); this kill-switch restores the eager break.
-    SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND = EnvBool(False)
     # Sequences a captured KDA extend bucket accepts; a larger prefill batch on
     # any dp rank runs the step eagerly. Bounds the padded grids and scratch.
     SGLANG_KDA_PREFILL_GRAPH_MAX_SEQS = EnvInt(128)

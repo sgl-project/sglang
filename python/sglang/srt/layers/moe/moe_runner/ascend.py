@@ -176,7 +176,7 @@ class AscendRunnerCore(MoeRunnerCore):
         self._fused_int8_swiglu_op = None
         swiglu_limit = config.swiglu_limit
         int8_methods = (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)
-        if envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.get() and isinstance(
+        if envs.kernel_enabled("npu_fused_gmm_swiglu_quant") and isinstance(
             w13_kernel, int8_methods
         ):
             if not (
@@ -188,7 +188,7 @@ class AscendRunnerCore(MoeRunnerCore):
                 and not config.use_tp_all_gather_activation
             ):
                 raise RuntimeError(
-                    "SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT=1 requires an INT8 "
+                    "npu_fused_gmm_swiglu_quant=1 requires an INT8 "
                     "GMM2 and gated SiLU without custom GEMM1 parameters or TP "
                     f"activation all-gather. Got w2={type(kernel).__name__}, "
                     f"{config.activation=}, {config.is_gated=}, {config.gemm1_alpha=}, "
@@ -210,7 +210,7 @@ class AscendRunnerCore(MoeRunnerCore):
             if self._fused_int8_swiglu_op is None:
                 quantization = "W4A8" if w4a8 else "W8A8"
                 raise RuntimeError(
-                    "SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT=1 requires "
+                    "npu_fused_gmm_swiglu_quant=1 requires "
                     f"grouped_matmul_swiglu_quant for {quantization}. Verify the worker "
                     "is on Ascend A2/A3 and its sgl_kernel_npu wheel provides the "
                     f"{quantization} operator."
