@@ -6,14 +6,11 @@ A query's output depends only on its own prefix: not on the batch, the chunking 
 prefill or the device. TritonAttnBackend provides the metadata.
 """
 
-from typing import Dict, Optional, Tuple
+from typing import Dict, Tuple
 
 import torch
 
-from sglang.kernels.ops.attention.int_exact_attention import (
-    decode_workspace_sizes,
-    int_exact_paged_attention,
-)
+from sglang.kernels.ops.attention.int_exact_attention import int_exact_paged_attention
 from sglang.kernels.ops.kvcache.int_exact_store import int_exact_store_kv
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 
@@ -26,34 +23,8 @@ class IntExactAttnBackend(TritonAttnBackend):
         super().__init__(*args, **kwargs)
         # [last layer id, (q_start, q_lens, int32 seq_lens)] of the current decode forward
         self._decode_meta_memo = None
-        # The decode sums and counts (int32, zero between calls), allocated once and never
-        # replaced: captured CUDA graphs keep their addresses.
-        self._decode_ws: Optional[Tuple[torch.Tensor, ...]] = None
         # layer id -> (k8, k_scale, v8, v_scale) over this backend's KV pool
         self._int8_caches: Dict[int, Tuple[torch.Tensor, ...]] = {}
-
-    def _decode_workspace(
-        self, batch: int, num_heads: int, head_dim: int, num_kv_heads: int
-    ) -> Optional[Tuple[torch.Tensor, ...]]:
-        """The zeroed decode workspace, sized once for the request pool's largest batch on
-        first use outside capture; None (the kernel zero-fills its own sums) otherwise."""
-        if self._decode_ws is None:
-            if torch.cuda.is_current_stream_capturing():
-                return None
-            reqs = self.req_to_token.shape[0]
-            sizes = decode_workspace_sizes(
-                reqs * num_heads, head_dim, reqs * num_kv_heads
-            )
-            self._decode_ws = tuple(
-                torch.zeros(n, dtype=torch.int32, device=self.req_to_token.device)
-                for n in sizes
-            )
-        needed = decode_workspace_sizes(
-            batch * num_heads, head_dim, batch * num_kv_heads
-        )
-        if any(w.numel() < n for w, n in zip(self._decode_ws, needed)):
-            return None
-        return self._decode_ws
 
     def _decode_meta(self, forward_batch, layer_id: int):
         """Decode's query starts, query lengths and int32 key counts, made once per forward
@@ -133,7 +104,6 @@ class IntExactAttnBackend(TritonAttnBackend):
         max_qlen,
         seq_lens,
         sinks,
-        decode_workspace=None,
     ):
         H, KV, D = layer.tp_q_head_num, layer.tp_k_head_num, layer.v_head_dim
         q = q.reshape(-1, H * D)
@@ -160,7 +130,6 @@ class IntExactAttnBackend(TritonAttnBackend):
             scale=layer.scaling,
             sinks=sinks,
             window=window,
-            decode_workspace=decode_workspace,
         )
 
     def forward_extend(
@@ -200,10 +169,4 @@ class IntExactAttnBackend(TritonAttnBackend):
             max_qlen=1,
             seq_lens=seq_lens,
             sinks=sinks,
-            decode_workspace=self._decode_workspace(
-                forward_batch.seq_lens.shape[0],
-                layer.tp_q_head_num,
-                layer.v_head_dim,
-                layer.tp_k_head_num,
-            ),
         )

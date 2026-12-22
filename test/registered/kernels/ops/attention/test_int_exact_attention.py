@@ -6,10 +6,7 @@ import unittest
 
 import torch
 
-from sglang.kernels.ops.attention.int_exact_attention import (
-    decode_workspace_sizes,
-    int_exact_paged_attention,
-)
+from sglang.kernels.ops.attention.int_exact_attention import int_exact_paged_attention
 from sglang.kernels.ops.attention.int_exact_rope import (
     int_exact_qk_norm_rope,
     int_exact_rope,
@@ -127,7 +124,6 @@ def _attend(
     D,
     scale,
     window,
-    workspace=None,
 ):
     """q_rows [sum(q_lens), H * D]; reqs, seq_lens, q_lens per request."""
     q_lens_t = torch.tensor(q_lens, dtype=torch.int32, device="cuda")
@@ -151,7 +147,6 @@ def _attend(
         head_dim=D,
         scale=scale,
         window=window,
-        decode_workspace=workspace,
     )
 
 
@@ -206,21 +201,12 @@ class TestIntExactAttention(CustomTestCase):
                         f"H={H} KV={KV} D={D} window={window} T={T} request={r}",
                     )
 
-    def test_output_does_not_depend_on_batch_or_workspace(self):
+    def test_output_does_not_depend_on_batch(self):
         H, KV, D = 16, 4, 128
         lens = [900, 17, 300, 2048]
         cache, r2t, _, _ = self._setup(H, KV, D, lens)
         q = torch.randn(len(lens), H * D, device="cuda").bfloat16()
-        sizes = decode_workspace_sizes(len(lens) * H, D, len(lens) * KV)
-        ws = tuple(torch.zeros(n, dtype=torch.int32, device="cuda") for n in sizes)
         batched = _attend(cache, q, r2t, [0, 1, 2, 3], lens, [1] * 4, H, KV, D, 0.1, 0)
-        with_ws = _attend(
-            cache, q, r2t, [0, 1, 2, 3], lens, [1] * 4, H, KV, D, 0.1, 0, ws
-        )
-        self.assertTrue(
-            torch.equal(batched.view(torch.int16), with_ws.view(torch.int16))
-        )
-        self.assertTrue(all(int(w.abs().sum()) == 0 for w in ws))  # left zero
         for r in range(len(lens)):
             alone = _attend(
                 cache, q[r : r + 1], r2t, [r], [lens[r]], [1], H, KV, D, 0.1, 0

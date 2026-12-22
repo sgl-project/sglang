@@ -10,36 +10,22 @@ depends only on its own prefix: not on the batch, the chunking of its prefill, t
 the device.
 
 Coverage: causal decoder attention over a paged cache (GQA / MHA, head_dim a power of two),
-sliding windows and attention sinks; CUDA and ROCm. The fused decode epilogue with more
-than one split orders its atomics with an AMD instruction and runs on ROCm only; elsewhere
-decode takes the two-kernel epilogue, which gives the same bits.
+sliding windows and attention sinks; CUDA and ROCm.
 """
 
-from typing import Optional, Tuple
+from typing import Optional
 
 import torch
 import triton
 import triton.language as tl
 
 from sglang.kernels.numerics import div_rn, exp_portable
-from sglang.kernels.ops.gemm.int_exact_gemm import _after
 
 # Measured on MI350X: prefill is fastest with 128-row tiles (128 / G tokens x G heads),
 # 32-key blocks, 4 warps and up to ~8 programs per CU; decode with 128-key blocks, 2 warps
 # and ~4 programs per CU.
 _TARGET_PROGRAMS = 2048
 _DECODE_TARGET_PROGRAMS, _DECODE_BLOCK_KEYS, _DECODE_WARPS = 1024, 128, 2
-# The fused decode epilogue pays off with one split, and with up to 8 splits of tiles up
-# to 2,048 sums; beyond that the last split's serial atomics cost more than they save.
-_FUSE_MAX_SPLITS, _FUSE_MAX_TILE = 8, 2048
-
-
-def decode_workspace_sizes(
-    rows: int, head_dim: int, cells: int
-) -> Tuple[int, int, int]:
-    """int32 elements of the decode workspace (NUM, DEN, CNT) for rows = tokens * heads and
-    cells = requests * KV heads."""
-    return rows * head_dim, rows, cells
 
 
 @triton.jit
@@ -92,7 +78,6 @@ def _int_exact_attn_kernel(
     NSC: tl.constexpr,
     HAS_SINK: tl.constexpr,
     O=None,
-    CNT=None,
     FUSE: tl.constexpr = False,
 ):
     """One split of the keys of one (query block, request, KV head).
@@ -103,9 +88,7 @@ def _int_exact_attn_kernel(
     follows the batch shape); NSC = NS unrolls the loop over splits for decode, 0 for
     prefill. WIN > 0: a key is visible only if qpos - kpos < WIN. HAS_SINK: the head's sink
     logit joins the row maximum, and round(127 * exp(max(sink - m, -30))) joins the
-    denominator once (split 0). FUSE (decode): pass 1 also writes O, directly with one
-    split, else through the zeroed workspace NUM / DEN / CNT, which the split finishing
-    last takes back out (leaving it zero)."""
+    denominator once (split 0). FUSE (decode with one split): pass 1 also writes O."""
     qb, bkv, sp = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     b, kvh = bkv // KV, bkv % KV
     qlen = tl.load(Q_LENS + b)
@@ -222,39 +205,13 @@ def _int_exact_attn_kernel(
             den += tl.where(sp == 0, ps, 0)
         if FUSE:
             smax_o = tl.where(valid, smax, 1.0)
-            if NSC == 1:
-                omask = tmask
-            else:
-                nptr = NUM + srow[:, None] * D + rd[None, :]
-                old = tl.atomic_add(nptr, num, mask=tmask[:, None], sem="relaxed")
-                oldd = tl.atomic_add(DEN + srow, den, mask=tmask, sem="relaxed")
-                # depends on every returned value
-                dep = tl.zeros([1], tl.int32) + tl.sum(tl.sum(old, 1) + oldd, 0)
-                cptr = CNT + bkv + tl.arange(0, 1)
-                cnt = tl.atomic_add(cptr, _after(dep), sem="relaxed")
-                last = tl.max(cnt, 0) == NSC - 1
-                omask = tmask & last
-                num = tl.atomic_add(
-                    nptr, tl.zeros_like(num), mask=omask[:, None], sem="relaxed"
-                )
-                den = tl.atomic_add(
-                    DEN + srow, tl.zeros_like(den), mask=omask, sem="relaxed"
-                )
-                tl.atomic_add(nptr, -num, mask=omask[:, None], sem="relaxed")
-                tl.atomic_add(DEN + srow, -den, mask=omask, sem="relaxed")
-                tl.atomic_add(
-                    cptr,
-                    tl.full([1], -NSC, tl.int32),
-                    mask=cnt == NSC - 1,
-                    sem="relaxed",
-                )
             o = div_rn(
                 num.to(tl.float32) * smax_o[:, None], den.to(tl.float32)[:, None]
             )
             tl.store(
                 O + srow[:, None] * D + rd[None, :],
                 o.to(O.dtype.element_ty),
-                mask=omask[:, None],
+                mask=tmask[:, None],
             )
         else:
             tl.atomic_add(
@@ -267,9 +224,7 @@ def _int_exact_attn_kernel(
 
 
 @triton.jit
-def _int_exact_attn_out(
-    NUM, DEN, SM_, O, TH, NS, D: tl.constexpr, NSC: tl.constexpr, CLEAR: tl.constexpr
-):
+def _int_exact_attn_out(NUM, DEN, SM_, O, TH, NS, D: tl.constexpr, NSC: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)  # token * H + head
     rd = tl.arange(0, D)
     num = tl.load(NUM + row * D + rd)
@@ -282,9 +237,6 @@ def _int_exact_attn_out(
             smax = tl.maximum(smax, tl.load(SM_ + j * TH + row))
     o = div_rn(num.to(tl.float32) * smax, tl.load(DEN + row).to(tl.float32))
     tl.store(O + row * D + rd, o.to(O.dtype.element_ty))
-    if CLEAR:  # a persistent workspace: left zero for the next call
-        tl.store(NUM + row * D + rd, tl.zeros([D], tl.int32))
-        tl.store(DEN + row, 0)
 
 
 def int_exact_paged_attention(
@@ -307,17 +259,14 @@ def int_exact_paged_attention(
     scale: float,
     sinks: Optional[torch.Tensor] = None,
     window: int = 0,
-    decode_workspace: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """Exact attention of the query rows q [tokens, H * D] into o [tokens, H * D].
 
     k8 / v8 [slots, KV, D] int8 with k_scale / v_scale [slots, KV] fp32; the per-request
     tensors (seq_lens, q_start, q_lens) are int32; seq_lens counts keys including the
     queries. sinks [H] or None; window > 0: keys with qpos - kpos < window are visible.
-    decode_workspace (decode only): zeroed int32 (NUM, DEN, CNT) of at least
-    decode_workspace_sizes(...) elements, left zero; without it decode zero-fills its sums
-    each call. The split count follows only the batch shape (fixed under CUDA graphs) and
-    does not change the result."""
+    The split count follows only the batch shape (fixed under CUDA graphs) and does not
+    change the result."""
     H, KV, D = num_heads, num_kv_heads, head_dim
     G = H // KV
     GP = triton.next_power_of_2(G)
@@ -334,28 +283,13 @@ def int_exact_paged_attention(
         NS = min(NS, triton.cdiv(window, BS))
     mm = torch.empty(NS, T * H, dtype=torch.float32, device=q.device)
     sm = torch.empty(NS, T * H, dtype=torch.float32, device=q.device)
-    ws = decode_workspace if decode else None
-    fuse = decode and (
-        NS == 1
-        or (
-            torch.version.hip is not None
-            and ws is not None
-            and NS <= _FUSE_MAX_SPLITS
-            and BT * GP * D <= _FUSE_MAX_TILE
-        )
-    )
-    clear = False
-    if fuse and NS > 1:
-        num, den, cnt = ws
-    elif fuse:  # one split: the sums stay in the program
-        num = den = cnt = mm
-    elif ws is not None:  # cleared again by _int_exact_attn_out
-        num, den, cnt = ws[0], ws[1], mm
-        clear = True
+    # One split: the sums stay in the program; more: summed atomically into zeroed buffers.
+    fuse = decode and NS == 1
+    if fuse:
+        num = den = mm
     else:
         num = torch.zeros(T * H, D, dtype=torch.int32, device=q.device)
         den = torch.zeros(T * H, dtype=torch.int32, device=q.device)
-        cnt = mm
     for buf in (k8, v8):
         assert buf.stride(2) == 1 and (KV == 1 or buf.stride(1) == D), (
             "int_exact: each slot's heads must be contiguous"
@@ -391,7 +325,7 @@ def int_exact_paged_attention(
     _int_exact_attn_kernel[(nqb, B * KV, NS)](*args, *rest, BT=BT, BS=BS, PASS=0, **kw)
     if fuse:
         _int_exact_attn_kernel[(nqb, B * KV, NS)](
-            *args, *rest, BT=BT, BS=BS, PASS=1, O=o, CNT=cnt, FUSE=True, **kw
+            *args, *rest, BT=BT, BS=BS, PASS=1, O=o, FUSE=True, **kw
         )
         return o
     # Prefill pass 1 (exp, roundings, a second product) is fastest with 64-row tiles and
@@ -401,6 +335,6 @@ def int_exact_paged_attention(
         *args, *rest, BT=BT1, BS=BS1, PASS=1, **kw
     )
     _int_exact_attn_out[(T * H,)](
-        num, den, sm, o, T * H, NS, D=D, NSC=NSC, CLEAR=clear, enable_fp_fusion=False
+        num, den, sm, o, T * H, NS, D=D, NSC=NSC, enable_fp_fusion=False
     )
     return o
