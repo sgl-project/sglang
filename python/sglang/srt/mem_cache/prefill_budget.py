@@ -332,53 +332,22 @@ class PrefillBudget:
     def prepare_block_for_pricing(self, req) -> None:
         """Apply any pre-allocation retirement before pricing a staged block."""
 
-    def block_limit(
-        self,
-        req,
-        *,
-        compute_tokens: int,
-        width: Optional[int],
-        aligned: bool,
-        reuses_kv: bool,
-    ) -> int:
-        """Price a grid-aligned block, a canvas, or a variable-length context."""
-        if width is not None:
-            # An indivisible block can take the final page. There is no
-            # partial block to extend after it.
-            if compute_tokens < width:
-                return 0
-            if not reuses_kv and not self.can_fit_block(self.ceil_paged_tokens(width)):
-                return 0
-            return width
+    def can_fit_block(self, req, *, width: int, check_current: bool = False) -> bool:
+        """Whether a whole fresh write fits. Fixed pools check current rows
+        directly. Shared pools can check them alongside committed demand."""
+        return self._can_write_tokens(self.ceil_paged_tokens(width))
 
-        limit = min(compute_tokens, int(self.remaining_total))
-        if limit <= 0:
-            limit = compute_tokens
-        return min(limit, self.available_block_tokens() - self.page_size)
+    def max_extend_tokens(self, req, *, limit: int) -> int:
+        """Bound a splittable write. Fixed pools leave a page for continuation."""
+        remaining = int(self.remaining_total)
+        if remaining > 0:
+            limit = min(limit, remaining)
+        return max(0, min(limit, self._available_write_tokens() - self.page_size))
 
-    def can_scan_blocks(
-        self, req, *, compute_tokens: int, width: Optional[int], aligned: bool
-    ) -> bool:
-        # A retained grid-aligned block can run even without fresh capacity.
-        if aligned:
-            return compute_tokens > 0
-        return (
-            self.block_limit(
-                req,
-                compute_tokens=compute_tokens,
-                width=width,
-                aligned=False,
-                reuses_kv=False,
-            )
-            > 0
-        )
-
-    def can_fit_block(self, need: int) -> bool:
-        """Check an indivisible fresh block against fixed-pool capacity."""
+    def _can_write_tokens(self, need: int) -> bool:
         return self.remaining_current >= need
 
-    def available_block_tokens(self) -> int:
-        """Fixed-pool rows available to write a block in this pass."""
+    def _available_write_tokens(self) -> int:
         return int(self.remaining_current)
 
     def request_held_state_slots(self, req) -> int:
@@ -584,11 +553,11 @@ class SWAPrefillBudget(PrefillBudget):
         self.projects_decodes = not all_swa
         self.req_ring = is_swa_req_ring(self.allocator)
 
-    def can_fit_block(self, need: int) -> bool:
-        return super().can_fit_block(need) and self.remaining_window_tokens >= need
+    def _can_write_tokens(self, need: int) -> bool:
+        return super()._can_write_tokens(need) and self.remaining_window_tokens >= need
 
-    def available_block_tokens(self) -> int:
-        return min(super().available_block_tokens(), int(self.remaining_window_tokens))
+    def _available_write_tokens(self) -> int:
+        return min(super()._available_write_tokens(), int(self.remaining_window_tokens))
 
     def _adjust_decode_reserve(self, tokens: int) -> None:
         super()._adjust_decode_reserve(tokens)
@@ -1196,58 +1165,32 @@ class ChainPrefillBudget(PrefillBudget):
             granule=granule,
         )
 
-    def block_limit(
-        self,
-        req,
-        *,
-        compute_tokens: int,
-        width: Optional[int],
-        aligned: bool,
-        reuses_kv: bool,
-    ) -> int:
-        limit = compute_tokens if width is None else min(compute_tokens, width)
-        if reuses_kv:
-            return max(0, limit)
-        block = dict(
-            prefix_tokens=req.prefix_len,
-            extra_tokens=self.request_slot_reserve(req),
+    def _block_demand(
+        self, prefix_tokens: int, tokens: int, extra_tokens: int
+    ) -> KVDemand:
+        # The prefix can already own part of the last page.
+        rows = self.ceil_paged_tokens(prefix_tokens + tokens) - self.ceil_paged_tokens(
+            prefix_tokens
         )
-        limit = self.largest_block_tokens(
-            limit, granule=width if aligned else 1, **block
+        return KVDemand.same_tokens(self.allocator, rows + extra_tokens)
+
+    def can_fit_block(self, req, *, width: int, check_current: bool = False) -> bool:
+        demand = self._block_demand(
+            req.prefix_len, width, self.request_slot_reserve(req)
         )
-        if limit <= 0:
-            return 0
-        if not aligned:
-            limit = min(limit, self.largest_block_tokens(limit, now=True, **block))
-        return limit
+        return self._admits(demand) and (
+            not check_current or self._admits(demand, now=True)
+        )
 
-    def can_scan_blocks(
-        self, req, *, compute_tokens: int, width: Optional[int], aligned: bool
-    ) -> bool:
-        # The next request prices its own demand, including its prefix.
-        return compute_tokens > 0
-
-    def largest_block_tokens(
-        self,
-        max_tokens: int,
-        *,
-        prefix_tokens: int,
-        extra_tokens: int = 0,
-        now: bool = False,
-        granule: int = 1,
-    ) -> int:
-        """The most tokens, up to ``max_tokens`` and on ``granule``, a block that
-        extends ``prefix_tokens`` held rows can run beside pending work (and
-        this pass's writes, with ``now``): it takes exactly the pages past those
-        the prefix fills, in the token sub-pool and every window."""
-        page = self.page_size
+    def max_extend_tokens(self, req, *, limit: int) -> int:
+        """Find the largest extend that fits both committed and current demand."""
+        extra = self.request_slot_reserve(req)
 
         def fits(tokens):
-            pages_end = -(-(prefix_tokens + tokens) // page) * page
-            rows = pages_end - -(-prefix_tokens // page) * page + extra_tokens
-            return self._admits(KVDemand.same_tokens(self.allocator, rows), now=now)
+            demand = self._block_demand(req.prefix_len, tokens, extra)
+            return self._admits(demand) and self._admits(demand, now=True)
 
-        return largest_fitting_chunk(fits, max_tokens, granule)
+        return largest_fitting_chunk(fits, limit, granule=1)
 
     def _decode_peak_fits(
         self,
