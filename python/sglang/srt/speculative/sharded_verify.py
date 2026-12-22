@@ -16,7 +16,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.plugin_kernels.nvidia.spec import VocabShardView
+from sglang.kernels.plugin_kernels.megakernel.spec import VocabShardView
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingFacts
