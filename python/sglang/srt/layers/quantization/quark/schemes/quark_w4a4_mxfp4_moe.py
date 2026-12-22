@@ -131,6 +131,11 @@ _W4A16_EXPERTS_GFX942_MAX_ROWS = 64
 # An expert's w13 rows as _process_weights_triton_w4a16 swizzles them: as loaded,
 # its gate rows, then its up rows. moe.w4a16_experts_gfx942 takes this order alone.
 _W4A16_W13_ROWS = "gate rows first"
+# The rows gfx942 gives moe.w4a16_experts_gemm_gfx942: above moe.w4a16_experts_gfx942's,
+# to a call's limit. Measured on MI300X, 65 to 32768 rows: faster than triton_kernels.
+_W4A16_EXPERTS_GEMM_GFX942_ROWS = range(
+    _W4A16_EXPERTS_GFX942_MAX_ROWS + 1, (1 << 18) + 1
+)
 
 # gfx942 (MI300X / MI325X) tile overrides for the two W4A16 grouped GEMMs, keyed by
 # (num_experts, hidden_size, per-rank intermediate_size) and then by a token bucket.
@@ -316,6 +321,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self.with_bias = False
         # Set where the W4A16 weights are processed, on gfx942, for a covered layer.
         self._w4a16_experts = None
+        self._w4a16_experts_gemm = None
 
         if not self.is_checkpoint_mxfp4_serialized:
             if not is_gfx95_supported():
@@ -1495,9 +1501,9 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             )
         self.w13_precision_config, self.w2_precision_config = precision_configs
         # Holds the swizzled tensors' addresses: build it again if one is replaced.
-        self._w4a16_experts = self._prepare_w4a16_experts_gfx942(
-            layer, w13_rows=w13_rows
-        )
+        experts = self._prepare_w4a16_experts_gfx942(layer, w13_rows=w13_rows)
+        self._w4a16_experts = self._w4a16_small_batch_experts(experts)
+        self._w4a16_experts_gemm = self._prepare_w4a16_experts_gemm_gfx942(experts)
         # The swizzled copies above own the data now; drop the loaded tensors.
         for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
             delattr(layer, name)
@@ -1505,19 +1511,17 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
     def _prepare_w4a16_experts_gfx942(self, layer: torch.nn.Module, *, w13_rows: str):
         cfg = self.moe_runner_config
-        # The kernel has no unclamped SwiGLU and takes top_k routed columns alone;
-        # its sums follow the batch's routing, so deterministic inference skips it.
+        # The kernels have no unclamped SwiGLU and take top_k routed columns alone.
         if (
             _arch != "gfx942"
             or not self._w4a16_clamp_limit
             or cfg.num_fused_shared_experts
-            or batch_invariant_or_deterministic()
         ):
             return None
         from sglang.kernels.ops.moe.w4a16_experts_gfx942 import MAX_ROWS, prepare
 
         assert _W4A16_EXPERTS_GFX942_MAX_ROWS <= MAX_ROWS
-        experts = prepare(
+        return prepare(
             w13=self.w13_triton_weight.storage.data,
             s13=self.w13_precision_config.b_mx_scale.storage.data,
             w2=self.w2_triton_weight.storage.data,
@@ -1531,18 +1535,47 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             alpha=self._w4a16_alpha,
             limit=self._w4a16_clamp_limit,
         )
-        if experts is not None:
-            logger.info_once(
-                "Quark MXFP4 W4A16 on gfx942: batches of up to "
-                f"{_W4A16_EXPERTS_GFX942_MAX_ROWS} rows run in "
-                "moe.w4a16_experts_gfx942."
-            )
+
+    def _w4a16_small_batch_experts(self, experts):
+        # moe.w4a16_experts_gfx942's sums follow the batch's routing, so deterministic
+        # inference skips it; moe.w4a16_experts_gemm_gfx942 gives triton_kernels' bits.
+        if experts is None or batch_invariant_or_deterministic():
+            return None
+        logger.info_once(
+            "Quark MXFP4 W4A16 on gfx942: batches of up to "
+            f"{_W4A16_EXPERTS_GFX942_MAX_ROWS} rows run in "
+            "moe.w4a16_experts_gfx942."
+        )
         return experts
+
+    def _prepare_w4a16_experts_gemm_gfx942(self, experts):
+        # Reads the layer moe.w4a16_experts_gfx942's prepare accepted: its coverage.
+        if experts is None:
+            return None
+        from sglang.kernels.ops.moe.w4a16_experts_gemm_gfx942 import (
+            MAX_ROWS,
+            MIN_ROWS,
+            prepare,
+        )
+
+        rows = _W4A16_EXPERTS_GEMM_GFX942_ROWS
+        assert MIN_ROWS <= rows[0] and rows[-1] <= MAX_ROWS
+        gemm = prepare(
+            layer=experts,
+            num_experts=self.num_experts,
+            alpha=self._w4a16_alpha,
+            limit=self._w4a16_clamp_limit,
+        )
+        if gemm is not None:
+            logger.info_once(
+                "Quark MXFP4 W4A16 on gfx942: the two products of batches of "
+                f"{rows[0]} rows or more run in moe.w4a16_experts_gemm_gfx942."
+            )
+        return gemm
 
     def _apply_triton_w4a16(
         self, dispatch_output: StandardDispatchOutput
     ) -> CombineInput:
-        from sgl_kernel import silu_and_mul
         from triton_kernels.matmul import matmul
         from triton_kernels.reduce import reduce
         from triton_kernels.tensor import make_ragged_tensor_metadata
@@ -1591,46 +1624,53 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         gather = torch.div(combine, top_k, rounding_mode="trunc")
         counts = torch.zeros(self.num_experts + 1, dtype=torch.int32, device=x.device)
         counts.scatter_add_(0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32))
-        ragged = make_ragged_tensor_metadata(counts[:-1], num_tokens * top_k)
         gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
 
-        w13_matmul = w2_matmul = matmul
-        if self._w4a16_tile_table is not None:
-            w13_matmul, w2_matmul = _w4a16_tuned_matmuls(
-                matmul, self._w4a16_tile_table, num_tokens
+        # A larger batch on gfx942: the two products of the sorted pairs and the
+        # SwiGLU between them in hand-written kernels; the reduction stays below.
+        if (
+            self._w4a16_experts_gemm is not None
+            and num_tokens in _W4A16_EXPERTS_GEMM_GFX942_ROWS
+            and top_k == self.moe_runner_config.top_k
+            and x.dtype == torch.bfloat16
+        ):
+            from sglang.kernels.ops.moe.w4a16_experts_gemm_gfx942 import (
+                w4a16_experts_gemm_down_gfx942,
+                w4a16_experts_gemm_gfx942,
             )
 
-        gate_up = w13_matmul(
-            x,
-            self.w13_triton_weight,
-            None,
-            a_ragged_metadata=ragged,
-            gather_indx=gather,
-            precision_config=self.w13_precision_config,
-        )
-        if self._w4a16_clamp_limit:
-            act = _clamped_swiglu_oai(
-                gate_up,
-                self.intermediate_size,
-                self._w4a16_alpha,
-                self._w4a16_clamp_limit,
-            ).to(x.dtype)
-        else:
-            act = torch.empty(
-                (gate_up.shape[0], self.intermediate_size),
-                dtype=x.dtype,
-                device=x.device,
+            act = w4a16_experts_gemm_gfx942(
+                gemm=self._w4a16_experts_gemm,
+                x=x,
+                gather=gather,
+                counts=counts[:-1],
             )
-            silu_and_mul(gate_up.view(-1, 2 * self.intermediate_size), act)
-        out = w2_matmul(
-            act,
-            self.w2_triton_weight,
-            None,
-            a_ragged_metadata=ragged,
-            scatter_indx=combine,
-            gammas=gammas,
-            precision_config=self.w2_precision_config,
-        )
+            out = w4a16_experts_gemm_down_gfx942(
+                gemm=self._w4a16_experts_gemm,
+                act=act,
+                combine=combine,
+                gammas=gammas,
+                counts=counts[:-1],
+            )
+        else:
+            ragged = make_ragged_tensor_metadata(counts[:-1], num_tokens * top_k)
+            w13_matmul = w2_matmul = matmul
+            if self._w4a16_tile_table is not None:
+                w13_matmul, w2_matmul = _w4a16_tuned_matmuls(
+                    matmul, self._w4a16_tile_table, num_tokens
+                )
+            act = self._gate_up_act_triton_w4a16(
+                x, w13_matmul=w13_matmul, ragged=ragged, gather=gather
+            )
+            out = w2_matmul(
+                act,
+                self.w2_triton_weight,
+                None,
+                a_ragged_metadata=ragged,
+                scatter_indx=combine,
+                gammas=gammas,
+                precision_config=self.w2_precision_config,
+            )
         # The scatter writes row i to flat slot combine[i] (num_tokens * top_k
         # rows) without reducing over top_k, so reduce here, in one kernel that
         # skips the other ranks' slots and writes x.dtype.
@@ -1642,3 +1682,31 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             y_dtype=x.dtype,
         )[0]
         return StandardCombineInput(hidden_states=out)
+
+    def _gate_up_act_triton_w4a16(
+        self, x: torch.Tensor, *, w13_matmul, ragged, gather: torch.Tensor
+    ) -> torch.Tensor:
+        from sgl_kernel import silu_and_mul
+
+        gate_up = w13_matmul(
+            x,
+            self.w13_triton_weight,
+            None,
+            a_ragged_metadata=ragged,
+            gather_indx=gather,
+            precision_config=self.w13_precision_config,
+        )
+        if self._w4a16_clamp_limit:
+            return _clamped_swiglu_oai(
+                gate_up,
+                self.intermediate_size,
+                self._w4a16_alpha,
+                self._w4a16_clamp_limit,
+            ).to(x.dtype)
+        act = torch.empty(
+            (gate_up.shape[0], self.intermediate_size),
+            dtype=x.dtype,
+            device=x.device,
+        )
+        silu_and_mul(gate_up.view(-1, 2 * self.intermediate_size), act)
+        return act

@@ -5,7 +5,8 @@ The path replaces the AITER path on consumer RDNA (gfx11 / gfx120) and on gfx942
 With EP > 1 the dispatcher maps experts owned by other ranks to -1; the W4A16
 path must drop those slots instead of indexing with -1 (a GPU memory fault).
 On gfx942 batches of up to 64 rows of one shape leave triton_kernels for
-moe.w4a16_experts_gfx942; everything else must stay.
+moe.w4a16_experts_gfx942, and the two products of its larger batches for
+moe.w4a16_experts_gemm_gfx942; everything else must stay.
 """
 
 import importlib
@@ -249,6 +250,9 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
         cls.kernel_module = importlib.import_module(
             "sglang.kernels.ops.moe.w4a16_experts_gfx942"
         )
+        cls.gemm_module = importlib.import_module(
+            "sglang.kernels.ops.moe.w4a16_experts_gemm_gfx942"
+        )
         cls.weights = _random_weights(
             seed=2, hidden=cls.COVERED_HIDDEN, intermediate=cls.COVERED_INTERMEDIATE
         )
@@ -292,17 +296,43 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
             self.kernel_module, "w4a16_experts_gfx942", wraps=entry
         )
 
-    def assert_matches_triton_kernels(self, *, scheme, layer, batch, from_kernel):
-        kernel, scheme._w4a16_experts = scheme._w4a16_experts, None
+    # The large-batch kernels' gate/up entry, wrapped so that its calls are counted.
+    def _gemm_calls(self):
+        entry = self.gemm_module.w4a16_experts_gemm_gfx942
+        return mock.patch.object(
+            self.gemm_module, "w4a16_experts_gemm_gfx942", wraps=entry
+        )
+
+    # ... and their down entry.
+    def _gemm_down_calls(self):
+        entry = self.gemm_module.w4a16_experts_gemm_down_gfx942
+        return mock.patch.object(
+            self.gemm_module, "w4a16_experts_gemm_down_gfx942", wraps=entry
+        )
+
+    # The gfx942 tile entries of the covered shape; the table keys them at 128
+    # experts, the fixture's layers have 8 and resolve to no table of their own.
+    def _tile_table(self) -> dict:
+        shape = (128, self.COVERED_HIDDEN, self.COVERED_INTERMEDIATE)
+        return quark_w4a4_mxfp4_moe._GFX942_W4A16_OPT_FLAGS[shape]
+
+    def assert_matches_triton_kernels(
+        self, *, scheme, layer, batch, from_kernel, bit_for_bit=False
+    ):
+        kernel, gemm = scheme._w4a16_experts, scheme._w4a16_experts_gemm
+        scheme._w4a16_experts = scheme._w4a16_experts_gemm = None
         try:
             stock = _run(scheme, layer, **batch)
         finally:
-            scheme._w4a16_experts = kernel
+            scheme._w4a16_experts, scheme._w4a16_experts_gemm = kernel, gemm
+        same = from_kernel.view(torch.int16) == stock.view(torch.int16)
+        if bit_for_bit:
+            self.assertTrue(bool(same.all()))
+            return
         got, want = from_kernel.double(), stock.double()
         # The two paths add the same products in another order: 1.2e-4, 0.26% here.
         # One routing weight off by 1% is 1.2e-3; a row routed to other experts 0.4.
         self.assertLess(float((got - want).norm() / want.norm()), 1e-3)
-        same = from_kernel.view(torch.int16) == stock.view(torch.int16)
         self.assertGreaterEqual(float(same.float().mean()), 0.99)
 
     def test_a_scheme_has_the_kernel_handle_before_its_weights_are_processed(self):
@@ -313,6 +343,7 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
             input_config={"qscheme": "per_group", "is_dynamic": True},
         )
         self.assertIsNone(scheme._w4a16_experts)
+        self.assertIsNone(scheme._w4a16_experts_gemm)
 
     def test_only_batches_up_to_the_row_limit_take_the_kernel(self):
         scheme, layer = self._covered()
@@ -331,6 +362,45 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
         )
         scheme._w4a16_experts = None
         self.assertTrue(torch.equal(past_limit, _run(scheme, layer, **large)))
+
+    def test_only_batches_in_their_row_range_take_the_gemm_kernels(self):
+        scheme, layer = self._covered()
+        self.assertIsNotNone(scheme._w4a16_experts_gemm)
+        floor = quark_w4a4_mxfp4_moe._W4A16_EXPERTS_GEMM_GFX942_ROWS[0]
+        below, inside = self._batch(floor - 1), self._batch(floor)
+        inside["topk_ids"][::5, 1] = -1  # pairs of another rank's experts
+
+        with self._gemm_calls() as gemm, self._gemm_down_calls() as down:
+            _run(scheme, layer, **below)
+            self.assertEqual((gemm.call_count, down.call_count), (0, 0))
+            from_kernel = _run(scheme, layer, **inside)
+            self.assertEqual((gemm.call_count, down.call_count), (1, 1))
+            # more rows than a call takes
+            with mock.patch.object(
+                quark_w4a4_mxfp4_moe,
+                "_W4A16_EXPERTS_GEMM_GFX942_ROWS",
+                range(floor - 1, floor),
+            ):
+                _run(scheme, layer, **inside)
+            self.assertEqual((gemm.call_count, down.call_count), (1, 1))
+            # about 150 pairs an expert: full groups of 128 and a short one
+            wide = self._batch(300)
+            from_wide = _run(scheme, layer, **wide)
+            self.assertEqual((gemm.call_count, down.call_count), (2, 2))
+
+        # The kernels add in triton_kernels' order: a layer's output is the same bits,
+        # under its default tiles and under the gfx942 tile entries of this shape.
+        for tiles, table in (("default", None), ("table", self._tile_table())):
+            scheme._w4a16_tile_table = table
+            for batch, out in ((inside, from_kernel), (wide, from_wide)):
+                with self.subTest(tiles=tiles, rows=len(out)):
+                    self.assert_matches_triton_kernels(
+                        scheme=scheme,
+                        layer=layer,
+                        batch=batch,
+                        from_kernel=out,
+                        bit_for_bit=True,
+                    )
 
     def test_the_kernel_reads_the_gate_up_rows_as_the_loader_orders_them(self):
         # The kernel reads w13 in place, as the loader leaves it: gate rows first;
@@ -391,9 +461,40 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
             ):
                 scheme, layer = self._covered(**config)
                 self.assertIsNone(scheme._w4a16_experts)
+                # the large-batch kernels are batch invariant
+                self.assertEqual(scheme._w4a16_experts_gemm is not None, deterministic)
                 with self._kernel_calls() as kernel:
                     _run(scheme, layer, **self._batch(8))
                     self.assertEqual(kernel.call_count, 0)
+
+    def test_deterministic_inference_keeps_the_gemm_kernels(self):
+        # The large-batch kernels give triton_kernels' bits whatever the batch, so
+        # deterministic inference keeps them; its batches of up to 64 rows leave.
+        with mock.patch.object(
+            quark_w4a4_mxfp4_moe, "batch_invariant_or_deterministic", return_value=True
+        ):
+            scheme, layer = self._covered()
+        floor = quark_w4a4_mxfp4_moe._W4A16_EXPERTS_GEMM_GFX942_ROWS[0]
+        below, inside = self._batch(floor - 1), self._batch(floor)
+
+        with (
+            self._kernel_calls() as kernel,
+            self._gemm_calls() as gemm,
+            self._gemm_down_calls() as down,
+        ):
+            _run(scheme, layer, **below)
+            self.assertEqual((gemm.call_count, down.call_count), (0, 0))
+            from_kernel = _run(scheme, layer, **inside)
+            self.assertEqual((gemm.call_count, down.call_count), (1, 1))
+            self.assertEqual(kernel.call_count, 0)
+
+        self.assert_matches_triton_kernels(
+            scheme=scheme,
+            layer=layer,
+            batch=inside,
+            from_kernel=from_kernel,
+            bit_for_bit=True,
+        )
 
     def test_a_batch_the_kernel_does_not_take_stays_on_triton_kernels(self):
         scheme, layer = self._covered()
@@ -408,6 +509,38 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
                 out = _run(scheme, layer, **case)
                 self.assertEqual(kernel.call_count, 0)
                 self.assertEqual(out.dtype, case["hidden_states"].dtype)
+
+    def test_both_products_of_a_batch_left_to_triton_kernels_see_the_tile_table(self):
+        # A batch left to triton_kernels launches each of its two products under the
+        # table's entry for its row count; the stand-in records what a launch sees.
+        from triton_kernels.matmul_details import opt_flags as tk_opt_flags
+
+        scheme, layer = self._covered()
+        scheme._w4a16_experts = scheme._w4a16_experts_gemm = None
+        table = scheme._w4a16_tile_table = self._tile_table()
+        seen = []
+
+        def matmul(a, b, bias, **kwargs):
+            seen.append(dict(tk_opt_flags._get_opt_flags_constraints()))
+            if "gather_indx" in kwargs:  # gate/up: [pairs, 2 * intermediate]
+                pairs = kwargs["gather_indx"].numel()
+                return a.new_zeros(pairs, 2 * self.COVERED_INTERMEDIATE)
+            # down: f32 [pairs, hidden]
+            return a.new_zeros(a.shape[0], self.COVERED_HIDDEN, dtype=torch.float32)
+
+        entry = quark_w4a4_mxfp4_moe._w4a16_opt_flags
+        # (rows, products the table has an entry for at that row count)
+        for num_tokens, entries in ((16, 1), (512, 2)):
+            seen.clear()
+            with (
+                self.subTest(num_tokens=num_tokens),
+                mock.patch("triton_kernels.matmul.matmul", matmul),
+            ):
+                out = _run(scheme, layer, **self._batch(num_tokens))
+                want = [entry(table, name, num_tokens) for name in ("w13", "w2")]
+                self.assertEqual(sum(map(bool, want)), entries)
+                self.assertEqual(seen, want)
+                self.assertEqual(out.shape, (num_tokens, self.COVERED_HIDDEN))
 
 
 if __name__ == "__main__":
