@@ -1057,6 +1057,7 @@ def _fwd_kernel_stage2(
     DYNAMIC_SPLIT_END: tl.constexpr = False,
     Lse_Out=None,
     stride_lse_b=0,
+    stride_lse_h=1,
     Gate=None,
     GateSink=None,
     stride_gate_b=0,
@@ -1156,7 +1157,7 @@ def _fwd_kernel_stage2(
     if Lse_Out is not None or Gate is not None:
         lse = tl.where(e_sum > 0, e_max + tl.log(e_sum), float("-inf"))
     if Lse_Out is not None:
-        tl.store(Lse_Out + cur_batch * stride_lse_b + cur_head, lse)
+        tl.store(Lse_Out + cur_batch * stride_lse_b + cur_head * stride_lse_h, lse)
 
     if HAS_SINK:
         cur_sink = tl.load(sink_ptr + cur_head)
@@ -1238,6 +1239,7 @@ def _decode_softmax_reducev_fwd(
         DYNAMIC_SPLIT_END=stop_at_request_splits and not forced_kv_splits,
         Lse_Out=lse_out,
         stride_lse_b=lse_out.stride(0) if lse_out is not None else 0,
+        stride_lse_h=lse_out.stride(1) if lse_out is not None else 1,
         Gate=gate,
         GateSink=gate_sinks,
         stride_gate_b=gate.stride(0) if gate is not None else 0,
