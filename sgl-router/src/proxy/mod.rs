@@ -108,14 +108,17 @@ fn breaker_outcome(status: reqwest::StatusCode) -> BreakerOutcome {
     }
 }
 
-/// Router-side expiry or abort says nothing about worker health. Preserve the existing
-/// treatment of completed streams and client disconnects; upstream faults,
-/// idle timeouts, and pump panics remain failures.
+/// Router-side expiry, abort, or client disconnect says nothing about worker
+/// health: those outcomes are neutral and preserve an in-progress failure
+/// streak. Completed streams succeed; upstream faults, idle timeouts, and pump
+/// panics remain failures.
 fn stream_breaker_outcome(end: sse::StreamEnd) -> BreakerOutcome {
     use sse::StreamEndReason;
     match end.reason {
-        StreamEndReason::Expired | StreamEndReason::Aborted => BreakerOutcome::Neutral,
-        StreamEndReason::Completed | StreamEndReason::ClientDisconnect => BreakerOutcome::Success,
+        StreamEndReason::Expired | StreamEndReason::Aborted | StreamEndReason::ClientDisconnect => {
+            BreakerOutcome::Neutral
+        }
+        StreamEndReason::Completed => BreakerOutcome::Success,
         StreamEndReason::UpstreamError
         | StreamEndReason::IdleTimeout
         | StreamEndReason::PumpPanicked => BreakerOutcome::Failure,
@@ -719,6 +722,60 @@ mod tests {
         ] {
             assert_eq!(breaker_outcome(s), BreakerOutcome::Success, "{s}");
         }
+    }
+
+    #[test]
+    fn stream_breaker_outcome_treats_client_disconnect_as_neutral() {
+        let end = |reason| sse::StreamEnd {
+            reason,
+            saw_error_event: false,
+        };
+        assert_eq!(
+            stream_breaker_outcome(end(sse::StreamEndReason::Completed)),
+            BreakerOutcome::Success,
+        );
+        assert_eq!(
+            stream_breaker_outcome(end(sse::StreamEndReason::ClientDisconnect)),
+            BreakerOutcome::Neutral,
+        );
+        for reason in [sse::StreamEndReason::Expired, sse::StreamEndReason::Aborted] {
+            assert_eq!(
+                stream_breaker_outcome(end(reason)),
+                BreakerOutcome::Neutral,
+                "{reason:?}",
+            );
+        }
+        for reason in [
+            sse::StreamEndReason::UpstreamError,
+            sse::StreamEndReason::IdleTimeout,
+            sse::StreamEndReason::PumpPanicked,
+        ] {
+            assert_eq!(
+                stream_breaker_outcome(end(reason)),
+                BreakerOutcome::Failure,
+                "{reason:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn client_disconnect_preserves_closed_failure_streak() {
+        let breaker = CircuitBreaker::with_config(CircuitBreakerConfig {
+            threshold: NonZeroU32::new(2).unwrap(),
+            cool_down: Duration::from_secs(30),
+        });
+        breaker.record_failure();
+        stream_breaker_outcome(sse::StreamEnd {
+            reason: sse::StreamEndReason::ClientDisconnect,
+            saw_error_event: false,
+        })
+        .record(&breaker);
+        breaker.record_failure();
+        assert_eq!(
+            breaker.snapshot().state_code,
+            1,
+            "client disconnect must not reset an in-progress failure streak",
+        );
     }
 
     /// A fake upstream that answers every POST with a fixed status + tiny body.

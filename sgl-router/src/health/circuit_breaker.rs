@@ -167,10 +167,19 @@ impl CircuitBreaker {
         })
     }
 
+    /// Record a successful response.
+    ///
+    /// An Open breaker ignores late successes from requests admitted before it
+    /// tripped; recovery is gated on an admitted half-open probe succeeding.
     pub fn record_success(&self) {
         let mut g = self.inner.lock().unwrap();
-        g.consecutive_failures = 0;
-        g.state = State::Closed;
+        match g.state {
+            State::Open { .. } => {}
+            State::Closed | State::HalfOpen { .. } => {
+                g.consecutive_failures = 0;
+                g.state = State::Closed;
+            }
+        }
     }
 
     /// Force the breaker Closed with a clean failure streak, whatever its state.
@@ -315,6 +324,32 @@ mod tests {
             1,
             "reaching threshold opens the breaker",
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_success_does_not_close_an_open_breaker() {
+        let b = cb(1, 30);
+        assert!(b.allow());
+        b.record_failure();
+        assert_eq!(b.snapshot().state_code, 1);
+
+        // A request admitted before the trip can complete successfully during
+        // cooldown. That does not prove the worker recovered.
+        b.record_success();
+        assert_eq!(b.snapshot().state_code, 1);
+        assert!(!b.would_allow());
+
+        tokio::time::advance(Duration::from_secs(31)).await;
+        b.record_success();
+        assert_eq!(
+            b.snapshot().state_code,
+            1,
+            "recovery requires an admitted half-open probe to succeed",
+        );
+        assert!(b.allow(), "past cool_down, allow claims the probe");
+        assert_eq!(b.snapshot().state_code, 2);
+        b.record_success();
+        assert_eq!(b.snapshot().state_code, 0);
     }
 
     #[tokio::test(start_paused = true)]
