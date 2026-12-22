@@ -296,6 +296,13 @@ class AscendFAImpl(AttentionImpl):
             self._sd_metadata = metadata
         return self._sd_executor
 
+    def supports_graph_capture(
+        self, attn_metadata: AttentionMetadata | None = None
+    ) -> bool:
+        """Capture native dense FA in NPUGraph and keep MindIE-SD attention eager."""
+        metadata = self._resolve_metadata(attn_metadata)
+        return self._get_sd_executor(metadata) is None
+
     def forward(
         self,
         query: torch.Tensor,
