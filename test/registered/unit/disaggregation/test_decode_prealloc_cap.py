@@ -269,6 +269,28 @@ class TestDecodePreallocCap(unittest.TestCase):
         self.assertEqual([r.req.rid for r in adm], ["long_0", "short_late"])
         self.assertEqual(long_1._prealloc_aging_skips, 1)
 
+    def test_hard_cap_and_inflight_cap_protect_decode_vram_and_radix_cache(self):
+        total = 1_000_000
+        # At 56% prealloc with 8 inflight, even short requests must stop admitting
+        # so Decode retains >=45% VRAM for running decodes and L1 radix cache.
+        short_a = _FakeDecodeReq("short_a", 8_000)
+        q, _, _, _ = _make_prealloc_queue(
+            total, 560_000, 8, [short_a], enable_radix=False
+        )
+        adm, failed = self._run_pop(q, q.transfer_queue.queue, enable_radix=False)
+        self.assertEqual(failed, [])
+        self.assertEqual(adm, [])
+
+        # At 36 inflight (even with low prealloc KV), stop admitting to prevent
+        # Prefill #inflight-req from spiking to 96+ and saturating Prefill VRAM.
+        short_b = _FakeDecodeReq("short_b", 8_000)
+        q2, _, _, _ = _make_prealloc_queue(
+            total, 100_000, 36, [short_b], enable_radix=False
+        )
+        adm2, failed2 = self._run_pop(q2, q2.transfer_queue.queue, enable_radix=False)
+        self.assertEqual(failed2, [])
+        self.assertEqual(adm2, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1832,7 +1832,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # swallow Decode VRAM as dead pre-allocated usage and lock out fast turns.
         # Purely derived from TP-identical queue/pool state and tick counters.
         total_kv_tokens = self.scheduler.max_total_num_tokens
-        prealloc_kv_cap = int(total_kv_tokens * 0.55)
+        prealloc_kv_cap = int(total_kv_tokens * 0.40)
+        prealloc_hard_kv_cap = int(total_kv_tokens * 0.55)
+        prealloc_max_inflight = 36
         prealloc_kv_used = self.pre_allocated_token_counts()[0]
         prealloc_inflight = len(self.transfer_queue.queue)
         long_req_threshold = 65536
@@ -1974,22 +1976,30 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
             state_slots = self._pending_state_slots(decode_req.req)
             aging_skips = getattr(decode_req, "_prealloc_aging_skips", 0)
+            capped_hard_prealloc = prealloc_inflight >= 8 and (
+                prealloc_inflight >= prealloc_max_inflight
+                or prealloc_kv_used + required_alloc_tokens > prealloc_hard_kv_cap
+            )
             capped_long_prealloc = (
                 required_alloc_tokens > long_req_threshold
                 and prealloc_inflight >= 4
                 and prealloc_kv_used + required_alloc_tokens > prealloc_kv_cap
                 and aging_skips < max_aging_skips
             )
-            if capped_long_prealloc or not self._prealloc_reservation_fits(
-                self._prealloc_demand(
-                    decode_req.req,
-                    full_required_for_admission,
-                    reserved=True,
-                    state_slots=state_slots,
-                    window_tokens=window_admission_tokens,
-                ),
-                full_allocatable_tokens=full_allocatable_tokens,
-                window_allocatable_tokens=window_allocatable_tokens,
+            if (
+                capped_hard_prealloc
+                or capped_long_prealloc
+                or not self._prealloc_reservation_fits(
+                    self._prealloc_demand(
+                        decode_req.req,
+                        full_required_for_admission,
+                        reserved=True,
+                        state_slots=state_slots,
+                        window_tokens=window_admission_tokens,
+                    ),
+                    full_allocatable_tokens=full_allocatable_tokens,
+                    window_allocatable_tokens=window_allocatable_tokens,
+                )
             ):
                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                     self.tree_cache.unlock(decode_req.req.lock)
@@ -2010,7 +2020,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                             )
                         )
                 if (
-                    required_alloc_tokens > long_req_threshold
+                    not capped_hard_prealloc
+                    and required_alloc_tokens > long_req_threshold
                     and aging_skips < max_aging_skips
                     and hol_skips_this_tick < max_hol_skips_per_tick
                 ):
