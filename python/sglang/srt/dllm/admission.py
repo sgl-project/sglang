@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from sglang.srt.dllm.blocks import OutputBlocks
 from sglang.srt.managers.scheduler_components.prefill_admission import (
+    CLIP_MAX_NEW_TOKENS,
     AddReqResult,
     BlockConstraint,
     PrefillAdder,
@@ -30,17 +32,30 @@ class DllmAdmission:
 
     def __init__(self, config: DllmConfig, adder: PrefillAdder):
         self.adder = adder
+        self.blocked_on_kv = False
         self._width = config.block_size
         self._separate = config.requires_separate_context_encoding
 
+    def _output_span(self, req: Req) -> int:
+        remaining = max(0, req.sampling_params.max_new_tokens - len(req.output_ids))
+        return OutputBlocks.at_input(req.dllm_config, req.seqlen).span(
+            min(remaining, CLIP_MAX_NEW_TOKENS)
+        )
+
     def _incoming_block(self, req: Req) -> BlockConstraint:
         # A host hit can move the prefix under the adder's temporary pin.
-        if not self._separate:
-            return BlockConstraint(width=self._width)
-        if req.is_dllm_prefill():
-            return BlockConstraint(end=req.dllm_block_offset)
+        # Synthetic masks cover output positions already priced in the span.
+        width, end = self._width, None
+        if self._separate:
+            if req.is_dllm_prefill():
+                width, end = None, req.dllm_block_offset
+            else:
+                end = len(req.full_untruncated_fill_ids)
         return BlockConstraint(
-            width=self._width, end=len(req.full_untruncated_fill_ids)
+            width=width,
+            end=end,
+            input_tokens=req.seqlen,
+            output_tokens=self._output_span(req),
         )
 
     def add_incoming(
@@ -76,8 +91,6 @@ class DllmAdmission:
             aligned=not self._separate,
             reuses_kv=reuses_kv,
         )
-        if limit <= 0:
-            return AddReqResult.NO_TOKEN
 
         # On a revisit the input can extend past the retained block.
         length = len(req.full_untruncated_fill_ids) - req.prefix_len
@@ -85,14 +98,21 @@ class DllmAdmission:
             length = len(req.dllm_incomplete_ids)
         elif context:
             length = min(length, step.width)
-        if length > limit and (
-            req.dllm_incomplete_ids or (self._separate and not context)
-        ):
+        minimum = 1 if context else step.width
+        if limit < minimum:
+            if (
+                not reuses_kv
+                and req.kv.holds_kv
+                and self.adder.rem_block_tokens >= minimum
+            ):
+                self.blocked_on_kv = True
             return AddReqResult.NO_TOKEN
 
         extend = min(length, limit)
+        # Reserve only positions beyond this block. An unfinished context
+        # will return for its next slice before any output can be generated.
         decode_tokens = (
-            memory.block_decode_tokens(req, end=req.prefix_len + extend)
+            max(0, req.seqlen + self._output_span(req) - (req.prefix_len + extend))
             if extend == length
             else 0
         )

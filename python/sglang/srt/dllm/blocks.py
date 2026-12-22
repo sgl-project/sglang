@@ -22,6 +22,33 @@ def match_limit(
     return min(key_limit, committed_end) // config.block_size * config.block_size
 
 
+class OutputBlocks(msgspec.Struct, frozen=True):
+    """Output positions relative to the start of the first denoising block."""
+
+    width: int
+    used: int
+
+    @classmethod
+    def at_input(cls, config: DllmConfig, input_tokens: int) -> OutputBlocks:
+        # A mixed block can already contain the end of the prompt.
+        used = (
+            0
+            if config.requires_separate_context_encoding
+            else input_tokens % config.block_size
+        )
+        return cls(width=config.block_size, used=used)
+
+    def span(self, requested: int) -> int:
+        """KV positions through the final block, including its unused tail."""
+        end = self.used + max(1, requested)
+        return -(-end // self.width) * self.width - self.used
+
+    def clip(self, requested: int, available: int) -> int | None:
+        """Keep the logical limit if it fits. Even zero output needs a first block."""
+        capacity = (self.used + available) // self.width * self.width - self.used
+        return min(requested, capacity) if capacity > 0 else None
+
+
 class DllmStep(msgspec.Struct, frozen=True, kw_only=True):
     """One logical step at a known prefix, before any causal context cut."""
 

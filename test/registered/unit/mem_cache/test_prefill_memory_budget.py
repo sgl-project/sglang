@@ -255,6 +255,20 @@ class TestSharedPrefillMemoryBudget(unittest.TestCase):
         self.assertEqual(budget.request_state_slots(None), 0)
         self.assertEqual(budget.state_slots_with_load_back(None), 0)
 
+    def test_waiting_blocks_protect_all_pools_only_during_admission(self):
+        budget = self.budget
+        with budget.reserve_decode_blocks(count=2, block_size=budget.page_size):
+            held = 2 * budget.page_size
+            self.assertEqual(budget.total_offset, held)
+            self.assertTrue(budget.window_offsets)
+            self.assertEqual(set(budget.window_offsets.values()), {held})
+            self.assertEqual(budget.current_offset, 0)
+            budget.reserve(12, 4)
+        expected = create_prefill_budget(self.allocator, self.cache)
+        expected.reserve(12, 4)
+        self.assertEqual(budget.total_offset, expected.total_offset)
+        self.assertEqual(budget.window_offsets, expected.window_offsets)
+
     def test_pending_batch_cannot_spend_shared_bytes_twice(self):
         """A request priced beside a pending one is refused when only their
         combined reservation overruns the shared bytes, and pricing allocates
@@ -988,6 +1002,108 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
         admission.add_staged(fresh)
         self.assertEqual(adder.can_run_list, [retained, fresh])
 
+    def test_separate_context_fits_window_before_first_canvas(self):
+        setup_allocator_context()
+        allocator = self._allocator()
+        allocator.page_size = 256
+        allocator._size_full = 4096
+        allocator._size_swa = 1536
+        allocator.full_available_size = lambda: 4096
+        allocator.swa_available_size = lambda: 1536
+        allocator.device = "cpu"
+        cache = RadixCache.create_simulated(page_size=256, mock_allocator=allocator)
+        cache.sliding_window_size = 1023
+        cache.window_evictable_size = lambda component: 0
+        config = DllmConfig(
+            "Gemma4Renoise", {}, 256, 15, 2, requires_separate_context_encoding=True
+        )
+        req = Req(
+            "context",
+            None,
+            array("q", [1] * 2048),
+            SamplingParams(max_new_tokens=1),
+            dllm_config=config,
+        )
+        req.init_next_round_input(cache)
+        adder = PrefillAdder(
+            page_size=256,
+            tree_cache=cache,
+            token_to_kv_pool_allocator=allocator,
+            running_batch=None,
+            new_token_ratio=1.0,
+            rem_input_tokens=2048,
+            rem_chunk_tokens=None,
+            block_tokens=2048,
+        )
+        outcome = DllmAdmission(config, adder).add_incoming(
+            req, truncation_align_size=None
+        )
+        self.assertTrue(outcome.admitted)
+        self.assertGreater(req.extend_end, 0)
+        self.assertLessEqual(req.extend_end, 1280)
+
+    def test_separate_context_cannot_wait_for_more_than_the_whole_window(self):
+        setup_allocator_context()
+        allocator = self._allocator()
+        allocator.page_size = 32
+        allocator._size_full = 4224
+        allocator._size_swa = 1056
+        allocator.full_available_size = lambda: 4224
+        allocator.swa_available_size = lambda: 1056
+        allocator.device = "cpu"
+        cache = RadixCache.create_simulated(page_size=32, mock_allocator=allocator)
+        cache.sliding_window_size = 1023
+        cache.window_evictable_size = lambda component: 0
+        config = DllmConfig(
+            "Gemma4Renoise", {}, 256, 15, 2, requires_separate_context_encoding=True
+        )
+        req = Req(
+            "context",
+            None,
+            array("q", [1] * 3167),
+            SamplingParams(max_new_tokens=769),
+            dllm_config=config,
+        )
+        req.init_next_round_input(cache)
+        adder = PrefillAdder(
+            page_size=32,
+            tree_cache=cache,
+            token_to_kv_pool_allocator=allocator,
+            running_batch=None,
+            new_token_ratio=1.0,
+            rem_input_tokens=4096,
+            rem_chunk_tokens=None,
+            block_tokens=4096,
+        )
+        admission = DllmAdmission(config, adder)
+
+        # Four output blocks leave one token after window headroom.
+        outcome = admission.add_incoming(req, truncation_align_size=None)
+        self.assertFalse(outcome.admitted)
+        self.assertEqual(outcome.scan_verdict, AddReqResult.UNSCHEDULABLE)
+
+        # With the same free space in a larger pool, one page can return.
+        allocator._size_swa = 1088
+        outcome = admission.add_incoming(req, truncation_align_size=None)
+        self.assertFalse(outcome.admitted)
+        self.assertEqual(outcome.scan_verdict, AddReqResult.NO_TOKEN)
+        allocator.swa_available_size = lambda: 1088
+        self.assertTrue(
+            admission.add_incoming(req, truncation_align_size=None).admitted
+        )
+        self.assertEqual(req.extend_end, 32)
+
+    def test_separate_canvas_can_take_the_final_page(self):
+        allocator = self._allocator()
+        allocator.swa_available_size = lambda: 8
+        budget = create_prefill_budget(allocator, _cache())
+        self.assertEqual(
+            budget.block_limit(
+                None, compute_tokens=8, width=8, aligned=False, reuses_kv=False
+            ),
+            8,
+        )
+
     def test_dllm_full_only_pool_needs_no_window_rows(self):
         setup_allocator_context()
         allocator = TokenToKVPoolAllocator(8, torch.bfloat16, "cpu", None, False)
@@ -1006,6 +1122,16 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
             ),
             0,
         )
+
+    def test_waiting_blocks_protect_both_fixed_pools(self):
+        budget = create_prefill_budget(self._allocator(), _cache())
+        full = budget.remaining_total
+        window = budget.remaining_window_tokens
+        with budget.reserve_decode_blocks(count=2, block_size=5):
+            self.assertEqual(budget.remaining_total, full - 16)
+            self.assertEqual(budget.remaining_window_tokens, window - 16)
+        self.assertEqual(budget.remaining_total, full)
+        self.assertEqual(budget.remaining_window_tokens, window)
 
     def test_ring_slot_is_reserved_once_per_request(self):
         """A chunked continuation takes no second ring slot, and the last

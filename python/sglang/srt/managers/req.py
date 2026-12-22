@@ -1227,10 +1227,9 @@ class Req(ReqDllmMixin):
             if result.cache_protected_len is None:
                 self.kv.protect_prefix(self.prefix_len)
 
-            if self.is_dllm():
-                self._update_block_offset_for_dllm()
-
-        if self.is_dllm():
+        elif self.is_dllm():
+            # A continuing block already owns its KV. A fresh match can still
+            # be rejected, so incoming requests advance only on admission.
             self.determine_dllm_phase()
 
         if (
@@ -1264,6 +1263,11 @@ class Req(ReqDllmMixin):
         if self.is_dllm():
             max_prefix_len = self.dllm_match_limit(max_prefix_len)
         return max(max_prefix_len, 0)
+
+    @property
+    def prefix_match_alignment(self) -> int:
+        """Granularity of a reusable hit when a session ends before the key."""
+        return self.dllm_config.block_size if self.is_dllm() else 1
 
     def take_detokenize_header_due(self) -> bool:
         """Whether this output carries the DetokenizeHeader: only the first does."""

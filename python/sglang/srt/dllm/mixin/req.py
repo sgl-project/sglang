@@ -24,11 +24,11 @@ class ReqDllmMixin:
     def init_diffusion_llm(self: Req, dllm_config: DllmConfig):
         self.dllm_config = dllm_config
         self.dllm_block_offset = 0
-        self.dllm_has_literal_mask = False
         self.reset_dllm_progress()
 
     def reset_dllm_progress(self: Req):
         self.dllm_initialized = False
+        self.dllm_has_literal_mask: Optional[bool] = None
         self.dllm_block: Optional[DllmBlock] = None
         self.dllm_incomplete_ids = array("q")
         self.dllm_algo_state = None
@@ -77,6 +77,10 @@ class ReqDllmMixin:
         )
 
     def determine_dllm_phase(self: Req):
+        if not self.dllm_initialized:
+            # A host load may have extended the prefix since matching.
+            self._update_block_offset_for_dllm()
+            self.dllm_initialized = True
         if self.dllm_incomplete_ids:
             self.dllm_phase = DllmReqPhase.STAGING_DECODE
             return
@@ -115,9 +119,9 @@ class ReqDllmMixin:
             # Admission sets extend_end, including on a revisit.
             return
 
-        if not self.dllm_initialized:
-            # Committed tokens are immutable, so a literal mask ID among them
-            # needs the explicit prompt mask. Recomputed after retraction.
+        if self.dllm_has_literal_mask is None:
+            # Retries rematch a changing prefix over the same committed tokens.
+            # Retraction starts a new prompt that also includes generated output.
             mask_id = self.dllm_config.mask_id
             self.dllm_has_literal_mask = (
                 mask_id in self.origin_input_ids or mask_id in self.output_ids
@@ -142,7 +146,6 @@ class ReqDllmMixin:
                     [self.dllm_config.mask_id] * self.dllm_config.block_size,
                 )
             )
-        self.dllm_initialized = True
 
     def _update_block_offset_for_dllm(self):
         prefix_len = self.prefix_len
