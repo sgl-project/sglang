@@ -46,7 +46,7 @@ are listed below.
 
 | | |
 | --- | --- |
-| GPU | **compute capability 9.0, 10.0, or 12.0** — H100 / H200 use SGLang's CuTe-DSL SM90 block-sparse FlashAttention kernel or the current `sage_fp8` implementation; B200 / GB200 use FlashInfer's architecture-specific `sm_100a` BF16 kernel; SM120 devices use FlashInfer's CuTe-DSL BF16 kernel or CAKE Sage FP8 kernel. Other capabilities, including 10.3 (B300 / GB300), are rejected. |
+| GPU | **compute capability 9.0, 10.0, 10.3, or 12.0** — H100 / H200 use SGLang's CuTe-DSL SM90 block-sparse FlashAttention kernel or the current `sage_fp8` implementation; B200 / GB200 / B300 / GB300 use FlashInfer's SM100 blk64 BF16 kernel; SM120 devices use FlashInfer's CuTe-DSL BF16 kernel or CAKE Sage FP8 kernel. Other capabilities are rejected. |
 | dtype | bfloat16 |
 | head_dim | 128 |
 | attention | non-causal, one contiguous sequence per call |
@@ -56,11 +56,9 @@ refiner, sequences under `min_seq_len`, non-bf16 activations, head_dim != 128 �
 falls back to dense for that call, so no layer has to be excluded by hand.
 
 **On an unsupported GPU it is not a fallback, it is an error at startup.** The
-resolver accepts exactly compute capability 9.0, 10.0, or 12.0 before loading
-the selected kernel, so a B300 or another unsupported capability fails at
-launch rather than after ten dense denoise steps. The exact 10.0 check is
-required because FlashInfer's kernel is built for `sm_100a` and has no
-forward-compatible 10.3 cubin.
+resolver accepts compute capability 9.0, 10.0, 10.3, or 12.0 before loading
+the selected kernel, so unsupported capabilities fail at launch rather than
+after ten dense denoise steps.
 
 ## How the score works
 
