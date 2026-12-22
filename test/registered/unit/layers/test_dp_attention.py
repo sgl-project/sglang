@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.layers import dp_attention
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     _DpGatheredBufferWrapper,
@@ -17,6 +18,7 @@ from sglang.srt.layers.dp_attention import (
 )
 from sglang.srt.runtime_context import get_flags, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
@@ -31,6 +33,21 @@ def _batch(**overrides):
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)
+
+
+class TestDpGatherFp8Buffers(CustomTestCase):
+    def test_width_changes_reuse_capacity_without_changing_the_output_layout(self):
+        """A narrower gather after a wider one must fit the current NCCL output."""
+        device = torch.device("cpu")
+        self.addCleanup(dp_attention._dp_gather_fp8_bufs.pop, str(device), None)
+        payload, scales = dp_attention._get_dp_gather_fp8_bufs(8, 512, device)
+        for rows, hidden in ((4, 256), (2, 1024), (16, 256)):
+            q, s = dp_attention._get_dp_gather_fp8_bufs(rows, hidden, device)
+            self.assertEqual(q.shape, (rows, hidden))
+            self.assertEqual(s.shape, (rows, hidden // 128))
+            self.assertTrue(q.is_contiguous() and s.is_contiguous())
+            self.assertEqual(q.data_ptr(), payload.data_ptr())
+            self.assertEqual(s.data_ptr(), scales.data_ptr())
 
 
 class TestSetDpBufferLenFromBatch(unittest.TestCase):

@@ -850,17 +850,19 @@ def _use_dp_gather_fp8() -> bool:
 def _get_dp_gather_fp8_bufs(rows: int, hidden: int, device: torch.device):
     key = str(device)
     bufs = _dp_gather_fp8_bufs.get(key)
-    if bufs is None or bufs[0].shape[0] < rows:
+    # The active width can change between gathers. Reuse capacity in
+    # elements so both outputs stay contiguous at the requested width.
+    elements = rows * hidden
+    groups = hidden // _DP_GATHER_FP8_GROUP
+    if bufs is None or bufs[0].numel() < elements:
         bufs = (
-            torch.empty((rows, hidden), dtype=torch.uint8, device=device),
-            torch.empty(
-                (rows, hidden // _DP_GATHER_FP8_GROUP),
-                dtype=torch.float32,
-                device=device,
-            ),
+            torch.empty(elements, dtype=torch.uint8, device=device),
+            torch.empty(rows * groups, dtype=torch.float32, device=device),
         )
         _dp_gather_fp8_bufs[key] = bufs
-    return bufs[0][:rows], bufs[1][:rows]
+    return bufs[0][:elements].view(rows, hidden), bufs[1][: rows * groups].view(
+        rows, groups
+    )
 
 
 @triton.jit
