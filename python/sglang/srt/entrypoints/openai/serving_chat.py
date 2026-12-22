@@ -3035,6 +3035,34 @@ class OpenAIServingChat(OpenAIServingBase):
             and self._template_turn_grammar()
         )
 
+    def _kimi_k3_forbids_uninvited_tools(
+        self, request: ChatCompletionRequest, *, output_constrained: bool
+    ) -> bool:
+        """Whether a Kimi K3 turn with no active tools still needs the
+        ``tool_choice="none"`` response grammar so prior tool turns or an
+        explicit ``"none"`` cannot veer into an unparsed ``<|open|>tools<|sep|>``
+        channel."""
+        if (
+            request.ignore_eos
+            or request.continue_final_message
+            or output_constrained
+            or request.regex
+            or request.ebnf
+            or (
+                request.response_format is not None
+                and request.response_format.type != "text"
+            )
+            or self.tokenizer_manager.config_value("grammar_backend")
+            not in (None, "xgrammar")
+        ):
+            return False
+        return (
+            request._tool_choice_explicit and request.tool_choice == "none"
+        ) or any(
+            msg.role in ("tool", "function") or bool(getattr(msg, "tool_calls", None))
+            for msg in request.messages
+        )
+
     def _record_template_tool_call_grammar(
         self,
         request: ChatCompletionRequest,
@@ -3400,7 +3428,12 @@ class OpenAIServingChat(OpenAIServingBase):
                     parallel_tool_calls=request.parallel_tool_calls,
                 )
                 tool_call_constraint = ("json_schema", json_schema)
-        elif effective_tools and kimi_k3_tool_grammar:
+        elif kimi_k3_tool_grammar and (
+            effective_tools
+            or self._kimi_k3_forbids_uninvited_tools(
+                request, output_constrained=output_constrained
+            )
+        ):
             if (
                 answer_json_schema is not None
                 and self.reasoning_parser == "kimi_k3"

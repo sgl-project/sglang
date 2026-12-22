@@ -962,5 +962,46 @@ def test_answer_structural_tag_admits_json_or_tool_calls():
     )
 
 
+def test_tool_choice_none_with_empty_tools_rejects_uninvited_tool_call():
+    structural_tag = get_kimik3_structural_tag([], tool_choice="none")
+    grammar = xgr.Grammar.from_structural_tag(structural_tag)
+
+    assert _accepts(grammar, "red" + RESPONSE_CLOSE)
+    assert _accepts(grammar, "red" + RESPONSE_CLOSE + MESSAGE_CLOSE)
+    assert _accepts(
+        grammar,
+        RESPONSE_OPEN + "red" + RESPONSE_CLOSE + MESSAGE_CLOSE,
+    )
+    uninvited = _tools_section(
+        _call(
+            "analyze_image",
+            1,
+            _argument(
+                "prompt",
+                "string",
+                "Identify the dominant color of this image. Reply only red, green or blue.",
+            ),
+        )
+    )
+    assert not _accepts(grammar, uninvited)
+    assert not _accepts(grammar, RESPONSE_CLOSE + uninvited)
+    assert not _accepts(grammar, RESPONSE_CLOSE)
+
+    thinking_tag = get_kimik3_structural_tag(
+        [], tool_choice="none", thinking_mode=True
+    )
+    thinking_grammar = xgr.Grammar.from_structural_tag(thinking_tag)
+    assert _accepts(
+        thinking_grammar,
+        "let me think"
+        + THINK_CLOSE
+        + RESPONSE_OPEN
+        + "red"
+        + RESPONSE_CLOSE
+        + MESSAGE_CLOSE,
+    )
+    assert not _accepts(thinking_grammar, "let me think" + THINK_CLOSE + uninvited)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

@@ -60,7 +60,8 @@ from sglang.srt.entrypoints.openai.tool_call_constraint_cache import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
-from sglang.srt.function_call.kimik3_format import TOOLS_CLOSE, TOOLS_OPEN
+from sglang.srt.function_call.kimik3_detector import KimiK3Detector
+from sglang.srt.function_call.kimik3_format import CALL_CLOSE, TOOLS_CLOSE, TOOLS_OPEN
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.parser.jinja_template_utils import (
     jinja_template_may_reorder_tool_results,
@@ -5926,6 +5927,175 @@ class KimiK3ThinkingTestCase(unittest.TestCase):
                 [t["function"]["name"] for t in call_args.args[0][0]["tools"]],
                 ["write_audit_log"],
             )
+
+    def test_tool_history_without_active_tools_forbids_uninvited_tools_channel(self):
+        tool_history_messages = [
+            {"role": "user", "content": "Use the image result to identify its color."},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "image_1",
+                        "type": "function",
+                        "function": {"name": "get_image", "arguments": "{}"},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "image_1",
+                "content": "What color is the image? Reply only red, green or blue.",
+            },
+        ]
+        for label, require_reasoning, req_kwargs in (
+            (
+                "tool_history_no_tools_thinking_disabled",
+                False,
+                {
+                    "messages": tool_history_messages,
+                    "thinking": {"type": "disabled"},
+                },
+            ),
+            (
+                "explicit_tool_choice_none_no_tools_thinking_disabled",
+                False,
+                {
+                    "messages": self.MESSAGES,
+                    "tool_choice": "none",
+                    "thinking": {"type": "disabled"},
+                },
+            ),
+            (
+                "tool_history_no_tools_thinking_enabled",
+                True,
+                {
+                    "messages": tool_history_messages,
+                    "thinking": {"type": "enabled"},
+                },
+            ),
+            (
+                "explicit_tool_choice_none_no_tools_default_thinking",
+                True,
+                {
+                    "messages": self.MESSAGES,
+                    "tool_choice": "none",
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(self.chat.reasoning_parser, "kimi_k3")
+                expected_tag = KimiK3Detector().get_structural_tag(
+                    [], tool_choice="none", thinking_mode=False
+                )
+                request = ChatCompletionRequest(model="x", **req_kwargs)
+                processed = self.chat._process_messages(request, is_multimodal=False)
+                self.assertEqual(processed.require_reasoning, require_reasoning)
+                self.assertIsNotNone(processed.tool_call_constraint)
+                ctype, tag = processed.tool_call_constraint
+                self.assertEqual(ctype, "structural_tag")
+                self.assertEqual(
+                    tag.model_dump(by_alias=True),
+                    expected_tag.model_dump(by_alias=True),
+                )
+                sampling = request.to_sampling_params(
+                    stop=processed.stop,
+                    model_generation_config=self.chat.default_sampling_params,
+                    tool_call_constraint=processed.tool_call_constraint,
+                    renderer_handles_response_format=True,
+                )
+                self.assertIn("structural_tag", sampling)
+                compiled = Grammar.from_structural_tag(tag)
+                valid_out = (
+                    "<|open|>response<|sep|>red<|close|>response<|sep|><|close|>message<|sep|>"
+                    if require_reasoning
+                    else "red<|close|>response<|sep|><|close|>message<|sep|>"
+                )
+                invalid_tools_out = (
+                    f'{TOOLS_OPEN}<|open|>call tool="analyze_image" index="1"<|sep|>'
+                    f"{CALL_CLOSE}{TOOLS_CLOSE}<|close|>message<|sep|>"
+                )
+                self.assertTrue(_is_grammar_accept_string(compiled, valid_out))
+                self.assertFalse(
+                    _is_grammar_accept_string(compiled, invalid_tools_out)
+                )
+
+    def test_plain_or_constrained_turns_without_tools_skip_uninvited_tool_guard(self):
+        tool_history_messages = [
+            {"role": "user", "content": "check"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_image", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+        ]
+        cases = (
+            ("plain_user_turn", {"messages": self.MESSAGES}),
+            (
+                "plain_multiturn_without_tools",
+                {
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "hello"},
+                        {"role": "user", "content": "again"},
+                    ]
+                },
+            ),
+            (
+                "ignore_eos",
+                {"messages": tool_history_messages, "ignore_eos": True},
+            ),
+            (
+                "continue_final_message",
+                {
+                    "messages": [
+                        *tool_history_messages,
+                        {"role": "assistant", "content": "red"},
+                    ],
+                    "continue_final_message": True,
+                },
+            ),
+            (
+                "prefix_assistant",
+                {
+                    "messages": [
+                        *tool_history_messages,
+                        {"role": "assistant", "content": "red", "prefix": True},
+                    ],
+                },
+            ),
+            (
+                "json_object_response_format",
+                {
+                    "messages": tool_history_messages,
+                    "response_format": {"type": "json_object"},
+                },
+            ),
+            (
+                "regex_constraint",
+                {"messages": tool_history_messages, "regex": "red|green|blue"},
+            ),
+        )
+        for label, req_kwargs in cases:
+            with self.subTest(case=label):
+                request = ChatCompletionRequest(model="x", **req_kwargs)
+                processed = self.chat._process_messages(request, is_multimodal=False)
+                self.assertIsNone(processed.tool_call_constraint)
+
+        self.tm._config_overrides["grammar_backend"] = "llguidance"
+        try:
+            request = ChatCompletionRequest(model="x", messages=tool_history_messages)
+            processed = self.chat._process_messages(request, is_multimodal=False)
+            self.assertIsNone(processed.tool_call_constraint)
+        finally:
+            del self.tm._config_overrides["grammar_backend"]
 
 
 class AutoToolsJsonResponseFormatTestCase(unittest.TestCase):
