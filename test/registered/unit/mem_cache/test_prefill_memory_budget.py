@@ -108,6 +108,7 @@ def _shared_allocator(*, page_size=4, total_bytes=2048, pool_tokens=None, window
 
 def _cache():
     return SimpleNamespace(
+        session=None,
         sliding_window_size=8,
         # The target's window slot retains its own window; a draft window more.
         window_retain_size=lambda name: 8 if name == "window" else 32,
@@ -245,6 +246,13 @@ class TestSharedPrefillMemoryBudget(unittest.TestCase):
             chunk_limit=16,
         )
 
+    def test_stateless_admission_skips_request_pricing(self):
+        budget = self.budget
+        self.assertFalse(budget.has_state_slots)
+        self.assertEqual(budget.request_held_state_slots(None), 0)
+        self.assertEqual(budget.request_state_slots(None), 0)
+        self.assertEqual(budget.state_slots_with_load_back(None), 0)
+
     def test_pending_batch_cannot_spend_shared_bytes_twice(self):
         """A request priced beside a pending one is refused when only their
         combined reservation overruns the shared bytes, and pricing allocates
@@ -346,6 +354,7 @@ class TestSharedPrefillAdmission(unittest.TestCase):
         req.refresh_fill_ids()
 
         cache = SimpleNamespace(
+            session=None,
             sliding_window_size=page_size,
             window_retain_size=lambda component: page_size,
             disable=True,
@@ -917,6 +926,16 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
         allocator.swa_available_size = lambda: 64
         return allocator
 
+    def test_fresh_block_checks_full_capacity_before_window_capacity(self):
+        allocator = self._allocator()
+        budget = create_prefill_budget(allocator, _cache())
+        with patch.object(allocator, "swa_available_size", return_value=64) as window:
+            self.assertFalse(budget.can_fit_block(132))
+            window.assert_not_called()
+            self.assertFalse(budget.can_fit_block(68))
+            self.assertTrue(budget.can_fit_block(64))
+            self.assertEqual(budget.available_block_tokens(), 64)
+
     def test_ring_slot_is_reserved_once_per_request(self):
         """A chunked continuation takes no second ring slot, and the last
         exact ring slot remains admissible."""
@@ -1087,39 +1106,28 @@ class TestFixedPoolStateSlotBudget(CustomTestCase):
             has_hit=lambda rid: rid == "req-direct",
         )
         budget = PrefillBudget(allocator, cache)
-        adder = object.__new__(PrefillAdder)
-        adder.tree_cache = cache
-        adder.memory_budget = budget
 
         fresh_direct = SimpleNamespace(
             rid="req-direct",
             mamba_host_hit_length=1,
             kv=SimpleNamespace(holds_mamba=False, mamba_ping_pong_track_buffer=None),
         )
-        self.assertEqual(
-            adder._state_slots_for_req(fresh_direct, include_host_hit=True), 1
-        )
+        self.assertEqual(budget.state_slots_with_load_back(fresh_direct), 1)
         cache.req_to_token_pool.enable_mamba_extra_buffer = True
-        self.assertEqual(
-            adder._state_slots_for_req(fresh_direct, include_host_hit=True), 3
-        )
+        self.assertEqual(budget.state_slots_with_load_back(fresh_direct), 3)
         cache.req_to_token_pool.enable_mamba_extra_buffer = False
         held_direct = SimpleNamespace(
             rid="req-direct",
             mamba_host_hit_length=1,
             kv=SimpleNamespace(holds_mamba=True, mamba_ping_pong_track_buffer=None),
         )
-        self.assertEqual(
-            adder._state_slots_for_req(held_direct, include_host_hit=True), 1
-        )
+        self.assertEqual(budget.state_slots_with_load_back(held_direct), 1)
         fresh_hicache = SimpleNamespace(
             rid="req-hicache",
             mamba_host_hit_length=1,
             kv=SimpleNamespace(holds_mamba=False, mamba_ping_pong_track_buffer=None),
         )
-        self.assertEqual(
-            adder._state_slots_for_req(fresh_hicache, include_host_hit=True), 2
-        )
+        self.assertEqual(budget.state_slots_with_load_back(fresh_hicache), 2)
 
 
 if __name__ == "__main__":
