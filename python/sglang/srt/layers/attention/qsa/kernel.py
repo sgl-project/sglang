@@ -46,6 +46,11 @@ def qsa_fast_topk(
         # valid interval. Unsupported metadata/errors must not silently fall back.
         return fast_topk(logits, lengths, topk, starts)
 
+    if logits.device.type == "musa":
+        from sglang.kernels.ops.attention.fast_topk import fast_topk
+
+        return fast_topk(logits, lengths, topk, starts)
+
     if logits.is_cuda:
         if is_batch_invariant_mode_enabled() and not is_hip():
             from flashinfer import TopKTieBreak, top_k_ragged_transform
