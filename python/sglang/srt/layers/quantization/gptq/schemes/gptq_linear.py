@@ -39,6 +39,28 @@ class GPTQLinearScheme(GPTQLinearSchemeBase):
             "quantization='gptq_marlin' (or a Marlin-compatible checkpoint) instead."
         )
 
+    def _scale_and_zero_layout(
+        self, input_size: int, input_size_per_partition: int
+    ) -> tuple[int, int | None]:
+        group_size = (
+            self.quant_config.group_size
+            if self.quant_config.group_size != -1
+            else input_size
+        )
+        self.kernel.use_shuffle = True
+        scale_and_zero_size = input_size // group_size
+        scale_and_zero_input_dim = None
+        if (
+            input_size != input_size_per_partition
+            and self.quant_config.group_size != -1
+        ):
+            if self.quant_config.desc_act:
+                self.kernel.use_shuffle = False
+            else:
+                scale_and_zero_size = input_size_per_partition // group_size
+                scale_and_zero_input_dim = 0
+        return scale_and_zero_size, scale_and_zero_input_dim
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -63,23 +85,9 @@ class GPTQLinearScheme(GPTQLinearSchemeBase):
                 "tensor parallel size."
             )
 
-        group_size = (
-            self.quant_config.group_size
-            if self.quant_config.group_size != -1
-            else input_size
+        scale_and_zero_size, scale_and_zero_input_dim = self._scale_and_zero_layout(
+            input_size, input_size_per_partition
         )
-        self.kernel.use_shuffle = True
-        scale_and_zero_size = input_size // group_size
-        scale_and_zero_input_dim = None
-        if (
-            input_size != input_size_per_partition
-            and self.quant_config.group_size != -1
-        ):
-            if self.quant_config.desc_act:
-                self.kernel.use_shuffle = False
-            else:
-                scale_and_zero_size = input_size_per_partition // group_size
-                scale_and_zero_input_dim = 0
 
         qweight = PackedvLLMParameter(
             data=torch.empty(
