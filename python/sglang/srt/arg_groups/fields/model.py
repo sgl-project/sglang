@@ -290,7 +290,10 @@ class Model(msgspec.Struct):
                 'by the FA4 backend. "nvfp4" selects '
                 'the NVFP4 FP4 E2M1 KV cache recipe; "fp4_mx_block16" '
                 "selects the MX-style block-size-16 FP4 E2M1 KV cache "
-                "recipe. Both require CUDA 12.8+ and PyTorch 2.8.0+. "
+                'recipe; "fp4_e4m3_block16" selects the DeepSeek-V4.1 block-size-16 '
+                "FP4 E2M1 recipe with E4M3 scales and no global scale (Qwen4-Exp QSA "
+                'on Blackwell only; "auto" selects it for Qwen4 checkpoints there). '
+                "All require CUDA 12.8+ and PyTorch 2.8.0+. "
                 '"int8" stores the DSA MLA KV as a packed INT8 record and is '
                 "supported for DSA models on Ascend A2 NPUs only. Out-of-tree "
                 "platform plugins can register further values for KV cache formats "
@@ -300,6 +303,20 @@ class Model(msgspec.Struct):
             resolvable=True,
         ),
     ] = "auto"
+    kv_cache_dtype_skip_layers: A[
+        Optional[List[str]],
+        Arg(
+            help=(
+                "Layers that keep the model data type in the KV cache while "
+                "the other layers use --kv-cache-dtype. Accepts "
+                '"sliding_window", or the 0-based indices of exactly the '
+                "sliding-window layers of a hybrid sliding-window model. "
+                "Requires --kv-cache-dtype fp8_e4m3 and the trtllm_mha "
+                "attention backend on NVIDIA Blackwell (SM100)."
+            ),
+            nargs="+",
+        ),
+    ] = None
     indexer_kv_cache_dtype: A[
         Optional[str],
         Arg(

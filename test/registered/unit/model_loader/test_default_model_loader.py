@@ -11,6 +11,7 @@ import safetensors.torch
 import torch
 
 import sglang.srt.model_loader.loader as loader_mod
+from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.model_loader.loader import DefaultModelLoader, ModelOptModelLoader
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -45,7 +46,7 @@ class TestDefaultCheckpointSelection(CustomTestCase):
             )
         )
 
-    def test_ordinary_load_does_not_read_unused_shards(self):
+    def _assert_only_draft_weight_loaded(self):
         with patch.object(
             loader_mod,
             "get_model",
@@ -59,6 +60,9 @@ class TestDefaultCheckpointSelection(CustomTestCase):
             loaded = dict(self.loader._get_all_weights(self.config, self.model))
         self.assertEqual(set(loaded), {"draft.weight"})
         torch.testing.assert_close(loaded["draft.weight"], torch.tensor([2.0]))
+
+    def test_ordinary_load_does_not_read_unused_shards(self):
+        self._assert_only_draft_weight_loaded()
 
     def test_resolution_filters_before_startup_prefetch(self):
         resolved = self.loader.resolve_model_weights(self.config, self.model)
@@ -80,19 +84,7 @@ class TestDefaultCheckpointSelection(CustomTestCase):
                 self.model.safetensors_index_file = index_file
                 resolved = self.loader.resolve_model_weights(self.config, self.model)
                 self.assertEqual(resolved[0].weight_files, (self.files[1],))
-                with patch.object(
-                    loader_mod,
-                    "get_model",
-                    return_value=SimpleNamespace(
-                        weight_loader_disable_mmap=False,
-                        weight_loader_prefetch_checkpoints=False,
-                        weight_loader_prefetch_num_threads=1,
-                        weight_loader_drop_cache_after_load=False,
-                    ),
-                ):
-                    loaded = dict(self.loader._get_all_weights(self.config, self.model))
-                self.assertEqual(set(loaded), {"draft.weight"})
-                torch.testing.assert_close(loaded["draft.weight"], torch.tensor([2.0]))
+                self._assert_only_draft_weight_loaded()
 
     def test_unadapted_model_keeps_all_files(self):
         resolved = self.loader.resolve_model_weights(self.config, SimpleNamespace())
@@ -172,6 +164,35 @@ class TestDefaultCheckpointSelection(CustomTestCase):
 
 
 class TestDefaultModelLoader(CustomTestCase):
+    def test_auto_excludes_sid_trie_before_selecting_checkpoint_format(self):
+        loader = DefaultModelLoader(LoadConfig(load_format=LoadFormat.AUTO))
+        weights = {"model.weight": torch.ones(1)}
+        for filename in ("pytorch_model.bin", "model.safetensors"):
+            with (
+                self.subTest(filename=filename),
+                tempfile.TemporaryDirectory() as folder,
+            ):
+                safetensors.torch.save_file(
+                    {"root_token_ids": torch.tensor([0])},
+                    os.path.join(folder, TRIE_OUTPUT_HEAD_FILENAME),
+                )
+                checkpoint = os.path.join(folder, filename)
+                use_safetensors = filename.endswith(".safetensors")
+                if use_safetensors:
+                    safetensors.torch.save_file(weights, checkpoint)
+                else:
+                    torch.save(weights, checkpoint)
+
+                _, weight_files, selected_safetensors = loader._prepare_weights(
+                    model_name_or_path=folder,
+                    revision=None,
+                    fall_back_to_pt=False,
+                    verify_checksum=False,
+                )
+
+                self.assertEqual(weight_files, [checkpoint])
+                self.assertEqual(selected_safetensors, use_safetensors)
+
     def test_mistral_honors_index_opt_out(self):
         """safetensors_index_file=None must skip the consolidated index too."""
         with tempfile.TemporaryDirectory() as model_path:
@@ -275,6 +296,13 @@ class TestDefaultModelLoader(CustomTestCase):
                 )
 
 
+def _shard_loaders():
+    return (
+        (LoadFormat.SHARDED_STATE, loader_mod.ShardedStateLoader),
+        (LoadFormat.PRESHARDED, loader_mod.PreshardedModelLoader),
+    )
+
+
 class TestModelOptLoaderSelection(CustomTestCase):
     def test_explicit_shard_formats_override_modelopt_loader_selection(self):
         """ModelOpt auto-selection must not intercept processed-shard formats."""
@@ -284,10 +312,7 @@ class TestModelOptLoaderSelection(CustomTestCase):
             "modelopt_fp4",
             "modelopt_mixed",
         ):
-            for load_format, expected_loader in (
-                (LoadFormat.SHARDED_STATE, loader_mod.ShardedStateLoader),
-                (LoadFormat.PRESHARDED, loader_mod.PreshardedModelLoader),
-            ):
+            for load_format, expected_loader in _shard_loaders():
                 with self.subTest(quantization=quantization, load_format=load_format):
                     model_config = SimpleNamespace(
                         quantization=quantization, _is_already_quantized=lambda: True
@@ -316,10 +341,7 @@ class TestModelOptLoaderSelection(CustomTestCase):
                     "modelopt_checkpoint_restore_path",
                     "modelopt_checkpoint_save_path",
                 ),
-                (
-                    (LoadFormat.SHARDED_STATE, loader_mod.ShardedStateLoader),
-                    (LoadFormat.PRESHARDED, loader_mod.PreshardedModelLoader),
-                ),
+                _shard_loaders(),
             ):
                 with self.subTest(
                     serialized=serialized, workflow=workflow, format=load_format
@@ -364,10 +386,7 @@ class TestModelOptLoaderSelection(CustomTestCase):
             )
             quant_config = get_quant_config(config, LoadConfig(), {})
             self.assertTrue(quant_config.is_checkpoint_fp8_serialized)
-            for load_format, expected in (
-                (LoadFormat.SHARDED_STATE, loader_mod.ShardedStateLoader),
-                (LoadFormat.PRESHARDED, loader_mod.PreshardedModelLoader),
-            ):
+            for load_format, expected in _shard_loaders():
                 with self.subTest(load_format=load_format):
                     loader = loader_mod.get_model_loader(
                         LoadConfig(load_format=load_format), config
@@ -407,10 +426,7 @@ class TestModelOptLoaderSelection(CustomTestCase):
                 config.revision = revision
                 parsed = config._parse_quant_hf_config()
                 self.assertEqual(parsed is not None, serialized)
-                for load_format, shard_loader in (
-                    (LoadFormat.SHARDED_STATE, loader_mod.ShardedStateLoader),
-                    (LoadFormat.PRESHARDED, loader_mod.PreshardedModelLoader),
-                ):
+                for load_format, shard_loader in _shard_loaders():
                     with self.subTest(revision=revision, load_format=load_format):
                         loader = loader_mod.get_model_loader(
                             LoadConfig(load_format=load_format), config
@@ -448,7 +464,9 @@ class TestModelOptLoaderSelection(CustomTestCase):
         ):
             with self.subTest(quantization=quantization):
                 model_config = SimpleNamespace(
-                    quantization=quantization, _is_already_quantized=lambda: True
+                    quantization=quantization,
+                    hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+                    _is_already_quantized=lambda: True,
                 )
                 self.assertIsInstance(
                     loader_mod.get_model_loader(LoadConfig(), model_config),
@@ -546,6 +564,37 @@ class TestModelOptFp8ProcessedShards(CustomTestCase):
                         value.float(), expected[name].float(), rtol=0, atol=0
                     )
                 self.assertEqual(loaded.experts.intermediate_size_per_partition, 232)
+
+    def test_reload_uses_original_projection_sizes(self):
+        from safetensors.torch import save_file
+
+        from sglang.srt.runtime_context import get_parallel
+
+        model = self._model(is_gated=True, intermediate=232)
+        state = {k: v.clone() for k, v in model.state_dict().items()}
+        loaded = self._load(model, state)
+        key = "experts.w13_weight"
+        expected = loaded.state_dict()[key].float()
+        loaded.state_dict()[key].zero_()
+        loader = loader_mod.ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            get_parallel().override(tp_rank=0, tp_size=1, pp_rank=0),
+        ):
+            path = os.path.join(directory, "model-rank-0-part-0.safetensors")
+            config = SimpleNamespace(
+                model_path=directory, revision=None, is_lm_only=True
+            )
+            state["vision_tower.proj"] = torch.ones(4)
+            save_file(state, path)
+            loader.reload_weights(loaded, config)
+            torch.testing.assert_close(
+                loaded.state_dict()[key].float(), expected, rtol=0, atol=0
+            )
+            state[key] = state[key][:, :-2].contiguous()
+            save_file(state, path)
+            with self.assertRaisesRegex(ValueError, "Unexpected processed shard shape"):
+                loader.reload_weights(loaded, config)
 
     def test_padded_and_aligned_shards_round_trip(self):
         for is_gated in (False, True):

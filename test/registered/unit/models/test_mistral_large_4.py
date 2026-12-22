@@ -1,5 +1,5 @@
-"""CPU unit tests for Mistral Large 4: SSMax sharding, the scoping of ML4-only
-MoE/MLP paths, and KV-sharing-aware pipeline stages."""
+"""CPU unit tests for Mistral Large 4: SSMax sharding, DSpark,
+the scoping of ML4-only MoE/MLP paths, and KV-sharing-aware pipeline stages."""
 
 import contextlib
 import os
@@ -9,12 +9,15 @@ from unittest.mock import MagicMock, patch
 
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
 import sglang.srt.layers.linear as linear_mod
 import sglang.srt.layers.moe.moe_runner.flashinfer_trtllm as fi_trtllm_mod
 import sglang.srt.model_executor.forward_batch_info as forward_batch_info_mod
 import sglang.srt.model_loader.weight_utils as weight_utils_mod
 import sglang.srt.models.deepseek_v2 as deepseek_v2_mod
+import sglang.srt.models.dspark as dspark_mod
+import sglang.srt.models.dspark_mla as dspark_mla_mod
 import sglang.srt.models.mistral_large_4 as ml4_mod
 from sglang.srt.configs.model_config import is_mistral_large_4
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
@@ -39,7 +42,7 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, DeepseekV2MoE
 from sglang.srt.models.mistral_large_4 import MistralLarge4AttentionMLA
 from sglang.srt.runtime_context import get_context, get_model, override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
@@ -88,6 +91,207 @@ class TestMistralLarge4DPAttention(CustomTestCase):
                     param = MistralLarge4AttentionMLA._sharded_head_param(attn)
                     param.weight_loader(param, full_weights)
                     self.assertTrue(torch.equal(param.data, expected))
+
+
+class TestMistralLarge4DSparkRNNHead(CustomTestCase):
+    def test_block_projected_steps_match_the_rnn_head(self):
+        """Projecting the block's hidden states once in init_state keeps every step's
+        bias and state equal to RNNHead's per-step joint projection."""
+        torch.manual_seed(0)
+        bs, steps, rank, hidden, vocab = 3, 4, 8, 16, 32
+        ref_head = dspark_mod.RNNHead(
+            vocab_size=vocab, markov_rank=rank, hidden_size=hidden
+        )
+        head = dspark_mla_mod.MistralLarge4RNNHead(
+            vocab_size=vocab, markov_rank=rank, hidden_size=hidden
+        )
+        head.load_state_dict(ref_head.state_dict())
+        hidden_states = torch.randn(bs, steps, hidden)
+        tokens = torch.randint(0, vocab, (bs, steps))
+        ref_state = ref_head.init_state(hidden_states)
+        state = head.init_state(hidden_states)
+        for step in range(steps):
+            step_hidden = hidden_states[:, step]
+            ref_bias, ref_state = ref_head.step_bias(
+                tokens[:, step], hidden_states=step_hidden, state=ref_state
+            )
+            bias, state = head.step_bias(
+                tokens[:, step], hidden_states=step_hidden, state=state
+            )
+            torch.testing.assert_close(bias, ref_bias)
+            torch.testing.assert_close(state.state, ref_state)
+
+
+def _ml4_dspark_draft():
+    config = PretrainedConfig(
+        hidden_size=8,
+        num_hidden_layers=2,
+        vocab_size=256,
+        intermediate_size=16,
+        num_attention_heads=2,
+        kv_lora_rank=4,
+        qk_nope_head_dim=4,
+        qk_rope_head_dim=2,
+        v_head_dim=4,
+        hidden_act="silu",
+        markov_rank=32,
+        markov_head_type="rnn",
+        dspark_draft_input="position_specific",
+        dspark_block_size=4,
+        softmax_tanh_gating=30.0,
+        dflash_config={"block_size": 4, "target_layer_ids": [0, 1]},
+    )
+    # The YaRN rope imports a GPU rotary kernel; these tests never run attention.
+    with (
+        published_topology(),
+        patch.object(dspark_mla_mod, "_plain_yarn_rope", return_value=None),
+    ):
+        return dspark_mla_mod.MistralLarge4DSparkModel(config)
+
+
+class TestMistralLarge4DSparkWeightReload(CustomTestCase):
+    def test_merged_q_kv_a_weight_rebuilds_in_place(self):
+        attn = _ml4_dspark_draft().layers[0].self_attn.bfloat16()
+        attn.build_merged_q_kv_a_weight()
+        merged = attn._q_kv_a_weight
+        # A loader can rebind the parameter while captured graphs retain the buffer.
+        new_q = torch.randn_like(attn.q_proj.weight)
+        attn.q_proj.weight.data = new_q.clone()
+        attn.build_merged_q_kv_a_weight()
+        self.assertEqual(attn._q_kv_a_weight.data_ptr(), merged.data_ptr())
+        self.assertEqual(attn.q_proj.weight.data_ptr(), merged.data_ptr())
+        torch.testing.assert_close(merged[: attn.q_size], new_q)
+
+    def test_direct_update_on_a_pruned_draft_repacks_the_context_projections(self):
+        from sglang.srt.model_executor.model_runner_components import weight_updater
+
+        model = _ml4_dspark_draft().bfloat16()
+        model.fc = linear_mod.ReplicatedLinear(16, 8, bias=False)
+        attn = model.layers[0].self_attn
+        attn._q_kv_a_fp8 = object()
+        stacked = model._stacked_kv_a_fp8 = object()
+        model.prune_to_ctx_kv_injection()
+        self.assertIsNone(attn._q_kv_a_fp8)
+        self.assertIs(model._stacked_kv_a_fp8, stacked)
+
+        new_w = torch.randn_like(model.fc.weight)
+        with patch.object(
+            dspark_mla_mod._Fp8BlockDraftWeight, "maybe_pack", return_value=None
+        ) as pack:
+            weight_updater._model_load_weights_direct(model, [("fc.weight", new_w)])
+        kv, fc = pack.call_args_list
+        self.assertIs(kv.args[0], model._stacked_kv_a_weight)
+        self.assertIs(fc.args[0], model.fc.weight)
+        torch.testing.assert_close(model.fc.weight, new_w)
+
+    def test_direct_update_requantizes_the_cached_mxfp8_markov_bias_in_place(self):
+        from sglang.srt.model_executor.model_runner_components import weight_updater
+
+        model = _ml4_dspark_draft()
+        head = model.markov_head
+        head._w2_rows = slice(128, 256)
+        latent = torch.randn(3, 32)
+        new_w = torch.randn_like(head.markov_w2.weight)
+        splits = head._get_split_joint_weights()
+        joint = torch.randn_like(head.joint_proj.weight)
+
+        def bias():
+            return dspark_mod._mxfp8_weight_matmul(
+                latent, head._w2_weight(), head.markov_w2
+            )
+
+        # Exercise the cache on CPU with BF16 rounding and a reference matmul.
+        flashinfer = SimpleNamespace(
+            mxfp8_quantize=lambda x, **_: (
+                x.float(),
+                torch.zeros(len(x), 1, dtype=torch.uint8),
+            ),
+            block_scale_interleave=lambda x: x,
+            mm_mxfp8=lambda h, w, *_, **kw: h @ w,
+        )
+        cache = dspark_mod._mxfp8_weight_cache
+        with patch.dict("sys.modules", flashinfer=flashinfer):
+            bias()
+            _, packed, scales = cache[head.markov_w2]
+            weight_updater._model_load_weights_direct(
+                model,
+                [
+                    ("markov_head.markov_w2.weight", new_w),
+                    ("markov_head.joint_proj.weight", joint),
+                ],
+            )
+            actual = bias()
+        self.assertIs(cache[head.markov_w2][1], packed)
+        self.assertIs(cache[head.markov_w2][2], scales)
+        expected = latent.bfloat16().float() @ new_w[128:].bfloat16().float().t()
+        torch.testing.assert_close(actual, expected)
+        for old, current in zip(splits, head._get_split_joint_weights()):
+            self.assertEqual(old.data_ptr(), current.data_ptr())
+        rank = head.markov_rank
+        torch.testing.assert_close(splits[0], joint[:, : 2 * rank])
+        torch.testing.assert_close(splits[1], joint[:, rank : 2 * rank])
+        torch.testing.assert_close(splits[2], joint[:, 2 * rank :])
+
+    def test_target_only_update_refreshes_shared_mxfp8_head_in_place(self):
+        from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+            DSparkWorkerV2,
+        )
+
+        draft = _ml4_dspark_draft()
+        head = draft.lm_head = nn.Linear(32, 128, bias=False)
+        worker = SimpleNamespace(_hosts_draft=True, draft_model=draft)
+        packed = torch.zeros_like(head.weight)
+        scales = torch.zeros(128, 1)
+        cache = dspark_mod._mxfp8_weight_cache
+        cache[head] = (dspark_mod._weight_cache_key(head.weight), packed, scales)
+        updated = torch.ones_like(head.weight)
+        weight_utils_mod.default_weight_loader(head.weight, updated)
+        with patch.object(
+            dspark_mod, "_mxfp8_quantize_weight", lambda w: (w, w.amax(1, keepdim=True))
+        ):
+            DSparkWorkerV2.refresh_weight_copies(SimpleNamespace(_hosts_draft=False))
+            DSparkWorkerV2.refresh_weight_copies(worker)
+        self.assertIs(cache[head][1], packed)
+        self.assertIs(cache[head][2], scales)
+        torch.testing.assert_close(packed, updated)
+        torch.testing.assert_close(scales, torch.ones_like(scales))
+
+    def test_dspark_lm_head_dtype_none_keeps_native_on_sm100_ml4(self):
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+        from sglang.srt.arg_groups.speculative_hook import _resolve_dspark_lm_head_dtype
+        from sglang.srt.server_args import ServerArgs
+
+        config = PretrainedConfig(model_type="mistral_large_4")
+        for dtype, expected in ((None, "mxfp8"), ("none", None)):
+            with self.subTest(dtype=dtype), override_platform(is_sm100=True):
+                args = ServerArgs(
+                    model_path="dummy", speculative_dspark_lm_head_dtype=dtype
+                )
+                args._model_config = SimpleNamespace(hf_config=config)
+                _resolve_dspark_lm_head_dtype(args)
+                self.assertEqual(
+                    resolving_view(args).speculative_dspark_lm_head_dtype, expected
+                )
+
+
+class TestMistralLarge4DSparkRowParallelReduce(CustomTestCase):
+    def test_draft_mlp_reduces_through_tp_group_without_tp_size(self):
+        mlp = _ml4_dspark_draft().layers[0].mlp
+        mlp.act_fn._forward_method = mlp.act_fn.forward_native
+        mlp.down_proj.reduce_results = True
+        for size, expected in (
+            (4, dspark_mla_mod.tensor_model_parallel_all_reduce),
+            (1, None),
+        ):
+            mlp.down_proj.tp_group = SimpleNamespace(rank_in_group=0, world_size=size)
+            with (
+                self.subTest(size=size),
+                patch.object(
+                    dspark_mla_mod, "_fp8_linear", return_value=torch.ones(2, 32)
+                ) as linear,
+            ):
+                mlp(torch.ones(2, 8))
+                self.assertIs(linear.call_args.kwargs["all_reduce"], expected)
 
 
 class _FakeFp8Weight:

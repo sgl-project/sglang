@@ -7,6 +7,9 @@ from typing import TYPE_CHECKING, Callable, NamedTuple, Optional
 import msgspec
 import torch
 
+from sglang.kernels.ops.speculative.dspark.draft_params import (
+    resolve_draft_params_by_slot_triton,
+)
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     MarkovGreedyStep,
 )
@@ -40,12 +43,14 @@ from sglang.srt.speculative.spec_info import (
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import draft_tp_context
-from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.device import is_npu, is_pin_memory_available
 from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 
 if TYPE_CHECKING:
     from sglang.srt.models.dspark import BaseDSparkMarkovHead, VocabShard
     from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
+
+_is_npu = is_npu()
 
 
 # Draft step logits: NaN is a bug, but -inf is legitimate (masking).
@@ -158,6 +163,18 @@ def resolve_greedy_rows_by_slot(
     row greedy at temperature 1. It is set for an all-greedy info: a greedy
     stand-in's rows are not in the table, and nothing reads a greedy row's
     temperature."""
+    if not _is_npu and table.values.is_cuda:
+        resolve_draft_params_by_slot_triton(
+            table.values,
+            slots,
+            force_greedy=force_greedy,
+            temperatures=temperatures,
+            greedy_mask=greedy_mask,
+            step_temperatures=None,
+            temp_row=table.TEMPERATURE,
+            topk_row=table.TOP_K,
+        )
+        return
     torch.clamp(table.temperatures(slots), min=1e-5, out=temperatures)
     temperatures.masked_fill_(force_greedy, 1.0)
     torch.le(table.top_ks(slots), 1, out=greedy_mask)
@@ -175,6 +192,18 @@ def resolve_draft_params_by_slot(
     temperatures, greedy_mask, step_temperatures = (
         buf[: slots.shape[0]] for buf in out
     )
+    if not _is_npu and table.values.is_cuda:
+        resolve_draft_params_by_slot_triton(
+            table.values,
+            slots,
+            force_greedy=force_greedy,
+            temperatures=temperatures,
+            greedy_mask=greedy_mask,
+            step_temperatures=step_temperatures,
+            temp_row=table.TEMPERATURE,
+            topk_row=table.TOP_K,
+        )
+        return
     resolve_greedy_rows_by_slot(
         table,
         slots,
@@ -742,6 +771,12 @@ class DraftBlockProposer:
             self.draft_model_runner.runner_ids,
             cols=slice(0, query_token_num),
         )
+        draft_ring_locs = getattr(verify_window, "draft_ring_locs", None)
+        if draft_ring_locs is not None:
+            draft_forward_batch.out_cache_loc = draft_ring_locs.view(bs, -1)[
+                :, :query_token_num
+            ].reshape(-1)
+            draft_forward_batch.out_cache_loc_virtual = None
         self._fill_dp_moe_sync_metadata(draft_forward_batch, batch)
         graph_runner = self.draft_model_runner.decode_cuda_graph_runner
         runs_graph = graph_runner is not None and graph_runner.can_run_graph(
