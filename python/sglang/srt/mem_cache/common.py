@@ -151,10 +151,14 @@ def _req_radix_key(
     req: Req,
     token_ids: array[int],
     max_prefix_len: Optional[int] = None,
+    *,
+    shared_only: bool = False,
 ) -> RadixKey:
     # A reused prefix may carry stale or unwritten SWA (the unified_kv ring, decoder
     # bounded replay); cap the match so the window is re-prefilled.
-    reprefill_tail = tree_cache.window_reprefill_tail_tokens(req)
+    reprefill_tail = tree_cache.window_reprefill_tail_tokens(
+        None if shared_only else req
+    )
     key_limit = max(0, len(token_ids) - reprefill_tail) if reprefill_tail else None
     if max_prefix_len is not None:
         key_limit = (
@@ -191,7 +195,10 @@ def storage_prefetch_end(
     ``prefetch_from_storage`` still floors the result to ``page_size``.
     """
     token_ids = req.full_untruncated_fill_ids
-    return len(_req_radix_key(tree_cache, req, token_ids, max_prefix_len))
+    # Storage can only restore shared tree rows, even on a private miss.
+    return len(
+        _req_radix_key(tree_cache, req, token_ids, max_prefix_len, shared_only=True)
+    )
 
 
 def prefill_load_tokens(
@@ -211,7 +218,9 @@ def prefill_load_tokens(
 
 def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
     tree_cache.touch_prefix(
-        _req_radix_key(tree_cache, req, req.origin_input_ids + req.output_ids)
+        _req_radix_key(
+            tree_cache, req, req.origin_input_ids + req.output_ids, shared_only=True
+        )
     )
 
 
