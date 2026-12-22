@@ -793,6 +793,22 @@ class TestDirectNvfp4TrackingStateStorage(unittest.TestCase):
         self.assertEqual(storage.pending_request_slots(table, r0), 1)
         self.assertEqual(storage.pending_checkpoint_tracking_slots(table, r0), 1)
 
+        # Admission counts tracking slots independently from active state.
+        from unittest.mock import Mock
+
+        from sglang.srt.mem_cache.prefill_budget import PrefillBudget
+
+        cache = SimpleNamespace(req_to_token_pool=table, evict=Mock())
+        budget = PrefillBudget(SimpleNamespace(state=storage, page_size=1), cache)
+        held = ckpt_pool.alloc(5)
+        self.assertTrue(budget.reserve_checkpoint_tracking(r0))
+        self.assertFalse(budget.reserve_checkpoint_tracking(r1))
+        self.assertEqual(cache.evict.call_args.args[0].mamba_num, 1)
+        self.assertEqual(budget.pending_checkpoint_slots, 1)
+        ckpt_pool.free(held)
+        self.assertTrue(budget.reserve_checkpoint_tracking(r1))
+        self.assertEqual(budget.pending_checkpoint_slots, 2)
+
         # Acquire 2 concurrent requests into a 2-slot active BF16 pool!
         storage.acquire(table, [r0, r1], [0, 1])
         self.assertEqual(active_slots.available_size(), 0)
