@@ -690,6 +690,7 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
             linear = SimpleNamespace(
                 needs_cpu_seq_lens=False,
                 supports_prefill_graph_extend=lambda: False,
+                supports_retained_recurrent_state=False,
             )
             attn_backend = HybridLinearAttnBackend(dsa, linear, [0])
         else:
