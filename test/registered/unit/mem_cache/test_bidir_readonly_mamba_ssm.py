@@ -14,6 +14,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.mem_cache.kv.track_slots import StateTrackMetadata
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import publish, reset_context
@@ -47,6 +48,7 @@ def _req(
         beam_group=beam_group,
         session=session,
         kv=SimpleNamespace(
+            holds_mamba=True,
             mamba_cow_src_index=(
                 torch.tensor([src_slot], dtype=torch.int32)
                 if src_slot is not None
@@ -69,8 +71,10 @@ def _batch(
         reqs=[],
         forward_mode=forward_mode,
         has_bidir_reqs=has_bidir_reqs,
-        mamba_track_mask=track_mask,
-        mamba_prefill_track_mask_cpu=track_mask_cpu,
+        state_track_metadata=StateTrackMetadata(
+            mask=track_mask,
+            mask_cpu=track_mask_cpu,
+        ),
     )
 
 
@@ -113,10 +117,14 @@ class TestBidirReadonlyMambaSSM(CustomTestCase):
                     _req(src_slot=5, dst_slot=10 + i, **req_kwargs) for i in range(4)
                 ]
                 b = _batch(**extra)
-                b._collect_deferred_mamba_cow_and_clear(reqs)
-                self.assertIsNotNone(b.mamba_readonly_ssm_indices)
-                self.assertEqual(b.mamba_readonly_ssm_indices.tolist(), [5, 5, 5, 5])
-                self.assertEqual(b.mamba_cow_dst_indices.tolist(), [10, 11, 12, 13])
+                b._take_pending_state_init(reqs)
+                self.assertIsNotNone(b.pending_state_init.readonly_ssm_indices)
+                self.assertEqual(
+                    b.pending_state_init.readonly_ssm_indices.tolist(), [5, 5, 5, 5]
+                )
+                self.assertEqual(
+                    b.pending_state_init.cow_destinations.tolist(), [10, 11, 12, 13]
+                )
 
     def test_hybrid_wrapper_exposes_method_and_keeps_verify_property(self):
         from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
@@ -192,8 +200,8 @@ class TestBidirReadonlyMambaSSM(CustomTestCase):
         }
         for name, (b, reqs) in cases.items():
             with self.subTest(name):
-                b._collect_deferred_mamba_cow_and_clear(reqs)
-                self.assertIsNone(b.mamba_readonly_ssm_indices)
+                b._take_pending_state_init(reqs)
+                self.assertIsNone(b.pending_state_init.readonly_ssm_indices)
 
         for mode in ("prefill", "decode"):
             with (
@@ -204,18 +212,16 @@ class TestBidirReadonlyMambaSSM(CustomTestCase):
                 ),
             ):
                 b = _batch()
-                b._collect_deferred_mamba_cow_and_clear([_req()])
-                self.assertIsNone(b.mamba_readonly_ssm_indices)
+                b._take_pending_state_init([_req()])
+                self.assertIsNone(b.pending_state_init.readonly_ssm_indices)
 
         with patch(
             "sglang.srt.managers.schedule_batch.get_spec",
             return_value=SimpleNamespace(speculative_algorithm="DFLASH"),
         ):
             b = _batch()
-            b._collect_deferred_mamba_cow_and_clear(
-                [_req(is_prefill_only=False, max_new_tokens=1)]
-            )
-            self.assertIsNone(b.mamba_readonly_ssm_indices)
+            b._take_pending_state_init([_req(is_prefill_only=False, max_new_tokens=1)])
+            self.assertIsNone(b.pending_state_init.readonly_ssm_indices)
 
     def test_model_runner_disables_readonly_ssm_when_prefill_graph_replays(self):
         for can_run_graph in (True, False):
