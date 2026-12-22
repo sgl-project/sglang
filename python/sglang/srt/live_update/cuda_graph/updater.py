@@ -192,7 +192,9 @@ def _check_op_communication(entries: Sequence[GraphEntry], swaps) -> None:
                     )
 
 
-def _check_source_coverage(entries: Sequence[GraphEntry], gp: GraphPlan) -> None:
+def _check_source_coverage(
+    entries: Sequence[GraphEntry], gp: GraphPlan, *, hits: Optional[list] = None
+) -> None:
     """Every live launch from a replaced build needs one exact mapping, even on an apparent KEEP."""
     modules = set(gp.source_modules)
     site_modules = {(False, s.op): s.source_modules for s in gp.op_swaps}
@@ -212,6 +214,7 @@ def _check_source_coverage(entries: Sequence[GraphEntry], gp: GraphPlan) -> None
     owners = {}
     for entry in entries:
         pdl_targets = {}
+        matched = []
         # An op name alone cannot claim every launch of a CUfunction. Bind only
         # the nodes of this recorded call, and only to its own adapter's builds.
         claimed = {}
@@ -234,6 +237,8 @@ def _check_source_coverage(entries: Sequence[GraphEntry], gp: GraphPlan) -> None
                 raise GraphUpdateRefused(f"cannot check source coverage of {kind} node")
             k = driver.kernel_node_at(node)
             func = k.func
+            if hits is not None and func in by_func:
+                matched.append(k)
             if func not in owners:
                 owners[func] = driver.func_module(func)
             owner = owners[func]
@@ -269,6 +274,8 @@ def _check_source_coverage(entries: Sequence[GraphEntry], gp: GraphPlan) -> None
                     raise GraphUpdateRefused(str(exc)) from exc
                 if signature != pdl_targets[int(dst)]:
                     raise GraphUpdateRefused("unverified activation PDL dependency")
+        if hits is not None and matched:
+            hits.append((entry, matched))
 
 
 def _check_private_coverage(
@@ -634,8 +641,18 @@ class CudaGraphUpdater:
         entries = self.registry.entries()
         if gp.op_swaps:
             _check_op_communication(entries, gp.op_swaps)
+        hits = None
         if gp.source_modules or (gp.swaps and (gp.op_swaps or gp.region_swaps)):
-            _check_source_coverage(entries, gp)
+            # Coverage already visits every node. Only plain PATCH uses exactly
+            # these handles: launch checks must also see same-name kernels.
+            if (
+                gp.action is GraphAction.PATCH
+                and gp.swaps
+                and not (gp.edits or gp.op_swaps or gp.region_swaps)
+                and all(s.verified_launches is None for s in gp.swaps)
+            ):
+                hits = []
+            _check_source_coverage(entries, gp, hits=hits)
         tmp_graphs, relaunch, workspaces = self._relaunch_ops(gp, entries, op_impls)
         receipt.scratch_bytes = sum(
             buf.numel()
@@ -643,12 +660,13 @@ class CudaGraphUpdater:
             for name, buf in buffers.items()
             if entry.scratch.get(name) is not buf
         )
-        hits = [
-            (e, ks)
-            for e in entries
-            if (ks := self._targets(e.template, gp)) or id(e) in relaunch
-        ]
+        if hits is None:
+            hits = [(e, self._targets(e.template, gp)) for e in entries]
+            hits = [(e, ks) for e, ks in hits if ks or id(e) in relaunch]
         self._gate(gp, hits)
+        # Drop borrowed kernelParams before any SetParams or clone. Only node
+        # handles survive the checks, and only for this apply on this template.
+        hits = [(e, [k.node for k in ks]) for e, ks in hits]
         if replay_checks is not None and (
             not hits or set(replay_checks) != {e.graph() for e, _ in hits}
         ):
@@ -665,8 +683,6 @@ class CudaGraphUpdater:
                     # Register before the first mutation, including partial failures.
                     rec = _Patched(e, driver.clone(e.template) if op_edits else None)
                     receipt._patched.append(rec)
-                    # Reuse only this apply's fresh matches. Never retain driver-owned
-                    # parameter pointers across a SetParams, a clone, or a plan/agree.
                     receipt.nodes += self._edit(
                         e.template, gp, rec.undo, receipt._keep, targets=targets
                     )
@@ -679,6 +695,7 @@ class CudaGraphUpdater:
                                 rec.undo.append(
                                     (old_n, arguments.node_params(old_k, old_args))
                                 )
+                                del old_k
                                 rec.attr_undo.append(
                                     (
                                         old_n,
@@ -1034,21 +1051,24 @@ class CudaGraphUpdater:
         n = 0
         serialize = set()
         if targets is None:
-            targets = driver.kernel_nodes(template) if gp.swaps else ()
-        for k in targets:
+            # A clone has its own handles. Resolve them on the clone itself.
+            targets = [k.node for k in self._targets(template, gp)] if gp.swaps else ()
+        for node in targets:
+            k = driver.kernel_node_at(node)
             swap = next((s for s in gp.swaps if _matches(k, s.old)), None)
             if swap is None:
                 continue
             args = arguments.OwnedArgs(k)
             keep.append(args)
             if undo is not None:
-                undo.append((k.node, arguments.node_params(k, args)))
-            driver.set_params(
-                k.node,
-                arguments.node_params(k, args, func=swap.new.func, launch=swap.launch),
+                undo.append((node, arguments.node_params(k, args)))
+            params = arguments.node_params(
+                k, args, func=swap.new.func, launch=swap.launch
             )
+            del k
+            driver.set_params(node, params)
             if gp.region_swaps and any(e.kernel == swap.new for e in gp.edits):
-                serialize.add(int(k.node))
+                serialize.add(int(node))
             n += 1
         if gp.region_swaps and gp.edits:
             # Only derived SERIALIZE_INPUTS edits are allowed. The target

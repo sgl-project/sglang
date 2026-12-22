@@ -1132,6 +1132,11 @@ class TestCudaGraphPlan(CustomTestCase):
         ]
         with (
             patch.object(driver, "kernel_nodes", return_value=nodes),
+            patch.object(
+                driver,
+                "kernel_node_at",
+                side_effect={k.node: k for k in nodes}.__getitem__,
+            ),
             patch.object(arguments, "OwnedArgs"),
             patch.object(arguments, "node_params"),
             patch.object(driver, "set_params") as repoint,
