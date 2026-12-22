@@ -18,13 +18,17 @@ from fastapi import (
     Request,
     UploadFile,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     SamplingParams,
     generate_request_id,
 )
 from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.entrypoints.local_media import (
+    admit_media,
+    request_media_scope,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.prompt_enhancement import (
     maybe_enhance_prompt,
 )
@@ -61,12 +65,10 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.video_progress import (
     VIDEO_PROGRESS,
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
+from sglang.multimodal_gen.runtime.observability.logging import log_generation_failure
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    init_logger,
-    log_generation_failure,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.observability.trace import extract_trace_headers
 
 logger = init_logger(__name__)
@@ -116,7 +118,11 @@ _MULTIPART_EXTRA_FORM_FIELDS = (
     "cfg_gate_step",
     "enable_cache_dit",
     "quality",
+    "preview_interval",
     "skip_softmax_params",
+    "step_precision",
+    "ulysses_comm_quantization",
+    "vae_decoder",
 )
 
 
@@ -149,9 +155,13 @@ def _merge_multipart_extra_form_fields(
     extra_from_form: Dict[str, Any],
     sampling_params_cls: type[SamplingParams],
 ) -> None:
+    model_fields = get_declared_request_extra_fields(sampling_params_cls, "video")
     for key in _multipart_extra_form_keys(sampling_params_cls):
         if key in raw_form:
             extra_from_form[key] = parse_form_extra_value(raw_form[key])
+        elif key in model_fields and f"{key}[]" in raw_form:
+            # The OpenAI SDK encodes list extras as repeated name[] form fields.
+            extra_from_form[key] = raw_form.getlist(f"{key}[]")
 
 
 def _multipart_video_extras(
@@ -276,12 +286,19 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
         "enable_teacache": request.enable_teacache,
         "use_diffusion_decoder": request_extra_value(request, "use_diffusion_decoder"),
         "enable_cache_dit": request_extra_value(request, "enable_cache_dit"),
+        "vae_decoder": request_extra_value(request, "vae_decoder"),
+        "preview_interval": request_extra_value(request, "preview_interval"),
         "cache_dit_params": request_extra_value(request, "cache_dit_params"),
         "cfg_gate_step": request_extra_value(request, "cfg_gate_step"),
         "attention_backend_override": request_extra_value(
             request, "attention_backend_override"
         ),
         "skip_softmax_params": request_extra_value(request, "skip_softmax_params"),
+        "lora": request_field_value(request, "lora"),
+        "step_precision": request_extra_value(request, "step_precision"),
+        "ulysses_comm_quantization": request_extra_value(
+            request, "ulysses_comm_quantization"
+        ),
         "enable_frame_interpolation": request.enable_frame_interpolation,
         "frame_interpolation_exp": request.frame_interpolation_exp,
         "frame_interpolation_scale": request.frame_interpolation_scale,
@@ -355,7 +372,9 @@ async def _dispatch_job_async(
     scheduler_batches: list[Req] | None = None,
     output_persistent: bool = True,
 ) -> None:
-    from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
+    from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+        async_scheduler_client,
+    )
 
     try:
         save_file_path_list, result = await process_generation_batch(
@@ -449,6 +468,8 @@ async def create_video(
     input_reference: Optional[UploadFile] = File(None),
     reference_url: Optional[str] = Form(None),
     video_reference: Optional[UploadFile] = File(None),
+    audio_reference: Optional[UploadFile] = File(None),
+    reference_image_files: Optional[list[UploadFile]] = File(None),
     video_url: Optional[str] = Form(None),
     video_path: Optional[str] = Form(None),
     model: Optional[str] = Form(None),
@@ -509,12 +530,48 @@ async def create_video(
             sampling_params_cls=sampling_params_cls,
         )
 
-    async with AsyncExitStack() as resources:
+    async with AsyncExitStack() as resources, AsyncExitStack() as admission:
+        admission.enter_context(request_media_scope(resources))
         uploads_dir = resources.enter_context(
             temp_dir_if_disabled(server_args.input_save_path)
         )
         try:
             if is_multipart:
+                if reference_image_files:
+                    if "reference_images" not in get_declared_request_extra_fields(
+                        sampling_params_cls, "video"
+                    ):
+                        raise ValueError(
+                            "The selected model does not accept ordered reference images"
+                        )
+                    if (
+                        input_reference
+                        or reference_url
+                        or extra_from_form.get("reference_images") is not None
+                    ):
+                        raise ValueError(
+                            "Supply reference_image_files as the only image references"
+                        )
+                    extra_from_form["reference_images"] = [
+                        await save_first_input_image(
+                            image, f"{request_id}_ref_{index}", uploads_dir
+                        )
+                        for index, image in enumerate(reference_image_files)
+                    ]
+                if audio_reference is not None:
+                    if "audio_path" not in get_declared_request_extra_fields(
+                        sampling_params_cls, "video"
+                    ):
+                        raise ValueError(
+                            "The selected model does not accept an audio upload"
+                        )
+                    if extra_from_form.get("audio_path") is not None:
+                        raise ValueError(
+                            "Supply only one of audio_reference and audio_path"
+                        )
+                    extra_from_form["audio_path"] = await save_first_input_image(
+                        audio_reference, f"audio_{request_id}", uploads_dir
+                    )
                 video_input_path = None
                 image_sources = merge_image_input_list(input_reference, reference_url)
                 if video_reference is not None:
@@ -571,6 +628,11 @@ async def create_video(
                     for key, value in extra_from_form.items()
                     if key not in request_field_names
                 }
+                # Let the request schema supply its default when duration is omitted.
+                # Model hooks can then honor their own duration via model_fields_set.
+                seconds_val = form_value("seconds", seconds)
+                if seconds_val is not None:
+                    extra_request_fields["seconds"] = seconds_val
                 fps_val = form_value("fps", fps)
                 num_frames_val = form_value("num_frames", num_frames)
                 width_val = form_value("width", width)
@@ -596,7 +658,6 @@ async def create_video(
                     num_outputs_per_prompt=form_value(
                         "num_outputs_per_prompt", num_outputs_per_prompt
                     ),
-                    seconds=form_value("seconds", seconds) or 4,
                     size=form_value("size", size),
                     fps=fps_val,
                     num_frames=num_frames_val,
@@ -641,6 +702,7 @@ async def create_video(
                     output_path=form_value("output_path", output_path),
                     perf_dump_path=form_value("perf_dump_path", perf_dump_path),
                     diffusers_kwargs=form_value("diffusers_kwargs", None),
+                    lora=form_value("lora", None),
                     **extra_request_fields,
                 )
             else:
@@ -709,7 +771,11 @@ async def create_video(
                 req.prompt,
                 enabled=req.enhance_prompt,
                 task="video",
-                image_paths=[image_path] if image_path else None,
+                image_paths=(
+                    [admit_media(image_path)]
+                    if req.enhance_prompt and image_path
+                    else None
+                ),
             )
             sampling_params = _build_video_sampling_params(request_id, req)
 
@@ -841,6 +907,15 @@ def _select_lidar_artifact_path(job: dict, variant: str | None) -> str | None:
     return files.get(variant) if isinstance(files, dict) else None
 
 
+def _preview_output_index(variant: str | None) -> int | None:
+    """Output index of a ``preview`` / ``preview_<n>`` content variant."""
+    if variant == "preview":
+        return 0
+    if variant and variant.startswith("preview_") and variant[8:].isdigit():
+        return int(variant[8:])
+    return None
+
+
 @router.get("/{video_id}/content")
 async def download_video_content(
     video_id: str = Path(...), variant: Optional[str] = Query(None)
@@ -848,6 +923,18 @@ async def download_video_content(
     job = await VIDEO_STORE.get(video_id)
     if not job:
         raise HTTPException(status_code=404, detail="Video not found")
+
+    preview_output = _preview_output_index(variant)
+    if preview_output is not None:
+        preview = await VIDEO_STORE.get_preview(video_id, preview_output)
+        if preview is None:
+            raise HTTPException(status_code=404, detail="No preview available")
+        media_type, payload = preview
+        return Response(
+            content=payload,
+            media_type=media_type,
+            headers={"Cache-Control": "no-store"},
+        )
 
     if job.get("status") != "completed":
         raise HTTPException(status_code=404, detail="Video output is not available")
