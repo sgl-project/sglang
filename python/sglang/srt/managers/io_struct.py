@@ -59,6 +59,7 @@ from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.incremental_detokenize import DetokenizeHeader
 from sglang.srt.managers.kv_hints import KvHintsEnvelope, decode_kv_hints_envelope
 from sglang.srt.managers.req_types import (
+    InitialReasoningStateType,
     MultimodalProcessorOutput,
     ReturnHiddenStatesMode,
     SamplingLogprobsMode,
@@ -187,6 +188,14 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     # first (new media, another cache_salt) shares nothing. A hybrid model that
     # cannot save its recurrent state at an exact depth aborts the request.
     share_history: Optional[bool] = None
+    # Attention-eviction sessions only: truncate full-attention KV back to this
+    # token length on commit while keeping all recurrent states intact.
+    evict_attention_to: Optional[int] = None
+    # Attention-eviction generation turns only: if the first generated token is
+    # in this list, keep the full turn instead of truncating to evict_attention_to.
+    evict_attention_keep_first_token_ids: Optional[List[int]] = None
+    # Exact three-axis MRoPE positions for this request's appended input tokens.
+    mrope_positions: Optional[List[List[int]]] = None
 
 
 # Type definitions for multimodal input data
@@ -404,6 +413,9 @@ class GenerateReqInput:
     background: bool = False
     # Require reasoning for the request (hybrid reasoning model only)
     require_reasoning: bool = False
+    # Single-source initial reasoning state computed at serving ingress
+    # ("closed" | "open" | "self_opened"); None falls back to require_reasoning.
+    initial_reasoning_state: Optional[InitialReasoningStateType] = None
     # Per-request thinking budget. Requires strict thinking so the runtime can
     # enforce the limit rather than silently treating it as metadata.
     max_thinking_tokens: Optional[int] = None
@@ -1258,6 +1270,7 @@ class GenerateReqInput:
             conversation_id=self.conversation_id,
             http_worker_ipc=self.http_worker_ipc,
             require_reasoning=self.require_reasoning,
+            initial_reasoning_state=self.initial_reasoning_state,
             max_thinking_tokens=self.max_thinking_tokens,
             priority=self.priority,
             extra_key=self.extra_key[i] if self.extra_key is not None else None,
@@ -1419,6 +1432,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     external_cache_store_start: Optional[int] = None
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
+    initial_reasoning_state: Optional[InitialReasoningStateType] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = encode_object_fields(self.mm_inputs)
@@ -2917,6 +2931,7 @@ class OpenSessionReqInput(BaseReq, kw_only=True):
     session_id: Optional[str] = None
     streaming: Optional[bool] = None
     timeout: Optional[float] = None
+    attention_eviction: bool = False
 
 
 class CloseSessionReqInput(BaseReq, kw_only=True):

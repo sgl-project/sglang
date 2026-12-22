@@ -214,7 +214,10 @@ def test_multi_rank_transport_exports_only_ipc_shareable_buffers():
         patch(f"{_MULTI}.dist.get_rank", return_value=0),
         patch(f"{_MULTI}.dist.get_world_size", return_value=2),
         patch(f"{_MULTI}.dist.all_reduce"),
-        patch(f"{_MULTI}._member_devices", return_value=[0, 1]),
+        patch(
+            f"{_MULTI}._member_devices_and_profile",
+            return_value=([0, 1], (132, (9, 0))),
+        ),
         patch(f"{_MULTI}._StreamMemOps"),
         patch(f"{_MULTI}.load_ipc_a2a_sync"),
         patch("ctypes.CDLL"),
@@ -270,7 +273,10 @@ def test_multi_rank_transport_requires_a_peer_write_that_lands(lands):
         patch(f"{_MULTI}.dist.get_world_size", return_value=2),
         patch(f"{_MULTI}.dist.all_reduce"),
         patch(f"{_MULTI}.dist.barrier"),
-        patch(f"{_MULTI}._member_devices", return_value=[0, 1]),
+        patch(
+            f"{_MULTI}._member_devices_and_profile",
+            return_value=([0, 1], (132, (9, 0))),
+        ),
         patch(f"{_MULTI}._StreamMemOps", return_value=memops),
         patch(f"{_MULTI}.load_ipc_a2a_sync"),
         patch("ctypes.CDLL"),
