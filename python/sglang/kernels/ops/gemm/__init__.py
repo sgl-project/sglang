@@ -65,14 +65,11 @@ for _name in ("npu_w8a8_block_fp8_linear", "npu_w8a8_block_fp8_grouped_matmul"):
     )
 del _name
 
-
-register_kernel(
-    KernelSpec(
-        op="gemm.fp8_scaled_mm_cpu",
-        backend=KernelBackend.AOT,
-        target="sglang.kernels.ops.gemm:fp8_scaled_mm_cpu",
-        capabilities=frozenset({CapabilityRequirement.CPU}),
-    )
+register_op(
+    "gemm.fp8_scaled_mm_cpu",
+    KernelBackend.AOT,
+    frozenset({CapabilityRequirement.CPU}),
+    target="sglang.kernels.ops.gemm:fp8_scaled_mm_cpu",
 )
 
 
