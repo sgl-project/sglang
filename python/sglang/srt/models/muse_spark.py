@@ -94,6 +94,9 @@ from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
     _pre_expert_rms_norm,
     refresh_post_expert_norms,
 )
+from sglang.srt.layers.muse_spark.muse_spark_gemm_tactics import (
+    get_concurrent_pooler_tactics,
+)
 from sglang.srt.layers.muse_spark.muse_spark_layers import (
     MuseSpark1xNormPreservingResidualConnection,
     MuseSpark1xRMSNorm,
@@ -104,7 +107,10 @@ from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     init_fused_w4a16_runtime,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+from sglang.srt.layers.quantization.unquant import (
+    bf16_gemm_dispatch,
+    bf16_gemm_with_custom_tactic,
+)
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
@@ -857,6 +863,9 @@ class MuseSpark1xMoE(nn.Module):
         else:
             self.pre_expert_proj = None
             self.post_expert_proj = None
+        self._pooler_custom_tactics = (
+            get_concurrent_pooler_tactics() if self.pre_expert_proj is not None else {}
+        )
         if (
             self.pre_expert_proj is not None
             and self.tp_size in (4, 8)
@@ -1166,13 +1175,21 @@ class MuseSpark1xMoE(nn.Module):
             )
             and self._fuse_ag_norm_quant(hidden_states)
         ):
+            comm = muse_workspace()
             fp4, sf = gemm_ag_norm_fp4_quant(
-                muse_workspace(),
+                comm,
                 hidden_states,
                 self.pre_expert_proj.weight,
                 self.experts._pre_norm_weight(self.pre_expert_norm),
                 self.pre_expert_norm.eps,
                 self.experts.w13_input_scale_quant,
+                custom_tactic=self._pooler_custom_tactics.get(
+                    (
+                        hidden_states.shape[0],
+                        self.expert_hidden_size // comm.world_size,
+                        self.hidden_size,
+                    )
+                ),
             )
             prepared_input = (fp4, sf, None)
             # The experts read only its row count and dtype.
@@ -1335,14 +1352,34 @@ class MuseSpark1xMoE(nn.Module):
             tp_size=self.tp_size,
             sp_active=sp_active,
         ):
-            expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+            expert_input = gemm_ag(
+                comm,
+                hidden_states,
+                self.pre_expert_proj.weight,
+                custom_tactic=self._pooler_custom_tactics.get(
+                    (
+                        hidden_states.shape[0],
+                        self.expert_hidden_size // comm.world_size,
+                        self.hidden_size,
+                    )
+                ),
+            )
         else:
             expert_input = glue.sliced_prefill_projection(
                 hidden_states, self.pre_expert_proj.weight
             )
         if expert_input is None:
-            expert_input = bf16_gemm_dispatch(
-                hidden_states, self.pre_expert_proj.weight, None
+            expert_input = bf16_gemm_with_custom_tactic(
+                hidden_states,
+                self.pre_expert_proj.weight,
+                None,
+                self._pooler_custom_tactics.get(
+                    (
+                        hidden_states.shape[0],
+                        self.expert_hidden_size,
+                        self.hidden_size,
+                    )
+                ),
             )
         return expert_input
 
