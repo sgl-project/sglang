@@ -94,6 +94,7 @@ from sglang.srt.layers.attention.mqa_logits_utils import (
 )
 from sglang.srt.layers.layernorm import LayerNorm, RMSNorm
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
@@ -3033,6 +3034,25 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     @property
     def topk_output_width(self):
         return self.index_topk
+
+    def takes_front_query(self, *, x, forward_batch: ForwardBatch) -> bool:
+        # Mirrors the returns and branches ahead of rocm_nope_prologue in forward_cuda.
+        in_graph_split_op = _is_in_piecewise_or_breakable_cuda_graph()
+        weights_proj_lora = not self.use_dsa_indexer_fusion and isinstance(
+            self.weights_proj, BaseLayerWithLoRA
+        )
+        return (
+            self.rocm_nope_prologue is not None
+            and not in_graph_split_op
+            and not self.use_gfx950_fused_indexer
+            and self._wk_gate_weight is None
+            and self.rocm_nope_prologue.applies(
+                x, forward_batch, in_graph_split_op, weights_proj_lora
+            )
+            and not _skips_eager_idle(forward_batch)
+            and not self._aiter_fused_fp8_active(forward_batch)
+            and not self._should_skip_logits_computation(forward_batch)
+        )
 
     def forward_cuda(
         self,

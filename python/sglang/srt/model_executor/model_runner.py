@@ -131,6 +131,7 @@ from sglang.srt.layers.cp.utils import (
     is_cp_active,
     is_mla_cp_enabled,
 )
+from sglang.srt.layers.dcp.merged_q_proj import prepare_merged_q_proj
 from sglang.srt.layers.dcp.prefill_route import init_dcp_prefill_crossover
 from sglang.srt.layers.dp_attention import (
     get_dp_tp_group,
@@ -1484,6 +1485,7 @@ class ModelRunner:
 
         if get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj:
             self._prepare_replicated_q_proj()
+            prepare_merged_q_proj(model=self.model)
         if get_parallel().dcp_enabled:
             # The owned route reads the replicated buffers prepared above.
             init_dcp_prefill_crossover(

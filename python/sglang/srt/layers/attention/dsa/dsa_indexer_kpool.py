@@ -142,6 +142,9 @@ def _mqa_logits_row_chunks(
 
 
 class IndexerKPool(MultiPlatformOp):
+    # Read by the ROCm MLA forward for either indexer class; only Indexer has one.
+    rocm_nope_prologue = None
+
     def __init__(
         self,
         hidden_size: int,

@@ -2697,6 +2697,8 @@ class DeepseekV2AttentionMLA(
         # Full-head bf16 w_vc for project-before-merge: the V up-projection runs
         # on every group head before the DCP a2a, so the wire carries v_head_dim.
         self.w_vc_qrep = None
+        # [q_b_proj_qrep | indexer.wq_b]; both sources are views of its rows.
+        self._q_b_qrep_wq_b_merged = None
 
         self.w_scale_k = None
         self.w_scale_v = None
