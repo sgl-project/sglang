@@ -196,10 +196,6 @@ pub(super) fn check_total_tokens(g: &mut GenerateRequest, limits: &Limits) -> Re
         }
         input_ids.truncate(limits.max_req_input_len as usize);
     }
-    // Python counts the reserved slots as part of the input in the total, so a
-    // request can be rejected for them even when the prompt alone fits.
-    let input_token_num =
-        g.input_ids.as_ref().map_or(0, |ids| ids.len()) as u64 + limits.num_reserved_tokens;
 
     if g.max_new_tokens_defaulted {
         return Ok(()); // not the client's value → the scheduler clamps it
@@ -207,21 +203,34 @@ pub(super) fn check_total_tokens(g: &mut GenerateRequest, limits: &Limits) -> Re
     let Some(max_new_tokens) = g.sampling_params.max_new_tokens else {
         return Ok(()); // no cap requested → nothing to add to the input length
     };
+    let input_token_num = g.input_ids.as_ref().map_or(0, |ids| ids.len()) as u64;
     let total = input_token_num.saturating_add(max_new_tokens.max(0) as u64);
-    if total <= limits.max_req_len {
+    let reserved = limits.num_reserved_tokens;
+    if total.saturating_add(reserved) <= limits.max_req_len {
         return Ok(());
     }
+    let context_max_new_tokens = limits
+        .max_req_len
+        .saturating_sub(input_token_num)
+        .saturating_sub(reserved) as i64;
     if !limits.allow_auto_truncate {
+        let reservation = if reserved > 0 {
+            format!(
+                " With {reserved} tokens reserved for speculative decoding, \
+                 at most {context_max_new_tokens} completion tokens fit."
+            )
+        } else {
+            String::new()
+        };
         return Err(Error::Validation(format!(
             "Requested token count exceeds the model's maximum context length. {} You \
              requested a total of {total} tokens: {input_token_num} \
              tokens from the input messages and {max_new_tokens} tokens for the \
-             completion. Please reduce the number of tokens in the input messages or \
+             completion.{reservation} Please reduce the number of tokens in the input messages or \
              the completion to fit within the limit.",
             context_length_sentence(limits.max_req_len)
         )));
     }
-    let context_max_new_tokens = limits.max_req_len.saturating_sub(input_token_num) as i64;
     // Re-check what the clamp can break. `verify` already ran (in Normalizing), so
     // lowering `max_new_tokens` here can leave `min_new_tokens > max_new_tokens` —
     // and `is_normalized: true` stops the scheduler from re-verifying, so nothing
