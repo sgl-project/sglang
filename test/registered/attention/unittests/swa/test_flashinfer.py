@@ -232,6 +232,38 @@ class TestFlashInferSWAAttentionBackendCorrectness(CustomTestCase):
             actual, actual.new_full((7, 4, 128), 8), atol=0.04, rtol=0
         )
 
+    def test_dflash_cuda_graph_plan_matches_device_indices(self):
+        plan = fb.fast_prefill_plan
+
+        def check_plan(wrapper, qo_indptr, paged_kv_indptr, *args, **kwargs):
+            qo = qo_indptr.cpu()
+            kv = paged_kv_indptr.cpu()
+            torch.testing.assert_close(kwargs["qo_indptr_host"], qo)
+            torch.testing.assert_close(kwargs["kv_indptr_host"], kv)
+            torch.testing.assert_close(kwargs["kv_lens_host"], kv.diff())
+            return plan(wrapper, qo_indptr, paged_kv_indptr, *args, **kwargs)
+
+        for case, topk, kind in self.SPEC_VERIFY_CUDA_GRAPH_CASES:
+            if kind != "dflash":
+                continue
+            for pad_style in ("small_real", "prod_fill"):
+                with (
+                    self.subTest(case=case.name, pad_style=pad_style),
+                    patch.object(
+                        fb, "fast_prefill_plan", side_effect=check_plan
+                    ) as checked,
+                ):
+                    run_dense_spec_verify_cuda_graph_case(
+                        self,
+                        case,
+                        topk=topk,
+                        spec_kind=kind,
+                        head_dim=self.HEAD_DIM,
+                        hidden_size=self.HIDDEN_SIZE,
+                        pad_style=pad_style,
+                    )
+                    checked.assert_called()
+
     # Layout-robustness. See dense/test_triton.py for the full rationale.
     # The default `shuffled_pages` is already exercised by
     # test_projected_swa_attention_cases on the existing case list.
@@ -322,79 +354,20 @@ class TestFlashInferSWAAttentionBackendCorrectness(CustomTestCase):
 
     def test_runner_mode_spec_verify_cuda_graph_cases(self):
         for case, topk, spec_kind in self.SPEC_VERIFY_CUDA_GRAPH_CASES:
-            if spec_kind != "dflash":
-                with self.subTest(
-                    case=case.name,
-                    backend=case.backend,
+            with self.subTest(
+                case=case.name,
+                backend=case.backend,
+                topk=topk,
+                spec_kind=spec_kind,
+            ):
+                run_dense_spec_verify_cuda_graph_case(
+                    self,
+                    case,
                     topk=topk,
                     spec_kind=spec_kind,
-                ):
-                    run_dense_spec_verify_cuda_graph_case(
-                        self,
-                        case,
-                        topk=topk,
-                        spec_kind=spec_kind,
-                        head_dim=self.HEAD_DIM,
-                        hidden_size=self.HIDDEN_SIZE,
-                    )
-                continue
-
-            for pad_style in ("small_real", "prod_fill"):
-                with self.subTest(
-                    case=case.name,
-                    backend=case.backend,
-                    topk=topk,
-                    spec_kind=spec_kind,
-                    pad_style=pad_style,
-                ):
-                    orig_fast = fb.fast_prefill_plan
-                    recorded = []
-
-                    def spy_fast_prefill_plan(
-                        wrapper, qo_indptr, paged_kv_indptr, *args, **kwargs
-                    ):
-                        recorded.append(
-                            (
-                                qo_indptr.detach().cpu().clone(),
-                                paged_kv_indptr.detach().cpu().clone(),
-                                kwargs["qo_indptr_host"].clone(),
-                                kwargs["kv_indptr_host"].clone(),
-                                kwargs["kv_lens_host"].clone(),
-                            )
-                        )
-                        return orig_fast(
-                            wrapper, qo_indptr, paged_kv_indptr, *args, **kwargs
-                        )
-
-                    with patch.object(fb, "fast_prefill_plan", spy_fast_prefill_plan):
-                        run_dense_spec_verify_cuda_graph_case(
-                            self,
-                            case,
-                            topk=topk,
-                            spec_kind=spec_kind,
-                            head_dim=self.HEAD_DIM,
-                            hidden_size=self.HIDDEN_SIZE,
-                            pad_style=pad_style,
-                        )
-
-                    self.assertGreater(
-                        len(recorded),
-                        0,
-                        "SWA DFLASH_VERIFY CUDA graph replay must run fast_prefill_plan",
-                    )
-                    for qo_dev, kv_dev, qo_host, kv_host, kv_lens_host in recorded:
-                        self.assertTrue(
-                            torch.equal(qo_host, qo_dev),
-                            f"qo_indptr mismatch: host={qo_host.tolist()} vs device={qo_dev.tolist()}",
-                        )
-                        self.assertTrue(
-                            torch.equal(kv_host, kv_dev),
-                            f"kv_indptr mismatch: host={kv_host.tolist()} vs device={kv_dev.tolist()}",
-                        )
-                        self.assertTrue(
-                            torch.equal(kv_lens_host, kv_dev.diff()),
-                            f"kv_lens mismatch: host={kv_lens_host.tolist()} vs device={kv_dev.diff().tolist()}",
-                        )
+                    head_dim=self.HEAD_DIM,
+                    hidden_size=self.HIDDEN_SIZE,
+                )
 
 
 if __name__ == "__main__":

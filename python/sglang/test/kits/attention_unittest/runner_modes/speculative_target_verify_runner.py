@@ -311,6 +311,10 @@ def _make_spec_verify_input(
     if spec_kind == "dflash":
         if topk != 1:
             raise ValueError("DFlash verify is linear and expects topk=1.")
+        # DFlash includes the draft window in host lengths only.
+        host_lens = [prefix + draft_token_num for prefix in case.prefix_lens]
+        batch.seq_lens_cpu = torch.tensor(host_lens, dtype=torch.int32, device="cpu")
+        batch.seq_lens_sum = sum(host_lens)
         if (
             case.backend == "flashinfer"
             and getattr(case, "sliding_window_size", None) is not None
@@ -381,25 +385,11 @@ def _make_eagle_verify_input(
     )
 
 
-def _prepare_target_verify_batch(
-    batch,
-    case,
-    device: str,
-    *,
-    spec_kind: SpecVerifyKind = "eagle",
-) -> None:
+def _prepare_target_verify_batch(batch, case, device: str) -> None:
     prefix_lens = torch.tensor(case.prefix_lens, dtype=torch.int32, device=device)
     batch.seq_lens = prefix_lens
-    if spec_kind == "dflash":
-        # Production DFLASH_VERIFY callers (dflash_worker_v2, dspark_draft,
-        # dspark_verify) pass host seq_lens_cpu = prefix + draft_token_num
-        # while device seq_lens carries the committed prefix alone.
-        draft_token_num = _check_target_verify_case(case)
-        host_lens = [p + draft_token_num for p in case.prefix_lens]
-    else:
-        host_lens = list(case.prefix_lens)
-    batch.seq_lens_cpu = torch.tensor(host_lens, dtype=torch.int32, device="cpu")
-    batch.seq_lens_sum = sum(host_lens)
+    batch.seq_lens_cpu = torch.tensor(case.prefix_lens, dtype=torch.int32, device="cpu")
+    batch.seq_lens_sum = sum(case.prefix_lens)
 
 
 def _target_verify_expected_output(
@@ -435,7 +425,7 @@ def _prepare_spec_verify_batch(
     spec_kind: SpecVerifyKind,
     device: str,
 ) -> None:
-    _prepare_target_verify_batch(batch, case, device, spec_kind=spec_kind)
+    _prepare_target_verify_batch(batch, case, device)
     batch.spec_info = _make_spec_verify_input(
         case,
         batch,
@@ -541,9 +531,7 @@ def run_dense_spec_verify_case(
         dtype=dtype,
         device=device,
     )
-    _prepare_target_verify_batch(
-        fixture.forward_batch, case, device, spec_kind=spec_kind
-    )
+    _prepare_target_verify_batch(fixture.forward_batch, case, device)
     reference_case, masks_by_req = _expected_case_and_masks_for_spec_verify(
         case,
         topk=topk,
@@ -663,9 +651,7 @@ def run_gdn_eagle_verify_case(
         dtype=dtype,
         device=device,
     )
-    _prepare_target_verify_batch(
-        fixture.forward_batch, case, device, spec_kind=spec_kind
-    )
+    _prepare_target_verify_batch(fixture.forward_batch, case, device)
     fixture.forward_batch.spec_info = _make_spec_verify_input(
         case,
         fixture.forward_batch,
@@ -694,7 +680,7 @@ def run_gdn_eagle_verify_case(
 def _prepare_gdn_verify_batch(
     case, batch, *, topk: int, device: str, spec_kind: SpecVerifyKind = "eagle"
 ) -> None:
-    _prepare_target_verify_batch(batch, case, device, spec_kind=spec_kind)
+    _prepare_target_verify_batch(batch, case, device)
     batch.spec_info = _make_spec_verify_input(
         case,
         batch,
@@ -800,9 +786,7 @@ def run_mla_eagle_verify_case(
         dtype=dtype,
         device=device,
     )
-    _prepare_target_verify_batch(
-        fixture.forward_batch, case, device, spec_kind=spec_kind
-    )
+    _prepare_target_verify_batch(fixture.forward_batch, case, device)
     masks_by_req, _ = _make_custom_masks(case, topk=topk, device=device)
     fixture.forward_batch.spec_info = _make_spec_verify_input(
         case,
@@ -1010,9 +994,7 @@ def run_kda_eagle_verify_case(
         dtype=dtype,
         device=device,
     )
-    _prepare_target_verify_batch(
-        fixture.forward_batch, case, device, spec_kind=spec_kind
-    )
+    _prepare_target_verify_batch(fixture.forward_batch, case, device)
     fixture.forward_batch.spec_info = _make_spec_verify_input(
         case,
         fixture.forward_batch,
@@ -1144,9 +1126,7 @@ def run_lightning_eagle_verify_case(
         dtype=dtype,
         device=device,
     )
-    _prepare_target_verify_batch(
-        fixture.forward_batch, case, device, spec_kind=spec_kind
-    )
+    _prepare_target_verify_batch(fixture.forward_batch, case, device)
     fixture.forward_batch.spec_info = _make_spec_verify_input(
         case,
         fixture.forward_batch,
@@ -1283,9 +1263,7 @@ def run_mamba2_eagle_verify_case(
         dtype=dtype,
         device=device,
     )
-    _prepare_target_verify_batch(
-        fixture.forward_batch, case, device, spec_kind=spec_kind
-    )
+    _prepare_target_verify_batch(fixture.forward_batch, case, device)
     fixture.forward_batch.spec_info = _make_spec_verify_input(
         case,
         fixture.forward_batch,
