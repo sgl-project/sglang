@@ -17,7 +17,6 @@ from sglang.srt.managers.schedule_policies.planner import (
     SchedulePlanner,
 )
 from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
-from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.managers.scheduler_components.shortest_prefill_tiers import (
     ShortestPrefillTiers,
 )
@@ -318,9 +317,9 @@ class TestPrefillChunkShare(_ServerArgsTestCase):
         planner = self.make_planner(1024)
         turn = self.make_cached_turn(planner, cached=100000, new=450)
         with patch.object(
-            PrefillAdder,
-            "_replay_len",
-            staticmethod(lambda req, prefix_len: 128 if prefix_len else 0),
+            planner_mod,
+            "prefill_replay_len",
+            lambda req, prefix_len: 128 if prefix_len else 0,
         ):
             # 512 page-ceiled new tokens plus 128 replay rows.
             self.assertEqual(self.limit(planner, [turn], 8192), 7424)

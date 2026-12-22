@@ -33,7 +33,6 @@ from sglang.srt.managers.schedule_policies.rankers.uniboost import UniBoostRanke
 from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
     GammaAdaController,
 )
-from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.managers.scheduler_components.prefill_chunk_sharer import (
     PrefillChunkSharer,
 )
@@ -43,7 +42,9 @@ from sglang.srt.managers.scheduler_components.shortest_prefill_tiers import (
 )
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.model_executor.encoder_swa_replay import prefill_replay_len
 from sglang.srt.runtime_context import get_disagg, get_memory
 from sglang.srt.utils.common import ceil_align, ceil_div
 
@@ -375,7 +376,9 @@ class SchedulePlanner:
         the most recent."""
         if self._matches_unranked_waiting():
             for r in tail:
-                r.init_next_round_input(self.tree_cache)
+                r.init_next_round_input(
+                    self.tree_cache, match_mode=PrefixMatchMode.PROBE
+                )
         self._touch_waiting_prefixes(tail, bootstrap_queue)
 
     @property
@@ -601,9 +604,7 @@ class SchedulePlanner:
         # re-matches the prefix, but a longer page-aligned match adds at most
         # as many replay rows as it drops extend tokens, so this still fits.
         cached = len(req.origin_input_ids) + len(req.output_ids) - work
-        return ceil_div(work, page_size) * page_size + PrefillAdder._replay_len(
-            req, cached
-        )
+        return ceil_div(work, page_size) * page_size + prefill_replay_len(req, cached)
 
     @property
     def needs_consensus_clock(self) -> bool:
