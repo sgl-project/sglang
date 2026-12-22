@@ -363,6 +363,23 @@ def test_model_discovery_preserves_nested_declarations(tmp_path, monkeypatch, en
     assert aliases == {"external.Model": "Model"}
 
 
+def test_repo_without_model_config_is_not_sent_to_diffusers_backend(monkeypatch):
+    # The diffusers backend would download the whole repo and then fail on the
+    # missing model_index.json as well.
+    def missing(model_path, revision=None):
+        raise registry.MissingModelConfigError("no config")
+
+    monkeypatch.setattr(registry, "maybe_download_model_index", missing)
+    monkeypatch.setattr(
+        registry,
+        "_get_diffusers_model_info",
+        lambda **kwargs: pytest.fail("fell back to the diffusers backend"),
+    )
+
+    with pytest.raises(registry.MissingModelConfigError):
+        registry.get_model_info("org/community-checkpoint")
+
+
 SCHNELL_IDS = [
     "black-forest-labs/FLUX.1-schnell",
     "unsloth/FLUX.1-schnell",
