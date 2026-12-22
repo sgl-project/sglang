@@ -352,7 +352,13 @@ register_op(
     "attention.tlx_qk_norm_rope_kv_cache",
     KernelBackend.TLX,
     spec.HIP_ONLY,
-    target="sglang.kernels.ops.attention.tlx_qk_norm_rope_kv_cache:qk_norm_rope_kv_cache",
+    target="sglang.kernels.ops.attention.tlx:qk_norm_rope_kv_cache",
+)
+register_op(
+    "attention.tlx_paged_attention_decode",
+    KernelBackend.TLX,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.tlx:paged_attention_decode",
 )
 for _mod, _fn in [
     ("mla_qk_prep", "concat_and_cast_q_fp8_pad"),

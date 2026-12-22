@@ -1878,6 +1878,35 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         self.assertIn("decode", conflicts[0])
         self.assertIn("prefill", conflicts[1])
 
+    def test_qwen4_qsa_page_size_for_npu_block_path(self):
+        args = ServerArgs(model_path="dummy", ple_offload_embedding=False)
+        for npu, budget, page_size in (
+            (True, 2048, 128),  # 512 blocks, supported by the NPU block path.
+            (True, 8192, 64),  # 2048 blocks, keep the token path.
+            (False, 2048, 64),
+        ):
+            config = SimpleNamespace(
+                num_experts=None,
+                indexer_n_heads=4,
+                indexer_kv_heads=1,
+                indexer_head_dim=128,
+                indexer_budget=budget,
+                indexer_compress_ratio=4,
+            )
+            with (
+                self.subTest(npu=npu, budget=budget),
+                override_platform(
+                    is_npu=npu, is_cuda=not npu, is_sm100=False, is_blackwell=False
+                ),
+            ):
+                declarations = collect_model_override_declarations(
+                    "Qwen4ExpForConditionalGeneration", args, config
+                )
+                overrides = {}
+                for _, fields in declarations:
+                    overrides.update(fields)
+                self.assertEqual(overrides["page_size"], page_size)
+
     def test_qwen4_defaults_fp4_kv_cache_on_blackwell(self):
         from sglang.srt.arg_groups.model_overrides.qwen4_exp import (
             _qwen4_exp_overrides,
