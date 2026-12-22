@@ -153,7 +153,7 @@ export const config = {
     {
       id: "bcg",
       showWhen: (s) => !["a3", "a5"].includes(s.hw),
-      title: "Breakable Cuda Graph",
+      title: "Breakable CUDA Graph",
       default: "off",
       options: [
         { id: "off", label: "Off" },
@@ -399,15 +399,15 @@ sgl-eval run gsm8k \\
             label: "flashinfer_trtllm",
             flags: ["--moe-runner-backend flashinfer_trtllm"],
             disable: { hw: ["h100", "h200", "mi355x", "tpu7x"] },
-            disableReason: "Use flashinfer_trtllm on B200, B300, GB200 or GB300; Hopper uses DeepGemm, MI355X uses AITER and TPU7x its own Pallas MoE kernel.",
+            disableReason: "Use flashinfer_trtllm on B200, B300, GB200 or GB300. Hopper uses DeepGEMM, MI355X uses AITER and TPU7x uses its own Pallas MoE kernel.",
           },
           {
             id: "deep_gemm",
-            label: "DeepGemm",
+            label: "DeepGEMM",
             flags: ["--moe-runner-backend deep_gemm"],
             disable: [
-              { when: { hw: ["mi355x"] }, reason: "DeepGemm is a CUDA backend; MI355X uses AITER." },
-              { when: { hw: ["tpu7x"] }, reason: "DeepGemm is a CUDA backend; TPU7x uses its own Pallas MoE kernel." },
+              { when: { hw: ["mi355x"] }, reason: "DeepGEMM is a CUDA backend. MI355X uses AITER." },
+              { when: { hw: ["tpu7x"] }, reason: "DeepGEMM is a CUDA backend. TPU7x uses its own Pallas MoE kernel." },
             ],
           },
           {
@@ -501,7 +501,7 @@ sgl-eval run gsm8k \\
             "--speculative-draft-model-path incoai/GLM-5.3-Flash-DFlash2",
             "--speculative-draft-attention-backend fa4",
           ],
-          note: "⚠️ The draft checkpoint incoai/GLM-5.3-Flash-DFlash2 is access-gated: request access on its Hugging Face page, then download it alongside the target before serving.",
+          note: "The draft checkpoint incoai/GLM-5.3-Flash-DFlash2 is access-gated: request access on its Hugging Face page, then download it alongside the target before serving.",
           disable: [
             { when: { hw: ["mi355x", "tpu7x"] }, reason: "The FA4 draft-attention path is CUDA-only." },
             {
