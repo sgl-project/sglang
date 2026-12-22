@@ -327,8 +327,9 @@ class TestHiDreamO1MaskedGQA(unittest.TestCase):
         self.assertEqual(static.shape, actual.shape)
 
     @unittest.skipUnless(
-        torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0),
-        "requires SM100",
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability() in ((10, 0), (10, 3)),
+        "requires SM100 or SM103",
     )
     def test_explicit_backend_and_other_requests_keep_the_original_path(self):
         module = hidream_dit.HiDreamO1Attention.__new__(hidream_dit.HiDreamO1Attention)
@@ -672,6 +673,42 @@ class TestHiDreamO1MixedAttention(unittest.TestCase):
                     ).transpose(1, 2)
                     actual = _mixed_attention(q, k, v, text_len - 1, 0.25)
                     torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
+
+    def test_attention_schedule_enables_on_sm100_and_sm103(self) -> None:
+        stage = HiDreamO1ImageDenoisingStage.__new__(HiDreamO1ImageDenoisingStage)
+        mask = torch.ones(1, 1, 4, 4)
+        ids = torch.arange(4)
+        policy = CFGPolicy(
+            branches=[
+                CFGBranch("positive", True, {"input_ids": ids, "attention_mask": mask}),
+            ]
+        )
+        batch = SimpleNamespace(
+            sampling_params=SimpleNamespace(
+                quality="high",
+                attention_backend_override=None,
+                skip_softmax_params=None,
+            ),
+            sigmas=[1.0, 0.5, 0.25],
+        )
+        for cap, expected in (((10, 0), True), ((10, 3), True), ((9, 0), False)):
+            with self.subTest(capability=cap):
+                ctx = SimpleNamespace(
+                    target_dtype=torch.bfloat16,
+                    latents=SimpleNamespace(device=torch.device("cuda", 0)),
+                    cfg_policy=policy,
+                    timesteps=[0, 1, 2],
+                    extra={},
+                )
+                with (
+                    patch(
+                        "sglang.multimodal_gen.runtime.pipelines_core.stages.denoising.DenoisingStage._prepare_denoising_loop",
+                        return_value=ctx,
+                    ),
+                    patch.object(torch.cuda, "get_device_capability", return_value=cap),
+                ):
+                    out_ctx = stage._prepare_denoising_loop(batch, Mock())
+                self.assertEqual("attention_schedule" in out_ctx.extra, expected)
 
 
 if __name__ == "__main__":
