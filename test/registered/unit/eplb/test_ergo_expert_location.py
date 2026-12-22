@@ -361,7 +361,9 @@ class TestErgoExpertLocation(CustomTestCase):
         host = torch.full_like(param, -2.0)
         ff.host_expert_weights = {"up_proj": host}
         weights = torch.arange(64, dtype=param.dtype).reshape(2, 8, 4)
-        slots = ergo_mod._load_experts(ff, "up_proj", weights, [(0, 1), (2, 0)])
+        slots = ergo_mod._load_experts(
+            ff, "up_proj", param, weights, 0, matches=[(0, 1), (2, 0)]
+        )
         self.assertEqual(slots, [0, 2])
         self.assertTrue(torch.equal(host[0], weights[1].t()))
         self.assertTrue(torch.equal(host[2], weights[0].t()))

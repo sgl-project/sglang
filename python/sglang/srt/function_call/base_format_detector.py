@@ -4,7 +4,6 @@ import re
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Literal, Optional, Union
 
-import meteorjson
 from partial_json_parser.core.exceptions import MalformedJSON
 from partial_json_parser.core.options import Allow
 
@@ -27,6 +26,7 @@ from sglang.srt.function_call.utils import (
     _partial_json_loads,
     localize_root_refs,
 )
+from sglang.srt.utils.json_response import loads_json
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +82,14 @@ class BaseFormatDetector(ABC):
             tool.function.name: i for i, tool in enumerate(tools) if tool.function.name
         }
 
+    def _drops_undefined_tool(self, name: str, tools: List[Tool]) -> bool:
+        """Whether a streamed call to `name` is dropped, as parse_base_json drops
+        it in detect_and_parse: `name` is not one of the request's tools and
+        SGLANG_FORWARD_UNKNOWN_TOOLS is off."""
+        if envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
+            return False
+        return not any(tool.function.name == name for tool in tools)
+
     def parse_base_json(self, action: Any, tools: List[Tool]) -> List[ToolCallItem]:
         tool_indices = self._get_tool_indices(tools)
         if not isinstance(action, list):
@@ -114,7 +122,7 @@ class BaseFormatDetector(ABC):
         Parses the text in one go. Returns success=True if the format matches, otherwise False.
         Note that leftover_text here represents "content that this parser will not consume further".
         """
-        action = meteorjson.loads(text)
+        action = loads_json(text)
         return StreamingParseResult(calls=self.parse_base_json(action, tools))
 
     def _ends_with_partial_token(self, buffer: str, bot_token: str) -> int:
