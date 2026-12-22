@@ -69,11 +69,36 @@ def _project_candidate_logits(
                 return lmhead_fp32(h.contiguous(), w, out_dtype=weight.dtype)
         # Tuned bf16 dispatch (kernel chosen by GEMM shape); bf16 CUDA only.
         backend = get_bf16_gemm_backend()
-        if (
+        use_bf16_dispatch = (
             (backend.is_cutedsl() or backend.is_gemv())
             and h.is_cuda
             and weight.dtype == torch.bfloat16
-        ):
+        )
+        # ParallelLMHead pads odd vocabs to a 64-row multiple; slicing weight[:num_org]
+        # drops alignment and triggers cuBLAS align-1 fallback (~5x slower on SM100).
+        if weight.shape[0] > num_org and weight.shape[0] % 16 == 0:
+            logits = (
+                bf16_gemm_dispatch(h, weight, None)
+                if use_bf16_dispatch
+                else torch.matmul(h, weight.T)
+            )
+            logits[:, num_org:] = float("-inf")
+            return logits
+        if num_org % 16 != 0 and num_org > 16:
+            aligned = (num_org // 16) * 16
+            head_w, tail_w = weight[:aligned], weight[aligned:num_org]
+            if use_bf16_dispatch:
+                return torch.cat(
+                    (
+                        bf16_gemm_dispatch(h, head_w, None),
+                        bf16_gemm_dispatch(h, tail_w, None),
+                    ),
+                    dim=-1,
+                )
+            return torch.cat(
+                (torch.matmul(h, head_w.T), torch.matmul(h, tail_w.T)), dim=-1
+            )
+        if use_bf16_dispatch:
             return bf16_gemm_dispatch(h, weight[:num_org], None)
         return torch.matmul(h, weight[:num_org].T)
     # A packed weight cannot be row-sliced to the org vocab, and the radix top-k

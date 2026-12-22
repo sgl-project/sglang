@@ -72,6 +72,7 @@ def _model_config(**overrides):
         quantization=None,
         dtype=torch.float32,
         is_draft_model=False,
+        is_multimodal=False,
         **overrides,
     )
 
