@@ -621,6 +621,16 @@ class PrefillBootstrapQueue:
                     kv_pool.page_size,
                     slot_layer_ids=slot_layer_ids,
                 )
+            elif hasattr(kv_manager, "set_page_row_staging_info"):
+                from sglang.srt.disaggregation.common.page_row_staging import (
+                    collect_page_row_staging_entries,
+                )
+
+                page_row_info = collect_page_row_staging_entries(
+                    self.token_to_kv_pool, draft_kv_pool
+                )
+                if page_row_info is not None:
+                    kv_manager.set_page_row_staging_info(page_row_info)
         return kv_manager
 
     def create_sender(self, req: Req, num_kv_heads: int) -> None:
@@ -897,7 +907,17 @@ class SchedulerDisaggregationPrefillMixin:
                 continue
             room = req.bootstrap_room
             if room is not None and room in kv_mgr.transfer_infos:
-                if lazy and req.extend_end is not None:
+                page_row_mode = getattr(
+                    kv_mgr, "is_page_row_staging_enabled", lambda: False
+                )()
+                if page_row_mode:
+                    upto_tokens = (
+                        max(0, req.extend_end - req.disagg_decode_prefix_len)
+                        if req.extend_end is not None
+                        else None
+                    )
+                    prefetch(room, upto_tokens=upto_tokens, max_chunks=2)
+                elif lazy and req.extend_end is not None:
                     upto_tokens = max(0, req.extend_end - req.disagg_decode_prefix_len)
                     prefetch(room, upto_tokens=upto_tokens)
                 else:
