@@ -38,12 +38,33 @@ def timing_plan(**fields):
     return worker.TimingPlan(**{**settings, **fields})
 
 
-def backend(call=None, check=None, **fields):
-    return worker.Backend(
-        check=check or (lambda tensor: None),
-        call=call or (lambda tensor: tensor.clone()),
-        name=BACKEND,
-        **fields,
+def opener(method="all_reduce", **fields):
+    """The ``ScannedParams`` of a class that offers ``method``."""
+    return {"qualname": BACKEND, "method": method, "methods": (method,), "quant_suffix": "", "quant": "FP",
+            "lift_cap": False, "cast_bf16_to_fp16": True, "quant_env": "", "cast_env": "", **fields}  # fmt: skip
+
+
+class FakeBackend(backends.AllReduceBackend):
+    """An adapter whose check and collective are the two given functions."""
+
+    def __init__(self, call, check, capture):
+        super().__init__(
+            mock.Mock(spec=["close", "capture"], capture=capture), opener()
+        )
+        self._reduce_with, self._check_with = call, check
+
+    def _check(self, tensor):
+        return self._check_with(tensor)
+
+    def _reduce(self, tensor):
+        return self._reduce_with(tensor)
+
+
+def backend(call=None, check=None, capture=None):
+    return FakeBackend(
+        call or (lambda tensor: tensor.clone()),
+        check or (lambda tensor: None),
+        capture,
     )
 
 
@@ -558,14 +579,19 @@ class QuantBackendTest(CustomTestCase):
         }
         return comm, backends.QuantARBackend(comm, params)
 
-    def test_a_size_under_the_declared_floor_is_skipped_and_the_dtype_is_left_to_the_call(
-        self,
-    ):
+    def test_only_a_bf16_payload_over_the_declared_floor_is_taken(self):
         _, opened = self.open()
         why = opened.check(torch.ones(16, dtype=torch.bfloat16))
         self.assertEqual(why, "32B is below the 64B floor the class declares")
         self.assertIsNone(opened.check(torch.ones(32, dtype=torch.bfloat16)))
-        self.assertIsNone(opened.check(torch.ones(16, dtype=torch.float32)))
+        self.assertIsNotNone(opened.check(torch.ones(16, dtype=torch.float32)))
+
+    def test_without_sizes_every_payload_is_compiled(self):
+        comm, opened = self.open()
+        comm.preload = mock.Mock()
+        with mock.patch.object(torch.cuda, "synchronize"):
+            opened.prepare()
+        comm.preload.assert_called_once_with()
 
     def test_the_output_is_a_fresh_tensor_and_the_input_is_left_alone(self):
         _, opened = self.open()
@@ -636,6 +662,11 @@ class CustomBackendTest(CustomTestCase):
         self.assertIsNone(opened.check(inp))
         self.assertEqual(comm.asked, [32, 16])
         self.assertTrue(torch.equal(opened.call(inp), inp * 2))
+
+    def test_the_head_of_a_batch_is_16_bytes_and_not_its_first_rows(self):
+        comm, opened = self.open(cap=16, lift_cap=True)
+        self.assertIsNone(opened.check(torch.ones(2, 16, dtype=torch.bfloat16)))
+        self.assertEqual(comm.asked, [64, 16])
 
     def test_a_payload_larger_than_the_pool_is_kept_out_because_it_would_segfault(self):
         _, opened = self.open(cap=16, lift_cap=True, pool=32)
@@ -769,7 +800,8 @@ class OpenBackendTest(CustomTestCase):
             capture = contextlib.nullcontext
 
         opened, _ = self.open(("all_reduce",), comm=Captures)
-        self.assertIs(opened.capture, Captures.capture)
+        self.assertTrue(opened.has_own_capture)
+        self.assertIsInstance(opened.capture(), contextlib.nullcontext)
 
     def test_a_class_that_reports_disabled_is_not_opened_and_says_why(self):
         opened, why = self.open(("all_reduce",), disabled=True)
@@ -795,9 +827,17 @@ class OpenBackendTest(CustomTestCase):
         self.assertEqual((opened, why), (None, "another rank could not open it"))
 
     def test_a_class_without_a_collective_method_is_not_opened(self):
-        opened, why = self.open(("something_else",))
-        self.assertIsNone(opened)
-        self.assertIn("collective", why)
+        self.assertEqual(self.open(("",)), (None, "no callable method in params"))
+
+    def test_an_in_place_reduction_leaves_the_input_alone(self):
+        class InPlace(self.StateComm):
+            def all_reduce(self, tensor):
+                return tensor.mul_(2)
+
+        opened, _ = self.open(("all_reduce",), comm=InPlace)
+        inp = torch.ones(4)
+        self.assertTrue(torch.equal(opened.call(inp), torch.full((4,), 2.0)))
+        self.assertTrue(torch.equal(inp, torch.ones(4)))
 
     def test_the_quick_reduce_regime_is_set_while_it_is_built_and_put_back_after(self):
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -923,8 +963,8 @@ class ReportTest(CustomTestCase):
     ):
         with tempfile.TemporaryDirectory() as tmp:
             self.report(tmp)
-            files = sorted(Path(tmp, "bug_reports").glob("*.pr"))
-            self.assertEqual([f.name for f in files], [f"{BACKEND}_graph_8B_rank2.pr"])
+            files = sorted(Path(tmp, "bug_reports").glob("*.md"))
+            self.assertEqual([f.name for f in files], [f"{BACKEND}_graph_8B_rank2.md"])
             text = files[0].read_text()
             for expected in (
                 "rank 2 of 8",
@@ -943,14 +983,14 @@ class ReportTest(CustomTestCase):
                 [(n["backend"], n["stage"]) for n in notes],
                 [(BACKEND, "non-finite output")],
             )
-            self.assertIn(".pr", notes[0]["reason"])
+            self.assertIn(".md", notes[0]["reason"])
 
     def test_the_eager_check_has_its_own_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.report(tmp, check="eager")
             self.assertEqual(
                 [f.name for f in Path(tmp, "bug_reports").iterdir()],
-                [f"{BACKEND}_eager_8B_rank2.pr"],
+                [f"{BACKEND}_eager_8B_rank2.md"],
             )
 
 
