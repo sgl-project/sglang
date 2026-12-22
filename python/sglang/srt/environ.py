@@ -1192,6 +1192,10 @@ class Envs:
     # every layer whose shape, activation (SiTU, or SwiGLU with a limit) and MXFP8
     # activations they cover; anything else runs flashinfer.
     SGLANG_USE_CUDA_MXFP4_DECODE_MOE = EnvBool(False)
+    # Kimi K3.1 full-expert (TP=1/EP=1 or DWDP) MXFP4 MoE on SM100 / SM103:
+    # self-contained CUDA JIT path with no FlashInfer dependency (<= 256 tokens ->
+    # mxfp4_decode_moe, 257..65536 tokens -> mxfp4_prefill_moe).
+    SGLANG_USE_CUDA_MXFP4_PREFILL_MOE = EnvBool(False)
     # Manual MoE input row limit (EPv1 and EPv2); 0 leaves it to SGLANG_MORI_RECV_BOUND.
     SGLANG_MORI_MOE_MAX_INPUT_TOKENS = EnvInt(0)
 
@@ -1206,9 +1210,37 @@ class Envs:
     # vendored tlx.ops.norm_residual_norm (sglang.kernels.ops.layernorm.tlx) instead of the fused Triton kernel,
     # and the fused unpooler + FFN boundary (2-16 rows) runs the TLX mm before it. Needs TLX (uTLX or fbtriton).
     SGLANG_USE_TLX_BOUNDARY_NORM = EnvBool(False)
+    # gfx950 ROCm Muse Spark: the decode / target-verify QK norm, RoPE and FP8 KV-cache store run the vendored
+    # tlx.ops.qk_norm_rope_kv_cache (plain Triton) at any row count instead of the Triton qk_norm_rope_cache.
+    SGLANG_USE_TLX_QK_NORM_ROPE = EnvBool(False)
+    # gfx950 ROCm Muse Spark: from 512 rows (prefill), the attention output's weightless per-head RMSNorm x sigmoid
+    # gate runs the vendored tlx.ops.rmsnorm_gate (plain Triton) instead of the fused Triton kernel.
+    SGLANG_USE_TLX_RMSNORM_GATE = EnvBool(False)
+    # gfx950 ROCm Muse Spark: sliding-window decode attention from 4 rows runs the vendored TLX
+    # tlx.ops.paged_attention_decode with the output norm-gate folded in. Needs TLX (uTLX or fbtriton).
+    SGLANG_USE_TLX_PAGED_DECODE = EnvBool(False)
+    # gfx950 ROCm Muse Spark A4W4 MoE: up to 64 rows, the stage-1 prologue runs as one launch of the vendored
+    # tlx.ops.moe_mxfp4_sort_quant (plain Triton), bit-exact with the AITER sequence on every byte the GEMMs read.
+    SGLANG_USE_TLX_MOE_SORT_QUANT = EnvBool(False)
     # gfx950 ROCm Muse Spark: FP32 MoE router logits outside the shared router + pooler front run the vendored
     # tlx.ops.router_gemm (plain Triton) on an [E, K] copy of each router weight, 8 MiB per MoE layer.
     SGLANG_USE_TLX_ROUTER_GEMM = EnvBool(False)
+    # gfx950 ROCm Muse Spark: the same router logits feed the vendored tlx.ops.moe_routing (sigmoid top-k with the
+    # correction bias), which sums router_gemm's split-K partials itself, in place of the fused routing op. Implies
+    # the TLX router GEMM. Plain Triton plus TLX layouts: needs TLX (uTLX 3.9.0.post6+ or fbtriton).
+    SGLANG_USE_TLX_MOE_ROUTING = EnvBool(False)
+    # gfx950 ROCm Muse Spark at TP8 = EP8: each rank also keeps 1/8 of every MXFP4 expert, and decode steps of 1-64
+    # rows run the experts, the unpooler, its all-reduce and the FFN boundary in one tlx.ops.tpmoe_mxfp4 launch
+    # (sglang.srt.rocm_muse_spark.tlx_decode_moe). Needs fbtriton's TLX.
+    SGLANG_USE_TLX_TP_MOE = EnvBool(False)
+    # gfx950 ROCm Muse Spark at TP8 = EP8: decode steps of 1-64 rows run the output projection, its all-reduce, the
+    # attention boundary and the MoE routing front end in one tlx.ops.mm_all_reduce_norm_residual_norm launch.
+    # Needs TLX: fbtriton, or uTLX 3.9.0.post8+ for boundaries without a residual gate.
+    SGLANG_USE_TLX_ATTN_BOUNDARY_ROUTE = EnvBool(False)
+    # gfx950 ROCm Muse Spark: other decode steps of up to 8 rows sum the output projection's partials and run the
+    # attention boundary in one tlx.ops.all_reduce_norm_residual_norm launch. Needs TLX (uTLX 3.9.0.post8+ or
+    # fbtriton).
+    SGLANG_USE_TLX_ALL_REDUCE_BOUNDARY = EnvBool(False)
     # Set by someone bisecting a numerical or performance regression to an
     # online-FP8 linear on gfx1250, to take the Triton tile out of the picture
     # without rebuilding. The tile is on by default because hipBLASLt ships no
@@ -1856,6 +1888,11 @@ class Envs:
     # all-vm, ppu_10, ppu_15, vm_10, vm_15. "native" builds for the local
     # device only, matching how the nvcc path pins -gencode to this GPU.
     SGLANG_SAIL_GPU_ARCH = EnvStr("native")
+    # Shared SAIL PLA switch for GDN/KDA prefill and existing decode/MTP
+    # paths. handle_sail_backends enables it when PLA imports; an explicit 0
+    # keeps the community kernels. State/Graph compatibility guards and
+    # explicitly selected non-Triton GDN prefill backends still apply.
+    SGLANG_SAIL_PLA = EnvBool(False)
 
     # Per-file overrides for packaged MoE LoRA plans, tiles, and base GEMM configs.
     SGLANG_LORA_MOE_CONFIG_DIR = EnvStr(None)
