@@ -224,6 +224,9 @@ class TestMovesAgainstRunningCopies(CustomTestCase):
             torch.equal(raw[moved_to * epp : (moved_to + 1) * epp], original),
             "the flush waited a load that writes only a page it keeps",
         )
+        self.assertTrue(
+            bool((raw[kept_page * epp : (kept_page + 1) * epp] == 100).all())
+        )
 
     def test_end_flush_does_not_wait_a_copy_of_pages_it_keeps(self):
         """An end flush does not wait a host copy of pages it keeps. A delayed
@@ -234,9 +237,6 @@ class TestMovesAgainstRunningCopies(CustomTestCase):
         # idle: pay it with the load finished so this asserts the flush, not CUDA.
         self._end_flush_keeps_a_page(delay=False)
         self._end_flush_keeps_a_page()
-        self.assertTrue(
-            bool((raw[kept_page * epp : (kept_page + 1) * epp] == 100).all())
-        )
 
     def _end_flush_against_backup(self, forward: str):
         """An end band with interior holes, every survivor read by a delayed
