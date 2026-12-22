@@ -1699,6 +1699,7 @@ def biased_topk_jit_kernel_impl(
     dp_real_rows: Optional[torch.Tensor] = None,
     padded_id: Optional[int] = None,
     mask_padded_rows: Optional[bool] = None,
+    to_physical_map: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """num_shared_append is only workable when router_logits_partials is not None
     and it is only used by rocm_router_gate. padded_id also takes the aiter gate to
@@ -1723,6 +1724,7 @@ def biased_topk_jit_kernel_impl(
                     num_token_non_padded if padded_id is not None else None
                 ),
                 padded_id=0 if padded_id is None else padded_id,
+                to_physical_map=to_physical_map,
             )
 
         from aiter import topk_gating
@@ -1956,6 +1958,33 @@ def megamoe_routing():
         _megamoe_routing_active.reset(token)
 
 
+def _router_gate_static_eplb_enabled() -> bool:
+    """Static EPLB (a fixed map, no rebalance, no recorder) on gfx950: the ROCm router gate
+    maps logical ids to physical slots in its launch, and MegaMoE pad masking stays on."""
+    moe_args = get_exec().moe
+    return (
+        _use_aiter
+        and _is_gfx95
+        and moe_args.ep_dispatch_algorithm == "static"
+        and not moe_args.enable_eplb
+        and moe_args.expert_distribution_recorder_mode is None
+    )
+
+
+def _router_gate_static_eplb_map(
+    info: Optional[ExpertLocationDispatchInfo],
+) -> Optional[torch.Tensor]:
+    """The logical -> physical map the ROCm router gate applies in its launch."""
+    if (
+        info is None
+        or info.ep_dispatch_algorithm != "static"
+        or info.partial_logical_to_rank_dispatch_physical_map is None
+        or not _router_gate_static_eplb_enabled()
+    ):
+        return None
+    return info.partial_logical_to_rank_dispatch_physical_map
+
+
 def megamoe_topk_masks_padded_rows(topk_config: TopKConfig) -> bool:
     """Whether select_experts gives the padded rows of an aiter MegaMoE layer the
     out-of-range expert id its dispatch drops, weight and all. In-range ids and
@@ -1968,7 +1997,7 @@ def megamoe_topk_masks_padded_rows(topk_config: TopKConfig) -> bool:
         and _megamoe_routing_active.get()
         and topk_config.shared_experts.num_fused_shared_experts == 0
         and get_moe_a2a_backend().is_megamoe()
-        and not is_expert_remapping_enabled()
+        and (not is_expert_remapping_enabled() or _router_gate_static_eplb_enabled())
         and get_exec().moe.expert_distribution_recorder_mode is None
     )
 
@@ -2949,8 +2978,12 @@ def _post_process_topk_ids(
             _fold_pad_into_append and not use_per_rank_shared_slots
         )
         _megamoe_pad_mask = megamoe_topk_masks_padded_rows(topk_config)
+        # The sentinel is past the remap table, so logical ids are remapped first.
+        _megamoe_mask_after_remap = (
+            _megamoe_pad_mask and expert_location_dispatch_info is not None
+        )
         if _megamoe_pad_mask:
-            if not padded_rows_masked:
+            if not padded_rows_masked and not _megamoe_mask_after_remap:
                 _mask_topk_ids_padded_region(
                     topk_ids, num_token_non_padded, fill_value=router_logits.shape[1]
                 )
@@ -2980,6 +3013,12 @@ def _post_process_topk_ids(
         if not recorder_was_fused and eplb_remap_enabled:
             topk_ids = topk_ids_logical_to_physical(
                 topk_ids, expert_location_dispatch_info
+            )
+        if _megamoe_mask_after_remap:
+            _mask_topk_ids_padded_region(
+                topk_ids,
+                num_token_non_padded,
+                fill_value=expert_location_dispatch_info.num_physical_experts,
             )
         # NOTE (HIP): padded-token routing-weight zeroing is deferred to the
         # single pass at the end of this function (gated by SGLANG_MORI_NO_PAD_MASK).
@@ -3199,7 +3238,10 @@ def select_experts(
         and custom_routing_function is None
         and not use_grouped_topk
         and not torch_native
-        and expert_location_dispatch_info is None
+        and (
+            expert_location_dispatch_info is None
+            or _router_gate_static_eplb_map(expert_location_dispatch_info) is not None
+        )
         and (
             num_shared_topk_slots == 0
             or has_per_rank_fused_shared_slots(num_shared_topk_slots)
@@ -3364,6 +3406,24 @@ def select_experts(
                 and megamoe_topk_masks_padded_rows(topk_config)
             ):
                 _packed_kwargs["padded_id"] = router_logits.shape[1]
+            _gate_map = _router_gate_static_eplb_map(expert_location_dispatch_info)
+            if (
+                _gate_map is not None
+                and _biased_topk is biased_topk_jit_kernel_impl
+                and scoring_func == "sqrtsoftplus"
+                and num_shared_topk_slots_for_gate == 0
+                and (
+                    "router_logits_partials" in _packed_kwargs
+                    or "padded_id" in _packed_kwargs
+                )
+            ):
+                # The gate writes physical ids, so the post-process skips the remap.
+                _packed_kwargs["to_physical_map"] = _gate_map
+                if "padded_id" in _packed_kwargs:
+                    _packed_kwargs["padded_id"] = (
+                        expert_location_dispatch_info.num_physical_experts
+                    )
+                expert_location_dispatch_info = None
             mask_padded_rows = _fused_gate_masks_padded_rows(scoring_func) or (
                 _biased_topk is biased_topk_jit_kernel_impl
                 and _sigmoid_gate_masks_padded_rows(
