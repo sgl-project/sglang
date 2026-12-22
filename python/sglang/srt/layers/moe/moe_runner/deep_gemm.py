@@ -124,9 +124,13 @@ def _is_dense_activation_quant_shape(num_rows: int, intermediate_size: int) -> b
     Keep small batches and unmeasured widths on the separate quantizer. In
     particular, a single group uses per-token rounding in the original path.
     """
-    if intermediate_size == 640:
-        return 2048 <= num_rows <= 73472
-    return intermediate_size == 2560 and 2048 <= num_rows <= 32768
+    # Bound both routed rows and post-gate elements to the SM90 sweep.
+    return (
+        2048 <= num_rows <= 1 << 20
+        and intermediate_size
+        in (256, 512, 640, 1024, 1536, 2048, 2560, 3072, 4096, 8192)
+        and num_rows * intermediate_size <= 1 << 29
+    )
 
 
 @lru_cache(maxsize=1)

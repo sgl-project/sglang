@@ -57,14 +57,16 @@ def test_automatic_shape_selection_and_fallback(rows, intermediate_size, expecte
     [
         (2047, 640, False),
         (2048, 640, True),
-        (73472, 640, True),
-        (73473, 640, False),
-        (2047, 2560, False),
-        (2048, 2560, True),
-        (32768, 2560, True),
-        (32769, 2560, False),
+        (114432, 640, True),
+        (687872, 640, True),
         (8192, 128, False),
-        (8192, 512, False),
+        (8192, 384, False),
+        (8192, 512, True),
+        (32769, 2560, True),
+        (65536, 8192, True),
+        (65537, 8192, False),
+        (1 << 20, 256, True),
+        ((1 << 20) + 1, 256, False),
     ],
 )
 def test_dense_activation_quant_shape(rows, intermediate_size, expected):
@@ -96,7 +98,8 @@ def _reference(x, limit=10.0):
         pytest.param(8192, False, None, 640, True, id="dense"),
         pytest.param(8192, True, None, 640, True, id="dense-expanded"),
         pytest.param(8192, False, None, 2560, True, id="dense-wide"),
-        pytest.param(8192, False, None, 512, False, id="dense-fallback"),
+        pytest.param(8192, False, None, 384, False, id="dense-fallback"),
+        pytest.param(114432, False, None, 640, True, id="dense-large"),
         pytest.param(32, False, None, 640, False, id="dense-small-batch"),
     ],
 )
