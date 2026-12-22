@@ -147,6 +147,58 @@ class TestHybridSWAConfigurator(CustomTestCase):
         self.assertLessEqual(used, available)
         self.assertGreater(used, available * 0.99)
 
+    def test_dcp_counts_replicated_heads_for_full_and_swa_pools(self):
+        """DCP replicates KV heads in both hybrid-SWA sub-pools, so the budget
+        must price both pools with the allocator's DCP-adjusted head count."""
+        total_kv_heads = 8
+        tp_size, dcp_size = 4, 2
+        available = 10_000_000
+
+        for kv_cache_dtype_str, kv_size in (("fake_bf16", 2), ("mxfp8", 1)):
+            with self.subTest(kv_cache_dtype_str=kv_cache_dtype_str):
+                mr = _make_model_runner(
+                    self,
+                    is_hybrid_swa=True,
+                    full_attention_layer_ids=[0, 1],
+                    swa_attention_layer_ids=[2, 3],
+                    swa_full_tokens_ratio=0.5,
+                )
+                mc = mr.model_config
+                mc.get_num_kv_heads = lambda tp, dcp=1: max(
+                    1, total_kv_heads // (tp // dcp)
+                )
+                # gpt-oss has no separate SWA head count; the old SWA lookup
+                # ignored DCP and returned 2 while the allocator used
+                # head_num=4 for both sub-pools.
+                mc.get_swa_num_kv_heads = lambda tp: max(1, total_kv_heads // tp)
+                mr.is_hybrid_swa_compress = False
+                mr.kv_cache_dtype_str = kv_cache_dtype_str
+
+                with (
+                    mock_cpu_env(kv_size=kv_size, tp_size=tp_size),
+                    get_parallel().override(attn_dcp_size=dcp_size),
+                ):
+                    cfg = _make_configurator(mr)
+                    config = cfg.calculate_pool_sizes(available, page_size=1)
+
+                replicated_heads = total_kv_heads // (tp_size // dcp_size)
+                head_elements = mc.head_dim + mc.v_head_dim
+                expected_full_pt = replicated_heads * head_elements * kv_size
+                expected_swa_pt = replicated_heads * head_elements * kv_size
+                if kv_cache_dtype_str == "mxfp8":
+                    expected_full_pt += replicated_heads * head_elements // 32
+                    expected_swa_pt += replicated_heads * head_elements // 32
+
+                self.assertEqual(cfg._full_per_token, expected_full_pt)
+                self.assertEqual(cfg._swa_per_token, expected_swa_pt)
+
+                used = (
+                    config.full_max_total_num_tokens * cfg._full_cell_bytes()
+                    + config.swa_max_total_num_tokens * cfg._swa_cell_bytes()
+                )
+                self.assertLessEqual(used, available)
+                self.assertGreater(used, available * 0.99)
+
     def test_step5_budget_leaves_room_for_request_slot_rings(self):
         from sglang.srt.configs.step5 import Step5Config
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
