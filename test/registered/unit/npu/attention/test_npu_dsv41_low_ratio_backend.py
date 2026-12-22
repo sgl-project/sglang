@@ -714,7 +714,7 @@ class TestWindowIndices(CustomTestCase):
             for floors in ((0, 0), (2, 29), (5, 35)):
                 with self.subTest(counts=counts, floors=floors):
                     floor = torch.tensor([floors[0]] * 2 + [floors[1]] * 20)
-                    layout = window.build_layout(
+                    layout = window.build_extend_layout(
                         slots,
                         positions,
                         counts=counts,
@@ -781,9 +781,13 @@ class TestWindowIndices(CustomTestCase):
                 self.subTest(counts=bad_counts),
                 self.assertRaisesRegex(ValueError, "rows for"),
             ):
-                window.build_layout(slots, positions, counts=bad_counts, window=8)
+                window.build_extend_layout(
+                    slots, positions, counts=bad_counts, window=8
+                )
         with self.assertRaisesRegex(ValueError, "request slots"):
-            window.build_layout(slots[:2], positions, counts=[2, 20, 0], window=8)
+            window.build_extend_layout(
+                slots[:2], positions, counts=[2, 20, 0], window=8
+            )
 
     def test_buffers_are_reused_when_the_row_count_matches(self):
         backend = _low_ratio_backend(window=4)
@@ -797,23 +801,22 @@ class TestWindowIndices(CustomTestCase):
 
         window = self._request_window(torch.float8_e4m3fn)
         live = torch.tensor([True] * 3 + [False] * 6)
-        layout = window.build_layout(
+        layout = window.build_direct_layout(
             torch.tensor([1, 0, 0]),
             torch.cat((torch.arange(8, 11), torch.zeros(6, dtype=torch.int64))),
             tokens_per_req=3,
             window=8,
             live=live,
-            graph=True,
         )
         self.assertEqual(layout.lengths.tolist(), [8, 8, 8, 0, 0, 0, 0, 0, 0])
         self.assertTrue(torch.equal(layout.commit_mask, live))
-        self.assertTrue((layout.write_loc[~live] == 127).all())
+        self.assertTrue((layout.write_loc[~live] == window.sink_row).all())
         pointers = {
             name: getattr(layout, name).data_ptr()
             for name in layout.__struct_fields__
             if torch.is_tensor(getattr(layout, name))
         }
-        refreshed = window.build_layout(
+        refreshed = window.build_direct_layout(
             torch.tensor([2, 3, 0]),
             torch.cat(
                 (
@@ -825,7 +828,6 @@ class TestWindowIndices(CustomTestCase):
             tokens_per_req=3,
             window=8,
             live=torch.tensor([True] * 6 + [False] * 3),
-            graph=True,
         )
         layout.copy_(refreshed)
         for name, address in pointers.items():
@@ -834,7 +836,13 @@ class TestWindowIndices(CustomTestCase):
                 torch.equal(getattr(layout, name), getattr(refreshed, name))
             )
         self.assertEqual(layout.req.tolist(), [2] * 3 + [3] * 3 + [0] * 3)
-        window.activate(layout)
+        staged = window.build_extend_layout(
+            torch.tensor([2, 3]),
+            torch.cat((torch.arange(20, 23), torch.arange(40, 43))),
+            counts=[3, 3],
+            window=8,
+        )
+        window.activate(staged)
         with (
             patch.object(npu_request_window, "get_is_capture_mode", return_value=True),
             patch.object(
@@ -968,13 +976,11 @@ class TestWindowIndices(CustomTestCase):
             self.assertTrue(graph_layout.commit_mask.all())
             self.assertIs(fm.swa_page_table, controller.page_table(graph_layout))
             self.assertEqual(fm.swa_page_table.shape, (3, graph_layout.group_pages_max))
-            incompatible = window.build_layout(
+            incompatible = window.build_direct_layout(
                 torch.tensor([1, 2, 3]),
                 fb.positions,
                 tokens_per_req=width,
                 window=7,
-                graph=True,
-                direct=True,
             )
             with self.assertRaisesRegex(ValueError, "geometry"):
                 graph_layout.copy_(incompatible)

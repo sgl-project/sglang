@@ -2,7 +2,6 @@
 
 from typing import Optional
 
-import msgspec
 import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
@@ -155,49 +154,32 @@ class NPURequestWindow(RequestWindow):
         self.layout = layout
         self.prepared = None
 
-    def _expand_requests(
+    def _is_capturing(self) -> bool:
+        return get_is_capture_mode() or (
+            self.tags.device.type == "npu" and torch.npu.is_current_stream_capturing()
+        )
+
+    def build_extend_layout(
         self,
-        req: torch.Tensor,
+        req,
+        positions,
         *,
-        rows: int,
-        counts: Optional[torch.Tensor],
-        tokens_per_req: Optional[int],
-        ragged_layout=None,
-        device: torch.device,
-    ):
+        counts,
+        window: int,
+        floor=None,
+    ) -> NPUWindowLayout:
+        pos = positions.reshape(-1).to(torch.int64)
+        rows = int(pos.numel())
+        if rows == 0:
+            raise ValueError("request-window layout needs at least one query")
+        device = pos.device
         slots = req.reshape(-1).to(device=device, dtype=torch.int64)
         bs = int(slots.numel())
-        if ragged_layout is not None:
-            counts_t = ragged_layout.verify_lens.to(
-                device=device, dtype=torch.int64
-            ).reshape(-1)
-            if counts_t.numel() != bs:
-                raise ValueError(
-                    f"request-window lengths describe {counts_t.numel()} requests for "
-                    f"{bs} request slots"
-                )
-            owner = ragged_verify_token_rows(ragged_layout, rows).to(
-                device=device, dtype=torch.int64
-            )
-            return slots, slots[owner.clamp_max(bs - 1)], counts_t, owner
-        if tokens_per_req is not None:
-            width = int(tokens_per_req)
-            if bs * width != rows:
-                raise ValueError(
-                    f"request-window lengths describe {bs * width} rows for {rows} positions"
-                )
-            row_req = (
-                slots
-                if width == 1
-                else slots.repeat_interleave(width, output_size=rows)
-            )
-            return slots, row_req, None, None
-        if counts is None:
-            raise ValueError("request-window layout needs counts or tokens_per_req")
         if isinstance(counts, (list, tuple)):
             if sum(counts) != rows:
                 raise ValueError(
-                    f"request-window lengths describe {sum(counts)} rows for {rows} positions"
+                    f"request-window lengths describe {sum(counts)} rows "
+                    f"for {rows} positions"
                 )
             counts_t = async_h2d(list(counts), dtype=torch.int64, device=device)
         else:
@@ -206,36 +188,117 @@ class NPURequestWindow(RequestWindow):
             ).reshape(-1)
         if counts_t.numel() != bs:
             raise ValueError(
-                f"request-window lengths describe {counts_t.numel()} requests for "
-                f"{bs} request slots"
+                f"request-window lengths describe {counts_t.numel()} requests "
+                f"for {bs} request slots"
             )
-        return (
-            slots,
-            slots.repeat_interleave(counts_t, output_size=rows),
-            counts_t,
-            None,
+        row_req = slots.repeat_interleave(counts_t, output_size=rows)
+        shared = window_layout(
+            row_req,
+            pos,
+            zero_row=self.zero_row,
+            window=window,
+            capacity=self.capacity,
+            floor=floor,
+            num_groups=bs,
+        )
+        group_pages_max = ceil_align(shared.size, self.page_size) // self.page_size
+        return NPUWindowLayout(
+            req=shared.req,
+            pos=shared.pos,
+            write_loc=shared.write_loc,
+            indices=shared.indices,
+            lengths=shared.lengths,
+            history_req=shared.history_req,
+            history_pos=shared.history_pos,
+            history_loc=shared.history_loc,
+            history_valid=shared.history_valid,
+            history_src=shared.history_src,
+            commit_mask=shared.commit_mask,
+            size=shared.size,
+            num_reqs=bs,
+            group_pages_max=group_pages_max,
         )
 
-    def _is_capturing(self) -> bool:
-        return get_is_capture_mode() or (
-            self.tags.device.type == "npu" and torch.npu.is_current_stream_capturing()
-        )
-
-    def _direct_layout(
+    def build_direct_layout(
         self,
-        slots: torch.Tensor,
-        row_req: torch.Tensor,
-        pos: torch.Tensor,
+        req,
+        positions,
         *,
         window: int,
-        floor: Optional[torch.Tensor],
-        live: Optional[torch.Tensor],
-        live_req: Optional[torch.Tensor],
-        groups: int,
+        tokens_per_req: Optional[int] = None,
+        ragged_layout=None,
+        max_rows_per_req: Optional[int] = None,
+        live=None,
     ) -> NPUWindowLayout:
+        pos = positions.reshape(-1).to(torch.int64)
+        rows = int(pos.numel())
+        if rows == 0:
+            raise ValueError("request-window layout needs at least one query")
         device = pos.device
-        rows = pos.numel()
-        live_rows = live[:rows] if live is not None else None
+        slots = req.reshape(-1).to(device=device, dtype=torch.int64)
+        bs = int(slots.numel())
+        live_rows = (
+            live.reshape(-1)[:rows].to(device=device, dtype=torch.bool)
+            if live is not None
+            else None
+        )
+        if ragged_layout is not None:
+            verify_lens = ragged_layout.verify_lens.to(
+                device=device, dtype=torch.int64
+            ).reshape(-1)
+            if verify_lens.numel() != bs:
+                raise ValueError(
+                    f"request-window lengths describe {verify_lens.numel()} requests "
+                    f"for {bs} request slots"
+                )
+            owner = ragged_verify_token_rows(ragged_layout, rows).to(
+                device=device, dtype=torch.int64
+            )
+            row_req = slots[owner.clamp_max(bs - 1)]
+            live_req = (
+                torch.zeros(bs + 1, dtype=torch.int32, device=device).scatter_add_(
+                    0, owner.clamp_max(bs), live_rows.to(torch.int32)
+                )[:bs]
+                > 0
+                if live_rows is not None
+                else None
+            )
+            if max_rows_per_req is not None:
+                req_max = int(max_rows_per_req)
+            elif ragged_layout.cap is not None:
+                req_max = int(ragged_layout.cap)
+            else:
+                req_max = int(verify_lens.max())
+        elif tokens_per_req is not None:
+            width = int(tokens_per_req)
+            if bs * width != rows:
+                raise ValueError(
+                    f"request-window lengths describe {bs * width} rows "
+                    f"for {rows} positions"
+                )
+            row_req = (
+                slots
+                if width == 1
+                else slots.repeat_interleave(width, output_size=rows)
+            )
+            live_req = (
+                live_rows.reshape(bs, width).any(dim=1)
+                if live_rows is not None
+                else None
+            )
+            req_max = width if max_rows_per_req is None else int(max_rows_per_req)
+        else:
+            raise ValueError(
+                "direct request-window layout needs tokens_per_req or ragged_layout"
+            )
+
+        # New writes must not overwrite history needed by the first query.
+        if self.capacity < window + req_max - 1:
+            raise ValueError(
+                f"direct request-window capacity {self.capacity} is too small for "
+                f"window {window} and {req_max} rows per request"
+            )
+
         # A5 resolves request-local sparse indices directly through the ring page table.
         lookback = self._lookback_cache.get((window, device))
         if lookback is None:
@@ -243,8 +306,6 @@ class NPURequestWindow(RequestWindow):
             self._lookback_cache[(window, device)] = lookback
         seen_pos = pos[:, None] - lookback[None, :]
         valid = seen_pos >= 0
-        if floor is not None:
-            valid &= seen_pos >= floor[:, None]
         if live_rows is not None:
             valid &= live_rows[:, None]
         indices = torch.where(valid, self._mod_capacity(seen_pos), -1).to(torch.int32)
@@ -284,148 +345,9 @@ class NPURequestWindow(RequestWindow):
             ),
             size=0,
             direct=True,
-            num_reqs=groups,
+            num_reqs=bs,
             group_pages_max=ring_pages,
             ring_page_table=page_table,
-        )
-
-    def build_layout(
-        self,
-        req,
-        positions,
-        *,
-        counts=None,
-        tokens_per_req: Optional[int] = None,
-        ragged_layout=None,
-        max_rows_per_req: Optional[int] = None,
-        window: int,
-        floor=None,
-        live=None,
-        num_groups: Optional[int] = None,
-        graph: bool = False,
-        direct: bool = False,
-    ) -> NPUWindowLayout:
-        pos = positions.reshape(-1).to(torch.int64)
-        rows = int(pos.numel())
-        if rows == 0:
-            raise ValueError("request-window layout needs at least one query")
-        device = pos.device
-        slots, row_req, counts_t, owner = self._expand_requests(
-            req,
-            rows=rows,
-            counts=counts,
-            tokens_per_req=tokens_per_req,
-            ragged_layout=ragged_layout,
-            device=device,
-        )
-        bs = int(slots.numel())
-        groups = bs if num_groups is None else int(num_groups)
-        width = int(tokens_per_req) if tokens_per_req is not None else None
-        live_req = None
-        if live is not None:
-            live = live.reshape(-1).to(device=device, dtype=torch.bool)
-            if width is not None:
-                live_req = live.reshape(bs, width).any(dim=1)
-            elif ragged_layout is not None:
-                live_req = (
-                    torch.zeros(bs + 1, dtype=torch.int32, device=device).scatter_add_(
-                        0, owner.clamp_max(bs), live[:rows].to(torch.int32)
-                    )[:bs]
-                    > 0
-                )
-
-        if direct:
-            if max_rows_per_req is not None:
-                req_max = int(max_rows_per_req)
-            elif width is not None:
-                req_max = width
-            elif ragged_layout is not None and ragged_layout.cap is not None:
-                req_max = int(ragged_layout.cap)
-            else:
-                req_max = counts_t.max() if graph else int(counts_t.max())
-            # New writes must not overwrite history needed by the first query.
-            required = window + req_max - 1
-            if torch.is_tensor(required):
-                torch._assert_async(
-                    required <= self.capacity, "direct request-window capacity exceeded"
-                )
-            elif self.capacity < required:
-                raise ValueError(
-                    f"direct request-window capacity {self.capacity} is too small for "
-                    f"window {window} and {req_max} rows per request"
-                )
-            return self._direct_layout(
-                slots,
-                row_req,
-                pos,
-                window=window,
-                floor=floor,
-                live=live,
-                live_req=live_req,
-                groups=groups,
-            )
-
-        req_for_groups = row_req
-        if live is not None:
-            if width is not None:
-                masked_slots = torch.where(live_req, slots, -1)
-                req_for_groups = (
-                    masked_slots
-                    if width == 1
-                    else masked_slots.repeat_interleave(width, output_size=rows)
-                )
-            else:
-                req_for_groups = torch.where(live[:rows], row_req, -1)
-        if graph and floor is None and width is not None:
-            first = pos[::width]
-            req_floor = (first - (window - 1)).clamp_min(0)
-            floor = (
-                req_floor
-                if width == 1
-                else req_floor.repeat_interleave(width, output_size=rows)
-            )
-
-        shared = window_layout(
-            req_for_groups,
-            pos,
-            zero_row=self.zero_row,
-            window=window,
-            capacity=self.capacity,
-            floor=floor,
-            num_groups=groups,
-        )
-        if live is not None:
-            history_valid = shared.history_valid & (shared.history_req >= 0)
-            shared = msgspec.structs.replace(
-                shared,
-                req=row_req,
-                lengths=torch.where(live[:rows], shared.lengths, 0),
-                history_valid=history_valid,
-                history_src=torch.where(
-                    history_valid, shared.history_src, self.zero_row
-                ),
-                commit_mask=shared.commit_mask & live[:rows],
-            )
-
-        write_loc = shared.write_loc
-        if live is not None:
-            write_loc = torch.where(live[:rows], write_loc, self.workspace.shape[0] - 1)
-        group_pages_max = ceil_align(shared.size, self.page_size) // self.page_size
-        return NPUWindowLayout(
-            req=shared.req,
-            pos=shared.pos,
-            write_loc=write_loc,
-            indices=shared.indices,
-            lengths=shared.lengths,
-            history_req=shared.history_req,
-            history_pos=shared.history_pos,
-            history_loc=shared.history_loc,
-            history_valid=shared.history_valid,
-            history_src=shared.history_src,
-            commit_mask=shared.commit_mask,
-            size=shared.size,
-            num_reqs=groups,
-            group_pages_max=group_pages_max,
         )
 
     def initialize_dummy_history(self) -> None:
@@ -558,7 +480,6 @@ class NPURequestWindowController:
         tokens_per_req: Optional[int],
         ragged_layout,
         max_rows_per_req: Optional[int] = None,
-        graph: bool,
         is_idle: bool = False,
     ) -> NPUWindowLayout:
         live = (
@@ -586,7 +507,7 @@ class NPURequestWindowController:
             if req.numel() < bs:
                 req = torch.cat([req, req.new_zeros(bs - req.numel())])
             positions = forward_batch.positions.reshape(-1)[:rows]
-        return self.window.build_layout(
+        return self.window.build_direct_layout(
             req,
             positions,
             tokens_per_req=tokens_per_req,
@@ -594,15 +515,13 @@ class NPURequestWindowController:
             max_rows_per_req=max_rows_per_req,
             window=self.sliding_window,
             live=live,
-            graph=graph,
-            direct=True,
         )
 
     def init_forward(self, fm, forward_batch, *, ragged_layout=None) -> None:
         mode = forward_batch.forward_mode
         if mode.is_extend_without_speculative():
             req, positions, counts, floor = self._extend_inputs(forward_batch)
-            layout = self.window.build_layout(
+            layout = self.window.build_extend_layout(
                 req,
                 positions,
                 counts=counts,
@@ -631,7 +550,6 @@ class NPURequestWindowController:
                 tokens_per_req=width,
                 ragged_layout=ragged,
                 max_rows_per_req=max_rows,
-                graph=False,
             )
         else:
             return
@@ -675,7 +593,6 @@ class NPURequestWindowController:
             max_rows_per_req=(
                 self.graph_tokens_per_req if ragged is not None else num_draft
             ),
-            graph=True,
         )
         self._bind_layout(metadata, layout)
         metadata._window_in_graph_mode = None
@@ -704,7 +621,6 @@ class NPURequestWindowController:
                     if ragged_layout is not None
                     else rows // bs
                 ),
-                graph=True,
                 is_idle=is_idle,
             )
         )
