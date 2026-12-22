@@ -14,6 +14,7 @@ from sglang.srt.disaggregation.kv_events import (
     AllBlocksCleared,
     BlockRemoved,
     BlockStored,
+    DeferredKVEventBatch,
     StorageMedium,
     _is_bidir_extra_key,
     kv_event_namespace_seed,
@@ -408,6 +409,44 @@ class _RustKVCacheEventRecorder(KVCacheEventRecorder):
 
     def record_all_cleared(self) -> None:
         self._binding.record_all_cleared_event()
+
+    def take_deferred(self) -> Optional[DeferredKVEventBatch]:
+        """Swap raw Rust events in O(1); unpack into Python structs off-thread."""
+        if not self.enabled:
+            return None
+        raw_events = self._binding.take_events()
+        extra_deferred = super().take_deferred()
+        if not raw_events and extra_deferred is None:
+            return None
+        lora_names = self.lora_names
+        dynamo_format = self.dynamo_format
+        # Dynamo format consults MM_ROUTING_LABELS (a main-thread OrderedDict
+        # mutated on request arrival), so unpack eagerly in that mode.
+        unpacked_rust = (
+            [
+                _kv_event_from_tagged(event, lora_names, dynamo_format)
+                for event in raw_events
+            ]
+            if dynamo_format
+            else None
+        )
+
+        def _materialize() -> list:
+            events = (
+                unpacked_rust
+                if unpacked_rust is not None
+                else [
+                    _kv_event_from_tagged(event, lora_names, dynamo_format)
+                    for event in raw_events
+                ]
+            )
+            if extra_deferred is not None:
+                extra_batch = extra_deferred.materialize()
+                if extra_batch is not None:
+                    events.extend(extra_batch.events)
+            return events
+
+        return DeferredKVEventBatch(_materialize)
 
     def take(self) -> list:
         events = [

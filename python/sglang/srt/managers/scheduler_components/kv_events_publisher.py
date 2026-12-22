@@ -110,8 +110,18 @@ class SchedulerKvEventsPublisher:
                 ),
                 local_relay=self.local_relay,
             )
+            if getattr(self.kv_event_publisher, "supports_deferred_publish", False):
+                self._enable_async_event_hashing()
             if owner_source is not None:
                 self._require_external_source()
+
+    def _enable_async_event_hashing(self) -> None:
+        recorder = getattr(self.tree_cache, "kv_events", None)
+        if recorder is None:
+            tree_core = getattr(self.tree_cache, "tree_core", None)
+            recorder = getattr(tree_core, "kv_events", None)
+        if recorder is not None and hasattr(recorder, "enable_async_hashing"):
+            recorder.enable_async_hashing()
 
     def _require_external_source(self) -> None:
         """Fail at launch unless a subscriber on another host can reach the events."""
@@ -199,6 +209,15 @@ class SchedulerKvEventsPublisher:
 
     def publish_kv_events(self):
         if not self.enable_kv_cache_events:
+            return
+
+        if getattr(
+            self.kv_event_publisher, "supports_deferred_publish", False
+        ) and hasattr(self.tree_cache, "take_deferred_events"):
+            deferred = self.tree_cache.take_deferred_events()
+            if deferred is not None:
+                deferred.ts = time.time()
+                self.kv_event_publisher.publish(deferred)
             return
 
         events = self.tree_cache.take_events()
