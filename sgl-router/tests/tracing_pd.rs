@@ -8,8 +8,8 @@
 mod support;
 
 use crate::support::{
-    chat, config, hex, router, settle_open_spans, start_grpc_collector, start_worker,
-    string_attribute,
+    chat, config, hex, int_attribute, router, settle_open_spans, start_grpc_collector,
+    start_worker, string_attribute,
 };
 use opentelemetry_proto::tonic::trace::v1::span::SpanKind;
 use opentelemetry_proto::tonic::trace::v1::Span;
@@ -97,6 +97,10 @@ async fn a_pd_request_exports_its_prefill_leg_under_the_dispatch() {
             Some(decode_url.as_str())
         );
         assert_eq!(
+            string_attribute(dispatch, "url.full"),
+            Some(format!("{decode_url}/v1/chat/completions").as_str())
+        );
+        assert_eq!(
             string_attribute(dispatch, "sgl_router.prefill.worker.url"),
             Some(prefill_url.as_str())
         );
@@ -108,6 +112,23 @@ async fn a_pd_request_exports_its_prefill_leg_under_the_dispatch() {
         assert_eq!(
             string_attribute(prefill, "sgl_router.worker.url"),
             Some(prefill_url.as_str())
+        );
+        assert_eq!(
+            string_attribute(prefill, "http.request.method"),
+            Some("POST")
+        );
+        assert_eq!(
+            string_attribute(prefill, "url.full"),
+            Some(format!("{prefill_url}/v1/chat/completions").as_str())
+        );
+        assert_eq!(
+            string_attribute(prefill, "server.address"),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            int_attribute(prefill, "http.response.status_code"),
+            Some(200),
+            "the prefill leg records what it was answered with"
         );
         let room = string_attribute(prefill, "sgl_router.pd.bootstrap_room")
             .and_then(|room| room.parse::<u64>().ok())

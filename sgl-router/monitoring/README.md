@@ -195,7 +195,7 @@ sgl-router \
 | `--otlp-traces-endpoint` | Collector endpoint. An `http://` URL sends the spans in clear text; an `https://` URL over TLS (see [Limits](#limits)). The endpoint is used as it is, so over `http/protobuf` pass the full path, such as `http://otel-collector:4318/v1/traces`. Unset, the exporter reads `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, then `OTEL_EXPORTER_OTLP_ENDPOINT`, then `http://localhost:4317` over gRPC and `http://localhost:4318/v1/traces` over HTTP. |
 | `--otlp-traces-protocol` | Transport: `grpc` (default) or `http/protobuf`. Unset, it comes from `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, then `OTEL_EXPORTER_OTLP_PROTOCOL`. |
 | `--trace-sampler-ratio` | Fraction of requests whose spans are exported, `0.0` to `1.0`. A request that arrives with a sampled `traceparent` is always exported. Unset, the sampler comes from `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG`. |
-| `--trace-level` | How much of a request's handling is traced, `0` to `3`; see [Trace level](#trace-level). Unset, it comes from `SGLANG_TRACE_LEVEL` and defaults to `3`. |
+| `--trace-level` | How much of a request's handling is traced, `0` to `3`; see [Trace level](#trace-level). Unset, it comes from `SGLANG_TRACE_LEVEL` and defaults to `3`; a blank value is taken as unset. |
 
 `OTEL_SERVICE_NAME` names the service (default `sgl-router`) and
 `OTEL_RESOURCE_ATTRIBUTES` adds resource attributes.
@@ -219,7 +219,7 @@ These environment variables are read when `--enable-trace` is passed:
 |---|---|
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_ENDPOINT` | Collector endpoint, unless `--otlp-traces-endpoint` is passed. |
 | `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, `OTEL_EXPORTER_OTLP_PROTOCOL` | Transport, unless `--otlp-traces-protocol` is passed: `grpc` or `http/protobuf`. |
-| `SGLANG_TRACE_LEVEL` | Trace level, unless `--trace-level` is passed. |
+| `SGLANG_TRACE_LEVEL` | Trace level, unless `--trace-level` is passed. A blank value is taken as unset. |
 | `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `OTEL_EXPORTER_OTLP_HEADERS` | Headers sent with every export, for collector authentication. |
 | `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, `OTEL_EXPORTER_OTLP_TIMEOUT` | Deadline of one export, in milliseconds; ten seconds by default. |
 | `OTEL_BSP_MAX_QUEUE_SIZE`, `OTEL_BSP_SCHEDULE_DELAY`, `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`, `OTEL_BSP_EXPORT_TIMEOUT`, `OTEL_BSP_MAX_CONCURRENT_EXPORTS` | Batching: how many spans wait in memory, how often they are sent, and how long one export may take. |
@@ -300,13 +300,23 @@ a `router.http` span with no span under it.
 
 ### Attributes
 
-Attributes on `router.http` and `router.grpc` follow OpenTelemetry semantic
-conventions: `http.request.method`, `url.path`, `http.route` and
-`http.response.status_code` on the former, `rpc.system`, `rpc.service`,
-`rpc.method` and `rpc.grpc.status_code` on the latter.
+Spans carry the OpenTelemetry semantic convention attributes of their kind and
+the router's own, which are namespaced `sgl_router.`. The names are declared
+once, in the `attr` module of `src/server/spans.rs`.
 
 | Attribute | Span | Value |
 |---|---|---|
+| `http.request.method` | `router.http`, `router.dispatch`, `router.prefill`, `router.abort` | The method of the request on `router.http`; `POST` on a call to a worker. Absent on a call the router makes over gRPC. |
+| `url.path` | `router.http` | The path of the request, without its query. |
+| `url.query` | `router.http` | The query of the request; absent when it has none. |
+| `url.scheme` | `router.http` | The scheme the request arrived with: the `proto` parameter of the first element of `Forwarded`, else `X-Forwarded-Proto`, else `http`. |
+| `http.route` | `router.http` | The route the request matched, such as `/v1/chat/completions`. |
+| `url.full` | `router.dispatch`, `router.prefill`, `router.abort` | The URL of the call to the worker, without the credentials a worker URL may hold. Absent on a call the router makes over gRPC. |
+| `server.address`, `server.port` | `router.dispatch`, `router.prefill`, `router.abort`, `router.prefix_lookup` | The host and the port the call goes to. `server.port` is the port of the URL when it names one, and the port of the scheme on an HTTP call that leaves it out. A gRPC target that names no host, such as a `unix:` socket, is recorded in `server.address` as it is configured, with no port. `router.prefix_lookup` carries them only for a remote KV indexer. |
+| `rpc.system.name` | `router.grpc`, and the calls the router makes over gRPC | `grpc`. |
+| `rpc.method` | `router.grpc`, and the calls the router makes over gRPC | The fully qualified method: `sglang.api.v1.SglangService/Generate`, `sglang.api.v1.SglangService/Abort` or `kv_indexer.v1.KVIndexer/MatchExternalKvPrefix`. |
+| `rpc.status_code` | `router.grpc`, and the calls the router makes over gRPC | The name of the gRPC status code the call ended with, such as `OK` or `UNAVAILABLE`. Absent when no RPC ended with a code: a call that failed before it was sent, a `router.abort` call that timed out, and a `router.prefix_lookup` whose client kept no code. |
+| `error.type` | every span | The class of the error that ended the span; see [Errors](#errors). Absent when the span is not an error. |
 | `sgl_router.time_to_first_token_ms` | `router.http`, `router.grpc` | Milliseconds from the request's arrival to the first chunk of a streaming response. Absent when the response is not streamed. |
 | `sgl_router.stream.outcome` | `router.http`, `router.grpc` | How a streaming response ended: `ok`, `stream_error_event`, `upstream_error`, `client_disconnect`, `expired` or `aborted`. Any value other than `ok` marks the request span as an error. Absent when the response is not streamed. |
 | `sgl_router.endpoint` | `router.prepare` | The path the request was sent to, such as `/v1/chat/completions`; `/sglang.api.v1.SglangService/Generate` for a gRPC request. |
@@ -317,7 +327,7 @@ conventions: `http.request.method`, `url.path`, `http.route` and
 | `sgl_router.worker.url` | `router.select`, `router.dispatch`, `router.decode_admit`, `router.prefill`, `router.abort` | URL of the worker. On `router.select` and `router.dispatch` it is the worker that answers the client: the decode worker in PD mode, otherwise the only worker. |
 | `sgl_router.prefill.worker.url` | `router.select`, `router.dispatch` | URL of the prefill worker. PD mode only. |
 | `gen_ai.request.model` | `router.dispatch` | The model name sent to the worker. |
-| `http.response.status_code` | `router.prepare`, `router.select`, `router.dispatch`, `router.decode_admit` | The HTTP status of the answer, or of the error that ended the stage. |
+| `http.response.status_code` | `router.http`, `router.prepare`, `router.select`, `router.dispatch`, `router.decode_admit`, `router.prefill` | The HTTP status of the answer, or of the error that ended the stage. On `router.http` it is the status the router answered its caller with. On a call to a worker (`router.dispatch`, `router.prefill`) it is the status the worker answered with, and it is absent when the worker answered none or when the call was made over gRPC. |
 | `sgl_router.decode_admit.outcome` | `router.decode_admit` | `admitted`, `prefill_failed` (the wait was abandoned because prefill had failed) or `expired` (the request expired while waiting; the span then carries the status of the error and is marked as an error). |
 | `sgl_router.pd.bootstrap_room` | `router.prefill` | The bootstrap room shared by the prefill and the decode request, as a decimal string. |
 | `sgl_router.request.rid` | `router.abort` | The engine request id the router asks the worker to cancel. |
@@ -327,14 +337,39 @@ A `router.convert` span carries `http.response.status_code` only when the
 conversion failed: the status of the error that ended it, or `502` when a
 reply from the worker could not be converted.
 
-On a gRPC request, `http.response.status_code` on `router.dispatch` is the
-HTTP status the router maps the worker's answer to. The gRPC status is on
-`router.grpc`. `router.abort` carries `url.path` for the HTTP call to
-`/abort_request`, or `rpc.service` and `rpc.method` for the engine's `Abort`
-RPC.
+A call to a worker over gRPC (`router.dispatch`, `router.prefill`,
+`router.abort`) records no HTTP status: it records the gRPC status the call
+ended with, when the call reached the engine and ended with one.
 
-A stage whose answer has HTTP status 5xx, or a `router.grpc` span whose gRPC
-status is not `OK`, is marked as an error.
+### Errors
+
+A span that covers a failed operation is marked as an error and records
+`error.type`, the class of the failure. The router leaves the description of
+the status empty, because `error.type` and the status code already say what
+went wrong. Only the router marks a span as an error: an event recorded inside
+a span never changes the status of that span. A span carries the router's INFO
+and WARN events. ERROR events are not exported; they stay in the router's
+logs, where the access log line of the request carries its `trace_id` and
+`span_id`. The detail of a failure, such as the chain of an internal error, a
+malformed worker URL from discovery or a failed tokenize, is therefore read
+from the logs rather than from the span.
+
+| Span | Error | `error.type` |
+|---|---|---|
+| `router.http` | The router answered 5xx. A 4xx answer is not an error of the request. | The status code, as a string, such as `503`. |
+| `router.http`, `router.grpc` | A streaming response ended with an outcome other than `ok`. | The outcome, such as `upstream_error`; the same value `sgl_router.stream.outcome` carries. |
+| `router.grpc` | The router answered `UNKNOWN`, `DEADLINE_EXCEEDED`, `UNIMPLEMENTED`, `INTERNAL`, `UNAVAILABLE` or `DATA_LOSS`. The other codes are not errors of the request. | The name of the gRPC status code. |
+| `router.prepare`, `router.select`, `router.decode_admit`, `router.convert` | The stage failed with a 5xx status. | The status code, as a string. |
+| `router.dispatch`, `router.prefill` over HTTP | The worker answered 4xx or 5xx. | The status code, as a string. |
+| `router.dispatch`, `router.prefill` over gRPC | The RPC ended with a code other than `OK`. | The name of the gRPC status code. |
+| `router.dispatch`, `router.prefill` over gRPC | The RPC completed, and the engine reported an error in the item it answered with. | The status of the item, as a string; `rpc.status_code` stays `OK`. |
+| `router.dispatch`, `router.prefill` | The call was sent and ended with no status code. | `no_response`. |
+| `router.dispatch`, `router.prefill` | The router never sent the call the span covers: the worker's circuit breaker was open, the worker was misconfigured, or, on `router.dispatch`, the attempt failed before the transport. | `not_sent`. |
+| `router.dispatch`, `router.prefill` over HTTP | The worker answered with a status below 400, then dropped the body before it completed; `http.response.status_code` is the status it answered with. | `upstream_body_incomplete`. |
+| `router.dispatch`, `router.prefill` | A PD prefill leg failed with no status code that shows it, such as an error event in a 200 stream. | `prefill_failed`. |
+| `router.abort` over HTTP | The request that cancels the engine request failed. | `engine_abort_failed`. |
+| `router.abort` over gRPC | The RPC ended with a code other than `OK`, or timed out. | The name of the gRPC status code, or `engine_abort_timeout`. |
+| `router.prefix_lookup` | The lookup in the remote KV indexer failed. | `kv_index_unreachable`, `kv_index_timeout`, `kv_index_overloaded`, `kv_index_query_too_large`, or the name of the gRPC status code the indexer rejected the query with. |
 
 ### Log fields
 

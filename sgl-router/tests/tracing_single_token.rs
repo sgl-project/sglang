@@ -31,9 +31,10 @@ fn worker(id: &str, url: String, mode: WorkerMode) -> WorkerSpec {
 }
 
 /// A request the prefill answers alone names only the worker that answered:
-/// the decode worker it never called is not on its dispatch span.
+/// the decode worker it never called is named on neither its select span nor
+/// its dispatch span.
 #[tokio::test]
-async fn a_one_token_request_names_only_the_prefill_on_its_dispatch() {
+async fn a_one_token_request_names_only_the_prefill() {
     let (collector_url, collector) = start_grpc_collector().await;
     let telemetry = Telemetry::init(
         "warn",
@@ -100,6 +101,12 @@ async fn a_one_token_request_names_only_the_prefill_on_its_dispatch() {
             .find(|span| span.name == "router.dispatch" && span.parent_span_id == root.span_id)
             .unwrap_or_else(|| panic!("the request was dispatched"))
     };
+    let select_under = |root: &Span| {
+        spans
+            .iter()
+            .find(|span| span.name == "router.select" && span.parent_span_id == root.span_id)
+            .unwrap_or_else(|| panic!("the request selected a worker"))
+    };
     let alone = dispatch_under(roots[0]);
     assert_eq!(
         string_attribute(alone, "sgl_router.worker.url"),
@@ -124,6 +131,29 @@ async fn a_one_token_request_names_only_the_prefill_on_its_dispatch() {
     );
     assert_eq!(
         string_attribute(pd, "sgl_router.prefill.worker.url"),
+        Some(prefill_url.as_str())
+    );
+
+    // The stage that picked the workers names the ones the request was sent
+    // to as well.
+    let alone_select = select_under(roots[0]);
+    assert_eq!(
+        string_attribute(alone_select, "sgl_router.worker.url"),
+        Some(prefill_url.as_str()),
+        "the one-token request is answered by the prefill alone"
+    );
+    assert_eq!(
+        string_attribute(alone_select, "sgl_router.prefill.worker.url"),
+        None,
+        "no decode leg, so no prefill leg to name"
+    );
+    let pd_select = select_under(roots[1]);
+    assert_eq!(
+        string_attribute(pd_select, "sgl_router.worker.url"),
+        Some(decode_url.as_str())
+    );
+    assert_eq!(
+        string_attribute(pd_select, "sgl_router.prefill.worker.url"),
         Some(prefill_url.as_str())
     );
 }

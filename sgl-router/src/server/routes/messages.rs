@@ -166,7 +166,7 @@ async fn adapt(resp: Response<Body>, echo: Option<(EchoContext, bool)>) -> Respo
             }
             Err(e) => {
                 tracing::warn!(error = %e, "messages: upstream reply is not JSON");
-                spans::set_response_status(&span, "http.response.status_code", 502);
+                spans::set_response_status(&span, 502);
                 parts.status = StatusCode::BAD_GATEWAY;
                 rebuild(
                     parts,

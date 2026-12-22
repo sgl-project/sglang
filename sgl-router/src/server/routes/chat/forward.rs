@@ -20,6 +20,7 @@ use crate::server::metrics::{
     classify_stream_end, outcome_from_status, MediaCounts, MetricsRegistry, RequestLogContext,
     RequestOutcome, StaleRequestOutcome, WorkerModeLabel,
 };
+use crate::server::spans::attr;
 use crate::server::spans::stage_span;
 use crate::state::kv_events::prefix_provider::RankDepths;
 use crate::state::load_monitor::router_inflight_load::RouterInflightLoadGuard;
@@ -237,7 +238,7 @@ async fn dispatch_once<T: Transport>(
     // the stages before it are entered only inside their own futures.
     let request_span = tracing::Span::current();
     if !span.is_none() {
-        span.set_attribute("gen_ai.request.model", request.model.0.clone());
+        span.set_attribute(attr::GEN_AI_REQUEST_MODEL, request.model.0.clone());
     }
     let dispatched = match dispatch_attempt(
         transport,
@@ -256,16 +257,13 @@ async fn dispatch_once<T: Transport>(
     {
         Ok(dispatched) => dispatched,
         Err(error) => {
-            let status = error.status_code().as_u16();
-            crate::server::spans::set_response_status(&span, "http.response.status_code", status);
+            // The attempt failed before the call to the worker this span
+            // covers was sent; in PD mode the prefill leg has its own span.
+            crate::server::spans::set_client_error(&span, "not_sent");
             return Err(error);
         }
     };
-    let status = match &dispatched.result {
-        Ok(response) => T::status(response),
-        Err(error) => error.status_code().as_u16(),
-    };
-    crate::server::spans::set_response_status(&span, "http.response.status_code", status);
+    T::record_call(&span, call_end(&dispatched.result));
     Ok(dispatched)
 }
 
@@ -290,14 +288,18 @@ async fn dispatch_attempt<T: Transport>(
         track_dispatch_timestamps,
     } = workers;
     let decode = decode.filter(|_| !prefill_answers_alone(ctx, request, &prefill));
+    let path = request.path;
     if !span.is_none() {
+        for attribute in T::client_span_attributes(decode.as_deref().unwrap_or(&prefill), path) {
+            span.set_attribute(attribute.key, attribute.value);
+        }
         // After the filter: a request the prefill answers alone never reaches decode.
         span.set_attribute(
-            "sgl_router.worker.url",
+            attr::WORKER_URL,
             decode.as_deref().unwrap_or(&prefill).url.clone(),
         );
         if decode.is_some() {
-            span.set_attribute("sgl_router.prefill.worker.url", prefill.url.clone());
+            span.set_attribute(attr::PREFILL_WORKER_URL, prefill.url.clone());
         }
     }
     let decode_url_header = decode
@@ -351,7 +353,6 @@ async fn dispatch_attempt<T: Transport>(
         };
         (decode, bootstrap)
     });
-    let path = request.path;
     let engine_rid = request.engine_rid();
     let additions = Additions {
         rid: engine_rid.clone(),
@@ -409,7 +410,7 @@ async fn dispatch_attempt<T: Transport>(
                 // see it as its parent.
                 let span = stage_span!("router.decode_admit", "internal", 1);
                 if !span.is_none() {
-                    span.set_attribute("sgl_router.worker.url", decode.url.clone());
+                    span.set_attribute(attr::WORKER_URL, decode.url.clone());
                 }
                 let outcome = admit_decode(
                     ctx,
@@ -428,14 +429,10 @@ async fn dispatch_attempt<T: Transport>(
                         Ok(false) => "prefill_failed",
                         Err(_) => "expired",
                     };
-                    span.set_attribute("sgl_router.decode_admit.outcome", admitted);
+                    span.set_attribute(attr::DECODE_ADMIT_OUTCOME, admitted);
                     if let Err(error) = &outcome {
                         let status = error.status_code().as_u16();
-                        crate::server::spans::set_response_status(
-                            &span,
-                            "http.response.status_code",
-                            status,
-                        );
+                        crate::server::spans::set_response_status(&span, status);
                     }
                 }
                 outcome?;
@@ -545,7 +542,11 @@ async fn dispatch_attempt<T: Transport>(
 /// in, the engine reports it can, and the request wants at most one token. A
 /// request with no bootstrap fields is then plain to prefill, which samples
 /// its one token, finishes it and caches the prompt.
-fn prefill_answers_alone(ctx: &AppContext, request: &PreparedRequest, prefill: &Worker) -> bool {
+pub(super) fn prefill_answers_alone(
+    ctx: &AppContext,
+    request: &PreparedRequest,
+    prefill: &Worker,
+) -> bool {
     ctx.config.proxy.one_token_on_prefill_only
         && prefill.mode() == WorkerMode::Prefill
         && prefill.prefill_answers_alone()
@@ -607,6 +608,12 @@ trait Transport: Clone + Send + Sync + 'static {
     type Response: Send + 'static;
 
     fn status(response: &Self::Response) -> u16;
+
+    /// The attributes the client span of a call to `worker` requires.
+    fn client_span_attributes(worker: &Worker, path: &str) -> Vec<opentelemetry::KeyValue>;
+    /// Record on the client span of a call to a worker what the call ended
+    /// with; returns whether the span now shows that the call failed.
+    fn record_call(span: &tracing::Span, end: CallEnd<'_, Self::Response>) -> bool;
     /// The client's response; `prefill_body` is a PD prefill's, when it completed first.
     fn respond(
         request: &mut PreparedRequest,
@@ -649,6 +656,45 @@ trait Transport: Clone + Send + Sync + 'static {
         leg: Leg,
         engine_rid: Option<&str>,
     ) -> impl Future<Output = PrefillOutcome<Self::Response>> + Send;
+}
+
+/// What a call to a worker ended with, as the client span of that call records
+/// it.
+struct CallEnd<'a, R> {
+    /// The worker's response, when it is kept.
+    response: Option<&'a R>,
+    /// The status of an answer whose response is not kept, as a prefill leg
+    /// read to its end.
+    status: Option<u16>,
+    /// The error the call ended with, when it ended with one.
+    error: Option<&'a ApiError>,
+}
+
+/// The class of a failure that no status code shows: what a call ended with
+/// when the worker never answered, or answered and then failed.
+fn unshown_class(error: &ApiError) -> &'static str {
+    match error {
+        // The transport refused the call before a request left the router.
+        ApiError::BreakerOpen { .. } | ApiError::WorkerMisconfigured { .. } => "not_sent",
+        ApiError::UpstreamStatus { .. } => "upstream_body_incomplete",
+        ApiError::PrefillFailed { .. } => "prefill_failed",
+        _ => "no_response",
+    }
+}
+
+fn call_end<R>(result: &Result<R, ApiError>) -> CallEnd<'_, R> {
+    match result {
+        Ok(response) => CallEnd {
+            response: Some(response),
+            status: None,
+            error: None,
+        },
+        Err(error) => CallEnd {
+            response: None,
+            status: None,
+            error: Some(error),
+        },
+    }
 }
 
 /// One worker's request: the HTTP body, and the same additions as typed fields.
@@ -715,6 +761,33 @@ impl Transport for Http {
 
     fn status(response: &Response<Body>) -> u16 {
         response.status().as_u16()
+    }
+
+    fn client_span_attributes(worker: &Worker, path: &str) -> Vec<opentelemetry::KeyValue> {
+        crate::server::spans::http_client_attributes(&worker.url, path)
+    }
+
+    fn record_call(span: &tracing::Span, end: CallEnd<'_, Response<Body>>) -> bool {
+        let status = match (end.response, end.error) {
+            (Some(response), _) => Some(response.status().as_u16()),
+            (None, Some(error)) => error.upstream_status().map(|status| status.as_u16()),
+            (None, None) => end.status,
+        };
+        if let Some(status) = status {
+            crate::server::spans::set_client_response_status(span, status);
+            if status >= 400 {
+                return true;
+            }
+        }
+        // A status of 400 and above shows the failure; otherwise the error
+        // the call ended with names what went wrong.
+        match end.error {
+            Some(error) => {
+                crate::server::spans::set_client_error(span, unshown_class(error));
+                true
+            }
+            None => false,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -834,6 +907,45 @@ impl Transport for Grpc {
         response.status.as_u16()
     }
 
+    fn client_span_attributes(worker: &Worker, _path: &str) -> Vec<opentelemetry::KeyValue> {
+        let endpoint = worker
+            .grpc_port()
+            .map(|port| format!("http://{}:{port}", worker.bootstrap_host()));
+        crate::server::spans::grpc_client_attributes(
+            crate::server::grpc::GENERATE_ROUTE.trim_start_matches('/'),
+            endpoint.as_deref(),
+        )
+    }
+
+    fn record_call(span: &tracing::Span, end: CallEnd<'_, GrpcResponse>) -> bool {
+        if let Some(ApiError::UpstreamGrpc(status)) = end.error {
+            // The RPC itself failed: its status code is the call's.
+            crate::server::spans::set_grpc_client_status(span, status.code());
+            return true;
+        }
+        // The engine reports an error inside an RPC that completed, as the
+        // status of the item it answered with.
+        let item = match (end.response, end.error) {
+            (Some(response), _) => Some(response.status.as_u16()),
+            (None, Some(error)) => error.upstream_status().map(|status| status.as_u16()),
+            (None, None) => end.status,
+        };
+        if let Some(status) = item {
+            crate::server::spans::set_grpc_client_status(span, tonic::Code::Ok);
+            if status >= 400 {
+                crate::server::spans::set_client_error(span, status.to_string());
+                return true;
+            }
+        }
+        match end.error {
+            Some(error) => {
+                crate::server::spans::set_client_error(span, unshown_class(error));
+                true
+            }
+            None => false,
+        }
+    }
+
     async fn send(
         self,
         ctx: &AppContext,
@@ -912,7 +1024,10 @@ impl Transport for Grpc {
                         .is_ok_and(|reply| !reply.is_error_event(&mut scanner))
                 });
                 if clean {
-                    return PrefillOutcome::Completed(None);
+                    return PrefillOutcome::Completed {
+                        status: response.status.as_u16(),
+                        body: None,
+                    };
                 }
                 response.status
             }
@@ -1055,8 +1170,8 @@ fn parse_decode_url_header(decode_url: &str) -> Option<HeaderValue> {
 /// How a prefill ended.
 #[derive(Debug)]
 enum PrefillOutcome<R = Response<Body>> {
-    /// Succeeded, with its HTTP body.
-    Completed(Option<Bytes>),
+    /// Succeeded, with the status it was answered with and its HTTP body.
+    Completed { status: u16, body: Option<Bytes> },
     /// Its client-visible failure.
     Failed(Result<R, ApiError>),
 }
@@ -1157,8 +1272,11 @@ fn spawn_prefill_request<T: Transport>(
     let (registry, model) = (Arc::clone(&metrics.registry), metrics.model.clone());
     let span = stage_span!("router.prefill", "client", 1);
     if !span.is_none() {
-        span.set_attribute("sgl_router.worker.url", prefill_worker.url.clone());
-        span.set_attribute("sgl_router.pd.bootstrap_room", bootstrap_room.to_string());
+        for attribute in T::client_span_attributes(&prefill_worker, path) {
+            span.set_attribute(attribute.key, attribute.value);
+        }
+        span.set_attribute(attr::WORKER_URL, prefill_worker.url.clone());
+        span.set_attribute(attr::PD_BOOTSTRAP_ROOM, bootstrap_room.to_string());
     }
     tokio::spawn(
         async move {
@@ -1181,9 +1299,19 @@ fn spawn_prefill_request<T: Transport>(
                 slot.release();
             }
             let failure = match &prefill {
-                PrefillOutcome::Completed(_) => None,
+                PrefillOutcome::Completed { .. } => None,
                 PrefillOutcome::Failed(failure) => Some(failure),
             };
+            // The leg's own span records what the prefill answered with.
+            let end = match &prefill {
+                PrefillOutcome::Completed { status, .. } => CallEnd {
+                    response: None,
+                    status: Some(*status),
+                    error: None,
+                },
+                PrefillOutcome::Failed(failure) => call_end(failure),
+            };
+            T::record_call(&tracing::Span::current(), end);
             let prefill_url = &prefill_worker.url;
             let outcome = failure.map_or(RequestOutcome::Success, dispatch_outcome::<T>);
             cancel_metric.disarm();
@@ -1217,7 +1345,10 @@ async fn prefill_outcome(result: Result<Response<Body>, ApiError>) -> PrefillOut
             let status = response.status();
             match axum::body::to_bytes(response.into_body(), usize::MAX).await {
                 Ok(body) if !sse::has_error_event(&body) => {
-                    return PrefillOutcome::Completed(Some(body))
+                    return PrefillOutcome::Completed {
+                        status: status.as_u16(),
+                        body: Some(body),
+                    }
                 }
                 Ok(body) => match sse::client_error_event(&body) {
                     Some((status, error)) => {
@@ -1290,7 +1421,7 @@ async fn forward_pd<T: Transport>(
             outcome = task.handle_mut() => {
                 task.detach();
                 return match outcome {
-                    Ok(PrefillOutcome::Completed(body)) => match held {
+                    Ok(PrefillOutcome::Completed { body, .. }) => match held {
                         Some(response) => (response, None, body),
                         None => (decode.await, None, body),
                     },
@@ -1536,8 +1667,10 @@ impl Drop for RequestDurationGuard {
 mod tests {
     use super::*;
     use crate::discovery::WorkerSpec;
+    use crate::server::spans::tests::{attribute, otel_subscriber};
     use crate::workers::worker::EngineProfile;
     use axum::http::StatusCode;
+    use opentelemetry::trace::Status;
 
     fn worker(mode: WorkerMode, prefill_answers_alone: bool) -> Worker {
         let spec = WorkerSpec {
@@ -1592,7 +1725,10 @@ mod tests {
             let task = tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 finished.store(true, Ordering::SeqCst);
-                PrefillOutcome::Completed(Some(Bytes::from_static(b"p")))
+                PrefillOutcome::Completed {
+                    status: 200,
+                    body: Some(Bytes::from_static(b"p")),
+                }
             });
             let decode = async { Ok(Response::new(Body::empty())) };
             let (response, blame, body) = forward_pd::<Http>(
@@ -1680,7 +1816,86 @@ mod tests {
         let chunk = r#"{"choices": [{"delta": {"content": "{\"error\": {\"code\": 400}}"}}]}"#;
         assert!(matches!(
             prefill_outcome(sse(&[chunk, "[DONE]"])).await,
-            PrefillOutcome::Completed(_)
+            PrefillOutcome::Completed { .. }
         ));
+    }
+
+    /// What a call that ended with `error` left on its client span: the class
+    /// of the failure the span records, whether the span is an error, and
+    /// whether the span shows that the call failed.
+    fn recorded<T: Transport>(error: ApiError) -> (Option<String>, bool, bool) {
+        let (_guard, _lock, provider, exported) = otel_subscriber();
+        let span = tracing::info_span!("router.dispatch");
+        let failed = T::record_call(&span, call_end(&Err(error)));
+        drop(span);
+        provider.force_flush().unwrap();
+        let spans = exported.spans();
+        assert_eq!(spans.len(), 1, "one span per call");
+        (
+            attribute(&spans[0], "error.type").map(|class| class.as_str().into_owned()),
+            matches!(spans[0].status, Status::Error { .. }),
+            failed,
+        )
+    }
+
+    /// A call the transport refused to send never reached the worker: it is
+    /// not a call the worker never answered.
+    #[test]
+    fn a_call_that_was_never_sent_is_not_a_call_without_an_answer() {
+        for error in [
+            ApiError::BreakerOpen {
+                worker: "http://w1".into(),
+            },
+            ApiError::WorkerMisconfigured {
+                worker: "http://w1".into(),
+                source: anyhow::Error::msg("not a URL"),
+            },
+        ] {
+            let (class, is_error, failed) = recorded::<Http>(error);
+            assert_eq!(class.as_deref(), Some("not_sent"));
+            assert!(is_error && failed, "the call failed");
+        }
+    }
+
+    /// A call the router sent and the worker never answered stays what it was.
+    #[test]
+    fn a_call_that_was_never_answered_is_classified_as_no_response() {
+        let (class, is_error, failed) = recorded::<Http>(ApiError::UpstreamClosed {
+            worker: reqwest::Url::parse("http://w1").unwrap(),
+        });
+        assert_eq!(class.as_deref(), Some("no_response"));
+        assert!(is_error && failed, "the call failed");
+    }
+
+    /// A worker that answered and then dropped the body failed the call,
+    /// whatever status it answered with.
+    #[test]
+    fn a_call_whose_body_never_completed_is_a_failed_call() {
+        let (class, is_error, failed) = recorded::<Http>(ApiError::UpstreamStatus {
+            status: StatusCode::OK,
+        });
+        assert_eq!(class.as_deref(), Some("upstream_body_incomplete"));
+        assert!(is_error && failed, "the call failed");
+    }
+
+    /// A prefill leg that failed after answering 2xx failed, though the status
+    /// it answered with does not show it.
+    #[test]
+    fn a_prefill_failure_after_a_2xx_answer_is_a_failed_call() {
+        let (class, is_error, failed) = recorded::<Http>(ApiError::PrefillFailed {
+            status: Some(StatusCode::OK),
+        });
+        assert_eq!(class.as_deref(), Some("prefill_failed"));
+        assert!(is_error && failed, "the call failed");
+    }
+
+    /// The same class over gRPC.
+    #[test]
+    fn a_grpc_call_that_was_never_sent_is_not_a_call_without_an_answer() {
+        let (class, is_error, failed) = recorded::<Grpc>(ApiError::BreakerOpen {
+            worker: "http://w1".into(),
+        });
+        assert_eq!(class.as_deref(), Some("not_sent"));
+        assert!(is_error && failed, "the call failed");
     }
 }

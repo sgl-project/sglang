@@ -288,8 +288,7 @@ pub struct ServerArgs {
     /// nothing; 1 the request and its calls to the workers; 2 the routing stages
     /// as well, which are preparing the request, selecting the workers, looking
     /// up the cached prefix and aborting a request; 3 the conversions between
-    /// API formats as well. Unset, the level comes from `SGLANG_TRACE_LEVEL`
-    /// and then defaults to 3.
+    /// API formats as well. Unset or blank, the level defaults to 3.
     #[arg(long, env = TraceLevel::ENV, value_parser = parse_trace_level)]
     pub trace_level: Option<TraceLevel>,
 
@@ -301,6 +300,10 @@ pub struct ServerArgs {
 }
 
 fn parse_trace_level(raw: &str) -> Result<TraceLevel, String> {
+    // A blank `SGLANG_TRACE_LEVEL` names no level, as an unset one does.
+    if raw.trim().is_empty() {
+        return Ok(TraceLevel::DEFAULT);
+    }
     TraceLevel::parse(raw)
         .ok_or_else(|| format!("invalid trace level '{raw}': expected 0, 1, 2 or 3"))
 }
@@ -1406,6 +1409,18 @@ mod tests {
         DiscoveryBackend, ScoreTermKind, MAX_KV_BOOTSTRAP_TIMEOUT_MS,
         MIN_KV_BOOTSTRAP_FETCH_TIMEOUT_CAP_MS,
     };
+
+    #[test]
+    fn a_blank_trace_level_is_taken_as_unset() {
+        assert_eq!(parse_trace_level("").unwrap(), TraceLevel::DEFAULT);
+        assert_eq!(parse_trace_level("  ").unwrap(), TraceLevel::DEFAULT);
+    }
+
+    #[test]
+    fn an_invalid_trace_level_is_still_rejected() {
+        assert!(parse_trace_level("bogus").is_err());
+        assert!(parse_trace_level("4").is_err());
+    }
 
     #[test]
     fn chat_routing_selects_policy_implementation_without_another_config() {

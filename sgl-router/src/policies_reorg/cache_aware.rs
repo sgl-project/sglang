@@ -64,11 +64,12 @@ impl CacheSource {
         };
         let (index, oracle) = match self {
             Self::Local(provider) => {
-                let span = crate::server::spans::prefix_lookup_span("internal");
+                let span = crate::server::spans::prefix_lookup_span("internal", None);
                 let lookup = provider.match_request_tokens(tokens, namespace);
                 if let Some(lookup) = &lookup {
                     crate::server::spans::set_prefix_lookup(
                         &span,
+                        "internal",
                         lookup.query_blocks,
                         Ok(&lookup.outcome),
                     );
@@ -84,9 +85,9 @@ impl CacheSource {
         if query_blocks == 0 {
             return Ok(None);
         }
-        let span = crate::server::spans::prefix_lookup_span("client");
+        let span = crate::server::spans::prefix_lookup_span("client", index.endpoint());
         let matched = index.match_prefix(hashes).instrument(span.clone()).await;
-        crate::server::spans::set_prefix_lookup(&span, query_blocks, matched.as_ref());
+        crate::server::spans::set_prefix_lookup(&span, "client", query_blocks, matched.as_ref());
         match matched {
             Ok(outcome) => Ok(Some(Arc::new(PrefixLookupResult {
                 outcome,

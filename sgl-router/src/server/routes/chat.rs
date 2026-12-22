@@ -23,6 +23,7 @@ use crate::proxy::grpc::{GrpcResponse, RoutingView};
 use crate::server::app_context::{AppContext, ChatRouting};
 use crate::server::error::ApiError;
 use crate::server::metrics::{PolicySelectionFailureReason, RequestLogContext};
+use crate::server::spans::attr;
 use crate::server::spans::{self, stage_span};
 use crate::state::load_monitor::engine_reported_load::EngineReportedLoadSnapshot;
 use crate::workers::Worker;
@@ -30,7 +31,10 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, Response};
 use bytes::Bytes;
-use forward::{forward_request, forward_request_grpc, RequestDurationGuard, SelectedWorkers};
+use forward::{
+    forward_request, forward_request_grpc, prefill_answers_alone, RequestDurationGuard,
+    SelectedWorkers,
+};
 use preparation::{
     parse_embedding_request, parse_routing_fields, PreparedRequest, CHAT_PATH, CLASSIFY_PATH,
     COMPLETIONS_PATH, EMBEDDINGS_PATH, GENERATE_PATH, RERANK_PATH,
@@ -239,20 +243,12 @@ pub async fn route_generate(
         })()
     };
     if !span.is_none() {
-        span.set_attribute(
-            "sgl_router.endpoint",
-            "/sglang.api.v1.SglangService/Generate",
-        );
+        span.set_attribute(attr::ENDPOINT, "/sglang.api.v1.SglangService/Generate");
         match &prepared {
-            Ok((request, _)) => span.set_attribute(
-                "sgl_router.request.input_tokens",
-                request.input_token_count as i64,
-            ),
-            Err(error) => spans::set_response_status(
-                &span,
-                "http.response.status_code",
-                error.status_code().as_u16(),
-            ),
+            Ok((request, _)) => {
+                span.set_attribute(attr::REQUEST_INPUT_TOKENS, request.input_token_count as i64)
+            }
+            Err(error) => spans::set_response_status(&span, error.status_code().as_u16()),
         }
     }
     // The span closes here: what follows belongs to the request's span.
@@ -294,17 +290,12 @@ async fn prepare<'a>(
     let prepared =
         off_worker::run_for_body(body.len(), || prepare_now(ctx, endpoint, headers, body));
     if !span.is_none() {
-        span.set_attribute("sgl_router.endpoint", endpoint.path());
+        span.set_attribute(attr::ENDPOINT, endpoint.path());
         match &prepared {
-            Ok((request, _)) => span.set_attribute(
-                "sgl_router.request.input_tokens",
-                request.input_token_count as i64,
-            ),
-            Err(error) => spans::set_response_status(
-                &span,
-                "http.response.status_code",
-                error.status_code().as_u16(),
-            ),
+            Ok((request, _)) => {
+                span.set_attribute(attr::REQUEST_INPUT_TOKENS, request.input_token_count as i64)
+            }
+            Err(error) => spans::set_response_status(&span, error.status_code().as_u16()),
         }
     }
     prepared
@@ -504,8 +495,8 @@ impl<'a> ModelRouting<'a> {
     ) -> Result<SelectedWorkers, ApiError> {
         let span = stage_span!("router.select", "internal", 2);
         if !span.is_none() {
-            span.set_attribute("sgl_router.select.attempt", i64::from(attempt));
-            span.set_attribute("sgl_router.policy", policy_name(ctx));
+            span.set_attribute(attr::SELECT_ATTEMPT, i64::from(attempt));
+            span.set_attribute(attr::POLICY, policy_name(ctx));
         }
         let selected = self
             .pick_workers(ctx, request, headers, excluded)
@@ -513,21 +504,19 @@ impl<'a> ModelRouting<'a> {
             .await;
         match &selected {
             Ok(workers) if !span.is_none() => {
-                let worker = workers.decode.as_ref().unwrap_or(&workers.prefill);
-                span.set_attribute("sgl_router.worker.url", worker.url.clone());
-                if workers.decode.is_some() {
-                    span.set_attribute(
-                        "sgl_router.prefill.worker.url",
-                        workers.prefill.url.clone(),
-                    );
+                // A request the prefill answers alone never reaches decode.
+                let decode = workers
+                    .decode
+                    .as_ref()
+                    .filter(|_| !prefill_answers_alone(ctx, request, &workers.prefill));
+                let worker = decode.unwrap_or(&workers.prefill);
+                span.set_attribute(attr::WORKER_URL, worker.url.clone());
+                if decode.is_some() {
+                    span.set_attribute(attr::PREFILL_WORKER_URL, workers.prefill.url.clone());
                 }
             }
             Ok(_) => {}
-            Err(error) => spans::set_response_status(
-                &span,
-                "http.response.status_code",
-                error.status_code().as_u16(),
-            ),
+            Err(error) => spans::set_response_status(&span, error.status_code().as_u16()),
         }
         selected
     }
@@ -806,14 +795,14 @@ async fn lookup_prefix_matches(
     let signal = match remote {
         // Remote indexer: match the prompt's block hashes against the KV index.
         Some((index, hashes)) => {
-            let span = spans::prefix_lookup_span("client");
+            let span = spans::prefix_lookup_span("client", index.endpoint());
             let query_blocks = hashes.len();
             let matched = if hashes.is_empty() {
                 Ok(sgl_kv_indexer::PrefixOutcome::Empty)
             } else {
                 index.match_prefix(hashes).instrument(span.clone()).await
             };
-            spans::set_prefix_lookup(&span, query_blocks, matched.as_ref());
+            spans::set_prefix_lookup(&span, "client", query_blocks, matched.as_ref());
             let outcome = resolve_prefix_query(matched, &request.model.0)?;
             Some(PrefixLookupResult {
                 outcome,
@@ -829,10 +818,15 @@ async fn lookup_prefix_matches(
             // Without a tree or tokens there is no lookup, so no span.
             match ctx.radix_tree_prefix_provider.as_ref().zip(tokens) {
                 Some((provider, tokens)) => {
-                    let span = spans::prefix_lookup_span("internal");
+                    let span = spans::prefix_lookup_span("internal", None);
                     let lookup = provider.match_request_tokens(&tokens.ids, namespace);
                     if let Some(lookup) = &lookup {
-                        spans::set_prefix_lookup(&span, lookup.query_blocks, Ok(&lookup.outcome));
+                        spans::set_prefix_lookup(
+                            &span,
+                            "internal",
+                            lookup.query_blocks,
+                            Ok(&lookup.outcome),
+                        );
                     }
                     lookup
                 }
