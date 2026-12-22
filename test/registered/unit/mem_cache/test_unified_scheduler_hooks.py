@@ -21,13 +21,13 @@ maybe_stub_sgl_kernel()
 
 from test_unified_page_writability import _Bands, _chain  # noqa: E402
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.utils import EmbeddingBatchResult
 from sglang.srt.mem_cache.kv.storage import KVStorage
+from sglang.srt.mem_cache.prefill_match import PendingStateInit
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _Event:
@@ -75,6 +75,32 @@ def _scheduler(allocator) -> Scheduler:
 
 
 class TestSpeculativeForwardRecords(_Bands):
+    def test_record_covers_checkpoint_and_copy_destinations_only_when_known(self):
+        scheduler = _scheduler(_chain())
+        storage = scheduler.token_to_kv_pool_allocator.storage
+        storage.record_forward = mock.Mock()
+        rows, tokens, track, cow = (torch.tensor([i]) for i in range(4))
+        for algorithm in (SpeculativeAlgorithm.NONE, SpeculativeAlgorithm.EAGLE):
+            with self.subTest(algorithm=algorithm):
+                batch = SimpleNamespace(
+                    spec_algorithm=algorithm,
+                    req_pool_indices=rows,
+                    mamba_track_indices=track,
+                    pending_state_init=PendingStateInit(cow_destinations=cow),
+                )
+                event = scheduler._record_unified_forward(
+                    batch=batch, stream=None, written_tokens=tokens
+                )
+                unknown = algorithm == SpeculativeAlgorithm.EAGLE
+                storage.record_forward.assert_called_with(
+                    event,
+                    written_tokens=tokens,
+                    token_writes_unknown=unknown,
+                    req_pool_indices=rows,
+                    state_slots=() if unknown else (track, cow),
+                    state_writes_unknown=unknown,
+                )
+
     def test_a_compaction_waits_the_speculative_forward_of_a_last_stage(self):
         """On the last pipeline stage the speculative worker writes draft and
         verify slots, reserved before the step, that ``out_cache_loc`` does
@@ -124,7 +150,6 @@ class TestEmbeddingForwardRecords(_Bands):
         scheduler.scheduler_stage_metrics = None
         scheduler._on_step_launch = mock.Mock()
         scheduler.forward_sleep_time = None
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.is_generation = False
         scheduler.enable_unified_memory = True
         scheduler.enable_unified_cache_external_linker = False
@@ -149,7 +174,7 @@ class TestEmbeddingForwardRecords(_Bands):
             req_pool_indices=torch.zeros(1, dtype=torch.int64),
             out_cache_loc=self.written,
             mamba_track_indices=None,
-            mamba_cow_dst_indices=None,
+            pending_state_init=PendingStateInit(),
             reqs=[],
         )
 
