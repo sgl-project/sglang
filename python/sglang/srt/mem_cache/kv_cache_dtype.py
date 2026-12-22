@@ -9,6 +9,7 @@ from sglang.srt.mem_cache.platform_kv_cache_dtype import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.device import get_device_capability
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -34,6 +35,85 @@ QUANT_MODE_TOKEN_INT8 = 0
 _INDEXER_KV_CACHE_DTYPE_TO_QUANT_MODE = {
     "int8": QUANT_MODE_TOKEN_INT8,
 }
+
+
+# FA4 on SM90 reads an fp8 e4m3 KV cache with unquantized (fp16/bf16) Q, casting
+# K/V in-kernel, but only at these head dims (flash_attn.cute interface rejects others).
+FA4_SM90_FP8_KV_HEAD_DIMS = (256, 512)
+
+
+def current_device_index() -> int:
+    """The worker's own CUDA device, which set_device selected before KV cache and
+    attention backend init. get_device_capability() alone reads GPU 0, and with
+    --base-gpu-id that GPU can be a different architecture."""
+    return torch.cuda.current_device() if torch.cuda.is_available() else 0
+
+
+def fa4_casts_fp8_kv(
+    *,
+    kv_cache_dtype: torch.dtype,
+    kv_cache_dtype_str: str,
+    use_mla: bool,
+    device_capability: tuple,
+) -> bool:
+    """Whether FA4 reads this KV cache with unquantized Q, casting K/V in-kernel.
+
+    SM90 fp8 e4m3 only (MXFP8 has its own block-scaled path). MHA only: absorbed
+    MLA passes qv, which that kernel path does not take. The kernel also needs a
+    head_dim in FA4_SM90_FP8_KV_HEAD_DIMS; callers check that against their layers.
+    """
+    return (
+        device_capability[0] == 9
+        and kv_cache_dtype == torch.float8_e4m3fn
+        and kv_cache_dtype_str != "mxfp8"
+        and not use_mla
+    )
+
+
+def _fa4_draft_reads_kv_dtype(
+    kv_cache_dtype: torch.dtype,
+    kv_cache_dtype_str: str,
+    draft_model_config: Optional["ModelConfig"],
+) -> bool:
+    """Whether an fa4 draft runner of this config can read this quantized KV cache."""
+    if _is_hip or draft_model_config is None:
+        return False
+    from sglang.srt.configs.model_config import AttentionArch
+
+    if getattr(draft_model_config, "head_dim", None) not in FA4_SM90_FP8_KV_HEAD_DIMS:
+        return False
+    is_mla = getattr(draft_model_config, "attention_arch", None) == AttentionArch.MLA
+    return fa4_casts_fp8_kv(
+        kv_cache_dtype=kv_cache_dtype,
+        kv_cache_dtype_str=kv_cache_dtype_str,
+        use_mla=is_mla,
+        device_capability=get_device_capability(current_device_index()),
+    )
+
+
+KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW = "sliding_window"
+
+
+def kv_cache_dtype_skip_layers_swa_dtype(
+    *,
+    kv_cache_dtype: torch.dtype,
+    model_dtype: torch.dtype,
+    is_draft_worker: bool,
+) -> Optional[torch.dtype]:
+    """KV dtype of the sliding-window sub-pool under --kv-cache-dtype-skip-layers.
+
+    The skipped layers keep the model dtype while the full-attention layers use
+    ``kv_cache_dtype``. None means the flag does not apply and both sub-pools
+    share ``kv_cache_dtype``: the flag is unset, the runner is a draft (the flag
+    covers the target model only), or the cache already stores the model dtype.
+    """
+    from sglang.srt.runtime_context import get_model
+
+    if is_draft_worker or not get_model().kv_cache_dtype_skip_layers:
+        return None
+    if kv_cache_dtype == model_dtype:
+        return None
+    return model_dtype
 
 
 def mxfp8_kv_via_bf16(*, platform) -> bool:
@@ -90,7 +170,7 @@ def configure_kv_cache_dtype(
     elif server_args_kv_cache_dtype == "int8":
         # Startup checks and the NPU capability admit it for DSA on A2 only.
         kv_cache_dtype = torch.int8
-    elif server_args_kv_cache_dtype in ("nvfp4", "fp4_mx_block16"):
+    elif server_args_kv_cache_dtype in ("nvfp4", "fp4_mx_block16", "fp4_e4m3_block16"):
         if hasattr(torch, "float4_e2m1fn_x2"):
             kv_cache_dtype = torch.float4_e2m1fn_x2
             logger.warning(
@@ -110,13 +190,17 @@ def configure_kv_cache_dtype(
     else:
         raise ValueError(f"Unsupported kv_cache_dtype: {server_args_kv_cache_dtype}.")
 
-    # DFLASH: fa4 draft attention can't read the target's fp8 KV (needs K.dtype == Q.dtype),
-    # so give the fa4 draft its own compute-dtype KV. fp8-capable backends keep the target dtype.
+    # DFLASH: fa4 draft attention needs K.dtype == Q.dtype except where FA4 casts the
+    # cache in-kernel (fa4_casts_fp8_kv, the predicate FlashAttentionBackend runs on),
+    # so elsewhere give the fa4 draft its own compute-dtype KV.
     if (
         is_draft_worker
         and is_dflash
         and speculative_draft_attention_backend == "fa4"
         and kv_cache_dtype != model_dtype
+        and not _fa4_draft_reads_kv_dtype(
+            kv_cache_dtype, kv_cache_dtype_str, model_config
+        )
     ):
         logger.info(
             "DFLASH fa4 draft: overriding KV cache dtype %s -> %s "
@@ -175,12 +259,10 @@ def resolve_indexer_quant_mode(
     """Map --indexer-kv-cache-dtype to a quantized-indexer recipe for the
     NPU DSA indexer cache.
 
-    None leaves the quantized indexer at its default: an FP8 main KV cache
-    keeps the existing FP8 indexer (the DSA FP8 packed store), any other
-    main dtype leaves the quantized indexer disabled (the DSA indexer then
-    runs the legacy bf16 npu_lightning_indexer path). The INT8 recipe only
-    exists on top of a non-FP8 main KV cache; the FP8 main cache already
-    stores the indexer cache quantized.
+    None leaves the pool to select the default: an FP8 main KV uses an FP8
+    indexer, an INT8 main KV uses an INT8 indexer, and a BF16 main KV uses
+    an unquantized BF16 indexer. The explicit INT8 recipe requires a non-FP8
+    main KV; the FP8 main cache already stores the indexer quantized.
     """
     if indexer_kv_cache_dtype is None:
         return None

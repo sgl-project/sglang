@@ -1,16 +1,21 @@
+from __future__ import annotations
+
 import json
 import logging
 from abc import ABC, abstractmethod
 from array import array
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set
 
 import dill
+import meteorjson
 import msgspec
-import orjson
 import torch
 
 from sglang.srt.models.unlimited_ocr_v2_support.window_params import KEY_LOOKAHEAD
+from sglang.srt.sampling.sampling_params import (
+    UNCOMMITTED_OUTPUT_IDS_KEY as UNCOMMITTED_OUTPUT_IDS_KEY,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -20,16 +25,33 @@ logger = logging.getLogger(__name__)
 
 UOCR_PAGE_GUARD_PROCESSOR = "sglang:uocr-page-guard"
 
-# custom_params key set on each speculative verify row: the draft tokens between
-# the request's committed output and that row.
-ROW_PREFIX_KEY = "__row_prefix__"
+# custom_params[UNCOMMITTED_OUTPUT_IDS_KEY] on each speculative verify row and
+# each overlap decode row: the tokens the queued results have yet to append to
+# req.output_ids, then a verify row's draft path.
+# The key is defined in sampling_params, next to the SamplingParams check that
+# keeps clients from sending it, and re-exported here for these callers.
 
 
-def output_ids_with_row_prefix(req: "Req", params: Dict[str, Any]) -> array:
-    row_prefix = params.get(ROW_PREFIX_KEY)
-    if not row_prefix:
+def _uncommitted_output_ids(params: Dict[str, Any]) -> Sequence[int]:
+    """The row's uncommitted tokens as the engine set them, or () when absent
+    or not a sequence. Returned uncopied: the page guard only iterates them,
+    every row."""
+    uncommitted = params.get(UNCOMMITTED_OUTPUT_IDS_KEY)
+    if not uncommitted or not isinstance(uncommitted, (list, tuple, array)):
+        return ()
+    return uncommitted
+
+
+def output_ids_with_uncommitted(req: Req, params: Dict[str, Any]) -> array:
+    uncommitted = _uncommitted_output_ids(params)
+    if not uncommitted:
         return req.output_ids
-    return req.output_ids + array("q", row_prefix)
+    try:
+        return req.output_ids + array("q", uncommitted)
+    except (TypeError, OverflowError):
+        # Only the engine sets this key (SamplingParams.verify rejects it from
+        # clients), so a malformed value must not take down the scheduler.
+        return req.output_ids
 
 
 @lru_cache(maxsize=None)
@@ -39,19 +61,21 @@ def _cache_from_str(json_str: str):
     """
     if json_str == UOCR_PAGE_GUARD_PROCESSOR:
         return DeepseekOCRNoRepeatNGramLogitProcessor
-    data = orjson.loads(json_str)
+    data = meteorjson.loads(json_str)
     return dill.loads(bytes.fromhex(data["callable"]))
 
 
 class CustomLogitProcessor(ABC):
     """Abstract base class for callable functions."""
 
-    # Whether the processor is right on every speculative verify row: it reads a
-    # row's tokens as req.output_ids followed by params[ROW_PREFIX_KEY], or reads
-    # no history at all. Otherwise verify runs it on each request's first row
-    # only and commits one token per round for that request. Each row gets its
-    # own copy of the request's params.
-    supports_row_prefix: bool = False
+    # Whether the processor reads a row's tokens as req.output_ids +
+    # params[UNCOMMITTED_OUTPUT_IDS_KEY], or no history, so it is right on every
+    # speculative verify row and on an overlap decode row.
+    # Otherwise verify runs it on each request's first row only, after a sync,
+    # and commits one token per round for that request, and an overlap decode
+    # samples after the last result is processed. Each row gets its own copy of
+    # the request's params.
+    supports_uncommitted_output_ids: bool = False
 
     @abstractmethod
     def __call__(
@@ -78,18 +102,29 @@ class CustomLogitProcessor(ABC):
 
 
 class DisallowedTokensLogitsProcessor(CustomLogitProcessor):
-    supports_row_prefix = True
+    supports_uncommitted_output_ids = True
 
     def __call__(
         self,
         logits: torch.Tensor,
         custom_param_list: Optional[List[Dict[str, Any]]] = None,
     ) -> torch.Tensor:
-        disallowed_token_ids = custom_param_list[0]["token_ids"]
-        assert all(disallowed_token_ids == c["token_ids"] for c in custom_param_list), (
+        # Rows without token_ids (no custom_params, or private keys only) stay unmasked.
+        row_token_ids = [
+            (params or {}).get("token_ids") for params in custom_param_list
+        ]
+        masked_rows = [row for row, ids in enumerate(row_token_ids) if ids is not None]
+        if not masked_rows:
+            return logits
+        disallowed_token_ids = row_token_ids[masked_rows[0]]
+        assert all(row_token_ids[row] == disallowed_token_ids for row in masked_rows), (
             f"{custom_param_list=}"
         )
-        logits[..., disallowed_token_ids] = -float("inf")
+        if len(masked_rows) == len(row_token_ids):
+            logits[..., disallowed_token_ids] = -float("inf")
+        else:
+            rows = torch.tensor(masked_rows, device=logits.device)
+            logits[rows[:, None], disallowed_token_ids] = -float("inf")
         return logits
 
 
@@ -121,7 +156,7 @@ class ThinkingBudgetLogitProcessor(CustomLogitProcessor):
     THINKING_END_TOKEN_ID: int
     NEW_LINE_TOKEN_ID: int
 
-    supports_row_prefix = True
+    supports_uncommitted_output_ids = True
 
     def __call__(self, logits, custom_param_list: list[dict[str, Any]]):
         if custom_param_list is None or not custom_param_list:
@@ -140,7 +175,7 @@ class ThinkingBudgetLogitProcessor(CustomLogitProcessor):
             ):
                 continue
             req: Req = param_dict.get("__req__")
-            output_ids = output_ids_with_row_prefix(req, param_dict)
+            output_ids = output_ids_with_uncommitted(req, param_dict)
             cur_ids: list[int] = [*req.origin_input_ids, *output_ids]
 
             # Check if out of thinking stage
@@ -259,7 +294,7 @@ def _count_markers(st: PageGuardState, output_ids, page_token_id: int) -> None:
 
 def _page_guard(
     req,
-    row_prefix,
+    uncommitted_output_ids,
     *,
     page_token_id: int,
     max_page_tokens: int,
@@ -301,13 +336,14 @@ def _page_guard(
     # Scanning the whole output every step costs O(output) per token; keep a
     # running count and only read the tail that arrived since the last step.
     _count_markers(st, req.output_ids, page_token_id)
-    # A verify row's drafts are not committed, so they stay out of the state.
+    # Uncommitted output ids stay out of the state: pending ones reach
+    # req.output_ids later, and a verify row's drafts may be rejected.
     marks, last = st.marks, st.last
-    for i, token in enumerate(row_prefix, start=st.seen):
+    for i, token in enumerate(uncommitted_output_ids, start=st.seen):
         if token == page_token_id:
             marks += 1
             last = i
-    seen = st.seen + len(row_prefix)
+    seen = st.seen + len(uncommitted_output_ids)
     if marks > st.expected:
         return eos_id, None
     if stop_only:
@@ -396,7 +432,7 @@ def _page_guard_action(
         return None
     return _page_guard(
         req,
-        params.get(ROW_PREFIX_KEY, ()),
+        _uncommitted_output_ids(params),
         page_token_id=page_token_id,
         max_page_tokens=max_page_tokens,
         eos_id=eos_id,
@@ -460,7 +496,7 @@ def _ngram_banned_tokens(
 class DeepseekOCRNoRepeatNGramLogitProcessor(CustomLogitProcessor):
     """Block repeated n-grams, cap per-page length, optionally stop periodic cycles."""
 
-    supports_row_prefix = True
+    supports_uncommitted_output_ids = True
 
     def __call__(
         self,
@@ -482,7 +518,7 @@ class DeepseekOCRNoRepeatNGramLogitProcessor(CustomLogitProcessor):
             if req is None:
                 continue
 
-            output_ids = output_ids_with_row_prefix(req, params)
+            output_ids = output_ids_with_uncommitted(req, params)
             rep = _repeat_stop_params(params)
             forced = _repeat_stop(output_ids, rep, vocab_size=vocab_size)
             if forced is None:
@@ -552,10 +588,10 @@ class _RowEdits:
 
 def apply_custom_logit_processor(
     logits: torch.Tensor,
-    sampling_info: "SamplingBatchInfo",
+    sampling_info: SamplingBatchInfo,
     *,
     rows_per_request: int = 1,
-    row_prefixes: Optional[List[List[int]]] = None,
+    uncommitted_output_ids: Optional[List[List[int]]] = None,
 ):
     """Apply each request's custom logit processor to its `rows_per_request`
     consecutive logits rows, in place."""
@@ -577,11 +613,12 @@ def apply_custom_logit_processor(
     for entry in sampling_info.custom_logit_processors:
         rows_host, logit_rows = entry.rows_host, entry.rows
         first_row_only = (
-            row_prefixes is not None and not entry.processor.supports_row_prefix
+            uncommitted_output_ids is not None
+            and not entry.processor.supports_uncommitted_output_ids
         )
         if first_row_only:
             custom_params = [params[i] for i in rows_host]
-        elif row_prefixes is None:
+        elif uncommitted_output_ids is None:
             custom_params = [
                 params[i] for i in rows_host for _ in range(rows_per_request)
             ]
@@ -591,7 +628,9 @@ def apply_custom_logit_processor(
                 if params[i] is None
                 else {
                     **params[i],
-                    ROW_PREFIX_KEY: row_prefixes[i * rows_per_request + offset],
+                    UNCOMMITTED_OUTPUT_IDS_KEY: uncommitted_output_ids[
+                        i * rows_per_request + offset
+                    ],
                 }
                 for i in rows_host
                 for offset in range(rows_per_request)
@@ -620,12 +659,21 @@ def apply_custom_logit_processor(
         )
 
 
+def has_first_row_only_processor(sampling_info: SamplingBatchInfo) -> bool:
+    """Whether some processor reads req.output_ids only, not the uncommitted
+    output ids."""
+    return sampling_info.facts.custom_logit_processor and any(
+        not entry.processor.supports_uncommitted_output_ids
+        for entry in sampling_info.custom_logit_processors
+    )
+
+
 def first_row_only_batch_indices(
-    sampling_info: "SamplingBatchInfo",
+    sampling_info: SamplingBatchInfo,
 ) -> Optional[torch.Tensor]:
     batch_indices = [
         entry.rows
         for entry in sampling_info.custom_logit_processors
-        if not entry.processor.supports_row_prefix
+        if not entry.processor.supports_uncommitted_output_ids
     ]
     return torch.cat(batch_indices) if batch_indices else None

@@ -9,6 +9,7 @@ from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.kernels.ops.diffusion import apply_rotary_embedding
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.utils import is_device_stream_capturing
 from sglang.srt.utils.custom_op import register_custom_op_from_extern
 
 logger = init_logger(__name__)
@@ -57,8 +58,10 @@ def rope_positions(
     one tensor per shape. Compile and graph capture build their own: a capture
     records the arange without running it, so it must not fill the cache.
     """
-    if torch.compiler.is_compiling() or (
-        device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    if (
+        torch.compiler.is_compiling()
+        or (device.type == "cuda" and torch.cuda.is_current_stream_capturing())
+        or is_device_stream_capturing(device)
     ):
         return _build_rope_positions(offset, seq_len, batch_size, device)
     return _shared_rope_positions(offset, seq_len, batch_size, device)

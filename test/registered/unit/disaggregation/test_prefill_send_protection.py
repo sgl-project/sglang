@@ -10,7 +10,9 @@ import torch
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.conn import CommonKVSender
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
@@ -32,7 +34,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import tree_slots_of
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _RecordingAllocator(SWATokenToKVPoolAllocator):
@@ -64,9 +66,6 @@ class _Sender:
         self.in_flight = set()
         self.sends = []
 
-    def get_max_transfer_tokens(self):
-        return None
-
     def send(self, page_indices, state_indices=None, num_kv_tokens=None):
         pages = np.asarray(page_indices).reshape(-1).tolist()
         self.in_flight.update(pages)
@@ -75,10 +74,11 @@ class _Sender:
 
 def _scheduler(cache, allocator, pool):
     scheduler = SchedulerDisaggregationPrefillMixin()
+    scheduler.disaggregation_mode = DisaggregationMode.PREFILL
+    scheduler.transfer_backend = TransferBackend.NIXL
     scheduler.tree_cache = cache
     scheduler.token_to_kv_pool_allocator = allocator
     scheduler.req_to_token_pool = pool
-    scheduler.enable_overlap = False
     scheduler.enable_staging = False
     scheduler.kv_checksum_computer = None
     scheduler.disagg_metadata_buffers = SimpleNamespace(set_buf=lambda req: None)
@@ -151,7 +151,13 @@ def _drive(
 
     tokens = prefix + old_suffix[:8] + list(range(200, 208))
     tokens += list(range(300, 300 + chunk_ends[-1] - len(tokens)))
-    req = Req("branched", None, array("q", tokens), SamplingParams(max_new_tokens=1))
+    req = Req(
+        "branched",
+        None,
+        array("q", tokens),
+        SamplingParams(max_new_tokens=1),
+        bootstrap_host="10.0.0.1",
+    )
     pool.alloc([req])
     req.init_next_round_input(tree_cache=cache)
     assert req.swa_branching_seqlen == 12
@@ -226,7 +232,9 @@ class TestPrefillSendProtection(CustomTestCase):
         for backend in ("python", "rust"):
             with (
                 self.subTest(backend=backend),
-                get_context().override_server_args(page_size=1),
+                get_context().override_server_args(
+                    page_size=1, disable_overlap_schedule=True
+                ),
             ):
                 first, second = _drive(backend, (20, 28), sibling=True)
                 self.assertFalse(
@@ -242,7 +250,9 @@ class TestPrefillSendProtection(CustomTestCase):
         for backend in ("python", "rust"):
             with (
                 self.subTest(backend=backend),
-                get_context().override_server_args(page_size=1),
+                get_context().override_server_args(
+                    page_size=1, disable_overlap_schedule=True
+                ),
                 envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True),
             ):
                 steps = _drive(backend, ends, sibling=False, swa_size=40)
@@ -260,7 +270,9 @@ class TestPrefillSendProtection(CustomTestCase):
         for backend in ("python", "rust"):
             with (
                 self.subTest(backend=backend),
-                get_context().override_server_args(page_size=1),
+                get_context().override_server_args(
+                    page_size=1, disable_overlap_schedule=True
+                ),
                 envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True),
                 patch(
                     "sglang.srt.disaggregation.prefill._uses_write_through_cache",
@@ -311,7 +323,13 @@ class TestPrefillSendProtection(CustomTestCase):
                 self.subTest(case=(end, sharing, skip, protected, start, staging)),
                 get_context().override_server_args(page_size=4, chunked_prefill_size=8),
             ):
-                req = Req("boundary", None, array("q", range(31)), SamplingParams())
+                req = Req(
+                    "boundary",
+                    None,
+                    array("q", range(31)),
+                    SamplingParams(),
+                    bootstrap_host="10.0.0.1",
+                )
                 req.kv.req_pool_idx = 0
                 req.kv.protect_prefix(protected)
                 req.skip_radix_cache_insert = skip
@@ -345,7 +363,13 @@ class TestPrefillSendProtection(CustomTestCase):
                 self.subTest(extend_end=extend_end),
                 get_context().override_server_args(page_size=4, chunked_prefill_size=8),
             ):
-                req = Req("empty", None, array("q", range(31)), SamplingParams())
+                req = Req(
+                    "empty",
+                    None,
+                    array("q", range(31)),
+                    SamplingParams(),
+                    bootstrap_host="10.0.0.1",
+                )
                 req.kv.req_pool_idx = 0
                 req.extend_end = extend_end
                 req.start_send_idx = req.disagg_decode_prefix_len = extend_end

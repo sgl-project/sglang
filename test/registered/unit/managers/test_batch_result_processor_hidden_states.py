@@ -12,7 +12,7 @@ from sglang.srt.layers.logits_processor import (
     SamplingMaskStatus,
 )
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import FINISH_ABORT
+from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -21,13 +21,15 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
 )
 from sglang.srt.managers.utils import GenerationBatchResult
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 def _make_processor(case, server_mode: str = "full") -> SchedulerBatchResultProcessor:
@@ -43,13 +45,19 @@ def _make_processor(case, server_mode: str = "full") -> SchedulerBatchResultProc
     metrics_reporter.forward_ct_decode = 0
     # A tree that leases no state slots ahead of the checkpoints.
     tree_cache = SimpleNamespace(
-        lease_checkpoint_state_slots=lambda reqs: nullcontext()
+        lease_checkpoint_state_slots=lambda reqs: nullcontext(),
+        supports_swa=lambda: False,
+        supports_prefix_sharing=lambda: False,
     )
     return SchedulerBatchResultProcessor(
         is_generation=True,
-        disaggregation_mode=None,
         model_config=SimpleNamespace(
-            think_end_ids=None, self_opened_think_start_ids=None
+            think_end_ids=None,
+            think_end_lookahead_id=None,
+            self_opened_think_start_ids=None,
+            think_start_ids=None,
+            think_implicit_end_ids=None,
+            request_selectable_think_end_id_sequences=None,
         ),
         token_to_kv_pool_allocator=Mock(),
         tree_cache=tree_cache,
@@ -221,68 +229,100 @@ class _DecodeReq(FakeReq):
             self.finished_len = 5
 
 
+def _decode_batch(req):
+    return SimpleNamespace(
+        reqs=[req],
+        forward_mode=ForwardMode.DECODE,
+        return_logprob=False,
+        spec_algorithm=SimpleNamespace(is_none=lambda: True),
+        batch_size=lambda: 1,
+        forward_iter=1,
+    )
+
+
+def _prefill_batch_and_result(
+    reqs, capture_mode, hidden_states, *, chunked_req, next_tokens
+):
+    batch = SimpleNamespace(
+        reqs=reqs,
+        chunked_req=chunked_req,
+        decoding_reqs=[],
+        return_logprob=False,
+        return_hidden_states=True,
+        return_hidden_states_mode=capture_mode,
+        spec_info=None,
+        prefill_stats=None,
+        dp_cooperation_info=None,
+    )
+    result = SimpleNamespace(
+        copy_done=None,
+        auxiliary_host_output=None,
+        routed_experts_output=None,
+        indexer_topk_output=None,
+        kv_weight_version_record=None,
+        logits_output=SimpleNamespace(
+            hidden_states=hidden_states,
+            customized_info=None,
+            sampling_mask_output=None,
+        ),
+        next_token_ids=torch.tensor(next_tokens),
+        extend_input_len_per_req=[2, 3],
+        extend_logprob_start_len_per_req=None,
+        output_ids=None,
+        can_run_cuda_graph=False,
+        skipped_output_comm=False,
+    )
+    return batch, result
+
+
+def _prefill_cases():
+    return (
+        (
+            "full",
+            CaptureHiddenMode.FULL,
+            torch.tensor([[10.0], [11.0], [20.0], [21.0], [22.0]]),
+        ),
+        (
+            "last",
+            CaptureHiddenMode.LAST,
+            torch.tensor([[11.0], [22.0]]),
+        ),
+    )
+
+
+def _process_prefill(processor, batch, result):
+    with (
+        patch(
+            "sglang.srt.managers.scheduler_components."
+            "batch_result_processor.checkpoint_kv_cache"
+        ),
+        patch(
+            "sglang.srt.managers.scheduler_components."
+            "batch_result_processor.get_memory",
+            return_value=SimpleNamespace(enable_hisparse=False),
+        ),
+    ):
+        processor.process_batch_result_prefill(batch, result)
+
+
 class TestPrefillHiddenStateOffsets(CustomTestCase):
     def test_active_middle_chunk_advances_before_new_last_request(self):
-        cases = (
-            (
-                "full",
-                CaptureHiddenMode.FULL,
-                torch.tensor([[10.0], [11.0], [20.0], [21.0], [22.0]]),
-            ),
-            (
-                "last",
-                CaptureHiddenMode.LAST,
-                torch.tensor([[11.0], [22.0]]),
-            ),
-        )
+        cases = _prefill_cases()
 
         for server_mode, capture_mode, hidden_states in cases:
             with self.subTest(server_mode=server_mode):
                 middle = _PrefillReq(rid="middle", return_hidden_states=False)
                 last = _PrefillReq(rid="last", return_hidden_states="last")
-                batch = SimpleNamespace(
-                    reqs=[middle, last],
+                batch, result = _prefill_batch_and_result(
+                    [middle, last],
+                    capture_mode,
+                    hidden_states,
                     chunked_req=middle,
-                    decoding_reqs=[],
-                    return_logprob=False,
-                    return_hidden_states=True,
-                    return_hidden_states_mode=capture_mode,
-                    spec_info=None,
-                    prefill_stats=None,
-                    dp_cooperation_info=None,
-                )
-                result = SimpleNamespace(
-                    copy_done=None,
-                    auxiliary_host_output=None,
-                    routed_experts_output=None,
-                    indexer_topk_output=None,
-                    kv_weight_version_record=None,
-                    logits_output=SimpleNamespace(
-                        hidden_states=hidden_states,
-                        customized_info=None,
-                        sampling_mask_output=None,
-                    ),
-                    next_token_ids=torch.tensor([0, 1]),
-                    extend_input_len_per_req=[2, 3],
-                    extend_logprob_start_len_per_req=None,
-                    grammar_advanced=False,
-                    can_run_cuda_graph=False,
-                    skipped_output_comm=False,
+                    next_tokens=[0, 1],
                 )
                 processor = _make_processor(self, server_mode)
 
-                with (
-                    patch(
-                        "sglang.srt.managers.scheduler_components."
-                        "batch_result_processor.checkpoint_kv_cache"
-                    ),
-                    patch(
-                        "sglang.srt.managers.scheduler_components."
-                        "batch_result_processor.get_memory",
-                        return_value=SimpleNamespace(enable_hisparse=False),
-                    ),
-                ):
-                    processor.process_batch_result_prefill(batch, result)
+                _process_prefill(processor, batch, result)
 
                 self.assertEqual(middle.hidden_states, [])
                 self.assertEqual(last.hidden_states, [[22.0]])
@@ -297,65 +337,25 @@ class TestRowsStillInBatch(CustomTestCase):
         self._check_decode()
 
     def _check_prefill(self):
-        cases = (
-            (
-                "full",
-                CaptureHiddenMode.FULL,
-                torch.tensor([[10.0], [11.0], [20.0], [21.0], [22.0]]),
-            ),
-            ("last", CaptureHiddenMode.LAST, torch.tensor([[11.0], [22.0]])),
-        )
+        cases = _prefill_cases()
 
         for server_mode, capture_mode, hidden_states in cases:
             with self.subTest(server_mode=server_mode):
                 left = _PrefillReq(rid="left", return_hidden_states="last")
                 kept = _PrefillReq(rid="kept", return_hidden_states="last")
-                batch = SimpleNamespace(
-                    reqs=[left, kept],
+                batch, result = _prefill_batch_and_result(
+                    [left, kept],
+                    capture_mode,
+                    hidden_states,
                     chunked_req=None,
-                    decoding_reqs=[],
-                    return_logprob=False,
-                    return_hidden_states=True,
-                    return_hidden_states_mode=capture_mode,
-                    spec_info=None,
-                    prefill_stats=None,
-                    dp_cooperation_info=None,
-                )
-                result = SimpleNamespace(
-                    copy_done=None,
-                    auxiliary_host_output=None,
-                    routed_experts_output=None,
-                    indexer_topk_output=None,
-                    kv_weight_version_record=None,
-                    logits_output=SimpleNamespace(
-                        hidden_states=hidden_states,
-                        customized_info=None,
-                        sampling_mask_output=None,
-                    ),
-                    next_token_ids=torch.tensor([7, 8]),
-                    extend_input_len_per_req=[2, 3],
-                    extend_logprob_start_len_per_req=None,
-                    grammar_advanced=False,
-                    can_run_cuda_graph=False,
-                    skipped_output_comm=False,
+                    next_tokens=[7, 8],
                 )
                 processor = replace(
                     _make_processor(self, server_mode),
                     still_in_batch=lambda req, kept=kept: req is kept,
                 )
 
-                with (
-                    patch(
-                        "sglang.srt.managers.scheduler_components."
-                        "batch_result_processor.checkpoint_kv_cache"
-                    ),
-                    patch(
-                        "sglang.srt.managers.scheduler_components."
-                        "batch_result_processor.get_memory",
-                        return_value=SimpleNamespace(enable_hisparse=False),
-                    ),
-                ):
-                    processor.process_batch_result_prefill(batch, result)
+                _process_prefill(processor, batch, result)
 
                 self.assertEqual(left.output_ids, [])
                 self.assertEqual(left.hidden_states, [])
@@ -373,6 +373,7 @@ class TestRowsStillInBatch(CustomTestCase):
             req.return_logprob = True
         batch = SimpleNamespace(
             reqs=[left, kept],
+            forward_mode=ForwardMode.DECODE,
             return_logprob=True,
             spec_algorithm=SimpleNamespace(is_none=lambda: True),
             batch_size=lambda: 2,
@@ -418,17 +419,12 @@ class TestSamplingMaskStatusErrors(CustomTestCase):
     def test_decode_abort_releases_cache_without_committing_token(self):
         processor = _make_processor(self)
         req = _DecodeReq()
+        req.rid = "decode-abort"
         req.output_ids = [7]
         req.return_sampling_mask = True
         req.multimodal_inputs = None
         req.update_finish_state = Mock()
-        batch = SimpleNamespace(
-            reqs=[req],
-            return_logprob=False,
-            spec_algorithm=SimpleNamespace(is_none=lambda: True),
-            batch_size=lambda: 1,
-            forward_iter=1,
-        )
+        batch = _decode_batch(req)
         result = GenerationBatchResult(
             logits_output=LogitsProcessorOutput(
                 next_token_logits=None,
@@ -447,6 +443,78 @@ class TestSamplingMaskStatusErrors(CustomTestCase):
         processor.model_worker.prepare_for_kv_cache_release.assert_called_once_with(req)
         release.assert_called_once_with(req, processor.tree_cache, checkpoint=False)
         processor.output_streamer.stream_output.assert_called_once_with([req], False)
+
+
+class _TerminateOnFirstToken:
+    """A grammar the first accepted token terminates, or rejects."""
+
+    def __init__(self, reject: bool):
+        self.reject = reject
+        self.accepted = []
+        self.finished = False
+
+    def accept_token(self, token_id: int):
+        if self.reject:
+            raise ValueError(f"Tokens not accepted: {token_id}")
+        self.accepted.append(token_id)
+
+    def is_terminated(self) -> bool:
+        return bool(self.accepted)
+
+
+class TestNonSpecDecodeGrammar(CustomTestCase):
+    """Non-spec decode advances the grammar before the row's finish check."""
+
+    def _decode_one_token(self, grammar):
+        sp = SamplingParams(max_new_tokens=16, temperature=0)
+        sp.normalize(None)
+        req = Req(
+            rid="r",
+            origin_input_text="",
+            origin_input_ids=[1, 2, 3],
+            sampling_params=sp,
+        )
+        req.output_ids = [5]
+        req.grammar = grammar
+        batch = _decode_batch(req)
+        result = GenerationBatchResult(
+            logits_output=LogitsProcessorOutput(next_token_logits=None),
+            next_token_ids=torch.tensor([8]),
+        )
+        with (
+            patch.object(
+                SchedulerBatchResultProcessor, "_maybe_update_reasoning_tokens"
+            ),
+            patch.object(
+                SchedulerBatchResultProcessor, "_handle_finish_state_updated_req"
+            ),
+        ):
+            processor = _make_processor(self)
+            processor.tree_cache.finish = Mock()
+            processor.process_batch_result_decode(batch, result)
+        return req, processor
+
+    def test_grammar_terminating_token_finishes_its_own_step(self):
+        # Token 8 is in no stop set: only the grammar ends the request.
+        req, processor = self._decode_one_token(_TerminateOnFirstToken(reject=False))
+
+        self.assertEqual(req.output_ids, [5, 8])
+        self.assertEqual(req.grammar.accepted, [8])
+        self.assertIsInstance(req.finished_reason, FINISH_MATCHED_TOKEN)
+        self.assertEqual(req.finished_reason.matched, 8)
+        self.assertTrue(req.grammar.finished)
+        self.assertEqual(processor.metrics_reporter.num_generated_tokens, 1)
+
+    def test_rejected_token_aborts_its_own_step_released_without_checkpoint(self):
+        req, processor = self._decode_one_token(_TerminateOnFirstToken(reject=True))
+
+        self.assertEqual(req.output_ids, [5])
+        self.assertIsInstance(req.finished_reason, FINISH_ABORT)
+        self.assertTrue(req.grammar.finished)
+        processor.tree_cache.finish.assert_called_once_with(
+            req.cache_request_handle, CacheRequestOutcome.ABORT
+        )
+        self.assertEqual(processor.metrics_reporter.num_generated_tokens, 0)
 
 
 class TestDecodeHiddenStateRetention(CustomTestCase):

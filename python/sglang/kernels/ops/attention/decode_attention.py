@@ -157,6 +157,17 @@ def _keep_scheduler_splits() -> bool:
     return _KEEP_SCHEDULER_SPLITS
 
 
+def _v_tokens_last(batch: int, kv_dtype: torch.dtype, head_dim: int) -> bool:
+    # Measured on H200 (sm_90), B200 (sm_100) and B300 (sm_103): faster for one request,
+    # slower for batches; with fp8 K/V slower at head dim 64 and 128, faster at 256.
+    arch = current_arch()
+    return (
+        batch == 1
+        and (kv_dtype.itemsize > 1 or head_dim >= 256)
+        and (arch.is_sm(9, 0) or arch.is_sm(10, 0) or arch.is_sm(10, 3))
+    )
+
+
 def _grouped_head_tiles(head_num: int, kv_group_num: int) -> int:
     """Stage-1's grid extent along heads: a whole number of tiles per KV head."""
     kv_head_num = triton.cdiv(head_num, kv_group_num)
@@ -608,6 +619,7 @@ def _fwd_grouped_kernel_stage1(
     uneven_batch=None,
     ROTATE_BATCH: tl.constexpr = False,
     SPLIT_STRIDE: tl.constexpr = 0,
+    V_TOKENS_LAST: tl.constexpr = False,
 ):
     cur_batch = tl.program_id(0)
     cur_head_id = tl.program_id(1)
@@ -677,21 +689,33 @@ def _fwd_grouped_kernel_stage1(
     if BLOCK_DPE > 0:
         base_offs_kpe = cur_kv_head * stride_buf_kh + offs_dpe[:, None]
     if not HAS_MLA:
-        base_offs_v = cur_kv_head * stride_buf_vh + offs_dv[None, :]
+        # V_TOKENS_LAST addresses V as [BLOCK_DV, BLOCK_N] like K: kv_indices is then
+        # loaded once per tile and Q.K waits for K only, at the cost of more registers.
+        if V_TOKENS_LAST:
+            base_offs_v = cur_kv_head * stride_buf_vh + offs_dv[:, None]
+        else:
+            base_offs_v = cur_kv_head * stride_buf_vh + offs_dv[None, :]
 
     # With SPLIT_STRIDE > 0 the grid has SPLIT_STRIDE programs per (request, head
     # tile) instead of one per split, and each takes the splits split_kv_id,
     # split_kv_id + SPLIT_STRIDE, ... up to the request's own count. Every split is
     # computed and stored exactly as with one program per split.
+    # With SPLIT_STRIDE == 0 the bounds are constants, so the one-pass loop folds
+    # away and the kernel compiles to the same code as without the loop.
     if SPLIT_STRIDE > 0:
+        split_first = split_kv_id
         split_last = kv_splits
         split_step: tl.constexpr = SPLIT_STRIDE
     else:
-        split_last = split_kv_id + 1
+        split_first: tl.constexpr = 0
+        split_last: tl.constexpr = 1
         split_step: tl.constexpr = 1
-    split_first = split_kv_id
-    for split_kv_id in tl.range(split_first, split_last, split_step):
-        split_kv_start = kv_len_per_split * split_kv_id
+    for split_iter in tl.range(split_first, split_last, split_step):
+        if SPLIT_STRIDE > 0:
+            split_id = split_iter
+        else:
+            split_id = split_kv_id
+        split_kv_start = kv_len_per_split * split_id
         split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
 
         e_max = tl.zeros([BLOCK_H], dtype=tl.float32) - float("inf")
@@ -792,6 +816,22 @@ def _fwd_grouped_kernel_stage1(
                 )
                 if HAS_MLA:
                     v = tl.trans(k)
+                elif V_TOKENS_LAST:
+                    if PAGE_SIZE == 1:
+                        offs_buf_v = kv_loc[None, :] * stride_buf_vbs + base_offs_v
+                    else:
+                        offs_buf_v = (
+                            page_id[None, :] * stride_buf_vpage
+                            + tok_in_p[None, :] * stride_buf_vtok
+                            + base_offs_v
+                        )
+                    v = tl.trans(
+                        tl.load(
+                            V_Buffer + offs_buf_v,
+                            mask=(offs_n[None, :] < split_kv_end) & (mask_dv[:, None]),
+                            other=0.0,
+                        )
+                    )
                 else:
                     if PAGE_SIZE == 1:
                         offs_buf_v = kv_loc[:, None] * stride_buf_vbs + base_offs_v
@@ -827,7 +867,7 @@ def _fwd_grouped_kernel_stage1(
             offs_mid_o = (
                 cur_batch * stride_mid_ob
                 + cur_head[:, None] * stride_mid_oh
-                + split_kv_id * stride_mid_os
+                + split_id * stride_mid_os
                 + offs_dv[None, :]
             )
 
@@ -840,7 +880,7 @@ def _fwd_grouped_kernel_stage1(
             offs_mid_o_1 = (
                 cur_batch * stride_mid_ob
                 + cur_head * stride_mid_oh
-                + split_kv_id * stride_mid_os
+                + split_id * stride_mid_os
             ) // Lv
 
             tl.store(
@@ -997,6 +1037,9 @@ def _decode_grouped_att_m_fwd(
         uneven_batch=uneven_batch,
         ROTATE_BATCH=_rotate_batch(batch, uneven_batch),
         SPLIT_STRIDE=split_stride,
+        # MLA ignores the flag; keep it False there so one kernel is compiled, not two.
+        V_TOKENS_LAST=not has_mla
+        and _v_tokens_last(batch=batch, kv_dtype=v_buffer.dtype, head_dim=Lv),
         **extra_kargs,
     )
 
