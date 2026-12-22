@@ -95,3 +95,120 @@ def mla_v_absorb(
         num_warps=2,
     )  # fmt: skip
     return out
+
+
+_QREP_BMM_MAX_TOKENS_VC = 160
+_QREP_BMM_MAX_TOKENS_KC = 128
+
+
+@triton.jit
+def _qrep_bmm_kernel(
+    X,
+    W,
+    Y,
+    M,
+    sx_m,
+    sx_h,
+    sw_h,
+    sw_k,
+    sw_n,
+    sy_m,
+    sy_h,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    h = tl.program_id(0)
+    mb = tl.program_id(1)
+    nb = tl.program_id(2)
+    m = mb * BM + tl.arange(0, BM)
+    n = nb * BN + tl.arange(0, BN)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k0 in range(0, K, BK):
+        k = k0 + tl.arange(0, BK)
+        x = tl.load(
+            X + m[:, None] * sx_m + h * sx_h + k[None, :],
+            mask=m[:, None] < M,
+            other=0.0,
+        )
+        w = tl.load(W + h * sw_h + k[:, None] * sw_k + n[None, :] * sw_n)
+        acc = tl.dot(x, w, acc)
+    tl.store(
+        Y + m[:, None] * sy_m + h * sy_h + n[None, :],
+        acc.to(tl.bfloat16),
+        mask=m[:, None] < M,
+    )
+
+
+def qrep_bmm_covered(x: torch.Tensor, w: torch.Tensor) -> bool:
+    """Whether the gfx950 decode Triton BMM covers ``x [M, H, K] @ w [H, K, N]``."""
+    if (
+        x.dim() != 3
+        or w.dim() != 3
+        or x.dtype != torch.bfloat16
+        or w.dtype != torch.bfloat16
+        or x.stride(-1) != 1
+        or not (w.stride(1) == 1 or w.stride(2) == 1)
+        or w.shape[0] != x.shape[1]
+        or w.shape[1] != x.shape[2]
+    ):
+        return False
+    M, H, K = x.shape
+    N = w.shape[2]
+    if M <= 0 or H < 32:
+        return False
+    if K == 512 and N == 128:
+        return M <= _QREP_BMM_MAX_TOKENS_VC
+    if K == 128 and N == 512:
+        return M <= _QREP_BMM_MAX_TOKENS_KC
+    return False
+
+
+def mla_qrep_bmm(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """gfx950 decode Triton BMM for replicated-head MLA w_vc_qrep / w_kc_qrep:
+    ``x [M, H, K] @ w [H, K, N] -> out [M, H, N]`` (bf16, fp32 accumulate).
+    """
+    M, H, K = x.shape
+    N = w.shape[2]
+    if K == 512 and N == 128:
+        if M <= 56:
+            bm, bn, bk, nw = 32, 32, 128, 2
+        elif M <= 80:
+            bm, bn, bk, nw = 32, 64, 128, 2
+        elif M <= 128:
+            bm, bn, bk, nw = 64, 64, 128, 4
+        else:
+            bm, bn, bk, nw = 64, 128, 64, 4
+    else:  # K == 128, N == 512
+        if M <= 56:
+            bm, bn, bk, nw = 32, 128, 128, 2
+        elif M <= 80:
+            bm, bn, bk, nw = 32, 128, 128, 4
+        else:
+            bm, bn, bk, nw = 64, 64, 128, 4
+    grid = (H, triton.cdiv(M, bm), triton.cdiv(N, bn))
+    _qrep_bmm_kernel[grid](
+        x,
+        w,
+        out,
+        M,
+        x.stride(0),
+        x.stride(1),
+        w.stride(0),
+        w.stride(1),
+        w.stride(2),
+        out.stride(0),
+        out.stride(1),
+        K=K,
+        N=N,
+        BM=bm,
+        BN=bn,
+        BK=bk,
+        num_warps=nw,
+        num_stages=2,
+        waves_per_eu=2,
+        matrix_instr_nonkdim=16,
+    )
+    return out

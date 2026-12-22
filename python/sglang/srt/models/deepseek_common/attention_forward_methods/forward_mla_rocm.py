@@ -99,6 +99,9 @@ from sglang.srt.utils.aiter import (
 _use_aiter = use_aiter()
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _use_aiter_gfx95 = use_aiter_gfx95()
+_use_gfx95_qrep_bmm_triton = _use_aiter_gfx95 and get_bool_env_var(
+    "SGLANG_ROCM_MLA_ABSORB_BMM_TRITON", "true"
+)
 logger = logging.getLogger(__name__)
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 # One per owned attention kernel (asm or Triton), whose costs differ.
@@ -1113,11 +1116,27 @@ class DeepseekMLARocmForwardMixin:
                                 q_nope_alt.shape[1],
                                 self.kv_lora_rank,
                             )
-                            torch.bmm(
-                                q_nope_alt.transpose(0, 1),
-                                self.w_kc_qrep,
-                                out=q_nope_out_pre.transpose(0, 1),
-                            )
+                            if _use_gfx95_qrep_bmm_triton:
+                                from sglang.kernels.ops.attention.dsa import (
+                                    mla_v_absorb as _vab,
+                                )
+
+                                if _vab.qrep_bmm_covered(q_nope_alt, self.w_kc_qrep):
+                                    _vab.mla_qrep_bmm(
+                                        q_nope_alt, self.w_kc_qrep, q_nope_out_pre
+                                    )
+                                else:
+                                    torch.bmm(
+                                        q_nope_alt.transpose(0, 1),
+                                        self.w_kc_qrep,
+                                        out=q_nope_out_pre.transpose(0, 1),
+                                    )
+                            else:
+                                torch.bmm(
+                                    q_nope_alt.transpose(0, 1),
+                                    self.w_kc_qrep,
+                                    out=q_nope_out_pre.transpose(0, 1),
+                                )
 
                     if q_lora is not None:
                         if run_idx:
@@ -1204,11 +1223,23 @@ class DeepseekMLARocmForwardMixin:
                 q_nope_out = q_nope.new_empty(
                     q_nope.shape[0], q_nope.shape[1], self.kv_lora_rank
                 )
-                torch.bmm(
-                    q_nope.transpose(0, 1),
-                    self.w_kc_qrep,
-                    out=q_nope_out.transpose(0, 1),
-                )
+                if _use_gfx95_qrep_bmm_triton:
+                    from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
+
+                    if _vab.qrep_bmm_covered(q_nope, self.w_kc_qrep):
+                        _vab.mla_qrep_bmm(q_nope, self.w_kc_qrep, q_nope_out)
+                    else:
+                        torch.bmm(
+                            q_nope.transpose(0, 1),
+                            self.w_kc_qrep,
+                            out=q_nope_out.transpose(0, 1),
+                        )
+                else:
+                    torch.bmm(
+                        q_nope.transpose(0, 1),
+                        self.w_kc_qrep,
+                        out=q_nope_out.transpose(0, 1),
+                    )
             elif q_replicate_active:
                 q_nope_out = (
                     torch.bmm(q_nope.transpose(0, 1), self.w_kc_qrep)
@@ -1816,6 +1847,12 @@ class DeepseekMLARocmForwardMixin:
         projected = attn_output.new_empty(
             attn_output.shape[0], attn_output.shape[1], self.v_head_dim
         )
+        if _use_gfx95_qrep_bmm_triton and not is_in_tc_piecewise_cuda_graph():
+            from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
+
+            if _vab.qrep_bmm_covered(attn_output, self.w_vc_qrep):
+                _vab.mla_qrep_bmm(attn_output, self.w_vc_qrep, projected)
+                return projected
         torch.bmm(
             attn_output.transpose(0, 1), self.w_vc_qrep, out=projected.transpose(0, 1)
         )
