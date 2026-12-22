@@ -837,7 +837,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             and uses_draft_swa_ring()
             and not is_unified_kv_triton()
         ):
-            from sglang.srt.hardware_backend.npu.dsv4.dspark_commit_kv import (
+            from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
                 NPUDSparkCommitKV,
             )
 

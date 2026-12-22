@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.hardware_backend.npu.dsv4 import dspark_commit_kv as commit_mod
+from sglang.srt.hardware_backend.npu.dsv4 import dsv4_memory_pool as commit_mod
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
 from sglang.test.ci.ci_register import register_npu_ci
 
