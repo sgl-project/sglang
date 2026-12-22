@@ -4968,9 +4968,9 @@ class UnifiedRadixCache(BasePrefixCache):
             if entry is not None:
                 node_id, lock_params = entry
                 self.dec_host_lock_ref(node_id, lock_params)
-                if exclusive_write:
+                if exclusive_write and not short:
                     # Mamba and SWA host LRUs relist a released node as newest;
-                    # rank the written node oldest so host eviction takes it first.
+                    # rank a fully stored node oldest so host eviction takes it first.
                     self.tree_core.reset_host_lru_oldest(node_id)
         if short:
             logger.warning(

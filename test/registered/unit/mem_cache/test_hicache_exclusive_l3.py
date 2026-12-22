@@ -863,12 +863,12 @@ class _HybridStatePoolSuite:
 
     tree_core_backend: str
 
-    def test_state_pool_pressure_writes_nodes_before_they_leave_host(self):
+    def _build_hybrid(self):
         cleanup = contextlib.ExitStack()
         self.addCleanup(cleanup.close)
         storage_dir = tempfile.mkdtemp(prefix="hicache-exclusive-l3-hybrid-")
         self.addCleanup(shutil.rmtree, storage_dir, ignore_errors=True)
-        cache, allocator, writes = _build_cache(
+        return _build_cache(
             cleanup,
             tree_core_backend=self.tree_core_backend,
             storage_dir=storage_dir,
@@ -877,11 +877,13 @@ class _HybridStatePoolSuite:
             # About 13 host state slots against about 16 sequences of host KV.
             state_host_ratio=0.05,
         )
-        tracker = cache._exclusive_l3
-        self.assertIsNotNone(tracker)
+
+    @staticmethod
+    def _insert_with_state(cache, allocator, count: int) -> None:
+        """Insert ``count`` sequences, each with a Mamba state,
+        settling the storage writes after each insert."""
         req_to_token_pool = cache.cache_init_params.req_to_token_pool
-        host_kv = cache.cache_controller.mem_pool_host
-        for i in range(40):
+        for i in range(count):
             tokens = _seq(i)
             short = len(tokens) - allocator.available_size()
             if short > 0:
@@ -899,12 +901,60 @@ class _HybridStatePoolSuite:
             params.mamba_value = req.kv.mamba_pool_idx.unsqueeze(0)
             cache.insert(params)
             _tick_until(cache, lambda: not cache.ongoing_backup)
+
+    def test_state_pool_pressure_writes_nodes_before_they_leave_host(self):
+        cache, allocator, writes = self._build_hybrid()
+        tracker = cache._exclusive_l3
+        self.assertIsNotNone(tracker)
+        host_kv = cache.cache_controller.mem_pool_host
+        self._insert_with_state(cache=cache, allocator=allocator, count=40)
         # Host KV stays below the write watermark the whole time.
         self.assertLess(
             host_kv.logical_size - host_kv.available_size(), tracker.start_used_tokens
         )
         self.assertGreater(writes.call_count, 0)
         self.assertEqual(tracker.counters.dropped_unstored_tokens, 0)
+
+    def test_a_failed_or_short_write_leaves_host_after_the_written_nodes(self):
+        """A write that stored less than its span keeps its node's place in the
+        host LRUs: host eviction must not drop an unstored page while a node
+        whose write stored its whole span is still on host."""
+        cache, allocator, writes = self._build_hybrid()
+        tracker = cache._exclusive_l3
+        cc = cache.cache_controller
+        backend = _KeyedBackend(cc.storage_backend, keys=())
+        cc.storage_backend = backend
+        issue_write = writes.side_effect
+        full_writes = []
+
+        def fail_every_third_write(host_value, token_ids, hash_value, *args, **kwargs):
+            if writes.call_count % 3:
+                full_writes.append(host_value)
+            else:
+                # Alternate a failed write and a short one that stores its first page.
+                backend._keys.update(hash_value[writes.call_count % 2 :])
+            return issue_write(host_value, token_ids, hash_value, *args, **kwargs)
+
+        writes.side_effect = fail_every_third_write
+        lost_beside_written = []
+        record_lost = tracker.record_lost
+
+        def record_lost_beside_written(num_tokens):
+            if any(tracker.is_stored(host_value) for host_value in full_writes):
+                lost_beside_written.append(num_tokens)
+            record_lost(num_tokens)
+
+        tracker.record_lost = record_lost_beside_written
+        # One page per backend call, so a write can store its first page only.
+        with mock.patch(
+            "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller.STORAGE_BATCH_SIZE",
+            1,
+        ):
+            # Long enough for the failed nodes to fill the host state pool.
+            self._insert_with_state(cache=cache, allocator=allocator, count=60)
+        self.assertGreater(tracker.counters.failed_tokens, 0)
+        self.assertGreater(tracker.counters.dropped_unstored_tokens, 0)
+        self.assertEqual(lost_beside_written, [])
 
 
 class TestExclusiveL3HybridStatePool(_HybridStatePoolSuite, CustomTestCase):

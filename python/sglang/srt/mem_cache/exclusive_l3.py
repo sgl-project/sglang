@@ -4,9 +4,10 @@ With ``--hicache-write-policy write_back`` a page reaches host only when the
 device evicts it. Writing it to L3 at that point keeps every host page in L3
 too, so L3 adds nothing to the host's capacity. In exclusive mode the host
 insert writes nothing to L3; instead, once host use passes a watermark, the
-oldest host-only pages are written in the background, and host eviction (its
-policy order unchanged) frees them like any other page. A page evicted before
-its write landed is dropped and counted.
+oldest host-only pages are written in the background. A node whose write stored
+its whole span is ranked oldest in the host LRUs, so host eviction frees it
+before the nodes not yet written. A page evicted before its write landed is
+dropped and counted.
 
 This module keeps the per-host-page beliefs and the write order; the cache
 drives it from the points where a page changes tier:
