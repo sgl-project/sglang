@@ -435,12 +435,6 @@ class PrefillBudget:
             < self.remaining_current
         )
 
-    def _checked_input(self, write: PrefillWrite) -> int:
-        # The final shape gate uses physical pages. CP grouping and reusable
-        # padding affect the reservation, not the gate.
-        page = self.allocator.page_size
-        return -(-(write.extend_input_len + write.host_hit_tokens) // page) * page
-
     def price(self, write: PrefillWrite) -> PrefillCost:
         """Quote a fixed shape without changing the pass's reservations."""
         storage = write.storage_tokens
@@ -464,9 +458,9 @@ class PrefillBudget:
             else step
         )
         required = step
-        if write.host_hit_tokens or write.storage_tokens is not None:
+        if write.checked_input_tokens is not None:
             required = KVDemand(
-                self._checked_input(write) + overhead,
+                write.checked_input_tokens + write.state_slots * self.state_slot_cost,
                 _NO_WINDOWS,
                 write.state_slots,
             )
@@ -1477,7 +1471,7 @@ class ChainPrefillBudget(PrefillBudget):
         if (
             write.unfinished_input_len
             or write.deferred_max_new_tokens
-            or write.host_hit_tokens
+            or write.checked_input_tokens is not None
             or write.window_host_hit_lengths
             or write.decode_to_check != write.max_new_tokens
             or write.storage_tokens is not None
@@ -1489,9 +1483,13 @@ class ChainPrefillBudget(PrefillBudget):
                 host_hit_lengths=write.window_host_hit_lengths,
                 state_slots=write.state_slots,
                 request_rows=write.request_rows,
-                extra_tokens=write.extra_tokens
-                + self._checked_input(write)
-                - self.ceil_paged_tokens(raw),
+                extra_tokens=(
+                    write.extra_tokens
+                    if write.checked_input_tokens is None
+                    else write.checked_input_tokens
+                    - self.ceil_paged_tokens(raw)
+                    - self.page_size
+                ),
                 cached_tokens=write.cached_tokens,
                 credited_window_tokens=write.credited_window_tokens,
             )
