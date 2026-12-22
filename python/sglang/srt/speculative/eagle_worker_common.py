@@ -694,6 +694,7 @@ def run_eagle_verify(
                 attn_verify_mask is None
                 or attn_verify_mask.mode == TreeMaskMode.FULL_MASK
             ),
+            is_chain=topk == 1,
         ),
     )
 
