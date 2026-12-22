@@ -141,6 +141,7 @@ class SchedulerMlxOverlapMixin:
 
         * ``pending_curr`` is not a pure decode (e.g. prefill/extend).
         * The waiting queue has new requests that need prefill.
+        * A grammar is still compiling for a new request.
         * Any req in ``pending_curr`` just finished this iteration, so
           the composition for ``pending_next`` would need to shrink.
 
@@ -230,6 +231,9 @@ class SchedulerMlxOverlapMixin:
                 and pending_curr.launch.decode is not None
                 and pending_curr.chain_safe
                 and not self.waiting_queue
+                # Only get_next_batch_to_run polls compiling grammars,
+                # so a chain would hold their requests until a running one finishes.
+                and not self.grammar_manager.has_waiting_grammars()
                 # A request taken out since the launch must not run on its
                 # released row.
                 and all(req in self.running_reqs for req in pending_curr.reqs)
