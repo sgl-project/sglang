@@ -116,11 +116,6 @@ class Magi2ExpertShard(msgspec.Struct, frozen=True):
     ) -> Magi2ExpertShard:
         ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
         ep_rank = 0 if ep_group is None else dist.get_rank(ep_group)
-        if num_heads % ep_size:
-            raise ValueError(
-                f"MAGI-2 expert parallelism needs num_heads ({num_heads}) "
-                f"divisible by ep_size ({ep_size}); a rank owns whole heads"
-            )
         return cls(
             ep_size=ep_size,
             ep_rank=ep_rank,
@@ -133,8 +128,10 @@ class Magi2ExpertShard(msgspec.Struct, frozen=True):
         """Rows of dim 0 this rank owns, or ``None`` when it owns all of them."""
         if self.ep_size == 1:
             return None
-        rows = (self.num_heads // self.ep_size) * self.num_experts
-        return self.ep_rank * rows, (self.ep_rank + 1) * rows
+        from sglang.multimodal_gen.runtime.models.dits.magi2_parallel import head_range
+
+        start, stop = head_range(self.num_heads, self.ep_size, self.ep_rank)
+        return start * self.num_experts, stop * self.num_experts
 
 
 def _read_weight_map(checkpoint_dir: str) -> dict[str, str]:
@@ -517,7 +514,11 @@ def load_magi2_preview_dit(
         "[magi2] preview DiT: ep_size=%d ep_rank=%d local_experts=%d",
         shard.ep_size,
         shard.ep_rank,
-        (arch.moe_num_heads // shard.ep_size) * arch.moe_num_experts,
+        (
+            shard.row_range[1] - shard.row_range[0]
+            if shard.row_range
+            else arch.moe_num_heads * arch.moe_num_experts
+        ),
     )
 
     with set_default_torch_dtype(param_dtype), torch.device("meta"):

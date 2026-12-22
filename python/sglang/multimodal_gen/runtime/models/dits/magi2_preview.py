@@ -147,7 +147,12 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
         # Not layout.cu_seqlens: pad rows from an uneven split get their own varlen
         # segment so real tokens cannot attend to them.
-        cu_seqlens, max_seqlen = sharded_cu_seqlens(plan=plan, device=streams.device)
+        # Ascend FIA reads cumulative lengths on the host. Keep them there
+        # across all blocks to avoid synchronizing the NPU for each call.
+        lengths_device = (
+            torch.device("cpu") if streams.device.type == "npu" else streams.device
+        )
+        cu_seqlens, max_seqlen = sharded_cu_seqlens(plan=plan, device=lengths_device)
 
         for block in self.blocks:
             streams = block(
@@ -704,7 +709,7 @@ class Magi2SinkAttention(nn.Module):
             ulysses_head_group_pipelined_attention,
         )
 
-        groups = self._pipeline_groups()
+        groups = 1 if q.device.type == "npu" else self._pipeline_groups()
         if groups > 1:
             pending = iter(self._ensure_group_impls(q.dtype, groups))
 
@@ -724,14 +729,25 @@ class Magi2SinkAttention(nn.Module):
         if ulysses:
             q, k, v = _usp_input_all_to_all_packed_qkv(q, k, v)
 
-        self._ensure_impl(q.dtype)
-        out = self._impl.forward_varlen(
-            q,
-            k,
-            v,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen,
-        )
+        if q.device.type == "npu":
+            from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
+                sink_attention,
+            )
+
+            if self.window_size != (-1, -1):
+                raise NotImplementedError("MAGI-2 NPU preview requires full attention")
+            out = sink_attention(
+                q, k, v, cu_seqlens, self.softmax_scale, self._local_sinks()
+            )
+        else:
+            self._ensure_impl(q.dtype)
+            out = self._impl.forward_varlen(
+                q,
+                k,
+                v,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+            )
 
         if ulysses:
             out = _usp_output_all_to_all(out[None], head_dim=2)[0]

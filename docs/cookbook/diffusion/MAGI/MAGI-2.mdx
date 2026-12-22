@@ -145,12 +145,11 @@ accepted; any other `width`/`height` pair is rejected before denoising.
 MAGI-2 layers two parallel decompositions over the same ranks. Ulysses sequence
 parallelism spans every rank and shards the packed sequence, and expert
 parallelism shares those same ranks to split the preview MoE by head. Expert
-parallelism defaults to the world size, but can be sized below it — which is what
-makes 8 ranks work, since 8 does not divide the 12 MoE heads.
+parallelism defaults to the world size. Choose an `ep_size` that divides the
+world size and is at most 12. Each rank owns whole MoE heads.
 
-`--num-gpus` must divide every Ulysses head axis, because a rank owns whole heads
-on all of them. The MoE heads are sharded by `ep_size` instead, so they are checked
-against that. All four are checked at launch rather than deep inside a collective:
+`--num-gpus` must divide every Ulysses head axis. SGLang checks these dimensions
+at launch.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -162,7 +161,7 @@ against that. All four are checked at launch rather than deep inside a collectiv
     <tr style={{borderBottom: "2px solid #d55816"}}>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Axis</th>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.05)"}}>Count</th>
-      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Divided by</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Partitioned by</th>
     </tr>
   </thead>
   <tbody>
@@ -241,12 +240,10 @@ one 8-GPU deployment on total output.
 6 and 12 GPUs satisfy the preview head axes but fail the refiner's 8 key/value
 heads, so they are preview-only counts.
 
-8 GPUs divides every Ulysses axis but not the preview's 12 MoE heads, so it needs
-an explicit `ep_size` of 4 — two expert-parallel groups of 4 ranks, each holding
-all 12 heads. It also wants **eager mode**: `torch.compile` regresses the preview
-pass badly at this rank count (335s compiled against 184s eager). The reference
-implementation instead pads the head axis to 16 and gives the two spare ranks
-zero-weight experts; SGLang does not need that padding.
+The 8-GPU measurements use EP4 and eager mode. EP4 creates two groups of
+four ranks with three MoE heads per rank. With EP8, ranks 0–3 own two heads
+each and ranks 4–7 own one each. Only collective buffers are padded.
+EP8 reduces peak expert weight storage per rank but has uneven compute.
 </Warning>
 
 The denoise loop runs both CFG branches itself, so SGLang must not also split CFG
@@ -319,10 +316,32 @@ sglang serve \
 Use it only after confirming the workload fits; see the offload section below
 when it does not.
 
-Both DiTs use attention sinks and a packed variable-length attention path that
-are implemented only on the FlashAttention backend. Sink logits are silently
-dropped on any other backend, so MAGI-2 restricts itself to FlashAttention and
-does not accept `--attention-backend sage_attn`.
+The preview DiT uses per-head sink logits. Leave the attention backend unset
+or select `--attention-backend fa`.
+
+### Experimental Ascend 910C launch
+
+Use eight visible NPUs with matching PyTorch, torch_npu, CANN and sgl-kernel-npu
+installations. Start with BF16 preview and layerwise DiT offload. This streams
+whole blocks including the routed experts from host memory. Allow enough host
+RAM for all ranks. EP4 holds two copies of the expert weights across the node.
+
+```bash
+echo '{"ep_size":4,"enable_refiner":false}' > magi2-ascend.json
+sglang generate \
+  --model-path sand-ai/MAGI-2-preview \
+  --num-gpus 8 --ulysses-degree 8 \
+  --pipeline-config-path magi2-ascend.json \
+  --dit-layerwise-offload --attention-backend fa \
+  --prompt "A cellist draws a long low note in a quiet rehearsal room." \
+  --seed 1101 --save-output
+```
+
+Set `ep_size` to 8 in the JSON file to use a single expert group. Leave
+`--enable-torch-compile` off. Ascend preview uses fused inference attention
+with log-sum-exp correction for sinks. The optional refiner packs each video
+block's visible key ranges into variable-length attention batches, avoiding
+compiled FlexAttention. These paths still need end-to-end validation on 910C.
 
 The first launch downloads the checkpoint. If the repository requires
 authentication, export a Hugging Face token in the server environment.
