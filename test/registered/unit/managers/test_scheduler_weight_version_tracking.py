@@ -454,6 +454,21 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         target.weight_updater.end_weight_update.assert_called_once()
         self.assertIsNone(manager._session)
 
+    def test_only_successful_disk_reload_clears_failed_finalization(self):
+        for loaded, flushed in ((False, True), (True, False), (True, True)):
+            with self.subTest(loaded=loaded, flushed=flushed):
+                draft = _runner((loaded, "disk reload"))
+                draft.weight_updater.end_weight_update.return_value = "only one half"
+                manager = self._manager(_runner(), draft)
+                end = manager.end_weight_update(EndWeightUpdateReqInput())
+                self.assertFalse(end.success)
+                self.assertFalse(manager.weights_available)
+
+                manager.flush_cache = Mock(return_value=flushed)
+                result = manager.update_weights_from_disk(_request())
+                self.assertEqual(result.success, loaded and flushed)
+                self.assertEqual(manager.weights_available, result.success)
+
     def test_end_reports_other_ranks_incomplete_update_once(self):
         """Only one rank of the group replies: halves left unpaired on its peers fail its reply, named once."""
         manager = self._manager(_runner())

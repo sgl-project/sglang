@@ -343,15 +343,13 @@ impl CoreHandle {
         &self,
         tags: Option<Vec<String>>,
     ) -> Result<(), CoreError> {
-        self.ack("release-memory-occupation", &|| {
+        self.ack_memory_change("release-memory-occupation", &|| {
             ControlRequest::ReleaseMemoryOccupationReqInput(ReleaseMemoryOccupationReqInput::new(
                 Rid::new().to_string(),
                 tags.clone(),
             ))
         })
-        .await?;
-        self.inner.frontend.notify_state_changed();
-        Ok(())
+        .await
     }
 
     /// Reclaim the GPU memory of the tagged regions on every DP rank.
@@ -359,15 +357,23 @@ impl CoreHandle {
         &self,
         tags: Option<Vec<String>>,
     ) -> Result<(), CoreError> {
-        self.ack("resume-memory-occupation", &|| {
+        self.ack_memory_change("resume-memory-occupation", &|| {
             ControlRequest::ResumeMemoryOccupationReqInput(ResumeMemoryOccupationReqInput::new(
                 Rid::new().to_string(),
                 tags.clone(),
             ))
         })
-        .await?;
+        .await
+    }
+
+    async fn ack_memory_change(
+        &self,
+        what: &str,
+        build: &RequestBuilder<'_>,
+    ) -> Result<(), CoreError> {
+        let result = self.ack(what, build).await;
         self.inner.frontend.notify_state_changed();
-        Ok(())
+        result
     }
 
     /// A control operation whose scheduler output carries no fields: done
@@ -606,6 +612,7 @@ impl CoreHandle {
             RelayedEffect::None | RelayedEffect::WeightUpdate => {}
             // Set regardless of the reply, as the origin did before fanning out.
             RelayedEffect::SetPaused(paused) => self.inner.frontend.set_paused(paused),
+            RelayedEffect::NotifyStateChanged => self.inner.frontend.notify_state_changed(),
             RelayedEffect::Invalidate => self.inner.frontend.invalidate(),
         }
         reply
@@ -1336,6 +1343,34 @@ mod tests {
             outcome.unwrap_or_else(|error| panic!("{tag}: {error}"));
             assert_eq!(value, expected, "{tag}");
         }
+    }
+
+    #[tokio::test]
+    async fn memory_errors_wake_state_watchers_without_invalidating_model_facts() {
+        let harness = Harness::unbounded(8);
+        let handle = &harness.handle;
+        let frontend = &handle.inner.frontend;
+        let mut changes = frontend.state_changes();
+        let fail = || async {
+            let request = accept_intake(harness.intake_rx.recv_async().await.unwrap());
+            let error = crate::utils::error::Error::Validation("partial failure".into());
+            request.sink.try_send(ResponseItem::Error(error)).unwrap();
+        };
+
+        let (release, ()) = tokio::join!(handle.release_memory_occupation(None), fail());
+        assert!(release.is_err());
+        assert!(changes.has_changed().unwrap());
+        changes.mark_unchanged();
+
+        let header = ControlRequest::ResumeMemoryOccupationReqInput(
+            ResumeMemoryOccupationReqInput::new("peer-rid".into(), None),
+        )
+        .encode()
+        .unwrap();
+        let (resume, ()) = tokio::join!(handle.forward_control_req(header), fail());
+        assert!(resume.is_err());
+        assert!(changes.has_changed().unwrap());
+        assert!(!frontend.is_stale());
     }
 
     /// Pause holds this listener's generates before the schedulers hear of

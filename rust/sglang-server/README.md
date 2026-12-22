@@ -42,10 +42,13 @@ For a fresh check before routing, read the first snapshot on a new stream.
 Pause and update events wake the stream. Changes can coalesce. Each subscriber
 also refreshes after five idle seconds. A serving listener reads its local
 scheduler without generating tokens. A read that exceeds the shorter of the
-health and gRPC response timeouts ends the stream.
+health and gRPC response timeouts ends the stream. On a DP peer, a slow
+`retract` pause can hold the read behind the pause request. Treat a stream
+that ends with `DEADLINE_EXCEEDED` as unready until a new stream confirms
+readiness.
 
 A paused listener or an open weight update reports `ready=false` without a
-version. After a failed session finalization the scheduler waits for a
-successful finalization before reporting ready again. The controller still
+version. After a failed session finalization, readiness requires a successful
+finalization or a successful full reload from disk. The controller still
 needs the trainer's success result and matching version on every target
 listener. A snapshot gives no guarantee that earlier requests have drained.

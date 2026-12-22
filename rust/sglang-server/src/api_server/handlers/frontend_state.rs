@@ -179,6 +179,7 @@ impl Drop for UpdateHold<'_> {
 pub(crate) enum RelayedEffect {
     None,
     SetPaused(bool),
+    NotifyStateChanged,
     Invalidate,
     /// Hold the listener for the update while the scheduler runs it
     /// (see [`FrontendState::hold_for_update`]).
@@ -190,9 +191,10 @@ impl RelayedEffect {
         match tag {
             "PauseGenerationReqInput" => Self::SetPaused(true),
             "ContinueGenerationReqInput" => Self::SetPaused(false),
-            "ReleaseMemoryOccupationReqInput"
-            | "ResumeMemoryOccupationReqInput"
-            | "PdRoleSwitchReqInput"
+            "ReleaseMemoryOccupationReqInput" | "ResumeMemoryOccupationReqInput" => {
+                Self::NotifyStateChanged
+            }
+            "PdRoleSwitchReqInput"
             | "UpdateWeightVersionReqInput"
             | "LoadLoRAAdapterReqInput"
             | "LoadLoRAAdapterFromTensorsReqInput" => Self::Invalidate,
