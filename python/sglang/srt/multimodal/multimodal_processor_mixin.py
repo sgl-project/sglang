@@ -647,7 +647,9 @@ class MultimodalProcessorMixin:
                 try:
                     done, pending = await asyncio.wait(pending)
                 except asyncio.CancelledError:
-                    continue
+                    # A disconnect can cancel every wait, even after completion.
+                    done = {job for job in pending if job.done()}
+                    pending -= done
                 for job in done:
                     if not job.cancelled():
                         job.exception()
