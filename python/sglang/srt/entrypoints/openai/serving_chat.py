@@ -1612,6 +1612,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 if request.continue_final_message:
                     # Extract content and remove the assistant message
                     assistant_prefix = last_content
+                    if self.reasoning_parser == "muse" and last.get("recipient"):
+                        assistant_prefix = MuseAnswerFrame.with_recipient(
+                            last["recipient"], last_content
+                        )
                     request._continuation_prefix = assistant_prefix
                     messages = messages[:-1]
                 elif last.get("reasoning_content") is None and not last.get(

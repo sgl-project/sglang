@@ -2299,6 +2299,37 @@ class ServingChatTestCase(CustomTestCase):
             prompt + answer + ["Paris"],
         )
 
+    def test_muse_continuation_keeps_the_recipient(self):
+        """A continued thought used to be reopened as the answer."""
+        self.template_manager.chat_template_name = None
+        self.tm._config_overrides["reasoning_parser"] = "muse"
+        prompt = [1, 200022, 140680]
+        self.tm.tokenizer.apply_chat_template.return_value = prompt
+        self.tm.tokenizer.encode.side_effect = lambda text, **_: [text]
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        chat._prompt_text_round_trip_is_lossy = True
+        framed = " to=self<|message|>Plan"
+        for recipient, content, expected in (
+            ("self", "Plan", framed),
+            ("self", framed, framed),
+            ("commentary", "Checking", " to=commentary<|message|>Checking"),
+        ):
+            with self.subTest(recipient=recipient, content=content):
+                request = ChatCompletionRequest(
+                    messages=[
+                        {"role": "user", "content": "Capital?"},
+                        {
+                            "role": "assistant",
+                            "recipient": recipient,
+                            "content": content,
+                        },
+                    ],
+                    continue_final_message=True,
+                )
+                result = chat._process_messages(request, is_multimodal=False)
+                self.assertEqual(result.prompt_ids, [*prompt, expected])
+                self.assertEqual(request.continuation_prefix(), expected)
+
     def test_template_turn_grammar_continues_the_final_answer(self):
         """A continued final message resumes inside the answer, whose grammar
         covers only the rest of it."""

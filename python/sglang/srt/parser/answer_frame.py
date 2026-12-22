@@ -218,9 +218,22 @@ class MuseAnswerFrame(AnswerFrame):
         ]
 
     @staticmethod
-    def continued_answer_opener(input_ids: Sequence[int], prefix: str) -> List[int]:
+    def _names_recipient(prefix: str) -> bool:
+        return prefix.lstrip().startswith("to=") and MESSAGE in prefix
+
+    @classmethod
+    def with_recipient(cls, recipient: str, content: str) -> str:
+        """Address a continued message as the template does, not to the user."""
+        if cls._names_recipient(content):
+            return content
+        return f" to={recipient}{MESSAGE}{content}"
+
+    @classmethod
+    def continued_answer_opener(
+        cls, input_ids: Sequence[int], prefix: str
+    ) -> List[int]:
         """Complete the bare assistant header before appending answer text."""
-        if prefix.lstrip().startswith("to=") and MESSAGE in prefix:
+        if cls._names_recipient(prefix):
             return []  # Caller supplied the recipient.
         size = len(_MUSE_GENERATION_PROMPT)
         if list(input_ids[-size:]) == _MUSE_GENERATION_PROMPT:
