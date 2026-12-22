@@ -843,6 +843,11 @@ __global__ __launch_bounds__(BS) void k_scatter(
   }
 }
 
+// Persistent-rank form: blocks per row that spin at the row barrier, and the
+// headroom the residency check keeps over the slots they need.
+constexpr int PRANK_BLK = 16;
+constexpr int PRANK_MARGIN = 4;
+
 // PRANK liveness guard.
 inline bool prank_resident_ok(const void* fn, int blocks_per_row, int rows) {
   int dev = 0;
@@ -871,35 +876,15 @@ inline bool prank_resident_ok(const void* fn, int blocks_per_row, int rows) {
   if (per_cu <= 0) {
     return false;
   }
-  // Conservative on purpose. Only the last PBLK blocks of a row spin (the
-  // earlier G - PBLK increment the arrival counter and return, freeing their
-  // slots), so the barrier needs PBLK * rows co-resident, not G * rows. The
-  // 4x margin at PBLK=16, G=64 is what absorbs the occupancy figure being a
-  // whole-device theoretical maximum that ignores concurrently resident work.
+  // Conservative on purpose. Only the last PRANK_BLK blocks of a row spin (the
+  // earlier G - PRANK_BLK increment the arrival counter and return, freeing
+  // their slots), so the barrier needs PRANK_BLK * rows co-resident. The
+  // occupancy figure is a whole-device theoretical maximum that ignores
+  // concurrently resident work, so demand PRANK_MARGIN times that need, and
+  // the whole grid, against it. A shortfall hangs the row barrier.
   const long long slots = (long long)per_cu * (long long)s_cu[dev];
-  return (long long)blocks_per_row * (long long)rows <= slots;
-}
-
-// The largest blocks-per-row <= g that passes prank_resident_ok for `rows`, if it is at least g_min; else g.  The
-// persistent-rank form is worth more than the blocks it gives up (measured, rows 48: 116 us at G 42 with it against
-// 120 us at G 48 without), and G only repartitions the exact selection, so the top-k set is unchanged.
-inline uint32_t prank_fit_g(const void* fn, uint32_t g, int rows, uint32_t g_min) {
-  if (rows <= 0 || prank_resident_ok(fn, static_cast<int>(g), rows)) {
-    return g;
-  }
-  uint32_t lo = g_min, hi = g;  // invariant: hi fails; find the largest passing value in [lo, hi)
-  if (!prank_resident_ok(fn, static_cast<int>(lo), rows)) {
-    return g;
-  }
-  while (hi - lo > 1) {
-    const uint32_t mid = (lo + hi) / 2;
-    if (prank_resident_ok(fn, static_cast<int>(mid), rows)) {
-      lo = mid;
-    } else {
-      hi = mid;
-    }
-  }
-  return lo;
+  return (long long)blocks_per_row * (long long)rows <= slots &&
+         (long long)PRANK_MARGIN * PRANK_BLK * (long long)rows <= slots;
 }
 }  // namespace dsa_gfx950::topk
 
@@ -926,7 +911,7 @@ struct TopKTransformKernel {
     const int64_t PTS = page_table.stride(0);
     RuntimeCheck(cand_idx.dim() == 2, "cand_idx must be [>=rows, cap]");
     const int64_t cap = cand_idx.size(1);
-    uint32_t G = static_cast<uint32_t>(g_per_row);
+    const uint32_t G = static_cast<uint32_t>(g_per_row);
     // page_size must be 1 or a power of two; both give the identical mapping.
     uint32_t PB = 0;
     for (int64_t ps = page_size; ps > 1; ps >>= 1) {
@@ -993,11 +978,6 @@ struct TopKTransformKernel {
             is_type<fp32_t>(cand_val.dtype()),
         "logits/cand_val must be fp32 and out/page_table/ghist/cursor/cand_idx int32");
 
-    // Shrink G (to no less than 32) where that lets the persistent-rank form run; see prank_fit_g.  Host
-    // constants only, so graph-safe.
-    G = impl::prank_fit_g(
-        reinterpret_cast<const void*>(impl::k_scatter<2, true, 16>), G, static_cast<int>(R), G < 32u ? G : 32u);
-
     // PTMODE 2 is faster when its per-block page-table slice fits in LDS.  PTS
     // is a static graph property while row_ends is replay-time data, so use PTS
     // as the conservative upper bound.  PTMODE 0 has no page-table-width limit.
@@ -1017,17 +997,18 @@ struct TopKTransformKernel {
     // The persistent-rank tail finishes the exact rank behind a row barrier, so
     // its blocks must be co-resident.  When they would not be, the ordinary
     // kernel-boundary form is launched instead and the selector cannot hang.
-    if (use_pt_window &&
-        impl::prank_resident_ok(
-            reinterpret_cast<const void*>(impl::k_scatter<2, true, 16>), static_cast<int>(G), static_cast<int>(R))) {
-      hipLaunchKernelGGL((impl::k_scatter<2, true, 16>), SGL_DSA_SCATTER_ARGS);
+    if (use_pt_window && impl::prank_resident_ok(
+                             reinterpret_cast<const void*>(impl::k_scatter<2, true, impl::PRANK_BLK>),
+                             static_cast<int>(G),
+                             static_cast<int>(R))) {
+      hipLaunchKernelGGL((impl::k_scatter<2, true, impl::PRANK_BLK>), SGL_DSA_SCATTER_ARGS);
     } else if (use_pt_window) {
       hipLaunchKernelGGL((impl::k_scatter<2>), SGL_DSA_SCATTER_ARGS);
     } else if (impl::prank_resident_ok(
-                   reinterpret_cast<const void*>(impl::k_scatter<0, true, 16>),
+                   reinterpret_cast<const void*>(impl::k_scatter<0, true, impl::PRANK_BLK>),
                    static_cast<int>(G),
                    static_cast<int>(R))) {
-      hipLaunchKernelGGL((impl::k_scatter<0, true, 16>), SGL_DSA_SCATTER_ARGS);
+      hipLaunchKernelGGL((impl::k_scatter<0, true, impl::PRANK_BLK>), SGL_DSA_SCATTER_ARGS);
     } else {
       hipLaunchKernelGGL((impl::k_scatter<0>), SGL_DSA_SCATTER_ARGS);
     }

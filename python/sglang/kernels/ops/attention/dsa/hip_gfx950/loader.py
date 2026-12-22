@@ -38,11 +38,10 @@ LOGITS_GROUP_ROWS = 6
 # Smallest row count routed to the sibling-group kernel (measured at 120k tokens: 30 / 36 / 48 rows run
 # 51 / 54 / 61 us grouped against 55 / 66 / 79 us on logits_hist_m; at 24 rows grouping only wins on long contexts).
 LOGITS_GROUP_MIN_ROWS = 30
-# topk_transform blocks per row.  The row-barrier and cursor-atomic cost per
-# block outweighs the extra fill past ~48 (measured: 48 is faster at 30-48 rows, within ~1 us below);
-# G only repartitions the exact selection, so the top-k set does not change.
-# The kernel lowers it further where rows * G blocks would not be co-resident
-# for its persistent-rank form.
+# topk_transform blocks per row.  48 measured faster than 64 at 30-48 rows (within ~1 us below)
+# while those rows ran the persistent-rank form; its 4x residency margin now keeps rows > 32 on
+# the plain form, where 48 vs 64 is not re-measured.  G only repartitions the exact selection,
+# so the top-k set does not change.
 TOPK_G = 48
 
 

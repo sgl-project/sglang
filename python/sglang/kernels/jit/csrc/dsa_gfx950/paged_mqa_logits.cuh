@@ -1,7 +1,7 @@
 /// GLM-5.2 DSA indexer, the logits kernel: paged MQA FP8 logits plus the fine
 /// histogram and coarse summary topk_transform.cuh selects from.  Three kernels
 /// ship: the per-row logits_hist_m<8, 12>, the per-row logits_hist_s<8, 12> for
-/// short batches, and the sibling-group logits_hist_grp<16, 12, 6>; the host
+/// short batches, and the sibling-group logits_hist_grp<8, 12, 6>; the host
 /// picks one per launch (``variant``).
 
 #pragma once
@@ -249,7 +249,8 @@ __global__ __launch_bounds__(WARPS * 64) void logits_hist_m(
 }
 
 // Per-row form tuned for short batches (rows <= 12 here): page ids preloaded one per lane, a per-page buffer
-// resource, the gated fine flush, and longest-row-first dispatch when the grid needs more than one round of slots.
+// resource, and longest-row-first dispatch when the grid needs more than one round of slots.  It flushes every
+// fine bin, like logits_hist_m; only logits_hist_grp gates its fine flush (lg_gate).
 // Same per-page math as logits_hist_m, so its logits are bit-identical; from 18 rows it is not reliably faster than
 // logits_hist_m (measured), which is why the host keeps both.
 // waves_per_eu(4): ROCm 10's compiler gives this kernel 132 VGPRs (3 waves per SIMD; ROCm 7.2 gives 110); capped at
@@ -842,8 +843,8 @@ struct PagedMqaLogitsKernel {
     using namespace host;
     namespace impl = dsa_gfx950::logits;
 
-    // The launch below is logits_hist_m<8, HOST_HB>, so the histogram row
-    // stride the kernel writes is fixed here too.  topk_transform.cuh checks
+    // Every variant below is instantiated with HOST_HB, so the histogram row
+    // stride the kernels write is fixed here too.  topk_transform.cuh checks
     // the same width from its side; without this one a mismatch overruns into
     // the next row's counters.
     constexpr int HOST_HB = 12;

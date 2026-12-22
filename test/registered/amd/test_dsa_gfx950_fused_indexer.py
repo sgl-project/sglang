@@ -1,8 +1,8 @@
 """Numerical checks for kernels 1 and 4 against torch.mm and the standard
-top-k path respectively.
+top-k path respectively, and for kernel 3's three variants against each other
+(bit-identical logits, the same kernel-4 selection).
 
-Kernel 3 runs here only as the fixture that produces kernel 4's inputs; nothing
-asserts on its logits. Kernel 2 is NOT covered -- it is the kernel that *writes*
+Kernel 2 is NOT covered -- it is the kernel that *writes*
 the preshuffled FP8 cache, so testing it means comparing that cache byte for
 byte against indexer_k_quant_and_cache, which this file does not do."""
 
@@ -105,7 +105,9 @@ class TestGfx950FusedIndexerKernels(unittest.TestCase):
                 self.assertGreater(_snr_db(x.float() @ w_kw.float().t(), kw), 35.0)
 
     # -- node 4 --------------------------------------------------------------
-    def _fused_logits(self, rows: int, ctx: int, pt_width: int = 0):
+    def _fused_logits(
+        self, rows: int, ctx: int, pt_width: int = 0, launch: tuple | None = None
+    ):
         """Logits and the paired histogram from node 3, for the node-4 tests.  The cache
         content is synthetic; only node 4's selection is asserted, which is sound
         because both sides of that comparison read the same logits."""
@@ -142,7 +144,7 @@ class TestGfx950FusedIndexerKernels(unittest.TestCase):
             page_table_64,
             logits,
             ghist,
-            *self.loader.logits_launch(rows, page_table_64.shape[1], 1),
+            *(launch or self.loader.logits_launch(rows, page_table_64.shape[1], 1)),
         )
         torch.cuda.synchronize()
         return logits, ghist, (q_fp8, kv, gate, seqlens, page_table_64, ctx)
@@ -260,6 +262,9 @@ class TestGfx950FusedIndexerKernels(unittest.TestCase):
             [131072 - 4096 * i for i in range(n_req)],
             [4096, 200000] + [70000] * (n_req - 2),
             [300000] * (48 // g),
+            # One request's siblings straddle 2048 (lengths 2045..2050), so a group
+            # mixes binned and unbinned rows; another group sits wholly at <= 2048.
+            [2050, 2000] + [65536] * (n_req - 2),
         ):
             with self.subTest(ctxs=ctxs):
                 self._assert_variants_agree(ctxs, pt_width=8192)
@@ -286,7 +291,7 @@ class TestGfx950FusedIndexerKernels(unittest.TestCase):
             self.assertEqual(b % 8, 0)
             self.assertLessEqual(-(-pages // (b * 8)), 64)
 
-    def _assert_matches_standard_path(self, rows, ctx, pt_width=0):
+    def _assert_matches_standard_path(self, rows, ctx, pt_width=0, launch=None):
         """Node 4 against the path it replaces, on identical logits.
 
         The reference is sglang's own v2 paged transform -- the one
@@ -302,7 +307,7 @@ class TestGfx950FusedIndexerKernels(unittest.TestCase):
         )
 
         logits, ghist, (_, _, _, seqlens, page_table_64, _) = self._fused_logits(
-            rows, ctx, pt_width=pt_width
+            rows, ctx, pt_width=pt_width, launch=launch
         )
         if pt_width:
             self.assertEqual(page_table_64.shape[1], pt_width)
@@ -342,6 +347,16 @@ class TestGfx950FusedIndexerKernels(unittest.TestCase):
         """k_scatter is selected on the page-table width, and GLM-5.2 captures wider
         than the LDS window, so this is the form serving traffic."""
         self._assert_matches_standard_path(rows=8, ctx=8192, pt_width=16384)
+
+    def test_topk_transform_after_per_row_kernel_at_small_rows(self):
+        """hist_topk_paged pairs logits_hist_m with node 4 at any row count, while the
+        fused path sends <= 12 rows to logits_hist_s; cover that pairing too."""
+        self._assert_matches_standard_path(
+            rows=8,
+            ctx=8192,
+            pt_width=16384,
+            launch=(self.loader.LOGITS_BLOCKS_PER_ROW, 0),
+        )
 
     def test_topk_transform_restores_its_histogram(self):
         """The zero-in/zero-out invariant: one ghist serves all 79 layers back to back,
