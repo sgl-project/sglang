@@ -11,7 +11,6 @@ import hashlib
 import logging
 import math
 from array import array
-from collections import defaultdict
 from functools import cached_property, lru_cache
 from typing import (
     Any,
@@ -992,24 +991,24 @@ class MultimodalInputs:
             return sum(self._vit_item_costs)
         if start >= end:
             return 0
-        total = defaultdict(int)
-        touched = defaultdict(int)
-        multi_span = set()
-        for item, cost in zip(self.mm_items, self._vit_item_costs):
-            if not cost:
-                continue
-            modality, spans = item.modality, item.offsets
-            total[modality] += cost
-            if spans and len(spans) > 1:
-                multi_span.add(modality)
-            if not spans or any(a < end and b >= start for a, b in spans):
-                touched[modality] += cost
-
-        # The encoder's multi-span fallback may encode the whole touched modality.
-        return sum(
-            total[modality] if modality in multi_span else cost
-            for modality, cost in touched.items()
-        )
+        # The encoder's multi-span fallback may encode a whole modality together.
+        # Single-span image items are encoded independently on overlap.
+        total = 0
+        for modality in (Modality.IMAGE, Modality.VIDEO):
+            group = [
+                (item.offsets, cost)
+                for item, cost in zip(self.mm_items, self._vit_item_costs)
+                if cost and item.modality == modality
+            ]
+            touched = sum(
+                cost
+                for spans, cost in group
+                if not spans or any(a < end and b >= start for a, b in spans)
+            )
+            if touched and any(spans and len(spans) > 1 for spans, _ in group):
+                touched = sum(cost for _, cost in group)
+            total += touched
+        return total
 
     def compute_mm_token_counts(self) -> Tuple[int, int, int]:
         """Count prompt tokens consumed by each modality (image, audio, video).
