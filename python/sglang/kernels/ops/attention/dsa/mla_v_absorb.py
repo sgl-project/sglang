@@ -183,7 +183,7 @@ def mla_qrep_bmm(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> torch.T
         elif M <= 128:
             bm, bn, bk, nw = 64, 64, 128, 4
         else:
-            bm, bn, bk, nw = 64, 128, 64, 4
+            bm, bn, bk, nw = 32, 64, 64, 2
     else:  # K == 128, N == 512
         if M <= 56:
             bm, bn, bk, nw = 32, 128, 128, 2
