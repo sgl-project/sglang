@@ -39,6 +39,9 @@ def select_experts(quant_config, prefix: str):
 class SailStep5Experts(FusedMoE):
     """Each rank contributes a TP partial alongside Step5's shared BF16 MLP."""
 
+    # forward_impl invokes the packed kernel directly for every batch.
+    _sail_mega_moe_only = True
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         if (

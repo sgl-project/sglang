@@ -1266,8 +1266,16 @@ class TestSailMegaMoEQuantization(CustomTestCase):
             checkpoint.hf_config.architectures = ["DeepseekV3ForCausalLMNextN"]
             with self.assertRaisesRegex(ValueError, "PPU SM80 requires"):
                 config.validate_draft_mega_moe(runner)
-            checkpoint.hf_config.architectures = ["Step5MTP"]
-            config.validate_draft_mega_moe(runner)
+            # MiniMax DSpark retains the target's num_local_experts even
+            # though configure_minimax_m3_dspark forces a dense FFN.
+            checkpoint.hf_text_config.moe_layer_freq = [0]
+            for arch in ("Step5MTP", "DSparkMiniMaxDraftModel"):
+                checkpoint.hf_config.architectures = [arch]
+                config.validate_draft_mega_moe(runner)
+            checkpoint.hf_config.architectures = ["DeepseekV4ForCausalLMDSpark"]
+            checkpoint.hf_config.model_type = "deepseek_v41"
+            with self.assertRaisesRegex(ValueError, "required_per_rank=65"):
+                config.validate_draft_mega_moe(runner)
             checkpoint.hf_config.architectures = ["LlamaForCausalLM"]
             checkpoint.hf_text_config = NS()
             config.validate_draft_mega_moe(runner)

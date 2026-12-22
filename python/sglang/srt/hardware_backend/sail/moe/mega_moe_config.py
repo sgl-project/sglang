@@ -91,9 +91,9 @@ def validate_draft_mega_moe(runner):
         return
     model = runner.model_config
     arch = model.hf_config.architectures[0]
-    # A dense head can inherit the target's A2A flag. Step5 MTP even
-    # shares the target config. Unknown sparse drafts still need validation.
-    if arch == "Step5MTP" or (
+    # Both dense heads can inherit expert counts and the target's A2A flag.
+    # V4 DSpark, unlike the MiniMax draft, builds its own routed experts.
+    if arch in ("Step5MTP", "DSparkMiniMaxDraftModel") or (
         arch not in SM80_INT8_ARCHS
         and not any(
             getattr(model.hf_text_config, key, None)

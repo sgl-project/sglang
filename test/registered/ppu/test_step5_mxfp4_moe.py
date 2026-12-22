@@ -184,6 +184,7 @@ class TestStep5Mxfp4MoE(CustomTestCase):
                     model.load_weights(_checkpoint())
                     DefaultModelLoader.postprocess_weights(model, torch.device("cuda"))
                     experts = model.model.layers[0].moe.experts
+                    self.assertIsNone(experts.runner)
                     actual = experts(inputs, topk)
                     expected = torch.tensor(values * 6, dtype=torch.bfloat16)
                     torch.testing.assert_close(

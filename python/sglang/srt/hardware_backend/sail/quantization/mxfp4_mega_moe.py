@@ -41,6 +41,15 @@ class SailMxfp4MegaMoEMethod(Mxfp4MoEMethod):
         # Kimi sizes the symmetric workspace before post-load repacking.
         layer._mega_moe_mma_type = self._mega_moe_mma_type
 
+    def create_moe_runner(self, layer, moe_runner_config):
+        if getattr(layer, "_sail_mega_moe_only", False):
+            # Direct dispatch owns the activation. The ordinary DeepGEMM
+            # runner cannot represent Step5's post-SiLU clamp.
+            self.moe_runner_config = moe_runner_config
+            self.runner = None
+            return
+        super().create_moe_runner(layer, moe_runner_config)
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         process_mega_moe_weights(
             layer, mma_type=self._mega_moe_mma_type, with_bias=self.with_bias
