@@ -53,6 +53,11 @@ def _a16w16_flydsl_launch(m: int, n: int, k: int) -> Optional[dict]:
 
     keys = ("block_m", "block_n", "block_k", "stages", "split_k")
     keys += ("m_waves", "n_waves", "k_waves", "group_m", "use_half_tile_interleaved")
+    exact = get_GEMM_A16W16_tuned_config(
+        m, n, k, False, str(torch.bfloat16), str(torch.bfloat16)
+    )
+    if exact is not None and exact["libtype"] == "torch":
+        return None
     for cand in (m, m + 8, m - 8, 2 * m, m // 2, m + 16, m - 16):
         if cand <= 0:
             continue

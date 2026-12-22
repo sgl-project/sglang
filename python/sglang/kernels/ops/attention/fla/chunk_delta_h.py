@@ -351,6 +351,110 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             tl.store(p_ht, b_h4.to(p_ht.dtype.element_ty), mask=m_h4)
 
 
+@triton.jit(do_not_specialize=["T"])
+def _chunk_h_k128_notrans_gfx950_kernel(
+    k,
+    v,
+    w,
+    v_new,
+    gk,
+    h,
+    initial_state,
+    initial_state_indices,
+    stride_init_state,
+    cu_seqlens,
+    chunk_offsets,
+    T,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BV: tl.constexpr,
+    USE_INITIAL_STATE: tl.constexpr,
+    INPLACE_UPDATE: tl.constexpr,
+    SAVE_NEW_VALUE: tl.constexpr,
+    USE_EXP2: tl.constexpr,
+):
+    """Zero-transpose unsplit K=128 chunk_delta_h for gfx950.
+    Holds b_h as [K, BV] in registers to eliminate all 4 tl.trans calls per chunk
+    and fuses k^T @ v_new accumulation directly into acc=b_h.
+    """
+    i_nh, i_v = tl.program_id(0), tl.program_id(1)
+    i_n, i_h = i_nh // H, i_nh % H
+    bos = tl.load(cu_seqlens + i_n).to(tl.int32)
+    eos = tl.load(cu_seqlens + i_n + 1).to(tl.int32)
+    seq_len = eos - bos
+    NT = tl.cdiv(seq_len, BT)
+    boh = tl.load(chunk_offsets + i_n).to(tl.int64)
+    bos64 = bos.to(tl.int64)
+
+    h += (boh * H + i_h) * (V * K)
+    v += (bos64 * H + i_h) * V
+    k += (bos64 * H + i_h) * K
+    w += (bos64 * H + i_h) * K
+    if SAVE_NEW_VALUE:
+        v_new += (bos64 * H + i_h) * V
+    gk += (bos64 * H + i_h) * K
+    stride_v = H * V
+    stride_h = H * V * K
+    stride_k = H * K
+
+    index = tl.load(initial_state_indices + i_n).to(tl.int64)
+    valid_state = index >= 0
+    st_ptr = initial_state + index * stride_init_state + i_h * (V * K)
+
+    o_v = i_v * BV + tl.arange(0, BV)
+    m_v = o_v < V
+    o_k = tl.arange(0, K)
+
+    if USE_INITIAL_STATE and valid_state:
+        b_h = tl.load(
+            st_ptr + o_v[None, :] * K + o_k[:, None], mask=m_v[None, :], other=0.0
+        ).to(tl.float32)
+    else:
+        b_h = tl.zeros([K, BV], dtype=tl.float32)
+
+    o_t_base = tl.arange(0, BT).to(tl.int64)
+    for i_t in range(NT):
+        o_t = i_t * BT + o_t_base
+        m_t = o_t < seq_len
+        p_h = h + i_t.to(tl.int64) * stride_h + o_v[None, :] * K + o_k[:, None]
+        tl.store(p_h, b_h.to(p_h.dtype.element_ty), mask=m_v[None, :])
+
+        b_w = tl.load(
+            w + o_t[:, None] * stride_k + o_k[None, :], mask=m_t[:, None], other=0.0
+        )
+        b_v = tl.dot(b_w, b_h.to(b_w.dtype))
+
+        m_tv = m_t[:, None] & m_v[None, :]
+        b_v = tl.load(v + o_t[:, None] * stride_v + o_v[None, :], mask=m_tv, other=0.0) - b_v
+        if SAVE_NEW_VALUE:
+            tl.store(
+                v_new + o_t[:, None] * stride_v + o_v[None, :],
+                b_v.to(v_new.dtype.element_ty),
+                mask=m_tv,
+            )
+
+        last_idx = tl.minimum((i_t + 1) * BT, seq_len) - 1
+        b_gk_last = tl.load(gk + last_idx.to(tl.int64) * stride_k + o_k)
+        if USE_EXP2:
+            b_h *= exp2(b_gk_last)[:, None]
+        else:
+            b_h *= exp(b_gk_last)[:, None]
+
+        b_k = tl.load(
+            k + o_k[:, None] + o_t[None, :] * stride_k, mask=m_t[None, :], other=0.0
+        )
+        b_h = tl.dot(b_k, b_v.to(k.dtype.element_ty), acc=b_h)
+
+    if INPLACE_UPDATE and valid_state:
+        tl.store(
+            st_ptr + o_v[None, :] * K + o_k[:, None],
+            b_h.to(st_ptr.dtype.element_ty),
+            mask=m_v[None, :],
+        )
+
+
 def chunk_gated_delta_rule_fwd_h(
     k: torch.Tensor,
     w: torch.Tensor,
@@ -421,9 +525,51 @@ def chunk_gated_delta_rule_fwd_h(
         and BT == 64
     )
     if use_gfx950_fast:
-        # MI355X verified (2004966): BV=16 for N*H<=24 doubles CTA count (96 vs 48 on 256 CUs,
-        # -24.05ms @ 24K_1seq, -15.09ms @ 16K, -7.07ms @ 8K, -3.51ms @ 4K); BV=32 for N*H>24
-        # (-3.54ms @ 24K_4seqs), both with num_warps=4, num_stages=4, matrix_instr_nonkdim=16.
+        # MI355X verified (2004971): zero-transpose unsplit K=128 kernel beats Wave-10
+        # across all shapes (-4.27ms @ 24K_1seq -> 35.18ms, -2.85ms @ 16K, -0.79ms @ 24K_4seqs,
+        # cos_h=0.999999, cos_v=1.000000).
+        if (
+            K == 128
+            and V == 128
+            and H == Hg
+            and g is None
+            and gk is not None
+            and cu_seqlens is not None
+            and track_state is None
+            and initial_state_indices is not None
+        ):
+            bv_nt = 16 if (N * H <= 24) else 32
+            ns_nt = 2 if (bv_nt == 16 and T <= 8192) else 3
+            _chunk_h_k128_notrans_gfx950_kernel[(N * H, V // bv_nt)](
+                k=k,
+                v=u,
+                w=w,
+                v_new=v_new,
+                gk=gk,
+                h=h,
+                initial_state=initial_state,
+                initial_state_indices=initial_state_indices,
+                stride_init_state=(
+                    initial_state.stride(0) if initial_state is not None else 0
+                ),
+                cu_seqlens=cu_seqlens,
+                chunk_offsets=chunk_offsets,
+                T=T,
+                H=H,
+                K=K,
+                V=V,
+                BT=BT,
+                BV=bv_nt,
+                USE_INITIAL_STATE=initial_state is not None,
+                INPLACE_UPDATE=inplace_update,
+                SAVE_NEW_VALUE=save_new_value,
+                USE_EXP2=use_exp2,
+                num_warps=4,
+                num_stages=ns_nt,
+                matrix_instr_nonkdim=16,
+            )
+            return h, v_new
+        # Fallback to Wave-10 tuned blockdim64 for other K/V/track_state combos.
         bv_fast = 16 if (N * H <= 24) else 32
         chunk_gated_delta_rule_fwd_kernel_h_blockdim64.fn[(N * H, triton.cdiv(V, bv_fast))](
             k=k,
