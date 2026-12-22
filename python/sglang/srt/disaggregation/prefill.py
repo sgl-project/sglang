@@ -1038,9 +1038,10 @@ class PrefillBootstrapQueue:
 
     def can_prefill_before_bootstrap(self, req: Req) -> bool:
         """Check eligibility; pause and metadata admission stay in the shared queue."""
+        disagg = get_disagg()
         return (
-            req.prefill_attempt_count < get_disagg().optimistic_prefill_attempts
-            or defers_decode_allocation()
+            req.prefill_attempt_count < disagg.optimistic_prefill_attempts
+            or defers_decode_allocation(disagg.disaggregation_decode_allocation_policy)
         ) and not (
             _uses_write_through_cache(self.scheduler.tree_cache)
             and req.swa_branching_seqlen is not None

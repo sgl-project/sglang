@@ -1190,8 +1190,10 @@ class SchedulerPPMixin:
         )
 
     def process_bootstrapped_queue(self: Scheduler):
-        # Local-result eligibility and deferred allocation share the bootstrap poll.
-        if self._pp_pd_local_result_on or defers_decode_allocation():
+        # Local-result eligibility shares the bootstrap poll with parked requests.
+        if self._pp_pd_local_result_on or defers_decode_allocation(
+            get_disagg().disaggregation_decode_allocation_policy
+        ):
             self.move_bootstrapped_and_resolve_parked_pp(self.waiting_queue)
         else:
             self.disagg_prefill_bootstrap_queue.move_bootstrapped(self.waiting_queue)

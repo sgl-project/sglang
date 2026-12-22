@@ -15,6 +15,7 @@ from sglang.kernels.ops.diffusion import (
     modulate_scale_shift,
     residual_gate_add,
     tensors_equal,
+    try_gelu_erf_lookup,
 )
 from sglang.kernels.ops.diffusion.norm.flux2_gated_resnorm_jit import (
     try_anima_gated_resnorm,
@@ -69,6 +70,7 @@ _ANIMA_RESNORM = BitExactFusionGate(
     "Anima gated residual LayerNorm", per_signature=True
 )
 _ANIMA_ROPE = BitExactFusionGate("Anima FP32 RoPE", per_signature=True)
+_ANIMA_GELU = BitExactFusionGate("Anima BF16 erf GELU", per_signature=True)
 _ANIMA_NORM_ROPE = BitExactFusionGate("Anima RMSNorm and FP32 RoPE", per_signature=True)
 
 
@@ -351,6 +353,28 @@ class AnimaAttention(nn.Module):
         return self.to_out[0](out)[0]
 
 
+def _ffn_gelu(x: torch.Tensor) -> torch.Tensor:
+    if torch.compiler.is_compiling() or torch.is_grad_enabled() or not x.is_cuda:
+        return torch.nn.functional.gelu(x)
+
+    sig = (x.device, x.shape)
+    if not _ANIMA_GELU.can_attempt(sig):
+        return torch.nn.functional.gelu(x)
+    out = try_gelu_erf_lookup(x)
+    if out is None:
+        return torch.nn.functional.gelu(x)
+    if _ANIMA_GELU.is_verified(sig):
+        return out
+    return _ANIMA_GELU.accept_or_fallback(
+        out,
+        torch.nn.functional.gelu(x),
+        sig=sig,
+        logger=logger,
+        # Include signed zero and NaN payloads in the first-use check.
+        equal=lambda a, b: torch.equal(a.view(torch.int16), b.view(torch.int16)),
+    )
+
+
 class AnimaFeedForward(nn.Module):
     def __init__(self, config, quant_config, prefix):
         super().__init__()
@@ -379,7 +403,7 @@ class AnimaFeedForward(nn.Module):
         )
 
     def forward(self, x):
-        x = torch.nn.functional.gelu(self.net[0].proj(x)[0])
+        x = _ffn_gelu(self.net[0].proj(x)[0])
         return self.net[2](x)[0]
 
 

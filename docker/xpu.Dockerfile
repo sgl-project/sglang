@@ -68,8 +68,9 @@ RUN apt-get update && apt-get install -y \
 
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh
 ENV PATH="/root/.local/bin:/root/.cargo/bin:$PATH"
+# No toolchain yet: the sglang step below makes rust/rust-toolchain.toml's pin the default.
 RUN curl --proto '=https' --retry 3 --retry-delay 2 --tlsv1.2 -sSf https://sh.rustup.rs \
-| sh -s -- -y --no-modify-path --profile minimal && rustc --version && cargo --version
+| sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
 ENV VIRTUAL_ENV="/opt/venv"
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
 RUN uv venv --python ${PYTHON_VERSION} --seed ${VIRTUAL_ENV}
@@ -84,7 +85,12 @@ RUN uv pip install --no-cache torch==2.14.0+xpu torchvision==0.29.0+xpu torchaud
 RUN echo "Cloning ${SG_LANG_BRANCH} from ${SG_LANG_REPO}" && \
     git clone --branch ${SG_LANG_BRANCH} --single-branch ${SG_LANG_REPO} sglang && \
     git -C sglang fetch --tags --force origin && \
-    cd sglang && cd python && \
+    cd sglang && \
+    # As in CI's install_rustup.sh: setuptools-rust runs cargo from python/, outside
+    # the pin's cwd scope, so only the default makes it match rust/ and sgl-router/.
+    rustup default "$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust/rust-toolchain.toml)" && \
+    rustc --version && cargo --version && \
+    cd python && \
     if [ "${SG_LANG_KERNEL_SOURCE}" = "source" ]; then \
         echo "Building sgl-kernel-xpu ${SG_LANG_KERNEL_BRANCH} from ${SG_LANG_KERNEL_REPO}" && \
         sed -i -E \
@@ -98,9 +104,30 @@ RUN echo "Cloning ${SG_LANG_BRANCH} from ${SG_LANG_REPO}" && \
         echo "Invalid SG_LANG_KERNEL_SOURCE=${SG_LANG_KERNEL_SOURCE} (expected wheel or source)" && exit 1; \
     fi && \
     cp pyproject_xpu.toml pyproject.toml && \
-    uv pip install --no-cache ".[dev,diffusion]" && \
+    # Editable, as in the CUDA image: the Rust extension loader expects the rust/
+    # workspace next to the package. The cargo target dir (~2.4 GB) stays out of the tree.
+    CARGO_TARGET_DIR=/tmp/sglang-cargo-target uv pip install --no-cache -e ".[dev,diffusion]" && \
+    rm -rf /tmp/sglang-cargo-target && \
     uv pip install --no-cache --no-deps xgrammar==0.1.33 && \
     uv pip install --no-cache apache-tvm-ffi==0.1.11
+
+# Load the Rust extensions built in-tree above; under auto, a source checkout
+# rebuilds every extension with cargo on first import.
+ENV SGLANG_RUST_BUILD_MODE=never
+
+# Test-only assets for the Rust extension tests: the TreeCore inspection build of the
+# radix-tree extension (rust-ext-build supplies it to the CPU lane), and the gitignored
+# goldens that rust/sglang-mm/tests/test_golden.py reads, which no CI job generates.
+RUN cd /sgl-workspace/sglang && \
+    SGLANG_CACHE_DIR=/tmp/sglang-rust-cache python3 -c "\
+import shutil, sysconfig; from pathlib import Path; \
+from sglang.srt.environ import envs; \
+from sglang.srt.mem_cache.rust_tree_core import extension; \
+envs.SGLANG_RUST_BUILD_MODE.set('auto'); \
+built = extension.load_tree_core_extension(inspection=True); \
+shutil.copy2(built.__file__, Path(extension.__file__).with_name('mem_cache_inspection' + sysconfig.get_config_var('EXT_SUFFIX')))" && \
+    rm -rf /tmp/sglang-rust-cache && \
+    python3 rust/sglang-mm/tests/generate_golden.py
 
 # Install torch_memory_saver for release/resume_memory_occupation ("memory saver").
 # XPU ships no prebuilt wheel: it is built from source against the local oneAPI +
@@ -115,10 +142,15 @@ ARG TORCH_MEMORY_SAVER_REF=a5c99f11b18ebb8e9fda71a68812e476ae49e417
 RUN TMS_PLATFORM=xpu pip install --no-cache-dir --no-build-isolation \
     git+https://github.com/fzyzcjy/torch_memory_saver.git@${TORCH_MEMORY_SAVER_REF}
 
-# Mooncake transfer engine for PD disaggregation, built with icpx (the XPU TUs
-# use -fsycl). TENT carries the XPU path: on one node it copies KV card to card
-# through Level Zero IPC (kvcache-ai/Mooncake#4379), so no RDMA NIC is needed.
-# WITH_STORE=OFF: the store does not build with icpx at this commit.
+# Mooncake transfer engine for PD disaggregation and Mooncake store for HiCache
+# L3, built with icpx (the XPU TUs use -fsycl). TENT carries the XPU path: on one
+# node it copies KV card to card through Level Zero IPC (kvcache-ai/Mooncake#4379),
+# so no RDMA NIC is needed. The store builds with icpx at this commit; the Rust
+# bindings are not used by sglang, so WITH_STORE_RUST stays off. cmake --install
+# puts mooncake_master in bin but leaves mooncake_client (the standalone store
+# service the HiCache tests launch) in the build tree, so it is installed by hand.
+# Both link libtent_metrics/libasio from /usr/local/lib, which needs an ldconfig
+# after the install (mooncake_client's build-tree RUNPATH is gone with /tmp/Mooncake).
 ARG MOONCAKE_REPO=https://github.com/kvcache-ai/Mooncake.git
 ARG MOONCAKE_COMMIT=c67a88f381f69e869045f353539e90c76e738830
 RUN git clone ${MOONCAKE_REPO} /tmp/Mooncake && \
@@ -135,14 +167,19 @@ RUN git clone ${MOONCAKE_REPO} /tmp/Mooncake && \
         -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
         -DCMAKE_BUILD_TYPE=Release -DENABLE_DEBUG_SYMBOLS=OFF \
         -DUSE_XPU=ON -DUSE_TENT=ON \
-        -DWITH_STORE=OFF -DWITH_STORE_RUST=OFF \
+        -DWITH_STORE=ON -DWITH_STORE_RUST=OFF \
         -DBUILD_UNIT_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_BENCHMARK=OFF && \
     cmake --build build -j "$(nproc)" && \
     cmake --install build && \
+    install -m 755 build/mooncake-store/src/mooncake_client /usr/local/bin/ && \
+    ldconfig && \
     cd / && rm -rf /tmp/Mooncake /usr/local/go && \
     sed -i '\|/usr/local/go/bin|d' /root/.bashrc && \
     apt-get clean && rm -rf /var/lib/apt/lists/* && \
-    python -c "import mooncake.engine"
+    python -c "import mooncake.engine, mooncake.store, mooncake.http_metadata_server" && \
+    for bin in mooncake_master mooncake_client; do \
+        command -v "$bin" && ! ldd "$(command -v "$bin")" | grep 'not found' || exit 1; \
+    done
 
 # UCX with the Level Zero (ze) and mlx5 transports, then NIXL on top of it, for
 # the NIXL PD transfer backend. --with-ze=yes builds ZE copy and ZE IPC.
@@ -154,7 +191,7 @@ ARG UCX_COMMIT=d76cd54b62b64d263e5e588e91871085dc4da7b2
 ARG UCX_INSTALL_DIR=/opt/ucx
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-        autoconf automake libtool pkg-config libibverbs-dev && \
+        autoconf automake libtool pkg-config libibverbs-dev libaio-dev && \
     git clone ${UCX_REPO} /tmp/ucx && \
     cd /tmp/ucx && \
     git checkout ${UCX_COMMIT} && \
@@ -192,6 +229,8 @@ RUN for pkg in meson ninja pybind11 meson-python patchelf pyyaml tomlkit; do \
     ninja -C /tmp/absl_build install && \
     rm -rf /tmp/abseil-cpp-${ABSEIL_VERSION} /tmp/absl_build
 
+# libaio-dev (installed with the UCX build deps) gives NIXL's POSIX plugin the Linux AIO
+# queue, which works where Docker's default seccomp profile blocks io_uring.
 # NIXL's documented source install: the nixl-cu12 Python package, the C++ libraries
 # and plugins, then the nixl meta package. The Python package keeps a RUNPATH to the
 # meson prefix for libnixl_common and friends, so both builds must share NIXL_PREFIX.
@@ -219,7 +258,12 @@ RUN export PKG_CONFIG_PATH=${ABSEIL_PREFIX}/lib/pkgconfig:${UCX_INSTALL_DIR}/lib
     pip install --no-cache-dir --no-deps build/src/bindings/python/nixl-meta/nixl-*-py3-none-any.whl && \
     xargs -r pip uninstall -y < /tmp/nixl-build-only.txt && \
     cd / && rm -rf /tmp/nixl /tmp/nixl-build-only.txt
-RUN python -c "import nixl; nixl.nixl_agent('agent1')"
+# The HiCache L3 tests start POSIX with the Linux AIO queue (Docker's seccomp blocks
+# io_uring); the plugin loads without libaio, so start the backend to fail the build instead.
+RUN python -c "from nixl._api import nixl_agent, nixl_agent_config; \
+a = nixl_agent('agent1', nixl_agent_config(backends=[])); \
+assert 'POSIX' in a.get_plugin_list(), a.get_plugin_list(); \
+a.create_backend('POSIX', {'use_aio': 'true'})"
 
 # The PD tests launch sgl-router between the prefill and decode servers, built
 # from the same clone as the sglang install above.
