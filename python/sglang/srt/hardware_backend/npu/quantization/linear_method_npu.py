@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
+from sglang.kernels.npu_ops import required_npu_ops
 from sglang.srt.hardware_backend.npu.utils import NPUACLFormat, npu_format_cast
 from sglang.srt.layers.quantization.base_config import LinearMethodBase
 from sglang.srt.layers.quantization.npu_mxfp4_utils import MXFP4_BLOCK_SIZE
@@ -26,8 +27,8 @@ from sglang.srt.hardware_backend.npu.quantization.linear_utils import (
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
-    from sgl_kernel_npu.operators import matmul as npu_matmul_ops
-    from sgl_kernel_npu.operators import quant as npu_quant_ops
+    npu_matmul_ops = required_npu_ops("matmul", feature="NPU linear quantization")
+    npu_quant_ops = required_npu_ops("quant", feature="NPU linear quantization")
 
 logger = logging.getLogger(__name__)
 
