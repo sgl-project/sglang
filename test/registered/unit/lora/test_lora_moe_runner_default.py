@@ -294,6 +294,18 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
         index.rename(adapter / "model.safetensors.index.json")
         self.assert_runner(None, quantization="fp8", lora_paths=[self.moe_adapter])
 
+    def test_packed_3d_routed_factors_select_lora_runner(self):
+        """Packed 3D routed factors count as routed even without an `experts.` key."""
+        import torch
+        from safetensors.torch import save_file
+
+        adapter = Path(self.moe_adapter)
+        routed = "mlp.routed_experts.gate_up_proj.lora_A.weight"
+        save_file({routed: torch.ones(8, 2, 4)}, adapter / "adapter_model.safetensors")
+        self.assert_runner(
+            "lora_marlin", quantization="fp8", lora_paths=[self.moe_adapter]
+        )
+
     def test_pt_preload_ignores_shared_safetensors(self):
         """A shared safetensors file must not hide routed weights selected by --load-format pt."""
         import torch

@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from collections.abc import Collection, Iterator
+from collections.abc import Iterator
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
@@ -15,6 +15,7 @@ from sglang.srt.environ import envs
 from sglang.srt.lora.lora_config import (
     MOE_LORA_PROJECTIONS,
     get_normalized_target_modules,
+    is_routed_moe_lora_factor,
     load_adapter_config,
 )
 from sglang.srt.lora.lora_registry import LoRARef
@@ -255,20 +256,21 @@ def _mlp_projection_names(model_config: Any) -> Iterator[str]:
                 yield f"{base}.{expert}.{proj}"
 
 
-def _preload_tensor_names(files: list[str], use_safetensors: bool) -> Collection[str]:
+def _preload_tensor_ndims(files: list[str], use_safetensors: bool) -> dict[str, int]:
     import torch
     from safetensors import safe_open
 
-    names = set()
+    ndims = {}
     for file in files:
         if use_safetensors:
             with safe_open(file, framework="pt", device="cpu") as shard:
-                names.update(shard.keys())
+                for key in shard.keys():
+                    ndims[key] = len(shard.get_slice(key).get_shape())
         else:
-            names.update(
-                torch.load(file, map_location="meta", weights_only=True).keys()
-            )
-    return names
+            state = torch.load(file, map_location="meta", weights_only=True)
+            for key, tensor in state.items():
+                ndims[key] = tensor.dim() if isinstance(tensor, torch.Tensor) else 0
+    return ndims
 
 
 def _preload_may_have_routed_weights(path: str, cfg: Any) -> bool:
@@ -297,8 +299,10 @@ def _preload_may_have_routed_weights(path: str, cfg: Any) -> bool:
         return True
 
     try:
-        keys = _preload_tensor_names(files, use_safetensors=use_safetensors)
-        return not keys or any(re.search(r"(?:^|\.)experts\.", key) for key in keys)
+        ndims = _preload_tensor_ndims(files, use_safetensors=use_safetensors)
+        return not ndims or any(
+            is_routed_moe_lora_factor(key, ndim) for key, ndim in ndims.items()
+        )
     except Exception:
         logger.debug("Unable to inspect LoRA tensor names for %s", path, exc_info=True)
         return True

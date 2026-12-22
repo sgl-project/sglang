@@ -134,6 +134,13 @@ _VIRTUAL_LORA_SUBMODULES = {
 }
 
 
+def is_routed_moe_lora_factor(name: str, ndim: int) -> bool:
+    """Per-expert routed keys, or packed 3D factors outside the shared experts."""
+    if ndim == 3 and "shared_experts." not in name:
+        return True
+    return re.search(r"(?:^|\.)experts\.", name) is not None
+
+
 def get_lora_leaf_names(base_model) -> set[str]:
     if base_model is None:
         return set()

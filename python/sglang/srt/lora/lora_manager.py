@@ -38,6 +38,7 @@ from sglang.srt.lora.lora_config import (
     DSV41_ATTN_LORA_NAMES,
     LoRAConfig,
     get_normalized_target_modules,
+    is_routed_moe_lora_factor,
 )
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
@@ -867,13 +868,11 @@ class LoRAManager:
 
     @staticmethod
     def _adapter_has_routed_moe_weights(adapter: LoRAAdapter) -> bool:
-        for layer in adapter.layers:
-            for name, weight in layer.weights.items():
-                if weight.dim() == 3 and "shared_experts." not in name:
-                    return True
-                if re.search(r"(?:^|\.)experts\.", name):
-                    return True
-        return False
+        return any(
+            is_routed_moe_lora_factor(name, weight.dim())
+            for layer in adapter.layers
+            for name, weight in layer.weights.items()
+        )
 
     def _detect_routed_moe_loras(self) -> bool:
         return any(
