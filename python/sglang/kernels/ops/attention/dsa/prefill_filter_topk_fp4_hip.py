@@ -117,7 +117,7 @@ def _get_filter_fp4_workspaces(
 
 
 _FP4_TARGET_BLOCKS = 65536
-_FP4_MAX_SPLITS = 64
+_FP4_MAX_SPLITS = 256
 _FP4_MIN_SPLIT_TILES = 32
 
 
