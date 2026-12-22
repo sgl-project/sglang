@@ -417,6 +417,8 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             )
             if b is not None
         )
+        self._request_bands = frozenset(self.request_allocators.values())
+        self._token_band_count = 1 + len(self.window_allocators)
         # A lazy chain hands a freed page out again from the schedule stream
         # (zeroing, compaction), so its freed pages wait for the steps in flight.
         self.forward_steps: Optional[ForwardSteps] = (
@@ -1599,13 +1601,10 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         hands ``state_slots_virtual`` over, so the state band keeps it as its
         ledger's copy. Bands that record the same ids share one copy."""
         with record_function("ChainAllocator.set_inflight_forward"):
-            requests = set(self.request_allocators.values())
-            token_bands = sum(
-                member is not self.mamba_allocator and member not in requests
-                for member in self.members
-            )
+            requests = self._request_bands
             tokens, copy_tokens = _shared_copy(
-                None if token_writes_unknown else out_cache_loc_virtual, token_bands
+                None if token_writes_unknown else out_cache_loc_virtual,
+                self._token_band_count,
             )
             rows, copy_rows = _shared_copy(request_rows, len(requests))
             for member in self.members:

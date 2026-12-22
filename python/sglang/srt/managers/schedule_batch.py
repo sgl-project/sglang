@@ -1789,19 +1789,27 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     if req.bidir_prefix_len >= 0:
                         track_mask_cpu[i] = False
 
-            if len(self.reqs) == 0:
-                self.mamba_track_indices = torch.empty(
-                    (0,), dtype=torch.int64, device=self.device
-                )
-                self.mamba_track_buffer_indices = []
-            else:
-                if get_exec().mamba.enable_mamba_extra_buffer_lazy:
-                    track_mask_cpu = self.mamba_lazy_prealloc_at_boundary(
-                        track_mask_cpu
-                    )
-                set_mamba_track_indices_from_reqs(self)
-
+            bs = len(self.reqs)
+            if bs and get_exec().mamba.enable_mamba_extra_buffer_lazy:
+                track_mask_cpu = self.mamba_lazy_prealloc_at_boundary(track_mask_cpu)
             self.mamba_track_mask_cpu = track_mask_cpu.tolist()
+            pool = self.req_to_token_pool
+            if hasattr(pool, "empty_track_mask") and not any(self.mamba_track_mask_cpu):
+                self.mamba_track_indices = pool.empty_track_indices[:bs]
+                self.mamba_track_mask = pool.empty_track_mask[:bs]
+                self.mamba_track_buffer_indices = None
+            else:
+                if bs:
+                    set_mamba_track_indices_from_reqs(self)
+                else:
+                    self.mamba_track_indices = torch.empty(
+                        (0,), dtype=torch.int64, device=self.device
+                    )
+                    self.mamba_track_buffer_indices = []
+                self.mamba_track_mask = track_mask_cpu.pin_memory().to(
+                    device=self.device, non_blocking=True
+                )
+            # Overlap can observe the next boundary even on a non-tracking step.
             if get_schedule().launches_before_result:
                 track_mask_next = track_remainders_cpu == mamba_track_interval - 1
                 if self.has_bidir_reqs and track_mask_next.any():
@@ -1817,10 +1825,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.mamba_decode_batch_idx_cpu = [
                 req.decode_batch_idx for req in self.reqs
             ]
-            # async H2D
-            self.mamba_track_mask = track_mask_cpu.pin_memory().to(
-                device=self.device, non_blocking=True
-            )
         elif self.mamba_track_mask is not None or self.mamba_track_mask_cpu is not None:
             # An intact prefill batch can still point at its prompt checkpoint.
             self.mamba_track_mask = None

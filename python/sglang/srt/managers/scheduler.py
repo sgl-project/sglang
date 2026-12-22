@@ -6481,6 +6481,20 @@ class Scheduler(
         forward_done = self.device_module.Event()
         forward_done.record(stream=stream)
         writes_unknown = not batch.spec_algorithm.is_none()
+        state_slots = ()
+        if not writes_unknown:
+            track = batch.mamba_track_indices
+            # An all-false mask still occupies graph inputs, but the forward
+            # writes no checkpoint slots on this step.
+            if (
+                track is not None
+                and batch.forward_mode.is_decode()
+                and batch.mamba_track_mask_cpu is not None
+                and not any(batch.mamba_track_mask_cpu)
+            ):
+                track = None
+            if track is not None or batch.mamba_cow_dst_indices is not None:
+                state_slots = (track, batch.mamba_cow_dst_indices)
         with self.device_module.stream(self.schedule_stream):
             kv_storage_of(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
@@ -6489,11 +6503,7 @@ class Scheduler(
                 written_tokens=written_tokens,
                 token_writes_unknown=writes_unknown,
                 req_pool_indices=batch.req_pool_indices,
-                state_slots=(
-                    ()
-                    if writes_unknown
-                    else (batch.mamba_track_indices, batch.mamba_cow_dst_indices)
-                ),
+                state_slots=state_slots,
                 state_writes_unknown=writes_unknown,
             )
         self._on_step_forward_recorded(forward_done)

@@ -73,6 +73,44 @@ def _scheduler(allocator) -> Scheduler:
     return scheduler
 
 
+class TestDecodeStateWrites(unittest.TestCase):
+    def test_working_slots_are_owned_and_only_checkpoints_add_track_slots(self):
+        allocator = mock.Mock(request_allocators={}, mamba_allocator=object())
+        scheduler = _scheduler(allocator)
+        table = torch.tensor([0, 12, 15], dtype=torch.int32)
+        scheduler.token_to_kv_pool_allocator.storage.requests.get_mamba_indices = (
+            table.__getitem__
+        )
+        batch = SimpleNamespace(
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            forward_mode=SimpleNamespace(is_decode=lambda: True),
+            req_pool_indices=torch.tensor([2, 1]),
+            mamba_track_indices=torch.tensor([21, 22]),
+            mamba_track_mask_cpu=[False, False],
+            mamba_cow_dst_indices=None,
+        )
+
+        def record():
+            Scheduler._record_unified_forward(
+                scheduler, batch=batch, stream=None, written_tokens=None
+            )
+            call = allocator.set_inflight_forward.call_args
+            self.assertTrue(call.kwargs["state_slots_owned"])
+            return call.args[2]
+
+        working = record()
+        batch.mamba_track_mask_cpu[1] = True
+        checkpoint = record()
+        batch.mamba_track_mask_cpu[1] = False
+        batch.mamba_cow_dst_indices = torch.tensor([34])
+        copied = record()
+        table.zero_()
+        batch.mamba_track_indices.zero_()
+        self.assertEqual(working.tolist(), [15, 12])
+        self.assertEqual(checkpoint.tolist(), [15, 12, 21, 22])
+        self.assertEqual(copied.tolist(), [15, 12, 34])
+
+
 class TestSpeculativeForwardRecords(_Bands):
     def test_a_compaction_waits_the_speculative_forward_of_a_last_stage(self):
         """On the last pipeline stage the speculative worker writes draft and
