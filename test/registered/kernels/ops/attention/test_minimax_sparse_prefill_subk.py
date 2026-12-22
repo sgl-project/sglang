@@ -96,9 +96,9 @@ def test_subk_tiled_prefill_matches_untiled(monkeypatch, fp8_kv):
         k, v = k.to(_fp8_kv_dtype()), v.to(_fp8_kv_dtype())
     tiled = _run(q, k, v, meta)
     monkeypatch.setattr(topk_sparse, "_sparse_subk", lambda block_size_k: 0)
+    monkeypatch.setattr(_autotuner(), "cache", {})
     untiled = _run(q, k, v, meta)
     torch.testing.assert_close(tiled.float(), untiled.float(), atol=2e-2, rtol=2e-2)
-    # SUB_K is not in the autotune key, so both runs share one config; check it too.
     ref = _reference(q, k, v, meta)
     torch.testing.assert_close(tiled.float(), ref, atol=2e-2, rtol=2e-2)
 
