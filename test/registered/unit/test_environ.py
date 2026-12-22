@@ -248,6 +248,20 @@ class TestKernelSelection(unittest.TestCase):
         with envs.SGLANG_DISABLE_GFX115_KERNELS.override("yes"):
             self.assertEqual(environ_module.exportable_env_vars()[name], "yes")
 
+    def test_raw_write_cannot_replace_a_typed_none(self):
+        field = envs.SGLANG_USE_TLX_GEMM
+        for frozen in (None, {}):
+            with (
+                patch.object(environ_module, "_frozen_reads", frozen),
+                envs.SGLANG_KERNEL_OVERRIDES.override(""),
+                field.override(None),
+            ):
+                os.environ[field.name] = "1"
+                with self.assertRaises(AssertionError):
+                    field.get()
+                with self.assertRaises(AssertionError):
+                    envs.kernel_enabled("tlx_gemm")
+
     def test_legacy_and_dispatch_reads_share_freeze_and_invalidation(self):
         with (
             patch.object(environ_module, "_frozen_reads", {}),

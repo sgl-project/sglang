@@ -577,11 +577,15 @@ _LEGACY_SWITCH_DEFAULTS = {
 _LEGACY_SWITCH_DEFAULTS["SGLANG_MUSA_FA3_FORCE_UPDATE_METADATA"] = False
 
 
-@functools.lru_cache(maxsize=None)
+_legacy_switches: Dict[str, EnvBool] = {}
+
+
 def _legacy_switch(name: str) -> EnvBool:
+    if name in _legacy_switches:
+        return _legacy_switches[name]
     field = EnvBool(_LEGACY_SWITCH_DEFAULTS[name])
     field.name = name
-    return field
+    return _legacy_switches.setdefault(name, field)
 
 
 class _KernelOverrides(EnvField):
@@ -635,9 +639,12 @@ class Envs:
         if kernel in overrides:
             enabled = overrides[kernel]
         else:
-            # Older launchers may set a switch after import. Until freeze, avoid
-            # constructing a descriptor or parsing a comma-separated list per call.
-            if frozen is None:
+            field = _legacy_switches.get(name)
+            # A typed None has an out-of-band marker. Its descriptor checks
+            # that another writer didn't replace the value under the scope.
+            if field is not None and field._set_to_none:
+                value = field.get()
+            elif frozen is None:
                 try:
                     raw = os.environ[name]
                 except KeyError:
@@ -647,12 +654,12 @@ class Envs:
                 value = _BOOL_VALUES.get(raw.lower())
                 if value is not None:
                     return not value if inverted else value
-            # Keep the two spellings coherent if a launcher reads both under
-            # freeze. Unset switches do not need compatibility descriptors.
-            if frozen is not None and name not in os.environ:
-                value = frozen.setdefault(name, _LEGACY_SWITCH_DEFAULTS[name])
-            else:
                 value = _legacy_switch(name).get()
+            elif name in os.environ:
+                value = _legacy_switch(name).get()
+            else:
+                # The old spelling can have been read before the environment changed.
+                value = frozen.setdefault(name, _LEGACY_SWITCH_DEFAULTS[name])
             enabled = not value if inverted else value
         if frozen is not None:
             frozen[kernel] = enabled
