@@ -266,12 +266,19 @@ class TestGetDcpLens(CustomTestCase):
 
             def __init__(self):
                 self.all_gather_calls = 0
+                self.remote_prefix = False
 
             def all_gather(self, tensor, dim):
                 self.all_gather_calls += 1
-                return torch.cat([tensor] * self.world_size, dim=dim)
+                gathered = torch.cat([tensor] * self.world_size, dim=dim)
+                if self.remote_prefix and dim == 0:
+                    # Rank zero alone owns the one prefix key, with logit zero.
+                    gathered[:1].zero_()
+                return gathered
 
             def all_reduce(self, tensor):
+                if self.remote_prefix:
+                    return tensor + 8.0  # Rank zero's prefix value.
                 return tensor * self.world_size
 
         group = FakeDcpGroup()
@@ -318,20 +325,20 @@ class TestGetDcpLens(CustomTestCase):
         q = torch.arange(4, dtype=torch.bfloat16).view(1, 4)
         k = torch.tensor([[[0.0, 1.0], [10.0, 11.0]]])
 
-        def forward():
+        def forward(prefix_lens):
             return backend._forward_extend_dcp(
                 q=q,
                 k=k,
                 v=k.clone(),
                 layer=layer,
-                forward_batch=SimpleNamespace(),
+                forward_batch=SimpleNamespace(extend_prefix_lens_cpu=prefix_lens),
                 causal=True,
                 logits_soft_cap=0.0,
                 sinks=None,
             )
 
         with rc.get_parallel().override(dcp_group=group):
-            out = forward()
+            out = forward([0])
 
         self.assertEqual(group.all_gather_calls, 0)
         self.assertEqual(kernel_q_shapes, [torch.Size([1, 2, 2])])
@@ -339,11 +346,29 @@ class TestGetDcpLens(CustomTestCase):
         self.assertTrue(torch.equal(kernel_k[0], k[:, 0:1]))
         self.assertTrue(torch.equal(out, q))
 
+        # Without host lengths, even an all-empty batch takes the merge.
+        # All prefix LSEs are -inf, so the current output must survive.
+        with rc.get_parallel().override(dcp_group=group):
+            out = forward(None)
+        self.assertEqual(group.all_gather_calls, 2)
+        torch.testing.assert_close(out, q)
+
+        # Rank 1 has no local prefix KV but must join both gathers and the
+        # reduction. Equal prefix and current logits give a simple mean.
+        group.remote_prefix = True
+        for lens in ([1], None):
+            group.all_gather_calls = 0
+            with rc.get_parallel().override(dcp_group=group):
+                out = forward(lens)
+            self.assertEqual(group.all_gather_calls, 2)
+            torch.testing.assert_close(out, (q + 8) / 2)
+
         # Prefix attention needs both KV heads for the gathered queries.
+        group.remote_prefix = False
         backend.forward_metadata.kv_indptr = torch.tensor([0, 1], dtype=torch.int32)
         backend.forward_metadata.kv_indices = torch.tensor([0], dtype=torch.int64)
         with rc.get_parallel().override(dcp_group=group):
-            forward()
+            forward([4])
         self.assertEqual(prefix, [((1, 8, 2), (0, 2, 2), (0, 2, 2))])
 
     def test_dense_q_indptr_matches_the_arange_it_replaces(self):
