@@ -383,7 +383,8 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
             and params.skip_softmax_params is None
             and ctx.target_dtype == torch.bfloat16
             and ctx.latents.device.type == "cuda"
-            and torch.cuda.get_device_capability(ctx.latents.device) == (10, 0)
+            and torch.cuda.get_device_capability(ctx.latents.device)
+            in ((10, 0), (10, 3))
         ):
             # The final scheduler sigma is the terminal value, without a DiT call.
             ctx.extra["attention_schedule"] = _attention_schedule(
