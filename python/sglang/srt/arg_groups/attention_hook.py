@@ -23,6 +23,7 @@ from sglang.srt.arg_groups.overrides import (
     _deterministic_aiter_prefill_page_size,
     _deterministic_allreduce_fusion_disable,
     _deterministic_attention_backend,
+    _deterministic_moe_runner_backend,
     _deterministic_rocm_rccl_check,
     _deterministic_sampling_backend,
     _fa4_page_constraint,
@@ -247,34 +248,6 @@ def handle_attention_backend_compatibility(server_args: Any):
     run_post_process_pass(server_args, _attention_backend_fa3_fp8_fallback)
 
     run_post_process_pass(server_args, _fa4_page_constraint)
-
-    # AMD platforms backends
-    if resolved_view(server_args).attention_backend == "aiter":
-        if model_config.context_len > 8192:
-            # Check whether the operator supplied a memory fraction using
-            # the raw input snapshot; resolution may have filled the value in.
-            explicit_mem_fraction = (
-                getattr(server_args, "_raw_input", None) or {}
-            ).get("mem_fraction_static") is not None
-            if (
-                explicit_mem_fraction
-                and envs.SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION.get()
-            ):
-                logger.warning(
-                    "attention_backend=aiter with context_len=%d (>8192) normally "
-                    "scales mem_fraction_static by 0.85 to reserve non-static "
-                    "workspace, but SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION is set, "
-                    "so mem_fraction_static=%.3f is used as-is. Ensure enough memory "
-                    "is left for attention workspace and CUDA graphs.",
-                    model_config.context_len,
-                    cfg.mem_fraction_static,
-                )
-            else:
-                declare_resolution(
-                    server_args,
-                    "_handle_attention_backend_compatibility",
-                    mem_fraction_static=cfg.mem_fraction_static * 0.85,
-                )
 
     # Other platforms backends
     run_post_process_pass(server_args, _attention_backend_platform_fallbacks)
@@ -514,6 +487,12 @@ def handle_linear_attn_backend(server_args: Any):
     # window (MambaPool checks it); KDA (kda_backend) keeps a window of the
     # same length and folds via its own fused verify ring-write +
     # commit_kda_replayssm_after_verify.
+    if cfg.enable_linear_replayssm_spec and verify == "aiter":
+        raise ValueError(
+            "--enable-linear-replayssm-spec verifies through its own "
+            "ReplaySSM kernels and cannot use "
+            "--linear-attn-verify-backend aiter."
+        )
     if cfg.enable_linear_replayssm_spec and _is_mamba2_ssd_model(server_args):
         _validate_mamba2_replayssm_spec(cfg, server_args)
     elif cfg.enable_linear_replayssm_spec:
@@ -524,12 +503,6 @@ def handle_linear_attn_backend(server_args: Any):
                 "kernel uses a strictly-lower causal mask and is invalid for "
                 "EAGLE tree verify. Got "
                 f"--speculative-eagle-topk={cfg.speculative_eagle_topk!r}."
-            )
-        if verify == "aiter":
-            raise ValueError(
-                "--enable-linear-replayssm-spec verifies through its own "
-                "ReplaySSM kernels and cannot use "
-                "--linear-attn-verify-backend aiter."
             )
         if decode not in ("triton", "flashinfer"):
             raise ValueError(
@@ -781,6 +754,7 @@ def handle_deterministic_inference(server_args: Any):
         # legacy slot.
 
         run_post_process_pass(server_args, _deterministic_allreduce_fusion_disable)
+        run_post_process_pass(server_args, _deterministic_moe_runner_backend)
 
         # The forced-pytorch sampling write and the attention backend
         # fill/validation moved to the resolution pipeline
@@ -797,6 +771,7 @@ def handle_deterministic_inference(server_args: Any):
                     "DeepseekV3ForCausalLM",
                     "DeepseekV32ForCausalLM",
                     "MistralLarge3ForCausalLM",
+                    "MistralLarge4ForCausalLM",
                     "PixtralForConditionalGeneration",
                     "GlmMoeDsaForCausalLM",
                     "Glm4MoeLiteForCausalLM",
@@ -809,8 +784,14 @@ def handle_deterministic_inference(server_args: Any):
         run_post_process_pass(server_args, _deterministic_attention_backend)
 
         attention_backend = resolved_view(server_args).attention_backend
+        radix_supported = (
+            attention_backend in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND
+        )
         if is_deepseek_model:
-            if attention_backend not in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND:
+            # dsa reaches this point only in the configuration the check above
+            # accepted; it runs without the radix cache (turned off below), because
+            # an extend from a cached prefix is not yet verified to match a cold one.
+            if not radix_supported and attention_backend != "dsa":
                 raise ValueError(
                     f"Currently only {RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND} attention backends are supported for deterministic inference with absorbed-MLA models. But you're using {attention_backend}."
                 )
@@ -822,7 +803,7 @@ def handle_deterministic_inference(server_args: Any):
                     "implements on those archs."
                 )
 
-        if attention_backend not in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND:
+        if not radix_supported:
             # Currently, only certain backends support radix cache. Support for other backends is in progress
             declare_resolution(
                 server_args,

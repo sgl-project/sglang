@@ -71,14 +71,18 @@ def _branched():
     return tree
 
 
+def _verify_read(seq_lens, window):
+    return window_read(
+        seq_lens=seq_lens, prefix_lens=seq_lens, window=window, prefix_only=False
+    )
+
+
 class TestWindowRead(CustomTestCase):
     def test_every_mode_reads_the_window_before_its_first_query(self):
         window = 8
         seq_lens = torch.tensor([3, 20, 40])
         # Target verify: the whole sequence is cached; the queries follow.
-        verify = window_read(
-            seq_lens=seq_lens, prefix_lens=seq_lens, window=window, prefix_only=False
-        )
+        verify = _verify_read(seq_lens, window)
         self.assertEqual(verify.lens.tolist(), [3, 8, 8])
         self.assertEqual(verify.start.tolist(), [0, 12, 32])
         self.assertEqual(verify.window_left, window)
@@ -113,12 +117,7 @@ class TestWindowRead(CustomTestCase):
             with self.subTest(tree=name):
                 seq_lens = torch.tensor([3, 20, 8, 40])
                 trees = [tree] * len(seq_lens)
-                read = window_read(
-                    seq_lens=seq_lens,
-                    prefix_lens=seq_lens,
-                    window=window,
-                    prefix_only=False,
-                )
+                read = _verify_read(seq_lens, window)
                 mask = read.tree_mask(
                     _full_mask(seq_lens.tolist(), trees),
                     width=tree.shape[0],
@@ -145,12 +144,7 @@ class TestWindowRead(CustomTestCase):
             for window in (2, 8):
                 with self.subTest(tree=name, window=window):
                     seq_lens = torch.tensor([0, 3, 20])
-                    read = window_read(
-                        seq_lens=seq_lens,
-                        prefix_lens=seq_lens,
-                        window=window,
-                        prefix_only=False,
-                    )
+                    read = _verify_read(seq_lens, window)
                     mask = read.tree_mask(
                         _full_mask(seq_lens.tolist(), [tree] * len(seq_lens)),
                         width=width,
@@ -181,9 +175,7 @@ class TestWindowRead(CustomTestCase):
         window, tree = 8, _branched()
         live = [20, 40]
         seq_lens = torch.tensor(live + [1, 1])
-        read = window_read(
-            seq_lens=seq_lens, prefix_lens=seq_lens, window=window, prefix_only=False
-        )
+        read = _verify_read(seq_lens, window)
         mask = read.tree_mask(
             _full_mask(live, [tree] * 2),
             width=4,
