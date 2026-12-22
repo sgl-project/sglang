@@ -2315,6 +2315,7 @@ class TestPdDecodePreallocBudget(CustomTestCase):
             ("decode", "early", 0.5, 42),
             ("prefill", "early", 0.5, 0),
             ("decode", "prefill_complete", 1.0, 42),
+            ("decode", "prefill_start", 0.5, 0),
         ):
             with self.subTest(mode=mode, policy=policy, ratio=ratio, tokens=tokens):
                 args = ServerArgs(
@@ -2788,6 +2789,16 @@ class TestContextParallelServerArgs(CustomTestCase):
         defaults.update(overrides)
         return ServerArgs(**defaults)
 
+    def test_cp_decode_attn_mode(self):
+        base = ["--model-path", "dummy", "--enable-prefill-cp"]
+        self.assertIsNone(self.parser.parse_args(base).cp_decode_attn_mode)
+        for mode in ("tp", "dp"):
+            with self.subTest(mode=mode):
+                args = self.parser.parse_args([*base, "--cp-decode-attn-mode", mode])
+                self.assertEqual(args.cp_decode_attn_mode, mode)
+        with self.assertRaises(SystemExit):
+            self.parser.parse_args([*base, "--cp-decode-attn-mode", "invalid"])
+
     def test_canonical_prefill_cp_requires_strategy(self):
         args = self.parser.parse_args(["--model", "dummy", "--enable-prefill-cp"])
 
@@ -2836,6 +2847,7 @@ class TestContextParallelServerArgs(CustomTestCase):
 
     def test_generic_v1_cp_options_are_not_public_cli(self):
         removed_options = (
+            ("--enable-cp-decode-attn-tp", []),
             ("--enable-prefill-context-parallel", []),
             ("--enable-nsa-prefill-context-parallel", []),
             ("--nsa-prefill-cp-mode", ["round-robin-split"]),
@@ -6564,7 +6576,7 @@ class TestDcpCommBackendDefault(CustomTestCase):
         with patch(
             "sglang.srt.arg_groups.overrides.is_fi_a2a_supported", return_value=False
         ):
-            self.assertEqual(self._resolved(dcp_size=2), "ag_rs")
+            self.assertEqual(self._resolved(dcp_size=2), "a2a")
 
     @override_platform(is_cuda=True, is_hip=False)
     def test_fi_a2a_where_supported(self):
@@ -6580,7 +6592,7 @@ class TestDcpCommBackendDefault(CustomTestCase):
         ):
             self.assertEqual(self._resolved(dcp_size=4), "a2a")
 
-    @override_platform(is_cuda=False, is_hip=False, is_xpu=False)
+    @override_platform(is_cuda=False, is_hip=False, is_xpu=False, is_npu=False)
     def test_ag_rs_off_cuda(self):
         with patch(
             "sglang.srt.arg_groups.overrides.is_fi_a2a_supported", return_value=False
@@ -6703,6 +6715,7 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         "checkpoint_prepare_on_startup": ["--checkpoint-prepare-on-startup"],
         "return_input_ids": ["--return-input-ids"],
         "return_output_ids": ["--return-output-ids"],
+        "speculative_token_map_record": ["--speculative-token-map-record"],
     }
 
     @staticmethod

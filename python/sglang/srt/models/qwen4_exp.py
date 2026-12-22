@@ -136,6 +136,9 @@ _is_npu = is_npu()
 _use_aiter = use_aiter()
 
 if _is_npu:
+    from sgl_kernel_npu.operators.activation import (
+        fused_sigmoid_mul as npu_fused_sigmoid_mul,
+    )
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
 
 # Decode/verify-sized batches only: at prefill sizes both chains are compute
@@ -172,6 +175,12 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
     allocates a new bridge when ``output`` is None."""
     # Read the live batch on every replay of this eager break.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
+    if forward_batch.global_num_token_non_padded_cpu == 0:
+        # Idle DP ranks replay a dummy EXTEND graph for collective participation.
+        # Their skipped metadata init can leave the preceding request mapping.
+        assert output is not None, "qsa top-k bridge not allocated before replay"
+        output.zero_()
+        return
     topk = layer._compute_qsa_topk_indices_eager(
         hidden_states=hidden_states,
         positions=positions,
@@ -664,6 +673,14 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if _is_npu:
+            from sgl_kernel_npu.operators.norm import (
+                can_use_grouped_gemma_rmsnorm,
+                grouped_gemma_rmsnorm,
+            )
+
+            if can_use_grouped_gemma_rmsnorm(x, self.weight, self.group_size):
+                return grouped_gemma_rmsnorm(x, self.weight, self.group_size, self.eps)
         if (
             not _is_npu
             and x.is_cuda
@@ -2282,8 +2299,10 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        idle_qsa = self.is_qsa and _get_ple_forward_mode(forward_batch).is_idle()
         overlap_indexer = (
             self.is_qsa
+            and not idle_qsa
             and self.alt_stream is not None
             and get_is_capture_mode()
             # Graph breaks must stay off the decode overlap stream.
@@ -2302,6 +2321,11 @@ class Qwen4ExpAttentionDecoderLayer(
             hidden_states=hidden_states,
             forward_batch=forward_batch,
         )
+        if idle_qsa:
+            # Padded draft ranks still participate in the projections, but have
+            # no live sparse indices or output gate to apply.
+            output, _ = self.o_proj(q.new_zeros(q.shape[0], self.q_size))
+            return output
         if self.kv_fp4_quant:
             k = _kv_fp4_round_trip(k, self.head_dim)
             v = _kv_fp4_round_trip(v, self.head_dim)
@@ -2332,7 +2356,12 @@ class Qwen4ExpAttentionDecoderLayer(
             gate = None
         attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
         if gate is not None:
-            if attn_output.is_cuda:
+            # The NPU compatibility layer can also report is_cuda.
+            if _is_npu:
+                attn_output = npu_fused_sigmoid_mul(
+                    attn_output, gate.reshape_as(attn_output)
+                )
+            elif attn_output.is_cuda:
                 # The strided 3D gate view feeds the kernel directly, so the
                 # gate reshape copy disappears along with the sigmoid + mul.
                 attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
@@ -2974,7 +3003,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         for name, loaded_weight in weights:
             if self.is_unused_checkpoint_weight(name):
                 continue
-            if "visual" in name and self.language_model_only:
+            if "visual" in name and self.visual is None:
                 skipped_visual_count += 1
                 continue
             if "language_model" in name:
@@ -3143,8 +3172,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
         if skipped_visual_count > 0:
             logger.info(
-                f"[language_model_only] Qwen4 load_weights: skipped "
-                f"{skipped_visual_count} visual weights"
+                f"Qwen4 load_weights: skipped {skipped_visual_count} visual weights"
             )
 
         for module in self.modules():
