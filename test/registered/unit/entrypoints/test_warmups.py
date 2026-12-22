@@ -200,19 +200,115 @@ def test_pd_warmups_respect_queue_limits(name, mode, reserve, largest_probe):
     from sglang.srt.managers.scheduler import Scheduler
 
     tm = _FakeTokenizerManager(context_len=16390)
-    scheduler = Scheduler.__new__(Scheduler)
-    if mode == "prefill":
-        scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(max_input_len=16256)
-    else:
-        scheduler.disagg_prefill_bootstrap_queue = None
-        scheduler.disagg_decode_prealloc_queue = SimpleNamespace(
-            max_total_num_tokens=16640,
-            num_reserved_decode_tokens=reserve,
-            token_to_kv_pool_allocator=SimpleNamespace(page_size=128),
-        )
-    tm.pd_warmup_input_limit = scheduler.pd_warmup_input_limit
+    scheduler = SimpleNamespace(
+        disagg_prefill_bootstrap_queue=(
+            SimpleNamespace(max_input_len=16256) if mode == "prefill" else None
+        ),
+        disagg_decode_prealloc_queue=(
+            None
+            if mode == "prefill"
+            else SimpleNamespace(
+                max_total_num_tokens=16640,
+                num_reserved_decode_tokens=reserve,
+                token_to_kv_pool_allocator=SimpleNamespace(page_size=128),
+            )
+        ),
+    )
+    tm.pd_warmup_input_limit = Scheduler.pd_warmup_input_limit.fget(scheduler)
     asyncio.run(warmup_mod.execute_warmups(mode, [name], tm))
     assert max((len(r.input_ids) for r in tm.requests), default=0) == largest_probe
+
+
+@pytest.mark.parametrize("name", ["all", "prefill_shapes"])
+@pytest.mark.parametrize(
+    ("swa_capacity", "window", "enable_radix_cache", "expected_limit", "largest_probe"),
+    [
+        # SWA capacity 576 with reserve 512 leaves 1 page (64): 80/128 are skipped.
+        (576, 512, True, 64, 64),
+        # SWA capacity 640 leaves 2 pages (128): 80/128 fit, 192+ are skipped.
+        (640, 512, True, 128, 128),
+        # SWA capacity 640 fits a full 64-token window tail (128): keep long probes.
+        (640, 64, True, 16128, 12288),
+        # SWA capacity 1088 fits a full 512-token window tail (576): keep long probes.
+        (1088, 512, True, 16128, 12288),
+        # Decode radix cache disabled skips the SWA decode reserve (0): 576 fits a
+        # 512-token window tail, keeping long probes.
+        (576, 512, False, 16128, 12288),
+        # Less than one SWA page left after reserve -> skip all probes.
+        (575, 512, True, 0, 0),
+    ],
+)
+def test_pd_decode_warmups_respect_swa_pool_capacity(
+    name, swa_capacity, window, enable_radix_cache, expected_limit, largest_probe
+):
+    """SWA tail preallocation checks the SWA pool independently of the full pool."""
+    from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+    from sglang.srt.runtime_context import get_context, get_disagg, get_memory
+    from sglang.srt.utils.common import ceil_align
+
+    class _SwaAllocator:
+        page_size = 64
+        pools_share_memory = False
+        storage = None
+
+        def __init__(self, size_swa, kvcache):
+            self.size_swa = size_swa
+            self._kvcache = kvcache
+
+        def get_kvcache(self):
+            return self._kvcache
+
+        def window_pool_names(self):
+            return ("swa",)
+
+    kvcache = SimpleNamespace()
+    allocator = _SwaAllocator(swa_capacity, kvcache)
+    req_to_token_pool = SimpleNamespace(holds_state_slots=False)
+    storage = kv_storage_of(req_to_token_pool, allocator)
+    storage.bind_window_retention(window, None)
+
+    queue = SimpleNamespace(
+        max_total_num_tokens=16640,
+        num_reserved_decode_tokens=512,
+        token_to_kv_pool_allocator=allocator,
+        _uses_swa_tail_prealloc=lambda: True,
+        _storage=lambda: storage,
+        _keep_insert_boundary=lambda: (
+            get_disagg().disaggregation_decode_enable_radix_cache
+        ),
+    )
+    scheduler = SimpleNamespace(
+        disagg_prefill_bootstrap_queue=None,
+        disagg_decode_prealloc_queue=queue,
+    )
+
+    def _swa_required(length: int) -> int:
+        tail = storage.window_tails(
+            length, keep_insert_boundary=queue._keep_insert_boundary()
+        )["swa"]
+        reserve = (
+            0 if get_memory().disable_radix_cache else queue.num_reserved_decode_tokens
+        )
+        return ceil_align(tail, allocator.page_size) + reserve
+
+    tm = _FakeTokenizerManager(context_len=16390)
+    with get_context().override_server_args(
+        disaggregation_mode="decode",
+        disaggregation_decode_enable_radix_cache=enable_radix_cache,
+        disable_radix_cache=not enable_radix_cache,
+    ):
+        limit = Scheduler.pd_warmup_input_limit.fget(scheduler)
+        assert limit == expected_limit
+        if swa_capacity == 576 and window == 512 and enable_radix_cache:
+            assert _swa_required(64) == 576
+            assert _swa_required(80) == 640
+            assert _swa_required(128) == 640
+        tm.pd_warmup_input_limit = limit
+        asyncio.run(warmup_mod.execute_warmups("decode", [name], tm))
+        assert max((len(r.input_ids) for r in tm.requests), default=0) == largest_probe
+        for r in tm.requests:
+            assert _swa_required(len(r.input_ids)) <= swa_capacity
 
 
 def test_warmup_all_keeps_short_probes_with_a_short_context():
