@@ -275,6 +275,7 @@ def _preload_tensor_ndims(files: list[str], use_safetensors: bool) -> dict[str, 
 
 def _preload_may_have_routed_weights(path: str, cfg: Any) -> bool:
     from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+    from sglang.srt.layers.utils import get_layer_id
     from sglang.srt.model_loader.loader import DefaultModelLoader
 
     # Use the loader's shard selection. An adapter index can omit routed weights.
@@ -300,8 +301,10 @@ def _preload_may_have_routed_weights(path: str, cfg: Any) -> bool:
 
     try:
         ndims = _preload_tensor_ndims(files, use_safetensors=use_safetensors)
+        # LoRAAdapter._process_weight never loads routed factors without a layer ID.
         return not ndims or any(
-            is_routed_moe_lora_factor(key, ndim) for key, ndim in ndims.items()
+            get_layer_id(key) is not None and is_routed_moe_lora_factor(key, ndim)
+            for key, ndim in ndims.items()
         )
     except Exception:
         logger.debug("Unable to inspect LoRA tensor names for %s", path, exc_info=True)

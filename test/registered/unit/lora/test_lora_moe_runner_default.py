@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
+from safetensors.torch import save_file
 from transformers import PretrainedConfig
 
 from sglang.srt.arg_groups.lora_hook import (
@@ -15,6 +17,7 @@ from sglang.srt.arg_groups.lora_hook import (
 )
 from sglang.srt.arg_groups.model_override_base import ResolvedView
 from sglang.srt.configs.nemotron_h import NemotronHConfig
+from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.moe.families import family_of_config
 from sglang.srt.server_args import ServerArgs
@@ -162,8 +165,6 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
         """A shared-only wildcard also matches the synthetic packed down projection.
         Selecting a routed runner for that adapter would reject DeepEP at startup.
         """
-        import torch
-        from safetensors.torch import save_file
 
         config = PretrainedConfig(
             num_hidden_layers=2, n_routed_experts=8, n_shared_experts=1
@@ -193,8 +194,6 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
 
     def test_dense_gate_completes_packed_expert_pair(self):
         """Dropping the dense projection leaves triton_v2 on an incompatible runner."""
-        import torch
-        from safetensors.torch import save_file
 
         config = PretrainedConfig(
             num_hidden_layers=2,
@@ -256,7 +255,6 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
 
     def test_cached_binary_shared_adapter_keeps_native_runner_offline(self):
         """A missing Hub connection must not force shared-only FP8 adapters onto Marlin."""
-        import torch
 
         adapter = Path(self.moe_adapter)
         name = "model.layers.0.mlp.shared_experts.down_proj.lora_A.weight"
@@ -276,12 +274,10 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
 
     def test_adapter_index_does_not_hide_routed_shard(self):
         """Only the model index can exclude a separate routed shard at load time."""
-        import torch
-        from safetensors.torch import save_file
 
         adapter = Path(self.moe_adapter)
-        shared = "mlp.shared_experts.gate_proj.lora_A.weight"
-        routed = "mlp.experts.down_proj.lora_A.weight"
+        shared = "model.layers.0.mlp.shared_experts.gate_proj.lora_A.weight"
+        routed = "model.layers.0.mlp.experts.down_proj.lora_A.weight"
         save_file({shared: torch.ones(2, 4)}, adapter / "adapter_model.safetensors")
         save_file({routed: torch.ones(8, 2, 4)}, adapter / "experts.safetensors")
         index = adapter / "adapter_model.safetensors.index.json"
@@ -296,24 +292,32 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
 
     def test_packed_3d_routed_factors_select_lora_runner(self):
         """Packed 3D routed factors count as routed even without an `experts.` key."""
-        import torch
-        from safetensors.torch import save_file
 
         adapter = Path(self.moe_adapter)
-        routed = "mlp.routed_experts.gate_up_proj.lora_A.weight"
+        routed = "model.layers.0.mlp.routed_experts.gate_up_proj.lora_A.weight"
         save_file({routed: torch.ones(8, 2, 4)}, adapter / "adapter_model.safetensors")
         self.assert_runner(
             "lora_marlin", quantization="fp8", lora_paths=[self.moe_adapter]
         )
 
-    def test_pt_preload_ignores_shared_safetensors(self):
-        """A shared safetensors file must not hide routed weights selected by --load-format pt."""
-        import torch
-        from safetensors.torch import save_file
+    def test_3d_weight_outside_layers_keeps_native_runner(self):
+        """Kimi-VL's 3D position embedding must not make a shared-only adapter routed."""
 
         adapter = Path(self.moe_adapter)
-        shared = "mlp.shared_experts.gate_proj.lora_A.weight"
-        routed = "mlp.experts.down_proj.lora_A.weight"
+        shared = "model.layers.0.mlp.shared_experts.gate_proj.lora_A.weight"
+        pos_emb = "vision_tower.patch_embed.pos_emb.weight"
+        save_file(
+            {shared: torch.ones(2, 4), pos_emb: torch.ones(4, 4, 8)},
+            adapter / "adapter_model.safetensors",
+        )
+        self.assert_runner(None, quantization="fp8", lora_paths=[self.moe_adapter])
+
+    def test_pt_preload_ignores_shared_safetensors(self):
+        """A shared safetensors file must not hide routed weights selected by --load-format pt."""
+
+        adapter = Path(self.moe_adapter)
+        shared = "model.layers.0.mlp.shared_experts.gate_proj.lora_A.weight"
+        routed = "model.layers.0.mlp.experts.down_proj.lora_A.weight"
         save_file({shared: torch.ones(2, 4)}, adapter / "adapter_model.safetensors")
         torch.save({routed: torch.ones(8, 2, 4)}, adapter / "experts.pt")
         self.assert_runner(
@@ -325,11 +329,9 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
 
     def test_presharded_and_mistral_preload_read_adapter_files_as_auto(self):
         """Presharded and Mistral load formats (any case) must probe PEFT adapter files."""
-        import torch
-        from safetensors.torch import save_file
 
         adapter = Path(self.moe_adapter)
-        shared = "mlp.shared_experts.gate_proj.lora_A.weight"
+        shared = "model.layers.0.mlp.shared_experts.gate_proj.lora_A.weight"
         save_file({shared: torch.ones(2, 4)}, adapter / "adapter_model.safetensors")
         for load_format in ("presharded", "MISTRAL"):
             with self.subTest(load_format=load_format):
@@ -342,13 +344,9 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
 
     def test_staggered_weight_file_order_does_not_need_parallel_config(self):
         """SGLANG_SORT_WEIGHT_FILES > 0 must not make the runner probe read the TP rank."""
-        import torch
-        from safetensors.torch import save_file
-
-        from sglang.srt.environ import envs
 
         adapter = Path(self.moe_adapter)
-        shared = "mlp.shared_experts.gate_proj.lora_A.weight"
+        shared = "model.layers.0.mlp.shared_experts.gate_proj.lora_A.weight"
         save_file({shared: torch.ones(2, 4)}, adapter / "adapter_model.safetensors")
         with envs.SGLANG_SORT_WEIGHT_FILES.override(2):
             self.assert_runner(None, quantization="fp8", lora_paths=[self.moe_adapter])
@@ -356,12 +354,16 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
 
     def test_hub_adapter_includes_separate_routed_weights(self):
         """Probing a single Hub file can leave the loader with a partial snapshot."""
-        import torch
-        from safetensors.torch import save_file
 
         adapter = Path(self.moe_adapter)
-        shared = {"mlp.shared_experts.gate_proj.lora_A.weight": torch.ones(2, 4)}
-        routed = {"mlp.experts.down_proj.lora_A.weight": torch.ones(8, 2, 4)}
+        shared = {
+            "model.layers.0.mlp.shared_experts.gate_proj.lora_A.weight": torch.ones(
+                2, 4
+            )
+        }
+        routed = {
+            "model.layers.0.mlp.experts.down_proj.lora_A.weight": torch.ones(8, 2, 4)
+        }
         with (
             patch(
                 "sglang.srt.lora.lora_config.snapshot_download", return_value=adapter
@@ -388,7 +390,6 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
 
     def test_modelscope_shared_adapter_skips_hub_weight_download(self):
         """A Hub weight timeout must not block a ModelScope adapter preload."""
-        import torch
 
         adapter = Path(self.moe_adapter)
         name = "model.layers.0.mlp.shared_experts.down_proj.lora_A.weight"
