@@ -6,8 +6,6 @@ import xgrammar as xgr
 from xgrammar.testing import _is_grammar_accept_string
 
 from sglang.srt.entrypoints.openai.protocol import (
-    Function,
-    Tool,
     ToolChoice,
     ToolChoiceFuncName,
 )
@@ -18,15 +16,19 @@ from sglang.srt.function_call.kimik3_format import (
     ARGUMENT_CLOSE,
     CALL_CLOSE,
     MESSAGE_CLOSE,
+    RESPONSE_CLOSE,
+    RESPONSE_OPEN,
     THINK_CLOSE,
     TOOLS_CLOSE,
     TOOLS_OPEN,
 )
 from sglang.srt.function_call.kimik3_structural_tag import (
+    get_kimik3_answer_structural_tag,
     get_kimik3_auto_tool_call_structural_tag,
     get_kimik3_structural_tag,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.function_call_fixtures import function_tool
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -39,42 +41,39 @@ _TOKEN_COMPILER = xgr.GrammarCompiler(_TOKENIZER_INFO, cache_enabled=True)
 
 
 def _tool(name="weather", strict=True):
-    return Tool(
-        type="function",
-        function=Function(
-            name=name,
-            strict=strict,
-            parameters={
-                "type": "object",
-                "properties": {
-                    "city": {
-                        "type": "string",
-                        "pattern": "[A-Z][A-Za-z ]+",
-                    },
-                    "days": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 10,
-                    },
-                    "unit": {
-                        "type": ["string", "null"],
-                        "enum": ["celsius", "fahrenheit", None],
-                    },
-                    "metadata": {
-                        "type": "object",
-                        "properties": {"source": {"type": "string"}},
-                        "required": ["source"],
-                        "additionalProperties": False,
-                    },
-                    "tags": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                    },
+    return function_tool(
+        name=name,
+        strict=strict,
+        parameters={
+            "type": "object",
+            "properties": {
+                "city": {
+                    "type": "string",
+                    "pattern": "[A-Z][A-Za-z ]+",
                 },
-                "required": ["city", "days"],
-                "additionalProperties": False,
+                "days": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10,
+                },
+                "unit": {
+                    "type": ["string", "null"],
+                    "enum": ["celsius", "fahrenheit", None],
+                },
+                "metadata": {
+                    "type": "object",
+                    "properties": {"source": {"type": "string"}},
+                    "required": ["source"],
+                    "additionalProperties": False,
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
             },
-        ),
+            "required": ["city", "days"],
+            "additionalProperties": False,
+        },
     )
 
 
@@ -281,6 +280,77 @@ def test_named_tool_choice_forces_only_the_selected_tool():
     assert not _accepts(grammar, _tools_section(_valid_weather_call()))
 
 
+@pytest.mark.parametrize("strict", [True, False])
+def test_named_tool_choice_respects_parallel_tool_calls(strict):
+    tools = [_tool(strict=strict), _tool("forecast", strict=strict)]
+    choice = ToolChoice(function=ToolChoiceFuncName(name="forecast"))
+    first = _call(
+        "forecast",
+        1,
+        _argument("city", "string", "London"),
+        _argument("days", "number", "2"),
+    )
+    second = _call(
+        "forecast",
+        2,
+        _argument("city", "string", "Paris"),
+        _argument("days", "number", "3"),
+    )
+
+    parallel = _grammar(tools, tool_choice=choice, parallel_tool_calls=True)
+    assert _accepts(parallel, _tools_section(first))
+    assert _accepts(parallel, _tools_section(first, second))
+    assert not _accepts(parallel, _tools_section(first, _valid_weather_call(index=2)))
+    assert not _accepts(parallel, _tools_section(first) + _tools_section(second))
+
+    single = _grammar(tools, tool_choice=choice, parallel_tool_calls=False)
+    assert _accepts(single, _tools_section(first))
+    assert not _accepts(single, _tools_section(first, second))
+
+
+def test_named_tool_choice_rejects_response_prose_but_allows_empty_close():
+    tools = [_tool(), _tool("forecast")]
+    choice = ToolChoice(function=ToolChoiceFuncName(name="forecast"))
+    call = _tools_section(
+        _call(
+            "forecast",
+            1,
+            _argument("city", "string", "London"),
+            _argument("days", "number", "2"),
+        )
+    )
+
+    grammar = _grammar(tools, tool_choice=choice, thinking_mode=False)
+    assert _accepts(grammar, call + MESSAGE_CLOSE)
+    assert _accepts(grammar, RESPONSE_CLOSE + call + MESSAGE_CLOSE)
+    for bad in (
+        RESPONSE_CLOSE + MESSAGE_CLOSE,
+        " " + RESPONSE_CLOSE + call,
+        "Checking." + RESPONSE_CLOSE + call,
+        f"{RESPONSE_OPEN}Checking.{RESPONSE_CLOSE}{call}",
+    ):
+        assert not _accepts(grammar, bad)
+
+    thinking = _grammar(tools, tool_choice=choice, thinking_mode=True)
+    assert _accepts(thinking, "plan" + THINK_CLOSE + call + MESSAGE_CLOSE)
+    assert not _accepts(
+        thinking, f"plan{THINK_CLOSE}{RESPONSE_OPEN}Hi{RESPONSE_CLOSE}{call}"
+    )
+
+
+def test_call_index_regex_is_bounded():
+    tools = [_tool()]
+    choices = ["required", ToolChoice(function=ToolChoiceFuncName(name="weather"))]
+    for choice in choices:
+        grammar = _grammar(tools, tool_choice=choice)
+        for valid in (1, 9999):
+            assert _accepts(grammar, _tools_section(_valid_weather_call(index=valid)))
+        for invalid in ("0", "01", "10000", "1111111111"):
+            assert not _accepts(
+                grammar, _tools_section(_valid_weather_call(index=invalid))
+            )
+
+
 def test_non_strict_tool_keeps_xtml_structure_and_loose_parameters():
     grammar = _grammar([_tool(strict=False)], tool_choice="required")
     call = _call(
@@ -295,36 +365,33 @@ def test_non_strict_tool_keeps_xtml_structure_and_loose_parameters():
 
 
 def test_strict_schema_supports_refs_and_mixed_unions():
-    tool = Tool(
-        type="function",
-        function=Function(
-            name="convert",
-            strict=True,
-            parameters={
-                "type": "object",
-                "$defs": {
-                    "mode": {
-                        "type": "string",
-                        "enum": ["fast", "safe"],
-                    }
-                },
-                "properties": {
-                    "mode": {"$ref": "#/$defs/mode"},
-                    "value": {
-                        "anyOf": [
-                            {"type": "string", "enum": ["auto"]},
-                            {
-                                "type": "integer",
-                                "minimum": 2,
-                                "maximum": 3,
-                            },
-                        ]
-                    },
-                },
-                "required": ["mode", "value"],
-                "additionalProperties": False,
+    tool = function_tool(
+        name="convert",
+        strict=True,
+        parameters={
+            "type": "object",
+            "$defs": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["fast", "safe"],
+                }
             },
-        ),
+            "properties": {
+                "mode": {"$ref": "#/$defs/mode"},
+                "value": {
+                    "anyOf": [
+                        {"type": "string", "enum": ["auto"]},
+                        {
+                            "type": "integer",
+                            "minimum": 2,
+                            "maximum": 3,
+                        },
+                    ]
+                },
+            },
+            "required": ["mode", "value"],
+            "additionalProperties": False,
+        },
     )
     grammar = _grammar([tool], tool_choice="required")
 
@@ -353,19 +420,16 @@ def test_strict_schema_supports_refs_and_mixed_unions():
 
 
 def _value_tool(value_schema, **extra):
-    return Tool(
-        type="function",
-        function=Function(
-            name="emit",
-            strict=True,
-            parameters={
-                "type": "object",
-                "required": ["value"],
-                "additionalProperties": False,
-                "properties": {"value": value_schema},
-                **extra,
-            },
-        ),
+    return function_tool(
+        name="emit",
+        strict=True,
+        parameters={
+            "type": "object",
+            "required": ["value"],
+            "additionalProperties": False,
+            "properties": {"value": value_schema},
+            **extra,
+        },
     )
 
 
@@ -448,29 +512,26 @@ def test_strict_schema_resolves_recursive_root_structure_refs():
 
 
 def test_strict_schema_handles_number_enums_and_all_of_integer_constraints():
-    tool = Tool(
-        type="function",
-        function=Function(
-            name="score",
-            strict=True,
-            parameters={
-                "type": "object",
-                "properties": {
-                    "value": {
-                        "type": "number",
-                        "enum": [1, 1.5],
-                    },
-                    "count": {
-                        "allOf": [
-                            {"type": "number"},
-                            {"type": "integer", "minimum": 1},
-                        ]
-                    },
+    tool = function_tool(
+        name="score",
+        strict=True,
+        parameters={
+            "type": "object",
+            "properties": {
+                "value": {
+                    "type": "number",
+                    "enum": [1, 1.5],
                 },
-                "required": ["value", "count"],
-                "additionalProperties": False,
+                "count": {
+                    "allOf": [
+                        {"type": "number"},
+                        {"type": "integer", "minimum": 1},
+                    ]
+                },
             },
-        ),
+            "required": ["value", "count"],
+            "additionalProperties": False,
+        },
     )
     grammar = _grammar([tool], tool_choice="required")
 
@@ -499,23 +560,20 @@ def test_strict_schema_handles_number_enums_and_all_of_integer_constraints():
 
 
 def test_strict_schema_handles_one_sided_negative_integer_minimum():
-    tool = Tool(
-        type="function",
-        function=Function(
-            name="submit",
-            strict=True,
-            parameters={
-                "type": "object",
-                "properties": {
-                    "value": {
-                        "type": "integer",
-                        "minimum": -1000000,
-                    }
-                },
-                "required": ["value"],
-                "additionalProperties": False,
+    tool = function_tool(
+        name="submit",
+        strict=True,
+        parameters={
+            "type": "object",
+            "properties": {
+                "value": {
+                    "type": "integer",
+                    "minimum": -1000000,
+                }
             },
-        ),
+            "required": ["value"],
+            "additionalProperties": False,
+        },
     )
     grammar = _grammar([tool], tool_choice="required")
 
@@ -730,7 +788,7 @@ def test_parameter_level_constrains_every_parallel_call():
 def test_strict_tool_without_parameters_compiles_to_empty_arguments():
     """SGLANG_TOOL_STRICT_LEVEL=2 marks every tool strict, including tools
     that declare no parameters; the grammar build must not fail for them."""
-    tool = Tool(type="function", function=Function(name="ping", strict=True))
+    tool = function_tool(name="ping", strict=True)
     grammar = _grammar([tool], tool_choice="required")
 
     assert _accepts(grammar, _tools_section(_call("ping", 1)))
@@ -746,7 +804,7 @@ def test_parameter_level_keeps_constraint_with_no_parameter_tool():
     the K3 parser cannot read."""
     tools = [
         _tool(strict=False),
-        Tool(type="function", function=Function(name="ping")),
+        function_tool(name="ping"),
     ]
     with envs.SGLANG_TOOL_STRICT_LEVEL.override(ToolStrictLevel.PARAMETER.value):
         constraint = FunctionCallParser(tools, "kimi_k3").get_structure_constraint(
@@ -760,20 +818,17 @@ def test_parameter_level_keeps_constraint_with_no_parameter_tool():
 def test_all_of_number_branches_do_not_narrow_to_integer():
     """allOf with only number branches was intersected down to integer,
     silently dropping non-integer enum values."""
-    tool = Tool(
-        type="function",
-        function=Function(
-            name="scale",
-            strict=True,
-            parameters={
-                "type": "object",
-                "properties": {
-                    "factor": {"allOf": [{"type": "number"}], "enum": [1.5, 2]},
-                },
-                "required": ["factor"],
-                "additionalProperties": False,
+    tool = function_tool(
+        name="scale",
+        strict=True,
+        parameters={
+            "type": "object",
+            "properties": {
+                "factor": {"allOf": [{"type": "number"}], "enum": [1.5, 2]},
             },
-        ),
+            "required": ["factor"],
+            "additionalProperties": False,
+        },
     )
     grammar = _grammar([tool], tool_choice="required")
 
@@ -788,18 +843,15 @@ def test_all_of_number_branches_do_not_narrow_to_integer():
 
 
 def test_auto_hook_forces_one_typed_property_when_none_are_required():
-    tool = Tool(
-        type="function",
-        function=Function(
-            name="search",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string"},
-                    "limit": {"type": "integer"},
-                },
+    tool = function_tool(
+        name="search",
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer"},
             },
-        ),
+        },
     )
     structural_tag = get_kimik3_auto_tool_call_structural_tag([tool])
     assert structural_tag is not None
@@ -812,18 +864,15 @@ def test_auto_hook_forces_one_typed_property_when_none_are_required():
 
 
 def test_auto_hook_keeps_structure_for_ambiguous_required_argument_type():
-    tool = Tool(
-        type="function",
-        function=Function(
-            name="lookup",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "key": {"type": ["string", "integer"]},
-                },
-                "required": ["key"],
+    tool = function_tool(
+        name="lookup",
+        parameters={
+            "type": "object",
+            "properties": {
+                "key": {"type": ["string", "integer"]},
             },
-        ),
+            "required": ["key"],
+        },
     )
 
     structural_tag = get_kimik3_auto_tool_call_structural_tag([tool])
@@ -867,6 +916,50 @@ def test_output_may_start_inside_the_prefilled_response():
     assert _accepts(none, "Sunny.<|close|>response<|sep|>" + MESSAGE_CLOSE)
     assert not _accepts(none, "<|close|>response<|sep|>" + MESSAGE_CLOSE)
     assert not _accepts(none, "Sunny.<|close|>response<|sep|>" + call)
+
+
+def test_answer_structural_tag_admits_json_or_tool_calls():
+    schema = {
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"],
+        "additionalProperties": False,
+    }
+    answer_fmt = xgr.structural_tag.JSONSchemaFormat(json_schema=schema, style="json")
+    tag = get_kimik3_answer_structural_tag([_tool()], answer_fmt, strict_arguments=True)
+    grammar = xgr.Grammar.from_structural_tag(tag)
+
+    assert _accepts(
+        grammar,
+        '<|open|>response<|sep|>{"answer": "ok"}<|close|>response<|sep|>'
+        + MESSAGE_CLOSE,
+    )
+    assert _accepts(
+        grammar,
+        '<|open|>response<|sep|>\n{"answer": "ok"}<|close|>response<|sep|>'
+        + MESSAGE_CLOSE,
+    )
+    assert _accepts(grammar, _tools_section(_valid_weather_call()) + MESSAGE_CLOSE)
+    assert _accepts(
+        grammar,
+        "<|open|>response<|sep|>\n<|close|>response<|sep|>"
+        + _tools_section(_valid_weather_call())
+        + MESSAGE_CLOSE,
+    )
+    assert not _accepts(
+        grammar, "<|open|>response<|sep|>plain prose<|close|>response<|sep|>"
+    )
+
+    none_tag = get_kimik3_answer_structural_tag([], answer_fmt)
+    none_grammar = xgr.Grammar.from_structural_tag(none_tag)
+    assert _accepts(
+        none_grammar,
+        '<|open|>response<|sep|>{"answer": "ok"}<|close|>response<|sep|>'
+        + MESSAGE_CLOSE,
+    )
+    assert not _accepts(
+        none_grammar, _tools_section(_valid_weather_call()) + MESSAGE_CLOSE
+    )
 
 
 if __name__ == "__main__":
