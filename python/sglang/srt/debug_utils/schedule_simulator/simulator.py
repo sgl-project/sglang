@@ -110,7 +110,31 @@ class Simulator:
             recorder.on_step_end(self.step, self.gpu_states)
 
     def _get_summary(self) -> Dict[str, Any]:
-        return {k: v for r in self.recorders for k, v in r.get_summary().items()}
+        summary = {k: v for r in self.recorders for k, v in r.get_summary().items()}
+        aborts = [
+            {
+                "request_id": req.request_id,
+                "gpu_id": gpu.gpu_id,
+                "required_tokens": req.seq_len(),
+                "max_total_tokens": gpu.max_total_tokens,
+                "phase": "decode" if req.decoded_tokens else "prompt",
+            }
+            for gpu in self.gpu_states
+            for req in gpu.capacity_aborts
+        ]
+        completed = sum(g.completed_requests for g in self.gpu_states)
+        unfinished = sum(
+            len(g.pending_requests) + len(g.running_requests) for g in self.gpu_states
+        )
+        if completed or unfinished or aborts:
+            summary.update(
+                capacity_aborts=aborts,
+                aborted_requests=len(aborts),
+                completed_requests=completed,
+                unfinished_requests=unfinished,
+                total_requests=completed + unfinished + len(aborts),
+            )
+        return summary
 
 
 def _format_ids(requests: List[SimRequest], limit: int = 5) -> str:

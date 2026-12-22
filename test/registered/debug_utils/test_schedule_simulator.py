@@ -383,6 +383,46 @@ class TestDataSynthesis(CustomTestCase):
 
 
 class TestSimulator(CustomTestCase):
+    def test_capacity_abort_preserves_other_requests(self):
+        """Oversized prompts and retracted requests must not stall all_done."""
+        sim = Simulator(
+            1, RoundRobinRouter(1), FIFOScheduler(), max_total_tokens=10, max_steps=20
+        )
+        oversized = SimRequest("prompt", 11, 1)
+        growing = SimRequest("decode", 8, 5)
+        exact = SimRequest("exact", 8, 3)
+        result = sim.run([oversized, growing, exact])
+        self.assertEqual(sim.step, 6)
+        self.assertEqual(result.summary["total_requests"], 3)
+        self.assertTrue(exact.is_finished())
+        self.assertEqual(growing.decoded_tokens, 3)
+        self.assertEqual(oversized.decoded_tokens, 0)
+        self.assertEqual(result.summary["aborted_requests"], 2)
+        self.assertEqual(result.summary["completed_requests"], 1)
+        self.assertEqual(result.summary["unfinished_requests"], 0)
+        self.assertEqual(
+            [
+                (item["request_id"], item["phase"], item["required_tokens"])
+                for item in result.summary["capacity_aborts"]
+            ],
+            [("prompt", "prompt", 11), ("decode", "decode", 11)],
+        )
+
+    def test_capacity_abort_does_not_count_pending_as_completed(self):
+        sim = Simulator(
+            1, RoundRobinRouter(1), FIFOScheduler(), max_total_tokens=10, max_steps=1
+        )
+        result = sim.run(
+            [
+                SimRequest("large", 11, 1),
+                SimRequest("busy", 9, 2),
+                SimRequest("waiting", 8, 2),
+            ]
+        )
+        self.assertEqual(result.summary["unfinished_requests"], 2)
+        self.assertEqual(result.summary["completed_requests"], 0)
+        self.assertEqual(result.summary["aborted_requests"], 1)
+
     def test_basic_run(self):
         requests = [
             SimRequest(request_id=f"r{i}", input_len=10, output_len=5)

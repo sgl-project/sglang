@@ -22,6 +22,9 @@ class GPUState:
     pending_requests: List[SimRequest] = field(default_factory=list)
     running_requests: List[SimRequest] = field(default_factory=list)
 
+    capacity_aborts: List[SimRequest] = field(default_factory=list)
+    completed_requests: int = 0
+
     def batch_size(self) -> int:
         return len(self.running_requests)
 
@@ -54,9 +57,11 @@ class GPUState:
     def execute_step(self) -> None:
         for req in self.running_requests:
             req.decoded_tokens += 1
+        batch_size = len(self.running_requests)
         self.running_requests = [
             r for r in self.running_requests if not r.is_finished()
         ]
+        self.completed_requests += batch_size - len(self.running_requests)
 
     def get_step_record(self, step: int) -> StepRecord:
         return StepRecord(
