@@ -105,11 +105,12 @@ def test_gather_stacked_merge_parity_eager(num_tokens: int, k: int):
     vals, _ = torch.sort(vals, dim=-1, descending=True)
     ids = torch.randint(0, shard_vocab, (num_tokens, k), generator=g).to(_device())
 
-    # Inject cross-rank ties on row 0 and -inf entries on row 1.
+    # Inject cross-rank ties on row 0 and sparse finite entries on row 1
+    # (only 1 finite value per rank -> 4 total < k, forcing -inf selection).
     vals[0, :2] = 7.5
     ids[0, :2] = torch.tensor([11, 22], device=_device())
     if num_tokens > 1:
-        vals[1, -2:] = float("-inf")
+        vals[1, 1:] = float("-inf")
 
     packed = pack_candidates(vals, ids, start)
     gathered = gatherer.gather_stacked(packed)
@@ -181,6 +182,7 @@ def test_candidate_topk_nvlink_push_matches_nccl(dtype):
         quant_method=None,
         tp_size=group.world_size,
         tp_group=group,
+        org_vocab_size=group.world_size * shard_vocab,
         shard_indices=SimpleNamespace(
             num_org_elements=shard_vocab, org_vocab_start_index=start
         ),

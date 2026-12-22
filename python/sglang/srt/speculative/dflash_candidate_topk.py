@@ -162,7 +162,7 @@ def _nvlink_candidate_topk(
     ids: torch.Tensor,
     *,
     start: int,
-    num_org: int,
+    org_vocab_size: int,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
     """Pack, NVLink push all-gather, and merge top-k candidates in 3 tiny kernels."""
     tp = group.world_size
@@ -172,7 +172,7 @@ def _nvlink_candidate_topk(
         or tp <= 1
         or (tp & (tp - 1)) != 0
         or k % 2 != 0
-        or start + num_org >= MAX_PACKED_ID
+        or org_vocab_size > MAX_PACKED_ID
     ):
         return None
     gatherer = row_gather(group)
@@ -248,7 +248,11 @@ def candidate_topk(
         return ids.long(), vals, lse
     start = int(lm_head.shard_indices.org_vocab_start_index)
     nvlink_merged = _nvlink_candidate_topk(
-        lm_head.tp_group, vals, ids, start=start, num_org=num_org
+        lm_head.tp_group,
+        vals,
+        ids,
+        start=start,
+        org_vocab_size=int(lm_head.org_vocab_size),
     )
     if nvlink_merged is not None:
         top_ids, top_vals = nvlink_merged

@@ -1765,10 +1765,7 @@ class LogitsProcessor(nn.Module):
                 device=local.device,
             )
             group.all_gather_into_tensor(gathered.view(-1, 2), local)
-        if gathered.is_cuda:
-            return merge_row_argmax_shards(gathered)
-        best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
-        return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
+        return merge_row_argmax_shards(gathered)
 
     def deferred_local_argmax(self, logits: torch.Tensor) -> torch.Tensor:
         """This rank's row maxima of a target-verify vocab shard: fp32 [num_tokens, 2]
