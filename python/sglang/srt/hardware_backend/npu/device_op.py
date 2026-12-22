@@ -23,12 +23,12 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-# torch_npu.npu.get_soc_version() code for the Ascend 950 (A5) series.
+# torch_npu.npu.get_soc_version() code for the Ascend 950 series.
 SOC_VERSION_ASCEND950 = 260
 
 
 class NPUDeviceOperator:
-    """Ascend 910 (A2/A3) contracts, and the fallback for an unknown SoC."""
+    """Ascend 910B/910C contracts, and the fallback for an unknown SoC."""
 
     target = "Ascend910"
 
@@ -38,7 +38,7 @@ class NPUDeviceOperator:
 
 
 class Ascend950DeviceOperator(NPUDeviceOperator):
-    """Ascend 950 (A5) contracts."""
+    """Ascend 950 contracts."""
 
     target = "Ascend950"
 

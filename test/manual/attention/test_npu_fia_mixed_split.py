@@ -1,4 +1,4 @@
-"""A5-only byte-equivalence probe for mixed FIA split.
+"""Ascend 950 byte-equivalence probe for mixed FIA split.
 
 Run on an Ascend 950 host with:
 
@@ -49,7 +49,7 @@ def _run_fia(
 @pytest.mark.parametrize("num_heads,num_kv_heads", [(8, 8), (8, 2)])
 def test_single_and_prefill_first_split_are_byte_identical(num_heads, num_kv_heads):
     if not get_npu_device_op().fia_splits_mixed_batch:
-        pytest.skip("FIA mixed split is only validated on Ascend 950 / A5")
+        pytest.skip("FIA mixed split is only validated on Ascend 950")
 
     torch.manual_seed(0)
     device = torch.device("npu")

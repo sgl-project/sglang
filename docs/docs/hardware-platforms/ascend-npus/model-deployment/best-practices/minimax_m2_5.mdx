@@ -7,33 +7,38 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for MiniMax-M2.5 on the Ascend NPU. For environment setup, model weight download, feature configuration, and deployment instructions, etc., see the [MiniMax-M2.5 Model Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/minimax_m2_5).
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count within one deployment instance; see [Cards, dies, and parallelism](/docs/hardware-platforms/ascend-npus/reference/glossary#cards-dies-and-parallelism) for details.
 </Note>
+
+<Warning>
+{/* NOTE(agent): The image version and scripts in this file are frozen (validated best practice). Skip this file in batch image-version updates and when deprecating or renaming parameters/flags. */}
+The optimal configurations on this page are validated with the image `quay.io/ascend/sglang:v0.5.18-cann9.0.0-a3`. Use exactly this version; later versions are not covered by this page and may introduce breaking changes.
+</Warning>
 
 ### Low Latency
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| MiniMax-M2.5 | Ascend A3 Series Products | 8 | PD Mixed | 128k+1k (90% prefix cache hit rate) | 24.44ms | W8A8 INT8 | [Optimal Configuration](#minimax-m2-5-w8a8-8p-in128k-out1k-prefix90-24-44ms) |
-| MiniMax-M2.5 | Ascend A3 Series Products | 8 | PD Mixed | 3.5k+1.5k | 20ms | W8A8 INT8 | [Optimal Configuration](#minimax-m2-5-w8a8-8p-in3k5-out1k5-20ms) |
+| MiniMax-M2.5 | A3 Series Products | 8 | PD Mixed | 128k+1k (90% prefix cache hit rate) | 24.44ms | W8A8 INT8 | [Optimal Configuration](#minimax-m2-5-w8a8-8cards-in128k-out1k-prefix90-24-44ms) |
+| MiniMax-M2.5 | A3 Series Products | 8 | PD Mixed | 3.5k+1.5k | 20ms | W8A8 INT8 | [Optimal Configuration](#minimax-m2-5-w8a8-8cards-in3k5-out1k5-20ms) |
 
 ### High Throughput
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| MiniMax-M2.5 | Ascend A3 Series Products | 4 | PD Mixed | 32k+1k | 50ms | W8A8 INT8 | [Optimal Configuration](#minimax-m2-5-w8a8-4p-in32k-out1k-50ms) |
-| MiniMax-M2.5 | Ascend A3 Series Products | 4 | PD Mixed | 64k+1k (90% prefix cache hit rate) | 50ms | W8A8 INT8 | [Optimal Configuration](#minimax-m2-5-w8a8-4p-in64k-out1k-prefix90-50ms) |
-| MiniMax-M2.5 | Ascend A3 Series Products | 8 | PD Mixed | 3.5k+1.5k | 50ms | W8A8 INT8 | [Optimal Configuration](#minimax-m2-5-w8a8-8p-in3k5-out1k5-50ms) |
+| MiniMax-M2.5 | A3 Series Products | 4 | PD Mixed | 32k+1k | 50ms | W8A8 INT8 | [Optimal Configuration](#minimax-m2-5-w8a8-4cards-in32k-out1k-50ms) |
+| MiniMax-M2.5 | A3 Series Products | 4 | PD Mixed | 64k+1k (90% prefix cache hit rate) | 50ms | W8A8 INT8 | [Optimal Configuration](#minimax-m2-5-w8a8-4cards-in64k-out1k-prefix90-50ms) |
+| MiniMax-M2.5 | A3 Series Products | 8 | PD Mixed | 3.5k+1.5k | 50ms | W8A8 INT8 | [Optimal Configuration](#minimax-m2-5-w8a8-8cards-in3k5-out1k5-50ms) |
 
 ## Optimal Configuration
 
 <a id="single-node-pd-mixed" title="Referenced by external docs. Verify before removing."></a>
 
-### MiniMax-M2.5 W8A8 4P IN32K OUT1K 50ms
+### MiniMax-M2.5 W8A8 4Cards IN32K OUT1K 50ms
 
 **Model**: MiniMax-M2.5
 
-**Hardware**: Ascend A3 Series Products
+**Hardware**: A3 Series Products
 
 **Cards**: 4
 
@@ -127,7 +132,7 @@ python3 -m sglang.launch_server \
 We tested it based on the `RANDOM` dataset.
 
 ```bash Command
-python -m sglang.bench_serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
@@ -140,11 +145,11 @@ python -m sglang.bench_serving \
     --seed 1
 ```
 
-### MiniMax-M2.5 W8A8 4P IN64K OUT1K PREFIX90 50ms
+### MiniMax-M2.5 W8A8 4Cards IN64K OUT1K PREFIX90 50ms
 
 **Model**: MiniMax-M2.5
 
-**Hardware**: Ascend A3 Series Products
+**Hardware**: A3 Series Products
 
 **Cards**: 4
 
@@ -228,13 +233,13 @@ python3 -m sglang.launch_server \
 
 #### Benchmark
 
-We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
+We tested it based on the `generated-shared-prefix` dataset with 90% cache hit:
 `--gsp-system-prompt-len 58982` = `round(65536 * 0.9)` is the shared prefix portion.
 `--gsp-question-len 6554` = `round(65536 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
-python -m sglang.bench_serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name generated-shared-prefix \
     --backend sglang \
     --host 127.0.0.1 \
@@ -249,11 +254,11 @@ python -m sglang.bench_serving \
     --request-rate inf
 ```
 
-### MiniMax-M2.5 W8A8 8P IN128K OUT1K PREFIX90 24.44ms
+### MiniMax-M2.5 W8A8 8Cards IN128K OUT1K PREFIX90 24.44ms
 
 **Model**: MiniMax-M2.5
 
-**Hardware**: Ascend A3 Series Products
+**Hardware**: A3 Series Products
 
 **Cards**: 8
 
@@ -312,7 +317,7 @@ python3 -m sglang.launch_server \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --tp-size 16 \
-    --attn-dp-size 2 \
+    --enable-dp-attention --dp-size 2 \
     --mem-fraction-static 0.65 \
     --max-running-requests 4 \
     --reasoning-parser minimax-append-think \
@@ -338,13 +343,13 @@ python3 -m sglang.launch_server \
 
 #### Benchmark
 
-We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
+We tested it based on the `generated-shared-prefix` dataset with 90% cache hit:
 `--gsp-system-prompt-len 117965` = `round(131072 * 0.9)` is the shared prefix portion.
 `--gsp-question-len 13107` = `round(131072 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
-python -m sglang.bench_serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name generated-shared-prefix \
     --backend sglang \
     --host 127.0.0.1 \
@@ -359,11 +364,11 @@ python -m sglang.bench_serving \
     --request-rate inf
 ```
 
-### MiniMax-M2.5 W8A8 8P IN3K5 OUT1K5 20ms
+### MiniMax-M2.5 W8A8 8Cards IN3K5 OUT1K5 20ms
 
 **Model**: MiniMax-M2.5
 
-**Hardware**: Ascend A3 Series Products
+**Hardware**: A3 Series Products
 
 **Cards**: 8
 
@@ -421,7 +426,7 @@ python3 -m sglang.launch_server \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --tp-size 16 \
-    --attn-dp-size 16 \
+    --enable-dp-attention --dp-size 16 \
     --mem-fraction-static 0.53 \
     --max-running-requests 96 \
     --disable-radix-cache \
@@ -451,7 +456,7 @@ python3 -m sglang.launch_server \
 We tested it based on the `RANDOM` dataset.
 
 ```bash Command
-python -m sglang.bench_serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
@@ -464,11 +469,11 @@ python -m sglang.bench_serving \
     --seed 1
 ```
 
-### MiniMax-M2.5 W8A8 8P IN3K5 OUT1K5 50ms
+### MiniMax-M2.5 W8A8 8Cards IN3K5 OUT1K5 50ms
 
 **Model**: MiniMax-M2.5
 
-**Hardware**: Ascend A3 Series Products
+**Hardware**: A3 Series Products
 
 **Cards**: 8
 
@@ -525,7 +530,7 @@ python3 -m sglang.launch_server \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --tp-size 16 \
-    --attn-dp-size 16 \
+    --enable-dp-attention --dp-size 16 \
     --mem-fraction-static 0.75 \
     --max-running-requests 320 \
     --disable-radix-cache \
@@ -554,7 +559,7 @@ python3 -m sglang.launch_server \
 We tested it based on the `RANDOM` dataset.
 
 ```bash Command
-python -m sglang.bench_serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \

@@ -20,6 +20,9 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
 )
 from sglang.srt.distributed.parallel_state import graph_capture
+from sglang.srt.model_executor.forward_batch_info import (
+    compute_local_num_token_non_padded_cpu,
+)
 from sglang.srt.model_executor.forward_context import (
     forward_context,
     get_attn_backend,
@@ -52,13 +55,56 @@ def _no_scope(batch: ForwardBatch, inputs: List[torch.Tensor]) -> ContextManager
     return nullcontext()
 
 
+def _pack_token_counts(local_rows: int, global_rows: int) -> int:
+    assert 0 <= local_rows <= global_rows < 2**31, (local_rows, global_rows)
+    return (global_rows << 32) | local_rows
+
+
+def _write_shared(
+    outputs: List[Optional[torch.Tensor]],
+    shared: List[Optional[torch.Tensor]],
+    *,
+    dry_run: bool = False,
+):
+    """The graph's outputs copied into the leading rows of ``shared``; an output
+    that does not fit keeps its own pool buffer. With ``dry_run``, only whether
+    some output would not fit."""
+    if len(outputs) != len(shared):
+        return True if dry_run else outputs
+    result = []
+    for t, buf in zip(outputs, shared):
+        if t is None:
+            result.append(t)
+        elif (
+            buf is None
+            or t.dtype != buf.dtype
+            or t.shape[1:] != buf.shape[1:]
+            or t.shape[0] > buf.shape[0]
+        ):
+            if dry_run:
+                return True
+            result.append(t)
+        elif not dry_run:
+            result.append(buf[: t.shape[0]].copy_(t))
+    return False if dry_run else result
+
+
 class _Graph:
-    __slots__ = ("graph", "num_token_non_padded", "outputs", "batch")
+    __slots__ = (
+        "graph",
+        "num_token_non_padded",
+        "global_num_token_non_padded",
+        "packed_token_counts",
+        "outputs",
+        "batch",
+    )
 
     def __init__(self, graph, num_token_non_padded, outputs, batch):
         self.graph = graph
         # MoE top-k masks rows at or past this count; captured by address.
         self.num_token_non_padded = num_token_non_padded
+        self.global_num_token_non_padded = None
+        self.packed_token_counts = None
         self.outputs = outputs
         # Kernels write buffers cached on the capture batch and attention metadata.
         self.batch = batch
@@ -71,6 +117,10 @@ class RowBucketGraphRunner:
         self.label = label
         self._graphs: dict[tuple, _Graph] = {}
         self._static: dict[tuple, List[torch.Tensor]] = {}
+        # One key's buckets never replay together, so they write their outputs
+        # into the same buffers (sized by the largest bucket so far) instead of
+        # each keeping its own.
+        self._outputs: dict[tuple, List[Optional[torch.Tensor]]] = {}
         self._warm = False
         self.capture_seconds = 0.0
         self.capture_bytes = 0
@@ -105,23 +155,38 @@ class RowBucketGraphRunner:
         batch_scope: BatchScope = _no_scope,
         bucket_from: Optional[int] = None,
         out_rows: Optional[int] = None,
-    ) -> List[Optional[torch.Tensor]]:
+        global_num_rows: Optional[int] = None,
+        may_capture: bool = True,
+    ) -> Optional[List[Optional[torch.Tensor]]]:
         """Run ``body`` on the ``live`` rows from their bucket's graph, capturing
         it on first use. ``key`` names what besides row count and input shapes
         changes the recording; ``context`` and ``batch_scope`` wrap capture and
         replay with the breaks' and the body's batch; ``bucket_from`` picks the
         bucket from another row count. Returns views valid until the next replay,
-        cut to ``out_rows`` rows."""
+        cut to ``out_rows`` rows; every bucket of a key shares them.
+        ``global_num_rows`` opts into a separate GLOBAL device count and localizes
+        the LOCAL count for the bucket's TP shards. Returns None, running nothing,
+        when the graph is missing and ``may_capture`` is false: capturing waits for
+        every TP rank."""
         num_rows = live[0].shape[0]
         out_rows = num_rows if out_rows is None else out_rows
         rows = self.bucket_rows(num_rows if bucket_from is None else bucket_from)
         assert rows is not None, (num_rows, bucket_from)
+        if global_num_rows is not None:
+            assert 0 <= global_num_rows <= rows, (global_num_rows, rows)
         # Inputs of one shape share their static buffers across keys.
         input_key = tuple((t.dtype, t.shape[1:]) for t in live)
+        count_key = (
+            forward_batch.num_token_non_padded is not None,
+            global_num_rows is not None,
+            forward_batch.attn_tp_sequence_sharded,
+        )
+        graph_key = (key, input_key, count_key)
+        if not may_capture and (rows, graph_key) not in self._graphs:
+            return None
         static = self._static_inputs(input_key, live)
         for buf, t in zip(static, live):
             buf[:num_rows].copy_(t)
-        graph_key = (key, input_key)
         # The eager breaks read the step's real row count off this view.
         step_batch = copy.copy(forward_batch)
         step_batch.global_num_token_non_padded_cpu = num_rows
@@ -134,18 +199,46 @@ class RowBucketGraphRunner:
             context(step_batch),
         ):
             if (rows, graph_key) not in self._graphs:
-                # Largest first, so smaller buckets reuse the pool memory the
-                # larger ones took; a bucket below this step's rows cannot be
-                # captured here (the breaks write every live row).
+                # Largest first, so smaller buckets reuse the pool memory the larger ones
+                # took; a bucket below this step's rows cannot be captured here (the breaks
+                # write every live row).
+                #
+                # Capturing only this step's bucket and leaving larger ones to whoever needs
+                # one first looks cheaper, and it does keep short tails from pinning the big
+                # buckets' pool, but it moves a whole capture onto a live request: the first
+                # prompt past a bucket boundary pays it inline. Measured on 4xB200, the first
+                # prompt over 8192 tokens waited 134 s for its first token against 403 ms
+                # here, reproducible across two services (sgl-project/sglang#51636).
                 for r in range(self.max_rows, rows - 1, -self.row_step):
                     if (r, graph_key) not in self._graphs:
                         self._graphs[(r, graph_key)] = self._capture(
-                            r, num_rows, static, forward_batch, body, batch_scope
+                            r,
+                            num_rows,
+                            static,
+                            forward_batch,
+                            body,
+                            batch_scope,
+                            global_num_rows=global_num_rows,
+                            output_key=graph_key,
                         )
             graph = self._graphs[(rows, graph_key)]
+            if graph.packed_token_counts is not None:
+                local_rows = compute_local_num_token_non_padded_cpu(
+                    global_num_token_non_padded=global_num_rows,
+                    num_tokens_per_dp=rows,
+                    sharded=step_batch.attn_tp_sequence_sharded,
+                )
+                graph.packed_token_counts.fill_(
+                    _pack_token_counts(local_rows, global_num_rows)
+                )
+                step_batch.global_num_token_non_padded = (
+                    graph.global_num_token_non_padded
+                )
+                step_batch.num_token_non_padded = graph.num_token_non_padded
+            elif graph.num_token_non_padded is not None:
+                graph.num_token_non_padded.fill_(num_rows)
+                step_batch.num_token_non_padded = graph.num_token_non_padded
             with batch_scope(step_batch, [buf[:rows] for buf in static]):
-                if graph.num_token_non_padded is not None:
-                    graph.num_token_non_padded.fill_(num_rows)
                 with graph_pool_replay_scope():
                     graph.graph.replay()
         return [None if t is None else t[:out_rows] for t in graph.outputs]
@@ -166,6 +259,9 @@ class RowBucketGraphRunner:
         forward_batch: ForwardBatch,
         body: Body,
         batch_scope: BatchScope,
+        *,
+        global_num_rows: Optional[int] = None,
+        output_key: tuple = (),
     ) -> _Graph:
         start = time.perf_counter()
         free_before = torch.cuda.mem_get_info()[0]
@@ -174,8 +270,43 @@ class RowBucketGraphRunner:
         # Host-side row counts read during capture cover the whole bucket.
         capture_batch = copy.copy(forward_batch)
         capture_batch.global_num_token_non_padded_cpu = rows
+        packed_token_counts = None
+        global_num_token_non_padded = None
         num_token_non_padded = None
-        if forward_batch.num_token_non_padded is not None:
+        if global_num_rows is not None:
+            assert 0 <= global_num_rows <= rows, (global_num_rows, rows)
+            for count in (
+                forward_batch.num_token_non_padded,
+                forward_batch.global_num_token_non_padded,
+            ):
+                assert count is not None and count.dtype == torch.int32
+                assert count.shape in ((), (1,)), count.shape
+            assert (
+                forward_batch.num_token_non_padded.device
+                == forward_batch.global_num_token_non_padded.device
+            )
+            local_rows = compute_local_num_token_non_padded_cpu(
+                global_num_token_non_padded=global_num_rows,
+                num_tokens_per_dp=rows,
+                sharded=capture_batch.attn_tp_sequence_sharded,
+            )
+            packed_token_counts = torch.full(
+                (1,),
+                _pack_token_counts(local_rows, global_num_rows),
+                dtype=torch.int64,
+                device=forward_batch.global_num_token_non_padded.device,
+            )
+            # CUDA is little-endian: LOCAL is the low32 word, GLOBAL the high32.
+            token_counts = packed_token_counts.view(torch.int32)
+            num_token_non_padded = token_counts[0].view_as(
+                forward_batch.num_token_non_padded
+            )
+            global_num_token_non_padded = token_counts[1].view_as(
+                forward_batch.global_num_token_non_padded
+            )
+            capture_batch.global_num_token_non_padded = global_num_token_non_padded
+            capture_batch.num_token_non_padded = num_token_non_padded
+        elif forward_batch.num_token_non_padded is not None:
             num_token_non_padded = torch.full_like(
                 forward_batch.num_token_non_padded, num_rows
             )
@@ -195,7 +326,10 @@ class RowBucketGraphRunner:
                 capture_batch,
                 start,
                 free_before,
+                output_key=output_key,
             )
+            graph.global_num_token_non_padded = global_num_token_non_padded
+            graph.packed_token_counts = packed_token_counts
             # The graph reads device tensors the scope put on the batch.
             graph.batch += (dict(vars(capture_batch)),)
         return graph
@@ -208,27 +342,47 @@ class RowBucketGraphRunner:
         capture_batch,
         start,
         free_before,
+        *,
+        output_key: tuple,
     ) -> _Graph:
         pool = get_or_create_global_graph_memory_pool(torch.cuda)
         set_graph_pool_id(pool)
         tp_group = get_parallel().tp_group
         graph = BreakableCUDAGraph()
         with graph_capture(stream=get_or_create_global_graph_capture_stream()) as ctx:
+            # Captured mid-step: return the step's free cache before the warmups'
+            # scratch lands on top of it.
+            torch.cuda.empty_cache()
             # The warmups run eagerly; their KV writes repeat the replay's.
             for _ in range(2):
                 torch.cuda.synchronize()
                 tp_group.barrier()
-                body()
+                warmup_outputs = body()
+            shared = self._outputs.get(output_key)
+            if shared is None or _write_shared(warmup_outputs, shared, dry_run=True):
+                # A larger bucket grows the shared buffers; the graphs captured
+                # before keep the smaller ones they write.
+                self._outputs[output_key] = [
+                    None
+                    if t is None
+                    else torch.empty_like(t, memory_format=torch.contiguous_format)
+                    for t in warmup_outputs
+                ]
+            del warmup_outputs
+            # The warmups' scratch stays cached on the capture stream, which no eager
+            # step reuses; release it before this graph grows the pool on top of it.
+            torch.cuda.empty_cache()
             with (
                 graph_pool_capture_scope(),
                 BreakableCUDAGraphCapture(
                     cuda_graph=graph,
                     pool=pool,
                     stream=ctx.stream,
-                    barrier_fn=tp_group.barrier,
+                    # Captured while serving: other threads may use CUDA meanwhile.
+                    capture_error_mode="thread_local",
                 ),
             ):
-                outputs = body()
+                outputs = _write_shared(body(), self._outputs[output_key])
         torch.cuda.current_stream().wait_stream(ctx.stream)
         torch.cuda.synchronize()
         recorded = _Graph(

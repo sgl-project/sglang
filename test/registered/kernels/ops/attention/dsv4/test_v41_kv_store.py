@@ -13,10 +13,7 @@ from typing import Tuple
 import torch
 
 from sglang.kernels.ops.attention.dsv4.attn import fused_store_cache
-from sglang.kernels.ops.attention.dsv4.compress import (
-    CompressorDecodePlan,
-    compress_norm_rope_store,
-)
+from sglang.kernels.ops.attention.dsv4.compress import compress_norm_rope_store
 from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
     dequantize_k_cache_paged_dsv4,
 )
@@ -30,6 +27,7 @@ from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.deepseek_v4 import dsv41_kv_quant_reference as tq
+from sglang.test.kernels.deepseek_v4.common import make_legacy_context
 from sglang.test.test_utils import CustomTestCase
 
 # the V4.1 store kernels are the SM100 / gfx950 JIT kernels; the only Blackwell runner
@@ -37,7 +35,7 @@ from sglang.test.test_utils import CustomTestCase
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 # backend-specific: the gfx950 builds of the V4.1 row quantizers, the dequant NaN
 # canonicalization and the query rope in the K launch exist only on HIP
-register_amd_ci(est_time=60, suite="stage-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 V41_LAYOUTS = (
     KVLayout.V41,
@@ -144,6 +142,21 @@ def reference_pages(
     )
     full.view(-1, 512)[locs.long()] = values
     return REFERENCE[layout](full, page_bytes=page_bytes)
+
+
+class TestV41ScaleFloor(CustomTestCase):
+    def test_scale_floor_follows_act_quant(self):
+        """DeepSeek's act_quant floors amax at 1e-4 and then divides by 448, so the
+        smallest V41 scale is 2^-22. Flooring the quotient instead gives 2^-13 and
+        coarsens every tile whose amax is at most 448 * 2^-14."""
+
+        maxima = [0.0, 2**-20, 2**-14, 2**-12, 1e-3, 0.02, 448 * 2**-14, 0.03, 1.0]
+        amax = torch.tensor(maxima, dtype=torch.bfloat16).float()
+        want = torch.tensor(
+            [2.0 ** math.ceil(math.log2(max(a, 1e-4) / 448)) for a in amax.tolist()]
+        )
+        self.assertTrue(torch.equal(tq.ceil_pow2_scale(amax), want))
+        self.assertEqual(float(tq.ceil_pow2_scale(torch.zeros(1))), 2.0**-22)
 
 
 def _v41_store_kernels_available() -> bool:
@@ -269,7 +282,9 @@ class TestV41KVStore(CustomTestCase):
 
         maxima = [
             0,
+            2**-20,
             2**-12,
+            0.02,
             6 * 2**-9,
             6 * 1.0625,
             6 * 1.1875,
@@ -309,8 +324,9 @@ class TestV41KVStore(CustomTestCase):
         fused_store_cache: exact-norm rows bitwise against the torch quantizer, and
         general rows bitwise against the unfused kernel chain."""
 
-        # 300 tokens take the block-per-token kernel, 4096 the warp-per-token one.
-        for n, num_pages in ((300, 3), (4096, 20)):
+        # 300 tokens take the block-per-token kernel, 4097 the warp-per-token one; an odd
+        # count leaves half of the last wave64 idle on HIP.
+        for n, num_pages in ((300, 3), (4097, 20)):
             with self.subTest(tokens=n):
                 self._check_fused_k_norm_rope_store(n, num_pages)
 
@@ -416,9 +432,7 @@ class TestV41KVStore(CustomTestCase):
                 * ratio
             )
             seq_lens[3] += 1  # not a group boundary: writes nothing
-            plan = CompressorDecodePlan.generate_legacy(
-                ratio, torch.arange(n, device="cuda", dtype=torch.int64), seq_lens
-            )
+            plan = make_legacy_context(n, ratio).make_decode_plan(seq_lens)
             valid = seq_lens % ratio == 0
             pos = seq_lens - ratio
             out_loc = torch.randperm(num_pages * page_size, generator=g, device="cuda")[

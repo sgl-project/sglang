@@ -17,6 +17,8 @@
 
 """Inference-only NemotronH model."""
 
+import logging
+import time
 from collections.abc import Iterable
 from functools import lru_cache, partial
 
@@ -24,8 +26,7 @@ import torch
 from torch import nn
 
 from sglang.srt.compilation.compilation_config import register_split_op
-from sglang.srt.configs import NemotronHConfig
-from sglang.srt.configs.nemotron_h import ATTENTION, MAMBA, MLP, MOE
+from sglang.srt.configs.nemotron_h import ATTENTION, MAMBA, MLP, MOE, NemotronHConfig
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
@@ -35,6 +36,10 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     Mamba2AttnBackend,
 )
 from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
+from sglang.srt.layers.attention.mamba.mamba2_precompile import (
+    precompile_mamba2_prefill_conv_for_cache,
+    precompile_mamba2_prefill_kernels,
+)
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
@@ -53,24 +58,24 @@ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
-    filter_moe_weight_param_global_expert,
+    get_local_expert_weights,
     get_moe_a2a_backend,
 )
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
+from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     DEFAULT_VOCAB_PADDING_SIZE,
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from sglang.srt.model_executor.forward_batch_info import (
-    ForwardBatch,
-    ForwardMode,
-    PPProxyTensors,
-)
+from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -80,6 +85,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -87,18 +93,24 @@ from sglang.srt.model_loader.weight_utils import (
     replace_substrings,
 )
 from sglang.srt.models.nemotron_h_utils import make_stage_boundary, stage_facts
-from sglang.srt.models.utils import WeightsMapper
-from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_schedule
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_model,
+    get_parallel,
+    get_schedule,
+    max_prefill_buffer_tokens,
+)
 from sglang.srt.utils import (
     LazyValue,
-    add_prefix,
     get_current_device_stream_fast,
     is_cuda,
+    is_sm100_supported,
     is_sm120,
-    make_pp_layers,
 )
 from sglang.srt.utils.custom_op import register_custom_op
-from sglang.utils import logger
+
+logger = logging.getLogger(__name__)
 
 _is_cuda = is_cuda()
 
@@ -178,7 +190,7 @@ class _PrefillSharedExpertCall:
         self.done = torch.cuda.Event(external=True)
         self.output = None
 
-    def launch(self, module, hidden_states):
+    def launch(self, module, hidden_states) -> None:
         main_stream = torch.cuda.current_stream()
         with torch.cuda.stream(self.stream):
             if self.graph is None:
@@ -189,10 +201,9 @@ class _PrefillSharedExpertCall:
                 self.output.record_stream(main_stream)
             else:
                 self.graph.replay()
-        return self.output
 
 
-def _capture_prefill_shared_expert(module, hidden_states, call):
+def _capture_prefill_shared_expert(module, hidden_states, call) -> None:
     call.graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(
         call.graph,
@@ -204,14 +215,13 @@ def _capture_prefill_shared_expert(module, hidden_states, call):
         call.done.record()
     # The ready record belongs to the preceding main-stream graph. Do not
     # replay here: that graph has only been captured, not launched yet.
-    return call.output
 
 
-@eager_on_graph(True, capture_stub=_capture_prefill_shared_expert)
-def _launch_prefill_shared_expert(module, hidden_states, call):
+@eager_on_graph(True, on_capture=_capture_prefill_shared_expert)
+def _launch_prefill_shared_expert(module, hidden_states, call) -> None:
     # BCG retains this call, its graph, events and output until graph cleanup.
     # A replay launches on the same explicit stream for every layer.
-    return call.launch(module, hidden_states)
+    call.launch(module, hidden_states)
 
 
 def _latent_proj_fuses_shared_add(projection: nn.Module) -> bool:
@@ -248,6 +258,7 @@ class NemotronHMoE(nn.Module):
         is_nextn: bool = False,
     ) -> None:
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
 
         self.layer_id = layer_idx
         self.is_nextn = is_nextn
@@ -316,6 +327,7 @@ class NemotronHMoE(nn.Module):
                 **(
                     dict(parallel_group="replicated")
                     if get_moe_a2a_backend().is_deepep()
+                    or get_moe_a2a_backend().is_ascend_ops()
                     or get_moe_a2a_backend().is_flashinfer()
                     or get_moe_a2a_backend().is_flashinfer_megamoe()
                     else {}
@@ -377,7 +389,7 @@ class NemotronHMoE(nn.Module):
         ):
             return self._forward_core_prefill_overlap(hidden_states)
         if _is_cuda and (
-            not get_moe_a2a_backend().is_flashinfer() or get_is_capture_mode()
+            not self.moe_a2a_backend.is_flashinfer() or get_is_capture_mode()
         ):
             return self._forward_core_shared_routed_overlap(hidden_states)
         return self._forward_core_normal(hidden_states)
@@ -443,9 +455,8 @@ class NemotronHMoE(nn.Module):
         # one explicit stream, preserving overlap with the routed experts.
         call = _PrefillSharedExpertCall(_get_or_create_alt_stream(self.device_module))
         call.ready.record()
-        shared_output = _launch_prefill_shared_expert(
-            self.shared_experts, hidden_states, call
-        )
+        _launch_prefill_shared_expert(self.shared_experts, hidden_states, call)
+        shared_output = call.output
         router_logits = torch.mm(
             hidden_states, self.gate.weight.t(), out_dtype=torch.float32
         )
@@ -460,14 +471,7 @@ class NemotronHMoE(nn.Module):
         return final_hidden_states, shared_output
 
     def get_moe_weights(self) -> list[torch.Tensor]:
-        return [
-            x.data
-            for name, x in self.experts.named_parameters()
-            if name not in ["correction_bias"]
-            and filter_moe_weight_param_global_expert(
-                name, x, self.experts.num_local_experts
-            )
-        ]
+        return get_local_expert_weights(self)
 
     def _apply_latent_projection(
         self,
@@ -854,7 +858,14 @@ class NemotronHModel(nn.Module):
 
     @property
     def supports_hybrid_prefill_graph(self) -> bool:
-        return is_sm120()
+        if is_sm120():
+            return True
+        # Default-on only for SM120; the SM100 family opts in with an explicit
+        # --cuda-graph-backend-prefill breakable.
+        return (
+            is_sm100_supported()
+            and get_exec().graph.cuda_graph_backend_prefill == Backend.BREAKABLE
+        )
 
     def forward(
         self,
@@ -1031,6 +1042,14 @@ class NemotronHForCausalLM(nn.Module):
         return NemotronHModel(
             config=config, quant_config=quant_config, prefix=add_prefix("model", prefix)
         )
+
+    @property
+    def start_layer(self) -> int:
+        return self.model.start_layer
+
+    @property
+    def end_layer(self) -> int:
+        return self.model.end_layer
 
     def get_input_embeddings(self) -> VocabParallelEmbedding:
         return self.model.embed_tokens
@@ -1235,6 +1254,63 @@ class NemotronHForCausalLM(nn.Module):
 
         self.capture_aux_hidden_states = True
         self.model.layers_to_capture = {layer_id + 1 for layer_id in layer_ids}
+
+    def precompile_kernels_after_loading(self) -> None:
+        # No prefill CUDA graphs here, so compile Mamba2 prefill kernels before serving.
+        # PD decode workers never run an extend forward, so they skip it.
+        if get_disagg().disaggregation_mode == "decode":
+            return
+        start = time.perf_counter()
+        cases = precompile_mamba2_prefill_kernels(
+            self,
+            chunk_size=self.config.mamba_chunk_size,
+            cache_params=self.config.mamba2_cache_params,
+            use_triton_causal_conv=True,
+            max_tokens=max_prefill_buffer_tokens() or None,
+        )
+        if cases:
+            logger.info(
+                "Precompiled Mamba2 prefill kernels (%d cases) in %.1f s",
+                cases,
+                time.perf_counter() - start,
+            )
+
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        # The causal conv1d specializes on the conv cache's strides, which the
+        # state pool fixes; precompile_kernels_after_loading ran before it existed.
+        if get_disagg().disaggregation_mode == "decode":
+            return
+        start = time.perf_counter()
+        cases = precompile_mamba2_prefill_conv_for_cache(
+            self._mamba2_serving_conv_caches(model_runner.attn_backend),
+            chunk_size=self.config.mamba_chunk_size,
+            cache_params=self.config.mamba2_cache_params,
+            max_tokens=max_prefill_buffer_tokens() or None,
+        )
+        if cases:
+            logger.info(
+                "Precompiled Mamba2 causal conv1d for the state pool's conv cache "
+                "(%d cases) in %.1f s",
+                cases,
+                time.perf_counter() - start,
+            )
+
+    def _mamba2_serving_conv_caches(self, attn_backend):
+        """Each Mamba layer's mixer with the conv cache it reads while serving."""
+        from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+
+        if isinstance(attn_backend, TboAttnBackend):
+            attn_backend = attn_backend.primary
+        if not isinstance(attn_backend, HybridLinearAttnBackend) or not isinstance(
+            attn_backend.linear_attn_backend, Mamba2AttnBackend
+        ):
+            return []
+        mamba_backend = attn_backend.linear_attn_backend
+        return [
+            (layer.mixer, mamba_backend.state_layer_cache(layer.layer_id).conv[0])
+            for layer in self.modules()
+            if isinstance(layer, NemotronHMambaDecoderLayer)
+        ]
 
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]], is_mtp: bool = False

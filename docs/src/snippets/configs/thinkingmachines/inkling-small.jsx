@@ -30,7 +30,7 @@ export const config = {
   ],
   nodesOptions: [
     { id: "single",  label: "Single Node" },
-    { id: "multi-2", label: "Multi-Nodes" },
+    { id: "multi-2", label: "Multi-Node" },
   ],
 
   accuracyLabels: [
@@ -104,7 +104,7 @@ export const config = {
             disableReason: "TP=2 is the DGX Spark multi-node recipe (1 GPU × 2 nodes)." },
           4, 8,
           { value: 16, disable: { nodes: ["single"] },
-            disableReason: "TP=16 requires 16 ranks — switch the Deploy panel's Nodes to Multi-Nodes first." },
+            disableReason: "TP=16 requires 16 ranks — switch the Deploy panel's Nodes to Multi-Node first." },
         ]},
       ],
     },
@@ -171,17 +171,15 @@ export const config = {
           ],
           envWhen: { hw: ["gb200", "gb300"] } },
       ],
-      // Router fronting both roles; 8998 = prefill bootstrap port (default).
       router: {
         port: 30080,
         command:
-`python3 -m sglang_router.launch_router \\
-  --pd-disaggregation \\
-  --prefill http://<prefill-host>:{{PREFILL_PORT}} 8998 \\
-  --decode http://<decode-host>:{{DECODE_PORT}} \\
+`sgl-router \\
+  --model-id {{MODEL_NAME}} \\
+  --no-tokenizer \\
+  --worker-urls http://<prefill-host>:{{PREFILL_PORT}} http://<decode-host>:{{DECODE_PORT}} \\
   --host 0.0.0.0 --port {{ROUTER_PORT}} \\
-  --disable-circuit-breaker \\
-  --health-check-interval-secs 999999`,
+  --disable-circuit-breaker`,
       },
     },
 
@@ -191,7 +189,7 @@ export const config = {
         { id: null,       label: "Auto" },
         { id: "file",     label: "File" },
         { id: "mooncake", label: "Mooncake" },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       writePolicies: [
         { id: "auto",          label: "Auto" },
@@ -1032,7 +1030,7 @@ export const config = {
         "--disable-prefill-cuda-graph",
         "--lora-backend triton",
         "--lora-use-virtual-experts",
-        "--max-loras-per-batch {{MAX_LORAS}}",
+        "--max-device-loras {{MAX_LORAS}}",
         "--lora-paths lora0={{ADAPTER_PATH}}",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -1065,7 +1063,7 @@ export const config = {
         "--disable-prefill-cuda-graph",
         "--lora-backend triton",
         "--lora-use-virtual-experts",
-        "--max-loras-per-batch {{MAX_LORAS}}",
+        "--max-device-loras {{MAX_LORAS}}",
         "--lora-paths lora0={{ADAPTER_PATH}}",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -1098,7 +1096,7 @@ export const config = {
         "--disable-prefill-cuda-graph",
         "--lora-backend triton",
         "--lora-use-virtual-experts",
-        "--max-loras-per-batch {{MAX_LORAS}}",
+        "--max-device-loras {{MAX_LORAS}}",
         "--lora-paths lora0={{ADAPTER_PATH}}",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -1131,7 +1129,7 @@ export const config = {
         "--disable-prefill-cuda-graph",
         "--lora-backend triton",
         "--lora-use-virtual-experts",
-        "--max-loras-per-batch {{MAX_LORAS}}",
+        "--max-device-loras {{MAX_LORAS}}",
         "--lora-paths lora0={{ADAPTER_PATH}}",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -1166,7 +1164,7 @@ export const config = {
         "--disable-prefill-cuda-graph",
         "--lora-backend triton",
         "--lora-use-virtual-experts",
-        "--max-loras-per-batch {{MAX_LORAS}}",
+        "--max-device-loras {{MAX_LORAS}}",
         "--lora-paths lora0={{ADAPTER_PATH}}",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -1198,7 +1196,7 @@ export const config = {
         "--disable-prefill-cuda-graph",
         "--lora-backend triton",
         "--lora-use-virtual-experts",
-        "--max-loras-per-batch {{MAX_LORAS}}",
+        "--max-device-loras {{MAX_LORAS}}",
         "--lora-paths lora0={{ADAPTER_PATH}}",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -1233,7 +1231,7 @@ export const config = {
         "--disable-prefill-cuda-graph",
         "--lora-backend triton",
         "--lora-use-virtual-experts",
-        "--max-loras-per-batch {{MAX_LORAS}}",
+        "--max-device-loras {{MAX_LORAS}}",
         "--lora-paths lora0={{ADAPTER_PATH}}",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",

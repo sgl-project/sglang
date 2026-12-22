@@ -19,7 +19,6 @@
 
 import logging
 from array import array
-from functools import lru_cache
 from typing import Iterable, List, Optional, Tuple
 
 import torch
@@ -48,23 +47,26 @@ from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
+    require_vision_tower,
 )
-from sglang.srt.managers.schedule_batch import MultimodalDataItem, MultimodalInputs
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.glm4 import Glm4Model
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
-from sglang.srt.runtime_context import get_mm, get_parallel
-from sglang.srt.utils import add_prefix, is_npu
-from sglang.srt.utils.hf_transformers_utils import get_processor
+from sglang.srt.runtime_context import (
+    get_mm,
+    get_parallel,
+    should_skip_vision_tower,
+)
+from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
-
-cached_get_processor = lru_cache(get_processor)
 
 
 class Glm4vRMSNorm(RMSNorm):
@@ -426,7 +428,7 @@ class Glm4vVisionModel(nn.Module):
             [
                 Glm4vVisionBlock(
                     dim=self.hidden_size,
-                    intermediate_dim=self.out_hidden_size,
+                    intermediate_dim=vision_config.mlp_hidden_size,
                     num_heads=self.num_heads,
                     quant_config=quant_config,
                     prefix=add_prefix(f"blocks.{layer_idx}", prefix),
@@ -459,6 +461,9 @@ class Glm4vVisionModel(nn.Module):
             kernel_size=vision_config.spatial_merge_size,
             stride=vision_config.spatial_merge_size,
         )
+        # One-time NHWC-ordered GEMM weight derived from downsample.weight on
+        # first NPU forward; weights are loaded before any forward runs.
+        self._downsample_linear_weight: Optional[torch.Tensor] = None
         self.post_layernorm = Glm4vRMSNorm(
             vision_config.hidden_size, eps=vision_config.rms_norm_eps
         )
@@ -525,7 +530,21 @@ class Glm4vVisionModel(nn.Module):
         ).cumsum(dim=0, dtype=torch.int32)
         cu_seqlens = torch.cat([cu_seqlens.new_zeros(1), cu_seqlens])
 
-        seqlens = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
+        # Prepare the CPU cumulative lengths once per vision forward: every
+        # ViT block reuses the same list for Ascend FIA instead of copying
+        # cu_seqlens back from the device per block.
+        actual_seq_lengths_cpu = None
+        metadata_max_seqlen = None
+        if is_npu():
+            # cu_seqlens must be on cpu because of npu_flash_attention_unpad operator restriction
+            cu_seqlens = cu_seqlens.to(device="cpu", dtype=torch.int32)
+            cu_cpu = cu_seqlens.tolist()
+            actual_seq_lengths_cpu = cu_cpu[1:]
+            seqlens = [end - start for start, end in zip(cu_cpu[:-1], cu_cpu[1:])]
+            metadata_max_seqlen = max(seqlens)
+        else:
+            seqlens = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
+
         x = self.embeddings(
             x, seqlens, grid_thw, image_type_ids[:, 0], image_type_ids[:, 1]
         )
@@ -533,12 +552,11 @@ class Glm4vVisionModel(nn.Module):
         rotary_pos_emb_cos = torch.cat([rotary_pos_emb_cos, rotary_pos_emb_cos], dim=-1)
         rotary_pos_emb_sin = torch.cat([rotary_pos_emb_sin, rotary_pos_emb_sin], dim=-1)
 
-        # cu_seqlens must be on cpu because of npu_flash_attention_unpad operator restriction
-        if is_npu():
-            cu_seqlens = cu_seqlens.to("cpu")
-
         forward_metadata = prepare_vision_attention_metadata(
-            cu_seqlens, device=self.device
+            cu_seqlens,
+            device=self.device,
+            max_seqlen=metadata_max_seqlen,
+            actual_seq_lengths_cpu=actual_seq_lengths_cpu,
         )
 
         # x.shape: (s, b, d) where b=1 for vision processing
@@ -556,14 +574,27 @@ class Glm4vVisionModel(nn.Module):
         # adapter
         x = self.post_layernorm(x)
         x = x.view(-1, self.spatial_merge_size, self.spatial_merge_size, x.shape[-1])
-        x = x.permute(0, 3, 1, 2)
-        x = self.downsample(x).view(-1, self.out_hidden_size)
+        if is_npu():
+            # kernel == stride conv is a GEMM over flattened (h, w, c); the
+            # NHWC input is already in that order, so skip the NCHW permute
+            # and layout copy entirely. Equivalent within fp16 rounding to
+            # the Conv2d path (verified against an FP32 reference).
+            weight = self._downsample_linear_weight
+            if weight is None:
+                w = self.downsample.weight
+                weight = w.permute(0, 2, 3, 1).reshape(w.shape[0], -1).contiguous()
+                self._downsample_linear_weight = weight
+            x = F.linear(x.reshape(x.shape[0], -1), weight, self.downsample.bias)
+        else:
+            x = self.downsample(x.permute(0, 3, 1, 2)).view(-1, self.out_hidden_size)
         x = self.merger(x)
 
         return x
 
 
 class Glm4vForConditionalGeneration(nn.Module):
+    vision_weight_prefixes = ("visual.",)
+
     def __init__(
         self,
         config: Glm4vConfig,
@@ -576,12 +607,16 @@ class Glm4vForConditionalGeneration(nn.Module):
         self.config = config
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
         vision_utils.update_vit_attn_dummy_heads_config(self.config)
-        self.visual = Glm4vVisionModel(
-            config.vision_config,
-            quant_config=quant_config,
-            prefix=add_prefix("visual", prefix),
-            use_data_parallel=self.use_data_parallel,
-        )
+        vision_utils.update_vit_mlp_dummy_neurons_config(self.config)
+        if should_skip_vision_tower(config):
+            self.visual = None
+        else:
+            self.visual = Glm4vVisionModel(
+                config.vision_config,
+                quant_config=quant_config,
+                prefix=add_prefix("visual", prefix),
+                use_data_parallel=self.use_data_parallel,
+            )
 
         self.model = Glm4Model(
             config,
@@ -615,6 +650,7 @@ class Glm4vForConditionalGeneration(nn.Module):
         return pad_mm_tokens(input_ids, mm_inputs)
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        require_vision_tower(self.visual, type(self).__name__)
         # in GLM-V, last dim is the same
         pixel_values = torch.cat([item.feature for item in items], dim=0).type(
             self.visual.dtype
@@ -631,6 +667,7 @@ class Glm4vForConditionalGeneration(nn.Module):
         return image_embeds
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        require_vision_tower(self.visual, type(self).__name__)
         # in GLM-V, last dim is the same
         pixel_values = torch.cat([item.feature for item in items], dim=0).type(
             self.visual.dtype
@@ -776,6 +813,8 @@ class Glm4vForConditionalGeneration(nn.Module):
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
+            if "visual" in name and self.visual is None:
+                continue
             if "language_model" in name:
                 name = name.replace(r"model.language_model.", r"model.")
             if "model.visual." in name:
@@ -802,18 +841,14 @@ class Glm4vForConditionalGeneration(nn.Module):
                     # adapt to VisionAttention
                     name = name.replace(r"attn.qkv.", r"attn.qkv_proj.")
 
-                try:
-                    # Skip loading extra bias for GPTQ models.
-                    if name.endswith(".bias") and name not in params_dict:
-                        continue
+                # Skip loading extra bias for GPTQ models.
+                if name.endswith(".bias") and name not in params_dict:
+                    continue
 
-                    if name not in params_dict:
-                        continue
+                if name not in params_dict:
+                    continue
 
-                    param = params_dict[name]
-                except KeyError:
-                    print(params_dict.keys())
-                    raise
+                param = params_dict[name]
 
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 if "visual" in name:

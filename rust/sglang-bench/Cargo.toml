@@ -1,9 +1,10 @@
 [package]
 name = "sglang-bench"
-description = "Serving benchmark client: the Rust port of python/sglang/benchmark/serving.py"
+description = "Serving benchmark client: the Rust port of python/sglang/benchmark/server_traffic.py"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 # Consumed by python/setup.py: registers this crate as a PyO3 extension module
 # of the main sglang wheel at the given import path. debug = false keeps
@@ -50,7 +51,7 @@ reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls",
     "stream",
 ] }
-tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+tokenizers = { version = "=1.0.0", features = ["regex"] }
 
 [dev-dependencies]
 # The gRPC end-to-end test hosts a tonic mock of the api.v1 service.

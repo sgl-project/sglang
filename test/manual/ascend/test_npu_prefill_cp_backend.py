@@ -21,6 +21,9 @@ from unittest.mock import patch
 
 import torch
 
+# Load the Transformers patches before installing the torch_npu test double.
+import sglang.srt.hf_transformers  # noqa: F401
+
 # Mock NPU-only modules before importing the source module.
 for _ in (
     "torch_npu",
@@ -28,6 +31,8 @@ for _ in (
     "sgl_kernel_npu",
     "sgl_kernel_npu.attention",
     "sgl_kernel_npu.attention.sinks_attention",
+    "sgl_kernel_npu.operators",
+    "sgl_kernel_npu.operators.attention",
     "sglang.srt.speculative",
     "sglang.srt.speculative.decoupled_spec_io",
     "sglang.srt.speculative.spec_info",
@@ -56,7 +61,7 @@ class _RecordingStrategy:
         self.cp_size = cp_size
         self.kv_calls = []
 
-    def materialize_full_kv(self, forward_batch, layer, k, v, swa_loc=None):
+    def materialize_full_kv(self, forward_batch, layer, k, v, window_locs=None):
         self.kv_calls.append((tuple(k.shape), tuple(v.shape)))
 
 
@@ -93,7 +98,7 @@ class TestCPKVWrite(unittest.TestCase):
         pool = _RecordingPool()
         with patch.object(ascend_backend, "get_cp_strategy", return_value=strategy):
             _cp_allgather_and_save_kv_npu(
-                self.batch, self.layer, self.k, self.v, 2, pool, swa_loc=None
+                self.batch, self.layer, self.k, self.v, 2, pool, window_locs=None
             )
         self.assertEqual(len(strategy.kv_calls), 1)
         self.assertEqual(strategy.kv_calls[0], ((3, 8, 128), (3, 8, 128)))
@@ -105,7 +110,7 @@ class TestCPKVWrite(unittest.TestCase):
         pool = _RecordingPool()
         with patch.object(ascend_backend, "get_cp_strategy", return_value=strategy):
             _cp_allgather_and_save_kv_npu(
-                self.batch, self.layer, self.k, self.v, 1, pool, swa_loc=None
+                self.batch, self.layer, self.k, self.v, 1, pool, window_locs=None
             )
         self.assertEqual(strategy.kv_calls, [])
         self.assertEqual(pool.calls, [((3, 8, 128), (3, 8, 128))])
@@ -168,8 +173,8 @@ class TestDoCpAttnFia(unittest.TestCase):
         strategy = ZigzagCPStrategy(cp_size=2)
         with patch.object(ascend_backend, "get_cp_strategy", return_value=strategy):
             with patch.object(
-                ascend_backend.torch_npu,
-                "npu_fused_infer_attention_score",
+                ascend_backend,
+                "fused_infer_attention_score",
                 self._fia,
             ):
                 return self.backend.do_cp_attn_fia(

@@ -23,6 +23,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
 from sglang.srt.configs.model_config import get_mimo_v2_fused_qkv_expected_tp_size
 from sglang.srt.distributed.utils import get_group_rank_size
@@ -46,9 +47,9 @@ from sglang.srt.layers.layer_boundary import (
 )
 from sglang.srt.layers.layer_boundary.fusions.cutedsl import (
     CuteDSLFusion,
-    MoeDeferredFinalize,
     install_cutedsl_fusion,
 )
+from sglang.srt.layers.layer_boundary.fusions.moe_finalize import MoeDeferredFinalize
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
@@ -59,10 +60,7 @@ from sglang.srt.layers.linear import (
     resolve_linear_parallel_group,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
-from sglang.srt.layers.moe import (
-    get_moe_a2a_backend,
-    get_moe_runner_backend,
-)
+from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.moe.ep_moe.layer import DeepEPMoE, get_moe_impl_class
 from sglang.srt.layers.moe.topk import (
     TopK,
@@ -73,6 +71,7 @@ from sglang.srt.layers.moe.topk import (
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     is_deepep_class_backend,
+    is_draft_moe_model,
     sum_post_experts_output,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -83,6 +82,8 @@ from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
+from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -91,12 +92,9 @@ from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
+    require_vision_tower,
 )
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalInputs,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
@@ -104,23 +102,31 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.mimo_audio import AudioEncoderMixin, MiMoAudioEncoderConfig
 from sglang.srt.models.mimo_vl import MiMoVisionTransformer, MiMoVLVisionConfig
+from sglang.srt.models.utils import configure_dflash_capture
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_exec,
-    get_flags,
     get_forward,
     get_parallel,
+    should_skip_vision_tower,
 )
-from sglang.srt.utils import (
-    LazyValue,
-    add_prefix,
-    ceil_align,
-    is_non_idle_and_non_empty,
-    make_pp_layers,
-)
+from sglang.srt.utils import LazyValue, ceil_align
 
 MiMoV2Config = None
 
 logger = logging.getLogger(__name__)
+
+# Minimum m (num_tokens) from which the HPC-Ops bf16xfp32 router GEMM is at
+# least as fast as cublas, benchmarked per router shape
+# (hidden_size, n_routed_experts) on H100; below it the dispatcher falls back.
+# Opt-in via SGLANG_OPT_BF16_FP32_GEMM_ALGO=hpc, for two reasons: the split
+# fp32 weight moves router logits by up to ~1e-4, enough to reorder near-tied
+# experts so generations are not bit-identical to the cublas path, and the
+# cached weight split rejects online weight updates.
+_MIMO_V2_ROUTER_HPC_GEMM_MIN_M = {
+    # MiMo-V2.5-Flash: 4096 hidden size, 256 routed experts.
+    (4096, 256): 8,
+}
 
 
 def load_mimo_v2_qkv_proj_weight(
@@ -184,13 +190,16 @@ def load_mimo_v2_qkv_proj_weight(
 
 
 def _get_ckpt_qkv_shard_sizes(config, layer_name, ckpt_tp):
-    m = re.search(r"layers\.(\d+)\.", layer_name)
-    if m is None:
-        return None
-    layer_id = int(m.group(1))
+    if ".mtp_block." in layer_name:
+        # The MTP draft block (MiMoV2MTPLayer) is a sliding-window attention layer.
+        is_swa = True
+    else:
+        m = re.search(r"layers\.(\d+)\.", layer_name)
+        if m is None:
+            return None
+        layer_id = int(m.group(1))
 
-    pattern = getattr(config, "hybrid_layer_pattern", None)
-    is_swa = pattern is not None and pattern[layer_id] == 1
+        is_swa = config.hybrid_layer_pattern[layer_id] == 1
 
     if is_swa:
         nh = config.swa_num_attention_heads
@@ -251,7 +260,6 @@ def _resolve_deferred_qkv_scale_inv(
 
         weight_rows = weight_data.shape[0]
         rows_per_ckpt_shard = weight_rows // shards_per_rank
-        block_k = ckpt_scale.shape[1]
 
         device = weight_data.device
         dequant_shards = []
@@ -384,20 +392,27 @@ class MoEGate(nn.Module):
             torch.empty((config.n_routed_experts, config.hidden_size), dtype=self.dtype)
         )
         if config.topk_method == "noaux_tc":
-            correction_bias_dtype = (
-                torch.bfloat16
-                if quant_config is not None
-                and quant_config.get_name() == "modelopt_fp4"
-                and get_moe_runner_backend().is_flashinfer_trtllm()
-                else torch.float32
-            )
             self.e_score_correction_bias = nn.Parameter(
-                torch.empty((config.n_routed_experts), dtype=correction_bias_dtype)
+                torch.empty((config.n_routed_experts), dtype=torch.float32)
             )
         else:
             self.e_score_correction_bias = None
+        self.hpc_kernel_min_m = (
+            _MIMO_V2_ROUTER_HPC_GEMM_MIN_M.get(
+                (config.hidden_size, config.n_routed_experts)
+            )
+            if self.dtype == torch.float32
+            and envs.SGLANG_OPT_BF16_FP32_GEMM_ALGO.get() == "hpc"
+            else None
+        )
 
     def forward(self, hidden_states):
+        if self.hpc_kernel_min_m is not None:
+            return linear_bf16_fp32(
+                hidden_states,
+                self.weight,
+                hpc_kernel_min_m=self.hpc_kernel_min_m,
+            )
         if self.dtype != torch.float32 and hidden_states.is_cuda:
             return torch.mm(
                 hidden_states.to(self.dtype),
@@ -488,11 +503,11 @@ class MiMoV2MoE(nn.Module):
             self.experts.quant_method, Mxfp4FlashinferTrtllmMoEMethod
         )
         self._uses_expert_remap = (
-            not get_flags().moe.in_speculative_scope and is_expert_remapping_enabled()
+            not is_draft_moe_model() and is_expert_remapping_enabled()
         )
         use_bypassed_topk = (
             uses_cutedsl_ar_fusion()
-            and not get_flags().moe.in_speculative_scope
+            and not is_draft_moe_model()
             and not self._uses_expert_remap
             and not get_exec().features.enable_return_routed_experts
             and get_exec().moe.expert_distribution_recorder_mode is None
@@ -514,7 +529,9 @@ class MiMoV2MoE(nn.Module):
 
         # todo : implement tbo forward needed
         self._enable_a2a_moe = (
-            is_deepep_class_backend() or get_moe_a2a_backend().is_ascend_fuseep()
+            is_deepep_class_backend()
+            or get_moe_a2a_backend().is_ascend_ops()
+            or get_moe_a2a_backend().is_ascend_fuseep()
         )
         if self._enable_a2a_moe:
             # TODO: we will support tp < ep in the future
@@ -600,9 +617,7 @@ class MiMoV2MoE(nn.Module):
         return final_hidden_states
 
     def op_gate(self, state):
-        if is_non_idle_and_non_empty(
-            state.forward_batch.forward_mode, state.hidden_states_mlp_input
-        ):
+        if state.hidden_states_mlp_input.shape[0] > 0:
             # router_logits: (num_tokens, n_experts)
             state.router_logits = self.gate(state.hidden_states_mlp_input)
         else:
@@ -708,6 +723,9 @@ class MiMoV2Attention(nn.Module):
         self.v_size = self.num_kv_heads * self.v_head_dim
 
         self.v_scale = v_scale
+        # Set once attention_value_scale has been folded into o_proj weights,
+        # disabling the runtime V multiply (see _fold_attention_value_scale_into_o_proj).
+        self.v_scale_folded = False
 
         self.scaling = self.head_dim**-0.5
 
@@ -785,7 +803,7 @@ class MiMoV2Attention(nn.Module):
         q, k, v = qkv.split([self.q_size, self.k_size, self.v_size], dim=-1)
 
         q, k = self.rotary_emb(positions, q, k)
-        if self.v_scale is not None:
+        if self.v_scale is not None and not self.v_scale_folded:
             v = v * self.v_scale
 
         inner_state = q, k, v, forward_batch
@@ -809,7 +827,9 @@ class MiMoV2Attention(nn.Module):
             qkv,
             positions,
             get_attn_backend().get_fused_kv_write_buffers(self.attn, forward_batch),
-            value_scale=1.0 if self.v_scale is None else self.v_scale,
+            value_scale=(
+                1.0 if self.v_scale is None or self.v_scale_folded else self.v_scale
+            ),
         )
         if query is None:
             return None
@@ -844,7 +864,7 @@ class MiMoV2Attention(nn.Module):
         q, k = self.rotary_emb(positions, q, k)
         # [t, h, d]
 
-        if self.v_scale is not None:
+        if self.v_scale is not None and not self.v_scale_folded:
             v = v * self.v_scale
         attn_output = self.attn(q, k, v, forward_batch, sinks=self.attention_sink_bias)
         output, _ = self.o_proj(attn_output)
@@ -952,7 +972,7 @@ class MiMoV2DecoderLayer(nn.Module):
         attn, ffn = self.stage_facts(config, layer_id)
         fusions = (
             CuteDSLFusion()
-            if uses_cutedsl_ar_fusion() and not get_flags().moe.in_speculative_scope
+            if uses_cutedsl_ar_fusion() and not is_draft_moe_model()
             else None
         )
         self.attn_boundary, self.ffn_boundary = append_stages(
@@ -1122,12 +1142,6 @@ class MiMoV2Model(nn.Module):
                 include_shared_expert=False,
             )
 
-    def get_input_embedding(self, input_ids: torch.Tensor) -> torch.Tensor:
-        if hasattr(self.config, "scale_emb"):
-            return self.get_input_embeddings()(input_ids) * self.config.scale_emb
-        else:
-            return self.get_input_embeddings()(input_ids)
-
     def get_input_embeddings(self) -> nn.Embedding:
         return self.embed_tokens
 
@@ -1257,9 +1271,14 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
     # Prefixes for weight routing in encoder_only/language_only modes
     _LANGUAGE_WEIGHT_PREFIXES = ("model.", "lm_head.")
     _VISION_WEIGHT_PREFIXES = ("visual.", "vision_model.")
-    # ``audio_`` already covers ``audio_encoder.`` so a single prefix is enough.
-    _AUDIO_WEIGHT_PREFIXES = ("audio_",)
-    _AUDIO_WEIGHT_SUBSTRING = "speech_embeddings"
+    _AUDIO_WEIGHT_PREFIXES = (
+        "audio_",
+        "input_local_transformer.",
+        "speech_embeddings.",
+        "speech_group_downcast.",
+        "projection.",
+    )
+    vision_weight_prefixes = _VISION_WEIGHT_PREFIXES + _AUDIO_WEIGHT_PREFIXES
 
     def __init__(
         self,
@@ -1300,9 +1319,12 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
         vision_config = getattr(config, "vision_config", None)
         audio_config = getattr(config, "audio_config", None)
         self._is_multimodal = vision_config is not None and audio_config is not None
-        # Always build vision/audio encoders so P can fall back to local
-        # encoding when the EPD encoder is unreachable.
-        if self._is_multimodal:
+        self._skip_vision = should_skip_vision_tower(config)
+        self.visual = None
+        self.audio_tokenizer = None
+        # Always build vision/audio encoders on non-decode workers so P can fall
+        # back to local encoding when the EPD encoder is unreachable.
+        if self._is_multimodal and not self._skip_vision:
             if hasattr(vision_config, "to_dict"):
                 vision_config = vision_config.to_dict()
             if hasattr(audio_config, "to_dict"):
@@ -1332,12 +1354,6 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
     def routed_experts_weights_of_layer(self):
         return self._routed_experts_weights_of_layer.value
 
-    def get_input_embedding(self, input_ids: torch.Tensor) -> torch.Tensor:
-        assert self.model is not None, (
-            "get_input_embedding() is not available in encoder_only mode"
-        )
-        return self.model.get_input_embedding(input_ids)
-
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
 
@@ -1351,22 +1367,24 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
         return self._encoder_processor.preprocess_for_encoder(mm_data, modality)
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        visual = require_vision_tower(self.visual, type(self).__name__)
         pixel_values = torch.cat([item.feature for item in items], dim=0).type(
-            self.visual.dtype
+            visual.dtype
         )
         image_grid_thw = torch.cat([item.image_grid_thw for item in items], dim=0)
         assert pixel_values.dim() == 2, pixel_values.dim()
         assert image_grid_thw.dim() == 2, image_grid_thw.dim()
-        return self.visual(pixel_values, grid_thw=image_grid_thw)
+        return visual(pixel_values, grid_thw=image_grid_thw)
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        visual = require_vision_tower(self.visual, type(self).__name__)
         pixel_values = torch.cat([item.feature for item in items], dim=0).type(
-            self.visual.dtype
+            visual.dtype
         )
         video_grid_thw = torch.cat([item.video_grid_thw for item in items], dim=0)
         assert pixel_values.dim() == 2, pixel_values.dim()
         assert video_grid_thw.dim() == 2, video_grid_thw.dim()
-        return self.visual(pixel_values, grid_thw=video_grid_thw)
+        return visual(pixel_values, grid_thw=video_grid_thw)
 
     @torch.inference_mode()
     def encode_video_audio(self, mm_inputs: Dict) -> Optional[torch.Tensor]:
@@ -1502,15 +1520,7 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
         if not self.pp_group.is_last_rank:
             return
 
-        if layer_ids is None:
-            raise ValueError(
-                "DFLASH requires explicit layer_ids for aux hidden capture."
-            )
-
-        self.capture_aux_hidden_states = True
-        # target_layer_ids are "after layer X" ids; capture before layer X+1,
-        # matching the draft's extract_context_feature (offset=1).
-        self.model.layers_to_capture = [val + 1 for val in layer_ids]
+        configure_dflash_capture(self, layer_ids)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         stacked_params_mapping = [
@@ -1541,12 +1551,11 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
 
         for name, loaded_weight in weights:
             is_vision_weight = name.startswith(self._VISION_WEIGHT_PREFIXES)
-            is_audio_weight = (
-                name.startswith(self._AUDIO_WEIGHT_PREFIXES)
-                or self._AUDIO_WEIGHT_SUBSTRING in name
-            )
+            is_audio_weight = name.startswith(self._AUDIO_WEIGHT_PREFIXES)
 
-            if not self._is_multimodal and (is_vision_weight or is_audio_weight):
+            if (is_vision_weight or is_audio_weight) and (
+                not self._is_multimodal or self._skip_vision
+            ):
                 continue
 
             if self.config.encoder_only and name.startswith(
@@ -1584,7 +1593,7 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
                     continue
                 param = params_dict[name]
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                if self._AUDIO_WEIGHT_SUBSTRING in name:
+                if name.startswith("speech_embeddings."):
                     weight_loader(param, loaded_weight[: param.shape[0], :])
                 else:
                     weight_loader(param, loaded_weight)
@@ -1760,6 +1769,44 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
                 expected_fused_tp_size,
                 config=self.config,
                 model=self,
+            )
+
+        self._fold_attention_value_scale_into_o_proj()
+
+    def _fold_attention_value_scale_into_o_proj(self) -> None:
+        """Fold ``attention_value_scale`` into the o_proj weights.
+
+        Attention is linear in V: ``softmax(qk) @ (s*V) == s * (softmax(qk) @ V)``,
+        so scaling every o_proj weight by s reproduces the runtime
+        ``v = v * v_scale`` exactly while removing one Muls kernel per layer on
+        the NPU decode path. Only applies to floating-point (unquantized)
+        o_proj weights; quantized ones keep the runtime multiply. KV caches
+        then hold unscaled V, which stays self-consistent because every
+        consumer of V goes through this layer's (folded) o_proj.
+        """
+        v_scale = getattr(self.config, "attention_value_scale", None)
+        if v_scale is None:
+            return
+        folded = skipped = 0
+        for layer in self.model.layers:
+            attn = layer.self_attn
+            weight = attn.o_proj.weight
+            if weight.dtype in (torch.float16, torch.bfloat16, torch.float32):
+                weight.data.mul_(v_scale)
+                attn.v_scale_folded = True
+                folded += 1
+            else:
+                skipped += 1
+        if folded:
+            logger.info(
+                f"Folded attention_value_scale={v_scale} into {folded} o_proj "
+                "weight(s); runtime V scaling disabled for them."
+            )
+        if skipped:
+            logger.warning(
+                f"attention_value_scale={v_scale} kept as runtime multiply for "
+                f"{skipped} layer(s) with non-fp16/bf16/fp32 o_proj (cannot "
+                "fold into quantized weights)."
             )
 
     def get_embed_and_head(self):

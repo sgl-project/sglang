@@ -41,6 +41,8 @@ class WindowLayout(msgspec.Struct, frozen=True):
     history_src: torch.Tensor
     commit_mask: torch.Tensor
     size: int
+    # Rows address the ring itself (indices / write_loc are ring rows); no workspace.
+    direct: bool = False
 
     def leading_rows(self, num_rows: int) -> "WindowLayout":
         """The layout of the live queries; a prefill CUDA graph pads the rest."""
@@ -212,6 +214,54 @@ def window_layout(
     )
 
 
+def direct_window_layout(
+    req,
+    pos,
+    *,
+    capacity: int,
+    window: int = 128,
+    floor: Optional[torch.Tensor] = None,
+):
+    """Window layout over the per-request ring (row ``req * capacity + pos % capacity``).
+
+    Only for forwards whose rows are each request's newest positions (decode,
+    target-verify): with ``capacity >= window + rows_per_request - 1`` a row this
+    forward writes never aliases a row another of its queries still reads, so the
+    store can land in the ring before attention."""
+    n = pos.numel()
+    if n == 0:
+        raise ValueError("request-window layout needs at least one query")
+    req = req.to(torch.int64)
+    pos = pos.to(torch.int64)
+    device = pos.device
+    seen_pos = pos[:, None] - torch.arange(window, device=device)
+    valid = seen_pos >= 0
+    if floor is not None:
+        valid &= seen_pos >= floor.to(torch.int64)[:, None]
+    indices = torch.where(valid, req[:, None] * capacity + seen_pos % capacity, -1).to(
+        torch.int32
+    )
+    lengths = valid.sum(-1).to(torch.int32)
+    write_loc = (req * capacity + pos % capacity).to(torch.int32)
+    empty = torch.empty(0, dtype=torch.int64, device=device)
+    no_rows = torch.empty(0, dtype=torch.bool, device=device)
+    return WindowLayout(
+        req,
+        pos,
+        write_loc,
+        indices,
+        lengths,
+        empty,
+        empty,
+        empty,
+        no_rows,
+        empty,
+        no_rows,
+        0,
+        direct=True,
+    )
+
+
 def copy_packed_tokens(src, dst, src_loc, dst_loc, *, page_size, layout=KVLayout.V4):
     """Move tokens between paged buffers of ``layout``: a data row and a scale row."""
     if not src_loc.numel():
@@ -223,45 +273,121 @@ def _capturing() -> bool:
     return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
 
 
-class RequestWindow:
-    def __init__(
-        self,
-        pool_factory,
-        *,
-        num_slots,
-        layers,
-        page_size,
-        capacity,
-        workspace_rows: Optional[int] = None,
-    ):
-        self.capacity = ((capacity + page_size - 1) // page_size) * page_size
-        self.page_size = page_size
-        self.pool_factory = pool_factory
-        self.num_slots = num_slots
-        self.rows = num_slots * self.capacity
+class PackedWindowView(msgspec.Struct, frozen=True, kw_only=True):
+    """Nonallocating view of packed pages consumed by attention and PD."""
 
-        self.state = pool_factory(self.rows + page_size, layers)
+    size: int
+    page_size: int
+    kv_layout: KVLayout
+    dtype: torch.dtype
+    kv_buffer: tuple[torch.Tensor, ...]
+
+    @property
+    def kv_cache_total_dim(self) -> int:
+        """Packed bytes per token in the attention kernel's paged view."""
+        return self.kv_layout.bytes_per_token
+
+
+class RequestWindowSpec(msgspec.Struct, frozen=True, kw_only=True):
+    """Request-owned ring and fixed workspace extents, including padding pages."""
+
+    num_slots: int
+    layers: int
+    page_size: int
+    capacity: int
+    workspace_rows: int
+    kv_layout: KVLayout
+
+    def __post_init__(self):
+        if (
+            min(
+                self.num_slots,
+                self.layers,
+                self.page_size,
+                self.capacity,
+                self.workspace_rows,
+            )
+            < 1
+        ):
+            raise ValueError("request-window extents must be positive")
+        if self.capacity % self.page_size or self.workspace_rows % self.page_size:
+            raise ValueError("request-window extents must contain whole pages")
+
+    @property
+    def state_pages(self):
+        # The historical state pool reserves a dummy page in its requested size
+        # and another in the backing. PD page numbering includes both.
+        return self.num_slots * self.capacity // self.page_size + 2
+
+    @property
+    def tag_rows(self):
+        return self.num_slots * self.capacity + self.page_size
+
+    @property
+    def workspace_pages(self):
+        return self.workspace_rows // self.page_size + 1
+
+    @property
+    def nbytes(self):
+        page_bytes = self.kv_layout.page_bytes(self.page_size)
+        return (
+            self.layers * self.state_pages + self.workspace_pages
+        ) * page_bytes + self.layers * self.tag_rows * 8
+
+    @classmethod
+    def create(
+        cls, *, num_slots, layers, page_size, capacity, workspace_rows, kv_layout
+    ):
+        return cls(
+            num_slots=num_slots,
+            layers=layers,
+            page_size=page_size,
+            capacity=-(-capacity // page_size) * page_size,
+            workspace_rows=-(-workspace_rows // page_size) * page_size,
+            kv_layout=kv_layout,
+        )
+
+
+def request_window_workspace_rows(
+    num_slots: int, window: int, draft_tokens: int
+) -> int:
+    from sglang.srt.layers.dp_attention import get_cuda_graph_max_batch_size
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+    from sglang.srt.runtime_context import get_exec, get_schedule
+
+    graph_config = get_exec().graph.cuda_graph_config
+    prefill = graph_config.prefill if graph_config is not None else None
+    graph_rows = (
+        get_cuda_graph_max_batch_size(max(prefill.bs))
+        if prefill is not None and prefill.backend == Backend.BREAKABLE and prefill.bs
+        else 0
+    )
+    return (num_slots + 1) * window + max(
+        get_schedule().chunked_prefill_size or 0,
+        graph_rows,
+        (num_slots + 1) * (1 + draft_tokens),
+    )
+
+
+class RequestWindow:
+    def __init__(self, spec: RequestWindowSpec, *, state, tags, workspace):
+        self.spec = spec
+        self.capacity = spec.capacity
+        self.page_size = spec.page_size
+        self.num_slots = spec.num_slots
+        self.rows = spec.num_slots * spec.capacity
+        self.state = state
         self.zero_row = self.rows
         self.sink_row = self.rows + 1
-        self.tags = torch.full(
-            (layers, self.rows + page_size),
-            -1,
-            dtype=torch.int64,
-            device=self.state.kv_buffer[0].device,
-        )
-        self.workspace = None
-        if workspace_rows:
-            self._ensure_workspace(workspace_rows)
+        if tags.shape != (spec.layers, spec.tag_rows):
+            raise ValueError("request-window tags do not match the declared extent")
+        self.tags = tags
+        self.workspace = workspace
         self.layout = None
         self.prepared = None
         self._idle_layout = None
-
-    def _ensure_workspace(self, rows: int) -> None:
-        if self.workspace is not None and self.workspace.size >= rows:
-            return
-        assert not _capturing(), "request-window workspace must be sized before capture"
-        size = ((rows + self.page_size - 1) // self.page_size) * self.page_size
-        self.workspace = self.pool_factory(size, 1)
+        self._tags_layout = None
+        self._tags_layer = -1
 
     def row_loc(self, slots, positions):
         return slots * self.capacity + positions % self.capacity
@@ -284,16 +410,14 @@ class RequestWindow:
     def activate(self, layout):
         if self.layout is layout:
             return
-        self.layout = layout
-        self.prepared = None
-        if self.workspace is None:
-            self._ensure_workspace(layout.size)
-        elif self.workspace.size < layout.size:
+        if self.workspace.size < layout.size:
             # Captured graphs hold the workspace address; growing it strands them.
             raise RuntimeError(
                 f"request-window workspace too small: {self.workspace.size} rows "
                 f"for a layout of {layout.size}"
             )
+        self.layout = layout
+        self.prepared = None
 
     def activate_idle(self, num_rows: int) -> torch.Tensor:
         """Activate a layout for an idle forward, whose attention metadata is
@@ -323,6 +447,8 @@ class RequestWindow:
         self.prepared = None
 
     def buffer(self, layer):
+        if _is_hip and self.layout is not None and self.layout.direct:
+            return self.state.kv_buffer[layer]
         # The runner's capture scope includes eager warmups before CUDA capture
         # starts, so the phase is part of the key: leaving the scope revalidates.
         in_capture = get_is_capture_mode() or _capturing()
@@ -353,6 +479,14 @@ class RequestWindow:
 
     def commit(self, layer):
         layout = self.layout
+        if _is_hip and layout.direct:
+            # The store already wrote the ring. Every layer gets the same rows, so
+            # one tag update at the forward's first layer covers all of them.
+            if self._tags_layout is not layout or layer <= self._tags_layer:
+                self.tags[:, layout.write_loc.to(torch.int64)] = layout.pos
+                self._tags_layout = layout
+            self._tags_layer = layer
+            return
         commit_packed_rows(
             self.buffer(layer),
             self.state.kv_buffer[layer],

@@ -2,23 +2,34 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=24, suite="base-a-test-cpu")
-register_cpu_ci(est_time=6, suite="stage-b-test-cpu-intel")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="extra-test-cpu-intel")
 
+import dataclasses
 import unittest
+from functools import partial
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import torch
 
-from sglang.srt.constrained.base_grammar_backend import GrammarMask
-from sglang.srt.sampling.custom_logit_processor import DisallowedTokensLogitsProcessor
-from sglang.srt.sampling.sampling_batch_info import (
-    ProcessorEntry,
-    SamplingBatchInfo,
-    merge_bias_tensor,
+from sglang.srt.environ import envs
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.sampling.custom_logit_processor import (
+    UOCR_PAGE_GUARD_PROCESSOR,
+    DisallowedTokensLogitsProcessor,
 )
-from sglang.srt.sampling.sampling_params import TOP_K_ALL
+from sglang.srt.sampling.grammar_mask import build_grammar_mask
+from sglang.srt.sampling.penalties import PenaltyRows
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
+from sglang.srt.sampling.sampling_params_pool import SamplingRows
+from sglang.srt.sampling.sampling_pipeline import (
+    SamplingPipeline,
+    VerifyStep,
+    _adjust_before_watermark,
+)
+from sglang.srt.sampling.verify_rows import VerifyRows
+from sglang.test.sampling_test_utils import dense_logit_bias_rows
 from sglang.test.test_utils import CustomTestCase
 
 VOCAB_SIZE = 32
@@ -26,24 +37,22 @@ DEVICE = "cpu"
 
 
 # Helper: construct a minimal SamplingBatchInfo
-def _make_info(batch_size=2, **overrides):
+def _tables_step(additive, scaling=None):
+    """A step whose penalty tables are given."""
+    step = SimpleNamespace(logit_penalties=lambda: (additive, scaling))
+    step.apply = partial(PenaltyRows.apply, step)
+    return step
+
+
+def _make_info(**overrides):
     """Create a SamplingBatchInfo with sane defaults for testing."""
-    defaults = dict(
-        temperatures=torch.ones(batch_size, 1),
-        top_ps=torch.ones(batch_size),
-        top_ks=torch.full((batch_size,), TOP_K_ALL, dtype=torch.int32),
-        min_ps=torch.zeros(batch_size),
-        is_all_greedy=False,
-        is_any_greedy=False,
-        need_top_p_sampling=False,
-        need_top_k_sampling=False,
-        need_min_p_sampling=False,
-        vocab_size=VOCAB_SIZE,
-        device=DEVICE,
-        penalizer_orchestrator=MagicMock(is_required=False),
-    )
-    defaults.update(overrides)
-    return SamplingBatchInfo(**defaults)
+    return SamplingBatchInfo(vocab_size=VOCAB_SIZE, device=DEVICE, **overrides)
+
+
+def _rows(**overrides):
+    """Gathered rows with no seeds, penalties, or watermark unless given."""
+    rows = SamplingRows(**dict.fromkeys(SamplingRows._fields))
+    return rows._replace(**{"facts": SamplingFacts(), **overrides})
 
 
 def _serial_batched_fill(entries, vocab_mask):
@@ -51,226 +60,245 @@ def _serial_batched_fill(entries, vocab_mask):
         entry.grammar.fill_vocab_mask(vocab_mask, entry.row)
 
 
-class TestMergeBiasTensor(CustomTestCase):
-    def test_both_none_returns_none(self):
-        """Test that merging two None tensors returns None."""
-        result = merge_bias_tensor(None, None, 2, 3, DEVICE, 0.0)
-        self.assertIsNone(result)
-
-    def test_both_present_concatenates(self):
-        """Test that two present tensors are concatenated along batch dim."""
-        lhs = torch.ones(2, VOCAB_SIZE)
-        rhs = torch.zeros(3, VOCAB_SIZE)
-        result = merge_bias_tensor(lhs, rhs, 2, 3, DEVICE, 0.0)
-        self.assertEqual(result.shape, (5, VOCAB_SIZE))
-        self.assertEqual(result[0, 0].item(), 1.0)
-        self.assertEqual(result[3, 0].item(), 0.0)
-
-    def test_lhs_none_fills_default(self):
-        """Test that missing lhs is filled with default value before concatenation."""
-        rhs = torch.ones(3, VOCAB_SIZE)
-        result = merge_bias_tensor(None, rhs, 2, 3, DEVICE, 0.0)
-        self.assertEqual(result.shape, (5, VOCAB_SIZE))
-        # First 2 rows filled with default (0.0)
-        self.assertEqual(result[0, 0].item(), 0.0)
-        # Last 3 rows from rhs
-        self.assertEqual(result[2, 0].item(), 1.0)
-
-    def test_rhs_none_fills_default(self):
-        """Test that missing rhs is filled with default value before concatenation."""
-        lhs = torch.ones(2, VOCAB_SIZE)
-        result = merge_bias_tensor(lhs, None, 2, 3, DEVICE, 0.0)
-        self.assertEqual(result.shape, (5, VOCAB_SIZE))
-        self.assertEqual(result[0, 0].item(), 1.0)
-        # Last 3 rows filled with default (0.0)
-        self.assertEqual(result[3, 0].item(), 0.0)
-
-    def test_custom_default_value(self):
-        """Test that a custom default (-1.0) fills the missing lhs rows."""
-        rhs = torch.ones(1, VOCAB_SIZE)
-        result = merge_bias_tensor(None, rhs, 2, 1, DEVICE, -1.0)
-        self.assertEqual(result[0, 0].item(), -1.0)
-        self.assertEqual(result[1, 0].item(), -1.0)
-        self.assertEqual(result[2, 0].item(), 1.0)
+def _grammar(vocab_mask, apply_vocab_mask):
+    """An active grammar whose step mask is `vocab_mask`."""
+    grammar = MagicMock(finished=False)
+    grammar.is_terminated.return_value = False
+    grammar.allocate_vocab_mask.return_value = vocab_mask
+    grammar.move_vocab_mask.side_effect = lambda mask, device: mask
+    grammar.apply_vocab_mask.side_effect = apply_vocab_mask
+    return grammar
 
 
-class TestSamplingMaskBatchIndices(CustomTestCase):
-    def test_filter_and_merge_preserve_support_logprob_modes(self):
-        info = _make_info(
-            batch_size=3,
-            return_sampling_masks=[True, True, False],
-            return_sampling_support_logprobs=[False, True, False],
-            sampling_mask_batch_indices=torch.tensor([0, 1]),
+# SamplingPipeline
+class TestSamplingPipelineOrder(CustomTestCase):
+    def test_sample_runs_every_stage_in_one_fixed_order(self):
+        """The NaN probe reads the model's logits before the stages, which run in
+        non-speculative sampling's order; the custom processor and sanitize also
+        process the watermark's logprob logits."""
+        events = []
+        info = _make_info()
+        info.grammars = [
+            _grammar(
+                torch.zeros(1, 4),
+                lambda logits, vocab_mask: events.append("grammar"),
+            )
+        ]
+        info.penalties = SimpleNamespace(
+            apply=lambda logits: events.append("penalty"),
+            commit=lambda token_ids: events.append("penalty commit"),
         )
-        info.filter_batch([1, 2], torch.tensor([1, 2]))
-        self.assertEqual(info.return_sampling_support_logprobs, [True, False])
-        self.assertEqual(info.sampling_support_logprobs_capture_indices.tolist(), [0])
+        logits_output = LogitsProcessorOutput(next_token_logits=torch.zeros(1, 4))
+        logprob_logits = torch.zeros(1, 4)
 
-        other = _make_info(
-            batch_size=2,
-            return_sampling_masks=[True, True],
-            return_sampling_support_logprobs=[False, True],
-            sampling_mask_batch_indices=torch.tensor([0, 1]),
+        def named(logits):
+            return "logits" if logits is logits_output.next_token_logits else "logprob"
+
+        class Watermark:
+            request_filtered_rows = None
+
+            def sample_if_fused(self, logits, *, keep_logits):
+                return None
+
+            def apply(self, logits, *, keep_logits):
+                events.append("watermark")
+                return logprob_logits
+
+            def commit(self, token_ids):
+                events.append("watermark commit")
+
+        def sampler(*args, logprob_logits):
+            events.append("sampler")
+            return torch.tensor([0])
+
+        pipeline = SamplingPipeline(
+            sampler=sampler,
+            watermark=SimpleNamespace(bind_sample=lambda forward_batch: Watermark()),
         )
-        info.merge_batch(other)
-        self.assertEqual(
-            info.return_sampling_support_logprobs,
-            [True, False, False, True],
+        forward_batch = SimpleNamespace(
+            sampling_info=info,
+            return_logprob=True,
+            top_logprobs_nums=[0],
+            token_ids_logprobs=[None],
+            positions=torch.tensor([0]),
+            forward_mode=SimpleNamespace(is_decode=lambda: True),
         )
-        self.assertEqual(
-            info.sampling_support_logprobs_capture_indices.tolist(), [0, 2]
-        )
-
-    def test_filter_removes_last_opted_in_row_then_merge_restores_capture(self):
-        info = _make_info(
-            batch_size=2,
-            return_sampling_masks=[False, True],
-            sampling_mask_batch_indices=torch.tensor([1]),
-        )
-        info.filter_batch([0], torch.tensor([0]))
-        self.assertIsNone(info.sampling_mask_batch_indices)
-        other = _make_info(
-            batch_size=1,
-            return_sampling_masks=[True],
-            sampling_mask_batch_indices=torch.tensor([0]),
-        )
-        info.merge_batch(other)
-        self.assertEqual(info.return_sampling_masks, [False, True])
-        self.assertEqual(info.sampling_mask_batch_indices.tolist(), [1])
-
-    def test_filter_rebuilds_row_indices(self):
-        info = _make_info(
-            batch_size=4,
-            return_sampling_masks=[False, True, False, True],
-            sampling_mask_batch_indices=torch.tensor([1, 3]),
-        )
-
-        info.filter_batch([1, 2, 3], torch.tensor([1, 2, 3]))
-
-        self.assertEqual(info.return_sampling_masks, [True, False, True])
-        self.assertEqual(info.sampling_mask_batch_indices.tolist(), [0, 2])
-
-    def test_merge_offsets_rhs_row_indices(self):
-        lhs = _make_info(
-            batch_size=2,
-            return_sampling_masks=[False, True],
-            sampling_mask_batch_indices=torch.tensor([1]),
-        )
-        rhs = _make_info(
-            batch_size=3,
-            return_sampling_masks=[True, False, True],
-            sampling_mask_batch_indices=torch.tensor([0, 2]),
-        )
-
-        lhs.merge_batch(rhs)
-
-        self.assertEqual(lhs.return_sampling_masks, [False, True, True, False, True])
-        self.assertEqual(lhs.sampling_mask_batch_indices.tolist(), [1, 2, 4])
-
-
-class TestMergeCustomLogitProcessor(CustomTestCase):
-    def test_merge_preserves_processors_and_offsets_rows(self):
-        proc_a, proc_b = MagicMock(), MagicMock()
-        for left_rows, right_rows, expected in (
-            ({}, {}, {}),
-            ({1: [0]}, {1: [0, 2]}, {1: [0, 2, 4]}),
-            ({1: [0]}, {2: [0]}, {1: [0], 2: [2]}),
-            ({}, {2: [0]}, {2: [2]}),
-            ({1: [1]}, {}, {1: [1]}),
+        info.facts = SamplingFacts(custom_logit_processor=True)
+        module = "sglang.srt.sampling.sampling_pipeline"
+        with (
+            patch(
+                f"{module}.apply_logit_bias",
+                side_effect=lambda *args, **kwargs: events.append("logit_bias"),
+            ),
+            patch(
+                f"{module}.apply_custom_logit_processor",
+                side_effect=lambda logits, info, **kwargs: events.append(
+                    f"custom {named(logits)}"
+                ),
+            ),
+            patch(
+                f"{module}.sanitize_nan_logits",
+                side_effect=lambda logits, msg: events.append(
+                    f"sanitize {named(logits)}"
+                ),
+            ),
+            patch(
+                f"{module}.maybe_detect_nan",
+                side_effect=lambda logits, msg: events.append(f"probe {named(logits)}"),
+            ),
         ):
-            with self.subTest(left=left_rows, right=right_rows):
-                infos = []
-                for size, rows in ((2, left_rows), (3, right_rows)):
-                    infos.append(
-                        _make_info(
-                            batch_size=size,
-                            has_custom_logit_processor=bool(rows),
-                            custom_logit_processor={
-                                key: ProcessorEntry(
-                                    processor=proc_a if key == 1 else proc_b,
-                                    rows=values,
-                                    indices=torch.tensor(values, dtype=torch.long),
-                                )
-                                for key, values in rows.items()
-                            }
-                            or None,
-                            custom_params=[None] * size if rows else None,
-                        )
+            pipeline.sample(
+                logits_output, forward_batch, observer=None, graph_token_ids=None
+            )
+
+        self.assertEqual(
+            events,
+            [
+                "probe logits",
+                "penalty",
+                "grammar",
+                "logit_bias",
+                "watermark",
+                "custom logits",
+                "custom logprob",
+                "sanitize logits",
+                "sanitize logprob",
+                "sampler",
+                "watermark commit",
+                "penalty commit",
+            ],
+        )
+
+    def test_verify_runs_the_watermark_before_the_custom_processor(self):
+        """Verify probes the target's logits, then runs sampling's order; the
+        custom processor, with the rows' uncommitted output ids, and sanitize also
+        process the unwatermarked logits the watermark keeps for the logprobs."""
+        events = []
+        logits = torch.zeros(2, 4)
+        watermarked = torch.zeros(2, 4)
+        uncommitted_output_ids = [[], [0]]
+
+        def apply_watermark(logits, *, sampling_info, **kwargs):
+            events.append("watermark")
+            return watermarked
+
+        step = VerifyStep(
+            batch=SimpleNamespace(
+                sampling_info=_make_info(
+                    facts=SamplingFacts(custom_logit_processor=True)
+                ),
+                reqs=[],
+                req_pool_indices=None,
+                return_logprob=False,
+                forward_mode=SimpleNamespace(is_idle=lambda: False),
+            ),
+            rows=VerifyRows.block(torch.zeros(1, 2, dtype=torch.long)),
+            watermark=SimpleNamespace(
+                apply=apply_watermark, request_filtered_rows=None
+            ),
+        )
+
+        module = "sglang.srt.sampling.sampling_pipeline"
+        with (
+            patch(
+                f"{module}.apply_logit_bias",
+                side_effect=lambda *args, **kwargs: events.append("logit_bias"),
+            ),
+            patch(
+                f"{module}.apply_custom_logit_processor",
+                side_effect=lambda t, info, **kwargs: events.append(
+                    "custom "
+                    + ("logits" if t is logits else "watermarked")
+                    + (
+                        ""
+                        if kwargs["uncommitted_output_ids"] is uncommitted_output_ids
+                        else " no uncommitted ids"
                     )
-                left, right = infos
-                original_indices = {
-                    key: entry.indices
-                    for key, entry in (left.custom_logit_processor or {}).items()
-                }
+                ),
+            ),
+            patch(
+                f"{module}.sanitize_nan_logits",
+                side_effect=lambda t, msg: events.append(
+                    "sanitize " + ("logits" if t is logits else "watermarked")
+                ),
+            ),
+            patch(
+                f"{module}.maybe_detect_nan",
+                side_effect=lambda t, msg: events.append(
+                    "probe " + ("logits" if t is logits else "other")
+                ),
+            ),
+        ):
+            verify_logits, _ = step.adjust(
+                SimpleNamespace(
+                    next_token_logits=logits, gather_vocab_shard=lambda: logits
+                ),
+                host_tree=SimpleNamespace(
+                    uncommitted_output_ids=lambda pending: uncommitted_output_ids
+                ),
+                barrier=None,
+            )
 
-                left.merge_batch(right)
+        self.assertIs(verify_logits, watermarked)
+        self.assertEqual(
+            events,
+            [
+                "probe logits",
+                "logit_bias",
+                "watermark",
+                "custom watermarked",
+                "custom logits",
+                "sanitize watermarked",
+                "sanitize logits",
+            ],
+        )
 
-                self.assertEqual(set(left.custom_logit_processor or {}), set(expected))
-                for key, expected_rows in expected.items():
-                    entry = left.custom_logit_processor[key]
-                    self.assertEqual(entry.rows, expected_rows)
-                    self.assertEqual(entry.indices.tolist(), expected_rows)
-                    if key not in right_rows:
-                        self.assertIs(entry.indices, original_indices[key])
-                    self.assertIs(entry.processor, proc_a if key == 1 else proc_b)
+    def test_sampler_draws_request_filtered_rows_unfiltered(self):
+        """Rows whose request filters the watermark already ran reach the sampler
+        with top_p=1 and min_p=0; the batch keeps its params."""
+        filters = dict(
+            top_ps=torch.tensor([0.75, 0.5]), min_ps=torch.tensor([0.25, 0.125])
+        )
 
+        class Watermark:
+            request_filtered_rows = torch.tensor([0])
 
-# apply_logits_bias
-class TestApplyLogitsBias(CustomTestCase):
-    def test_applies_additive_penalties(self):
-        """Test that pre-accumulated additive penalties are added to logits."""
-        info = _make_info(batch_size=1)
-        info.acc_additive_penalties = torch.tensor([[-1.0] * VOCAB_SIZE])
-        logits = torch.zeros(1, VOCAB_SIZE)
-        info.apply_logits_bias(logits)
-        self.assertAlmostEqual(logits[0, 0].item(), -1.0, places=5)
+            def sample_if_fused(self, logits, *, keep_logits):
+                return None
 
-    def test_applies_logit_bias(self):
-        """Test that per-token logit_bias is added to logits."""
-        info = _make_info(batch_size=1)
-        bias = torch.zeros(1, VOCAB_SIZE)
-        bias[0, 5] = 10.0
-        info.logit_bias = bias
-        logits = torch.zeros(1, VOCAB_SIZE)
-        info.apply_logits_bias(logits)
-        self.assertAlmostEqual(logits[0, 5].item(), 10.0, places=5)
-        self.assertAlmostEqual(logits[0, 0].item(), 0.0, places=5)
+            def apply(self, logits, *, keep_logits=False, **kwargs):
+                return logits
 
-    def test_applies_vocab_mask(self):
-        """Test that a grammar_mask gets applied to the logits."""
-        info = _make_info(batch_size=1)
-        grammar = MagicMock()
-        info.grammar_mask = GrammarMask(grammar, torch.ones(1, VOCAB_SIZE))
-        logits = torch.zeros(1, VOCAB_SIZE)
-        info.apply_logits_bias(logits)
-        grammar.apply_vocab_mask.assert_called_once()
+            def commit(self, token_ids):
+                pass
 
-    def test_applies_penalizer_orchestrator(self):
-        """Test that a required orchestrator's apply() is called on logits."""
-        orch = MagicMock(is_required=True)
-        info = _make_info(batch_size=1, penalizer_orchestrator=orch)
-        logits = torch.zeros(1, VOCAB_SIZE)
-        info.apply_logits_bias(logits)
-        orch.apply.assert_called_once_with(logits)
+        drawn_with = []
 
-    def test_no_bias_no_change(self):
-        """Test that logits stay unchanged when no bias sources are set."""
-        info = _make_info(batch_size=1)
-        info.acc_additive_penalties = None
-        info.logit_bias = None
-        info.grammar_mask = None
-        logits = torch.zeros(1, VOCAB_SIZE)
-        original = logits.clone()
-        info.apply_logits_bias(logits)
-        self.assertTrue(torch.equal(logits, original))
+        def sampler(logits_output, sampler_info, *args, **kwargs):
+            drawn_with.append(sampler_info)
+            return torch.tensor([0, 0])
 
-    def test_apply_logits_bias_without_penalizer_orchestrator(self):
-        info = _make_info(batch_size=1, penalizer_orchestrator=None)
-        logits = torch.zeros(1, VOCAB_SIZE)
-
-        info.apply_logits_bias(logits)
-
-        self.assertTrue(torch.equal(logits, torch.zeros_like(logits)))
+        info = _make_info(**filters)
+        pipeline = SamplingPipeline(
+            sampler=sampler,
+            watermark=SimpleNamespace(bind_sample=lambda forward_batch: Watermark()),
+        )
+        pipeline.sample(
+            LogitsProcessorOutput(next_token_logits=torch.zeros(2, 4)),
+            SimpleNamespace(
+                sampling_info=info,
+                return_logprob=False,
+                top_logprobs_nums=None,
+                token_ids_logprobs=None,
+                positions=torch.zeros(2),
+                forward_mode=SimpleNamespace(is_decode=lambda: True),
+            ),
+            observer=None,
+            graph_token_ids=None,
+        )
+        self.assertEqual(drawn_with[0].top_ps.tolist(), [1.0, 0.5])
+        self.assertEqual(drawn_with[0].min_ps.tolist(), [0.0, 0.125])
+        self.assertEqual(info.top_ps.tolist(), [0.75, 0.5])
 
     def test_observer_sees_production_constraint_boundary(self):
         events = []
@@ -280,17 +308,17 @@ class TestApplyLogitsBias(CustomTestCase):
                 events.append(("before", logits.clone()))
                 return object()
 
-        grammar = MagicMock()
-        grammar.apply_vocab_mask.side_effect = lambda logits, vocab_mask: logits.fill_(
-            -4.0
+        grammar = _grammar(
+            torch.ones(1, VOCAB_SIZE),
+            lambda logits, vocab_mask: logits.fill_(-4.0),
         )
-        info = _make_info(batch_size=1)
-        info.acc_additive_penalties = torch.ones(1, VOCAB_SIZE)
-        info.grammar_mask = GrammarMask(grammar, torch.ones(1, VOCAB_SIZE))
-        info.logit_bias = torch.full((1, VOCAB_SIZE), 2.0)
+        info = _make_info()
+        info.penalties = _tables_step(torch.ones(1, VOCAB_SIZE))
+        info.grammars = [grammar]
+        info.logit_bias = dense_logit_bias_rows(torch.full((1, VOCAB_SIZE), 2.0))
         logits = torch.zeros(1, VOCAB_SIZE)
 
-        state = info.apply_logits_bias_with_observer(logits, observer=Observer())
+        state = _adjust_before_watermark(logits, info, observer=Observer())
 
         self.assertIsNotNone(state)
         self.assertTrue(torch.equal(events[0][1], torch.ones_like(logits)))
@@ -304,22 +332,19 @@ class TestApplyLogitsBias(CustomTestCase):
                 return object()
 
         def make_info():
-            grammar = MagicMock()
-            grammar.apply_vocab_mask.side_effect = lambda logits, vocab_mask: (
-                logits.add_(vocab_mask)
-            )
-            info = _make_info(batch_size=1)
-            info.acc_additive_penalties = torch.linspace(
-                -0.5, 0.5, VOCAB_SIZE
-            ).unsqueeze(0)
-            info.acc_scaling_penalties = torch.linspace(1.0, 1.5, VOCAB_SIZE).unsqueeze(
-                0
-            )
-            info.grammar_mask = GrammarMask(
-                grammar,
+            grammar = _grammar(
                 torch.linspace(-2.0, 0.0, VOCAB_SIZE).unsqueeze(0),
+                lambda logits, vocab_mask: logits.add_(vocab_mask),
             )
-            info.logit_bias = torch.linspace(0.0, 1.0, VOCAB_SIZE).unsqueeze(0)
+            info = _make_info()
+            info.penalties = _tables_step(
+                torch.linspace(-0.5, 0.5, VOCAB_SIZE).unsqueeze(0),
+                torch.linspace(1.0, 1.5, VOCAB_SIZE).unsqueeze(0),
+            )
+            info.grammars = [grammar]
+            info.logit_bias = dense_logit_bias_rows(
+                torch.linspace(0.0, 1.0, VOCAB_SIZE).unsqueeze(0)
+            )
             return info
 
         ordinary = make_info()
@@ -327,70 +352,19 @@ class TestApplyLogitsBias(CustomTestCase):
         ordinary_logits = torch.linspace(-3.0, 3.0, VOCAB_SIZE).unsqueeze(0)
         observed_logits = ordinary_logits.clone()
 
-        ordinary.apply_logits_bias(ordinary_logits)
-        observed.apply_logits_bias_with_observer(
-            observed_logits,
-            observer=Observer(),
-        )
+        _adjust_before_watermark(ordinary_logits, ordinary, observer=None)
+        _adjust_before_watermark(observed_logits, observed, observer=Observer())
 
         self.assertTrue(torch.equal(observed_logits, ordinary_logits))
 
 
-# update_penalties
-class TestUpdatePenalties(CustomTestCase):
-    def test_required_creates_penalties_tensor(self):
-        """Test that update_penalties allocates a zero tensor and calls orchestrator methods."""
-        orch = MagicMock(is_required=True)
-        orch.accumulate_scaling_penalties.return_value = None
-        info = _make_info(batch_size=2, penalizer_orchestrator=orch)
-        info.update_penalties()
-        self.assertIsNotNone(info.acc_additive_penalties)
-        self.assertEqual(info.acc_additive_penalties.shape, (2, VOCAB_SIZE))
-        orch.accumulate_additive_penalties.assert_called_once_with(
-            info.acc_additive_penalties
-        )
-        orch.accumulate_scaling_penalties.assert_called_once()
-
-    def test_not_required_sets_none(self):
-        """Test that update_penalties sets acc_additive_penalties to None when not required."""
-        orch = MagicMock(is_required=False)
-        info = _make_info(batch_size=2, penalizer_orchestrator=orch)
-        info.update_penalties()
-        self.assertIsNone(info.acc_additive_penalties)
-
-
-# update_regex_vocab_mask
-class TestUpdateRegexVocabMask(CustomTestCase):
-    def test_no_grammars_clears_mask(self):
-        """Test that None grammars clears the grammar_mask."""
-        info = _make_info(batch_size=1)
-        info.grammars = None
-        info.update_regex_vocab_mask()
-        self.assertIsNone(info.grammar_mask)
-
-    def test_empty_grammars_clears_mask(self):
-        """Test that empty grammars list clears the grammar_mask."""
-        info = _make_info(batch_size=1)
-        info.grammars = []
-        info.update_regex_vocab_mask()
-        self.assertIsNone(info.grammar_mask)
-
-    def test_with_grammars_allocates_and_fills(self):
-        """Test that an active grammar gets allocate, fill, and move called."""
-        grammar = MagicMock()
-        grammar.finished = False
-        grammar.is_terminated.return_value = False
-        grammar.fill_vocab_mask_batched.side_effect = _serial_batched_fill
-        grammar.allocate_vocab_mask.return_value = torch.zeros(1, VOCAB_SIZE)
-        grammar.move_vocab_mask.return_value = torch.zeros(1, VOCAB_SIZE)
-        info = _make_info(batch_size=1)
-        info.grammars = [grammar]
-        info.update_regex_vocab_mask()
-        grammar.allocate_vocab_mask.assert_called_once()
-        grammar.fill_vocab_mask_batched.assert_called_once()
-        grammar.fill_vocab_mask.assert_called_once()
-        grammar.move_vocab_mask.assert_called_once()
-        self.assertIs(info.grammar_mask.grammar, grammar)
+# build_grammar_mask
+class TestBuildGrammarMask(CustomTestCase):
+    def test_no_grammars_builds_no_mask(self):
+        for grammars in (None, []):
+            self.assertIsNone(
+                build_grammar_mask(grammars, vocab_size=VOCAB_SIZE, device=DEVICE)
+            )
 
     def test_mixed_grammars_only_active_fills(self):
         """Test that finished, terminated, and None grammars are skipped."""
@@ -398,8 +372,8 @@ class TestUpdateRegexVocabMask(CustomTestCase):
         active.finished = False
         active.is_terminated.return_value = False
         active.fill_vocab_mask_batched.side_effect = _serial_batched_fill
-        active.allocate_vocab_mask.return_value = torch.zeros(3, VOCAB_SIZE)
-        active.move_vocab_mask.return_value = torch.zeros(3, VOCAB_SIZE)
+        active.allocate_vocab_mask.return_value = torch.zeros(4, VOCAB_SIZE)
+        active.move_vocab_mask.return_value = torch.zeros(4, VOCAB_SIZE)
 
         finished = MagicMock()
         finished.finished = True
@@ -408,12 +382,12 @@ class TestUpdateRegexVocabMask(CustomTestCase):
         terminated.finished = False
         terminated.is_terminated.return_value = True
 
-        info = _make_info(batch_size=3)
-        info.grammars = [active, finished, terminated]
-        info.update_regex_vocab_mask()
+        build_grammar_mask(
+            [None, active, finished, terminated], vocab_size=VOCAB_SIZE, device=DEVICE
+        )
 
         active.fill_vocab_mask_batched.assert_called_once()
-        active.fill_vocab_mask.assert_called_once()
+        active.fill_vocab_mask.assert_called_once_with(ANY, 1)
         finished.fill_vocab_mask.assert_not_called()
         terminated.fill_vocab_mask.assert_not_called()
 
@@ -429,9 +403,7 @@ class TestUpdateRegexVocabMask(CustomTestCase):
         other.finished = False
         other.is_terminated.return_value = False
 
-        info = _make_info(batch_size=2)
-        info.grammars = [active, other]
-        info.update_regex_vocab_mask()
+        build_grammar_mask([active, other], vocab_size=VOCAB_SIZE, device=DEVICE)
 
         # The batched call happened with both active rows; serial fill skipped.
         active.fill_vocab_mask_batched.assert_called_once()
@@ -441,256 +413,35 @@ class TestUpdateRegexVocabMask(CustomTestCase):
         other.fill_vocab_mask.assert_not_called()
 
 
-# filter_batch
-class TestFilterBatch(CustomTestCase):
-    def test_filter_keeps_correct_indices(self):
-        """Test that filter retains rows at indices 0 and 2, dropping index 1."""
-        info = _make_info(batch_size=3)
-        info.temperatures = torch.tensor([[1.0], [2.0], [3.0]])
-        info.top_ps = torch.tensor([0.9, 0.8, 0.7])
-        info.top_ks = torch.tensor([10, 20, 30], dtype=torch.int32)
-        info.min_ps = torch.tensor([0.0, 0.1, 0.2])
-        info.logit_bias = torch.ones(3, VOCAB_SIZE)
-        keep = torch.tensor([0, 2])
-        info.filter_batch([0, 2], keep)
-        self.assertEqual(len(info), 2)
-        self.assertAlmostEqual(info.temperatures[0, 0].item(), 1.0)
-        self.assertAlmostEqual(info.temperatures[1, 0].item(), 3.0)
-        self.assertAlmostEqual(info.top_ps[1].item(), 0.7)
-        # logit_bias should also be filtered
-        self.assertEqual(info.logit_bias.shape, (2, VOCAB_SIZE))
-
-    def test_filter_keeps_max_top_k_as_upper_bound(self):
-        info = _make_info(
-            batch_size=3,
-            top_ks=torch.tensor([10, 50, 30], dtype=torch.int32),
-            max_top_k=50,
-        )
-        info.filter_batch([0, 2], torch.tensor([0, 2]))
-        self.assertEqual(info.max_top_k, 50)
-        self.assertGreaterEqual(info.max_top_k, int(info.top_ks.max()))
-
-    def test_filter_with_custom_logit_processor(self):
-        proc = MagicMock()
-        info = _make_info(batch_size=3)
-        info.has_custom_logit_processor = True
-        info.custom_logit_processor = {
-            42: ProcessorEntry(
-                processor=proc, rows=[0, 2], indices=torch.tensor([0, 2])
-            )
-        }
-        info.custom_params = [{"a": 1}, {"b": 2}, {"c": 3}]
-        keep = torch.tensor([0, 2])
-        info.filter_batch([0, 2], keep)
-        self.assertEqual(info.custom_params, [{"a": 1}, {"c": 3}])
-        entry = info.custom_logit_processor[42]
-        self.assertEqual(entry.rows, [0, 1])
-        self.assertEqual(entry.indices.tolist(), entry.rows)
-
-    def test_filter_reuses_indices_only_when_rows_are_unchanged(self):
-        for keep, expected_rows in (([0, 1], [0, 1]), ([1, 2], [0]), ([2], [])):
-            with self.subTest(keep=keep):
-                original_indices = torch.tensor([0, 1])
-                info = _make_info(
-                    batch_size=3,
-                    has_custom_logit_processor=True,
-                    custom_logit_processor={
-                        42: ProcessorEntry(
-                            processor=MagicMock(),
-                            rows=[0, 1],
-                            indices=original_indices,
-                        )
-                    },
-                    custom_params=[None] * 3,
-                )
-                info.filter_batch(keep, torch.tensor(keep))
-                if not expected_rows:
-                    self.assertIsNone(info.custom_logit_processor)
-                    continue
-                entry = info.custom_logit_processor[42]
-                self.assertEqual(entry.rows, expected_rows)
-                self.assertEqual(entry.indices.tolist(), expected_rows)
-                if expected_rows == [0, 1]:
-                    self.assertIs(entry.indices, original_indices)
-                else:
-                    self.assertIsNot(entry.indices, original_indices)
-
-    def test_filter_merge_preserves_per_token_params(self):
-        from sglang.srt.layers.sampler import apply_custom_logit_processor
-
-        def processor(logits, params):
-            for row, param in zip(logits, params, strict=True):
-                row.fill_(param["value"])
-            return logits
-
-        info = _make_info(
-            batch_size=3,
-            has_custom_logit_processor=True,
-            custom_logit_processor={
-                42: ProcessorEntry(
-                    processor=processor, rows=[0, 2], indices=torch.tensor([0, 2])
-                )
-            },
-            custom_params=[{"value": 10}, None, {"value": 20}],
-        )
-        info.filter_batch([2, 1, 0], torch.tensor([2, 1, 0]))
-        info.merge_batch(
-            _make_info(
-                batch_size=1,
-                has_custom_logit_processor=True,
-                custom_logit_processor={
-                    42: ProcessorEntry(
-                        processor=processor, rows=[0], indices=torch.tensor([0])
-                    )
-                },
-                custom_params=[{"value": 30}],
-            )
-        )
-        entry = info.custom_logit_processor[42]
-        self.assertEqual(entry.rows, [0, 2, 3])
-        self.assertEqual(entry.indices.tolist(), entry.rows)
-        for width in (1, 3):
-            with self.subTest(width=width):
-                logits = torch.zeros(4 * width, VOCAB_SIZE)
-                apply_custom_logit_processor(logits, info, width)
-                expected = torch.tensor([20, 0, 10, 30]).repeat_interleave(width)
-                self.assertTrue(torch.equal(logits[:, 0], expected))
-
-    def test_filter_removes_all_custom_processors(self):
-        """Test cleanup when filter removes all requests using a processor."""
-        proc = MagicMock()
-        info = _make_info(batch_size=3)
-        info.has_custom_logit_processor = True
-        info.custom_logit_processor = {
-            42: ProcessorEntry(processor=proc, rows=[1], indices=torch.tensor([1]))
-        }
-        info.custom_params = [None, {"x": 1}, None]
-        keep = torch.tensor([0, 2])
-        info.filter_batch([0, 2], keep)
-        self.assertFalse(info.has_custom_logit_processor)
-        self.assertIsNone(info.custom_logit_processor)
-
-    def test_filter_with_none_sampling_seed(self):
-        """Test that filter preserves None sampling_seed without error."""
-        info = _make_info(batch_size=3)
-        info.sampling_seed = None
-        keep = torch.tensor([1])
-        info.filter_batch([1], keep)
-        self.assertIsNone(info.sampling_seed)
-
-
-# merge_batch
-class TestMergeBatch(CustomTestCase):
-    def test_merge_concatenates_tensors(self):
-        """Test that merge concatenates temperature tensors from both batches."""
-        info1 = _make_info(batch_size=2)
-        info1.temperatures = torch.tensor([[1.0], [2.0]])
-        info2 = _make_info(batch_size=1)
-        info2.temperatures = torch.tensor([[3.0]])
-        info1.merge_batch(info2)
-        self.assertEqual(len(info1), 3)
-        self.assertAlmostEqual(info1.temperatures[2, 0].item(), 3.0)
-
-    def test_merge_combines_flags(self):
-        """Test that merge ANDs is_all_greedy and ORs need_*_sampling flags."""
-        info1 = _make_info(
-            is_all_greedy=True,
-            need_top_p_sampling=False,
-            need_top_k_sampling=False,
-            need_min_p_sampling=False,
-            npu_top_k_top_p_eligible=True,
-        )
-        info2 = _make_info(
-            is_all_greedy=False,
-            need_top_p_sampling=True,
-            need_top_k_sampling=True,
-            need_min_p_sampling=True,
-            npu_top_k_top_p_eligible=False,
-        )
-        info1.merge_batch(info2)
-        self.assertFalse(info1.is_all_greedy)  # AND semantics
-        self.assertTrue(info1.need_top_p_sampling)  # OR semantics
-        self.assertTrue(info1.need_top_k_sampling)  # OR semantics
-        self.assertTrue(info1.need_min_p_sampling)  # OR semantics
-        self.assertFalse(info1.npu_top_k_top_p_eligible)  # AND semantics
-
-    def test_merge_max_top_k(self):
-        cases = (((20, 50), 50), ((50, 20), 50), ((20, None), None), ((None, 20), None))
-        for (lhs, rhs), expected in cases:
-            with self.subTest(lhs=lhs, rhs=rhs):
-                info1 = _make_info(max_top_k=lhs)
-                info1.merge_batch(_make_info(max_top_k=rhs))
-                self.assertEqual(info1.max_top_k, expected)
-
-    def test_merge_with_logit_bias(self):
-        """Test that merge pads missing logit_bias with zeros before concatenation."""
-        info1 = _make_info(batch_size=1)
-        info1.logit_bias = torch.ones(1, VOCAB_SIZE)
-        info2 = _make_info(batch_size=1)
-        info2.logit_bias = None
-        info1.merge_batch(info2)
-        self.assertEqual(info1.logit_bias.shape, (2, VOCAB_SIZE))
-
-    def test_merge_with_custom_logit_processor(self):
-        """Test that merge combines processors when only one side has them."""
-        proc = MagicMock()
-        info1 = _make_info(batch_size=1)
-        info1.has_custom_logit_processor = True
-        info1.custom_logit_processor = {
-            1: ProcessorEntry(processor=proc, rows=[0], indices=torch.tensor([0]))
-        }
-        info1.custom_params = [{"a": 1}]
-        info2 = _make_info(batch_size=1)
-        info2.has_custom_logit_processor = False
-        info2.custom_logit_processor = None
-        info2.custom_params = None
-        info1.merge_batch(info2)
-        self.assertTrue(info1.has_custom_logit_processor)
-        self.assertEqual(len(info1.custom_params), 2)
-
-    def test_merge_with_none_sampling_seed(self):
-        """Test that merge preserves None when both sampling_seeds are None."""
-        info1 = _make_info(batch_size=1)
-        info1.sampling_seed = None
-        info2 = _make_info(batch_size=1)
-        info2.sampling_seed = None
-        info1.merge_batch(info2)
-        self.assertIsNone(info1.sampling_seed)
-
-    def test_merge_with_both_sampling_seeds(self):
-        """Test that merge concatenates both sampling_seed tensors."""
-        info1 = _make_info(batch_size=2)
-        info1.sampling_seed = torch.tensor([10, 20], dtype=torch.int64)
-        info2 = _make_info(batch_size=1)
-        info2.sampling_seed = torch.tensor([30], dtype=torch.int64)
-        info1.merge_batch(info2)
-        self.assertEqual(info1.sampling_seed.shape[0], 3)
-        self.assertEqual(info1.sampling_seed[0].item(), 10)
-        self.assertEqual(info1.sampling_seed[1].item(), 20)
-        self.assertEqual(info1.sampling_seed[2].item(), 30)
-
-
 # copy_for_forward
 class TestCopyForForward(CustomTestCase):
-    def test_returns_copy_without_orchestrator(self):
-        """Test that copy_for_forward returns a copy with orchestrator set to None."""
-        orch = MagicMock(is_required=False)
-        info = _make_info(batch_size=1, penalizer_orchestrator=orch)
+    def test_copy_matches_dataclasses_replace(self):
+        """The one-dict-update copy holds exactly what dataclasses.replace holds,
+        and leaves the step's penalty tables to sampling."""
+        info = _make_info()
+        step = MagicMock()
+        info.penalties = step
         copied = info.copy_for_forward()
-        self.assertIsNone(copied.penalizer_orchestrator)
-        # Original should still have orchestrator
-        self.assertIsNotNone(info.penalizer_orchestrator)
+        replaced = dataclasses.replace(info)
+        step.logit_penalties.assert_not_called()
+        self.assertIs(type(copied), SamplingBatchInfo)
+        self.assertIsNot(copied, info)
+        self.assertEqual(copied.__dict__.keys(), replaced.__dict__.keys())
+        for name, value in replaced.__dict__.items():
+            self.assertIs(copied.__dict__[name], value, name)
+        # The copy skips __init__: a __post_init__ or an init=False field would
+        # make it differ from dataclasses.replace.
+        self.assertNotIn("__post_init__", dir(SamplingBatchInfo))
+        self.assertTrue(all(f.init for f in dataclasses.fields(SamplingBatchInfo)))
 
 
-# from_schedule_batch
-class TestFromScheduleBatch(CustomTestCase):
+class TestStepBuilds(CustomTestCase):
     def setUp(self):
         super().setUp()
-        # from_schedule_batch reads these two flags from the exec bag; give
-        # each test a mutable stand-in so it does not depend on a published
-        # (or leaked) process context.
+        # These read a flag from the exec bag; give each test a mutable
+        # stand-in so it does not depend on a published (or leaked) process
+        # context.
         self._exec_ns = SimpleNamespace(
-            deterministic=SimpleNamespace(enable_deterministic_inference=False),
             features=SimpleNamespace(enable_custom_logit_processor=False),
         )
         exec_patch = patch(
@@ -702,164 +453,132 @@ class TestFromScheduleBatch(CustomTestCase):
 
     def _make_req(
         self,
-        temp=1.0,
-        top_p=1.0,
         top_k=-1,
-        min_p=0.0,
         freq=0.0,
         presence=0.0,
         min_tokens=0,
-        logit_bias=None,
-        seed=None,
         stop_ids=None,
         eos_id=2,
+        mask_mode=None,
     ):
         req = MagicMock()
-        req.sampling_params.temperature = temp
-        req.sampling_params.top_p = top_p
         req.sampling_params.top_k = top_k
-        req.sampling_params.min_p = min_p
         req.sampling_params.frequency_penalty = freq
         req.sampling_params.presence_penalty = presence
         req.sampling_params.min_new_tokens = min_tokens
-        req.sampling_params.logit_bias = logit_bias
-        req.sampling_params.sampling_seed = seed
+        req.sampling_params.logit_bias = None
         req.sampling_params.stop_token_ids = stop_ids
         req.sampling_params.custom_params = None
         req.custom_logit_processor = None
+        req.grammar = None
+        req.return_sampling_mask = mask_mode is not None
+        req.sampling_logprobs_mode = mask_mode
         req.tokenizer.additional_stop_token_ids = None
         req.tokenizer.eos_token_id = eos_id
         return req
 
-    def test_basic_construction(self):
-        """Test that from_schedule_batch correctly extracts sampling params from requests."""
-
-        reqs = [self._make_req(temp=0.8, top_p=0.9, top_k=50, min_p=0.1)]
-        batch = MagicMock()
-        batch.reqs = reqs
-        batch.device = DEVICE
-
-        info = SamplingBatchInfo.from_schedule_batch(batch, VOCAB_SIZE)
-        self.assertEqual(len(info), 1)
-        self.assertAlmostEqual(info.temperatures[0, 0].item(), 0.8, places=5)
-        self.assertAlmostEqual(info.top_ps[0].item(), 0.9, places=5)
-        self.assertEqual(info.top_ks[0].item(), 50)
-
-    def test_greedy_detection(self):
-        """Test that top_k=1 sets is_all_greedy=True."""
-
-        reqs = [self._make_req(top_k=1)]
-        batch = MagicMock()
-        batch.reqs = reqs
-        batch.device = DEVICE
-        info = SamplingBatchInfo.from_schedule_batch(batch, VOCAB_SIZE)
-        self.assertTrue(info.is_all_greedy)
-
-    def test_logit_bias_construction(self):
-        """Test that logit_bias dict is converted to a tensor with correct values."""
-
-        reqs = [self._make_req(logit_bias={"5": 2.0, "10": -1.0})]
-        batch = MagicMock()
-        batch.reqs = reqs
-        batch.device = DEVICE
-        info = SamplingBatchInfo.from_schedule_batch(batch, VOCAB_SIZE)
-        self.assertIsNotNone(info.logit_bias)
-        self.assertAlmostEqual(info.logit_bias[0, 5].item(), 2.0)
-        self.assertAlmostEqual(info.logit_bias[0, 10].item(), -1.0)
-        self.assertAlmostEqual(info.logit_bias[0, 0].item(), 0.0)
-
-    def test_deterministic_seed(self):
-        """Test that explicit seed=123 is kept and missing seed defaults to 42."""
-        self._exec_ns.deterministic.enable_deterministic_inference = True
-
-        reqs = [self._make_req(seed=123), self._make_req(seed=None)]
-        batch = MagicMock()
-        batch.reqs = reqs
-        batch.device = DEVICE
-        info = SamplingBatchInfo.from_schedule_batch(batch, VOCAB_SIZE)
-        self.assertIsNotNone(info.sampling_seed)
-        self.assertEqual(info.sampling_seed[0].item(), 123)
-        self.assertEqual(info.sampling_seed[1].item(), 42)  # default
-
-    def test_from_schedule_batch_sampling_flags(self):
-        """Test that sampling flags (need_top_p/top_k/min_p) are set correctly."""
-
-        reqs = [self._make_req(top_p=0.9, top_k=50, min_p=0.1)]
-        batch = MagicMock()
-        batch.reqs = reqs
-        batch.device = DEVICE
-        info = SamplingBatchInfo.from_schedule_batch(batch, VOCAB_SIZE)
-        self.assertTrue(info.need_top_p_sampling)  # 0.9 != 1.0
-        self.assertTrue(info.need_top_k_sampling)  # 50 != TOP_K_ALL
-        self.assertTrue(info.need_min_p_sampling)  # 0.1 > 0
-        self.assertFalse(info.is_all_greedy)  # top_k=50 > 1
-
-    def test_npu_top_k_top_p_eligibility_uses_request_params(self):
-        cases = (
-            ((1, 1024), True),
-            ((1, 1025), False),
-            ((4, TOP_K_ALL), False),
+    def test_mask_rows(self):
+        """Mask rows index the batch; support rows index the mask rows."""
+        reqs = [
+            self._make_req(top_k=5),
+            self._make_req(top_k=7, mask_mode="full"),
+            self._make_req(top_k=50, mask_mode="support"),
+            self._make_req(top_k=3, mask_mode="support"),
+        ]
+        info = _make_info()
+        info.set_launch_state(reqs, _rows(), num_prefill_rows=0)
+        self.assertEqual(info.sampling_mask_batch_indices.tolist(), [1, 2, 3])
+        self.assertEqual(
+            info.sampling_support_logprobs_capture_indices.tolist(), [1, 2]
         )
-        for top_ks, expected in cases:
-            with self.subTest(top_ks=top_ks):
-                batch = MagicMock()
-                batch.reqs = [self._make_req(top_k=top_k) for top_k in top_ks]
-                batch.device = DEVICE
+        self.assertEqual(info.sampling_mask_top_ks, [1, 7, 50, 3])
 
-                info = SamplingBatchInfo.from_schedule_batch(batch, VOCAB_SIZE)
+        info.set_launch_state(reqs[:2], _rows(), num_prefill_rows=0)
+        self.assertEqual(info.sampling_mask_batch_indices.tolist(), [1])
+        self.assertIsNone(info.sampling_support_logprobs_capture_indices)
 
-                self.assertEqual(info.npu_top_k_top_p_eligible, expected)
+        info.set_launch_state(reqs[:1], _rows(), num_prefill_rows=0)
+        self.assertIsNone(info.sampling_mask_batch_indices)
+        self.assertIsNone(info.sampling_mask_top_ks)
 
-    def test_max_top_k_uses_request_params(self):
-        cases = (
-            ((20, 50), 50),
-            ((1, 20), 20),
-            ((20, TOP_K_ALL), None),
+    def test_builtin_page_guard_reaches_logits_with_external_processors_disabled(self):
+        from array import array
+
+        from sglang.srt.sampling.custom_logit_processor import (
+            apply_custom_logit_processor,
         )
-        for top_ks, expected in cases:
-            with self.subTest(top_ks=top_ks):
-                batch = MagicMock()
-                batch.reqs = [self._make_req(top_k=top_k) for top_k in top_ks]
-                batch.device = DEVICE
 
-                info = SamplingBatchInfo.from_schedule_batch(batch, VOCAB_SIZE)
-
-                self.assertEqual(info.max_top_k, expected)
-
-    def test_no_logit_bias_when_all_none(self):
-        """Test that logit_bias stays None when no request has logit_bias set."""
-
-        reqs = [self._make_req(), self._make_req()]
-        batch = MagicMock()
-        batch.reqs = reqs
-        batch.device = DEVICE
-        info = SamplingBatchInfo.from_schedule_batch(batch, VOCAB_SIZE)
-        self.assertIsNone(info.logit_bias)
-
-    def test_merge_preserves_processor_cache_after_batch_without_processors(self):
-        self._exec_ns.features.enable_custom_logit_processor = True
-        left_batch = MagicMock()
-        left_batch.reqs = [self._make_req(), self._make_req()]
-        left_batch.device = DEVICE
-        left = SamplingBatchInfo.from_schedule_batch(left_batch, VOCAB_SIZE)
-
-        processor_str = DisallowedTokensLogitsProcessor.to_str()
         req = self._make_req()
-        req.custom_logit_processor = processor_str
-        req.sampling_params.custom_params = {"token_ids": [1]}
-        right_batch = MagicMock()
-        right_batch.reqs = [req]
-        right_batch.device = DEVICE
-        right = SamplingBatchInfo.from_schedule_batch(right_batch, VOCAB_SIZE)
+        req.origin_input_ids = array("q", [7, 20])
+        req.output_ids = array("q", [7, 10, 11, 12, 13])
+        req.uocr_doc = None
+        req.page_guard_state = None
+        req.custom_logit_processor = UOCR_PAGE_GUARD_PROCESSOR
+        req.sampling_params.custom_params = dict(
+            __req__=req,
+            page_token_id=7,
+            eos_token_id=1,
+            max_page_tokens=3,
+        )
+        info = _make_info()
+        info.set_launch_state([req], _rows(), num_prefill_rows=0)
+        self.assertTrue(info.facts.custom_logit_processor)
+        logits = torch.zeros(1, VOCAB_SIZE)
+        apply_custom_logit_processor(logits, info)
+        self.assertEqual(torch.isfinite(logits[0]).nonzero().flatten().tolist(), [1])
+        self.assertFalse(self._exec_ns.features.enable_custom_logit_processor)
 
-        left.merge_batch(right)
+    def test_grammars_are_set_only_when_a_request_has_one(self):
+        reqs = [self._make_req(), self._make_req()]
+        info = _make_info()
+        info.set_launch_state(reqs, _rows(), num_prefill_rows=0)
+        self.assertIsNone(info.grammars)
+        self.assertFalse(info.facts.grammar)
 
-        entry = left.custom_logit_processor[hash(processor_str)]
-        self.assertEqual(entry.rows, [2])
-        self.assertEqual(entry.indices.tolist(), [2])
+        grammar = object()
+        reqs[1].grammar = grammar
+        info.set_launch_state(reqs, _rows(), num_prefill_rows=0)
+        self.assertEqual(info.grammars, [None, grammar])
+        self.assertTrue(info.facts.grammar)
 
-    def test_custom_logit_processor_merging(self):
-        """Test deserialization and merging of custom logit processors."""
+    def test_stage_facts_follow_the_rows_and_keep_the_param_facts(self):
+        info = _make_info()
+        greedy = SamplingFacts(all_greedy=True)
+        info.set_launch_state(
+            [self._make_req()], _rows(facts=greedy), num_prefill_rows=0
+        )
+        self.assertEqual(info.facts, greedy)
+
+        penalties = object()
+        rows = _rows(
+            facts=greedy,
+            penalties=penalties,
+            watermark=object(),
+            sampling_seeds=torch.zeros(1, dtype=torch.int64),
+        )
+        info.set_launch_state([self._make_req()], rows, num_prefill_rows=0)
+        self.assertIs(info.penalties, penalties)
+        self.assertEqual(
+            info.facts,
+            SamplingFacts(all_greedy=True, watermark=True, penalties=True, seeded=True),
+        )
+
+        with envs.SGLANG_SANITIZE_NAN_LOGITS.override(True):
+            info.set_launch_state(
+                [self._make_req()], _rows(facts=greedy), num_prefill_rows=0
+            )
+        self.assertTrue(info.facts.edits_logits)
+
+    def test_external_processor_still_requires_the_enable_flag(self):
+        req = self._make_req()
+        req.custom_logit_processor = DisallowedTokensLogitsProcessor.to_str()
+        info = _make_info()
+        info.set_launch_state([req], _rows(), num_prefill_rows=0)
+        self.assertFalse(info.facts.custom_logit_processor)
+        self.assertIsNone(info.custom_logit_processors)
+
+    def test_custom_logit_processor_grouping(self):
+        """Test deserialization and grouping of custom logit processors."""
         self._exec_ns.features.enable_custom_logit_processor = True
 
         proc_str = DisallowedTokensLogitsProcessor.to_str()
@@ -870,20 +589,17 @@ class TestFromScheduleBatch(CustomTestCase):
         req2.custom_logit_processor = None  # no processor
         req2.sampling_params.custom_params = None
 
-        batch = MagicMock()
-        batch.reqs = [req1, req2]
-        batch.device = DEVICE
-        info = SamplingBatchInfo.from_schedule_batch(batch, VOCAB_SIZE)
+        info = _make_info()
+        info.set_launch_state([req1, req2], _rows(), num_prefill_rows=0)
 
-        self.assertTrue(info.has_custom_logit_processor)
-        self.assertIsNotNone(info.custom_logit_processor)
-        self.assertEqual(len(info.custom_logit_processor), 1)
-        key = list(info.custom_logit_processor.keys())[0]
-        entry = info.custom_logit_processor[key]
+        self.assertTrue(info.facts.custom_logit_processor)
+        self.assertIsNotNone(info.custom_logit_processors)
+        self.assertEqual(len(info.custom_logit_processors), 1)
+        entry = info.custom_logit_processors[0]
         self.assertIsInstance(entry.processor, DisallowedTokensLogitsProcessor)
-        self.assertEqual(entry.rows, [0])
-        self.assertEqual(entry.indices.tolist(), entry.rows)
-        self.assertEqual(entry.indices.dtype, torch.long)
+        self.assertEqual(entry.rows_host, [0])
+        self.assertEqual(entry.rows.tolist(), entry.rows_host)
+        self.assertEqual(entry.rows.dtype, torch.long)
         # custom_params should be collected for all reqs
         self.assertEqual(len(info.custom_params), 2)
 

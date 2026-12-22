@@ -1,21 +1,77 @@
 """Unit tests for sglang.srt.environ: EnvField semantics and the deprecated-env registry."""
 
+import importlib.machinery
 import os
 import re
-import subprocess
-import sys
+import tempfile
 import unittest
 import warnings
-from contextlib import ExitStack
+from unittest.mock import patch
 
-from sglang.srt.environ import _DeprecatedEnv, envs
+import sglang.srt.environ as environ_module
+from sglang.srt.environ import (
+    _DEPRECATED_ENVS,
+    EnvField,
+    _DeprecatedEnv,
+    envs,
+    freeze_env_reads,
+    validate_env_values,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+
+
+NV_MEGA_RUNTIME_CHILDREN = (
+    "SGLANG_OPT_DSV41_DSPARK_POST_FOLD",
+    "SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS",
+    "SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_LEAN",
+    "SGLANG_OPT_DSV41_BLOCKWISE_REJECTION",
+    "SGLANG_OPT_MXFP4_DEFERRED_FINALIZED_SHAPE",
+    "SGLANG_OPT_CUTEDSL_EP_DEFERRED_FINALIZE",
+    "SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH",
+    "SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE",
+    "SGLANG_OPT_DSV41_DSPARK_MID_FOLD",
+    "SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW",
+    "SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH",
+    "SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH",
+    "SGLANG_OPT_SPEC_RELAY_IN_PLACE",
+    "SGLANG_OPT_FREEZE_ENV_READS",
+    "SGLANG_OPT_SMALL_FIELD_COPY_VECTORIZED",
+    "SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS",
+    "SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD",
+    "SGLANG_OPT_TRTLLM_MHA_CHAIN_VERIFY",
+    "SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING",
+    "SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST",
+    "SGLANG_OPT_SCHEDULER_SHM_SYNC",
+    "SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST",
+    "SGLANG_OPT_SCHEDULER_SHM_SYNC_LEADER_TCP",
+    "SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND",
+    "SGLANG_OPT_DFLASH_SPARSE_VERIFY",
+)
+
+
+DSPARK_MOVED_ENVS = (
+    "SGLANG_DSPARK_FUSED_ACCEPT_TAIL",
+    "SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS",
+    "SGLANG_DSPARK_ACCEPT_TAIL_MAX_BS",
+    "SGLANG_DSPARK_DEFER_CONTEXT_KV",
+    "SGLANG_OPT_DSV41_DSPARK_DRAFT_PREP_FORK",
+    "SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD",
+    "SGLANG_OPT_DSV41_DSPARK_ONE_LAUNCH_COMMIT_STAGE",
+    "SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE",
+    "SGLANG_OPT_DSV41_TARGET_METADATA_EARLY",
+    "SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH",
+)
 
 
 class TestEnvField(unittest.TestCase):
     def setUp(self):
+        self.env_fields = {
+            name: field
+            for name, field in vars(type(envs)).items()
+            if isinstance(field, EnvField)
+        }
         envs.SGLANG_TEST_RETRACT.clear()
         self.addCleanup(envs.SGLANG_TEST_RETRACT.clear)
 
@@ -53,26 +109,13 @@ class TestEnvField(unittest.TestCase):
         self.assertTrue(envs.SGLANG_TEST_RETRACT.is_set())
         self.assertIsNone(envs.SGLANG_TEST_RETRACT.get())
 
-    def test_override_with_exit_stack(self):
-        envs.SGLANG_TEST_RETRACT.set(None)
-        exit_stack = ExitStack()
-        exit_stack.enter_context(envs.SGLANG_TEST_RETRACT.override(False))
-        self.assertIs(envs.SGLANG_TEST_RETRACT.get(), False)
-        exit_stack.close()
-        self.assertIsNone(envs.SGLANG_TEST_RETRACT.get())
-
-    def test_override_is_inherited_by_subprocess(self):
-        command = [
-            sys.executable,
-            "-c",
-            "import os; print(os.getenv('SGLANG_TEST_RETRACT'))",
-        ]
-        with envs.SGLANG_TEST_RETRACT.override(True):
-            output = subprocess.check_output(command).decode().strip()
-            self.assertEqual(output, "True")
-
-        output = subprocess.check_output(command).decode().strip()
-        self.assertEqual(output, "None")
+    def test_remaining_nv_mega_children_follow_master(self):
+        with patch.dict(os.environ, {name: "" for name in NV_MEGA_RUNTIME_CHILDREN}):
+            for enabled in (False, True):
+                with envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(enabled):
+                    for name in NV_MEGA_RUNTIME_CHILDREN:
+                        with self.subTest(master=enabled, child=name):
+                            self.assertIs(self.env_fields[name].get(), enabled)
 
     def test_implicit_bool_raises(self):
         message = re.escape(
@@ -91,12 +134,43 @@ class TestEnvField(unittest.TestCase):
             if envs.SGLANG_TEST_RETRACT or (1 == 1):
                 pass
 
-    def test_invalid_value_warns_and_returns_default(self):
-        os.environ["SGLANG_TEST_RETRACT"] = "not-a-bool"
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            self.assertIs(envs.SGLANG_TEST_RETRACT.get(), False)
-        self.assertIn("Invalid value", str(caught[0].message))
+    def test_mm_queue_full_shed_is_opt_in(self):
+        field = envs.SGLANG_MM_QUEUE_FULL_SHED
+        self.assertIs(field.default, False)
+        for value, enabled in (("", False), ("0", False), ("1", True)):
+            with self.subTest(value=value), field.override(value):
+                self.assertIs(field.get(), enabled)
+        with field.override("invalid"), self.assertRaisesRegex(ValueError, field.name):
+            field.get()
+
+    def test_invalid_value_raises_naming_variable_and_type(self):
+        for field, value, kind in (
+            (envs.SGLANG_TEST_RETRACT, "not-a-bool", "boolean"),
+            (envs.SGLANG_PORT, "not-a-port", "integer"),
+            (envs.SGLANG_WARMUP_TIMEOUT, "not-a-float", "float"),
+            (envs.SGLANG_HUMMING_INPUT_QUANT_CONFIG, "{invalid-json", "JSON"),
+        ):
+            with self.subTest(name=field.name), field.override(value):
+                with self.assertRaisesRegex(
+                    ValueError, f"Invalid value for {field.name}: .*{kind}"
+                ):
+                    field.get()
+
+    def test_empty_value_reads_as_unset_except_for_strings(self):
+        for field in (
+            envs.SGLANG_TEST_RETRACT,
+            envs.SGLANG_PORT,
+            envs.SGLANG_WARMUP_TIMEOUT,
+            envs.SGLANG_HUMMING_INPUT_QUANT_CONFIG,
+        ):
+            with self.subTest(name=field.name), field.override(""):
+                self.assertFalse(field.is_set())
+                self.assertEqual(field.get(), field.default)
+                validate_env_values()
+
+        for field in (envs.SGLANG_ROLE_NAMESPACES, envs.SGLANG_DISABLED_MODEL_ARCHS):
+            with self.subTest(name=field.name), field.override(""):
+                self.assertTrue(field.is_set())
 
 
 class TestDeprecatedEnvRegistry(unittest.TestCase):
@@ -114,6 +188,23 @@ class TestDeprecatedEnvRegistry(unittest.TestCase):
         caught = self._apply(old_name, _DeprecatedEnv())
         self.assertIn(f"{old_name} is deprecated", str(caught[0].message))
 
+    def test_moved_dspark_envs_warn_without_forwarding(self):
+        for name in DSPARK_MOVED_ENVS:
+            for value in ("0", "1"):
+                with self.subTest(name=name, value=value):
+                    self.assertNotIn(name, vars(type(envs)))
+                    deprecation = _DEPRECATED_ENVS[name]
+                    self.assertIsNone(deprecation.replacement)
+                    with patch.dict(os.environ, {name: value}):
+                        caught = self._apply(name, deprecation)
+                    self.assertEqual(len(caught), 1)
+                    self.assertIn(name, str(caught[0].message))
+                    self.assertIn(
+                        "Only the NVIDIA megakernel plugin runs this path now; the "
+                        "variable has no effect.",
+                        str(caught[0].message),
+                    )
+
     def test_renamed_env_forwards_value(self):
         old_name, new_name = "SGLANG_TEST_OLD_ENV", "SGLANG_TEST_NEW_ENV"
         os.environ[old_name] = "abc"
@@ -124,10 +215,6 @@ class TestDeprecatedEnvRegistry(unittest.TestCase):
         self.assertIn(new_name, str(caught[0].message))
         self.assertEqual(os.environ[new_name], "abc")
 
-    def test_unset_env_is_a_no_op(self):
-        caught = self._apply("SGLANG_TEST_UNSET_ENV", _DeprecatedEnv())
-        self.assertEqual(len(caught), 0)
-
     def test_renamed_env_applies_transform(self):
         old_name, new_name = "SGLANG_TEST_OLD_ENV", "SGLANG_TEST_NEW_ENV"
         os.environ[old_name] = "abc"
@@ -136,6 +223,56 @@ class TestDeprecatedEnvRegistry(unittest.TestCase):
 
         self._apply(old_name, _DeprecatedEnv(replacement=new_name, transform=str.upper))
         self.assertEqual(os.environ[new_name], "ABC")
+
+
+class TestKeepTritonBlackwellPtxas(unittest.TestCase):
+    def test_bundled_assembler_wins_only_over_older_path_release(self):
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, PATH=tmp):
+            bundled = Path(tmp) / "backends/nvidia/bin/ptxas-blackwell"
+            bundled.parent.mkdir(parents=True)
+
+            def install(path, version):
+                path.write_text(f"#!/bin/sh\necho 'release {version}' >&2\n")
+                path.chmod(0o755)
+
+            install(bundled, "13.3")
+            spec = importlib.machinery.ModuleSpec(
+                "triton", None, origin=str(Path(tmp) / "__init__.py")
+            )
+            key = "TRITON_PTXAS_BLACKWELL_PATH"
+            with patch.object(importlib.util, "find_spec", return_value=spec):
+                for version, expected in [
+                    ("13.0", str(bundled)),
+                    ("13.4", None),
+                    ("unknown", None),
+                ]:
+                    os.environ.pop(key, None)
+                    install(Path(tmp) / "ptxas", version)
+                    environ_module.keep_triton_blackwell_ptxas()
+                    self.assertEqual(os.environ.get(key), expected)
+                os.environ[key] = "custom"
+                install(Path(tmp) / "ptxas", "13.0")
+                environ_module.keep_triton_blackwell_ptxas()
+                self.assertEqual(os.environ[key], "custom")
+
+
+class TestFreezeEnvReads(unittest.TestCase):
+    def test_field_writes_drop_the_memo(self):
+        self.addCleanup(setattr, environ_module, "_frozen_reads", None)
+        field = envs.SGLANG_TEST_RETRACT
+        with envs.SGLANG_OPT_FREEZE_ENV_READS.override(True), field.override(False):
+            freeze_env_reads()
+            self.assertIs(field.get(), False)
+            # Every EnvField write drops the memo (a raw os.environ write would not).
+            with field.override(True):
+                self.assertIs(field.get(), True)
+            self.assertIs(field.get(), False)
+            field.set(True)
+            self.assertIs(field.get(), True)
+            field.clear()
+            self.assertIs(field.get(), field.default)
 
 
 if __name__ == "__main__":

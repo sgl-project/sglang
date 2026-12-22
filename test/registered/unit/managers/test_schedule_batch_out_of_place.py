@@ -14,19 +14,16 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.managers import schedule_batch  # noqa: E402
 from sglang.srt.managers.overlap_utils import resolve_forward_inputs  # noqa: E402
+from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.schedule_batch import (  # noqa: E402
-    Req,
     ScheduleBatch,
     split_cached_prefix_by_tier,
 )
 from sglang.srt.managers.scheduler_components.batch_result_processor import (  # noqa: E402
     SchedulerBatchResultProcessor,
 )
-from sglang.srt.model_executor.forward_batch_info import (  # noqa: E402
-    CaptureHiddenMode,
-    ForwardBatch,
-    ForwardMode,
-)
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_context  # noqa: E402
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
@@ -160,7 +157,7 @@ class TestForwardBatchPrefillCompletion(unittest.TestCase):
             model_config=types.SimpleNamespace(
                 requires_mm_token_modalities=False, model_is_mrope=False
             ),
-            kv_index_translator=MagicMock(),
+            runner_ids=MagicMock(),
             prefill_attention_backend_str="torch_native",
             ngram_embedding_manager=types.SimpleNamespace(enabled=False),
             lora_manager=None,
@@ -269,10 +266,16 @@ class TestForwardBatchPrefillCompletion(unittest.TestCase):
                         int(forward.orig_seq_lens[i]),
                     )
                 self.assertEqual(forward.contains_last_prefill_chunk, completing)
+                final_extends = [completing, True] if mixed else [completing]
+                self.assertEqual(forward.extend_is_final_cpu, final_extends)
                 incoming.extend_end = 4 if completing else 8 + output_len
                 self.assertEqual(forward.contains_last_prefill_chunk, completing)
+                self.assertEqual(forward.extend_is_final_cpu, final_extends)
                 self.assertEqual(
                     dataclasses.replace(forward).contains_last_prefill_chunk, completing
+                )
+                self.assertEqual(
+                    dataclasses.replace(forward).extend_is_final_cpu, final_extends
                 )
 
 
@@ -324,7 +327,6 @@ class TestMixWithRunningOutOfPlace(unittest.TestCase):
             sampling_info=MagicMock(),
             return_logprob=False,
             forward_mode=ForwardMode.EXTEND,
-            enable_overlap=False,
             device="cpu",
             is_prefill_only=True,
             out_cache_loc=torch.arange(6, dtype=torch.int64),
@@ -377,7 +379,7 @@ class TestMixWithRunningOutOfPlace(unittest.TestCase):
 
         future_map = types.SimpleNamespace(
             output_tokens_buf=torch.tensor([99], dtype=torch.int64),
-            spec_algo=types.SimpleNamespace(is_none=lambda: True),
+            takes_deferred_relay=lambda batch: True,
         )
         resolve_forward_inputs(extend_batch, future_map)
         self.assertIsNone(extend_batch.mix_running_indices)

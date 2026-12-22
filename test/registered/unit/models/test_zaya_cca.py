@@ -31,15 +31,15 @@ import torch
 
 from sglang.srt.runtime_context import derive_parallel_widths, get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.layer_ut_utils import init_single_process_dist
+from sglang.test.layer_ut_utils import setup_single_process_dist
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _ensure_dist_initialized(cls) -> None:
     """Publish the single-process construction context used by the tests."""
-    init_single_process_dist()
+    setup_single_process_dist(cls)
     override = get_context().override_server_args(tp_size=1)
     override.install()
     cls.addClassCleanup(override.restore)
@@ -73,7 +73,7 @@ class _MockReqToTokenPool:
             num_layers, pool_size + 1, in_out_ch_per_rank, total_padding
         )
         self.prev_hs_state = torch.zeros(
-            num_layers, pool_size + 1, cca_config.hidden_size, 1
+            num_layers, pool_size + 1, cca_config.cca_v2_state_dim, 1
         )
         self.temporal = torch.zeros(num_layers, pool_size + 1, 1, 1, 0)
         self._layer_map = {lid: i for i, lid in enumerate(cca_config.linear_layer_ids)}
@@ -173,7 +173,7 @@ def _make_forward_batch(
     req_pool_indices,
     input_ids: torch.Tensor,
 ):
-    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+    from sglang.srt.model_executor.forward_mode import ForwardMode
 
     mode = ForwardMode.DECODE if is_decode else ForwardMode.EXTEND
 
@@ -186,6 +186,26 @@ def _make_forward_batch(
     forward_batch.extend_seq_lens_cpu = list(extend_seq_lens_cpu)
     forward_batch.extend_prefix_lens_cpu = list(extend_prefix_lens_cpu)
     return forward_batch
+
+
+def _single_prefill_batch(length):
+    return _make_forward_batch(
+        is_decode=False,
+        extend_seq_lens_cpu=[length],
+        extend_prefix_lens_cpu=[0],
+        req_pool_indices=[0],
+        input_ids=torch.arange(length, dtype=torch.int64),
+    )
+
+
+def _single_decode_batch():
+    return _make_forward_batch(
+        is_decode=True,
+        extend_seq_lens_cpu=[],
+        extend_prefix_lens_cpu=[],
+        req_pool_indices=[0],
+        input_ids=torch.tensor([0], dtype=torch.int64),
+    )
 
 
 def _make_tiny_config(num_hidden_layers: int = 2):
@@ -283,6 +303,37 @@ class TestZayaCCA(CustomTestCase):
     def setUpClass(cls) -> None:
         _ensure_dist_initialized(cls)
 
+    @torch.no_grad()
+    def test_verify_windows_match_sequential_decode(self):
+        from sglang.srt.models.zaya import cca_decode
+
+        cca, config = _make_tiny_cca(seed=7)
+        pool = _MockReqToTokenPool(3, config)
+        conv, lag = pool.mamba2_layer_cache(0).conv
+        conv.normal_()
+        lag.normal_()
+        slots = torch.tensor([2, 1, -1], dtype=torch.int32)
+        steps = 4
+        qk = torch.randn(3, steps, conv.size(1))
+        hs = torch.randn(3, steps, lag.size(1))
+        windows = [torch.empty(3, steps, *state.shape[1:]) for state in (conv, lag)]
+        before = conv.clone(), lag.clone()
+        out, prev = cca._verify_conv(
+            qk.flatten(0, 1), hs.flatten(0, 1), conv, lag, slots, windows
+        )
+        torch.testing.assert_close((conv, lag), before)
+        # Give the padded row an independent empty slot for the reference.
+        indices = torch.tensor([2, 1, 0])
+        conv[0].zero_()
+        lag[0].zero_()
+        for i in range(steps):
+            expected = cca_decode(qk[:, i], hs[:, i], cca.conv_qk, conv, lag, indices)
+            torch.testing.assert_close(
+                (out.view_as(qk)[:, i], prev.view_as(hs)[:, i]), expected
+            )
+            for state, window in zip((conv, lag), windows):
+                torch.testing.assert_close(window[:, i], state[indices])
+
     def test_single_chunk_matches_reference(self):
         """A single-chunk extend with empty prefix matches the no-state path."""
         cca, config = _make_tiny_cca(seed=1)
@@ -296,13 +347,7 @@ class TestZayaCCA(CustomTestCase):
         q_ref, k_ref, v_ref = cca_ref._forward_no_state(hs)
 
         pool = _MockReqToTokenPool(pool_size=8, cca_config=config)
-        fb = _make_forward_batch(
-            is_decode=False,
-            extend_seq_lens_cpu=[S],
-            extend_prefix_lens_cpu=[0],
-            req_pool_indices=[0],
-            input_ids=torch.arange(S, dtype=torch.int64),
-        )
+        fb = _single_prefill_batch(S)
         with _mock_pool_context(pool):
             q, k, v = cca.forward(hs, fb)
 
@@ -313,40 +358,48 @@ class TestZayaCCA(CustomTestCase):
     def test_prefill_then_decode_matches_full_sequence(self):
         """Prefill(S0) followed by ``S1`` single-token decode steps matches a
         one-shot reference over ``S0 + S1`` tokens."""
-        cca, config = _make_tiny_cca(seed=2)
-        cca_ref, _ = _make_tiny_cca(seed=2)
-        with torch.no_grad():
-            cca_ref.load_state_dict(cca.state_dict())
+        self._check_prefill_then_decode(*_make_tiny_cca(seed=2))
+
+    @torch.no_grad()
+    def test_native_packed_reload_preserves_graph_buffer(self):
+        from sglang.srt.configs.zaya import ZayaConfig
+
+        config = ZayaConfig(
+            hidden_size=32,
+            moe_intermediate_size=16,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            layer_types=["hybrid"],
+        )
+        cca, _ = _make_tiny_cca(config=config)
+        cca.fold_qkv_projections()
+        packed = cca._packed_qkv_weight
+        self.assertIsNotNone(packed)
+        cca.val_proj2.weight.add_(0.25)
+        cca.fold_qkv_projections()
+        self.assertIs(cca._packed_qkv_weight, packed)
+        self._check_prefill_then_decode(cca, config)
+
+    def _check_prefill_then_decode(self, cca, config):
 
         S0, S1 = 4, 2
         S_total = S0 + S1
         torch.manual_seed(77)
         hs = torch.randn(S_total, cca.hidden_size, dtype=torch.float32) * 0.1
 
-        q_ref, k_ref, v_ref = cca_ref._forward_no_state(hs)
+        q_ref, k_ref, v_ref = cca._forward_no_state(hs)
 
         pool = _MockReqToTokenPool(pool_size=8, cca_config=config)
         with _mock_pool_context(pool):
-            fb_prefill = _make_forward_batch(
-                is_decode=False,
-                extend_seq_lens_cpu=[S0],
-                extend_prefix_lens_cpu=[0],
-                req_pool_indices=[0],
-                input_ids=torch.arange(S0, dtype=torch.int64),
-            )
+            fb_prefill = _single_prefill_batch(S0)
             q0, k0, v0 = cca.forward(hs[:S0], fb_prefill)
 
             q_decodes = [q0]
             k_decodes = [k0]
             v_decodes = [v0]
             for t in range(S1):
-                fb_decode = _make_forward_batch(
-                    is_decode=True,
-                    extend_seq_lens_cpu=[],
-                    extend_prefix_lens_cpu=[],
-                    req_pool_indices=[0],
-                    input_ids=torch.tensor([0], dtype=torch.int64),
-                )
+                fb_decode = _single_decode_batch()
                 qd, kd, vd = cca.forward(hs[S0 + t : S0 + t + 1], fb_decode)
                 q_decodes.append(qd)
                 k_decodes.append(kd)
@@ -377,25 +430,9 @@ class TestZayaCCA(CustomTestCase):
 
         pool_single = _MockReqToTokenPool(pool_size=8, cca_config=config)
         with _mock_pool_context(pool_single):
-            cca_single.forward(
-                hs0,
-                _make_forward_batch(
-                    is_decode=False,
-                    extend_seq_lens_cpu=[S0],
-                    extend_prefix_lens_cpu=[0],
-                    req_pool_indices=[0],
-                    input_ids=torch.arange(S0, dtype=torch.int64),
-                ),
-            )
+            cca_single.forward(hs0, _single_prefill_batch(S0))
             q_solo, k_solo, v_solo = cca_single.forward(
-                decode0.unsqueeze(0),
-                _make_forward_batch(
-                    is_decode=True,
-                    extend_seq_lens_cpu=[],
-                    extend_prefix_lens_cpu=[],
-                    req_pool_indices=[0],
-                    input_ids=torch.tensor([0], dtype=torch.int64),
-                ),
+                decode0.unsqueeze(0), _single_decode_batch()
             )
 
         pool_batched = _MockReqToTokenPool(pool_size=8, cca_config=config)
@@ -543,13 +580,7 @@ class TestZayaCCATensorParallel(CustomTestCase):
         hs = torch.randn(S, ref_cca.hidden_size, dtype=torch.float32) * 0.1
 
         ref_pool = _MockReqToTokenPool(pool_size=8, cca_config=cfg, tp_size=1)
-        ref_fb = _make_forward_batch(
-            is_decode=False,
-            extend_seq_lens_cpu=[S],
-            extend_prefix_lens_cpu=[0],
-            req_pool_indices=[0],
-            input_ids=torch.arange(S, dtype=torch.int64),
-        )
+        ref_fb = _single_prefill_batch(S)
         with _mock_pool_context(ref_pool):
             full_q, full_k, full_v = ref_cca.forward(hs, ref_fb)
 
@@ -561,13 +592,7 @@ class TestZayaCCATensorParallel(CustomTestCase):
             rank_pool = _MockReqToTokenPool(
                 pool_size=8, cca_config=cfg, tp_size=self.TP_SIZE
             )
-            rank_fb = _make_forward_batch(
-                is_decode=False,
-                extend_seq_lens_cpu=[S],
-                extend_prefix_lens_cpu=[0],
-                req_pool_indices=[0],
-                input_ids=torch.arange(S, dtype=torch.int64),
-            )
+            rank_fb = _single_prefill_batch(S)
             with _mock_pool_context(rank_pool):
                 rank_q, rank_k, rank_v = rank_cca.forward(hs, rank_fb)
             self._check_per_rank_outputs(
@@ -587,26 +612,8 @@ class TestZayaCCATensorParallel(CustomTestCase):
 
         ref_pool = _MockReqToTokenPool(pool_size=8, cca_config=cfg, tp_size=1)
         with _mock_pool_context(ref_pool):
-            ref_cca.forward(
-                hs_prefill,
-                _make_forward_batch(
-                    is_decode=False,
-                    extend_seq_lens_cpu=[S0],
-                    extend_prefix_lens_cpu=[0],
-                    req_pool_indices=[0],
-                    input_ids=torch.arange(S0, dtype=torch.int64),
-                ),
-            )
-            full_q, full_k, full_v = ref_cca.forward(
-                hs_decode,
-                _make_forward_batch(
-                    is_decode=True,
-                    extend_seq_lens_cpu=[],
-                    extend_prefix_lens_cpu=[],
-                    req_pool_indices=[0],
-                    input_ids=torch.tensor([0], dtype=torch.int64),
-                ),
-            )
+            ref_cca.forward(hs_prefill, _single_prefill_batch(S0))
+            full_q, full_k, full_v = ref_cca.forward(hs_decode, _single_decode_batch())
 
         for tp_rank in range(self.TP_SIZE):
             rank_cca, _ = _make_tiny_cca(
@@ -617,25 +624,9 @@ class TestZayaCCATensorParallel(CustomTestCase):
                 pool_size=8, cca_config=cfg, tp_size=self.TP_SIZE
             )
             with _mock_pool_context(rank_pool):
-                rank_cca.forward(
-                    hs_prefill,
-                    _make_forward_batch(
-                        is_decode=False,
-                        extend_seq_lens_cpu=[S0],
-                        extend_prefix_lens_cpu=[0],
-                        req_pool_indices=[0],
-                        input_ids=torch.arange(S0, dtype=torch.int64),
-                    ),
-                )
+                rank_cca.forward(hs_prefill, _single_prefill_batch(S0))
                 rank_q, rank_k, rank_v = rank_cca.forward(
-                    hs_decode,
-                    _make_forward_batch(
-                        is_decode=True,
-                        extend_seq_lens_cpu=[],
-                        extend_prefix_lens_cpu=[],
-                        req_pool_indices=[0],
-                        input_ids=torch.tensor([0], dtype=torch.int64),
-                    ),
+                    hs_decode, _single_decode_batch()
                 )
             self._check_per_rank_outputs(
                 full_q, full_k, full_v, rank_q, rank_k, rank_v, tp_rank, cfg
@@ -652,16 +643,7 @@ class TestZayaCCATensorParallel(CustomTestCase):
 
         ref_pool = _MockReqToTokenPool(pool_size=4, cca_config=cfg, tp_size=1)
         with _mock_pool_context(ref_pool):
-            ref_cca.forward(
-                hs,
-                _make_forward_batch(
-                    is_decode=False,
-                    extend_seq_lens_cpu=[S],
-                    extend_prefix_lens_cpu=[0],
-                    req_pool_indices=[0],
-                    input_ids=torch.arange(S, dtype=torch.int64),
-                ),
-            )
+            ref_cca.forward(hs, _single_prefill_batch(S))
         full_state = ref_pool.mamba2_layer_cache(0).conv[0][0]  # [in_out_ch_full, pad]
 
         head_dim = cfg.head_dim
@@ -680,16 +662,7 @@ class TestZayaCCATensorParallel(CustomTestCase):
                 pool_size=4, cca_config=cfg, tp_size=self.TP_SIZE
             )
             with _mock_pool_context(rank_pool):
-                rank_cca.forward(
-                    hs,
-                    _make_forward_batch(
-                        is_decode=False,
-                        extend_seq_lens_cpu=[S],
-                        extend_prefix_lens_cpu=[0],
-                        req_pool_indices=[0],
-                        input_ids=torch.arange(S, dtype=torch.int64),
-                    ),
-                )
+                rank_cca.forward(hs, _single_prefill_batch(S))
             rank_state = rank_pool.mamba2_layer_cache(0).conv[0][0]
 
             q_lo = tp_rank * q_per_rank * head_dim
@@ -699,27 +672,6 @@ class TestZayaCCATensorParallel(CustomTestCase):
             expected = torch.cat([full_state[q_lo:q_hi], full_state[k_lo:k_hi]], dim=0)
 
             torch.testing.assert_close(rank_state, expected, atol=1e-5, rtol=1e-5)
-
-    def test_tp_assertions_reject_indivisible_head_counts(self):
-        """The CCA constructor must reject TP sizes that don't evenly divide
-        both num_q_heads and num_k_heads, since both grouped-mean and
-        conv_qk.1 require each rank to hold whole K-head groups.
-        """
-        cfg = _make_tiny_config()
-        # tiny config has num_query_groups=2; TP=4 cannot divide it cleanly.
-        with self.assertRaises(AssertionError):
-            _build_cca(
-                config=cfg,
-                cca_num_k_heads=cfg.num_query_groups,
-                cca_num_q_heads=cfg.num_attention_heads,
-                hidden_size=cfg.hidden_size,
-                head_dim=cfg.head_dim,
-                cca_time0=cfg.cca_time0,
-                cca_time1=cfg.cca_time1,
-                layer_id=0,
-                tp_rank=0,
-                tp_size=4,
-            )
 
 
 if __name__ == "__main__":

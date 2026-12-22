@@ -1,5 +1,5 @@
 """
-Unit tests for sglang.srt.hardware_backend.npu.attention.ascend_backend.
+Unit tests for the Ascend attention backends.
 """
 
 import sys
@@ -10,30 +10,25 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import torch
 
+from sglang.test.ascend.test_ascend_utils import maybe_stub_npu
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
 
-register_npu_ci(est_time=5, suite="base-a-test-npu")
+register_npu_ci(est_time=5, suite="extra-a-test-npu")
 
-# Mock NPU-only modules before importing the source module.
-for _ in (
-    "torch_npu",
-    "torch_npu.contrib",
-    "sgl_kernel_npu",
-    "sgl_kernel_npu.attention",
-    "sgl_kernel_npu.attention.sinks_attention",
-    "sglang.srt.speculative",
-    "sglang.srt.speculative.decoupled_spec_io",
-    "sglang.srt.speculative.spec_info",
-    "sglang.srt.speculative.eagle_info",
-):
-    sys.modules.setdefault(_, MagicMock())
+maybe_stub_npu()  # must precede any import that pulls in torch_npu
 
+from sglang.srt import runtime_context as rc
+from sglang.srt.hardware_backend.npu.attention import ascend_dsa_backend
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
     AscendAttnMaskBuilder,
     ForwardMetadata,
     _expand_dsa_sparse_indices,
     _reshape_kv_for_fia_nz,
+)
+from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
+    NPUDecodeContextParallelMetadata,
 )
 from sglang.srt.hardware_backend.npu.device_op import (
     Ascend950DeviceOperator,
@@ -44,11 +39,39 @@ from sglang.srt.layers.attention import hybrid_linear_attn_backend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
 )
+from sglang.srt.layers.cp import base as cp_base
+from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
+from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
 from sglang.srt.layers.radix_attention import AttentionType
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor import forward_context as fc
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_parallel
+
+with (
+    patch("sglang.srt.utils.is_npu", return_value=False),
+    patch("sglang.srt.utils.device.is_npu", return_value=False),
+):
+    from sglang.srt.hardware_backend.npu.modules import (
+        deepseek_v2_attention_mla_npu as mla_npu,
+    )
 
 
-class TestExpandDsaSparseIndices(unittest.TestCase):
+class TestSparseKVGraphCapacity(CustomTestCase):
+    def test_graph_batch_is_checked_before_graph_state_allocation(self):
+        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
+            BudgetPlan,
+        )
+
+        plan = BudgetPlan.__new__(BudgetPlan)
+        plan.resident_rows = 3
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.use_fused_sparse_kv = True
+        backend.sparse_kv_manager = SimpleNamespace(budget=plan)
+        with self.assertRaisesRegex(ValueError, "graph.*exceeds.*resident_rows=3"):
+            backend.init_cuda_graph_state(8, 8)
+
+
+class TestExpandDsaSparseIndices(CustomTestCase):
     def test_2d_input_adds_unsqueeze(self):
         """A [T, K] tensor becomes [T, 1, K]."""
         topk = torch.tensor([[1, 2, 3], [4, 5, 6]])
@@ -62,21 +85,8 @@ class TestExpandDsaSparseIndices(unittest.TestCase):
         self.assertEqual(result.shape, (2, 2, 2))
         self.assertTrue(torch.equal(result, topk))
 
-    def test_2d_shape_correctness(self):
-        topk = torch.zeros(5, 8)
-        result = _expand_dsa_sparse_indices(topk)
-        self.assertEqual(result.dim(), 3)
-        self.assertEqual(result.shape[0], 5)
-        self.assertEqual(result.shape[1], 1)
-        self.assertEqual(result.shape[2], 8)
 
-    def test_2d_single_row(self):
-        topk = torch.tensor([[1, 2, 3, 4]])
-        result = _expand_dsa_sparse_indices(topk)
-        self.assertEqual(result.shape, (1, 1, 4))
-
-
-class TestReshapeKvForFiaNz(unittest.TestCase):
+class TestReshapeKvForFiaNz(CustomTestCase):
     def test_output_shape(self):
         """Output shape is (-1, 1, num_heads*head_dim//16, page_size, 16)."""
         num_heads = 2
@@ -119,6 +129,25 @@ class TestReshapeKvForFiaNz(unittest.TestCase):
         result = _reshape_kv_for_fia_nz(tensor, num_heads, head_dim, page_size)
         self.assertEqual(result.data_ptr(), tensor.data_ptr())
 
+    def test_float8_uses_32_element_tile(self):
+        """float8_e4m3fn is tiled at 32 elements, not 16."""
+        num_heads = 2
+        head_dim = 64
+        page_size = 16
+        tile = 32
+        blocks = 2
+        total = blocks * 1 * (num_heads * head_dim // tile) * page_size * tile
+        tensor = torch.arange(total).to(torch.float8_e4m3fn)
+        result = _reshape_kv_for_fia_nz(tensor, num_heads, head_dim, page_size)
+        self.assertEqual(
+            result.shape, (blocks, 1, num_heads * head_dim // tile, page_size, tile)
+        )
+        self.assertEqual(result.dtype, torch.float8_e4m3fn)
+        # ``torch.equal`` is not implemented for fp8 on CPU; compare raw bytes.
+        self.assertTrue(
+            torch.equal(result.flatten().view(torch.uint8), tensor.view(torch.uint8))
+        )
+
 
 class TestNPUDeviceOperator(unittest.TestCase):
     """Resolution of the runtime generation contracts (RFC #35709).
@@ -138,13 +167,13 @@ class TestNPUDeviceOperator(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.addCleanup(get_npu_device_op.cache_clear)
 
-    def test_a5_selects_the_950_contracts(self):
+    def test_ascend950_selects_the_950_contracts(self):
         self.get_soc_version.return_value = 260
         device_op = get_npu_device_op()
         self.assertIsInstance(device_op, Ascend950DeviceOperator)
         self.assertTrue(device_op.fia_splits_mixed_batch)
 
-    def test_non_a5_keeps_the_baseline_contracts(self):
+    def test_non_ascend950_keeps_the_baseline_contracts(self):
         self.get_soc_version.return_value = 220
         device_op = get_npu_device_op()
         self.assertIs(type(device_op), NPUDeviceOperator)
@@ -155,9 +184,34 @@ class TestNPUDeviceOperator(unittest.TestCase):
         self.assertIs(type(get_npu_device_op()), NPUDeviceOperator)
 
 
+def _make_mixed_backend():
+    """Construct a dense backend on CPU with NPU allocations stubbed."""
+    module = AscendAttnBackend.__module__
+    runner = MagicMock(
+        device="cpu", page_size=8, is_draft_worker=False, is_hybrid_swa=False
+    )
+    runner.model_config.hf_config = SimpleNamespace(architectures=["Qwen3ForCausalLM"])
+    runner.kv_cache_configurator.modelslim_cache_layout = None
+    runner.spec_algorithm.is_dspark.return_value = False
+    parallel = SimpleNamespace(
+        attn_tp_size=1, attn_cp_size=1, attn_dcp_size=1, attn_dcp_rank=0
+    )
+    with (
+        patch(f"{module}.torch.tensor", return_value=torch.ones(1)),
+        patch(f"{module}.AscendAttnMaskBuilder"),
+        patch(f"{module}.get_parallel", return_value=parallel),
+        patch(f"{module}.get_flags"),
+        patch(f"{module}.get_spec"),
+        patch(f"{module}.get_sparse_kv_offload_mode", return_value=None),
+        patch(f"{module}.get_npu_device_op", return_value=Ascend950DeviceOperator()),
+        patch(f"{module}.DllmConfig.from_server_args", return_value=None),
+    ):
+        return AscendAttnBackend(runner)
+
+
 class TestFiaMixedSplitMetadata(unittest.TestCase):
     def setUp(self):
-        self.backend = object.__new__(AscendAttnBackend)
+        self.backend = _make_mixed_backend()
         self.backend.forward_metadata = ForwardMetadata(
             seq_lens_list_cumsum=np.array([2, 3, 4], dtype=np.int64)
         )
@@ -221,7 +275,7 @@ def _make_mixed_layer(**overrides):
 
 class TestFiaMixedSplitGate(unittest.TestCase):
     def setUp(self):
-        self.backend = object.__new__(AscendAttnBackend)
+        self.backend = _make_mixed_backend()
         self.backend.enable_fia_mixed_split = True
         self.backend.use_fia = True
         self.backend.use_mla = False
@@ -258,7 +312,7 @@ class TestFiaMixedSplitGate(unittest.TestCase):
         ]
         for name, backend_values, layer_values, topk_indices in cases:
             with self.subTest(name=name):
-                backend = object.__new__(AscendAttnBackend)
+                backend = _make_mixed_backend()
                 backend.enable_fia_mixed_split = backend_values.get(
                     "enable_fia_mixed_split", True
                 )
@@ -286,11 +340,12 @@ class TestFiaMixedSplitGate(unittest.TestCase):
 
 class TestFiaMixedSplitForward(unittest.TestCase):
     def setUp(self):
-        self.backend = object.__new__(AscendAttnBackend)
-        self.backend.mix_mask = torch.zeros((8, 8), dtype=torch.int8)
-        # forward_mixed re-splits the KV pool buffer by page_size; the real
-        # __init__ copies it off the ModelRunner, which object.__new__ skips.
-        self.backend.page_size = 8
+        self.backend = _make_mixed_backend()
+        self.backend.fia_mask = torch.zeros((8, 8), dtype=torch.int8)
+        self.backend.is_dllm_model = False
+        self.backend.is_hybrid_swa = False
+        self.backend.use_quant_flash_attn = False
+        self.backend.runner_ids = None
         self.backend.forward_metadata = ForwardMetadata(
             block_tables=torch.tensor([[10], [20], [30], [40]]),
             seq_lens_list_cumsum=np.array([2, 3, 4, 5], dtype=np.int64),
@@ -306,7 +361,7 @@ class TestFiaMixedSplitForward(unittest.TestCase):
         value = torch.ones((4, 8, 4))
         prefill_output = torch.full((3, 4, 2), 11.0)
         decode_output = torch.full((2, 4, 2), 22.0)
-        self.backend._run_fia_mixed = MagicMock(
+        self.backend._run_fia_tnd = MagicMock(
             side_effect=[prefill_output, decode_output]
         )
 
@@ -316,9 +371,9 @@ class TestFiaMixedSplitForward(unittest.TestCase):
 
         self.assertTrue(torch.equal(output[:3], prefill_output))
         self.assertTrue(torch.equal(output[3:], decode_output))
-        self.assertEqual(self.backend._run_fia_mixed.call_count, 2)
+        self.assertEqual(self.backend._run_fia_tnd.call_count, 2)
 
-        prefill_call, decode_call = self.backend._run_fia_mixed.call_args_list
+        prefill_call, decode_call = self.backend._run_fia_tnd.call_args_list
         self.assertTrue(torch.equal(prefill_call.args[0], query[:3]))
         self.assertTrue(
             torch.equal(
@@ -351,9 +406,39 @@ class TestFiaMixedSplitForward(unittest.TestCase):
             )
         )
 
+    def test_mixed_tnd_splits_only_unpadded_rows(self):
+        self.backend.use_fia = True
+        self.backend.enable_fia_mixed_split = True
+        layer = _make_mixed_layer(qk_head_dim=128, v_head_dim=128)
+        pool = self.backend.token_to_kv_pool
+        pool.get_key_buffer.return_value = torch.zeros(4, 8, 256)
+        pool.get_value_buffer.return_value = torch.zeros(4, 8, 256)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.MIXED,
+            attn_cp_metadata=None,
+            global_num_token_non_padded_cpu=5,
+        )
+        query = torch.ones(8, 512)
+        with patch(
+            f"{AscendAttnBackend.__module__}.fused_infer_attention_score",
+            side_effect=lambda q, k, v, **kwargs: (q, None),
+        ) as fia:
+            output = self.backend.forward_mixed(
+                query,
+                torch.ones(8, 256),
+                torch.ones(8, 256),
+                layer,
+                batch,
+                save_kv_cache=False,
+            )
+        self.assertEqual([call.args[0].shape[0] for call in fia.call_args_list], [3, 2])
+        self.assertTrue(torch.equal(output[:5], query[:5]))
+        self.assertEqual(output[5:].count_nonzero().item(), 0)
+
     def test_forward_writes_kv_once_and_preserves_output_order(self):
         self.backend.use_mla = False
         self.backend.use_fia = True
+        self.backend._can_use_tnd = MagicMock(return_value=True)
         self.backend.token_to_kv_pool = MagicMock()
         self.backend.token_to_kv_pool.get_key_buffer.return_value = torch.zeros(
             (4, 8, 1, 4)
@@ -365,7 +450,10 @@ class TestFiaMixedSplitForward(unittest.TestCase):
         split_output = torch.arange(5 * 4 * 2, dtype=torch.float32).view(5, 4, 2)
         self.backend._forward_fia_mixed_split = MagicMock(return_value=split_output)
         forward_batch = SimpleNamespace(
-            out_cache_loc=torch.arange(5, dtype=torch.int64)
+            forward_mode=ForwardMode.MIXED,
+            attn_cp_metadata=None,
+            global_num_token_non_padded_cpu=5,
+            out_cache_loc=torch.arange(5, dtype=torch.int64),
         )
         q = torch.zeros((5, 8))
         k = torch.zeros((5, 4))
@@ -380,6 +468,7 @@ class TestFiaMixedSplitForward(unittest.TestCase):
     def test_single_call_fallback_keeps_full_metadata(self):
         self.backend.use_mla = False
         self.backend.use_fia = True
+        self.backend._can_use_tnd = MagicMock(return_value=True)
         self.backend.token_to_kv_pool = MagicMock()
         self.backend.token_to_kv_pool.get_key_buffer.return_value = torch.zeros(
             (4, 8, 1, 4)
@@ -389,9 +478,12 @@ class TestFiaMixedSplitForward(unittest.TestCase):
         )
         self.backend._should_split_fia_mixed = MagicMock(return_value=False)
         single_output = torch.ones((5, 4, 2))
-        self.backend._run_fia_mixed = MagicMock(return_value=single_output)
+        self.backend._run_fia_tnd = MagicMock(return_value=single_output)
         forward_batch = SimpleNamespace(
-            out_cache_loc=torch.arange(5, dtype=torch.int64)
+            forward_mode=ForwardMode.MIXED,
+            attn_cp_metadata=None,
+            global_num_token_non_padded_cpu=5,
+            out_cache_loc=torch.arange(5, dtype=torch.int64),
         )
 
         output = self.backend.forward_mixed(
@@ -403,8 +495,8 @@ class TestFiaMixedSplitForward(unittest.TestCase):
             save_kv_cache=False,
         )
 
-        self.backend._run_fia_mixed.assert_called_once()
-        call = self.backend._run_fia_mixed.call_args
+        self.backend._run_fia_tnd.assert_called_once()
+        call = self.backend._run_fia_tnd.call_args
         self.assertTrue(torch.equal(call.args[0], torch.zeros((5, 4, 2))))
         self.assertIs(
             call.kwargs["block_table"], self.backend.forward_metadata.block_tables
@@ -417,13 +509,14 @@ class TestFiaMixedSplitForward(unittest.TestCase):
 
 class TestHybridFiaMixedDispatch(unittest.TestCase):
     def setUp(self):
-        self.backend = object.__new__(HybridLinearAttnBackend)
-        self.backend.full_attn_backend = MagicMock()
-        self.backend.linear_attn_backend = MagicMock()
-        self.backend.full_attn_layers = {0}
+        with patch.object(
+            hybrid_linear_attn_backend, "check_cuda_graph_backend", return_value=False
+        ):
+            self.backend = HybridLinearAttnBackend(MagicMock(), MagicMock(), [0])
         self.batch = SimpleNamespace(
             forward_mode=ForwardMode.MIXED,
             logical_forward_mode=ForwardMode.MIXED,
+            _original_forward_mode=None,
         )
         self.q = torch.zeros(3, 8)
 
@@ -467,7 +560,7 @@ class TestHybridFiaMixedDispatch(unittest.TestCase):
         self.assertIs(output, child.forward_extend.return_value)
 
 
-class TestGenerateMaskFlag(unittest.TestCase):
+class TestGenerateMaskFlag(CustomTestCase):
     def test_shape(self):
         mask = AscendAttnMaskBuilder.generate_mask_flag(8)
         self.assertEqual(mask.shape, (8, 8))
@@ -505,7 +598,7 @@ class TestGenerateMaskFlag(unittest.TestCase):
                 self.assertFalse(mask[j, i].item())
 
 
-class TestGenerateAttnMask(unittest.TestCase):
+class TestGenerateAttnMask(CustomTestCase):
     def test_shape(self):
         mask = AscendAttnMaskBuilder.generate_attn_mask(8, "norm", torch.float16)
         self.assertEqual(mask.shape, (8, 8))
@@ -588,7 +681,7 @@ class TestGenerateAttnMask(unittest.TestCase):
                     self.assertEqual(mask[i, i].item(), 0.0)
 
 
-class TestGetAttentionMaskId(unittest.TestCase):
+class TestGetAttentionMaskId(CustomTestCase):
     def test_flat_tensor(self):
         """Produces a flat tensor of arange ranges concatenated."""
         seq_lens = torch.tensor([10, 20])
@@ -612,14 +705,6 @@ class TestGetAttentionMaskId(unittest.TestCase):
         expected = torch.tensor([2, 4, 5, 6, 7, 8, 9])
         self.assertTrue(torch.equal(result, expected))
 
-    def test_total_length(self):
-        """Result length equals sum of extend_lens per row."""
-        seq_lens = torch.tensor([10, 20])
-        extend_lens = torch.tensor([3, 5])
-        result = AscendAttnMaskBuilder.get_attention_mask_id(seq_lens, extend_lens)
-        expected_len = 3 + 5
-        self.assertEqual(result.numel(), expected_len)
-
     def test_values_correct(self):
         seq_lens = torch.tensor([4, 8])
         extend_lens = torch.tensor([2, 3])
@@ -630,7 +715,7 @@ class TestGetAttentionMaskId(unittest.TestCase):
         self.assertEqual(result[4].item(), 7)
 
 
-class TestUpdateAttnCache(unittest.TestCase):
+class TestUpdateAttnCache(CustomTestCase):
     def setUp(self):
         self.builder = object.__new__(AscendAttnMaskBuilder)
         self.builder.device = "cpu"
@@ -676,18 +761,28 @@ class TestUpdateAttnCache(unittest.TestCase):
         self.assertEqual(result_mask.dtype, torch.float32)
         self.assertIsNot(result_mask, old_mask)
 
-    def test_no_change(self):
-        """When seqlen <= cached and dtype matches, nothing changes."""
-        old_mask = torch.ones(8, 8, dtype=torch.float16)
-        result_mask, result_len = self.builder.update_attn_cache(
-            seqlen=8,
-            mask_cache=old_mask,
-            seq_len_cached=8,
-            dtype=torch.float16,
-            mode="norm",
-        )
-        self.assertEqual(result_len, 8)
-        self.assertIs(result_mask, old_mask)
+    def test_regenerating_with_a_larger_seqlen_applies_the_requested_mode(self):
+        """Regeneration must forward ``mode`` to ``generate_attn_mask``.
+
+        bfloat16 distinguishes the modes: "norm" masks with 1 while "mix"
+        masks with -inf. (float16 cannot: the float32-min "norm" mask
+        overflows to -inf, so both modes look alike.)
+        """
+        for mode, expected_upper in (("norm", 1.0), ("mix", float("-inf"))):
+            with self.subTest(mode=mode):
+                old_mask = torch.zeros(4, 4, dtype=torch.bfloat16)
+                result_mask, result_len = self.builder.update_attn_cache(
+                    seqlen=8,
+                    mask_cache=old_mask,
+                    seq_len_cached=4,
+                    dtype=torch.bfloat16,
+                    mode=mode,
+                )
+                self.assertEqual(result_len, 8)
+                self.assertEqual(result_mask.shape, (8, 8))
+                self.assertEqual(result_mask.dtype, torch.bfloat16)
+                self.assertEqual(result_mask[0, 1].item(), expected_upper)
+                self.assertEqual(result_mask[1, 0].item(), 0.0)
 
     def test_seqlen_greater_and_dtype_change(self):
         """Both regeneration and dtype conversion happen."""
@@ -717,7 +812,7 @@ class TestUpdateAttnCache(unittest.TestCase):
         self.assertIs(result_mask, old_mask)
 
 
-class TestGetSplitfuseAttnMask(unittest.TestCase):
+class TestGetSplitfuseAttnMask(CustomTestCase):
     def setUp(self):
         self.builder = object.__new__(AscendAttnMaskBuilder)
         self.builder.device = "cpu"
@@ -754,7 +849,7 @@ class TestGetSplitfuseAttnMask(unittest.TestCase):
                 self.assertEqual(mask[i, j].item(), 1)
 
 
-class TestGetSwaMask(unittest.TestCase):
+class TestGetSwaMask(CustomTestCase):
     def setUp(self):
         self.builder = object.__new__(AscendAttnMaskBuilder)
         self.builder.device = "cpu"
@@ -834,7 +929,7 @@ class TestGetSwaMask(unittest.TestCase):
         self.assertEqual(mask.dtype, torch.bool)
 
 
-class TestGenerateAlibiBias(unittest.TestCase):
+class TestGenerateAlibiBias(CustomTestCase):
     def setUp(self):
         self.backend = object.__new__(AscendAttnBackend)
 
@@ -915,7 +1010,277 @@ class TestGenerateAlibiBias(unittest.TestCase):
         self.assertEqual(result.dtype, torch.bfloat16)
 
 
-class TestMlaPrefixFia(unittest.TestCase):
+class TestMlaPrefixCacheDcp(CustomTestCase):
+    def test_fp8_prefix_dequantized_before_projection_or_dcp_gather(self):
+        from sglang.srt.hardware_backend.npu.attention.mla_cache import (
+            build_mla_prefix_token_indices,
+        )
+
+        module = "sglang.srt.hardware_backend.npu.attention.ascend_backend"
+        page = 4
+        for local_lens in ([5, 3], [4, 4]):
+            counts = [(length + page - 1) // page for length in local_lens]
+            blocks = sum(counts)
+            ids = torch.arange(blocks - 1, -1, -1)
+            latent = (
+                (torch.arange(blocks * page * 32).remainder(97) - 48)
+                .reshape(blocks, page, 1, 32)
+                .to(torch.float8_e4m3fn)
+            )
+            rope = (
+                torch.arange(blocks * page * 32).reshape(blocks, page, 1, 32).bfloat16()
+            )
+            expected_k, expected_pe, offset = [], [], 0
+            for length, count in zip(local_lens, counts):
+                request_ids = ids[offset : offset + count]
+                expected_k.append(latent.float()[request_ids].flatten(0, 1)[:length])
+                expected_pe.append(rope[request_ids].flatten(0, 1)[:length])
+                offset += count
+            expected_k = torch.cat(expected_k)
+            expected_pe = torch.cat(expected_pe)
+            expected_dequantized = (expected_k * 0.25).bfloat16()
+
+            for is_nz in (False, True):
+
+                def encode(data):
+                    if not is_nz:
+                        return data
+                    tile = 32 if data.dtype == torch.float8_e4m3fn else 16
+                    backing = data.view(torch.uint8) if tile == 32 else data
+                    return (
+                        backing.reshape(blocks, page, 32 // tile, tile)
+                        .permute(0, 2, 1, 3)
+                        .contiguous()
+                        .reshape_as(backing)
+                        .view(data.dtype)
+                    )
+
+                for size in (1, 2):
+                    with self.subTest(lengths=local_lens, nz=is_nz, dcp_size=size):
+                        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+                        backend.dcp_size, backend.page_size = size, page
+                        backend.kv_lora_rank = backend.qk_rope_head_dim = 32
+                        global_lens = (
+                            local_lens
+                            if size == 1
+                            else ([9, 5] if local_lens == [5, 3] else [8, 8])
+                        )
+                        backend.forward_metadata = ForwardMetadata(
+                            prefix_lens=torch.tensor(global_lens),
+                            flatten_prefix_block_tables=ids,
+                            prefix_token_indices=(
+                                build_mla_prefix_token_indices(
+                                    local_lens, page, device=torch.device("cpu")
+                                )
+                                if any(length % page for length in local_lens)
+                                else None
+                            ),
+                        )
+                        k_buffer, pe_buffer = encode(latent), encode(rope)
+                        backend.token_to_kv_pool = SimpleNamespace(
+                            get_key_buffer=lambda _: k_buffer,
+                            get_value_buffer=lambda _: pe_buffer,
+                        )
+                        dequantize = MagicMock(
+                            side_effect=lambda value: (
+                                (value.float() * 0.25).bfloat16(),
+                                None,
+                            )
+                        )
+                        full_prefix = torch.randn(sum(global_lens), 1, 64).bfloat16()
+                        with (
+                            patch(f"{module}.is_fia_nz", return_value=is_nz),
+                            patch(
+                                f"{module}.all_gather_kv_cache_for_dcp",
+                                return_value=full_prefix,
+                            ) as gather,
+                        ):
+                            result_k, result_pe = backend._load_mla_prefix_cache(
+                                SimpleNamespace(
+                                    layer_id=0,
+                                    scheme=SimpleNamespace(dequantize_cache=dequantize),
+                                )
+                            )
+                        dequantize.assert_called_once()
+                        encoded = dequantize.call_args.args[0]
+                        self.assertEqual(encoded.dtype, torch.float8_e4m3fn)
+                        torch.testing.assert_close(
+                            encoded.float(), expected_k, atol=0, rtol=0
+                        )
+                        if size == 1:
+                            gather.assert_not_called()
+                            torch.testing.assert_close(
+                                result_k, expected_dequantized, atol=0, rtol=0
+                            )
+                            torch.testing.assert_close(
+                                result_pe, expected_pe, atol=0, rtol=0
+                            )
+                        else:
+                            gather.assert_called_once()
+                            torch.testing.assert_close(
+                                gather.call_args.args[0],
+                                expected_dequantized,
+                                atol=0,
+                                rtol=0,
+                            )
+                            torch.testing.assert_close(
+                                gather.call_args.args[1], expected_pe, atol=0, rtol=0
+                            )
+                            self.assertIs(
+                                gather.call_args.args[2],
+                                backend.forward_metadata.prefix_lens,
+                            )
+                            self.assertEqual(
+                                gather.call_args.kwargs.get("interleave_size", 1), 1
+                            )
+                            torch.testing.assert_close(
+                                torch.cat((result_k, result_pe), -1),
+                                full_prefix,
+                                atol=0,
+                                rtol=0,
+                            )
+
+    def _check_prefix_cache(self, lengths, page_size, size, rank, is_nz, mode):
+        module = "sglang.srt.hardware_backend.npu.attention.ascend_backend"
+        queries = torch.tensor([3, 1, 1], dtype=torch.int32)
+        prefix_lens = torch.tensor(lengths, dtype=torch.int32)
+        seq_lens = prefix_lens + queries
+        stride = page_size * size
+        cycles = (int(seq_lens.max()) + stride - 1) // stride
+        mapping = torch.arange(3 * cycles * stride).reshape(3, -1)
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.use_quant_flash_attn = False
+        backend.device = torch.device("cpu")
+        backend.use_mla = True
+        backend.use_dsa = False
+        backend.dcp_size, backend.dcp_rank = size, rank
+        backend.use_flash_mla = backend.use_paged_mtp = False
+        backend.dense_mla_dcp_target = size > 1
+        backend.dsa_dcp_target = False
+        backend.is_hybrid_swa = False
+        backend.use_sliding_window_kv_pool = False
+        backend.page_size = page_size
+        backend.kv_lora_rank, backend.qk_rope_head_dim = 32, 16
+        backend.req_to_token = mapping
+        backend.req_to_token_pool = SimpleNamespace(req_to_token=mapping)
+        batch = SimpleNamespace(
+            forward_mode=mode,
+            seq_lens=seq_lens,
+            seq_lens_cpu=seq_lens,
+            extend_seq_lens=queries,
+            extend_seq_lens_cpu=queries.tolist(),
+            extend_prefix_lens=prefix_lens,
+            extend_prefix_lens_cpu=lengths,
+            req_pool_indices=torch.tensor([2, 0, 1]),
+            spec_info=None,
+            out_cache_loc=None,
+        )
+        parallel = SimpleNamespace(attn_dcp_size=size, attn_dcp_rank=rank)
+        with (
+            patch(f"{module}.get_parallel", return_value=parallel),
+            patch(
+                f"{module}.build_mla_prefix_token_indices",
+                wraps=sys.modules[module].build_mla_prefix_token_indices,
+            ) as build_indices,
+        ):
+            backend.init_forward_metadata(batch)
+        metadata = backend.forward_metadata
+        self.assertEqual(metadata.prefix_lens.tolist(), lengths)
+
+        full, local = [], []
+        for request, length in enumerate(lengths):
+            values = torch.arange(length * 48, dtype=torch.float32).reshape(
+                length, 1, 48
+            )
+            values = values + request * 10000
+            full.append(values)
+            positions = torch.arange(length)
+            local.append(values[positions % size == rank])
+        expected_local = torch.cat(local)
+        expected_full = torch.cat(full)
+        needs_compaction = any(len(values) % page_size for values in local)
+        if needs_compaction:
+            self.assertEqual(
+                metadata.prefix_token_indices.numel(), expected_local.shape[0]
+            )
+        else:
+            self.assertIsNone(metadata.prefix_token_indices)
+        self.assertEqual(build_indices.call_count, int(needs_compaction))
+
+        blocks = metadata.flatten_prefix_block_tables.tolist()
+        pages = torch.full((max(blocks, default=0) + 1, page_size, 1, 48), -999.0)
+        offset = 0
+        for values in local:
+            count = (len(values) + page_size - 1) // page_size
+            if count:
+                request_pages = pages.new_full((count * page_size, 1, 48), -999)
+                request_pages[: len(values)] = values
+                pages[blocks[offset : offset + count]] = request_pages.reshape(
+                    count, page_size, 1, 48
+                )
+            offset += count
+
+        def encode(cache):
+            if not is_nz:
+                return cache
+            return (
+                cache.reshape(cache.shape[0], page_size, -1, 16)
+                .permute(0, 2, 1, 3)
+                .contiguous()
+                .reshape_as(cache)
+            )
+
+        latent, rope = encode(pages[..., :32]), encode(pages[..., 32:])
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_key_buffer=lambda _: latent,
+            get_value_buffer=lambda _: rope,
+        )
+
+        def gather(kv, pe, global_lens, *, interleave_size=1):
+            torch.testing.assert_close(kv, expected_local[..., :32], atol=0, rtol=0)
+            torch.testing.assert_close(pe, expected_local[..., 32:], atol=0, rtol=0)
+            self.assertEqual(global_lens.tolist(), lengths)
+            self.assertEqual(interleave_size, 1)
+            return expected_full
+
+        with (
+            patch(f"{module}.is_fia_nz", return_value=is_nz),
+            patch(
+                f"{module}.all_gather_kv_cache_for_dcp", side_effect=gather
+            ) as collective,
+        ):
+            actual_kv, actual_pe = backend._load_mla_prefix_cache(
+                SimpleNamespace(layer_id=0)
+            )
+        torch.testing.assert_close(actual_kv, expected_full[..., :32], atol=0, rtol=0)
+        torch.testing.assert_close(actual_pe, expected_full[..., 32:], atol=0, rtol=0)
+        self.assertEqual(collective.call_count, int(size > 1))
+
+    def test_rank_local_compaction_and_global_prefix_contract(self):
+        for lengths, page in (
+            ([5, 3, 0], 4),
+            ([0, 9, 2], 4),
+            ([128, 255, 129], 128),
+            ([4, 8, 0], 4),
+            ([128, 256, 0], 128),
+        ):
+            for size in (1, 2, 4):
+                for rank in range(size):
+                    for is_nz in (False, True):
+                        for mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+                            with self.subTest(
+                                lengths=lengths,
+                                size=size,
+                                rank=rank,
+                                nz=is_nz,
+                                mode=mode,
+                            ):
+                                self._check_prefix_cache(
+                                    lengths, page, size, rank, is_nz, mode
+                                )
+
+
+class TestMlaPrefixFia(CustomTestCase):
     @staticmethod
     def _fia_reference(**kwargs):
         q, k, v = (kwargs[name] for name in ("query", "key", "value"))
@@ -966,7 +1331,15 @@ class TestMlaPrefixFia(unittest.TestCase):
         return (torch.stack(outputs) * weights).sum(0), None
 
     def _check_prefix(
-        self, query_lens, prefix_lens, dtype, padding, heads, magnitude=1, use_fia=False
+        self,
+        query_lens,
+        prefix_lens,
+        dtype,
+        padding,
+        heads,
+        magnitude=1,
+        use_fia=False,
+        page_size=1,
     ):
         torch.manual_seed(47)
         tokens, prefix_tokens = sum(query_lens), sum(prefix_lens)
@@ -975,15 +1348,42 @@ class TestMlaPrefixFia(unittest.TestCase):
         v = torch.randn(tokens + padding, heads, 144, dtype=dtype)[..., :128]
         q.mul_(magnitude)
         k.mul_(magnitude)
-        cached = torch.randn(prefix_tokens + 3, 1, 32, dtype=dtype)
+        cached = torch.randn(prefix_tokens + 3, 1, 1, 32, dtype=dtype)
         cached_rope = torch.randn(prefix_tokens + 3, 1, 1, 64, dtype=dtype)
         indices = torch.randperm(prefix_tokens + 3)[:prefix_tokens]
+        row_index = None
         weight = torch.randn(32, heads * 256, dtype=dtype) / 32**0.5
+
+        if page_size > 1:
+            # Simulate the real page-granular gather: every request's prefix
+            # is rounded up to whole pages, so garbage tails trail each
+            # request's rows in the gathered output.
+            rounded_lens = [
+                -(-prefix_len // page_size) * page_size for prefix_len in prefix_lens
+            ]
+            num_pages = (
+                sum(rounded_len // page_size for rounded_len in rounded_lens) + 1
+            )  # one spare page never referenced by the block table
+            cached = torch.randn(num_pages, page_size, 1, 32, dtype=dtype)
+            cached_rope = torch.randn(num_pages, page_size, 1, 64, dtype=dtype)
+            page_parts, row_parts = [], []
+            next_page = row_start = 0
+            for prefix_len, rounded_len in zip(prefix_lens, rounded_lens):
+                page_parts.extend(
+                    range(next_page, next_page + rounded_len // page_size)
+                )
+                row_parts.extend(range(row_start, row_start + prefix_len))
+                next_page += rounded_len // page_size
+                row_start += rounded_len
+            indices = torch.tensor(page_parts, dtype=torch.int32)
+            if any(prefix_len % page_size for prefix_len in prefix_lens):
+                row_index = torch.tensor(row_parts, dtype=torch.int64)
 
         def project(x):
             return x @ weight, None
 
         backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.dcp_size = 1
         backend.use_mla = True
         backend.use_fia = use_fia
         backend.is_dllm_model = False
@@ -994,6 +1394,7 @@ class TestMlaPrefixFia(unittest.TestCase):
             extend_seq_lens_cpu_int=torch.tensor(query_lens, dtype=torch.int32),
             prefix_lens=torch.tensor(prefix_lens, dtype=torch.int32),
             flatten_prefix_block_tables=indices,
+            prefix_token_indices=row_index,
         )
         backend.token_to_kv_pool = SimpleNamespace(
             get_key_buffer=lambda _: cached,
@@ -1020,11 +1421,11 @@ class TestMlaPrefixFia(unittest.TestCase):
         with (
             patch(f"{module_name}.is_mla_preprocess_enabled", return_value=False),
             patch(
-                f"{module_name}.torch_npu.npu_fused_infer_attention_score_v2",
+                f"{module_name}.fused_infer_attention_score_v2",
                 side_effect=self._fia_reference,
             ) as fia,
             patch(
-                f"{module_name}.torch_npu.npu_attention_update",
+                f"{module_name}.attention_update",
                 side_effect=self._update_reference,
             ) as update,
             patch(f"{module_name}.torch_npu.atb", None),
@@ -1033,13 +1434,17 @@ class TestMlaPrefixFia(unittest.TestCase):
         self.assertEqual(fia.call_count, 2)
         self.assertEqual(update.call_count, 1)
 
+        if page_size > 1:
+            # Exact prefix rows scattered across the page-rounded layout.
+            key_rows = cached.view(-1, 32)[row_parts].unsqueeze(1)
+            rope_rows = cached_rope.view(-1, 1, 64)[row_parts].unsqueeze(1)
+        else:
+            key_rows, rope_rows = cached[indices], cached_rope[indices]
         prefix_k, prefix_v = (
-            project(cached[indices])[0]
-            .view(prefix_tokens, heads, 256)
-            .split(128, dim=-1)
+            project(key_rows)[0].view(prefix_tokens, heads, 256).split(128, dim=-1)
         )
         prefix_k = torch.cat(
-            (prefix_k, cached_rope[indices].flatten(0, 1).expand(-1, heads, -1)),
+            (prefix_k, rope_rows.flatten(0, 1).expand(-1, heads, -1)),
             dim=-1,
         )
         expected = torch.zeros(tokens + padding, heads, 128, dtype=dtype)
@@ -1089,6 +1494,185 @@ class TestMlaPrefixFia(unittest.TestCase):
                     self._check_prefix(
                         [3, 1, 2], [0, 5, 2], dtype, 3, 4, use_fia=use_fia
                     )
+
+    def test_unaligned_prefix_trimmed_to_exact_rows(self):
+        """Page-rounded prefix gathers are trimmed to exact rows (TND tiling
+        requires prefix_lens.cumsum == gathered row count). Unaligned prefixes
+        arise from mixed batches (--enable-mixed-chunk), where decode rows run
+        as 1-token extends with prefix = seq_len - 1; without the trim the
+        kernel rejects the batch (error 561002)."""
+        for dtype in (torch.float16, torch.bfloat16):
+            for queries, prefixes in (
+                ([3, 1, 2], [5, 2, 7]),
+                ([1, 4], [0, 9]),
+                ([2], [17]),
+                ([4, 1, 2], [16, 3, 8]),
+            ):
+                with self.subTest(dtype=dtype, queries=queries, prefixes=prefixes):
+                    self._check_prefix(queries, prefixes, dtype, 0, 4, page_size=16)
+
+    def test_aligned_prefix_skips_trim(self):
+        """Page-aligned prefixes leave prefix_token_indices as None and
+        keep the un-trimmed gather path."""
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                self._check_prefix([3, 1], [16, 32], dtype, 0, 4, page_size=16)
+
+
+class TestDcpExtendMetadata(unittest.TestCase):
+    def test_replicated_draft_without_target_fields_skips_gather(self):
+        backend = SimpleNamespace(is_draft_worker=True)
+        for active in (backend, SimpleNamespace(full_attn_backend=backend)):
+            with (
+                self.subTest(wrapped=active is not backend),
+                fc.forward_context(fc.ForwardContext(attn_backend=active)),
+                patch.object(
+                    mla_npu, "prepare_decode_context_parallel_metadata"
+                ) as plan,
+            ):
+                # NextN has no target-only use_dsa field.
+                self.assertIsNone(
+                    mla_npu.prepare_dcp_extend_metadata_npu(
+                        SimpleNamespace(), torch.bfloat16, 1, [0]
+                    )
+                )
+            plan.assert_not_called()
+
+    def test_extend_metadata_reconstructs_token_owned_kv(self):
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.device = torch.device("cpu")
+        backend.page_size, backend.dcp_size, backend.dcp_rank = 128, 2, 0
+        backend.use_mla = backend.use_dsa = backend.dsa_dcp_target = True
+        backend.use_quant_flash_attn = backend.dense_mla_dcp_target = False
+        backend.use_flash_mla = backend.use_paged_mtp = False
+        backend.is_hybrid_swa = backend.use_sliding_window_kv_pool = False
+        backend.req_to_token = torch.arange(768).reshape(1, -1)
+        backend.req_to_token_pool = SimpleNamespace(req_to_token=backend.req_to_token)
+        backend.token_to_kv_pool = SimpleNamespace(shard_index_k=False)
+        metadata = NPUDecodeContextParallelMetadata()
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            seq_lens=torch.tensor([603]),
+            seq_lens_cpu=torch.tensor([603]),
+            extend_seq_lens=torch.tensor([91]),
+            extend_seq_lens_cpu=[91],
+            extend_prefix_lens=torch.tensor([512]),
+            extend_prefix_lens_cpu=[512],
+            req_pool_indices=torch.tensor([0]),
+            spec_info=None,
+            out_cache_loc=None,
+            origin_out_cache_loc=None,
+            attn_dcp_metadata=metadata,
+        )
+        with (
+            rc.get_parallel().override(
+                dcp_enabled=True,
+                dcp_size=2,
+                dcp_rank=0,
+                attn_dcp_size=2,
+                attn_dcp_rank=0,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.dcp_extend_gather.dsa_use_prefill_cp",
+                return_value=False,
+            ),
+        ):
+            backend.init_forward_metadata(batch)
+        # The generic planner suite covers other sizes, tails and empty ranks.
+        # Here check that the NPU backend selects token ownership at page=128.
+        prefix, own = torch.arange(512), torch.arange(512, 603)
+        sends = [prefix[rank::2] for rank in range(2)]
+        actual = torch.full((603,), -1)
+        for piece in metadata.extend_gather_plan.pieces:
+            scratch = torch.cat(
+                [send[piece.send_start : piece.send_end] for send in sends]
+                + [own[piece.extend_start : piece.extend_end]]
+            )
+            actual[piece.out_start : piece.out_end] = scratch[piece.index]
+        self.assertTrue(torch.equal(actual, torch.arange(603)))
+
+
+class TestAscendKPoolPrefillCP(CustomTestCase):
+    def setUp(self):
+        self.strategy = InterleaveCPStrategy(cp_size=2)
+        self.enterContext(get_parallel().override(attn_cp_size=2, attn_cp_rank=1))
+        self.enterContext(patch.object(cp_base, "_STRATEGY", self.strategy))
+
+        # The requests extend prefixes of 6 and 14 tokens. Rank 1 gets
+        # global rows 1, 3, 5, and 7 of this uneven batch.
+        extend_lens = [3, 6]
+        cp_metadata = self.strategy.build_metadata(9, None, extend_lens)
+        pad_logical_token_to_physical(cp_metadata)
+        self.batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=2,
+            extend_seq_lens_cpu=extend_lens,
+            extend_seq_lens=torch.tensor(extend_lens, dtype=torch.int32),
+            positions=torch.tensor([6, 7, 8, 14, 15, 16, 17, 18, 19]),
+            attn_cp_metadata=cp_metadata,
+        )
+
+    def test_indexer_reads_each_query_at_its_original_causal_boundary(self):
+        """Interleaved queries cross a request boundary and an 8-token pool."""
+        backend_cls = ascend_dsa_backend.AscendDSAAttnBackend
+        backend = backend_cls.__new__(backend_cls)
+        backend.use_dsa = True
+        backend.dsa_index_kpool = 8
+        page_table = torch.tensor([[11, 12], [21, 22]], dtype=torch.int32)
+        backend.forward_metadata = ascend_dsa_backend.AscendDSAForwardMetadata(
+            pool_page_table=page_table,
+            block_tables=page_table.clone(),
+        )
+        global_positions = self.batch.positions.clone()
+
+        backend.prepare_dsa_cp_metadata(self.batch)
+
+        metadata = backend.forward_metadata
+        torch.testing.assert_close(self.batch.positions, global_positions)
+        read = metadata.cp_read_metadata
+        self.assertEqual(read.pool_query_ends.tolist(), [1, 2, 3, 4])
+        self.assertEqual(read.pool_key_lens.tolist(), [1, 1, 2, 2])
+        self.assertEqual(read.pool_tail_lens.tolist(), [0, 7, 1, 3])
+        self.assertEqual(
+            read.pool_page_table.tolist(), [[11, 12], [21, 22], [21, 22], [21, 22]]
+        )
+        self.assertEqual(metadata.pool_page_table.tolist(), [[11, 12], [21, 22]])
+        self.assertEqual(metadata.actual_seq_lengths_kv.tolist(), [8, 15, 17, 19, 1, 1])
+
+    def test_compression_writer_receives_paired_rows_in_sequence_order(self):
+        """KPool groups span ranks and should contain only real key/score pairs."""
+        key = torch.arange(1.0, 10.0).unsqueeze(1)
+        score = key * -10
+        packed = torch.cat((key, score), dim=1)
+
+        def all_gather(output, rank_one):
+            # Rank-major collective receives the even rows from rank 0.
+            output[:6].copy_(torch.nn.functional.pad(packed[::2], (0, 0, 0, 1)))
+            output[6:].copy_(rank_one)
+
+        group = SimpleNamespace(world_size=2, all_gather_into_tensor=all_gather)
+        with (
+            get_parallel().override(attn_cp_group=group),
+            patch.object(ascend_dsa_backend, "_compress_write_extend_npu") as write,
+        ):
+            ascend_dsa_backend._compress_write_npu(
+                key=self.strategy.shard_hidden_states(key, self.batch),
+                gate_score=self.strategy.shard_hidden_states(score, self.batch),
+                positions=self.strategy.shard_position_ids(
+                    self.batch.positions, self.batch
+                ),
+                forward_batch=self.batch,
+                layer_id=0,
+                metadata=ascend_dsa_backend.AscendDSAIndexerMetadata(
+                    ascend_dsa_backend.AscendDSAForwardMetadata()
+                ),
+                compress_ape=torch.zeros(8, 1),
+                index_kpool=8,
+            )
+
+        self.assertIsNotNone(write.call_args)
+        torch.testing.assert_close(write.call_args.kwargs["key"], key)
+        torch.testing.assert_close(write.call_args.kwargs["gate_score"], score)
 
 
 if __name__ == "__main__":

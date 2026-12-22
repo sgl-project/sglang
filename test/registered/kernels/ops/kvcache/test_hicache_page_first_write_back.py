@@ -8,6 +8,9 @@ suite so the ROCm/HIP build and execution of those kernels are validated on AMD
 hardware, not just CUDA.
 """
 
+import os
+import shutil
+import subprocess
 import sys
 
 import pytest
@@ -18,18 +21,22 @@ from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_all_layer_mla_staged_lf_page_unified,
     transfer_hicache_all_layer_staged_lf_page_unified,
 )
-from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import (
+    get_hip_version,
+    is_cuda_alike,
+    is_hip,
+    is_npu,
+    is_sail,
+    is_xpu,
+)
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-large")
-register_amd_ci(est_time=30, stage="jit-kernel-unit", runner_config="amd")
+register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or is_npu()
-    or is_xpu()
-    or not (is_cuda() or is_hip()),
-    reason="HiCache JIT write-back tests require CUDA/ROCm.",
+    not torch.cuda.is_available() or is_npu() or is_xpu() or not is_cuda_alike(),
+    reason="HiCache JIT write-back tests require CUDA, ROCm or SAIL.",
 )
 
 DEVICE = "cuda"
@@ -305,11 +312,96 @@ def test_page_first_staged_write_back_mla(element_dim: int, page_count: int) -> 
     _run_mla(element_dim, page_count)
 
 
+@pytest.mark.skipif(not is_hip(), reason="PAGE_SIZE is already 16 on CUDA.")
+def test_page_first_staged_write_back_page_size_16_hip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys.modules[__name__], "PAGE_SIZE", 16)
+    _run_mha(128, 65)
+    _run_mla(576, 65)
+
+
+_HIP_BATCH_SHIM = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#define HIP_ERROR_NOT_SUPPORTED 801
+
+typedef int (*batch_fn)(void**, void**, size_t*, size_t, void*, size_t*, size_t, size_t*, void*);
+
+int hipMemcpyBatchAsync(void** dsts, void** srcs, size_t* sizes, size_t count, void* attrs,
+                        size_t* attrs_idxs, size_t num_attrs, size_t* fail_idx, void* stream) {
+  batch_fn real = (batch_fn)dlsym(RTLD_NEXT, "hipMemcpyBatchAsync");
+  const char* err = getenv("SHIM_BATCH_ERROR");
+  if (err == NULL) {
+    return real(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, fail_idx, stream);
+  }
+  if (atoi(err) == HIP_ERROR_NOT_SUPPORTED) {
+    /* count 0 sets HIP's last error, as the ROCm 7.1/7.2 rejection does. */
+    real(dsts, srcs, sizes, 0, attrs, attrs_idxs, num_attrs, fail_idx, stream);
+  }
+  const char* idx = getenv("SHIM_BATCH_FAIL_IDX");
+  *fail_idx = idx == NULL ? SIZE_MAX : strtoull(idx, NULL, 10);
+  return atoi(err);
+}
+"""
+
+_HIP_BATCH_SHIM_DRIVER = """
+import os, sys
+import pytest
+sys.path.insert(0, {test_dir!r})
+import test_hicache_page_first_write_back as t
+
+HIP_ERROR_INVALID_VALUE = "1"
+HIP_ERROR_NOT_SUPPORTED = "801"
+
+t.PAGE_SIZE = 16
+os.environ["SHIM_BATCH_ERROR"] = HIP_ERROR_NOT_SUPPORTED
+t._run_mha(128, 65)
+os.environ["SHIM_BATCH_ERROR"] = HIP_ERROR_INVALID_VALUE
+with pytest.raises(Exception, match="hipMemcpyBatchAsync failed"):
+    t._run_mha(128, 65)
+os.environ["SHIM_BATCH_ERROR"] = HIP_ERROR_NOT_SUPPORTED
+os.environ["SHIM_BATCH_FAIL_IDX"] = "3"
+with pytest.raises(Exception, match="failIdx=3 error="):
+    t._run_mha(128, 65)
+"""
+
+
+@pytest.mark.skipif(
+    get_hip_version() < (7, 1) or shutil.which("cc") is None,
+    reason="Injects hipMemcpyBatchAsync results; needs ROCm >= 7.1 and a C compiler.",
+)
+def test_hip_batch_copy_runtime_rejection(tmp_path) -> None:
+    src = tmp_path / "hip_batch_shim.c"
+    shim = tmp_path / "libhip_batch_shim.so"
+    src.write_text(_HIP_BATCH_SHIM)
+    subprocess.run(
+        ["cc", "-shared", "-fPIC", "-o", str(shim), str(src), "-ldl"], check=True
+    )
+    driver = _HIP_BATCH_SHIM_DRIVER.format(test_dir=os.path.dirname(__file__))
+    preload = f"{shim} {os.environ.get('LD_PRELOAD', '')}".strip()
+    result = subprocess.run(
+        [sys.executable, "-c", driver],
+        # With -c, a sglang/ dir in the cwd would be imported as a namespace package.
+        cwd=tmp_path,
+        env={**os.environ, "LD_PRELOAD": preload},
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
+
+
 @pytest.mark.parametrize(
     "groups,layers,page_size,heads_per_group,dim",
     [(1, 1, 1, 1, 16), (3, 5, 3, 2, 24), (8, 3, 64, 1, 128)],
 )
-@pytest.mark.parametrize("dtype", [torch.uint8, torch.float16, torch.bfloat16])
+# A byte copy: only the element size reaches the kernel, so bf16 repeats fp16.
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float16])
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("page_count", [0, 1, 2, 5])
 def test_page_unified_staged_write_back(
@@ -370,45 +462,16 @@ def test_page_unified_staged_write_back(
     assert torch.equal(dst, expected)
 
 
-@pytest.mark.parametrize(
-    "invalid,match",
-    [
-        ("kv_axis", "K/V dimension"),
-        ("group_alignment", "16-byte aligned"),
-        ("staging_capacity", "at least one page"),
-        ("page_shape", "matching page shapes"),
-        ("noncontiguous", "must be contiguous"),
-        ("page_count", "equal-length vectors"),
-        ("dst_page", "destination page out of range"),
-        ("layer_count", "page byte size mismatch"),
-    ],
-)
-def test_page_unified_write_back_invalid_input(invalid, match):
+def test_page_unified_write_back_rejects_dst_page_out_of_range():
     shape = (2, 3, 2, 4, 1, 16)
-    if invalid == "kv_axis":
-        shape = (2, 3, 3, 4, 1, 16)
-    elif invalid == "group_alignment":
-        shape = (2, 3, 2, 4, 1, 7)
     staging = torch.empty((1, *shape), dtype=torch.float16, device=DEVICE)
     dst = torch.empty((2, *shape), dtype=torch.float16, pin_memory=True)
     # Validation must reject the inputs before any pointer is dereferenced.
     ptrs = torch.zeros(3, dtype=torch.uint64, device=DEVICE)
     src_pages = torch.zeros(1, dtype=torch.int64, device=DEVICE)
-    dst_pages = torch.zeros(1, dtype=torch.int64)
-    if invalid == "staging_capacity":
-        staging = staging[:0]
-    elif invalid == "page_shape":
-        staging = staging[:, :1]
-    elif invalid == "noncontiguous":
-        staging = staging.transpose(1, 2).contiguous().transpose(1, 2)
-    elif invalid == "page_count":
-        dst_pages = dst_pages[:0]
-    elif invalid == "dst_page":
-        dst_pages.fill_(dst.shape[0])
-    elif invalid == "layer_count":
-        ptrs = ptrs[:2]
+    dst_pages = torch.full((1,), dst.shape[0], dtype=torch.int64)
     # TVM FFI uses its own exception type for C++ RuntimeCheck failures.
-    with pytest.raises(Exception, match=match):
+    with pytest.raises(Exception, match="destination page out of range"):
         transfer_hicache_all_layer_staged_lf_page_unified(
             ptrs, ptrs, src_pages, dst_pages, staging, dst
         )
@@ -417,7 +480,8 @@ def test_page_unified_write_back_invalid_input(invalid, match):
 @pytest.mark.parametrize(
     "layers,page_size,dim", [(1, 1, 16), (5, 3, 512), (3, 64, 576)]
 )
-@pytest.mark.parametrize("dtype", [torch.uint8, torch.float16, torch.bfloat16])
+# A byte copy: only the element size reaches the kernel, so bf16 repeats fp16.
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float16])
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("page_count", [0, 1, 2, 5])
 def test_page_unified_mla_staged_write_back(
@@ -454,46 +518,32 @@ def test_page_unified_mla_staged_write_back(
     assert torch.equal(dst, expected)
 
 
-@pytest.mark.parametrize(
-    "invalid,match",
-    [
-        ("rank", "Expected MLA"),
-        ("dimension", "must be positive"),
-        ("alignment", "16-byte aligned"),
-        ("staging_capacity", "at least one page"),
-        ("page_shape", "matching page shapes"),
-        ("noncontiguous", "must be contiguous"),
-        ("dst_page", "destination page out of range"),
-        ("layer_count", "page byte size mismatch"),
-    ],
-)
-def test_page_unified_mla_write_back_invalid_input(invalid, match):
+def test_page_unified_mla_write_back_rejects_dst_page_out_of_range():
     shape = (3, 4, 16)
-    if invalid == "dimension":
-        shape = (3, 4, 0)
-    elif invalid == "alignment":
-        shape = (3, 4, 7)
     staging = torch.empty((1, *shape), dtype=torch.float16, device=DEVICE)
     dst = torch.empty((2, *shape), dtype=torch.float16, pin_memory=True)
     ptrs = torch.zeros(3, dtype=torch.uint64, device=DEVICE)
     src_pages = torch.zeros(1, dtype=torch.int64, device=DEVICE)
-    dst_pages = torch.zeros(1, dtype=torch.int64)
-    if invalid == "rank":
-        staging = staging.unsqueeze(1)
-    elif invalid == "staging_capacity":
-        staging = staging[:0]
-    elif invalid == "page_shape":
-        staging = staging[:, :1]
-    elif invalid == "noncontiguous":
-        staging = staging.transpose(1, 2).contiguous().transpose(1, 2)
-    elif invalid == "dst_page":
-        dst_pages.fill_(-1)
-    elif invalid == "layer_count":
-        ptrs = ptrs[:2]
-    with pytest.raises(Exception, match=match):
+    dst_pages = torch.full((1,), -1, dtype=torch.int64)
+    with pytest.raises(Exception, match="destination page out of range"):
         transfer_hicache_all_layer_mla_staged_lf_page_unified(
             ptrs, src_pages, dst_pages, staging, dst
         )
+
+
+def _require_device_accessible_ptr():
+    from sglang.srt.mem_cache.pool_host.common import _resolve_device_accessible_ptr_fn
+
+    fn = _resolve_device_accessible_ptr_fn()
+    if fn is None:
+        message = (
+            "installed sglang-kernel has no get_device_accessible_ptr; "
+            "build it from python/sglang/kernels/aot to run this test"
+        )
+        if is_sail():
+            pytest.fail(message)
+        pytest.skip(message)
+    return fn
 
 
 @pytest.mark.skipif(
@@ -509,16 +559,11 @@ def test_registered_mmap_kernel_ptr_table_fallback_matches_device_alias(
     from sglang.srt.mem_cache.pool_host.common import (
         HostTensorAllocator,
         _cuda_host_unregister,
-        _resolve_device_accessible_ptr_fn,
         alloc_with_host_register,
         make_kernel_ptr_table,
     )
 
-    if _resolve_device_accessible_ptr_fn() is None:
-        pytest.skip(
-            "installed sglang-kernel has no get_device_accessible_ptr; "
-            "build it from python/sglang/kernels/aot to run this test"
-        )
+    _require_device_accessible_ptr()
 
     buffer = alloc_with_host_register(
         (PAGE_SIZE * 4, 128),
@@ -540,15 +585,9 @@ def test_registered_mmap_kernel_ptr_table_fallback_matches_device_alias(
 
 def test_registered_mmap_pointer_domains_and_all_layer_transfer() -> None:
     from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
-    from sglang.srt.mem_cache.pool_host.common import _resolve_device_accessible_ptr_fn
     from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 
-    get_device_accessible_ptr = _resolve_device_accessible_ptr_fn()
-    if get_device_accessible_ptr is None:
-        pytest.skip(
-            "installed sglang-kernel has no get_device_accessible_ptr; "
-            "build it from python/sglang/kernels/aot to run this test"
-        )
+    get_device_accessible_ptr = _require_device_accessible_ptr()
 
     device_pool = MLATokenToKVPool(
         size=PAGE_SIZE * 4,

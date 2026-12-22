@@ -1,4 +1,6 @@
+import json
 import math
+import os
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional
 
@@ -19,14 +21,15 @@ from sglang.multimodal_gen.configs.models.encoders.qwen3 import Qwen3TextConfig
 from sglang.multimodal_gen.configs.models.vaes.flux import Flux2VAEConfig, FluxVAEConfig
 from sglang.multimodal_gen.configs.pipeline_configs.base import (
     ImagePipelineConfig,
-    ModelTaskType,
     pack_latents_2x2,
     shard_rotary_emb_for_sp,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.hunyuan import (
     clip_postprocess_text,
 )
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
+from sglang.multimodal_gen.runtime.utils.vision import preprocess_image
 
 
 def t5_postprocess_text(outputs: BaseEncoderOutput, _text_inputs) -> torch.Tensor:
@@ -38,6 +41,7 @@ class FluxPipelineConfig(ImagePipelineConfig):
     """Configuration for the FLUX pipeline."""
 
     embedded_cfg_scale: float = 3.5
+    light_decoder_arch: str | None = "taef1"
 
     task_type: ModelTaskType = ModelTaskType.T2I
 
@@ -461,30 +465,30 @@ def _prepare_image_ids(
     return image_latent_ids
 
 
-def flux2_postprocess_text(outputs: BaseEncoderOutput, _text_inputs) -> torch.Tensor:
-    hidden_states_layers: list[int] = [10, 20, 30]
+# Text encoder hidden states that FLUX.2 reads (hidden_states[k] is the input
+# of decoder layer k). The loader drops the layers after these.
+FLUX2_TEXT_ENCODER_OUTPUT_LAYERS = (10, 20, 30)
+FLUX2_KLEIN_TEXT_ENCODER_OUTPUT_LAYERS = (9, 18, 27)
 
-    out = torch.stack([outputs.hidden_states[k] for k in hidden_states_layers], dim=1)
+
+def _stack_text_encoder_layers(
+    outputs: BaseEncoderOutput, layers: tuple[int, ...]
+) -> torch.Tensor:
+    out = torch.stack([outputs.hidden_states[k] for k in layers], dim=1)
     batch_size, num_channels, seq_len, hidden_dim = out.shape
-    prompt_embeds = out.permute(0, 2, 1, 3).reshape(
+    return out.permute(0, 2, 1, 3).reshape(
         batch_size, seq_len, num_channels * hidden_dim
     )
 
-    return prompt_embeds
+
+def flux2_postprocess_text(outputs: BaseEncoderOutput, _text_inputs) -> torch.Tensor:
+    return _stack_text_encoder_layers(outputs, FLUX2_TEXT_ENCODER_OUTPUT_LAYERS)
 
 
 def flux2_klein_postprocess_text(
     outputs: BaseEncoderOutput, _text_inputs
 ) -> torch.Tensor:
-    hidden_states_layers: list[int] = [9, 18, 27]
-
-    out = torch.stack([outputs.hidden_states[k] for k in hidden_states_layers], dim=1)
-    batch_size, num_channels, seq_len, hidden_dim = out.shape
-    prompt_embeds = out.permute(0, 2, 1, 3).reshape(
-        batch_size, seq_len, num_channels * hidden_dim
-    )
-
-    return prompt_embeds
+    return _stack_text_encoder_layers(outputs, FLUX2_KLEIN_TEXT_ENCODER_OUTPUT_LAYERS)
 
 
 # Copied from diffusers.pipelines.qwenimage.pipeline_qwenimage.QwenImagePipeline._pack_latents
@@ -498,6 +502,7 @@ def flux2_pack_latents(latents):
 @dataclass
 class Flux2PipelineConfig(FluxPipelineConfig):
     embedded_cfg_scale: float = 4.0
+    light_decoder_arch: str | None = "taef2"
 
     task_type: ModelTaskType = ModelTaskType.TI2I
 
@@ -515,6 +520,14 @@ class Flux2PipelineConfig(FluxPipelineConfig):
     postprocess_text_funcs: tuple[Callable[[str], str], ...] = field(
         default_factory=lambda: (flux2_postprocess_text,)
     )
+
+    # The hidden states postprocess_text_funcs reads; the loader drops the
+    # layers after them. A read-only property rather than a field, so a
+    # pipeline config file cannot change the pruning without the postprocess.
+    @property
+    def text_encoder_output_layers(self) -> tuple[int, ...]:
+        return FLUX2_TEXT_ENCODER_OUTPUT_LAYERS
+
     vae_config: VAEConfig = field(default_factory=Flux2VAEConfig)
     text_encoder_extra_args: list[dict] = field(
         default_factory=lambda: [
@@ -602,10 +615,40 @@ class Flux2PipelineConfig(FluxPipelineConfig):
 
         return None
 
+    def output_size_condition_image(self, images):
+        # diffusers' Flux2 pipelines size the output from the first reference image.
+        return images[0]
+
+    def prepare_calculated_size(self, image):
+        # An image that needs no resize still sets the output size, as in diffusers.
+        return super().prepare_calculated_size(image) or (image.width, image.height)
+
     def preprocess_condition_image(
         self, image, target_width, target_height, vae_image_processor: VaeImageProcessor
     ):
         target_area = 1024 * 1024
+        if image.mode == "RGB":
+            width, height = image.size
+            size = None
+            if width * height > target_area:
+                scale = math.sqrt(target_area / (width * height))
+                width, height = int(width * scale), int(height * scale)
+                size = (width, height)
+            multiple = self.vae_config.arch_config.vae_scale_factor * 2
+            out_w, out_h = width // multiple * multiple, height // multiple * multiple
+            # Flux2 crops to the aligned canvas without a second resample
+            pixels = preprocess_image(
+                image,
+                device=get_local_torch_device(),
+                size=size,
+                crop=(
+                    (height - out_h) // 2,
+                    (width - out_w) // 2,
+                    out_h,
+                    out_w,
+                ),
+            )
+            return pixels, (out_w, out_h)
         img = image
         if image.width * image.height > target_area:
             resize_to_target_area = getattr(
@@ -812,6 +855,10 @@ class Flux2KleinPipelineConfig(Flux2PipelineConfig):
         default_factory=lambda: (flux2_klein_postprocess_text,)
     )
 
+    @property
+    def text_encoder_output_layers(self) -> tuple[int, ...]:
+        return FLUX2_KLEIN_TEXT_ENCODER_OUTPUT_LAYERS
+
     def tokenize_prompt(self, prompts: list[str], tokenizer, tok_kwargs) -> dict:
         if prompts and isinstance(prompts[0], list):
             prompts = [p for prompt in prompts for p in prompt]
@@ -875,6 +922,94 @@ class Flux2KleinBasePipelineConfig(Flux2KleinPipelineConfig):
                 txt_seq_lens,
             )
         }
+
+
+_FLUX1_SCHNELL_HF_IDS = frozenset(
+    {"black-forest-labs/flux.1-schnell", "unsloth/flux.1-schnell"}
+)
+_FLUX1_SCHNELL_CACHE_DIRS = frozenset(
+    f"models--{hf_id.replace('/', '--')}" for hf_id in _FLUX1_SCHNELL_HF_IDS
+)
+
+
+def _transformer_guidance_embeds(transformer_dir: str) -> bool | None:
+    """guidance_embeds from a transformer's config.json; None when the config cannot be
+    read or does not set the key."""
+    try:
+        with open(os.path.join(transformer_dir, "config.json")) as f:
+            config = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return config.get("guidance_embeds") if isinstance(config, dict) else None
+
+
+def _transformer_config_disables_guidance(model_path: str) -> bool:
+    """Whether the checkpoint's own transformer config sets guidance_embeds to false,
+    as FLUX.1-schnell's does; a missing, unreadable or malformed config does not."""
+    return (
+        _transformer_guidance_embeds(os.path.join(model_path, "transformer")) is False
+    )
+
+
+def _hub_component_repo_id(component_path: str) -> str | None:
+    """The repo id a component path names on the Hub, or None for a local path (an absolute
+    or existing one).
+
+    Reading that config here would mean downloading it, so a Hub override decides by name."""
+    if os.path.isabs(component_path) or os.path.exists(component_path):
+        return None
+    return "/".join(component_path.replace("\\", "/").split("/")[:2])
+
+
+def _path_names_schnell(path: str) -> bool:
+    """Whether a checkpoint path names one of the two schnell repos: the repo id as a
+    suffix, or its HuggingFace cache snapshot triple."""
+    lowered = os.path.normpath(path.replace("\\", "/")).lower()
+    if any(
+        lowered == hf_id or lowered.endswith("/" + hf_id)
+        for hf_id in _FLUX1_SCHNELL_HF_IDS
+    ):
+        return True
+    parts = lowered.split("/")
+    return (
+        len(parts) >= 3
+        and parts[-2] == "snapshots"
+        and parts[-3] in _FLUX1_SCHNELL_CACHE_DIRS
+    )
+
+
+def effective_transformer_is_flux1_schnell(
+    model_path: str, transformer_path: str | None = None
+) -> bool:
+    """Whether the transformer this launch loads is FLUX.1-schnell's: a base checkpoint
+    whose Hub id or local directory name is one of the two repo ids (or the cache triple)
+    and whose transformer config sets guidance_embeds to false; a readable local
+    ``--component-paths.transformer`` replacement by the same rule on the directory that
+    holds it; a Hub override by the repo id it names (the two schnell ids, or not schnell).
+    A local override whose config cannot be read leaves the decision to the base
+    checkpoint, as without one; the caller establishes that the pipeline class is FLUX.1's.
+
+    A base checkpoint's name is normalized and its config is read from the path as given, so
+    a symlink followed by ``..`` reads the checkpoint the loader reads; an override's name
+    comes from the directory that holds it, not from a link's target."""
+    if transformer_path is not None:
+        override = os.path.expanduser(transformer_path)
+        override_embeds = _transformer_guidance_embeds(override)
+        if override_embeds is not None:
+            # A readable replacement is judged like a base checkpoint: its own config has to
+            # disable guidance and the directory that holds it has to name a schnell repo.
+            return override_embeds is False and _path_names_schnell(
+                os.path.dirname(override.rstrip("/\\"))
+            )
+        repo_id = _hub_component_repo_id(override)
+        if repo_id is not None:
+            return repo_id.lower() in _FLUX1_SCHNELL_HF_IDS
+    path = os.path.expanduser(model_path)
+    if not os.path.exists(path):
+        return os.path.normpath(model_path.replace("\\", "/")).lower() in (
+            _FLUX1_SCHNELL_HF_IDS
+        )
+    return _path_names_schnell(path) and _transformer_config_disables_guidance(path)
 
 
 def register():

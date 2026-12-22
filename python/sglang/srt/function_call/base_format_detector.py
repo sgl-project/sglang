@@ -1,9 +1,9 @@
 import json
 import logging
+import re
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Literal, Optional, Union
 
-import orjson
 from partial_json_parser.core.exceptions import MalformedJSON
 from partial_json_parser.core.options import Allow
 
@@ -24,13 +24,21 @@ from sglang.srt.function_call.utils import (
     _find_common_prefix,
     _is_complete_json,
     _partial_json_loads,
+    localize_root_refs,
 )
+from sglang.srt.utils.json_response import loads_json
 
 logger = logging.getLogger(__name__)
+
+# A call takes a few steps; the bound only stops a detector that never idles.
+_MAX_STEPS_PER_CHUNK = 1024
 
 
 class BaseFormatDetector(ABC):
     """Base class providing two sets of interfaces: one-time and streaming incremental."""
+
+    # A missing or overridden native tag would break a requested constraint.
+    requires_native_tool_constraint = False
 
     def __init__(self):
         # Streaming state management
@@ -106,7 +114,7 @@ class BaseFormatDetector(ABC):
         Parses the text in one go. Returns success=True if the format matches, otherwise False.
         Note that leftover_text here represents "content that this parser will not consume further".
         """
-        action = orjson.loads(text)
+        action = loads_json(text)
         return StreamingParseResult(calls=self.parse_base_json(action, tools))
 
     def _ends_with_partial_token(self, buffer: str, bot_token: str) -> int:
@@ -343,12 +351,58 @@ class BaseFormatDetector(ABC):
             logger.error(f"Error in parse_streaming_increment: {e}")
             return StreamingParseResult()
 
+    def parse_streaming_segments(
+        self, new_text: str, tools: List[Tool]
+    ) -> List[StreamingParseResult]:
+        """Parse a streamed chunk, stepping until a step makes no progress.
+
+        A step of parse_streaming_increment can emit as little as one name or
+        one argument diff, while a chunk can hold whole calls (batched
+        detokenization, stream_interval > 1, speculative decoding).
+
+        A result is sent text first, then calls, so text that follows calls
+        opens a new result; the results are in generation order.
+        """
+        results = [StreamingParseResult()]
+        for i in range(_MAX_STEPS_PER_CHUNK):
+            text = new_text if i == 0 else ""
+            held = self._buffer + text
+            step = self.parse_streaming_increment(text, tools)
+            if (
+                not step.calls
+                and self._buffer == held
+                and not (text and step.normal_text)
+            ):
+                # The step consumed nothing, so the next step would repeat it:
+                # send nothing, or resend the buffer as several detectors'
+                # error paths do. A detector that keeps its text outside
+                # _buffer must send it in one step.
+                break
+            if step.normal_text and results[-1].calls:
+                results.append(StreamingParseResult())
+            results[-1].normal_text += step.normal_text
+            results[-1].calls.extend(step.calls)
+        else:
+            logger.error(
+                "%s still makes progress after %d steps on one chunk; the rest "
+                "of the chunk waits for the next one",
+                type(self).__name__,
+                _MAX_STEPS_PER_CHUNK,
+            )
+        return results
+
     @abstractmethod
     def has_tool_call(self, text: str) -> bool:
         """
         Check if the given text contains function call markers specific to this format.
         """
         raise NotImplementedError()
+
+    def finish_streaming_segments(
+        self, tools: List[Tool]
+    ) -> List[StreamingParseResult]:
+        """Flush buffered output in generation order."""
+        return [self.finish(tools)]
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
         """Called once when the stream ends; flush any buffered state.
@@ -365,6 +419,12 @@ class BaseFormatDetector(ABC):
     def parses_required_natively(self) -> bool:
         """Return True if ``tool_choice="required"`` must skip grammar
         constraints and parse the model's native output format instead."""
+        return False
+
+    @classmethod
+    def parses_without_tools(cls) -> bool:
+        """Return True if tool-call markup is parsed even when a request
+        declares no tools, so a call to an undeclared tool is not left in content."""
         return False
 
     def get_required_tool_parser(self, tool_choice):
@@ -417,7 +477,16 @@ class BaseFormatDetector(ABC):
         if not structural_tag_name or get_model_structural_tag is None:
             return None
 
-        converted_tools = [tool.model_dump() for tool in tools or []]
+        converted_tools = []
+        for tool in tools or []:
+            dumped = tool.model_dump()
+            function = dumped.get("function")
+            if isinstance(function, dict) and isinstance(
+                function.get("parameters"), dict
+            ):
+                parameters = function["parameters"]
+                function["parameters"] = localize_root_refs(parameters, parameters)
+            converted_tools.append(dumped)
         converted_tool_choice = (
             tool_choice.model_dump()
             if isinstance(tool_choice, ToolChoice)
@@ -445,3 +514,88 @@ class BaseFormatDetector(ABC):
         to constrain only the payload after that token.
         """
         return None
+
+    def get_inline_reasoning_format(self):
+        """Close the reasoning span opened by the prompt before the answer or calls."""
+        from xgrammar.structural_tag import AnyTextFormat, TagFormat
+
+        return TagFormat(
+            begin="",
+            content=AnyTextFormat(excludes=["<think>", "</think>"]),
+            end="</think>",
+        )
+
+    def supports_json_answer_or_tools(self) -> bool:
+        """Whether this detector's tool calls can be combined with a JSON
+        ``response_format`` in an ``OrFormat(json_answer, tool_calls)`` grammar.
+
+        Detectors whose tool syntax collides with bare JSON (e.g. Llama 3.2),
+        use explicit answer channels without a custom override (e.g. Harmony),
+        or use token-ID framing override this to ``False``.
+        """
+        return True
+
+    def get_answer_structural_tag(
+        self,
+        tools: List[Tool],
+        answer_format: Any,
+        *,
+        thinking_mode: bool = False,
+        parallel_tool_calls: bool = True,
+        strict_arguments: bool = False,
+        any_whitespace: bool = True,
+        max_whitespace_cnt: Optional[int] = None,
+    ) -> Optional[StructuralTag]:
+        """Return a model-native structural tag for automatic tool choice that
+        admits either tool calls or a final answer matching ``answer_format``.
+
+        Detectors with explicit answer channels (e.g. Kimi-K3) override this;
+        standard detectors return ``None`` and use generic ``OrFormat``
+        composition in ``FunctionCallParser``.
+        """
+        return None
+
+
+class InvokeFormatDetector(BaseFormatDetector):
+    """Parse non-streaming <invoke> blocks with model-specific parameter types."""
+
+    def __init__(self):
+        super().__init__()
+        self.tool_call_function_regex = re.compile(
+            r"<invoke name=\"(.*?)</invoke>|<invoke name=\"(.*)$", re.DOTALL
+        )
+        self.tool_call_parameter_regex = re.compile(
+            r"<parameter name=\"(.*?)</parameter>|<parameter name=\"(.*?)$", re.DOTALL
+        )
+
+    @abstractmethod
+    def _parse_parameter(
+        self, fname: str, pname: str, pval: str, tools: List[Tool]
+    ) -> Any: ...
+
+    def _parse_block(self, block: str, tools: List[Tool]) -> List[ToolCallItem]:
+        res: List[ToolCallItem] = []
+        for m in self.tool_call_function_regex.findall(block):
+            txt = m[0] or m[1]
+            if '">' not in txt:
+                continue
+            idx = txt.index('">')
+            fname = txt[:idx].strip()
+            body = txt[idx + 2 :]
+            params: Dict[str, Any] = {}
+            for pm in self.tool_call_parameter_regex.findall(body):
+                ptxt = pm[0] or pm[1]
+                if '">' not in ptxt:
+                    continue
+                pidx = ptxt.index('">')
+                pname = ptxt[:pidx].strip()
+                pval = ptxt[pidx + 2 :].lstrip("\n").rstrip("\n")
+                params[pname] = self._parse_parameter(fname, pname, pval, tools)
+            raw = {"name": fname, "arguments": params}
+            try:
+                res.extend(self.parse_base_json(raw, tools))
+            except Exception:
+                logging.getLogger(type(self).__module__).warning(
+                    "invalid tool call for %s dropped", fname
+                )
+        return res

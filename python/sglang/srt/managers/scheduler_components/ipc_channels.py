@@ -16,10 +16,11 @@ if TYPE_CHECKING:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SchedulerIpcChannels:
     recv_from_tokenizer: Union[zmq.Socket, "ScriptedTokenizerRecvProxy"]
-    recv_from_rpc: Optional[zmq.Socket]
     send_to_tokenizer: SenderWrapper
     send_to_detokenizer: SenderWrapper
     send_metrics_from_scheduler: Optional[zmq.Socket]
+    # Raw sockets and their original endpoints for disconnecting after restore.
+    connected_sockets: tuple[tuple[zmq.Socket, str], ...] = ()
 
     @classmethod
     def create(
@@ -32,11 +33,16 @@ class SchedulerIpcChannels:
         enable_scripted_runtime: bool,
     ) -> "SchedulerIpcChannels":
         context = zmq.Context(2)
+        connected = []
+
+        def connect(socket_type: zmq.SocketType, endpoint: str) -> zmq.Socket:
+            sock = get_zmq_socket(context, socket_type, endpoint, bind=False)
+            # Source IP pinning can change the endpoint passed to libzmq.
+            connected.append((sock, sock.getsockopt_string(zmq.LAST_ENDPOINT)))
+            return sock
 
         if is_rank_zero:
-            recv_from_tokenizer = get_zmq_socket(
-                context, zmq.PULL, port_args.scheduler_input_ipc_name, False
-            )
+            recv_from_tokenizer = connect(zmq.PULL, port_args.scheduler_input_ipc_name)
             if enable_scripted_runtime:
                 from sglang.test.scripted_runtime.tokenizer_recv_proxy import (
                     ScriptedTokenizerRecvProxy,
@@ -45,44 +51,31 @@ class SchedulerIpcChannels:
                 recv_from_tokenizer = ScriptedTokenizerRecvProxy(
                     underlying=recv_from_tokenizer
                 )
-            recv_from_rpc = get_zmq_socket(
-                context, zmq.DEALER, port_args.rpc_ipc_name, False
-            )
 
-            send_to_tokenizer_raw = get_zmq_socket(
-                context, zmq.PUSH, port_args.tokenizer_ipc_name, False
+            send_to_tokenizer = SenderWrapper(
+                connect(zmq.PUSH, port_args.tokenizer_ipc_name)
             )
-            if skip_tokenizer_init:
-                # No decode work: send outputs straight to the tokenizer side
-                # (MultiTokenizerRouter fans out when tokenizer_worker_num > 1).
-                send_to_detokenizer_raw = get_zmq_socket(
-                    context, zmq.PUSH, port_args.tokenizer_ipc_name, False
-                )
-            else:
-                # Send to the DetokenizerManager
-                send_to_detokenizer_raw = get_zmq_socket(
-                    context, zmq.PUSH, port_args.detokenizer_ipc_name, False
-                )
-
-            send_to_tokenizer = SenderWrapper(send_to_tokenizer_raw)
-            send_to_detokenizer = SenderWrapper(send_to_detokenizer_raw)
+            # Without decode work, send outputs straight to the tokenizer side.
+            output_endpoint = (
+                port_args.tokenizer_ipc_name
+                if skip_tokenizer_init
+                else port_args.detokenizer_ipc_name
+            )
+            send_to_detokenizer = SenderWrapper(connect(zmq.PUSH, output_endpoint))
         else:
             recv_from_tokenizer = None
-            recv_from_rpc = None
             send_to_tokenizer = SenderWrapper(None)
             send_to_detokenizer = SenderWrapper(None)
 
         if metrics_enabled:
-            send_metrics_from_scheduler = get_zmq_socket(
-                context, zmq.PUSH, port_args.metrics_ipc_name, False
-            )
+            send_metrics_from_scheduler = connect(zmq.PUSH, port_args.metrics_ipc_name)
         else:
             send_metrics_from_scheduler = None
 
         return cls(
             recv_from_tokenizer=recv_from_tokenizer,
-            recv_from_rpc=recv_from_rpc,
             send_to_tokenizer=send_to_tokenizer,
             send_to_detokenizer=send_to_detokenizer,
             send_metrics_from_scheduler=send_metrics_from_scheduler,
+            connected_sockets=tuple(connected),
         )

@@ -2,7 +2,11 @@
 title: Ring-2.6-1T
 metatags:
     description: "Deploy Ring-2.6-1T with SGLang - a trillion-parameter InclusionAI reasoning model for agent workflows, high/xhigh reasoning effort, and tool use."
+modalities: [text]
+capabilities: [moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## 1. Model Introduction
 
@@ -36,9 +40,10 @@ For other installation methods, please refer to the [official SGLang installatio
 
 Use the selector below to generate a single-node command for the tested hardware targets.
 
-import { Ring261TDeployment } from '/src/snippets/autoregressive/ring-26-1t-deployment.jsx'
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/inclusionAI/ring-26-1t.jsx";
 
-<Ring261TDeployment />
+<Deployment config={config} />
 
 ### Configuration Tips
 
@@ -167,7 +172,7 @@ curl -s http://localhost:${PORT}/v1/models
 - Test Command:
 
 ```bash Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 \
   --port ${PORT} \
@@ -251,7 +256,7 @@ Mean ITL (ms):                           13.17
 - Test Command:
 
 ```bash Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 \
   --port ${PORT} \

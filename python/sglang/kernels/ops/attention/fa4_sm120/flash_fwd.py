@@ -71,8 +71,8 @@ from sglang.kernels.ops.attention.flash_attn.cute.utils import AuxData
 class FlashAttentionForwardSm120(FlashAttentionForwardBase):
     """SM120 warp-MMA forward kernel with TMA fused into the QK warps."""
 
-    # Experimental same-page paged-KV TMA path. Scratch benchmarks set this on
-    # the kernel instance; qualified dispatch keeps it disabled.
+    # Same-page paged-KV TMA path. Off in this class; the qualified packed decode
+    # kernel, FlashAttentionForwardSm120DecodeTranspose, turns it on.
     paged_tma = False
 
     def __init__(
@@ -98,8 +98,8 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
         if has_bias:
             assert not self._uses_split_pv_warps()
             assert self.tile_n == 128
-            assert 0 < bias_block_size <= self.tile_m
-            assert bias_block_size % 8 == 0
+            # The ldmatrix bias load is tiled over the whole score tile.
+            assert bias_block_size == self.tile_m
             assert rel_extent_padded >= 128
             assert rel_extent_padded % 128 == 0
         self.bias_n_max = rel_extent_padded // self.tile_n if has_bias else 0
@@ -414,6 +414,7 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
         window_size_right: int | None = None,
         pack_gqa: bool = False,
         paged_kv: bool = False,
+        is_plain_packed_self_attention: bool = False,
     ) -> tuple[int, int]:
         """Select an SM120 tile that fits the architecture's 99 KB SMEM."""
         smem_capacity = utils_basic.get_smem_capacity_in_bytes("sm_120")
@@ -490,6 +491,28 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
                     (48, 64, 1),
                     (32, 64, 1),
                 )
+        elif (
+            shape == (128, 128)
+            and is_plain_packed_self_attention
+            and num_sms == 188
+            and num_head_kv == 56
+            and qhead_per_kvhead == 1
+            and num_batch == 2
+            and not (is_local or is_causal or paged_kv)
+            and seqlen_q is not None
+            and seqlen_q == seqlen_k
+            and 3072 <= seqlen_q <= 6400
+            and total_q_rows is not None
+            and 0 < total_q_rows - seqlen_q * num_head_kv <= 64 * num_head_kv
+        ):
+            # One long sequence and a short padding sequence. Both M tiles fit
+            # one CTA per SM. M128 reuses K/V across more queries, but a thin
+            # final wave of long CTAs costs more than that reuse saves.
+            long_ctas = ((seqlen_q + 127) // 128) * num_head_kv
+            tail = long_ctas % num_sms
+            fallback_candidates = ((64, 64, 1),)
+            if tail == 0 or 2 * tail >= num_sms:
+                fallback_candidates = ((128, 64, 1),) + fallback_candidates
         elif qualified_shape:
             # M64 is the zero-spill fallback across the qualified exact shapes.
             # HD32 global benefits from N128 without giving up its second
@@ -3358,6 +3381,11 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
                     smem_store_atom_P, tiled_mma_qk
                 ).get_slice(tidx)
                 tPsP_store = smem_thr_store_P.partition_D(sP)
+            if const_expr(self.has_bias):
+                smem_thr_copy_bias = cute.make_tiled_copy_C(
+                    smem_copy_atom_QK, tiled_mma_qk
+                ).get_slice(tidx)
+                tSsBias = smem_thr_copy_bias.partition_S(sBias)
 
         if const_expr(not split_pv_warps or is_qk_owner):
             gmem_thr_copy_Q = gmem_tiled_copy_Q.get_slice(tidx)
@@ -3494,6 +3522,10 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
                         sQ=sQ,
                         sK=sK,
                         sV=sV,
+                        smem_thr_copy_bias=(
+                            smem_thr_copy_bias if const_expr(self.has_bias) else None
+                        ),
+                        tSsBias=tSsBias if const_expr(self.has_bias) else None,
                     )
                 mask = AttentionMask(
                     self.tile_m,
@@ -4261,8 +4293,8 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
     def apply_sheared_bias(
         self,
         acc_S: cute.Tensor,
-        thr_mma_qk: cute.TiledMma,
-        sBias: cute.Tensor,
+        smem_thr_copy_bias: cute.TiledCopy,
+        tSsBias: cute.Tensor,
         pipeline_bias: PipelineAsync,
         consumer_state: PipelineState,
         base_softmax_scale: Float32,
@@ -4272,19 +4304,15 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
         if apply_bias:
             bias_wait_token = pipeline_bias.consumer_try_wait(consumer_state)
             pipeline_bias.consumer_wait(consumer_state, bias_wait_token)
-            cS = cute.make_identity_tensor((self.tile_m, self.tile_n))
-            tScS = thr_mma_qk.partition_C(cS)
+            tSrBias = cute.make_fragment_like(acc_S, self.dtype)
+            cute.copy(
+                smem_thr_copy_bias,
+                tSsBias[None, None, None, consumer_state.index],
+                smem_thr_copy_bias.retile(tSrBias),
+            )
             for i in cutlass.range(cute.size(acc_S.shape), unroll_full=True):
-                row = tScS[i][0]
-                col = tScS[i][1]
                 acc_S[i] = acc_S[i] * base_softmax_scale
-                if (
-                    const_expr(self.bias_block_size == self.tile_m)
-                    or row < self.bias_block_size
-                ):
-                    acc_S[i] = acc_S[i] + sBias[row, col, consumer_state.index].to(
-                        self.qk_acc_dtype
-                    )
+                acc_S[i] = acc_S[i] + tSrBias[i].to(self.qk_acc_dtype)
             pipeline_bias.consumer_release(consumer_state)
         else:
             for i in cutlass.range(cute.size(acc_S.shape), unroll_full=True):
@@ -4335,8 +4363,8 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
         if const_expr(self.has_bias):
             self.apply_sheared_bias(
                 acc_S,
-                mma_params.thr_mma_qk,
-                sBias,
+                smem_copy_params.smem_thr_copy_bias,
+                smem_copy_params.tSsBias,
                 pipeline_bias,
                 consumer_state,
                 base_softmax_scale,
