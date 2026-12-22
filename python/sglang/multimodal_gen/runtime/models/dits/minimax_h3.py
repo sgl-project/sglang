@@ -1593,7 +1593,148 @@ _minimax_h3_attention_core_bcg = eager_on_graph(
 )
 
 
+_H3_QKV = BitExactFusionGate("H3 Hopper QKV", per_signature=True)
+_H3_SWIGLU = BitExactFusionGate("H3 Hopper SwiGLU", per_signature=True)
+
+
+def _supports_hopper_projection(layer, x, *, stages, group):
+    if (
+        torch.is_grad_enabled()
+        or type(layer) is not MergedColumnParallelLinear
+        or type(layer.quant_method) is not UnquantizedLinearMethod
+        or layer.bias is not None
+        or layer.tp_size != 1
+        or layer.gather_output
+        or "forward" in vars(layer)
+        or nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+        or layer._forward_hooks
+        or layer._forward_pre_hooks
+        or not isinstance(x, torch.Tensor)
+        or x.ndim != 2
+        or not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or x.get_device() != torch.cuda.current_device()
+        or (torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") != x.dtype)
+        or not x.is_contiguous()
+        or x.shape[0] < 192
+        or x.shape[0] >= 2**30
+    ):
+        return False
+    w = layer.weight
+    # Each pipeline iteration consumes all stages. Both kernels process
+    # complete groups of 256-channel projection tiles with 16-byte TMA.
+    return (
+        w.ndim == 2
+        and w.is_contiguous()
+        and w.device == x.device
+        and w.dtype == x.dtype
+        and w.shape[1] == x.shape[1]
+        and w.numel() > 0
+        # These kernels target wide projections. For narrow outputs cuBLAS
+        # can split K, which changes rounding and would trip the shared gate.
+        and w.shape[0] >= 2 * w.shape[1]
+        and w.shape[1] % (stages * 64) == 0
+        and w.shape[0] % (group * 256) == 0
+        and x.data_ptr() % 16 == w.data_ptr() % 16 == 0
+    )
+
+
+def _try_hopper_qkv(attn, x, rope_cache):
+    """Keep the QKV layout and apply the normal QK transform before storing."""
+    layer = attn.qkv_proj
+    if (
+        _H3_QKV.disabled
+        or not attn._use_fused_qknorm_rope
+        or attn.head_dim != 128
+        or attn.hybrid is not None
+        or not _supports_hopper_projection(layer, x, stages=2, group=12)
+    ):
+        return None
+
+    w = layer.weight
+    qw, kw = attn.q_norm.weight, attn.k_norm.weight
+    eps = attn.q_norm.eps
+    cache, positions = rope_cache
+    if not (
+        w.shape[0] == 3 * attn.num_heads * 128
+        and qw.shape == kw.shape == (128,)
+        and eps is not None
+        and cache.ndim == 2
+        and cache.shape[1] == 96
+        and 0 < cache.shape[0] * 12 < 2**31
+        and x.shape[0] * (w.shape[0] // 8) < 2**31
+        and positions.shape == (x.shape[0],)
+        and positions.dtype == torch.int64
+        and positions.device == x.device
+        and positions.is_contiguous()
+        and all(
+            t.device == x.device
+            and t.dtype == x.dtype
+            and t.is_contiguous()
+            and t.data_ptr() % 16 == 0
+            for t in (qw, kw, cache)
+        )
+    ):
+        return None
+
+    def fused():
+        from sglang.kernels.ops.diffusion import minimax_h3_hopper_qkv
+
+        return minimax_h3_hopper_qkv(x, w, qw, kw, cache, positions, eps)
+
+    def reference():
+        qkv, _ = layer(x)
+        q, k, _ = qkv.view(x.shape[0], 3, attn.num_heads, 128).unbind(1)
+        fused_inplace_qknorm_rope(
+            q,
+            k,
+            qw,
+            kw,
+            cache,
+            positions,
+            is_neox=True,
+            eps=eps,
+            head_dim=128,
+            rope_dim=96,
+            round_norm_before_rope=True,
+        )
+        return qkv
+
+    first = not _H3_QKV.verified
+    out = _H3_QKV.run(
+        fused, reference, sig=(x.device, x.shape, w.shape, eps), logger=logger
+    )
+    if first and _H3_QKV.verified:
+        logger.info_once("MiniMax-H3 Image Hopper QKV projection verified")
+    return out
+
+
+def _try_hopper_swiglu(mlp, x):
+    """Fuse the two BF16 projections feeding SwiGLU without repacking weights."""
+    if _H3_SWIGLU.disabled or not _supports_hopper_projection(
+        mlp.fc1, x, stages=3, group=8
+    ):
+        return None
+    w = mlp.fc1.weight
+
+    def fused():
+        from sglang.kernels.ops.diffusion import minimax_h3_hopper_swiglu
+
+        return minimax_h3_hopper_swiglu(x, w)
+
+    first = not _H3_SWIGLU.verified
+    out = _H3_SWIGLU.run(
+        fused, lambda: mlp.fc2_input(x), sig=(x.device, x.shape, w.shape), logger=logger
+    )
+    if first and _H3_SWIGLU.verified:
+        logger.info_once("MiniMax-H3 Image Hopper SWIGLU projection verified")
+    return out
+
+
 class MiniMaxH3Attention(nn.Module):
+    _hopper_image = False
+
     def __init__(
         self,
         arch: MiniMaxH3DiTArchConfig,
@@ -1970,7 +2111,19 @@ class MiniMaxH3Attention(nn.Module):
             )
 
         total = x.shape[0]
-        qkv, _ = self.qkv_proj(x if x_prequant is None else x_prequant)
+        qkv = None
+        if (
+            self._hopper_image
+            and not torch.compiler.is_compiling()
+            and x_prequant is None
+            and rope_cache is not None
+            and not ulysses_active
+            and not ring_active
+        ):
+            qkv = _try_hopper_qkv(self, x, rope_cache)
+        qk_prepared = qkv is not None
+        if qkv is None:
+            qkv, _ = self.qkv_proj(x if x_prequant is None else x_prequant)
         q, k, v = qkv.split(self.local_inner_dim, dim=-1)
         q = q.view(total, self.num_heads, self.head_dim)
         k = k.view(total, self.num_heads, self.head_dim)
@@ -2002,6 +2155,7 @@ class MiniMaxH3Attention(nn.Module):
             q,
             k,
             v,
+            qk_prepared=qk_prepared,
             rope_cache=rope_cache,
             cu_seqlens=cu_seqlens,
             cu_seqlens_host=cu_seqlens_host,
@@ -2029,6 +2183,7 @@ class MiniMaxH3Attention(nn.Module):
         subblock_sparse_query_block_mask: torch.Tensor | None,
         ulysses_active: bool,
         ring_active: bool,
+        qk_prepared: bool = False,
     ) -> torch.Tensor:
         """q/k/v [T, heads, head_dim] -> attention output [T, heads * head_dim]."""
         total = x.shape[0]
@@ -2040,7 +2195,7 @@ class MiniMaxH3Attention(nn.Module):
                 self.k_norm,
                 self.head_dim,
             )
-        else:
+        elif not qk_prepared:
             cos_sin_cache, positions = rope_cache
             if self._use_fused_qknorm_rope:
                 if ulysses_active and not ring_active:
@@ -2120,6 +2275,8 @@ class MiniMaxH3Attention(nn.Module):
 
 
 class MiniMaxH3MLP(nn.Module):
+    _hopper_image = False
+
     def __init__(
         self,
         arch: MiniMaxH3DiTArchConfig,
@@ -2168,6 +2325,10 @@ class MiniMaxH3MLP(nn.Module):
                 torch.mps.synchronize()
                 torch.mps.empty_cache()
             return out
+        if self._hopper_image and not torch.compiler.is_compiling():
+            activated = _try_hopper_swiglu(self, x)
+            if activated is not None:
+                return self.fc2(activated)[0]
         hidden, _ = self.fc1(x)
         if _accepts_mxfp8_input(self.fc2) and can_use_silu_mul_mxfp8(hidden):
             out, _ = self.fc2(silu_mul_mxfp8(hidden))
@@ -2354,6 +2515,13 @@ class MiniMaxH3DiTBlock(nn.Module):
             prefix=f"{prefix}.attn",
         )
         self.mlp = MiniMaxH3MLP(arch, quant_config, prefix=f"{prefix}.mlp")
+        if (
+            not arch.audio_enabled
+            and quant_config is None
+            and current_platform.is_hopper()
+            and self.attn.tp_size == 1
+        ):
+            self.attn._hopper_image = self.mlp._hopper_image = True
         self.adaln_proj = (
             None
             if use_adaln_cache
