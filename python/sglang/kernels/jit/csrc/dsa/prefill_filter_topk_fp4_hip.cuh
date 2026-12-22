@@ -405,8 +405,8 @@ repair_row_fp4(SelectSmem& s, const Fp4ScoreInputs& in, int row, int32_t base, i
       k_max = max(k_max, static_cast<uint32_t>(c >> 32));
     }
   });
-  k_min = wave_min(k_min);
-  k_max = wave_max(k_max);
+  k_min = device::warp::reduce_min<64>(k_min);
+  k_max = device::warp::reduce_max<64>(k_max);
   if (lane == 0) {
     atomicMin(&s.min_hi, k_min);
     atomicMax(&s.max_hi, k_max);
@@ -483,8 +483,8 @@ __global__ __launch_bounds__(kSelThreads) void candidate_topk_kernel_fp4(
     k_min = min(k_min, key);
     k_max = max(k_max, key);
   }
-  k_min = wave_min(k_min);
-  k_max = wave_max(k_max);
+  k_min = device::warp::reduce_min<64>(k_min);
+  k_max = device::warp::reduce_max<64>(k_max);
   if ((tx & 63) == 0) {
     atomicMin(&s.min_hi, k_min);
     atomicMax(&s.max_hi, k_max);
@@ -671,7 +671,7 @@ struct PrefillFilterTopkFp4SelectHip {
       const int64_t stride,
       const int64_t topk,
       const double sigmas) {
-    PrefillFilterTopkSelectHip<THR, SEL>::threshold(
+    PrefillFilterTopkSelectHip<THR, SEL, false>::threshold(
         sample, ks, ke, thr, cnt, n_kv, stride, topk, sigmas);
   }
 
