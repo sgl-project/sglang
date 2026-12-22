@@ -2683,6 +2683,19 @@ class ServingChatTestCase(CustomTestCase):
                     "Tool names must be unique across request and message tools.",
                 )
 
+    def test_dsv32_continues_a_lone_assistant_message(self):
+        """Continuing a request whose only message is the assistant one leaves
+        the dsv32 encoder an empty history; inserting the leading system
+        message indexed into it (IndexError, a 500)."""
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.chat.chat_encoding_spec = "dsv32"
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "assistant", "content": "Sure,", "prefix": True}],
+        )
+        self.chat._process_messages(request, is_multimodal=False)
+
     def test_history_tool_call_arguments_must_be_a_json_object(self):
         """History tool call arguments must parse to a JSON object, for Jinja
         templates and the DeepSeek encoders alike; an object-shaped OpenAI JSON
