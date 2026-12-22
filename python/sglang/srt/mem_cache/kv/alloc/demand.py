@@ -433,6 +433,8 @@ class DemandPurpose(enum.Enum):
     CEILING = "ceiling"
     # A prefill's admission, its final shape check and its commitment.
     ADMIT = "admit"
+    # The admission pass has priced the decode, including exact lengths.
+    PROJECTED_ADMIT = "projected_admit"
     # The rows a selected admission realizes before its host load-back.
     LOAD_BACK = "load_back"
     # A decode node's preallocation of a transferred request.
@@ -472,6 +474,11 @@ DEMAND_RULES: Mapping[DemandPurpose, DemandRule] = {
     ),
     DemandPurpose.ADMIT: DemandRule(
         estimates_decode=True,
+        state_slots=StateSlots.PENDING,
+        credits_evictable=True,
+    ),
+    DemandPurpose.PROJECTED_ADMIT: DemandRule(
+        estimates_decode=False,
         state_slots=StateSlots.PENDING,
         credits_evictable=True,
     ),

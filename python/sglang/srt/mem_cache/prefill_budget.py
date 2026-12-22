@@ -190,7 +190,11 @@ class PrefillBudget:
     @contextmanager
     def continuation(self, req):
         """Keep pricing an accepted row across chunks, without another return."""
-        if req.session is None or not self.tree_cache.is_session_owned(req):
+        if (
+            not req.kv.holds_kv
+            or req.session is None
+            or not self.tree_cache.is_session_owned(req)
+        ):
             yield
             return
         self._continued_prefix = req.prefix_len
@@ -1131,8 +1135,16 @@ class ChainPrefillBudget(PrefillBudget):
         )
         demand = self._demands.get(key)
         if demand is None:
+            # Projection already separates the estimated decodes from exact
+            # rows. Clipping again here would erase a retained row's tail
+            # from the commitment a later, non-projected request sees.
+            rule = (
+                DemandPurpose.PROJECTED_ADMIT
+                if purpose is DemandPurpose.ADMIT and self.projects_decodes
+                else purpose
+            )
             demand = demand_inputs(
-                purpose,
+                rule,
                 extend_input_len,
                 max_new_tokens,
                 windows=dict(self.windows),

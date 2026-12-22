@@ -1985,6 +1985,37 @@ class TestPrefillAdder(CustomTestCase):
             self._resume_row(next_pass, 256, 384, decode=6144, exact=True)
         )
 
+    def test_projected_chain_commits_the_whole_parked_decode(self):
+        allocator = self.mock_token_allocator
+        allocator.pools_share_memory = True
+        allocator.mamba_allocator = None
+        allocator.request_allocators = ()
+        allocator.window_pool_names.return_value = ()
+        allocator.sub_pool_roles.return_value = ("full", (), None)
+        allocator.pricing_key.return_value = None
+        allocator.admits.side_effect = lambda demand, **_: demand.full_tokens <= 6784
+        allocator.create_prefill_budget.side_effect = lambda cache, **kw: (
+            ChainPrefillBudget(allocator, cache, **kw)
+        )
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.logical_page_size = 128
+        for chunk in (None, 128):
+            with self.subTest(chunk=chunk):
+                adder = self.create_adder(page_size=128, rem_chunk_tokens=chunk)
+                end = 384 if chunk is None else 512
+                self.assertIsNotNone(
+                    self._resume_row(adder, 256, end, decode=6144, exact=True)
+                )
+                self.assertEqual(adder.memory_budget.total_offset, end - 256 + 6144)
+                if chunk is None:
+                    following = self.create_shared_req("following", max_new_tokens=0)
+                    following.full_untruncated_fill_ids = list(range(2432))
+                    self.assertFalse(
+                        adder.add_one_req(
+                            following, has_chunked_req=False, truncation_align_size=None
+                        ).admitted
+                    )
+
     def test_private_ring_needs_no_second_request_row(self):
         adder, _ = self._build_hicache_restore_admission(available_swa=0, ring=True)
         self.assertIsNotNone(self._resume_row(adder, 256, 384))
