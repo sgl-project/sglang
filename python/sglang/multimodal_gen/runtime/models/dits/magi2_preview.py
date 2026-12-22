@@ -140,7 +140,10 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
 
         streams = rows.view(-1, self.num_stream, self.hidden_size)
-        streams = streams.to(self.blocks[0].attention.linear_qkv.weight.dtype)
+        # Cache-DiT temporarily replaces blocks with a single wrapper during
+        # forward. Read the live dtype from the first underlying block.
+        native_blocks = getattr(self.blocks[0], "transformer_blocks", self.blocks)
+        streams = streams.to(native_blocks[0].attention.linear_qkv.weight.dtype)
         lo, hi = row_range or (0, layout.total_tokens)
         streams, rope, modality_ids = pad_local_rows(
             plan, streams, rope, layout.modality_ids[lo:hi]
@@ -210,13 +213,14 @@ class Magi2PreviewBlock(nn.Module):
 
     def forward(
         self,
-        streams: torch.Tensor,
+        hidden_states: torch.Tensor,
         *,
         rope: torch.Tensor,
         modality_ids: torch.Tensor,
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
     ) -> torch.Tensor:
+        streams = hidden_states
         flat = streams.reshape(streams.shape[0], -1)
         # fp32 out: project() upcasts anyway, so bf16 here would round twice.
         normed = self.mhc_norm(flat, modality_ids, out_dtype=torch.float32)

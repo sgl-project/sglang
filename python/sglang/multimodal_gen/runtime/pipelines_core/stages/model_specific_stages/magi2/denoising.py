@@ -233,6 +233,15 @@ class Magi2DenoisingStage(DenoisingStage):
     def role_affinity(self) -> RoleType:
         return RoleType.DENOISER
 
+    def _cache_dit_has_separate_cfg(self, batch: Req) -> bool:
+        # MAGI runs two forwards with potentially different packed lengths.
+        # Its video/audio guidance does not use batch.do_classifier_free_guidance.
+        return (
+            self.server_args.pipeline_config.should_use_guidance
+            and bool(batch.negative_prompt_embeds)
+            and batch.negative_prompt_embeds[0] is not None
+        )
+
     def _scales(self, batch: Req) -> tuple[float, float, float | None]:
         params = batch.sampling_params
         if self.guidance_key == "refiner":
@@ -289,14 +298,19 @@ class Magi2DenoisingStage(DenoisingStage):
     def _denoise(self, batch: Req, server_args: ServerArgs) -> Req:
         device = get_local_torch_device()
         video_scale, audio_scale, skimmed_scale = self._scales(batch)
-        use_guidance = server_args.pipeline_config.should_use_guidance
+        # Refresh the context on every preview request, including opt-out
+        # after an enabled request. Keep the short refiner pass exact.
+        if not self.refiner_only and (
+            self._cache_dit_enabled or self._cache_dit_requested_for_batch(batch)
+        ):
+            self._maybe_enable_cache_dit(len(batch.timesteps), batch)
 
         layout = batch.extra["magi2_layout"]
         coords = batch.extra["magi2_coords"]
         prompt = batch.prompt_embeds[0]
         negative = (
             batch.negative_prompt_embeds[0]
-            if use_guidance and batch.negative_prompt_embeds
+            if self._cache_dit_has_separate_cfg(batch)
             else None
         )
         uncond_layout = batch.extra.get("magi2_layout_uncond", layout)
@@ -365,6 +379,19 @@ class Magi2DenoisingStage(DenoisingStage):
                 audio = batch.extra["magi2_audio_scheduler"].step(
                     cond_audio, timestep, audio, return_dict=False
                 )[0]
+
+        if self._cache_dit_enabled:
+            # Cache-DiT publishes per-branch stats after the final forward.
+            hits = getattr(self.transformer, "_cached_steps", None)
+            cfg_hits = getattr(self.transformer, "_cfg_cached_steps", None)
+            if hits is not None and (negative is None or cfg_hits is not None):
+                self.log_info(
+                    "MAGI-2 preview Cache-DiT hits: %d/%d conditional, %d/%d negative",
+                    len(hits),
+                    len(batch.timesteps),
+                    len(cfg_hits) if negative is not None else 0,
+                    len(batch.timesteps) if negative is not None else 0,
+                )
 
         batch.latents = video
         batch.audio_latents = audio

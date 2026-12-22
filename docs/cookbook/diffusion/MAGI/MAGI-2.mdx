@@ -480,16 +480,30 @@ window decode requests a single ~9 GiB block; without expandable segments that
 allocation fails on fragmentation while tens of GiB sit reserved but unallocated.
 </Warning>
 
-<Warning>
-DiT layerwise offload and cache-dit are mutually exclusive. With
-`SGLANG_CACHE_DIT_ENABLED` set and DiT selected for layerwise offload, SGLang
-raises rather than running: cache-dit may reuse a skipped block whose weights
-layerwise offload has already released, which surfaces as a shape mismatch.
-Disable `--dit-layerwise-offload`, remove `dit` from
-`--layerwise-offload-components`, or unset `SGLANG_CACHE_DIT_ENABLED`. DiT
-layerwise offload also disables FSDP inference, with a warning rather than an
-error.
-</Warning>
+### Cache-DiT for preview
+
+Enable residual reuse before starting the process. The following settings use
+the SGLang defaults for the first block, warmup, threshold and consecutive hits.
+
+```bash
+export SGLANG_CACHE_DIT_ENABLED=true
+export SGLANG_CACHE_DIT_FN=1
+export SGLANG_CACHE_DIT_WARMUP=4
+export SGLANG_CACHE_DIT_RDT=0.24
+export SGLANG_CACHE_DIT_MC=3
+```
+
+Keep `--dit-layerwise-offload` if needed. Leave FSDP disabled. On a hit, the
+first block still runs. Cache-DiT reuses the residual for the remaining preview
+blocks across all four mHC streams. Conditional and negative prompts keep
+separate cache entries. SP ranks share the decision across EP groups.
+The scheduler still runs every step and the refiner runs without caching.
+
+For a short trial, add `--num-inference-steps 12` to the preview command.
+Check the `MAGI-2 preview Cache-DiT hits` log for reuse in each branch.
+Compare elapsed time and both audio and video against the same seed and step
+count with `SGLANG_CACHE_DIT_ENABLED=false`. A higher residual threshold can
+increase reuse and change quality. Actual hit rates depend on the input.
 
 ## 7. Configuration notes
 

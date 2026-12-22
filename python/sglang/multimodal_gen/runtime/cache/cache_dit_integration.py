@@ -428,6 +428,11 @@ class CustomBlockAdapterSpec:
 
 # Custom BlockAdapter metadata for models absent from cache-dit's registry.
 _CUSTOM_BLOCK_ADAPTER_SPECS: dict[str, CustomBlockAdapterSpec] = {
+    # All four mHC streams travel together in a single [tokens, streams, hidden] tensor.
+    "Magi2PreviewDiT": CustomBlockAdapterSpec(
+        blocks_attr="blocks",
+        forward_pattern=ForwardPattern.Pattern_3,
+    ),
     "AnimaTransformer3DModel": CustomBlockAdapterSpec(
         blocks_attr="transformer_blocks",
         forward_pattern=ForwardPattern.Pattern_3,
