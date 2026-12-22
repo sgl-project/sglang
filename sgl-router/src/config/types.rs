@@ -38,6 +38,8 @@ pub struct ProxyConfig {
     /// PD: send a request for at most one token to prefill alone, skipping
     /// decode, when the prefill engine reports it can answer one.
     pub one_token_on_prefill_only: bool,
+    /// gRPC connections opened to each engine.
+    pub worker_grpc_connections: NonZeroU32,
     pub mm_prefetch: MmPrefetchConfig,
 }
 
@@ -106,6 +108,7 @@ impl Default for ProxyConfig {
             decode_dispatch_limit: None,
             stream_after_prefill: false,
             one_token_on_prefill_only: false,
+            worker_grpc_connections: NonZeroU32::MIN,
             mm_prefetch: MmPrefetchConfig::default(),
         }
     }

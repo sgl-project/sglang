@@ -177,6 +177,11 @@ pub struct ServerArgs {
     /// retried on a worker it has not tried yet. 1 disables retries.
     #[arg(long, default_value_t = ProxyConfig::default().max_attempts)]
     pub retry_max_attempts: NonZeroU32,
+    /// gRPC connections to each worker. Every request to a worker shares one
+    /// connection by default, which delays a burst of large requests; more
+    /// connections carry them side by side.
+    #[arg(long, default_value_t = ProxyConfig::default().worker_grpc_connections)]
+    pub worker_grpc_connections: NonZeroU32,
     /// Backoff before the first retry, in milliseconds; doubles per retry, with
     /// jitter. 0 retries immediately.
     #[arg(long, default_value_t = ProxyConfig::default().initial_backoff_ms)]
@@ -802,6 +807,7 @@ impl Cli {
                 request_timeout_secs: self.server.request_timeout_secs,
                 stream_idle_timeout_secs: self.server.stream_idle_timeout_secs,
                 max_attempts: self.server.retry_max_attempts,
+                worker_grpc_connections: self.server.worker_grpc_connections,
                 initial_backoff_ms: self.server.retry_initial_backoff_ms,
                 max_backoff_ms: self.server.retry_max_backoff_ms,
                 decode_dispatch_limit: self.server.decode_dispatch_limit,
@@ -1616,6 +1622,7 @@ mod tests {
         assert_eq!(c.model.id, "qwen3-0.6b");
         assert_eq!(c.proxy.request_timeout_secs, 300);
         assert_eq!(c.proxy.max_attempts.get(), 2);
+        assert_eq!(c.proxy.worker_grpc_connections.get(), 1);
         assert_eq!(c.router_inflight_load.stale_request_timeout_secs, 600);
         assert_eq!(c.server.shutdown_drain_secs, 30);
         assert!(c.server.worker_management_auth.is_none());

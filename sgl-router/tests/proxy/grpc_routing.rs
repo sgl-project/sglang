@@ -23,6 +23,7 @@ use sglang_api_types::api::v1::{
     self as proto, generate_stream_item, sampling_params_or_list, string_or_list, token_ids_or_list,
 };
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -118,11 +119,21 @@ impl MockEngine {
 
     /// Serve on 127.0.0.1 and return the port.
     async fn start(self) -> u16 {
+        self.start_counted().await.0
+    }
+
+    /// [`Self::start`], with the number of connections accepted so far.
+    async fn start_counted(self) -> (u16, Arc<AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
+        let incoming = TcpListenerStream::new(listener).inspect(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
         let server = tonic::transport::Server::builder().add_service(self);
-        tokio::spawn(server.serve_with_incoming(TcpListenerStream::new(listener)));
-        port
+        tokio::spawn(server.serve_with_incoming(incoming));
+        (port, accepted)
     }
 }
 
@@ -865,4 +876,43 @@ async fn pd_decode_failure_aborts_grpc_prefill() {
     })
     .await
     .unwrap();
+}
+
+/// `--worker-grpc-connections` is how many connections the router keeps to an
+/// engine's gRPC port; the default is the single one.
+#[tokio::test]
+async fn a_worker_is_reached_over_the_configured_grpc_connections() {
+    for connections in [1u32, 4] {
+        let reply = vec![frame("hi", true)];
+        let (port, accepted) = MockEngine::default()
+            .stream("Generate", generate_rpc(&Seen::new(), reply.clone()))
+            .start_counted()
+            .await;
+        let connections = std::num::NonZeroU32::new(connections).unwrap();
+        let registry = WorkerRegistry::with_grpc_connections(connections);
+        let id = WorkerId("http://127.0.0.1:1".into());
+        let spec = WorkerSpec {
+            id: id.clone(),
+            url: id.0.clone(),
+            mode: WorkerMode::Plain,
+            model_ids: vec![ModelId("tiny".into())],
+            ..Default::default()
+        };
+        let profile = EngineProfile {
+            grpc_port: Some(port),
+            ..WireProtocol::default().into()
+        };
+        registry.add_with_cb(spec, None, profile).unwrap();
+        let worker = registry.get(&id).unwrap();
+
+        let calls = (0..16).map(|_| {
+            let mut client = worker.grpc().unwrap();
+            async move { collect(client.generate(generate(true)).await).await }
+        });
+        for replied in futures::future::join_all(calls).await {
+            assert_eq!(replied.unwrap(), reply);
+        }
+
+        assert_eq!(accepted.load(Ordering::Relaxed), connections.get() as usize);
+    }
 }

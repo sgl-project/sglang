@@ -132,7 +132,8 @@ async fn main() -> Result<()> {
     start_peer_watch(&config, &engine_state).await;
 
     // Discovery feeds worker changes to the manager, which maintains this routing catalog.
-    let worker_registry = Arc::new(WorkerRegistry::default());
+    let grpc_connections = config.proxy.worker_grpc_connections;
+    let worker_registry = Arc::new(WorkerRegistry::with_grpc_connections(grpc_connections));
     let (worker_events, discovery_handle) =
         spawn_discovery(&config).await.context("spawn discovery")?;
     let external_source = match &config.discovery {

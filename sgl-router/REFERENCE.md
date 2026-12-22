@@ -1005,6 +1005,12 @@ their wire representation. Cancellation drops the upstream call and also aborts
 the router-generated request ID, when present. An engine without `--grpc-port`
 cannot serve gRPC calls: registration warns, and calls fail with `UNAVAILABLE`.
 
+The router keeps one connection to each engine's gRPC port by default. One
+connection carries every request to that engine, so a burst of large prompts
+queues behind it. `--worker-grpc-connections N` keeps `N` connections per
+engine and spreads requests over them; latency outside such bursts does not
+change.
+
 ## Upgrading from `cache_aware_zmq`
 
 The `cache_aware_zmq` policy has been removed. Configurations using it should
