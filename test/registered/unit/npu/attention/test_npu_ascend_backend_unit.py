@@ -1125,7 +1125,12 @@ class TestInitCudaGraphState(CustomTestCase):
         self.assertIn("block_tables_swa", backend.graph_metadata)
         self.assertIn("swa_mask", backend.graph_metadata)
         self.assertIn("swa_indices", backend.graph_metadata)
-        self.assertEqual(backend.graph_metadata["swa_indices"].shape, ((128 + 15),))
+        # The graph buffers share the block table's width, pages * page_size,
+        # so the token bound is rounded down to a whole number of pages.
+        self.assertEqual(
+            backend.graph_metadata["swa_indices"].shape,
+            (((128 + 15) // 16) * 16,),
+        )
 
     def test_sliding_window_kv_pool_loc(self):
         backend = self._backend(use_sliding_window_kv_pool=True)

@@ -29,6 +29,7 @@ from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_torch_native_backend import (
     AscendTorchNativeAttnBackend,
+    reference_swa_decode_mask,
 )
 from sglang.srt.hardware_backend.npu.attention.dcp_metadata import (
     build_mla_dcp_mtp_mask,
@@ -197,6 +198,11 @@ class ForwardMetadata:
 
     # swa attention mask for graph mode decode
     swa_mask: Optional[torch.Tensor] = None
+    # Host-side reference lengths for one decode, computed once per forward.
+    reference_lens_decode: Optional[torch.Tensor] = None
+    # Eager extend is a re-prefill that appends generated tokens and must use
+    # the reference-aware native SDPA path.
+    reference_extend_sdpa: bool = False
 
     ngram_attn_mask: Optional[torch.Tensor] = None
 
@@ -391,6 +397,11 @@ def _cp_allgather_and_save_kv_npu(
 
 
 class AscendAttnBackend(AttentionBackend):
+    # Set in __init__ from the model; class defaults keep instances built
+    # without it (unit tests, non-SWA models) on the plain attention path.
+    prefill_aware_swa = False
+    ring_swa = False
+
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__()
         self.forward_metadata = None
@@ -492,6 +503,15 @@ class AscendAttnBackend(AttentionBackend):
 
             # The DCP read (dsa_dcp) passes no tile_size.
             self.dcp_fp8_sparse_attention = kv_quant_sparse_flash_attention
+        self.prefill_aware_swa = getattr(model_runner, "prefill_aware_swa", False)
+        if self.prefill_aware_swa:
+            if self.use_mla:
+                raise ValueError("Ascend reference SWA requires MHA KV storage.")
+            self.sliding_window_size = model_runner.sliding_window_size
+            # Slot zero is reserved; slot IDs are not batch-row IDs.
+            self.reference_lens = torch.zeros(
+                model_runner.req_to_token_pool.size + 1, dtype=torch.int32
+            )
         self.graph_mode = False
         self.use_fa = get_bool_env_var("ASCEND_USE_FA", "False")
         offload_mode = get_sparse_kv_offload_mode(
@@ -859,6 +879,14 @@ class AscendAttnBackend(AttentionBackend):
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
+        prefill_aware_swa = getattr(self, "prefill_aware_swa", False)
+        ring_swa = getattr(self, "ring_swa", False)
+        if prefill_aware_swa and forward_batch.forward_mode.is_extend():
+            # Prompt lengths remain stable across chunks and retraction; a
+            # re-prefill may include generated tokens that are not references.
+            prompt_lens = forward_batch.reference_lens_cpu
+            rows = forward_batch.req_pool_indices[: len(prompt_lens)].cpu().long()
+            self.reference_lens[rows] = torch.tensor(prompt_lens, dtype=torch.int32)
         layout = self._get_ragged_verify_layout(forward_batch)
         if layout is not None:
             # A selected graph tier survives a later graph-admission failure.
@@ -998,6 +1026,12 @@ class AscendAttnBackend(AttentionBackend):
 
         if forward_batch.seq_lens_cpu is not None:
             self.forward_metadata.seq_lens_cpu_int = forward_batch.seq_lens_cpu.int()
+
+        if prefill_aware_swa and forward_batch.forward_mode.is_decode_or_idle():
+            prompt_lens = self.reference_lens[
+                forward_batch.req_pool_indices.cpu().long()
+            ]
+            self.forward_metadata.reference_lens_decode = prompt_lens
 
         if (
             not forward_batch.forward_mode.is_draft_extend_v2()
@@ -1220,6 +1254,42 @@ class AscendAttnBackend(AttentionBackend):
             )
         self.graph_mode = False
 
+        if (
+            prefill_aware_swa
+            and not ring_swa
+            and forward_batch.forward_mode.is_decode_or_idle()
+        ):
+            references = self.forward_metadata.reference_lens_decode
+            if references is None:
+                references = self.reference_lens[
+                    forward_batch.req_pool_indices.cpu().long()
+                ]
+            positions = torch.arange(
+                self.forward_metadata.block_tables.shape[1] * self.page_size,
+                device=self.device,
+            )
+            self.forward_metadata.swa_mask = reference_swa_decode_mask(
+                self.forward_metadata.seq_lens,
+                references.to(self.device),
+                positions,
+                self.sliding_window_size,
+            )
+
+        if (
+            prefill_aware_swa
+            and not ring_swa
+            and forward_batch.forward_mode.is_extend()
+            and forward_batch.reference_lens_cpu is not None
+            and forward_batch.seq_lens_cpu is not None
+        ):
+            self.forward_metadata.reference_extend_sdpa = any(
+                seq_len > prompt_len
+                for seq_len, prompt_len in zip(
+                    forward_batch.seq_lens_cpu.tolist(),
+                    forward_batch.reference_lens_cpu,
+                )
+            )
+
     def _create_forward_metadata(self) -> ForwardMetadata:
         """Create the metadata object for one forward pass."""
         return ForwardMetadata()
@@ -1362,18 +1432,22 @@ class AscendAttnBackend(AttentionBackend):
                 dtype=torch.int32,
                 device=self.device,
             )
+        if self.is_hybrid_swa or getattr(self, "prefill_aware_swa", False):
             # SWA mask: True = masked out (don't attend), False = attend.
             # Pre-allocated at max size, sliced per batch size during capture,
             # content updated via copy_() during replay.
+            # The width is the page-table capacity FIA reads, for any page size.
             self.graph_metadata["swa_mask"] = torch.ones(
-                (max_bs, 1, total_context_len),
+                (max_bs, 1, (total_context_len // self.page_size) * self.page_size),
                 dtype=torch.bool,
                 device=self.device,
             )
             # Pre-allocated index buffer for mask generation during replay,
             # avoids torch.arange allocation on every replay step.
             self.graph_metadata["swa_indices"] = torch.arange(
-                total_context_len, device=self.device, dtype=torch.int32
+                (total_context_len // self.page_size) * self.page_size,
+                device=self.device,
+                dtype=torch.int32,
             )
         if self.use_sliding_window_kv_pool:
             # refilled in place at replay; the captured graph reads this storage
@@ -1433,6 +1507,7 @@ class AscendAttnBackend(AttentionBackend):
             ]
         if self.is_hybrid_swa:
             metadata.block_tables_swa = self.graph_metadata["block_tables_swa"][:bs, :]
+        if self.is_hybrid_swa or getattr(self, "prefill_aware_swa", False):
             metadata.swa_mask = self.graph_metadata["swa_mask"][:bs, :, :]
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
             num_tokens = out_cache_loc.shape[0]
@@ -1524,6 +1599,8 @@ class AscendAttnBackend(AttentionBackend):
         Public entry: :py:meth:`init_forward_metadata_out_graph`.
         """
         metadata = self.graph_metadata[bs]
+        prefill_aware_swa = getattr(self, "prefill_aware_swa", False)
+        ring_swa = getattr(self, "ring_swa", False)
 
         # refill the captured SWA write-target buffer in place from the live loc
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
@@ -1627,6 +1704,18 @@ class AscendAttnBackend(AttentionBackend):
                 // self.page_size
             )
             metadata.block_tables[:bs, total_pages:].fill_(0)
+
+        if prefill_aware_swa and not ring_swa:
+            references = self.reference_lens[req_pool_indices[:bs].cpu().long()].to(
+                self.device
+            )
+            mask = reference_swa_decode_mask(
+                seq_lens[:bs].int(),
+                references,
+                self.graph_metadata["swa_indices"],
+                self.sliding_window_size,
+            )
+            metadata.swa_mask[:bs].copy_(mask)
 
         if self.dense_mla_dcp_target:
             assert seq_lens_cpu is not None, "MLA DCP requires seq_lens_cpu"
@@ -2888,6 +2977,34 @@ class AscendAttnBackend(AttentionBackend):
                         dim=0,
                     )
                 return attn_output
+
+            if (
+                self.prefill_aware_swa
+                and not self.ring_swa
+                and self.forward_metadata.reference_extend_sdpa
+            ):
+                query = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+                output = q.new_empty(
+                    (q.shape[0], layer.tp_q_head_num, layer.v_head_dim)
+                )
+                self.native_attn.run_sdpa_forward_extend(
+                    query,
+                    output,
+                    k_cache.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
+                    v_cache.view(-1, layer.tp_v_head_num, layer.v_head_dim),
+                    self.req_to_token,
+                    forward_batch.req_pool_indices,
+                    forward_batch.seq_lens_cpu,
+                    forward_batch.extend_prefix_lens,
+                    forward_batch.extend_seq_lens,
+                    scaling=layer.scaling,
+                    enable_gqa=layer.tp_q_head_num != layer.tp_k_head_num,
+                    sliding_window_size=self.sliding_window_size,
+                    reference_lens=torch.tensor(forward_batch.reference_lens_cpu),
+                    logit_cap=layer.logit_cap,
+                    logit_capping_method=layer.logit_capping_method,
+                )
+                return output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
             if sinks is not None or (self._is_swa_layer(layer) and self.use_fia):
                 # Use SWA block tables if hybrid SWA is enabled for this layer
@@ -4336,7 +4453,8 @@ class AscendAttnBackend(AttentionBackend):
                     KVWriteLoc(
                         forward_batch.out_cache_loc,
                         window_locs=window_write_locs(
-                            self.runner_ids, self.forward_metadata.swa_out_cache_loc
+                            self.runner_ids,
+                            self.forward_metadata.swa_out_cache_loc,
                         ),
                     ),
                     k,
@@ -4378,7 +4496,7 @@ class AscendAttnBackend(AttentionBackend):
             attn_output = attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
             return attn_output
 
-        if sinks is not None or self.is_hybrid_swa:
+        if (sinks is not None or self.is_hybrid_swa) and not self.prefill_aware_swa:
             # Use SWA block tables if hybrid SWA is enabled for this layer
             if self._is_swa_layer(layer):
                 block_tables = self.forward_metadata.block_tables_swa
@@ -4468,7 +4586,10 @@ class AscendAttnBackend(AttentionBackend):
         if not self.use_mla:
             seq_lens_cpu_int = self.forward_metadata.seq_lens_cpu_int
             seq_lens_cpu_list = self.forward_metadata.seq_lens_cpu_list
-            if self._is_swa_layer(layer):
+            if self.prefill_aware_swa:
+                block_tables = self.forward_metadata.block_tables
+                attn_mask = self.forward_metadata.swa_mask
+            elif self._is_swa_layer(layer):
                 # CUDA/NPU graph capture uses seq_len fill value 0 on Ascend.
                 # Avoid dynamic window block-table construction during capture,
                 # because it can create a zero-width block table and break tiling.
@@ -4800,6 +4921,33 @@ class AscendAttnBackend(AttentionBackend):
                         dim=0,
                     )
                 return attn_output
+
+            if self.prefill_aware_swa and not self.ring_swa:
+                query = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+                output = q.new_empty(
+                    (num_tokens, layer.tp_q_head_num, layer.v_head_dim)
+                )
+                references = self.forward_metadata.reference_lens_decode
+                if references is None:
+                    references = self.reference_lens[
+                        forward_batch.req_pool_indices.cpu().long()
+                    ]
+                self.native_attn.run_sdpa_forward_decode(
+                    query,
+                    output,
+                    k_cache.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
+                    v_cache.view(-1, layer.tp_v_head_num, layer.v_head_dim),
+                    self.req_to_token,
+                    forward_batch.req_pool_indices,
+                    forward_batch.seq_lens_cpu,
+                    scaling=layer.scaling,
+                    enable_gqa=layer.tp_q_head_num != layer.tp_k_head_num,
+                    sliding_window_size=self.sliding_window_size,
+                    reference_lens=references,
+                    logit_cap=layer.logit_cap,
+                    logit_capping_method=layer.logit_capping_method,
+                )
+                return output.view(num_tokens, layer.tp_q_head_num * layer.v_head_dim)
 
             if sinks is not None or (self._is_swa_layer(layer) and self.use_fia):
                 # Use SWA block tables if hybrid SWA is enabled for this layer

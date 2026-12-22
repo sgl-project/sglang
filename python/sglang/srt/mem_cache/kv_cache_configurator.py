@@ -3611,6 +3611,22 @@ class KVCacheConfigurator:
                     and not token_to_kv_pool.needs_paged_swa_allocator
                 )
                 if effective_hybrid_swa:
+                    # Unlimited-OCR has no full-attention side; both checkpoint
+                    # spellings of model_type reach this branch.
+                    if sizes.full_max_total_num_tokens == 0 and (
+                        self.model_config.hf_config.model_type
+                        in ("unlimited-ocr", "unlimited_ocr")
+                    ):
+                        token_to_kv_pool_allocator = PureSWATokenToKVPoolAllocator(
+                            sizes.swa_max_total_num_tokens,
+                            page_size=get_schedule().page_size,
+                            dtype=self.kv_cache_dtype,
+                            device=self.device,
+                            kvcache=token_to_kv_pool,
+                            need_sort=need_sort,
+                            page_major=True,
+                        )
+                        return token_to_kv_pool_allocator
                     # DSV4 on NPU: SWA allocator subclass that also drives the
                     # c4/c128 allocators, producing a DSV4OutCacheLoc per alloc.
                     # V4.1 (compress_ratios 1/2) is excluded: its compressed
