@@ -389,7 +389,7 @@ def npu_w8a8_mxfp8_linear(
     return output_2d.reshape(*orig_shape[:-1], output_2d.shape[-1])
 
 
-class NPUSerializedMXFP8LinearMethod(_NPULinearMethodBase):
+class NPUSerializedMXFP8LinearMethod(NPUMXFP8LinearMethod):
     """Load E4M3 weights with UE8M0 scales stored as uint8 on arch35."""
 
     def create_weights(
@@ -416,7 +416,7 @@ class NPUSerializedMXFP8LinearMethod(_NPULinearMethodBase):
             input_size=input_size,
             output_size=output_size,
             params_dtype=params_dtype,
-            weight_loader=extra_weight_attrs["weight_loader"],
+            weight_loader=extra_weight_attrs.get("weight_loader"),
             is_checkpoint_fp8_serialized=True,
             skip_block_quant_check=skip_block_quant_check,
         )
@@ -425,15 +425,7 @@ class NPUSerializedMXFP8LinearMethod(_NPULinearMethodBase):
         process_npu_arch35_mxfp8_linear_weights(
             layer, self.quant_config.weight_block_size, scale_fmt="ue8m0"
         )
-
-    def apply(self, layer, x, bias=None):
-        return npu_w8a8_mxfp8_linear(
-            x,
-            layer.weight,
-            self.quant_config.weight_block_size,
-            layer.weight_scale_inv,
-            bias=bias,
-        )
+        cache_linear_bias_fp32(layer)
 
 
 class NPU_W4A4DynamicLinearMethod(_NPULinearMethodBase):
