@@ -504,7 +504,7 @@ class TestReceiverControlMessages(CustomTestCase):
                     legacy_info = parse_register(frames[:22])
                     self.assertIsNone(legacy_info.num_draft_entries)
                     self.assertEqual(legacy_info.dst_kv_item_lens, [16])
-                    with_draft = parse_register(frames[:-2] + [b"1"])
+                    with_draft = parse_register(frames[:22] + [b"1"])
                     self.assertEqual(with_draft.num_draft_entries, 1)
                 if backend == "nixl":
                     self.assertEqual(info.dst_state_data_lens, [[512]])
