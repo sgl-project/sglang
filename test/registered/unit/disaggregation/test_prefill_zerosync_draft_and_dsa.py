@@ -185,7 +185,7 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             if _DEV.type == "cuda":
                 s.device_module = torch.cuda
             a = s.token_to_kv_pool_allocator
-            s.token_to_kv_pool.page_size = 64
+            a.get_kvcache.return_value.page_size = 64
             a.page_size, a.translate_kv_indices_for_transfer = 64, lambda x: x
             a.storage.wire_entries.return_value = []
             seen = []

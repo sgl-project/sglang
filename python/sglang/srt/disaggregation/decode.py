@@ -706,7 +706,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
         if enable_kv_checksum:
             kv_args = self.kv_manager.kv_args
-            self.kv_checksum_signature = kv_layout_signature(kv_args)
+            self.kv_checksum_signature = kv_layout_signature(
+                kv_args, get_parallel().attn_dcp_size, get_parallel().attn_dcp_rank
+            )
             self.scheduler.kv_checksum_computer = KvChecksumComputer.for_kv_args(
                 kv_args, torch.device(f"cuda:{get_device().gpu_id}")
             )
@@ -1109,6 +1111,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         setup_page_row_kv_args(
             kv_args,
             token_to_kv_pool=self.token_to_kv_pool,
+            draft_token_to_kv_pool=self.draft_token_to_kv_pool,
             transfer_backend=self.transfer_backend,
         )
         kv_args.page_size = self.token_to_kv_pool.page_size

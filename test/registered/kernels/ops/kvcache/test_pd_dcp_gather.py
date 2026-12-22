@@ -132,6 +132,7 @@ class TestPdDcpGather(CustomTestCase):
                         kv_layer_ids=[layers[e] for e in entries],
                         kv_data_ptrs=[x.data_ptr() for x in sources],
                         num_draft_entries=2 if stage else 0,
+                        draft_rows_dcp_collapsed=False,
                         engine_rank=stage * 2 + rank // 2,
                     ),
                     attn_tp_size=2,

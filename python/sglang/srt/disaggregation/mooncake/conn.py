@@ -1769,10 +1769,24 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         index_ks,
         pack_buffer,
         draft_bytes=0,
+        dst_shards=None,
     ) -> List[List[_DcpEntryCopy]]:
         copies = [[] for _ in plans]
-        rows = [plan.target_src_token_indices for plan in plans]
-        src = rows[0] if len(rows) == 1 else np.concatenate(rows)
+        if len(plans) == 1:
+            src = plans[0].target_src_token_indices
+            starts = (0,)
+        else:
+            # TP replicas share source rows but have independent destination pages.
+            offsets = {}
+            rows, starts = [], []
+            size = 0
+            for shard, plan in zip(dst_shards or range(len(plans)), plans):
+                if shard not in offsets:
+                    offsets[shard] = size
+                    rows.append(plan.target_src_token_indices)
+                    size += plan.target_src_token_indices.size
+                starts.append(offsets[shard])
+            src = rows[0] if len(rows) == 1 else np.concatenate(rows)
         if not src.size:
             return copies
         dst = [plan.target_dst_token_indices for plan in plans]
@@ -1794,8 +1808,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if packed is not None:
                     packed_ptrs, indices = packed
                     sources = self._dcp_pack_sources(pack_buffer, packed_ptrs)
-            start = 0
-            for batch, peer_keys, peer_rows in zip(copies, destinations, dest_rows):
+            for start, batch, peer_keys, peer_rows in zip(
+                starts, copies, destinations, dest_rows
+            ):
                 end = start + peer_rows.size
                 if end > start:
                     units = contiguous_units(indices[start:end], peer_rows)
@@ -1806,7 +1821,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         )
                         if width
                     )
-                start = end
 
         append_entries(src_ptrs, src_keys, token_bytes, dst_keys, src, dst, 0)
         index_k = index_ks[0]
@@ -2863,7 +2877,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         or rc
                     )
             elif st == StateType.DSA_TAIL:
-                if (
+                if self.dcp_size > 1 and target_rank_registration_info is not None:
+                    if not target_rank_registration_info.dcp_roles.sends_replicated_state:
+                        continue
+                elif (
                     target_rank_registration_info is not None
                     and self.attn_tp_size
                     != target_rank_registration_info.dst_attn_tp_size
@@ -3596,11 +3613,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         for req in requests:
             if req.is_dummy:
                 continue
-            info = self._check_transfer_peer(req)
-            if info is None:
+            info = self.decode_kv_args_table.get(req.mooncake_session_id)
+            if info is None or info.dst_dcp_size <= self.dcp_size:
                 return False
+            info = self._check_transfer_peer(req)
             if (
-                info.dst_dcp_size <= self.dcp_size
+                info is None
                 or req.dst_device_kv_indices is not None
                 or (
                     self.kv_args.num_draft_entries
@@ -3630,6 +3648,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if len(peers) < 2:
             return False
 
+        dst_shards = [(info.dst_dcp_size, info.dst_dcp_rank) for _, info in peers]
         for pages, offset, count in self._dcp_pack_windows(chunk):
             plans = [
                 self._build_dcp_plan(
@@ -3646,7 +3665,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 for req, info in peers
             ]
             batches = self._dcp_kv_copies(
-                plans, src_ptrs, src_keys, widths, dst_keys, index_ks, pack_buffer
+                plans,
+                src_ptrs,
+                src_keys,
+                widths,
+                dst_keys,
+                index_ks,
+                pack_buffer,
+                dst_shards=dst_shards,
             )
             futures = {}
             try:

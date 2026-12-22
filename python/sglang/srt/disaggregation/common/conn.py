@@ -2417,6 +2417,19 @@ class CommonKVManager(BaseKVManager):
                     f"state types {[st.value for st in block_scale_states]}."
                 )
 
+        try:
+            self._resolve_rank_mapping(info)
+        except RuntimeError as exc:
+            logger.error("Rejected prefill %s: %s", bootstrap_addr, exc)
+            return False
+        self.prefill_info_table[bootstrap_addr] = info
+        logger.debug(f"Prefill parallel info for [{bootstrap_addr}]: {info}")
+        return True
+
+    def _resolve_rank_mapping(self, info: PrefillServerInfo) -> None:
+        """Compute TP/CP/PP rank mapping and store on the PrefillServerInfo object.
+        Deterministic for a given (bootstrap_addr, decode engine) pair."""
+        info.dcp_mapping = None
         if self.dcp_size > 1 or info.attn_dcp_size != 1:
             if not (self.is_mla_backend or self.is_hybrid_mla_backend):
                 raise RuntimeError("PD DCP requires an MLA or hybrid-MLA KV pool.")
@@ -2425,17 +2438,23 @@ class CommonKVManager(BaseKVManager):
                     "PD DCP fan-in requires disabling decode radix cache: a decode "
                     "prefix may end inside a prefill page."
                 )
-            needs_relayout = info.attn_dcp_size != self.dcp_size or (
-                self.is_hybrid_mla_backend and info.attn_tp_size != self.attn_tp_size
-            )
+            different_tp = info.attn_tp_size != self.attn_tp_size
             if (
                 info.attn_dcp_size > 1
-                and needs_relayout
                 and not self.supports_prefill_dcp_relayout
+                and (info.attn_dcp_size != self.dcp_size or different_tp)
             ):
                 raise RuntimeError(
-                    f"{type(self).__name__} does not support PD DCP relayout from "
-                    f"prefill DCP-{info.attn_dcp_size} to decode DCP-{self.dcp_size}"
+                    f"{type(self).__name__} requires matching TP and DCP sizes "
+                    "when prefill uses DCP."
+                )
+            if (
+                different_tp
+                and self.transfer_backend == "nixl"
+                and self.kv_args.draft_kv_head_num
+            ):
+                raise RuntimeError(
+                    "NIXL PD DCP requires matching attention TP sizes for MHA drafts."
                 )
             if info.attn_cp_size != 1:
                 raise RuntimeError(
@@ -2446,17 +2465,6 @@ class CommonKVManager(BaseKVManager):
                 raise RuntimeError(
                     "PD DCP does not support a prefill with --enable-kv-cache-sharding."
                 )
-
-        self._resolve_rank_mapping(info)
-        self.prefill_info_table[bootstrap_addr] = info
-        logger.debug(f"Prefill parallel info for [{bootstrap_addr}]: {info}")
-        return True
-
-    def _resolve_rank_mapping(self, info: PrefillServerInfo) -> None:
-        """Compute TP/CP/PP rank mapping and store on the PrefillServerInfo object.
-        Deterministic for a given (bootstrap_addr, decode engine) pair."""
-        info.dcp_mapping = None
-        if self.dcp_size > 1 or info.attn_dcp_size != 1:
             topology = DcpTopology(
                 info.attn_tp_size,
                 info.attn_dcp_size,

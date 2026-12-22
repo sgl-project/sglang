@@ -3453,6 +3453,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         dst_keys=dst_keys,
                     )
             elif st == StateType.DSA_TAIL:
+                if roles is not None and not roles.sends_replicated_state:
+                    continue
                 h = self._send_slot_state(
                     peer_name,
                     src_lens,

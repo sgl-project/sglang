@@ -119,7 +119,7 @@ class TestMetadataBuffers(unittest.TestCase):
 
 class TestKvLayoutSignature(unittest.TestCase):
     def test_tracks_layout_and_is_never_zero(self):
-        def make(**kw):
+        def make(dcp_size=1, dcp_rank=0, **kw):
             base = dict(
                 page_size=1,
                 kv_cache_dtype_str="bf16",
@@ -130,11 +130,13 @@ class TestKvLayoutSignature(unittest.TestCase):
                 state_item_lens=[[32]],
             )
             base.update(kw)
-            return kv_layout_signature(SimpleNamespace(**base))
+            return kv_layout_signature(SimpleNamespace(**base), dcp_size, dcp_rank)
 
         same = make()
         self.assertNotEqual(same, 0)
         self.assertEqual(same, make())
+        self.assertNotEqual(same, make(dcp_size=2))
+        self.assertNotEqual(make(2, 0), make(2, 1))
         # A different TP width shows up as different per-page item lengths.
         self.assertNotEqual(same, make(kv_item_lens=[32, 32]))
         # A layer-sharded or PP prefill owns fewer buffers.

@@ -492,7 +492,7 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
                 polls[i] = int(KVPoll.Transferring)
 
 
-def kv_layout_signature(kv_args: KVArgs) -> int:
+def kv_layout_signature(kv_args: KVArgs, dcp_size: int, dcp_rank: int) -> int:
     """Identify the KV layout a checksum digests.
 
     Two sides can compare digests only if they cover the same bytes. A prefill
@@ -505,6 +505,8 @@ def kv_layout_signature(kv_args: KVArgs) -> int:
     marks "no digest" in the metadata row.
     """
     layout = (
+        dcp_size,
+        dcp_rank,
         kv_args.page_size,
         kv_args.kv_cache_dtype_str,
         kv_args.kv_layout,
