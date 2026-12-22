@@ -3357,6 +3357,31 @@ class TestStagingScatterLifecycle(CustomTestCase):
         req = StagingReq(room=room, chunk_idx=0, num_pages=3, session_id="peer")
         return manager, handler, allocator, decode_req, req
 
+    def test_duplicate_staging_req_replies_and_releases_once(self):
+        manager, handler, allocator, decode_req, req = self.make_staging_manager()
+        receiver = decode_req.kv_receiver
+        sock = Mock()
+        receiver.encode_to_prefill = legacy.encode
+        receiver._connect_to_bootstrap_server = Mock(
+            return_value=(sock, threading.Lock())
+        )
+        manager._staging_ctx.room_bootstrap[req.room] = [{"pp_rank": 0}]
+
+        manager._handle_staging_req(req)
+        manager._handle_staging_req(req)
+        self.assertEqual(allocator.next_alloc_id, 1)
+        self.assertEqual(len(allocator.allocations), 1)
+        frames = [legacy.STAGING_RSP_TAG, b"7", b"0", b"0", b"0", b"24576", b"peer"]
+        self.assertEqual(sock.send_multipart.call_args_list, [call(frames)] * 2)
+
+        handler.unregister_decode_req(req.room)
+        self.assertEqual(allocator.allocations, {})
+        self.assertEqual(allocator.alloc_order, [])
+        self.assertEqual(allocator.get_watermark(), (1, 0))
+        manager._handle_staging_req(req)
+        self.assertEqual(allocator.next_alloc_id, 1)
+        self.assertEqual(sock.send_multipart.call_count, 2)
+
     def test_late_staging_req_after_receiver_nulled_keeps_decode_thread_alive(self):
         """A STAGING_REQ after kv_receiver is nulled but before unregister must
         not raise on decode_thread, and teardown must still free its slot."""
