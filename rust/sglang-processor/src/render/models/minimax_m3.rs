@@ -15,6 +15,7 @@ use super::template_context::PreservedRequest;
 use super::template_tools;
 use crate::py::{py_truthy, python_float, python_json_compact};
 use crate::render::RenderError;
+use crate::render::media::MediaRef;
 use crate::render::reasoning::{requested_effort, requested_thinking};
 
 /// `apply_chat_template` arguments SGLang passes itself: as kwargs they fail the
@@ -49,7 +50,7 @@ const MEDIA_PARTS: &[&str] = &[
     "input_audio",
 ];
 
-const IMAGE_PLACEHOLDER: &str = "]<]image[>[";
+pub(crate) const IMAGE_PLACEHOLDER: &str = "]<]image[>[";
 
 /// `template_detection._is_minimax_m3`: M3's think tags or its tool-call namespace token.
 pub(crate) fn is_minimax_m3(template: &str) -> bool {
@@ -71,8 +72,10 @@ pub(crate) fn render(
     message_context: &str,
     mut request: Value,
     defaults: &HashMap<String, Value>,
-    mut images: Option<&mut Vec<Value>>,
+    mut media: Option<&mut Vec<MediaRef>>,
 ) -> Result<(String, String), RenderError> {
+    // Read before `messages` is taken out of the request.
+    let continuing = continues_final_message(&request)?;
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
@@ -97,10 +100,9 @@ pub(crate) fn render(
     // The template renders tool results by position, not by `tool_call_id`.
     let mut messages = canonical_tool_order(messages)
         .into_iter()
-        .map(|message| template_message(message, content_parts, images.as_deref_mut()))
+        .map(|message| template_message(message, content_parts, media.as_deref_mut()))
         .collect::<Result<Vec<_>, _>>()?;
-    let rendered_images = images.as_deref().map_or(0, Vec::len);
-    let continuing = continues_final_message(&request)?;
+    let rendered_images = media.as_deref().map_or(0, Vec::len);
     let keeps_final_assistant = !continuing
         && messages.last().is_some_and(|last| {
             last["role"] == "assistant" && !last["reasoning_content"].is_null()
@@ -141,7 +143,7 @@ pub(crate) fn render(
             "numbers serde_json prints unlike Python".into(),
         ));
     }
-    if images.is_some()
+    if media.is_some()
         && (messages.iter().any(spells_image_placeholder)
             || tools.iter().flatten().any(spells_image_placeholder)
             || args.iter().any(|(key, value)| {
@@ -157,7 +159,7 @@ pub(crate) fn render(
     let prompt = formatter
         .render(&PreservedRequest { tools, args })
         .map_err(|error| format!("{error:#}"))?;
-    if images.is_some() && prompt.matches(IMAGE_PLACEHOLDER).count() != rendered_images {
+    if media.is_some() && prompt.matches(IMAGE_PLACEHOLDER).count() != rendered_images {
         return Err(RenderError::Declined(
             "image placeholders that do not match the images".into(),
         ));
@@ -448,7 +450,7 @@ fn spells_image_placeholder(value: &Value) -> bool {
 fn template_message(
     mut message: Value,
     content_parts: Option<bool>,
-    mut images: Option<&mut Vec<Value>>,
+    mut media: Option<&mut Vec<MediaRef>>,
 ) -> Result<Value, RenderError> {
     if let Some(fields) = message.as_object_mut() {
         // M3's templates read only the request's tools.
@@ -469,14 +471,12 @@ fn template_message(
                 texts.push(part["text"].clone());
                 kept.push(json!({"type": "text", "text": part["text"]}));
             }
-            Some("image_url") if images.is_some() => {
-                let image = match &part["image_url"] {
-                    Value::String(url) => json!({"url": url}),
-                    image if image["url"].is_string() => image.clone(),
-                    _ => return Err(RenderError::Declined("an image part with no url".into())),
+            Some("image_url") if media.is_some() => {
+                let Some(item) = MediaRef::from_image_url(&part["image_url"]) else {
+                    return Err(RenderError::Declined("an image part with no url".into()));
                 };
-                if let Some(images) = images.as_deref_mut() {
-                    images.push(image);
+                if let Some(media) = media.as_deref_mut() {
+                    media.push(item);
                 }
                 kept.push(json!({"type": "image"}));
             }
@@ -491,7 +491,7 @@ fn template_message(
         }
     }
     let joined: String = texts.iter().filter_map(Value::as_str).collect();
-    if images.is_some() && joined.contains(IMAGE_PLACEHOLDER) {
+    if media.is_some() && joined.contains(IMAGE_PLACEHOLDER) {
         return Err(RenderError::Declined(
             "text that spells the image placeholder".into(),
         ));
@@ -529,7 +529,8 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use crate::render::{ChatFormatter, TemplateError};
+    use super::IMAGE_PLACEHOLDER;
+    use crate::render::{ChatFormatter, MediaKind, MediaPlaceholders, MediaRef, TemplateError};
 
     /// MiniMax-M3 is known by its think tags or its tool-call namespace token.
     #[test]
@@ -671,18 +672,39 @@ mod tests {
         json!({"type": "image_url", "image_url": {"url": url}})
     }
 
+    fn image_ref(url: &str) -> MediaRef {
+        MediaRef {
+            kind: MediaKind::Image,
+            source: url.to_owned(),
+            options: serde_json::Map::new(),
+        }
+    }
+
     fn render_images(
         formatter: &ChatFormatter,
         request: Value,
-    ) -> Result<(String, Vec<Value>), TemplateError> {
+    ) -> Result<(String, Vec<MediaRef>), TemplateError> {
         formatter
-            .render_request_with_images(request, &HashMap::new())
-            .map(|(prompt, _, images)| (prompt.into_text(), images))
+            .render_request_with_media(request, &HashMap::new())
+            .map(|rendered| {
+                assert_eq!(rendered.placeholders.image, Some(IMAGE_PLACEHOLDER));
+                assert_eq!(rendered.placeholders.video, None);
+                assert_eq!(rendered.placeholders.audio, None);
+                (rendered.prompt.into_text(), rendered.media)
+            })
     }
 
     #[test]
     fn images_render_in_placeholder_order() {
         let formatter = checkpoint(IMAGE_TEMPLATE);
+        assert_eq!(
+            formatter.media_placeholders(),
+            MediaPlaceholders {
+                image: Some(IMAGE_PLACEHOLDER),
+                video: None,
+                audio: None,
+            }
+        );
         let request = json!({"messages": [
             {"role": "user", "content": [image("a"), {"type": "text", "text": "x"}, image("b")]},
             {"role": "assistant", "content": "y"},
@@ -692,11 +714,7 @@ mod tests {
             render_images(&formatter, request.clone()).unwrap(),
             (
                 "]<]image[>[x]<]image[>[|y|z]<]image[>[|".to_owned(),
-                vec![
-                    json!({"url": "a"}),
-                    json!({"url": "b"}),
-                    json!({"url": "c"})
-                ]
+                vec![image_ref("a"), image_ref("b"), image_ref("c")]
             )
         );
         assert!(matches!(
@@ -740,12 +758,17 @@ mod tests {
             );
         }
         let string_format = checkpoint("{% for m in messages %}{{ m.content }}|{% endfor %}");
+        assert_eq!(
+            string_format.media_placeholders(),
+            MediaPlaceholders::default()
+        );
         assert!(matches!(
             render_images(&string_format, user(json!([image("a")]))),
             Err(TemplateError::NeedsRenderFallback { .. })
         ));
         let other = ChatFormatter::from_tokenizer_config(&json!({"chat_template": IMAGE_TEMPLATE}))
             .unwrap();
+        assert_eq!(other.media_placeholders(), MediaPlaceholders::default());
         assert!(matches!(
             render_images(&other, user(json!([image("a")]))),
             Err(TemplateError::NeedsRenderFallback { .. })
@@ -761,9 +784,21 @@ mod tests {
             image("b"),
             {"type": "image_url", "image_url": "c"},
         ]}]});
+        let expected_options = json!({"max_long_side_pixel": 448, "detail": "high"})
+            .as_object()
+            .unwrap()
+            .clone();
         assert_eq!(
             render_images(&formatter, request).unwrap().1,
-            vec![capped, json!({"url": "b"}), json!({"url": "c"})]
+            vec![
+                MediaRef {
+                    kind: MediaKind::Image,
+                    source: "a".to_owned(),
+                    options: expected_options,
+                },
+                image_ref("b"),
+                image_ref("c"),
+            ]
         );
     }
 

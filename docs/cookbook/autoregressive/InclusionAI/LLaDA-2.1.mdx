@@ -8,7 +8,8 @@ capabilities: [dllm, moe]
 
 <div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=dllm">dLLM</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a></div>
 
-import { LLaDA21Deployment } from '/src/snippets/autoregressive/llada-21-deployment.jsx';
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/inclusionAI/llada-21.jsx";
 
 ## 1. Model Introduction
 
@@ -77,7 +78,7 @@ This section provides deployment configurations optimized for different hardware
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, model size, and decoding mode. SGLang supports serving LLaDA-2.1 on NVIDIA H100, H200, B200, AMD MI300X, MI325X, MI355X GPUs, and Intel Xeon CPUs.
 
-<LLaDA21Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
