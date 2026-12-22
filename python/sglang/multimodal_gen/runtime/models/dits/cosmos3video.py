@@ -38,6 +38,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     sequence_model_parallel_all_gather,
 )
 from sglang.multimodal_gen.runtime.distributed.device_communicators.async_tp import (
+    AsyncTpPlan,
     PendingPartials,
 )
 from sglang.multimodal_gen.runtime.layers.activation import SiluAndMul
@@ -83,7 +84,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_async_tp import (
     LayerPlan,
-    ProjectionPlan,
     cosmos3_row_parallel,
     plan_projections,
     project_mlp_rows,
@@ -630,7 +630,7 @@ class Cosmos3GatedMLP(nn.Module):
         x: torch.Tensor,
         *,
         gate_up: torch.Tensor | None = None,
-        output_plan: ProjectionPlan | None = None,
+        output_plan: AsyncTpPlan | None = None,
     ) -> torch.Tensor | PendingPartials:
         if gate_up is None:
             gate_up, _ = self.gate_up_proj(x)
@@ -915,7 +915,7 @@ class Cosmos3CrossAttention(nn.Module):
         multiview_layout: Any | None = None,
         *,
         qkv: torch.Tensor | None = None,
-        output_plan: ProjectionPlan | None = None,
+        output_plan: AsyncTpPlan | None = None,
     ) -> torch.Tensor | PendingPartials:
         """Cross-attention from GEN to cached UND K/V.
 

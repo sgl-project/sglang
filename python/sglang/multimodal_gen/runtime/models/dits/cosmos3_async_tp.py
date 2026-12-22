@@ -39,14 +39,9 @@ from sglang.srt.layers.quantization.fp8_utils import use_triton_w8a8_fp8_kernel
 # Execution plan
 
 
-class ProjectionPlan(NamedTuple):
-    precision: str
-    schedule: AsyncTpPlan
-
-
 class LayerPlan(NamedTuple):
-    attention: ProjectionPlan
-    down: ProjectionPlan
+    attention: AsyncTpPlan
+    down: AsyncTpPlan
 
 
 def _band_plan(rows: int, chunks: int = 4) -> AsyncTpPlan:
@@ -195,18 +190,15 @@ def plan_projections(
         return None
     if precision == "w8a16":
         # At M=10560, swapping these counts changes cuBLAS accumulation order.
-        attention = ProjectionPlan(precision, AsyncTpPlan(5))
-        down = ProjectionPlan(precision, AsyncTpPlan(4))
-        return [LayerPlan(attention, down)] * len(layers)
+        return [LayerPlan(AsyncTpPlan(5), AsyncTpPlan(4))] * len(layers)
 
     # With a copy stream, later Gate/Up projections overlap the first Down copies.
     chunks = 6 if ASYNC_TP.copy_stream is not None else 4
     bands = _band_plan(hidden.numel() // width, chunks)
-    early = ProjectionPlan(precision, bands)
     # Only the last down projection has no subsequent QKV consumer.
-    final = ProjectionPlan(precision, AsyncTpPlan(bands.chunks))
+    final = AsyncTpPlan(bands.chunks)
     return [
-        LayerPlan(early, early if i + 1 < len(layers) else final)
+        LayerPlan(bands, bands if i + 1 < len(layers) else final)
         for i in range(len(layers))
     ]
 
@@ -254,22 +246,38 @@ def _write_fp8_rows(layer, rows, output):
     )
 
 
-# Row-parallel producers
+def _prepare_projection(layer, dtype):
+    """Prepare the linear's input transform and GEMM once per projection."""
+    method = layer.quant_method
+    if type(method) is UnquantizedLinearMethod:
+        if type(layer) is RowParallelLinear:
+            return None, layer.partial_into
+        weight = layer.weight.t()
+    elif method.controller.use_high_precision(method.path):
+        weight = dequantize_fp8_w8a16_weight(layer, dtype).t()
+    else:
+
+        def quantize(rows):
+            return static_quant_fp8(rows, layer.input_scale)[0]
+
+        return quantize, partial(_write_fp8_rows, layer)
+
+    def write_bf16(rows, output):
+        torch.mm(rows, weight, out=output)
+
+    return None, write_bf16
 
 
-def _prepare_projection(layer, rows, precision):
-    if precision == "bf16":
-        return rows, layer.partial_into
-    if precision == "w8a16":
-        weight = dequantize_fp8_w8a16_weight(layer, rows.dtype).t()
+def _projector(layer, dtype):
+    """Quantize inputs as they arrive when the full activation is unavailable."""
+    quantize, project = _prepare_projection(layer, dtype)
+    if quantize is None:
+        return project
 
-        def write_bf16(chunk, output):
-            torch.mm(chunk, weight, out=output)
+    def write(rows, output):
+        project(quantize(rows), output)
 
-        return rows, write_bf16
-
-    activation = static_quant_fp8(rows, layer.input_scale)[0]
-    return activation, partial(_write_fp8_rows, layer)
+    return write
 
 
 def cosmos3_row_parallel(
@@ -277,17 +285,17 @@ def cosmos3_row_parallel(
     hidden: torch.Tensor,
     like: torch.Tensor,
     *,
-    plan: ProjectionPlan | None = None,
+    plan: AsyncTpPlan | None = None,
 ) -> torch.Tensor | PendingPartials:
     """Only a rank-agreed plan may bypass the row projection's all-reduce."""
     if plan is None or type(layer) is not RowParallelLinear:
         return layer(hidden)[0]
 
     rows = hidden.reshape(-1, hidden.shape[-1]).contiguous()
-    activation, write_rows = _prepare_projection(layer, rows, plan.precision)
-    result = ASYNC_TP.submit(
-        layer, activation, like, write_rows=write_rows, plan=plan.schedule
-    )
+    quantize, write_rows = _prepare_projection(layer, rows.dtype)
+    if quantize is not None:
+        rows = quantize(rows)
+    result = ASYNC_TP.submit(layer, rows, like, write_rows=write_rows, plan=plan)
     if result is None:
         return layer(hidden)[0]
     if isinstance(result, PendingPartials):
@@ -298,47 +306,38 @@ def cosmos3_row_parallel(
 # Column-parallel consumers
 
 
-def _write_column_rows(layer, rows: torch.Tensor, output: torch.Tensor) -> None:
-    """Write a contiguous range of projected rows into BF16 output."""
-    if type(layer.quant_method) is UnquantizedLinearMethod:
-        torch.mm(rows, layer.weight.t(), out=output)
-        return
-    rows = static_quant_fp8(rows, layer.input_scale)[0]
-    _write_fp8_rows(layer, rows, output)
-
-
 def project_ready_rows(pending: PendingPartials, norm, column, residual):
     """Reduce and normalize each band before applying the column projection."""
     rows = residual.view(-1, residual.shape[-1])
     n = column.output_size_per_partition
     output = residual.new_empty((rows.shape[0], n))
+    project = _projector(column, rows.dtype)
 
     def consume_rows(region: slice, parts: PartialSum) -> None:
         normalized, _ = norm(parts.reduce(), rows[region])
-        _write_column_rows(column, normalized, output[region])
+        project(normalized, output[region])
 
     pending.consume(consume_rows)
     return output.view(*residual.shape[:-1], n)
 
 
 def project_mlp_rows(
-    pending: PendingPartials, norm, mlp, residual: torch.Tensor, plan: ProjectionPlan
+    pending: PendingPartials, norm, mlp, residual: torch.Tensor, plan: AsyncTpPlan
 ) -> torch.Tensor | PendingPartials:
     """Enqueue each Down projection before waiting for the next attention band."""
     rows = residual.view(-1, residual.shape[-1])
     column = mlp.gate_up_proj
+    gate_up_proj = _projector(column, rows.dtype)
+    down_proj = _projector(mlp.down_proj, rows.dtype)
 
     def write_rows(region: slice, parts: PartialSum, dst: torch.Tensor) -> None:
         normalized, _ = norm(parts.reduce(), rows[region])
         gate_up = rows.new_empty((len(normalized), column.output_size_per_partition))
-        _write_column_rows(column, normalized, gate_up)
-        activation, project = _prepare_projection(
-            mlp.down_proj, mlp.act_fn(gate_up), plan.precision
-        )
-        project(activation, dst)
+        gate_up_proj(normalized, gate_up)
+        down_proj(mlp.act_fn(gate_up), dst)
 
     result = pending.consume_into(
-        mlp.down_proj, residual, plan=plan.schedule, write_rows=write_rows
+        mlp.down_proj, residual, plan=plan, write_rows=write_rows
     )
     if isinstance(result, PendingPartials):
         return result
