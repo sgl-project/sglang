@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.layers.attention import hybrid_linear_attn_backend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     MambaAttnBackendBase,
 )
@@ -334,6 +335,49 @@ class TestKdaCutedslVerifyStateDtypeGate(CustomTestCase):
         self.assertFalse(
             self._can_run(self._states(torch.float32), snapshot_dtype=torch.bfloat16)
         )
+
+
+class TestFullPrefillGraphConvTrack(CustomTestCase):
+    def test_each_replay_tracks_conv_into_its_own_slots(self):
+        # Full prefill graphs reuse one metadata object across replays.
+        backend = SimpleNamespace(
+            device="cpu",
+            full_cg_prefill_metadata=None,
+            supports_full_prefill_cuda_graph=True,
+            conv_states_shape=(1, 2),
+            req_to_token_pool=SimpleNamespace(get_mamba_indices=lambda i: i),
+            _translate_mamba_indices=lambda i: i,
+        )
+        backend._fill_full_cg_track_metadata = lambda m, b: (
+            MambaAttnBackendBase._fill_full_cg_track_metadata(backend, m, b)
+        )
+        inputs = torch.arange(64.0).view(-1, 1)
+
+        def replay(track_slot):
+            batch = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                batch_size=1,
+                extend_seq_lens=torch.tensor([64]),
+                extend_prefix_lens=torch.tensor([0]),
+                req_pool_indices=torch.tensor([1]),
+                mamba_track_mask=torch.tensor([True]),
+                mamba_track_indices=torch.tensor([track_slot]),
+                mamba_track_seqlens=torch.tensor([64]),
+            )
+            with patch.object(
+                hybrid_linear_attn_backend, "mamba_cache_chunk_size", return_value=64
+            ):
+                MambaAttnBackendBase._init_full_cg_prefill_metadata(backend, batch)
+            conv_states = torch.zeros(4, 2, 1)
+            MambaAttnBackendBase.track_conv_states_extend(
+                backend, batch, inputs, conv_states
+            )
+            return conv_states
+
+        replay(track_slot=1)
+        conv_states = replay(track_slot=2)
+        self.assertTrue(torch.equal(conv_states[2], inputs[62:64]))
+        self.assertFalse(conv_states[1].any())
 
 
 if __name__ == "__main__":
