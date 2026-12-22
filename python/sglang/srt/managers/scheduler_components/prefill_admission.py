@@ -364,7 +364,7 @@ class PrefillAdder:
             req, min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
         )
 
-    def _mm_patches_fit(
+    def mm_patches_fit(
         self, req: Req, start: int = 0, end: Optional[int] = None
     ) -> bool:
         return (
@@ -1048,8 +1048,8 @@ class PrefillAdder:
                     if req.needs_host_load_back()
                     else admission.prefix_len + admission.extend_len
                 )
-                if not self._mm_patches_fit(req, admission.prefix_len, end):
-                    return AddReqResult.OTHER
+                if not self.mm_patches_fit(req, admission.prefix_len, end):
+                    return _REJECTED[AddReqResult.OTHER]
 
             # A rejected candidate must not report prefillable or queue H2D.
             if (self.prefill_delayer_single_pass is not None) and (
@@ -1403,7 +1403,7 @@ class PrefillAdder:
         """Commit preemption only if eligible requests can free enough space."""
         # The prefix has not been matched yet. Use the whole request as an
         # upper bound before evicting a decode request for this candidate.
-        if not self._mm_patches_fit(req):
+        if not self.mm_patches_fit(req):
             return False
         if self.chunked_req_waits:
             # The pass admits no one while the unfinished chunked request
