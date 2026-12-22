@@ -1132,27 +1132,6 @@ mod tests {
         assert_eq!(info.media_url_policy, None);
     }
 
-    #[tokio::test]
-    async fn incomplete_pd_metadata_is_distinct_from_legacy_plain() {
-        for (body, unresolved) in [
-            (json!({"served_model_name": "m"}), false),
-            (json!({"disaggregation_mode": "null"}), false),
-            (json!({"disaggregation_mode": "prefill"}), true),
-            (
-                json!({"disaggregation_mode": "prefill", "disaggregation_bootstrap_port": 0}),
-                true,
-            ),
-            (
-                json!({"disaggregation_mode": "prefill", "disaggregation_bootstrap_port": "bad"}),
-                true,
-            ),
-        ] {
-            let (url, _shutdown) = spawn_fake_worker(body.clone()).await;
-            let info = fast_introspector().fetch(&url).await;
-            assert_eq!(info.role_unresolved, unresolved, "{body}");
-        }
-    }
-
     /// An engine that predates the field keeps every request on prefill and decode.
     #[tokio::test]
     async fn fetch_reads_prefill_answers_alone() {

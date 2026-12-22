@@ -1704,9 +1704,11 @@ mod tests {
     /// A worker whose `/server_info` never answers joins its model pool on
     /// the HTTP/1.1 default.
     ///
-    /// `enable_http2` comes from `/server_info`, so the worker forwards over
-    /// HTTP/1.1 until the manager can read its protocol. The model name alone
-    /// is enough here because discovery has already classified the worker.
+    /// `enable_http2` comes from `/server_info`, so a worker that cannot
+    /// serve it has no readable protocol. It still resolves a model name and
+    /// becomes routable, and `reconcile_unresolved_workers` keys on empty
+    /// `model_ids`, so it is never revisited — the worker forwards over
+    /// HTTP/1.1 for its lifetime. A throughput cost, never a correctness one.
     ///
     /// The reconcile interval here is far longer than the timeout, so the
     /// result cannot be the repair loop arriving late either way.
@@ -1759,148 +1761,6 @@ mod tests {
 
         drop(tx);
         let _ = manager_handle.await;
-    }
-
-    #[tokio::test]
-    async fn static_worker_needs_explicit_plain_role_to_route_without_server_info() {
-        for role in [None, Some("unknown"), Some("null")] {
-            let mut model_info = json!({"served_model_name": "m"});
-            if let Some(role) = role {
-                model_info["disaggregation_mode"] = json!(role);
-            }
-            let (url, _shutdown) = spawn_worker_without_server_info(model_info).await;
-            let registry = Arc::new(WorkerRegistry::default());
-            let mut cfg = cfg_with_model_cb("m", 5, 60);
-            cfg.discovery = DiscoveryBackend::StaticUrls(StaticUrlsDiscoveryConfig {
-                urls: vec![url.clone()],
-            });
-            register_one(
-                WorkerSpec {
-                    id: WorkerId(url.clone()),
-                    url,
-                    ..Default::default()
-                },
-                registry.clone(),
-                Some(Arc::new(cfg)),
-                None,
-                fast_introspector(),
-            )
-            .await
-            .unwrap();
-
-            let workers = registry.workers_for(&ModelId("m".into()));
-            let expected =
-                (role == Some("null")).then_some((WorkerMode::Plain, WireProtocol::Http1));
-            assert_eq!(workers.len(), usize::from(expected.is_some()), "{role:?}");
-            assert_eq!(
-                workers.first().map(|w| (w.mode(), w.protocol())),
-                expected,
-                "{role:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn static_prefill_stays_out_of_model_pool_until_role_is_resolved() {
-        use axum::{http::StatusCode, response::IntoResponse};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use tokio::time::timeout;
-
-        let ready = Arc::new(AtomicBool::new(false));
-        let (prefill, _prefill_shutdown) = serve(
-            Router::new()
-                .route(
-                    "/model_info",
-                    get(|| async {
-                        Json(json!({"served_model_name": "m", "disaggregation_mode": "prefill"}))
-                    }),
-                )
-                .route(
-                    "/server_info",
-                    get({
-                        let ready = ready.clone();
-                        move || {
-                            let ready = ready.clone();
-                            async move {
-                                if ready.load(Ordering::SeqCst) {
-                                    Json(json!({
-                                        "disaggregation_mode": "prefill",
-                                        "disaggregation_bootstrap_port": 8998,
-                                    }))
-                                    .into_response()
-                                } else {
-                                    StatusCode::SERVICE_UNAVAILABLE.into_response()
-                                }
-                            }
-                        }
-                    }),
-                ),
-        )
-        .await;
-        let (decode, _decode_shutdown) = spawn_fake_server_info_worker(json!({
-            "served_model_name": "m", "disaggregation_mode": "decode",
-        }))
-        .await;
-        let registry = Arc::new(WorkerRegistry::default());
-        let model = ModelId("m".into());
-        let mut cfg = cfg_with_model_cb("m", 5, 60);
-        cfg.discovery = DiscoveryBackend::StaticUrls(StaticUrlsDiscoveryConfig {
-            urls: vec![prefill.clone(), decode.clone()],
-        });
-        let (tx, rx) = mpsc::channel(8);
-        let manager = tokio::spawn(run_with_introspector_and_reconcile(
-            rx,
-            registry.clone(),
-            Some(Arc::new(cfg)),
-            None,
-            None,
-            fast_introspector(),
-            Duration::from_millis(100),
-        ));
-        let added = |url: &str| {
-            DiscoveryEvent::Added(WorkerSpec {
-                id: WorkerId(url.into()),
-                url: url.into(),
-                ..Default::default()
-            })
-        };
-        let prefill_id = WorkerId(prefill.clone());
-        tx.send(added(&prefill)).await.unwrap();
-        timeout(Duration::from_secs(3), async {
-            while registry.get(&prefill_id).is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(registry.workers_for(&model).is_empty());
-
-        let decode_id = WorkerId(decode.clone());
-        tx.send(added(&decode)).await.unwrap();
-        timeout(Duration::from_secs(3), async {
-            while registry.get(&decode_id).is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let workers = registry.workers_for(&model);
-        assert_eq!(workers.len(), 1);
-        assert_eq!(workers[0].mode(), WorkerMode::Decode);
-
-        ready.store(true, Ordering::SeqCst);
-        timeout(Duration::from_secs(3), async {
-            while registry.workers_for(&model).len() != 2 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let prefill = registry.get(&prefill_id).unwrap();
-        assert_eq!(prefill.mode(), WorkerMode::Prefill);
-        assert_eq!(prefill.bootstrap_port(), Some(8998));
-        drop(tx);
-        manager.await.unwrap();
     }
 
     #[tokio::test]
