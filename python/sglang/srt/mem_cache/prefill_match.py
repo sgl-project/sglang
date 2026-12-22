@@ -48,7 +48,7 @@ class PrefillScan(msgspec.Struct, frozen=True, kw_only=True):
     @contextmanager
     def match(self, req: Req) -> Iterator[MatchScope]:
         session = self.cache.session
-        slot = session.find_active_slot(req) if session is not None else None
+        slot = session.find_parked_slot(req) if session is not None else None
         previous_kv = req.kv if self.track_state or slot is not None else None
         scope = MatchScope(
             previous_kv=previous_kv,

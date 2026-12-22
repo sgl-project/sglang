@@ -50,8 +50,8 @@ class SessionSlot:
 
     virtual_node: _VirtualNode = field(default_factory=_VirtualNode)
 
-    # Between take and park the current turn owns the row, even if it is
-    # still in the waiting queue for a prebuilt batch.
+    # An accepted continuation or a preallocated transfer owns the row
+    # until the turn parks it again.
     in_use: bool = False
     kv: ReqKvInfo = field(default_factory=ReqKvInfo)
 
@@ -87,7 +87,7 @@ class SessionOffer(msgspec.Struct, kw_only=True):
 
     def valid(self) -> bool:
         if (
-            self.session.find_active_slot(self.req) is not self.slot
+            self.session.find_parked_slot(self.req) is not self.slot
             or self.slot.kv is not self.original
             or self.req.kv is not self.projected
         ):
@@ -143,6 +143,7 @@ class SessionOffer(msgspec.Struct, kw_only=True):
             self.original, depth, self.original.kv_allocated_len
         )
         slot.kv = self.projected
+        slot.in_use = True
         slot.pending_copy = self.point.position
         slot.working_depth = None
         if slot.kv.mamba_ping_pong_track_buffer is not None:
@@ -197,6 +198,11 @@ class StreamingSession:
             return None
         slot = self.slots.get(req.session.session_id)
         return slot if slot is not None and slot.kv.holds_kv else None
+
+    def find_parked_slot(self, req: Optional[Req]) -> Optional[SessionSlot]:
+        """Only a parked row can supply a prefix or be replaced at admission."""
+        slot = self.find_active_slot(req)
+        return slot if slot is not None and not slot.in_use else None
 
     def will_lend_record(self, req: Optional[Req]) -> bool:
         return self.find_active_slot(req) is not None
@@ -277,8 +283,8 @@ class StreamingSession:
             reuse = self.uocr_doc_reuse.try_match_prefix(params)
             if reuse is not None:
                 return reuse
-        slot = self.find_active_slot(params.req)
-        if slot is None or slot.in_use:
+        slot = self.find_parked_slot(params.req)
+        if slot is None:
             return None
 
         req = params.req

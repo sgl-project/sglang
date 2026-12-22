@@ -316,6 +316,8 @@ def test_only_parked_rows_can_supply_a_session_prefix():
     cache.session.take(req)
     probe = SimpleNamespace(req=req, key=range(2), cow_mamba=False)
     assert cache.session.try_match_prefix(probe) is None
+    with _scan(cache, req, 2, miss=True).match(req) as scope:
+        assert scope.offer is None
     assert req.kv.kv_allocated_len == 4
     assert not cache.token_to_kv_pool_allocator.freed
 
@@ -465,6 +467,7 @@ def test_a_turn_shares_only_under_its_sessions_tree_namespace():
         _accept(tree_cache, turn, result)
         assert turn.shares_history is publishes, salt
         assert tree_cache.session.checkpoints_into_tree(turn) is publishes, salt
+        _finished_turn(tree_cache, turn)
 
 
 @pytest.mark.parametrize(
@@ -561,6 +564,8 @@ def test_probe_rejection_and_interruption_preserve_both_sources():
     assert turn.kv is slot.kv
     assert len(cache.token_to_kv_pool_allocator.freed) == 1
     assert slot.pending_copy == 0
+    assert cache.session.find_parked_slot(turn) is None
+    assert cache.session.will_lend_record(turn)
     cache.session.take(turn)
     copy = take_pending_state_init([turn], previous=PendingStateInit())
     assert copy.cow_sources.tolist() == [2]
@@ -572,6 +577,9 @@ def test_probe_rejection_and_interruption_preserve_both_sources():
 def test_stale_offer_never_trims_a_replacement_or_a_changed_match():
     cache, slot, turn = _recurrent_slot()
     with _scan(cache, turn, 9).match(turn) as scope:
+        slot.in_use = True
+        assert not scope.offer.valid()
+        slot.in_use = False
         turn.prefix_len = 7
         assert not scope.offer.valid()
         turn.prefix_len = 8
