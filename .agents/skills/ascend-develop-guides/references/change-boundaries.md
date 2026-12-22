@@ -1,8 +1,7 @@
 # Ascend change boundaries
 
-These are proposed review categories, not a new repository permission system.
-Paths are navigation starting points verified against upstream commit
-`83f2bd6a5428df930724c7b23b78909196714862` on 2026-12-08. Re-discover moved
+Use these categories to find owners and tests. Paths were checked at
+`e3af697c241e34fcadde2e6bd162f7ce21809b03` on 2026-12-22. Re-discover moved
 files, consumers, and applicable instructions in the checkout being changed.
 
 ## Rules already established by the repository
@@ -21,7 +20,7 @@ files, consumers, and applicable instructions in the checkout being changed.
   in-tree kernel APIs and their tests. Ascend C / Triton operators supplied by
   the separate NPU kernel package follow its repository's contribution rules.
 
-## Proposed review categories
+## Change locations
 
 All paths below are relative to the SGLang root. A local category never exempts
 a change from review, correctness checks, or compatibility requirements.
@@ -31,18 +30,17 @@ a change from review, correctness checks, or compatibility requirements.
 | NPU-local implementation | `python/sglang/srt/hardware_backend/npu/` | Prefer the existing attention, graph, MoE, quantization, allocator, or memory component. Confirm the caller selects it and record its shape/dtype/device coverage. |
 | NPU integration outside that directory | `python/sglang/srt/platforms/npu.py`, `python/sglang/srt/compilation/npu_piecewise_backend.py`, `python/sglang/srt/disaggregation/ascend/`, `python/sglang/srt/lora/backend/ascend_backend.py`, `python/sglang/srt/layers/moe/moe_runner/ascend.py` | These are valid NPU locations. Follow their shared interface and lifecycle; test the connection to runtime, not just the helper. |
 | Shared contract: higher review attention | `python/sglang/srt/layers/attention/attention_registry.py`, `python/sglang/srt/layers/attention/base_attn_backend.py`, `python/sglang/srt/models/`, `python/sglang/srt/model_executor/`, `python/sglang/srt/managers/`, `python/sglang/srt/mem_cache/`, `python/sglang/srt/distributed/`, `python/sglang/srt/platforms/` | Explain why a local implementation cannot suffice. Preserve other-backend import, dispatch, defaults, tensor contracts, and state ownership; identify affected consumers and relevant regression checks. |
-| Configuration and user-visible behavior | `python/sglang/srt/server_args.py`, `python/sglang/srt/arg_groups/`, `python/sglang/srt/environ.py` | Follow the current configuration architecture and env-var skill. State default, validation, compatibility, and documentation impact. Do not duplicate a CLI flag with an environment variable. |
+| Configuration and user-visible behavior | `python/sglang/srt/server_args.py`, `python/sglang/srt/arg_groups/`, `python/sglang/srt/environ.py` | Read [runtime context](../../sglang-runtime-context/SKILL.md) for resolved config and [environment conventions](../../env-var-conventions/SKILL.md) for environment variables. State default, validation, compatibility, and documentation impact. Do not duplicate a CLI flag with an environment variable. |
 | Tests and documentation | `test/registered/npu/`, `test/registered/unit/npu/`, `python/sglang/test/ascend/`, `docs/docs/hardware-platforms/ascend-npus/` | Test helpers in the package are not CI entry points. Use current registration conventions and meaningful behavioral tests. Check docs-specific instructions before editing docs. |
 | Dependencies and CI | `docker/npu.Dockerfile`, `python/pyproject_npu.toml`, `scripts/ci/npu/`, `scripts/ci/npu_suites.py`, `.github/workflows/pr-test-npu.yml` | Check the complete component tuple, installation/release path, runner availability, and actual selected tests. A package version bump is a compatibility change. |
-| External operator implementation | Separate `sgl-project/sgl-kernel-npu` repository | Validate there; coordinate operator release and SGLang integration. Verify the installed release provides the invoked symbol and semantics. |
+| External operator implementation | [sgl-kernel-npu workflow](../../ascend-kernel-develop/SKILL.md) | Validate there and coordinate the release with SGLang integration. Verify the installed release provides the invoked symbol and semantics. |
 
 ## Changes that need explicit justification
 
-Do not silently change public defaults or unrelated GPU paths to make an NPU
-test pass; drop assertions, skip failing cases, or relax accuracy thresholds
-without numerical evidence; or apply broad monkey patches that hide an import
-or capability error. Such changes need a concrete contract, scope, and review
-justification, not a directory-based exception. Unrelated work stays separate.
+Keep unrelated defaults and GPU behavior unchanged. Investigate failed
+assertions, numerical drift and unsupported imports before changing test
+coverage, thresholds or dispatch. Document the contract and evidence behind
+any intentional change.
 
 For shared imports, establish that CPU and non-NPU environments do not need
 `torch_npu` or `sgl_kernel_npu` merely to import unrelated functionality. For

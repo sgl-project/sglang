@@ -1,26 +1,21 @@
 # Feature development map
 
-This is a proposed implementation and authoring backlog, not a support matrix.
-Starting paths were inspected at upstream
-`83f2bd6a5428df930724c7b23b78909196714862` on 2026-12-08. Resolve them and their
-callers again in the target checkout; the presence of code does not prove support.
-Read only the workflow relevant to the current task.
+Select the workflow for the affected component. Paths were inspected at
+`e3af697c241e34fcadde2e6bd162f7ce21809b03` on 2026-12-22. Resolve them and their
+callers again in the target checkout. Use the [support evidence guide](../../ascend-model-develop/references/environment-and-support.md)
+to check the target configuration.
 
-P0 establishes the graph guide as the first worked example. P1 expands the
-core feature guides; P2 covers additional feature intersections as demand grows.
-Maintainers can reprioritize based on actual failures and committer ownership.
-
-| Priority / feature | Source starting points relative to repository root | First discriminating checks |
+| Feature | Source starting points relative to repository root | First discriminating checks |
 | --- | --- | --- |
-| P0 Graph execution | `python/sglang/srt/hardware_backend/npu/graph_runner/`, `python/sglang/srt/compilation/npu_piecewise_backend.py`, `python/sglang/srt/model_executor/` | Eager vs capture/replay; padded vs real batch; stable addresses and stream ownership. |
-| P1 Attention | `python/sglang/srt/hardware_backend/npu/attention/`, `python/sglang/srt/layers/attention/attention_registry.py` | Selected backend and forward mode; masks, positions, lengths and KV layout. |
-| P1 KV cache | `python/sglang/srt/hardware_backend/npu/memory_pool_npu.py`, `python/sglang/srt/hardware_backend/npu/allocator_npu.py`, `python/sglang/srt/mem_cache/` | Cold vs reused prefix, page boundaries, retraction/eviction and index ownership. |
-| P1 Quantization | `python/sglang/srt/hardware_backend/npu/quantization/`, `python/sglang/srt/layers/quantization/`, `python/sglang/srt/model_loader/` | Checkpoint format vs loaded layout, scales and accumulation dtype; dispatch and operator availability. |
-| P1 MoE / HCCL communication | `python/sglang/srt/hardware_backend/npu/moe/`, `python/sglang/srt/layers/moe/moe_runner/ascend.py`, `python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py`, `python/sglang/srt/distributed/` | Single-rank oracle vs multi-rank route/dispatch/combine; collective ordering and per-rank token counts. |
-| P1 Prefill/decode disaggregation | `python/sglang/srt/disaggregation/ascend/`, `python/sglang/srt/disaggregation/` | Producer/consumer KV metadata and transfer completion; timeout, cancellation and reuse. |
-| P1 Speculative decoding | `python/sglang/srt/speculative/`, NPU attention and graph paths | Draft/verify state, accepted/rejected token paths, KV rollback, output distribution and iteration cost. |
-| P1 Context parallelism | `python/sglang/srt/hardware_backend/npu/attention/dcp.py`, `python/sglang/srt/hardware_backend/npu/attention/dcp_metadata.py`, shared attention/distributed code | Sequence partition vs absolute positions, gathered metadata and ownership; compare the actual configured CP mode with a non-CP oracle. |
-| P2 LoRA | `python/sglang/srt/lora/backend/ascend_backend.py`, `python/sglang/srt/lora/` | Base vs adapted weights, mixed adapters per batch, rank/scaling, adapter lifetime under replay. |
+| Graph execution | `python/sglang/srt/hardware_backend/npu/graph_runner/`, `python/sglang/srt/compilation/npu_piecewise_backend.py`, `python/sglang/srt/model_executor/` | Eager vs capture/replay; padded vs real batch; stable addresses and stream ownership. |
+| Attention | `python/sglang/srt/hardware_backend/npu/attention/`, `python/sglang/srt/layers/attention/attention_registry.py` | Selected backend and forward mode; masks, positions, lengths and KV layout. |
+| KV cache | `python/sglang/srt/hardware_backend/npu/memory_pool_npu.py`, `python/sglang/srt/hardware_backend/npu/allocator_npu.py`, `python/sglang/srt/mem_cache/` | Cold vs reused prefix, page boundaries, retraction/eviction and index ownership. |
+| Quantization | `python/sglang/srt/hardware_backend/npu/quantization/`, `python/sglang/srt/layers/quantization/`, `python/sglang/srt/model_loader/` | Checkpoint format vs loaded layout, scales and accumulation dtype; dispatch and operator availability. |
+| MoE / HCCL communication | `python/sglang/srt/hardware_backend/npu/moe/`, `python/sglang/srt/layers/moe/moe_runner/ascend.py`, `python/sglang/srt/layers/moe/token_dispatcher/ascend_ops.py`, `python/sglang/srt/distributed/` | Single-rank oracle vs multi-rank route/dispatch/combine; collective ordering and per-rank token counts. |
+| Prefill/decode disaggregation | `python/sglang/srt/disaggregation/ascend/`, `python/sglang/srt/disaggregation/` | Producer/consumer KV metadata and transfer completion; timeout, cancellation and reuse. |
+| Speculative decoding | `python/sglang/srt/speculative/`, NPU attention and graph paths | Draft/verify state, accepted/rejected token paths, KV rollback, output distribution and iteration cost. |
+| Context parallelism | `python/sglang/srt/hardware_backend/npu/attention/dcp.py`, `python/sglang/srt/hardware_backend/npu/attention/dcp_metadata.py`, shared attention/distributed code | Sequence partition vs absolute positions, gathered metadata and ownership; compare the actual configured CP mode with a non-CP oracle. |
+| LoRA | `python/sglang/srt/lora/backend/ascend_backend.py`, `python/sglang/srt/lora/` | Base vs adapted weights, mixed adapters per batch, rank/scaling, adapter lifetime under replay. |
 
 ## Graph workflow
 
@@ -34,9 +29,16 @@ Compare against a justified reference at boundaries: uneven lengths, page/tile
 edges, empty work where supported, prefix reuse, and position/mask transitions.
 For cache defects, follow allocate -> write -> read -> retain/free; track logical
 token indices separately from physical pages. Check retraction/eviction when
-the affected cache implements them. Use [KL consistency](../../kl-consistency-test/SKILL.md)
-when the question is prefill/decode logprob divergence, with a justified oracle
-and tolerance rather than an arbitrary relaxed threshold.
+the affected cache implements them.
+
+For prefill/decode logprob drift, reuse the [KL workflow](../../kl-consistency-test/SKILL.md)
+for token alignment and cold, prefill-hit and decode-hit comparisons.
+NCCL settings do not control HCCL. Before expecting near-zero KL, check that
+the selected NPU kernels and HCCL collectives are batch-invariant across the
+actual shapes and that both paths see equivalent state. Calibrate tolerance
+with a known-good run on the same NPU configuration. Shape-dependent drift
+can mimic a cache bug. Follow [Ascend KL diagnosis](../../ascend-model-develop/references/model-debug.md#prefill-and-decode-kl-on-ascend)
+to separate these effects.
 
 ## Quantization workflow
 
