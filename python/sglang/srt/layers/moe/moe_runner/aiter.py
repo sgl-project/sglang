@@ -379,7 +379,7 @@ class AiterRunnerCore(MoeRunnerCore):
             and getattr(quant_info.w2_weight, "is_shuffled", False)
             and extra.get("beta") is not None
             and extra.get("linear_beta") is not None
-            and get_bool_env_var("SGLANG_ROCM_K3_FUSED_DECODE_A8W4", "true")
+            and get_bool_env_var("SGLANG_ROCM_K3_FUSED_DECODE_A8W4", "false")
         ):
             from aiter import dtypes as _aiter_dtypes
             from aiter.ops.flydsl.moe_common import GateMode as _GateMode
