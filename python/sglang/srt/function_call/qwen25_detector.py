@@ -70,6 +70,23 @@ class Qwen25Detector(BaseFormatDetector):
                 calls.extend(self.parse_base_json(parsed_call, tools))
         return StreamingParseResult(normal_text=prefix.strip(), calls=calls)
 
+    def _consume_close(self, *, finished: bool = False) -> bool:
+        """Wait for the end tag and distinguish a call separator from text."""
+        tail = self._buffer.lstrip()
+        close = self.eot_token.lstrip()
+        if tail.startswith(close):
+            suffix = tail[len(close) :]
+            next_call = self.tool_call_separator + self.bot_token
+            if not finished and next_call.startswith(suffix):
+                return False
+            if suffix == self.tool_call_separator or suffix.startswith(next_call):
+                suffix = suffix[len(self.tool_call_separator) :]
+            self._buffer = suffix
+        elif close.startswith(tail):
+            return False
+        self._expecting_close = False
+        return True
+
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
@@ -79,26 +96,22 @@ class Qwen25Detector(BaseFormatDetector):
         """
         self._buffer += new_text
         # Only the tag immediately following a completed JSON value is markup.
-        if self._expecting_close:
-            tail = self._buffer.lstrip()
-            close = self.eot_token.lstrip()
-            if tail.startswith(close):
-                suffix = tail[len(close) :]
-                # Keep a possible separator with the tag until we know whether
-                # another call or ordinary text follows it.
-                if not suffix or suffix == self.tool_call_separator:
-                    return StreamingParseResult()
-                self._buffer = suffix
-            elif close.startswith(tail):
-                return StreamingParseResult()
-            self._expecting_close = False
+        if self._expecting_close and not self._consume_close():
+            return StreamingParseResult()
 
         # The base parser strips end tokens from plain text. Delegate only
         # when we have an opening tag, including for the next parallel call.
-        if self.bot_token not in self._buffer:
+        start = self._buffer.find(self.bot_token)
+        if start == -1:
             if self._ends_with_partial_token(self._buffer, self.bot_token):
                 return StreamingParseResult()
             text, self._buffer = self._buffer, ""
+            return StreamingParseResult(normal_text=text)
+
+        # The base parser can read bare JSON after a separator. Qwen requires
+        # a fresh opening tag, so emit any intervening text before delegating.
+        if start and self.current_tool_id > 0:
+            text, self._buffer = self._buffer[:start], self._buffer[start:]
             return StreamingParseResult(normal_text=text)
 
         previous_id = self.current_tool_id
@@ -112,7 +125,9 @@ class Qwen25Detector(BaseFormatDetector):
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
         # Flush a possible opening prefix, but not trailing markup or an
         # unfinished tool call.
-        if self._expecting_close or self.bot_token in self._buffer:
+        if self._expecting_close and not self._consume_close(finished=True):
+            return StreamingParseResult()
+        if self.bot_token in self._buffer:
             return StreamingParseResult()
         text, self._buffer = self._buffer, ""
         return StreamingParseResult(normal_text=text)

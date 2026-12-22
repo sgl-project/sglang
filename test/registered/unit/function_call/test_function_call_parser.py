@@ -5101,6 +5101,29 @@ class TestQwen25Detector(unittest.TestCase):
                     self.assertEqual("".join(part for part, _ in output), text)
                     self.assertFalse(any(calls for _, calls in output))
 
+    def test_streaming_text_between_tagged_calls(self):
+        """Untagged JSON between calls is assistant text, even in a single chunk."""
+        first = '<tool_call>\n{"name":"get_weather","arguments":{"city":"NYC"}}\n</tool_call>'
+        second = first.replace("NYC", "LA")
+        example = '{"name":"get_weather","arguments":{"city":"Paris"}}'
+        for model in ("qwen", "trinity"):
+            for between in ("\n2. Next\n", f"\n{example}\n"):
+                for chunks in (
+                    [first + between + second],
+                    [first + between[:-1], "\n" + second],
+                ):
+                    with self.subTest(model=model, between=between, chunks=len(chunks)):
+                        parser = FunctionCallParser(_city_tools(), model)
+                        output = [parser.parse_stream_chunk(chunk) for chunk in chunks]
+                        cities = [
+                            json.loads(c.parameters)["city"]
+                            for _, calls in output
+                            for c in calls
+                            if c.parameters
+                        ]
+                        self.assertEqual(cities, ["NYC", "LA"])
+                        self.assertEqual("".join(s for s, _ in output), between)
+
     def test_streaming_split_compact_close(self):
         """Only the closing tag attached to a call is markup, even when split."""
         start = (
@@ -5110,6 +5133,7 @@ class TestQwen25Detector(unittest.TestCase):
         for model in ("qwen", "trinity"):
             for suffix, expected in (
                 ("\n", ""),
+                ("\n<tool_", "\n<tool_"),
                 ("Write </tool_call>", "Write </tool_call>"),
             ):
                 with self.subTest(model=model, suffix=suffix):
