@@ -158,6 +158,14 @@ class RequestTable:
                 self._num_rows, dtype=torch.int32, device=device
             )
             if tracking.extra_buffer:
+                # Read-only inputs for decode steps without a checkpoint. The
+                # graph still needs a fresh false mask after a tracking step.
+                self.empty_track_mask = torch.zeros(
+                    self._num_rows, dtype=torch.bool, device=device
+                )
+                self.empty_track_indices = torch.zeros(
+                    self._num_rows, dtype=torch.int64, device=device
+                )
                 # int64, as the slot tensors written into it.
                 self.req_index_to_mamba_ping_pong_track_buffer_mapping = torch.zeros(
                     (self._num_rows, tracking.track_slots),

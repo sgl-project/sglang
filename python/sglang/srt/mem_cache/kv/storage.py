@@ -1176,17 +1176,22 @@ class KVStorage:
         runs on."""
         state = None
         if self._allocator.mamba_allocator is not None and not state_writes_unknown:
-            written = [self.requests.get_mamba_indices(req_pool_indices)]
-            written += [slots for slots in state_slots if slots is not None]
-            pieces = [slots.reshape(-1).to(torch.int64) for slots in written]
-            # The table gather is a fresh tensor, and so is a cat: the state
-            # band's ledger keeps it without a copy of its own.
-            state = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
+            # The gather owns its storage. Keep native int32 working slots
+            # until translation and only concatenate on steps with extra writes.
+            state = self.requests.get_mamba_indices(req_pool_indices)
+            if state_slots:
+                extra = [
+                    slots.reshape(-1) for slots in state_slots if slots is not None
+                ]
+                if extra:
+                    state = torch.cat([state.reshape(-1), *extra])
         self._allocator.set_inflight_forward(
             forward_done,
             written_tokens,
             state,
-            request_rows=req_pool_indices.reshape(-1).to(torch.int64),
+            request_rows=req_pool_indices.reshape(-1).to(torch.int64)
+            if self._allocator.request_allocators
+            else None,
             token_writes_unknown=token_writes_unknown,
             state_writes_unknown=state_writes_unknown,
             state_slots_owned=True,
