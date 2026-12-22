@@ -105,6 +105,27 @@ class DSATopKBackend(Enum):
         packed_extend_topk: bool = False,
     ) -> torch.Tensor:
         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
+            import os as _os_topk
+            if (
+                force_unfused_topk
+                and _os_topk.environ.get("SGLANG_HISPARSE_CLUSTER_TOPK", "0") == "1"
+                and self.should_use_topk_v2()
+                and row_starts is None
+                and batch_idx_list is None
+                and 0 < topk <= 2048
+                and attn_metadata is not None
+                and getattr(attn_metadata, "topk_v2_plan", None) is not None
+                and attn_metadata.topk_v2_plan.shape[0] == logits.shape[0] + 1
+                and logits.dtype == torch.float32
+                and logits.stride(1) == 1
+                and logits.stride(0) % 4 == 0
+            ):
+                from sglang.kernels.ops.attention.dsv4.topk import topk_transform_paged_v2
+                out = logits.new_empty((logits.shape[0], topk), dtype=torch.int32)
+                topk_transform_paged_v2(
+                    logits, lengths, None, out, attn_metadata.page_size, attn_metadata.topk_v2_plan
+                )
+                return out
             return self.topk_func(logits, lengths, topk, row_starts=row_starts)
 
         # Decode-shaped PAGED top-k for the SGL backend (plain decode AND spec
