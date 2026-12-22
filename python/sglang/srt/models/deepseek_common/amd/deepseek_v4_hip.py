@@ -134,6 +134,102 @@ def rope_q_in_attention(num_tokens: int, forward_batch) -> bool:
     )
 
 
+# wq_b [M, 1280] x [32768, 1280] mxpsh tiles of the q-quant epilogue (tile_n 128, split_k 1) and their
+# prefetch depth: the tuned tiles of the M 96 / 112 rows with the xcd swizzle 4 of the M 80 row (0.2-0.7 us
+# faster with the q epilogue), a 64-row tile below (the tuned rows at M 48 / 64 are another kernel; a 48-row
+# tile does not fit 4 waves). The auto prefetch depth fills the LDS and reads the 43 MB weight stream slower
+# at decode M than a shallow ring; the output is bitwise the same at any depth.
+_WQ_B_QQUANT_NK = (32768, 1280)
+_WQ_B_QQUANT_KERNELS = (
+    (64, "flydsl_mxpsh_64x128x128_F8_F8_B16_w0_x4_sk1_pf_nt", 3),
+    (96, "flydsl_mxpsh_96x128x256_F8_F8_B16_w0_x4_sk1_pf_nt", 2),
+    (1 << 30, "flydsl_mxpsh_128x128x128_F8_F8_B16_w0_x4_sk1_pf_nt", 2),
+)
+
+
+def _wq_b_qquant_fn():
+    try:
+        from aiter.ops.flydsl.mxscale_preshuffle_kernels import (
+            gemm_a8w8_mxfp8_rope_quant_gfx950,
+        )
+    except ImportError:  # an aiter without the q-quant epilogue
+        return None
+    return gemm_a8w8_mxfp8_rope_quant_gfx950
+
+
+def wq_b_q_quant(
+    attn, q_for_wqb, positions: torch.Tensor, forward_batch
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """q as (q8 [M, H, 512] fp8, q_scale [M, H, 16] ue8m0) out of wq_b's GEMM epilogue, which ropes
+    the query and quantizes it: bitwise wq_b -> in-place query RoPE (the K store launch) ->
+    fp8_grid_quantize (the attention), minus the bf16 round trip and two launches. None where it
+    does not apply: the opus attention (interleaved V4.1, aiter_sparse) reads q only on decode,
+    verify and draft steps, and wq_b must be aiter's preshuffled MXFP8 route on the [32768, 1280]
+    weight with the fp8 + ue8m0 operand the fused q_norm emits."""
+    from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import Mxfp8Activation
+
+    mode = forward_batch.forward_mode
+    if (
+        not envs.SGLANG_HIP_DSV41_WQB_Q_QUANT.get()
+        or not isinstance(q_for_wqb, Mxfp8Activation)
+        or not (
+            mode.is_decode() or mode.is_target_verify() or mode.is_draft_extend_v2()
+        )
+        or not hip_kv_layout_interleaved()
+        or resolve_hip_flashmla_backend() != "aiter_sparse"
+    ):
+        return None
+    m = q_for_wqb.q.shape[0]
+    if not (
+        envs.SGLANG_HIP_DSV41_WQB_Q_QUANT_MIN_TOKENS.get()
+        <= m
+        <= envs.SGLANG_HIP_DSV41_WQB_Q_QUANT_MAX_TOKENS.get()
+    ):
+        return None
+    wq_b = attn.wq_b
+    weight = wq_b.weight
+    scale_w = getattr(wq_b, "weight_scale_mx_e8m0", None)
+    freqs = attn.freqs_cis
+    if (
+        not gfx95_dense._mxfp8_consumer(wq_b)
+        or not getattr(wq_b, "mxfp8_aiter_preshuffled", False)
+        or scale_w is None
+        or getattr(wq_b, "bias", None) is not None
+        or tuple(weight.shape) != _WQ_B_QQUANT_NK
+        or attn.n_local_heads * attn.head_dim != _WQ_B_QQUANT_NK[0]
+        or attn.head_dim != 512
+        or q_for_wqb.q.dtype != torch.float8_e4m3fn
+        or not q_for_wqb.q.is_contiguous()
+        or not q_for_wqb.scale.is_contiguous()
+        or positions.dtype != torch.int64
+        or positions.numel() != m
+        or not positions.is_contiguous()
+        or freqs.dtype != torch.complex64
+        or freqs.shape[-1] * 2 != 64
+    ):
+        return None
+    gemm = _wq_b_qquant_fn()
+    if gemm is None:
+        return None
+    _, name, depth = next(r for r in _WQ_B_QQUANT_KERNELS if m <= r[0])
+    h = attn.n_local_heads
+    q8 = torch.empty((m, h, 512), dtype=torch.float8_e4m3fn, device=weight.device)
+    q_scale = torch.empty((m, h, 512 // 32), dtype=torch.uint8, device=weight.device)
+    gemm(
+        q_for_wqb.q,
+        weight,
+        q_for_wqb.scale,
+        scale_w,
+        positions,
+        torch.view_as_real(freqs).flatten(-2),
+        q8.view(torch.uint8),
+        q_scale,
+        name,
+        prefetch_depth_override=depth,
+    )
+    return q8, q_scale
+
+
 def compute_q_b(
     attn,
     q_lora: torch.Tensor,
@@ -146,19 +242,30 @@ def compute_q_b(
 ):
     """attn._compute_q_b(q_for_wqb, positions, q_out) as (q, the q_lora the indexer reads,
     whether the K norm-rope-store launch ropes q, the (freqs_real, positions) the attention
-    ropes q with when neither did). The indexer takes the fused operand: its wq_b would
-    re-round onto the same grid."""
+    ropes q with when neither did, the (q8, q_scale) the attention takes as is when wq_b's
+    epilogue did all of it, in which case q is q8). The indexer takes the fused operand: its
+    wq_b would re-round onto the same grid."""
     fuse_q_rope = _is_gfx95_supported and fuses_q_rope_into_k_store(
         attn, q_out, unified=unified, use_cp=use_cp
     )
     if not fuse_q_rope:
-        return attn._compute_q_b(q_for_wqb, positions, q_out), q_for_wqb, False, None
-    q = wq_b_unroped(attn, q_for_wqb)
+        return (
+            attn._compute_q_b(q_for_wqb, positions, q_out),
+            q_for_wqb,
+            False,
+            None,
+            None,
+        )
     # the mega attention kernel reads q directly, not through the backend
+    if not attn.use_mega_attention:
+        q_quant = wq_b_q_quant(attn, q_for_wqb, positions, forward_batch)
+        if q_quant is not None:
+            return q_quant[0], q_for_wqb, False, None, q_quant
+    q = wq_b_unroped(attn, q_for_wqb)
     if not attn.use_mega_attention and rope_q_in_attention(q.shape[0], forward_batch):
         freqs = (torch.view_as_real(attn.freqs_cis).flatten(-2), positions)
-        return q, q_for_wqb, False, freqs
-    return q, q_for_wqb, True, None
+        return q, q_for_wqb, False, freqs, None
+    return q, q_for_wqb, True, None, None
 
 
 def skip_head_pad(attn) -> bool:

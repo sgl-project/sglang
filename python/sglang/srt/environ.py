@@ -2522,6 +2522,13 @@ class Envs:
     # the K store launch into the attention's q MXFP8 quant (q read once); bit-equal.
     SGLANG_HIP_DSV41_Q_ROPE_QUANT = EnvBool(False)
     SGLANG_HIP_DSV41_Q_ROPE_QUANT_MIN_TOKENS = EnvInt(4096)
+    # V4.1 aiter_sparse decode / verify (interleaved layouts), wq_b of [32768, 1280] on aiter's
+    # preshuffled MXFP8 route: wq_b's GEMM epilogue ropes the query and quantizes it (fp8 + ue8m0 per
+    # 32), so q never exists as bf16 and the K store and the attention skip their query work;
+    # bit-equal to the bf16 GEMM -> in-place RoPE -> fp8 grid quant chain. Token counts MIN..MAX.
+    SGLANG_HIP_DSV41_WQB_Q_QUANT = EnvBool(True)
+    SGLANG_HIP_DSV41_WQB_Q_QUANT_MIN_TOKENS = EnvInt(1)
+    SGLANG_HIP_DSV41_WQB_Q_QUANT_MAX_TOKENS = EnvInt(512)
     # V4.1 ratio-1 index-K pool in aiter's row-group page-8 layout (8 consecutive 8-slot pages per
     # 64-slot page), so a candidate consumer layer scores only its published blocks.
     SGLANG_HIP_DSV41_INDEX_K_PAGE8 = EnvBool(False)
