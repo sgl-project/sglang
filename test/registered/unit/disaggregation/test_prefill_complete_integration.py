@@ -2312,6 +2312,8 @@ class TestDecodeReadinessWiring(CustomTestCase):
     def test_scheduled_batch_reaches_pacer_before_launch(self):
         req = _paced_req("r", input_len=PACED_CHUNK)
         s = self.scheduler_with_cold_pacer(req)
+        # prefill_start's readiness hook, on the same path, reads the policy.
+        enter_scope(self, published_topology())
         s.scheduler_stage_metrics = None
         s.process_pending_chunked_abort = Mock()
         s._process_hicache_events = Mock()
@@ -2329,6 +2331,10 @@ class TestDecodeReadinessWiring(CustomTestCase):
         enter_scope(self, published_topology(pp_size=2))
         s.init_pp_loop_state = Mock()
         s.increment_scheduler_iterations = Mock()
+        # The loop splits stages by the model's KV source layers; not a DSA model.
+        s.model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"])
+        )
         s.pp_loop_size = 1
         s.pause_state = PauseState()
         s.pp_group = SimpleNamespace(is_last_rank=True, cpu_group=object())
@@ -2348,6 +2354,7 @@ class TestDecodeReadinessWiring(CustomTestCase):
         s.dp_attn_adapter.maybe_prepare_mlp_sync_batch.side_effect = StopIteration
         with (
             envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.override(False),
+            envs.SGLANG_ENABLE_PP_PD_LOCAL_RESULT.override(False),
             # Every stage votes the same in the loop's startup early-send vote.
             patch(
                 "torch.distributed.all_gather_object",
