@@ -106,6 +106,13 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
+from sglang.srt.layers.quantization.row_fp8_weights import (
+    expand_row_scale_weights,
+    get_row_fp8_precision,
+    read_safetensors_tensor_names,
+    row_fp8_safetensors_weights_iterator,
+    should_apply_row_fp8_w8a8_corrections,
+)
 from sglang.srt.layers.quantization.unquant import finalize_gfx115_weight_padding
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_loader.utils import (
@@ -123,6 +130,7 @@ from sglang.srt.hf_transformers.common import check_gguf_file
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.model_loader.weight_utils import (
     CheckpointFilePrefetchHandle,
+    _drop_file_cache_after_load,
     _prefetch_all_checkpoints,
     buffered_multi_thread_safetensors_weights_iterator,
     download_safetensors_index_file_from_hf,
@@ -852,6 +860,19 @@ class DefaultModelLoader(BaseModelLoader):
             tuple(hf_weights_files),
         )
 
+        row_fp8_precision = (
+            get_row_fp8_precision(source.model_config.hf_config)
+            if source.model_config is not None
+            else None
+        )
+        apply_w8a8 = (
+            should_apply_row_fp8_w8a8_corrections(
+                row_fp8_precision, source.model_config.quantization
+            )
+            if row_fp8_precision == "fp8" and source.model_config is not None
+            else False
+        )
+
         if self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
             assert use_safetensors is False
@@ -867,6 +888,12 @@ class DefaultModelLoader(BaseModelLoader):
                 extra_config=extra_config,
                 load_group=self.load_config.load_group,
             )
+            if row_fp8_precision in ("fp8", "nvfp4") and use_safetensors:
+                weights_iterator = expand_row_scale_weights(
+                    weights_iterator,
+                    apply_w8a8_corrections=apply_w8a8,
+                    known_tensor_names=read_safetensors_tensor_names(hf_weights_files),
+                )
         elif use_safetensors:
             weight_loader_disable_mmap = get_model().weight_loader_disable_mmap
             configured_prefetch = get_model().weight_loader_prefetch_checkpoints
@@ -915,6 +942,35 @@ class DefaultModelLoader(BaseModelLoader):
                     hf_weights_files,
                     enable_gds=enable_gds,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                )
+                if row_fp8_precision in ("fp8", "nvfp4"):
+                    weights_iterator = expand_row_scale_weights(
+                        weights_iterator,
+                        apply_w8a8_corrections=apply_w8a8,
+                        known_tensor_names=read_safetensors_tensor_names(
+                            hf_weights_files
+                        ),
+                    )
+            elif row_fp8_precision in ("fp8", "nvfp4"):
+                prefetch_fn = (
+                    (
+                        lambda files=sorted(hf_weights_files), n=prefetch_num_threads: (
+                            _prefetch_all_checkpoints(files, num_threads=n)
+                        )
+                    )
+                    if start_iterator_prefetch and not weight_loader_disable_mmap
+                    else None
+                )
+                weights_iterator = row_fp8_safetensors_weights_iterator(
+                    hf_weights_files,
+                    apply_w8a8_corrections=apply_w8a8,
+                    disable_mmap=weight_loader_disable_mmap,
+                    prefetch_fn=prefetch_fn,
+                    drop_cache_fn=(
+                        _drop_file_cache_after_load
+                        if weight_loader_drop_cache_after_load
+                        else None
+                    ),
                 )
             elif use_multithread:
                 weights_iterator = buffered_multi_thread_safetensors_weights_iterator(
