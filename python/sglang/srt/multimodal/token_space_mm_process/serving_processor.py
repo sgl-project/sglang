@@ -7,6 +7,7 @@ from transformers import BaseImageProcessor, BatchFeature, ProcessorMixin
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.multimodal.cache import build_processor_fingerprint
+from sglang.srt.multimodal.cache.identity import should_skip_mm_content_hash
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
 )
@@ -226,10 +227,14 @@ class TokenSpaceSGLangProcessor:
             video_device=video_device,
             gpu_image_decode=self._gpu_image_decode,
             compute_mrope_positions=True,
-            package_output=self._package_output,
+            package_output=functools.partial(
+                self._package_output, defer_hash=request_obj is not None
+            ),
         )
 
-    def _package_output(self, output: BatchFeature) -> MultimodalProcessorOutput:
+    def _package_output(
+        self, output: BatchFeature, *, defer_hash=False
+    ) -> MultimodalProcessorOutput:
         """Package the token-space output for the scheduler.
 
         Runs on a processor worker thread, concurrently with other requests. Read
@@ -249,10 +254,17 @@ class TokenSpaceSGLangProcessor:
         for item in mm_items:
             item.offsets = offsets[item.modality]
         mm_items = self._serving_spec.split_mm_items(mm_items)
-        # Hash the feature tensors themselves: transport may swap them for CUDA IPC handles.
         self._bind_cache_namespaces(mm_items)
-        for item in mm_items:
-            item.set_pad_value()
+        # Like legacy, dispatch CPU features for the scheduler to hash, unless
+        # the manager precomputes them. Unique uncached IDs must agree on all
+        # ranks. Direct callers and device transports keep eager identities.
+        if (
+            not defer_hash
+            or self._feature_transport.keep_mm_features_on_device
+            or should_skip_mm_content_hash()
+        ):
+            for item in mm_items:
+                item.set_pad_value()
         mm_items = self._feature_transport.prepare_mm_items_for_transport(mm_items)
         input_ids_list = input_ids.tolist()
         params = self._core.strategy.mm_token_expansion_params

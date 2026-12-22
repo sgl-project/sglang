@@ -9,13 +9,13 @@ from sglang.srt.multimodal.media_io import ImageData, VideoData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.multimodal_processor_mixin import (
     MultimodalProcessorMixin,
+    _close_video_decoder,
     _tokenizer_of,
 )
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
 from sglang.srt.multimodal.token_space_mm_process.expansion import (
     expand_token_placeholders,
 )
-from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
 
@@ -115,16 +115,9 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         """
         sources = (image_data, video_data, audio_data)
         self._check_media_sources(*sources)
-        loaded = await self._load_media_lists(
-            *sources,
-            audio_sample_rate=self.strategy.audio_sample_rate,
-            discard_alpha_channel=self.strategy.discard_alpha_channel,
-            video_decode_device=video_device,
-            gpu_image_decode=gpu_image_decode,
+        media_items, item_features = await self._prepare_media(
+            sources, video_metadata, image_device, video_device, gpu_image_decode
         )
-        request_options = dict(image_device=image_device, video_device=video_device)
-        media_items = self._list_media_items(sources, loaded, video_metadata)
-        item_features = await self._process_items(media_items, request_options)
         return await self._run_mm_processor(
             self._build_output,
             media_items=media_items,
@@ -134,6 +127,24 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             compute_mrope_positions=compute_mrope_positions,
             package_output=package_output,
         )
+
+    async def _prepare_media(
+        self, sources, video_metadata, image_device, video_device, gpu_image_decode
+    ):
+        loaded = await self._load_media_lists(
+            *sources,
+            audio_sample_rate=self.strategy.audio_sample_rate,
+            discard_alpha_channel=self.strategy.discard_alpha_channel,
+            video_decode_device=video_device,
+            gpu_image_decode=gpu_image_decode,
+        )
+        try:
+            request_options = dict(image_device=image_device, video_device=video_device)
+            media_items = self._list_media_items(sources, loaded, video_metadata)
+            return media_items, await self._process_items(media_items, request_options)
+        finally:
+            for video in loaded[1]:
+                _close_video_decoder(video)
 
     def _check_media_sources(self, image_data, video_data, audio_data):
         sources = {
@@ -170,28 +181,29 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         return media_items
 
     async def _process_items(self, media_items, request_options):
-        """One worker task per item; decoders are closed once every task has finished."""
-        item_features = await asyncio.gather(
-            *(
-                self._run_mm_processor(
-                    self._process_item,
-                    modality=modality,
-                    item=item,
-                    preprocess_kwargs=preprocess_kwargs,
-                    request_options=request_options,
-                    item_kwargs=item_kwargs,
-                )
-                for modality, item, preprocess_kwargs, item_kwargs in media_items
-            ),
-            return_exceptions=True,
+        """Run one worker task per item and wait for all workers before cleanup."""
+        tasks = (
+            self._run_mm_processor(
+                self._process_item,
+                modality=modality,
+                item=item,
+                preprocess_kwargs=preprocess_kwargs,
+                request_options=request_options,
+                item_kwargs=item_kwargs,
+            )
+            for modality, item, preprocess_kwargs, item_kwargs in media_items
         )
-        for _, item, _, _ in media_items:
-            if isinstance(item, VideoDecoderWrapper):
-                # One failed close must not leak the rest or hide the request's error.
+        # Only independent workers can make progress in parallel. Scheduling
+        # inline work as tasks queues it behind every other ready request.
+        if self.mm_processor_executor is not None and len(media_items) > 1:
+            item_features = await asyncio.gather(*tasks, return_exceptions=True)
+        else:
+            item_features = []
+            for task in tasks:
                 try:
-                    item.close()
-                except Exception:
-                    logger.warning("Failed to close a video decoder", exc_info=True)
+                    item_features.append(await task)
+                except Exception as exc:
+                    item_features.append(exc)
         failures = [f for f in item_features if isinstance(f, BaseException)]
         for failure in failures:
             # A failed item's GPU tensors can sit in a reference cycle through its
@@ -258,15 +270,14 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         expanded_input_ids = expand_token_placeholders(
             input_ids, mm_token_expansion_spec, mm_token_expansion_start_len
         )
-        mm_spans = self.strategy.locate_media(
-            expanded_input_ids, media_items, mm_token_expansion_spec
-        )
         output = self.strategy.build_processor_output(
             media_features, expanded_input_ids, processor=processor
         )
         # Where each media's tower output goes, aligned with media_items.
         output["mm_modalities"] = [modality for modality, *_ in media_items]
-        output["mm_spans"] = mm_spans
+        output["mm_spans"] = self.strategy.locate_media(
+            output["input_ids"].flatten(), media_items, mm_token_expansion_spec
+        )
         if compute_mrope_positions:
             mrope_positions, mrope_position_delta = (
                 self.strategy.compute_mrope_positions(output)
