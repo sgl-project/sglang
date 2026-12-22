@@ -791,21 +791,20 @@ class TestPrefillSwaCacheLocBuffer(CustomTestCase):
     the captured bucket width; replay must zero the tail after live tokens."""
 
     def _make_backend(self, capacity: int = 16) -> TRTLLMHAAttnBackend:
-        backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
-        backend.decode_split_hoist = False
-        backend._draft_kv_ring = None
-        backend.use_fmha_v2 = False
-        backend.expand_encoder_only_verify = False
-        backend.use_sliding_window_kv_pool = True
-        backend.prefill_cuda_graph_swa_out_cache_loc = torch.zeros(
-            capacity, dtype=torch.int64
-        )
-        backend.runner_ids = SimpleNamespace(
+        runner = _fake_runner(req_to_token_row_width=64)
+        runner.runner_ids = SimpleNamespace(
+            is_translating=False,
+            is_fused_draft=False,
             read_table=lambda iteration_ids, rows, kind=None: SimpleNamespace(
                 is_translated=True, ids=torch.zeros((rows, 1), dtype=torch.int32)
             ),
             space=lambda kind: None,
             write_ids=lambda fb, kind: fb._swa_ids,
+        )
+        backend, _ = _construct_backend(runner)
+        backend.use_sliding_window_kv_pool = True
+        backend.prefill_cuda_graph_swa_out_cache_loc = torch.zeros(
+            capacity, dtype=torch.int64
         )
         return backend
 
