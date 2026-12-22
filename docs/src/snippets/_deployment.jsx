@@ -29,6 +29,7 @@
 //                      announces itself as unverified (tooltip + in-cell note).
 //                      Blocked options flash their disableReason under the row
 //                      when tapped, so the reason also reaches touch readers.
+//                      Set disableReason to false for a silent disabled radio.
 //   overlayDims        optional — rows that do NOT participate in cell lookup; the
 //                      picked option layers onto the matched cell, so an orthogonal
 //                      knob does not multiply the cell count. Same option shape plus
@@ -97,7 +98,7 @@
 //   dockerImages       optional — `docker run` image, keyed by
 //                      `hw|variant|quant` then `variant|quant` then
 //                      `hw|quant|strategy` then `hw|quant` then `hw`;
-//                      falls back to `lmsysorg/sglang:dev`
+//                      falls back to `lmsysorg/sglang-nightly:dev`
 //   dockerHostNetworkWhen optional — `(selection, {flags, env}) => boolean`
 //   dockerMounts       optional — additional `-v` mount specs, as an array or
 //                      `(selection) => array`
@@ -1203,7 +1204,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       const image = (cell.pd && cell.dockerImage) || di[`${sel.hw}|${sel.variant}|${sel.quant}`]
         || di[`${sel.variant}|${sel.quant}`]
         || di[`${sel.hw}|${sel.quant}|${sel.strategy}`]
-        || di[`${sel.hw}|${sel.quant}`] || di[sel.hw] || "lmsysorg/sglang:dev";
+        || di[`${sel.hw}|${sel.quant}`] || di[sel.hw] || "lmsysorg/sglang-nightly:dev";
       const dockerRunCommand = typeof config.dockerRunCommand === "function"
         ? config.dockerRunCommand(sel)
         : (config.dockerRunCommand || "sglang serve");
@@ -3109,7 +3110,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     const checked = selectedId === item.id;
     const disabled = !isEnabled(dim, item.id);
     const rawReason = item.disableReason ?? item.disabledReason;
-    const disableReason = disabled
+    const disableReason = disabled && rawReason !== false
       ? (typeof rawReason === "function"
           ? rawReason(sel)
           : rawReason) || "Not supported for the current selection"
@@ -3132,7 +3133,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         onClick={(e) => {
           if (disabled) {
             e.preventDefault();
-            if (!checked) flashBlockedNote(dim, disableReason);
+            if (!checked && disableReason) flashBlockedNote(dim, disableReason);
             return;
           }
           handleSelect(dim, item.id);

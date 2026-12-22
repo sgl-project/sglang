@@ -179,16 +179,6 @@ struct WorkerEntry {
     subscribe_kv: bool,
 }
 
-/// Ranks whose socket port is representable for a publisher range. This is
-/// shared by lifecycle bookkeeping and the subscriber registry contract so an
-/// expected load rank always has a corresponding SUB socket.
-fn subscribable_ranks(port_base: u16, dp_size: u32) -> Vec<u32> {
-    let port_base = u32::from(port_base);
-    (0..dp_size)
-        .filter(|rank| port_base.saturating_add(*rank) <= u32::from(u16::MAX))
-        .collect()
-}
-
 /// The read-only handles the `/metrics` scrape pulls the KV storage-tier
 /// series from. Narrower than an [`KvEventIndex`] handle on purpose: a route
 /// has no business calling `add_worker` / `remove_worker` / `shutdown`.
@@ -604,12 +594,17 @@ impl KvEventIndex {
             self.block_size_oracle.set_bigram(cfg.is_bigram);
         }
         let kv_dp_ranks = if self.maintain_tree && subscribe_kv {
-            subscribable_ranks(cfg.port_base, cfg.dp_size)
+            cfg.kv_ranks()
         } else {
             Vec::new()
         };
-        let load_descriptor_complete = cfg.load_port_base.is_some() && cfg.load_topic.is_some();
-        if cfg.load_port_base.is_some() != cfg.load_topic.is_some() {
+        let incomplete_load = match &cfg.rank_endpoints {
+            Some(ranks) => {
+                cfg.load_topic.is_none() && ranks.values().any(|r| r.load_endpoint.is_some())
+            }
+            None => cfg.load_port_base.is_some() != cfg.load_topic.is_some(),
+        };
+        if incomplete_load {
             warn!(
                 worker_url = %worker_url,
                 load_port_base = ?cfg.load_port_base,
@@ -617,11 +612,23 @@ impl KvEventIndex {
                 "kv-events: incomplete load descriptor; refusing load subscription"
             );
         }
-        let load_dp_ranks = cfg
-            .load_port_base
-            .filter(|_| load_descriptor_complete)
-            .map(|port_base| subscribable_ranks(port_base, cfg.dp_size))
-            .unwrap_or_default();
+        let load_dp_ranks = if cfg.has_load_stream() {
+            cfg.load_ranks()
+        } else {
+            Vec::new()
+        };
+        // Load ranks marked expected in `EngineReportedLoadTable`. With
+        // multi-node `rank_endpoints` and an active load stream this spans
+        // `0..dp_size`, so partially advertised load discovery suppresses the
+        // worker's aggregate (selection falls back to the router-local
+        // counter) instead of undercounting the silent ranks.
+        let expected_load_ranks: Vec<u32> = if load_dp_ranks.is_empty() {
+            Vec::new()
+        } else if cfg.rank_endpoints.is_some() {
+            (0..cfg.dp_size).collect()
+        } else {
+            load_dp_ranks.clone()
+        };
         let mut dp_ranks = kv_dp_ranks.clone();
         dp_ranks.extend(load_dp_ranks.iter().copied());
         dp_ranks.sort_unstable();
@@ -655,6 +662,7 @@ impl KvEventIndex {
                 dp_size = cfg.dp_size,
                 port_base = cfg.port_base,
                 load_port_base = ?cfg.load_port_base,
+                rank_endpoints = ?cfg.rank_endpoints.as_ref().map(|m| m.len()),
                 block_size = cfg.block_size,
                 is_bigram = cfg.is_bigram,
                 "kv-events: subscribing",
@@ -664,6 +672,7 @@ impl KvEventIndex {
                 worker_url = %worker_url,
                 dp_size = cfg.dp_size,
                 load_port_base = ?cfg.load_port_base,
+                rank_endpoints = ?cfg.rank_endpoints.as_ref().map(|m| m.len()),
                 block_size = cfg.block_size,
                 is_bigram = cfg.is_bigram,
                 "kv-events: external Indexer configured; subscribing only to engine load",
@@ -722,13 +731,18 @@ impl KvEventIndex {
             // asks for an export newer than it.
             self.enqueue_bootstrap(batch);
         }
-        // Mark only the ranks that have an actual SUB socket. `EngineReportedLoadTable`
-        // then rejects missing or stale advertised ranks as a whole worker.
-        if !load_dp_ranks.is_empty() {
-            for rank in &load_dp_ranks {
+        // Mark the expected load ranks before opening load subscribers.
+        // `EngineReportedLoadTable` rejects missing or stale expected ranks as
+        // a whole worker, so with `rank_endpoints` the span of `0..dp_size`
+        // here is what keeps a partially advertised multi-node worker from
+        // reading as misleadingly idle.
+        if !expected_load_ranks.is_empty() {
+            for rank in &expected_load_ranks {
                 self.engine_reported_load
                     .mark_expected_rank(worker_url, *rank);
             }
+        }
+        if !load_dp_ranks.is_empty() {
             self.load_subscribers.add_worker(worker_url, &cfg).await;
         }
     }
