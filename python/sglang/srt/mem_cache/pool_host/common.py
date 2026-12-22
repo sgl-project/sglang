@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import importlib
 import json
 import logging
 import math
@@ -131,6 +132,8 @@ def _get_allocator_class_from_storage(
         return UMBPHostTensorAllocator
     if allocator_type == "shm":
         return ShmHostTensorAllocator
+    if allocator_type == "external":
+        return _external_host_allocator_class(_storage_extra_config())
     if allocator_type == "tensorcast":
         from sglang.srt.mem_cache.storage.tensorcast_store.host_allocator import (
             tensorcast_host_allocator_class_from_runtime,
@@ -161,6 +164,8 @@ def get_allocator_from_storage(allocator_type):
                 exc,
             )
             return HostTensorAllocator()
+    if allocator_type == "external":
+        return _external_host_allocator()
     if allocator_type == "tensorcast":
         try:
             from sglang.srt.mem_cache.storage.tensorcast_store.host_allocator import (
@@ -176,6 +181,60 @@ def get_allocator_from_storage(allocator_type):
     return _get_allocator_class_from_storage(allocator_type)()
 
 
+def _storage_extra_config() -> dict:
+    extra_config_str = get_memory().hicache_storage_backend_extra_config
+    if not extra_config_str:
+        return {}
+    try:
+        config = json.loads(extra_config_str)
+    except Exception:
+        return {}
+    return config if isinstance(config, dict) else {}
+
+
+def _external_host_allocator_class(config: dict) -> type[HostTensorAllocator]:
+    module_path = config.get("allocator_module")
+    if not module_path:
+        raise ValueError(
+            'hicache storage extra config sets "allocator": "external" '
+            'without "allocator_module"'
+        )
+    module = importlib.import_module(module_path)
+    cls = getattr(module, config.get("allocator_class", "HostArenaAllocator"))
+    if not (isinstance(cls, type) and issubclass(cls, HostTensorAllocator)):
+        raise TypeError(f"{module_path}.{cls!r} must subclass HostTensorAllocator")
+    return cls
+
+
+def _external_host_allocator() -> HostTensorAllocator:
+    """Host allocator supplied by a dynamic storage backend.
+
+    Selected with ``"allocator": "external"`` in the storage extra config, plus
+    ``"allocator_module"`` and optionally ``"allocator_class"`` (default
+    ``HostArenaAllocator``). The class is called with the extra config dict.
+
+    Such an allocator may back host pools with memory the storage backend owns
+    (e.g. a node-shared arena) and can implement these optional hooks, which
+    HostKVCache calls when present:
+
+    - ``registers_host_memory`` (bool attribute): the allocator pins its memory
+      for device transfers itself, so the pool must not cudaHostRegister it;
+    - ``external_backing`` (bool attribute): the memory is not this rank's
+      (e.g. a node-shared arena), so ``--hicache-size`` caps pages held and the
+      host-RAM budget check is skipped;
+    - ``translate_host_indices(pool, host_indices)``: map the pool's host token
+      indices to the rows of the tensor ``allocate`` returned, right before an
+      L2 transfer (``prepare_transfer_indices``);
+    - ``reserve_host_indices(pool, indices) -> bool``: back these indices
+      before ``alloc`` hands them out; False makes ``alloc`` return None, as
+      when the pool itself is full;
+    - ``release_host_indices(pool, indices)``: the pool freed these indices;
+    - ``reset_host_indices(pool)``: the pool was cleared.
+    """
+    config = _storage_extra_config()
+    return _external_host_allocator_class(config)(config)
+
+
 def get_allocator_type() -> str:
     """The host-allocator kind the published HiCache configuration asks for."""
 
@@ -187,8 +246,8 @@ def get_allocator_type() -> str:
         if extra_config_str:
             try:
                 config = json.loads(extra_config_str)
-                if config.get("allocator") == "shm":
-                    return "shm"
+                if config.get("allocator") in ("shm", "external"):
+                    return config["allocator"]
             except Exception:
                 pass
     return backend or "default"
@@ -562,7 +621,11 @@ def alloc_with_host_register(
         _log_hip_owned_host_pool()
         return _alloc_hip_host_tensor(dims=dims, dtype=dtype)
     buffer = allocator.allocate(dims, dtype=dtype, device=device)
-    if pin_memory:
+    if getattr(allocator, "registers_host_memory", False) is True:
+        # The allocator pinned its backing itself (possibly shared by several
+        # pools); HostKVCache.destroy() must not unregister this view.
+        setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, [])
+    elif pin_memory:
         _cuda_host_register(buffer, registration_granularity_bytes)
     return buffer
 

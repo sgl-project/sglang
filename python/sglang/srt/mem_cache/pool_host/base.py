@@ -289,6 +289,17 @@ class HostMemoryPreflight(NamedTuple):
     available_bytes: int
 
 
+def _allocator_hook(pool, name: str):
+    """Optional hook ``name`` of the pool's allocator, bound, or None.
+
+    Looked up on the allocator's class so only hooks an allocator defines
+    count (a mock's auto-created attributes do not).
+    """
+    allocator = getattr(pool, "allocator", None)
+    hook = getattr(type(allocator), name, None)
+    return None if hook is None else hook.__get__(allocator)
+
+
 def host_memory_preflight(
     mapping_lengths: Iterable[int] = (),
     allocator: Optional[Union[HostTensorAllocator, type[HostTensorAllocator]]] = None,
@@ -311,6 +322,11 @@ def host_memory_preflight(
     aggregate stack-level checks whose constituent pools bill themselves at
     construction.
     """
+    if getattr(allocator, "external_backing", False) is True:
+        # The allocator brings its own backing (e.g. a node-shared arena): the
+        # host size is a logical cap on pages held, not RAM this rank allocates.
+        total = sum(int(length) for length in mapping_lengths)
+        return HostMemoryPreflight(total, total)
     available = _host_memory_budget.get()
     if available is not None:
         plain_rem, pool_rem = available
@@ -793,8 +809,12 @@ class HostKVCache(abc.ABC):
         Normal host pools expose physical indices directly and controllers have
         already moved them to the backend-required device. Shared compacting
         pools override this hook and resolve their logical ids while the transfer
-        engine holds a layout lease.
+        engine holds a layout lease. Pools on an external allocator with
+        ``translate_host_indices`` map their indices to the backing rows here.
         """
+        translate = _allocator_hook(self, "translate_host_indices")
+        if translate is not None:
+            host_indices = translate(self, host_indices)
         return host_indices, device_indices
 
     def peer_write_indices(self, indices: torch.Tensor) -> torch.Tensor:
@@ -885,6 +905,9 @@ class HostKVCache(abc.ABC):
         # Per-slot flag used to detect double-free.
         # slot_used[k] is true if slot k is allocated.
         self.slot_used = torch.zeros(self.logical_size, dtype=torch.bool)
+        reset = _allocator_hook(self, "reset_host_indices")
+        if reset is not None:
+            reset(self)
 
     def available_size(self):
         return len(self.free_slots) + self.num_release_slots
@@ -937,6 +960,10 @@ class HostKVCache(abc.ABC):
             self._merge_release_slots()
 
         select_index = self.free_slots[:need_size]
+        reserve = _allocator_hook(self, "reserve_host_indices")
+        if reserve is not None and not reserve(self, select_index):
+            # The allocator's backing is full; the caller evicts and retries.
+            return None
         self.free_slots = self.free_slots[need_size:]
 
         assert not self.slot_used[select_index].any(), (
@@ -958,6 +985,9 @@ class HostKVCache(abc.ABC):
             f"{indices_cpu[~self.slot_used[indices_cpu]].tolist()}."
         )
         self.slot_used[indices_cpu] = False
+        release = _allocator_hook(self, "release_host_indices")
+        if release is not None:
+            release(self, indices_cpu)
         self.release_slots.append(indices_cpu)
         self.num_release_slots += len(indices_cpu)
         return len(indices)
