@@ -197,6 +197,13 @@ class TestNvFp4MoeAutoBackend(CustomTestCase):
                 self.assertFalse(method.use_flashinfer_trtllm_weight_layout)
                 self.assertTrue(runner.is_marlin())
 
+    def test_hopper_rejects_model_selected_nvfp4_cutlass(self):
+        with (
+            _device((9, 0), MoeRunnerBackend.FLASHINFER_CUTLASS, explicitly_set=False),
+            self.assertRaisesRegex(ValueError, "does not support NVFP4"),
+        ):
+            _method()
+
     def test_auto_outside_sm100_avoids_trtllm_gen(self):
         """trtllm-gen MoE kernels are SM100-only: on SM110 and SM120 W4A4 and
         W4A16 layers alike run on FlashInfer CUTLASS, the W4A16 ones with the

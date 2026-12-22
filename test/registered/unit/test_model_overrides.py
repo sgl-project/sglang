@@ -2498,7 +2498,7 @@ class TestDeepseekV4HybridNvfp4MoeRunner(CustomTestCase):
         )
 
         server_args = SimpleNamespace(
-            device="cuda",
+            device="cpu" if arch == "cpu" else "cuda",
             swa_full_tokens_ratio=0.5,
             moe_a2a_backend="none",
             moe_runner_backend=moe_runner_backend,
@@ -2511,22 +2511,26 @@ class TestDeepseekV4HybridNvfp4MoeRunner(CustomTestCase):
         with (
             envs.SGLANG_DSV4_FP4_DEQUANT.override(False),
             override_platform(
-                is_hip=False,
+                is_cuda=arch != "hip",
+                is_hip=arch == "hip",
                 is_sm90=arch == "sm90",
-                is_sm100=arch == "sm100",
+                is_sm100=arch in ("sm100", "sm103"),
                 is_sm110=arch == "sm110",
-                is_sm120=arch == "sm120",
+                is_sm120=arch in ("sm120", "sm121"),
             ),
         ):
             return _deepseek_v4_overrides(server_args, hf_config)
 
     def test_hybrid_runner_follows_the_architecture(self):
         for arch, runner in (
-            ("sm90", "flashinfer_trtllm_routed"),
+            ("sm90", "flashinfer_cutlass"),
             ("sm100", "flashinfer_trtllm_routed"),
+            ("sm103", "flashinfer_trtllm_routed"),
             ("sm110", "flashinfer_cutlass"),
             ("sm120", "flashinfer_cutlass"),
-            ("other", "flashinfer_trtllm_routed"),
+            ("sm121", "flashinfer_cutlass"),
+            ("hip", "flashinfer_trtllm_routed"),
+            ("cpu", "flashinfer_trtllm_routed"),
         ):
             with self.subTest(arch=arch):
                 self.assertEqual(self._overrides(arch)["moe_runner_backend"], runner)
@@ -2536,8 +2540,10 @@ class TestDeepseekV4HybridNvfp4MoeRunner(CustomTestCase):
         self.assertEqual(overrides["moe_runner_backend"], "flashinfer_mxfp4")
 
     def test_explicit_backend_is_respected(self):
-        overrides = self._overrides("sm120", moe_runner_backend="marlin")
-        self.assertNotIn("moe_runner_backend", overrides)
+        for arch in ("sm90", "sm120"):
+            with self.subTest(arch=arch):
+                overrides = self._overrides(arch, moe_runner_backend="marlin")
+                self.assertNotIn("moe_runner_backend", overrides)
 
 
 class TestErgoServingBundle(CustomTestCase):

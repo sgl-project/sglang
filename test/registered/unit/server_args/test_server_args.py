@@ -1286,9 +1286,10 @@ class TestPrepareServerArgs(CustomTestCase):
             )
 
     def test_flashinfer_cutlass_accepts_fp8_only_with_hybrid_nvfp4_moe(self):
-        def resolve(quantization, nvfp4_moe_meta):
+        def resolve(quantization, nvfp4_moe_meta, device="cuda"):
             args = ServerArgs(
                 model_path="dummy",
+                device=device,
                 quantization=quantization,
                 moe_runner_backend="flashinfer_cutlass",
             )
@@ -1297,27 +1298,38 @@ class TestPrepareServerArgs(CustomTestCase):
             handle_moe_kernel_config(args)
 
         meta = {"group_size": 16}
-        with override_platform(is_sm110=True, is_sm120=False):
-            resolve("fp8", meta)
-        with override_platform(is_sm110=False, is_sm120=True):
-            resolve("fp8", meta)
-            with self.assertRaisesRegex(AssertionError, "Invalid quantization 'fp8'"):
-                resolve("fp8", None)
-            with self.assertRaisesRegex(AssertionError, "Invalid quantization 'awq'"):
-                resolve("awq", meta)
-
-        for arch in ("sm90", "sm100"):
+        for arch in ("sm90", "sm110", "sm120"):
             with (
                 self.subTest(arch=arch),
                 override_platform(
+                    is_cuda=True,
                     is_sm90=arch == "sm90",
+                    is_sm100=False,
+                    is_sm110=arch == "sm110",
+                    is_sm120=arch == "sm120",
+                ),
+            ):
+                resolve("fp8", meta)
+                with self.assertRaisesRegex(
+                    AssertionError, "Invalid quantization 'fp8'"
+                ):
+                    resolve("fp8", None)
+                with self.assertRaisesRegex(
+                    AssertionError, "Invalid quantization 'awq'"
+                ):
+                    resolve("awq", meta)
+
+        for arch in ("sm100", "hip", "cpu"):
+            with (
+                self.subTest(arch=arch),
+                override_platform(
+                    is_cuda=arch != "hip",
                     is_sm100=arch == "sm100",
-                    is_sm110=False,
-                    is_sm120=False,
+                    is_hip=arch == "hip",
                 ),
                 self.assertRaisesRegex(AssertionError, "Invalid quantization 'fp8'"),
             ):
-                resolve("fp8", meta)
+                resolve("fp8", meta, device="cpu" if arch == "cpu" else "cuda")
 
     def test_draft_moe_runner_backend_explicitness(self):
         # The draft's NVFP4 MoE layers take their own answer from the draft's

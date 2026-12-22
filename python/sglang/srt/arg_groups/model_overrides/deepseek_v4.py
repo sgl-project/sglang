@@ -79,12 +79,13 @@ def _deepseek_v4_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.moe_runner_backend == "auto":
         model_config = model_config_of(server_args)
         if model_config.nvfp4_moe_meta is not None:
-            # trtllm-gen ships SM100-family cubins only. NVFP4 CUTLASS needs Blackwell.
+            # trtllm-gen ships SM100-family cubins only.
+            # ModelOpt checks NVFP4 support on the worker's GPU at load time.
             platform = get_platform()
-            if platform.is_sm110 or platform.is_sm120:
-                runner = "flashinfer_cutlass"
-            else:
+            if platform.is_sm100 or not platform.is_cuda or cfg.device != "cuda":
                 runner = "flashinfer_trtllm_routed"
+            else:
+                runner = "flashinfer_cutlass"
             overrides["moe_runner_backend"] = runner
             logger.info(
                 "Use %s as MoE runner backend for %s hybrid FP8+NVFP4 checkpoint.",

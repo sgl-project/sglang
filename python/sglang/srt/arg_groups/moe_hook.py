@@ -100,7 +100,12 @@ def handle_moe_kernel_config(server_args: Any):
     if view.moe_runner_backend == "flashinfer_cutlass":
         # Hybrid checkpoints declare FP8 but use ModelOpt NVFP4 for routed experts.
         platform = get_platform()
-        if view.quantization == "fp8" and (platform.is_sm110 or platform.is_sm120):
+        if (
+            view.quantization == "fp8"
+            and view.device == "cuda"
+            and platform.is_cuda
+            and not platform.is_sm100
+        ):
             assert model_config_of(server_args).nvfp4_moe_meta is not None, (
                 "Invalid quantization 'fp8'. FlashInfer CUTLASS MoE requires "
                 "NVFP4 experts for FP8 checkpoints."
