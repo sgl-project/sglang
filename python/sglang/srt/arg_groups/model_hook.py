@@ -28,7 +28,6 @@ from sglang.srt.arg_groups.overrides import (
     _flashinfer_allreduce_fusion_auto_enable,
     _hrm_text_attention_force,
     _mamba_radix_cache_resolution,
-    _sparse_head_overlap_disable,
     collect_model_override_declarations,
     declare_resolution,
     mamba_cache_chunk_size,
@@ -37,7 +36,6 @@ from sglang.srt.arg_groups.overrides import (
 )
 from sglang.srt.arg_groups.resolution_hooks import run_hook
 from sglang.srt.configs.embedding_model_spec import BCGPrefillPolicy
-from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_spec
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
@@ -218,14 +216,33 @@ def handle_model_specific_adjustments(server_args: Any):
                 "compressed-KV family is only implemented on NPU."
             )
 
-    if cfg.enable_cp_decode_attn_tp:
+    if cfg.cp_decode_attn_mode is not None:
+        if not cfg.enable_prefill_cp:
+            raise ValueError("--cp-decode-attn-mode requires --enable-prefill-cp")
+        if cfg.cp_decode_attn_mode == "dp":
+            if not (
+                hf_config.model_type == "deepseek_v41"
+                and get_platform().is_sm90
+                and cfg.cp_strategy in (None, "interleave")
+                and cfg.tp_size > 1
+                and cfg.nnodes == 1
+                and cfg.dp_size == cfg.attn_dp_size == 1
+                and cfg.cp_kv_layout is None
+                and not cfg.enable_dsa_cache_layer_split
+                and not cfg.enable_kv_cache_sharding
+            ):
+                raise ValueError(
+                    "CP decode attention DP requires single-node SM90 DeepSeek-V4.1 "
+                    "with interleave CP, tp_size>1, dp_size=attn_dp_size=1, "
+                    "and replicated KV/index-K caches"
+                )
         from sglang.srt.layers.cp.cp_decode_attn_tp import (
             CP_DECODE_ATTN_TP_SUPPORTED_ARCHS,
         )
 
         if model_arch not in CP_DECODE_ATTN_TP_SUPPORTED_ARCHS:
             raise ValueError(
-                "--enable-cp-decode-attn-tp is only supported for models "
+                "--cp-decode-attn-mode is only supported for models "
                 "whose attention linears are replicated across CP ranks "
                 f"(attn_tp_size=1). Got {model_arch}; supported: "
                 f"{sorted(CP_DECODE_ATTN_TP_SUPPORTED_ARCHS)}."
@@ -263,10 +280,6 @@ def handle_model_specific_adjustments(server_args: Any):
                 cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
             ),
         )
-
-    _hybrid_spec = get_linear_attn_spec(hf_config)
-    if _hybrid_spec is not None and _hybrid_spec.uses_mamba_radix_cache:
-        handle_mamba_radix_cache(server_args, hf_config)
 
     # Collect the declarative model overrides (registry) on the
     # pristine config and stash them for publish-time flags resolution;
@@ -343,6 +356,7 @@ def handle_model_specific_adjustments(server_args: Any):
         "Glm5NextForConditionalGeneration",
         "HYV4ForCausalLM",
         "HYV4ForCausalLMNextN",
+        "HYV4VLForConditionalGeneration",
         "HYV4FlashForConditionalGeneration",
         "LongcatFlashForCausalLM",
         "Dots3NoteForCausalLM",
@@ -708,15 +722,8 @@ def handle_model_specific_adjustments(server_args: Any):
         )
 
     # Hybrid-mamba radix cache handling for the per-arch branch call sites
-    # dissolved above: the resolution pass self-guards on the arch union
-    # (and the Granite layer_types probe), so one call covers them all.
-    # Hybrid-spec archs already resolved at the pre-dispatch call above;
-    # for them this re-invocation is an idempotent no-op plus validation.
-    # Kept ahead of the sparse-head pass: the legacy per-branch calls
-    # resolved before that tail write of disable_overlap_schedule.
-    handle_mamba_radix_cache(server_args, hf_config)
-
-    run_post_process_pass(server_args, _sparse_head_overlap_disable)
+    # Mamba cache and sparse-head overlap resolve in the pipeline after the
+    # platform has finalized the attention backends.
 
     # The FlashInfer AllReduce Fusion auto-enable and the enforce-disable
     # terminal moved to the resolution pipeline (arg_groups/overrides.py:
@@ -1040,9 +1047,8 @@ def handle_model_capability_adjustments(server_args: Any):
 
 
 def handle_mamba_radix_cache(server_args: Any, hf_config: Any):
-    # Resolution moved to the resolution pipeline (arg_groups/overrides.py:
-    # _mamba_radix_cache_resolution), invoked here at each legacy call
-    # slot; this handler keeps the validation.
+    # Called once after platform attention compatibility; resolve from the
+    # final backends before validating the selected cache strategy.
     from sglang.srt.arg_groups.mamba_hook import (
         validate_mamba_extra_buffer,
         validate_mamba_no_buffer,
