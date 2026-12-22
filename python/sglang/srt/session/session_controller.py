@@ -64,7 +64,6 @@ class Session:
         # rid -> that turn's request; a new turn may continue from any of them.
         self.turns: Dict[str, Req] = {}
         self.close_on_finish: bool = False
-        self._inflight: bool = False
         self._inflight_req: Optional[Req] = None
         self.eviction_state: Optional[AttentionEvictionState] = (
             AttentionEvictionState() if attention_eviction else None
@@ -79,6 +78,10 @@ class Session:
         self.committed_origin_len: Optional[int] = None
         self.committed_unpadded_len: Optional[int] = None
         self.committed_fill_len: Optional[int] = None
+
+    @property
+    def _inflight(self) -> bool:
+        return self._inflight_req is not None
 
     def is_timed_out(self) -> bool:
         if self.timeout is None:
@@ -406,7 +409,6 @@ class Session:
         elif self.streaming:
             self.last_active_time = time.monotonic()
             # turns is NOT updated here; finish_req() handles it.
-            self._inflight = True
             self._inflight_req = new_req
             new_req.shares_history = bool(session_params.share_history)
         else:
@@ -622,8 +624,8 @@ class Session:
 
     def finish_req(self, req):
         """Update turns after a streaming request finishes successfully."""
-        self._inflight = False
-        self._inflight_req = None
+        if req is not self._inflight_req:
+            return
         if self.turns:
             [prev_req] = self.turns.values()
             prev_req.session = None
@@ -640,20 +642,19 @@ class Session:
         )
         if len(self._turn_outputs) > MAX_FORKABLE_TURNS:
             del self._turn_outputs[next(iter(self._turn_outputs))]
+        self._inflight_req = None
 
     def abort_req(self, req: Optional[Req] = None):
         """Release only this request's ownership; preserve the last finished turn."""
-        if (
-            req is not None
-            and self._inflight_req is not None
-            and req is not self._inflight_req
-        ):
+        if req is not None and req is not self._inflight_req:
             return
-        if (
-            self.eviction_state is not None
-            and req is not None
-            and req.eviction_request is not None
-        ):
+        if self._inflight_req is not None:
+            self.abort_eviction(self._inflight_req)
+        self._inflight_req = None
+
+    def abort_eviction(self, req: Req) -> None:
+        """Record consumed input while the row still carries that evidence."""
+        if self.eviction_state is not None and req.eviction_request is not None:
             self.eviction_state.abort(
                 req.eviction_request,
                 consumed=(
@@ -662,8 +663,7 @@ class Session:
                     > req.eviction_request.previous_committed_len
                 ),
             )
-        self._inflight = False
-        self._inflight_req = None
+            req.eviction_request = None
 
 
 class SessionController:

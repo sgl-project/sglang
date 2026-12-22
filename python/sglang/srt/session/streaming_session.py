@@ -94,28 +94,15 @@ class StreamingSession:
 
     # -- Try-handle entries (see class docstring) --
 
-    def find_active_slot(self, req: Req) -> Optional[SessionSlot]:
-        """A pre-aborted req (to_finish set) is detached from the session and
-        gets None; the slot stays for the next request."""
-        if not _is_streaming(req):
-            return None
-        if req.to_finish is not None:
-            req.release_mm_inputs_on_abort()
-            req.session.abort_req(req)
-            req.session = None
+    def find_active_slot(self, req: Optional[Req]) -> Optional[SessionSlot]:
+        """A pre-aborted request leaves the previous turn's record untouched."""
+        if not _is_streaming(req) or req.to_finish is not None:
             return None
         slot = self.slots.get(req.session.session_id)
-        if slot is None or not slot.kv.holds_kv:
-            return None
-        return slot
+        return slot if slot is not None and slot.kv.holds_kv else None
 
     def will_lend_record(self, req: Optional[Req]) -> bool:
-        """Whether req has a slot record to borrow. Unlike find_active_slot, it
-        leaves a pre-aborted req attached."""
-        if not _is_streaming(req) or req.to_finish is not None:
-            return False
-        slot = self.slots.get(req.session.session_id)
-        return slot is not None and slot.kv.holds_kv
+        return self.find_active_slot(req) is not None
 
     def try_match_prefix(self, params: MatchPrefixParams) -> Optional[MatchResult]:
         """Returns a MatchResult iff the request hits an active session slot;
@@ -201,10 +188,7 @@ class StreamingSession:
         )
 
     def try_cache_finished_req(self, req: Req) -> bool:
-        """Keeps a finished or retracted turn's record in the session slot.
-        An aborted turn gets the record and the tree lock back and is released
-        like any request (returns False); the session re-prefills from its
-        last finished request next turn."""
+        """Park a successful turn. Return a failed or yielded loan for release."""
         if (
             self.uocr_doc_reuse is not None
             and self.uocr_doc_reuse.on_cache_finished_req(req)
@@ -216,13 +200,18 @@ class StreamingSession:
         from sglang.srt.managers.req_types import FINISH_ABORT
 
         slot = self.borrowed_slot(req)
-        assert slot is not None, f"streaming {req.rid=} does not run on its slot"
-        if isinstance(req.finished_reason, FINISH_ABORT):
-            # Hand the record and the tree lock back; the caller releases them.
+        if slot is None:
+            # An invalid append may have run its one-token abort stub.
+            assert (
+                isinstance(req.finished_reason, FINISH_ABORT)
+                or req.to_finish is not None
+            )
+            return False
+        if req.finished_reason is None or isinstance(req.finished_reason, FINISH_ABORT):
+            # Retraction returns private pages and the lock like an abort, but
+            # keeps the logical turn and any backup on the request for retry.
             del self.slots[req.session.session_id]
             req.lock, slot.lock = slot.lock, None
-            req.release_mm_inputs_on_abort()
-            req.session.abort_req(req)
             return False
 
         finished_len = (
@@ -270,9 +259,6 @@ class StreamingSession:
         # The slot keeps its row until the next turn, with nothing running.
         self._storage().park_row(slot)
 
-        # Update turns to this successfully finished request.
-        req.session.finish_req(req)
-
         return True
 
     def checkpoints_into_tree(self, req: Req) -> bool:
@@ -300,7 +286,7 @@ class StreamingSession:
     def take(self, req: Req) -> None:
         """A streaming turn's row allocation: the first turn's record and tree
         lock move to a new slot it borrows; a later turn unparks its slot's row."""
-        if not _is_streaming(req):
+        if not _is_streaming(req) or req.to_finish is not None:
             return
         slot = self.borrowed_slot(req)
         if slot is not None:

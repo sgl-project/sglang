@@ -91,7 +91,6 @@ class RequestRetirer:
         req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
         req.update_finish_state()
         self.release(req, checkpoint=False)
-        # Like `find_active_slot`, the detached request also leaves its session.
         if req.session is not None and req.session.streaming:
             req.session = None
         self.stream_output([req], req.return_logprob)
@@ -118,6 +117,14 @@ class RequestRetirer:
             self.hisparse_coordinator.release_request(req)
         if holds_kv_resources(req):
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+
+        # The terminal outcome belongs to the append even when it has no row.
+        # Returning a row for a retry never passes this boundary.
+        if req.session is not None and req.session.streaming:
+            if isinstance(req.finished_reason, FINISH_ABORT):
+                req.session.abort_req(req)
+            elif req.finished_reason is not None:
+                req.session.finish_req(req)
 
     def retract(self, req: Req, *, evict_for_req_count: int, offload_kv: bool) -> bool:
         """Release the row, make room for pending decode steps and report resumability."""
@@ -194,6 +201,8 @@ class RequestRetirer:
         return RetractionAction.KEEP_OUTPUT if resumable else RetractionAction.ABORT
 
     def _release_for_retraction(self, req: Req, *, evict_for_req_count: int) -> None:
+        if req.eviction_request is not None and req.session is not None:
+            req.session.abort_eviction(req)
         # TODO (csy): for preempted requests, we may want to insert into the tree
         if holds_kv_resources(req):
             release_kv_cache(req, self.tree_cache, checkpoint=False)
@@ -208,6 +217,8 @@ class RequestRetirer:
         # retract kept the penalty index for the re-admission.
         self.sampling_params_pool.release(req)
         self._detach(req)
+        if req.session is not None and req.session.streaming:
+            req.session.abort_req(req)
         # retract released the KV without a checkpoint.
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
         self.beam_coordinator.retire_group(req)
@@ -244,7 +255,8 @@ class RequestRetirer:
         req.release_mm_inputs_on_abort()
         if req.session is not None:
             if req.session.streaming:
-                req.session.abort_req(req)
+                if req.eviction_request is not None:
+                    req.session.abort_eviction(req)
             elif req.dllm_config is not None and req.session.turns.get(req.rid) is req:
                 req.session.turns.pop(req.rid, None)
         if self.uocr_runtime is not None:
