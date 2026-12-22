@@ -140,7 +140,13 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
 
         streams = rows.view(-1, self.num_stream, self.hidden_size)
-        streams = streams.to(self.blocks[0].attention.linear_qkv.weight.dtype)
+        # Cache-DiT wraps self.blocks into ModuleList([CachedBlocks]) during forward,
+        # whereas regional torch.compile wraps each block in an OptimizedModule (which
+        # forwards .attention directly and has no transformer_blocks attribute).
+        first_block = self.blocks[0]
+        if hasattr(first_block, "transformer_blocks"):
+            first_block = first_block.transformer_blocks[0]
+        streams = streams.to(first_block.attention.linear_qkv.weight.dtype)
         lo, hi = row_range or (0, layout.total_tokens)
         streams, rope, modality_ids = pad_local_rows(
             plan, streams, rope, layout.modality_ids[lo:hi]
