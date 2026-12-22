@@ -230,6 +230,7 @@ tensor copy at each residual site.
 | `fused_rope_rotate_half_fp32` | Triton | paired split-half Q/K RoPE with separately rounded FP32 products and sum before the FP16/BF16 cast; Anima verifies each new signature against eager |
 | `prepare_rmsnorm_rope_rotate_half_fp32` | Triton | Anima SM103 self-attention, BF16 per-head RMSNorm rounded before split-half FP32 RoPE, verified per signature |
 | `flux3_video_qknorm_rope` | Triton | bit-exact vs affine-free ``nn.RMSNorm`` (head dim 64) plus eager rotate-half RoPE; FLUX 3 video VAE, ``eps=1e-5`` |
+| `cosmos3_lidar_qknorm_rope_pad` | Triton | bit-exact vs FP32 L2 unit-QK norm (ATen ``NormTwoOps`` reduction tree, head dims 16/32/64) × learned scale + split-half AxialRoPE + circular azimuth pad on packed QKV; Cosmos3-LiDAR VAE, verified per signature behind ``BitExactFusionGate`` |
 | `praxis_qk_rope_rmsnorm` | Triton | bit-exact for finite inputs (NaN does not propagate) vs Praxis-1 `GatedAttention`'s `(B, S, H*D)` → `(B, H, S, D)` transpose, split-half FP32 RoPE and `Fp32RMSNorm` with `(1 + weight)`; contiguous BF16 Q/K, head dim 128; Praxis-1 verifies its first call against eager |
 | `praxis_rope_rmsnorm` | Triton | as above with a weightless `rms_norm`, for the action expert: one BF16 tensor, head dim 64; it needs only a unit last-dim stride, so the `to_kv(...).chunk(2, dim=-1)` views need no copy; also verified on its first call |
 | `fused_complex_rope` | Triton | preserves CUDA complex64 multiply rounding for contiguous BSHD inputs; Qwen-Image 2.1 verifies its first call against eager |
