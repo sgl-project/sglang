@@ -90,7 +90,7 @@ POSITIONAL_FIELD_ORDER = (
     "enable_prefill_cp",
     "cp_strategy",
     "enable_dsa_cache_layer_split",
-    "enable_cp_decode_attn_tp",
+    "cp_decode_attn_mode",
     "enable_kv_cache_sharding",
     "enable_dp_attention_local_control_broadcast",
     "enable_dp_lm_head",
