@@ -542,6 +542,11 @@ class DSparkWorkerV2(BaseSpecWorker):
         # A DP rank may replay a larger bucket (even when idle). Only the
         # local live rows can commit KV, Engram and future-map state.
         accept_only = _is_npu and static_mode and parallel.attn_dp_enabled
+        self._log_dp_accept = (
+            accept_only
+            and envs.SGLANG_LOG_DECODE_GRAPH_KEY.get()
+            and parallel.attn_tp_rank == 0
+        )
         dsv41_static = non_dp_static and target_is_dsv41 and self._draft_is_moe
         from sglang.srt.models.dspark_mla import MLADSparkModel
 
@@ -1390,6 +1395,16 @@ class DSparkWorkerV2(BaseSpecWorker):
             and can_run_cuda_graph
             and (run_compact or self._verify_planner.mode_value == "static")
         )
+        if self._log_dp_accept:
+            logger.info(
+                "DSpark static accept: dp_rank=%d local_bs=%d proposal_folded=%s "
+                "target_graph=%s folded_accept=%s",
+                get_parallel().attn_dp_rank,
+                bs,
+                proposal.folded,
+                can_run_cuda_graph,
+                folded_accept,
+            )
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
         target_logits, info = verify.adjust(

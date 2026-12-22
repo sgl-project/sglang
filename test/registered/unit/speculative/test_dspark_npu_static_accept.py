@@ -28,7 +28,7 @@ def _worker(
     npu=True,
     device="cpu",
 ):
-    parallel = NS(attn_dp_enabled=dp, pp_size=pp)
+    parallel = NS(attn_dp_enabled=dp, pp_size=pp, attn_tp_rank=0, attn_dp_rank=0)
     config = NS(decode=NS(bs=[1, 2, 4]))
     monkeypatch.setattr(mod, "_is_npu", npu)
     monkeypatch.setattr(mod, "is_cuda", lambda: not npu)
@@ -94,7 +94,9 @@ def _eligible(worker, *, folded=False, facts=None, sim_bonus=None):
 @pytest.mark.parametrize("model", ["deepseek_v41", "deepseek_v4", "kimi_k3"])
 @pytest.mark.parametrize("dp", [False, True])
 def test_static_greedy_accept_does_not_require_draft_graph(monkeypatch, model, dp):
+    monkeypatch.setenv("SGLANG_LOG_DECODE_GRAPH_KEY", "1")
     worker = _worker(monkeypatch, model=model, dp=dp)
+    assert worker._log_dp_accept == dp
     epi = worker._verify_executor.verify_epilogue
     assert worker.model_runner.capture_tail_hooks == [epi.capture_hook]
     assert _eligible(worker) and _eligible(worker, folded=True)
