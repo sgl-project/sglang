@@ -1,4 +1,4 @@
-"""A per-request ring of draft KV rows for an all-sliding-window DFLASH draft.
+"""A per-request ring of draft KV rows for an all-sliding-window DFLASH-family draft.
 
 The draft reads only the last ``window_left + 1`` positions, and a position's
 draft KV depends on its own target hidden state alone, so each request keeps
@@ -28,6 +28,7 @@ its request's whole row block in ring order instead: decode learns the floor
 its rows are relative to only from that transfer.
 """
 
+import logging
 from contextlib import nullcontext
 from typing import Any, Callable, List, Optional, Tuple
 
@@ -42,6 +43,8 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
+
+logger = logging.getLogger(__name__)
 
 DFLASH_MHA_RING_DRAFT_BACKENDS = ("trtllm_mha", "fa3", "fa4")
 
@@ -300,20 +303,25 @@ class DFlashDraftKVRing:
     ) -> torch.Tensor:
         """Ring locs of a draft block: ``block_size`` positions per request, in
         one launch (bitwise equal to ``locs`` on the repeated indices)."""
-        if self.paged:
-            positions = (
-                positions.reshape(-1, block_size)
-                - self.min_pos[req_pool_indices].to(positions.dtype)[:, None]
-            ).reshape(-1)
-        locs = dflash_ring_block_locs(
+        return dflash_ring_block_locs(
             req_pool_indices,
             positions,
             block_size=block_size,
             rows_per_req=self.rows_per_req,
             dcp_size=self.dcp_size,
+            min_pos=self.min_pos if self.paged else None,
+            # The kernel's sink is one row.
+            sink_add=self.sink_rows - 1,
         )
-        # The kernel's sink is one row.
-        return locs + (self.sink_rows - 1) if self.paged else locs
+
+    def prepare_block_kwargs(self, ring_locs_out: torch.Tensor) -> dict:
+        return dict(
+            ring_locs_out=ring_locs_out,
+            ring_rows_per_req=self.rows_per_req,
+            ring_dcp_size=self.dcp_size,
+            ring_min_pos=self.min_pos if self.paged else None,
+            ring_sink_add=self.sink_rows - 1,
+        )
 
     def warm_block_locs(self, max_bs: int, block_size: int) -> None:
         device = self.min_pos.device
@@ -412,3 +420,41 @@ class DFlashDraftKVRing:
             [self.min_pos.nbytes],
             [self.min_pos.element_size()],
         )
+
+
+def build_draft_kv_ring(
+    *,
+    pool,
+    draft_hf_config,
+    req_to_token_rows: int,
+    block_size: int,
+    device: torch.device,
+) -> DFlashDraftKVRing:
+    """The ring over a draft runner's ``pool``, its block locs warmed for every
+    batch size; ``block_size`` is the draft block the worker writes per step."""
+    from sglang.srt.speculative.dflash_utils import (
+        get_dflash_attention_sliding_window_size,
+    )
+
+    parallel = get_parallel()
+    ring = DFlashDraftKVRing(
+        rows_per_req=draft_kv_ring_rows_per_req_from_config(draft_hf_config),
+        dcp_size=parallel.attn_dcp_size,
+        req_to_token_rows=req_to_token_rows,
+        device=device,
+        window_left=get_dflash_attention_sliding_window_size(draft_hf_config),
+        dcp_rank=parallel.attn_dcp_rank,
+        pool=pool,
+        page_size=pool.page_size if draft_kv_ring_is_paged(draft_hf_config) else None,
+    )
+    ring.warm_block_locs(req_to_token_rows, block_size)
+    if parallel.tp_rank == 0:
+        logger.info(
+            "DFLASH draft KV ring: %d rows per request per rank (%d positions), "
+            "%d req_to_token rows, draft pool %d rows.",
+            ring.rows_per_req,
+            ring.span,
+            req_to_token_rows,
+            pool.size,
+        )
+    return ring

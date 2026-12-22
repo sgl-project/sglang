@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import copy
 import dataclasses
 import gc
@@ -148,11 +149,11 @@ from sglang.srt.managers.io_struct import (
     async_sock_recv,
     async_sock_send,
     build_flat_top_logprobs_arrays,
+    decode_object_fields,
     flat_top_logprobs_layout,
     row_output_ids,
     sock_send,
     unwrap_from_pickle,
-    unwrap_object_fields_from_pickle,
 )
 from sglang.srt.managers.load_snapshot import (
     PushedToRanks,
@@ -256,6 +257,7 @@ from sglang.srt.server_args import (
     ServerArgs,
     redact_server_args_secrets,
 )
+from sglang.srt.speculative.dfly_validation import resolve_hy4_dfly_sampling_defaults
 from sglang.srt.speculative.spec_decoding_metrics import (
     populate_spec_info,
 )
@@ -721,6 +723,12 @@ class HealthCheckRids:
 
     def __len__(self) -> int:
         return len(self._minted)
+
+
+# Writes request dumps in order, off the event loop.
+_DUMP_WRITER = concurrent.futures.ThreadPoolExecutor(
+    1, thread_name_prefix="dump-writer"
+)
 
 
 class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
@@ -2456,7 +2464,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise ValueError("token_ids_logprob must be a flat list of integers.")
         vocab_size = self.model_config.token_id_vocab_size
         for token_id in token_ids_logprob:
-            if not isinstance(token_id, int):
+            if type(token_id) is not int:
                 raise ValueError("token_ids_logprob must be a flat list of integers.")
             if token_id < 0 or token_id >= vocab_size:
                 raise ValueError(
@@ -2538,6 +2546,44 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "token_indices_to_pool must be a non-empty list of prompt "
                 f"positions in [0, {seq_len}), got {indices!r}."
             )
+        if not (isinstance(obj, GenerateReqInput) and self.is_generation):
+            return
+        # A rank without anchors skips the LM head. A shared head would
+        # strand peers in a collective, even on a non-empty local extend.
+        parallel = get_parallel()
+        if parallel.attn_dp_size > 1:
+            from sglang.srt.layers.dp_attention import lm_head_vp_spans_replicas
+
+            if not parallel.enable_dp_lm_head or lm_head_vp_spans_replicas():
+                raise ValueError(
+                    "token_indices_to_pool requires an independent LM head "
+                    "per attention replica."
+                )
+        if parallel.pp_size > 1 or self.disaggregation_mode != DisaggregationMode.NULL:
+            raise ValueError(
+                "token_indices_to_pool does not support pipeline parallelism "
+                "or disaggregated serving on generation models."
+            )
+        # Only return_logprob caps prefix-cache reuse at logprob_start_len
+        # (Req._compute_max_prefix_len); without it, positions can sit in cached KV.
+        if not obj.return_logprob:
+            raise ValueError(
+                "token_indices_to_pool on a generation model requires return_logprob."
+            )
+        start = obj.logprob_start_len
+        # Default -1 starts after the prompt; earlier positions are unscored or cached.
+        if type(start) is not int or not 0 <= start <= min(indices):
+            raise ValueError(
+                "token_indices_to_pool on a generation model requires "
+                f"logprob_start_len in [0, {min(indices)}], up to its first "
+                f"position, got {start!r}."
+            )
+        # Chunked prefill emits rows chunk by chunk, matching only sorted positions.
+        if any(a > b for a, b in zip(indices, indices[1:])):
+            raise ValueError(
+                "token_indices_to_pool on a generation model must be in "
+                f"ascending order, got {indices!r}."
+            )
 
     def _validate_logprob_start_len(self, obj: GenerateReqInput) -> None:
         # -1 means output tokens only; a lower value slices the prompt from its
@@ -2576,6 +2622,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             "max_new_tokens" not in obj.sampling_params
         ):
             sampling_kwargs["max_new_tokens"] = None
+        if get_spec().speculative_algorithm == "DFLY":
+            sampling_kwargs = resolve_hy4_dfly_sampling_defaults(
+                sampling_kwargs,
+                request_sampling=sampling_kwargs,
+                architectures=self.model_config.hf_config.architectures,
+            )
         if isinstance(obj, GenerateReqInput) and obj.watermark is not None:
             if sampling_kwargs.get("watermark") is not None:
                 raise ValueError(
@@ -2658,6 +2710,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     obj.bidir_prefix_len if obj.bidir_prefix_len is not None else -1
                 ),
                 require_reasoning=obj.require_reasoning,
+                initial_reasoning_state=obj.initial_reasoning_state,
                 return_hidden_states=obj.return_hidden_states,
                 return_routed_experts=obj.return_routed_experts,
                 routed_experts_start_len=obj.routed_experts_start_len,
@@ -3036,7 +3089,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         for tokenized_obj in tokenized_objs:
             if tokenized_obj.mm_inputs is None:
                 continue
-            mm_inputs = unwrap_object_fields_from_pickle(tokenized_obj.mm_inputs)
+            mm_inputs = decode_object_fields(tokenized_obj.mm_inputs)
             for item in mm_inputs.mm_items:
                 for tensor in (item.feature, item.precomputed_embeddings):
                     if isinstance(tensor, CudaIpcTensorTransportProxy):
@@ -4294,6 +4347,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
                 self._release_lora_once(state)
 
+            dumpable = (
+                state.finished and state.obj.log_metrics and not state.prompt_released
+            )
+            # Dump before notifying: setting the event hands control to a caller
+            # that may shut the engine down, and the token map record counts only
+            # what dump_request_list already holds.
+            if self.dump_requests_folder and dumpable:
+                self.dump_requests(state, out_dict)
+
             if out_dict is not None:
                 state.out_list.append(out_dict)
                 pending_notify[rid] = state
@@ -4306,11 +4368,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             if self.enable_metrics and state.obj.log_metrics:
                 self.collect_metrics(state, recv_obj, i, request_stats)
-            dumpable = (
-                state.finished and state.obj.log_metrics and not state.prompt_released
-            )
-            if self.dump_requests_folder and dumpable:
-                self.dump_requests(state, out_dict)
             if self.crash_dump_folder and dumpable:
                 self.record_request_for_crash_dump(state, out_dict)
 
@@ -4836,7 +4893,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if len(self.dump_request_list) >= self.dump_requests_threshold:
             filename = os.path.join(
                 self.dump_requests_folder,
-                datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + ".pkl",
+                datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+                + f"_{os.getpid()}_{time.monotonic_ns()}.pkl",
             )
             self._dump_data_to_file(
                 data_list=self.dump_request_list,
@@ -4883,7 +4941,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._server_args_for_dump(),
             self._dump_config_snapshot(),
         )
-        asyncio.create_task(asyncio.to_thread(save_request_dump, filename, data))
+        # A future, not an asyncio task, so a shutdown that reads the dumps can
+        # wait for the last write from any thread, inside an event loop or not.
+        future = _DUMP_WRITER.submit(save_request_dump, filename, data)
+        # Keyed by a per-batch number: unlike id(), it is never reused.
+        seq = self.__dict__.get("dump_write_seq", 0)
+        self.dump_write_seq = seq + 1
+        self.__dict__.setdefault("dump_write_futures", {})[seq] = future
+        self.__dict__.setdefault("dump_write_errors", {})
+        future.add_done_callback(lambda f, seq=seq: self._on_dump_written(seq, f))
+
+    def _on_dump_written(self, seq: int, future) -> None:
+        error = future.exception()
+        if error is not None:
+            # Only a short message: the exception's traceback holds the whole batch.
+            message = f"{type(error).__name__}: {error}"
+            logger.error("Failed to write a request dump: %s", message)
+            self.dump_write_errors[seq] = message
+        # Recorded before the future is dropped, so a waiting shutdown always
+        # sees a failed write in one of the two.
+        self.dump_write_futures.pop(seq, None)
 
     def dump_requests_before_crash(
         self, hostname: str = os.getenv("HOSTNAME", socket.gethostname())
@@ -5018,6 +5095,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 await asyncio.sleep(5)
             else:
                 break
+
+        if get_spec().speculative_token_map_record and not forced:
+            await asyncio.to_thread(self.finish_token_map_record)
 
         # Stop the watchdog: child exits are expected during shutdown, not crashes.
         if self._subprocess_watchdog is not None:
@@ -5706,13 +5786,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if not self.enable_trace:
             return span_attrs
 
-        # Token usage attributes
+        span_attrs[SpanAttributes.GEN_AI_PROVIDER_NAME] = "sglang"
+
+        # Token usage attributes, under the current names and the deprecated ones
         if not isinstance(recv_obj, BatchEmbeddingOutput):
+            completion_tokens = recv_obj.completion_tokens[i]
+            span_attrs[SpanAttributes.GEN_AI_USAGE_OUTPUT_TOKENS] = completion_tokens
             span_attrs[SpanAttributes.GEN_AI_USAGE_COMPLETION_TOKENS] = (
-                recv_obj.completion_tokens[i]
+                completion_tokens
             )
+        span_attrs[SpanAttributes.GEN_AI_USAGE_INPUT_TOKENS] = (
+            request_stats.prompt_tokens
+        )
         span_attrs[SpanAttributes.GEN_AI_USAGE_PROMPT_TOKENS] = (
             request_stats.prompt_tokens
+        )
+        span_attrs[SpanAttributes.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS] = (
+            request_stats.cached_tokens
         )
         span_attrs[SpanAttributes.GEN_AI_USAGE_CACHED_TOKENS] = (
             request_stats.cached_tokens

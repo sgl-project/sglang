@@ -167,7 +167,7 @@ class TestSchedulerReadbackRouting(CustomTestCase):
 
     def _readback(self, cc: bool, hidden: bool, dspark: bool):
         from sglang.srt.managers.scheduler import Scheduler
-        from sglang.srt.managers.utils import GenerationBatchResult
+        from sglang.srt.managers.utils import GenerationBatchResult, PinnedSmallD2HRing
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         forward_stream, copy_stream = torch.cuda.Stream(), torch.cuda.Stream()
@@ -177,18 +177,24 @@ class TestSchedulerReadbackRouting(CustomTestCase):
             copy_stream_ctx=torch.cuda.stream(copy_stream),
             enable_async_d2h_copy=cc,
             async_d2h_worker=self.worker if cc else None,
+            _fwd_to_copy_event=torch.cuda.Event(),
+            _d2h_pinned_ring=PinnedSmallD2HRing(),
         )
         # Distinct per case, so a reused host block cannot pass a stale value.
         value = 7 + cc + hidden + 2 * dspark
         with torch.cuda.stream(forward_stream):
             ids = _late_source(value, numel=1 << 24)  # 128 MiB: the copy takes a while
+            accept_lens = _late_source(value, numel=4)
             logits = SimpleNamespace(
                 hidden_states=_late_source(value) if hidden else None,
                 sampling_mask_output=None,
                 auxiliary_device_output=None,
             )
             result = GenerationBatchResult(
-                logits_output=logits, next_token_ids=ids, copy_done=torch.cuda.Event()
+                logits_output=logits,
+                next_token_ids=ids,
+                accept_lens=accept_lens,
+                copy_done=torch.cuda.Event(),
             )
         algorithm = SpeculativeAlgorithm.DSPARK if dspark else SpeculativeAlgorithm.NONE
         batch = SimpleNamespace(
@@ -212,13 +218,56 @@ class TestSchedulerReadbackRouting(CustomTestCase):
                 result, hidden_states, value = self._readback(cc, hidden, dspark)
                 offloaded = cc and not (hidden or dspark)
                 self.assertEqual(isinstance(result.copy_done, HostCopyDone), offloaded)
-                for host in (result.next_token_ids, hidden_states):
+                for host in (result.next_token_ids, result.accept_lens, hidden_states):
                     if host is None:
                         continue
                     self.assertEqual(
                         (host.device.type, host.is_pinned()), ("cpu", not cc)
                     )
                     self.assertTrue(torch.equal(host, torch.full_like(host, value)))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "PinnedSmallD2HRing requires CUDA")
+class TestPinnedSmallD2HRing(CustomTestCase):
+    def test_ring_roundtrip_reuse_and_fallback(self):
+        from sglang.srt.managers.utils import PinnedSmallD2HRing
+
+        ring = PinnedSmallD2HRing()
+        stream = torch.cuda.current_stream()
+
+        # Verify >8 steps wrap around the 8-slot ring and overwrite stale values.
+        for step in range(16):
+            slot = ring.next_slot()
+            src = torch.tensor(
+                [step * 10 + i for i in range(6)], device="cuda", dtype=torch.int64
+            )
+            host = ring.copy(slot, "next_token_ids", src, stream)
+            torch.cuda.synchronize()
+            self.assertTrue(host.is_pinned())
+            self.assertEqual(host.tolist(), [step * 10 + i for i in range(6)])
+
+        # Growing shape replaces the slot buffer without corrupting values.
+        slot = ring.next_slot()
+        big = torch.arange(128, device="cuda", dtype=torch.int64)
+        host_big = ring.copy(slot, "next_token_ids", big, stream)
+        torch.cuda.synchronize()
+        self.assertEqual(host_big.tolist(), list(range(128)))
+
+        # Tensors above _MAX_NUMEL and non-contiguous slices fall back to async_d2h.
+        over_limit = torch.arange(
+            PinnedSmallD2HRing._MAX_NUMEL + 1, device="cuda", dtype=torch.int64
+        )
+        host_over = ring.copy(ring.next_slot(), "over_limit", over_limit, stream)
+        non_contig = torch.arange(16, device="cuda", dtype=torch.int64)[::2]
+        self.assertFalse(non_contig.is_contiguous())
+        host_nc = ring.copy(ring.next_slot(), "non_contig", non_contig, stream)
+        torch.cuda.synchronize()
+        self.assertNotIn(("over_limit", torch.int64), ring._slots)
+        self.assertNotIn(("non_contig", torch.int64), ring._slots)
+        self.assertEqual(
+            host_over.tolist(), list(range(PinnedSmallD2HRing._MAX_NUMEL + 1))
+        )
+        self.assertEqual(host_nc.tolist(), list(range(0, 16, 2)))
 
 
 if __name__ == "__main__":
