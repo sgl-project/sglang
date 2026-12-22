@@ -448,4 +448,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(validate_training_free_loop, server_args)
 
+    from sglang.srt.arg_groups.int_exact_hook import validate_int_exact
+
+    run_hook(validate_int_exact, server_args)
+
     server_args._resolution_finished = True
