@@ -39,7 +39,7 @@ from sglang.srt.utils.device import is_device_stream_capturing
 
 logger = logging.getLogger(__name__)
 
-_FAULT_POLL_INTERVAL_S = 1.0  # Captured graph replays run no Python.
+_FAULT_POLL_INTERVAL_S = 1.0  # Wall clock: captured graph replays run no python.
 _FAULT_POLL_SETTLE_S = 30.0  # A width must hold this long before its marks are read.
 _FAULT_HEARTBEAT_STALE_S = 10.0  # An unchanged peer tick counts as stopped.
 
@@ -255,10 +255,39 @@ class EPBuffer:
 
     @classmethod
     def _mask_unwired(cls, state, ranks: list) -> None:
+        # Mask peerless slots so a capacity-wide dispatch does not wait on them.
         if not ranks:
             return
         for rank in ranks:
-            state.buffer.update_mask_buffer(rank, True)
+            try:
+                state.buffer.update_mask_buffer(rank, True)
+            except Exception:
+                # A disconnect may already have masked it; the readback decides.
+                logger.debug(
+                    "[Elastic EP][mooncake] could not mask rank %d",
+                    rank,
+                    exc_info=True,
+                )
+        # The readback syncs, which a capture cannot take.
+        inst = ElasticEPStateManager.instance()
+        if inst is not None and inst.active_ranks is not None:
+            device = inst.active_ranks.device
+        elif torch.cuda.is_available() and torch.cuda.is_initialized():
+            device = torch.device("cuda")
+        else:
+            device = torch.device("cpu")
+        if is_device_stream_capturing(device):
+            return
+        width = state.buffer.group_size
+        mask = torch.zeros(width, dtype=torch.int32, device=device)
+        state.buffer.query_mask_buffer(mask)
+        unmasked = [r for r in ranks if r < width and not int(mask[r])]
+        if unmasked:
+            logger.warning(
+                "[Elastic EP][mooncake] ranks %s are still unmasked; a capacity-wide "
+                "dispatch will wait on them",
+                unmasked,
+            )
 
     @classmethod
     def _disconnect_ranks(cls, state, ranks: list) -> None:

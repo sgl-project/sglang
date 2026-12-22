@@ -66,6 +66,9 @@ class _TrackingElasticBuffer:
         self.mask_updates.append((rank, masked))
         self.mask[rank] = int(masked)
 
+    def query_mask_buffer(self, output):
+        output.copy_(torch.tensor(self.mask, dtype=torch.int32, device=output.device))
+
 
 class TestMooncakeEPBuffer(CustomTestCase):
     def _buffer_args(self):
@@ -245,6 +248,35 @@ class TestMooncakeEPBuffer(CustomTestCase):
             self.assertEqual((state.connected_ep_size, state.dispatch_ep_size), (4, 4))
             wired.assert_called_once_with(4)
 
+    def test_mask_unwired_ignores_error_on_already_masked_slot(self):
+        buffer = _TrackingElasticBuffer(rank=0, capacity=4)
+        buffer.connect_ranks([1, 2])
+        buffer.disconnect_ranks([2])
+        buffer.mask[3] = 0
+
+        def update_mask_buffer(rank, masked):
+            if rank == 2:
+                raise RuntimeError("slot already disconnected")
+            buffer.mask_updates.append((rank, masked))
+            buffer.mask[rank] = int(masked)
+
+        buffer.update_mask_buffer = update_mask_buffer
+        state = SimpleNamespace(buffer=buffer)
+        with patch.object(mooncake_mod.logger, "warning") as warning:
+            EPBuffer._mask_unwired(state, [2, 3])
+        self.assertEqual(buffer.mask, [0, 0, 1, 1])
+        warning.assert_not_called()
+
+    def test_mask_unwired_warns_when_readback_still_unmasked(self):
+        buffer = _TrackingElasticBuffer(rank=0, capacity=4)
+        buffer.connect_ranks([1, 2, 3])
+        buffer.update_mask_buffer = lambda rank, masked: None
+        state = SimpleNamespace(buffer=buffer)
+        with self.assertLogs(mooncake_mod.logger, level="WARNING") as caught:
+            EPBuffer._mask_unwired(state, [3])
+        self.assertEqual(len(caught.records), 1)
+        self.assertIn("[3]", caught.output[0])
+
 
 class _FakeEPLBManager:
     def __init__(self):
@@ -268,7 +300,6 @@ class _FakeElasticMooncakeBuffer:
         self._mask = torch.zeros(capacity, dtype=torch.int32)
         self._faulted_rank = faulted_rank
         self.queries = 0
-        self.updates = []
 
     def _discover_fault(self):
         self._mask[self._faulted_rank] = 1
