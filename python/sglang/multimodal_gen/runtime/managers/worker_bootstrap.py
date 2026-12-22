@@ -175,6 +175,13 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
 
         server_args = spec.server_args.materialize()
 
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        # Importing gpu_worker can initialize the NPU via Triton autotuning.
+        # CANN 9.2 must see MindIE-SD's custom operators before that happens.
+        if current_platform.is_npu():
+            _preload_mindiesd(server_args)
+
         # Resolve the function from its module after hook application. A ``from``
         # binding created earlier would retain the unpatched callable.
         from sglang.multimodal_gen.runtime.managers import gpu_worker
@@ -185,6 +192,18 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
         server_args=server_args,
         pipe_writer=spec.pipe_writer,
     )
+
+
+def _preload_mindiesd(server_args: ServerArgs) -> None:
+    backends = set(server_args.component_attention_backends.values())
+    backends.add((server_args.attention_backend or "").lower())
+    for roles in server_args.component_attention_backend_roles.values():
+        backends.update(roles.values())
+    precision = (server_args.attention_backend_config or {}).get("precision")
+    if "ascend_sparse_attn" in backends or (
+        "fa" in backends and precision not in (None, "bf16")
+    ):
+        import mindiesd  # noqa: F401
 
 
 def _enable_peer_access_early(device: int, peers: tuple[int, ...]) -> None:
@@ -261,7 +280,7 @@ def bootstrap_http_server_process(
         load_plugins()
         apply_plugin_hooks()
 
-        from sglang.multimodal_gen.runtime import launch_server
+        from sglang.multimodal_gen.runtime.entrypoints import launch_server
 
         materialized = server_args.materialize()
 
