@@ -317,7 +317,9 @@ def handle_sail_backends(server_args: Any):
     if not get_platform().is_sail:
         return
     from sglang.srt.configs.model_config import is_deepseek_dsa
+    from sglang.srt.hardware_backend.sail.kernels.kda import configure_pla
 
+    configure_pla()
     _disable_sail_unsupported_mhc_paths()
 
     if not envs.SGLANG_SAIL_DEEPGEMM_DENSE.is_set():
