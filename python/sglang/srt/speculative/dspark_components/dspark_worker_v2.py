@@ -1489,9 +1489,11 @@ class DSparkWorkerV2(BaseSpecWorker):
             and can_run_cuda_graph
             and (run_compact or self._verify_planner.mode_value == "static")
         )
-        layout = logits_output.next_token_logits_layout
+        logits_layout = logits_output.next_token_logits_layout
         target_shard = (
-            layout.vocab if layout is not None and layout.kind == "vocab" else None
+            logits_layout.vocab
+            if logits_layout is not None and logits_layout.kind == "vocab"
+            else None
         )
         if target_shard is not None and not self._keeps_target_vocab_shards(
             verify=verify, draft_block=draft_block
