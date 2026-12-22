@@ -2,6 +2,8 @@ import os
 import subprocess
 import sys
 
+import pytest
+
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -58,3 +60,7 @@ def test_native_fp8_fallback_uses_value_only_reduction():
         text=True,
     )
     assert result.returncode == 0, result.stderr[-3000:]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
