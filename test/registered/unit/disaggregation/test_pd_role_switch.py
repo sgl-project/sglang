@@ -213,6 +213,24 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
             Scheduler.handle_pd_role_switch(s, PdRoleSwitchReqInput(new_role="decode"))
         s.teardown_disaggregation.assert_not_called()
 
+    def test_non_ep_capture_error_after_teardown_requires_restart(self):
+        s = self._scheduler(DisaggregationMode.PREFILL)
+        s.device = "cuda"
+        s.tp_worker.needs_decode_cuda_graph_capture.return_value = True
+        s.tp_worker.ensure_decode_cuda_graphs.side_effect = RuntimeError(
+            "capture failed"
+        )
+        with patch.object(role_switch, "get_available_gpu_memory", return_value=2.0):
+            out = Scheduler.handle_pd_role_switch(
+                s,
+                PdRoleSwitchReqInput(new_role="decode", decode_cuda_graph_memory_gb=1),
+            )
+        self.assertFalse(out.success)
+        self.assertFalse(out.safe_to_restore)
+        self.assertTrue(s._pd_role_switch_unhealthy)
+        self.assertFalse(s._event_loop_should_restart)
+        self.assertIn("capture failed", out.message)
+
     def test_ep_uses_only_the_agreed_capture_plan(self):
         s = self._scheduler(DisaggregationMode.PREFILL)
         s.device = "cuda"
