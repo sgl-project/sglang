@@ -272,6 +272,8 @@ class TestMambaFreedTrackIndicesCPU(unittest.TestCase):
                 req_index_to_mamba_ping_pong_track_buffer_mapping=mapping
             ),
         )
+        set_mamba_track_indices_from_reqs(batch, [1, 0])
+        self.assertEqual(batch.mamba_track_indices.tolist(), [8, 11])
         set_mamba_track_indices_from_reqs(batch, [1, -1])
         self.assertEqual(batch.mamba_track_indices.tolist(), [8, 0])
 
