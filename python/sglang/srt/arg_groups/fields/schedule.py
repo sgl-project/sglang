@@ -364,3 +364,27 @@ class Schedule(msgspec.Struct):
             "pipeline parallelism."
         ),
     ] = None
+    wave_prefill_size: A[
+        int,
+        (
+            "Target wave size W for time-division prefill/decode isolation "
+            "(Wave Prefill). When >= 2 (with chunked prefill enabled), while "
+            "no request is decoding the scheduler stages up to W long-prompt "
+            "requests by prefilling each request up to a tail reserve, then "
+            "launches all W tail chunks in a single synchronized prefill batch "
+            "so they enter pure batched decode together; while any request is "
+            "decoding, new prefills are deferred until the active wave "
+            "finishes. 0 (default) or 1 disables Wave Prefill. Not supported "
+            "with pipeline parallelism, attention DP, or PD disaggregation."
+        ),
+    ] = 0
+    wave_ttft_budget_ms: A[
+        float,
+        (
+            "Optional wall-clock staging budget (ms) for --wave-prefill-size. "
+            "Once at least one request is staged in a wave, staging stops "
+            "early and launches the staged wave if elapsed staging time plus "
+            "the projected prefill time of the next queued request exceeds "
+            "this budget. 0 (default) disables the TTFT budget cap."
+        ),
+    ] = 0.0
