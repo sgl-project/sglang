@@ -1003,14 +1003,11 @@ def fused_gdn_prefill_prepare(
     num_v_heads: int,
     head_qk: int,
     head_v: int,
-    eps: float = 1e-6,
 ):
     """HIP extend helper: split/normalize QKV and gates with identity row map.
 
     Thin wrapper over `_prepare_gdn_prefill` for the equal-QK-head extend path.
-    `eps` is accepted for call-site compatibility; the shared kernel uses 1e-6.
     """
-    del eps
     token_indices = torch.arange(
         mixed_qkv.shape[0], device=mixed_qkv.device, dtype=torch.int32
     )

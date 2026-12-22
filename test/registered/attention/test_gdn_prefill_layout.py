@@ -399,6 +399,69 @@ class TestGdnContracts(CustomTestCase):
         self.assertTrue(self._forwarded_norm_switch())
         self.assertFalse(self._forwarded_norm_switch(use_qk_l2norm_in_kernel=False))
 
+    def test_fused_prepare_dispatch_guards(self):
+        from sglang.srt.layers.attention.linear import gdn_backend
+        from sglang.srt.layers.attention.linear.kernels.gdn_triton import (
+            TritonGDNKernel,
+        )
+
+        class _OwnGates(gdn_backend.GDNAttnBackend):
+            @staticmethod
+            def _prefill_gates(layer, a, b):
+                raise AssertionError("not called")
+
+        def fused(cls=gdn_backend.GDNAttnBackend, kernel=TritonGDNKernel(), **over):
+            backend = object.__new__(cls)
+            backend.kernel_dispatcher = SimpleNamespace(extend_kernel=kernel)
+            backend._use_strided_target_verify_qkv = over.pop("strided", False)
+            # Qwen3.8-Flash-Next TP2: 8 Q/K heads, 24 V heads, head dim 128.
+            heads = dict(num_q_heads=8, num_k_heads=8, num_v_heads=24)
+            dims = dict(head_q_dim=128, head_k_dim=128, head_v_dim=128)
+            layer = SimpleNamespace(**{**heads, **dims, **over})
+            layer.q_dim = layer.num_q_heads * layer.head_q_dim
+            layer.k_dim = layer.num_k_heads * layer.head_k_dim
+            layer.v_dim = layer.num_v_heads * layer.head_v_dim
+            return backend._use_fused_prefill_prepare(layer)
+
+        with mock.patch.object(gdn_backend, "is_hip", return_value=True):
+            self.assertTrue(fused())
+            self.assertFalse(fused(cls=_OwnGates))
+            self.assertFalse(fused(kernel=object()))
+            self.assertFalse(fused(strided=True))
+            # Flash-Next TP1: qkv_dim 10240 exceeds the fused split width.
+            self.assertFalse(fused(num_q_heads=16, num_k_heads=16, num_v_heads=48))
+            self.assertFalse(fused(num_q_heads=16))
+            self.assertFalse(fused(head_q_dim=64))
+        with mock.patch.object(gdn_backend, "is_hip", return_value=False):
+            self.assertFalse(fused())
+
+    def test_chunk_o_tuning_only_on_gfx950(self):
+        from sglang.kernels.ops.attention.fla import chunk_o
+
+        q = k = torch.zeros(1, 64, 2, 128)
+        v = torch.zeros(1, 64, 2, 128)
+        h = torch.zeros(1, 1, 2, 128, 128)
+        g = torch.zeros(1, 64, 2)
+
+        def launch(gfx950, **kwargs):
+            kernel = mock.MagicMock()
+            with (
+                mock.patch.object(chunk_o, "is_gfx95_supported", return_value=gfx950),
+                mock.patch.object(chunk_o, "chunk_fwd_kernel_o", kernel),
+                mock.patch.object(chunk_o.torch, "empty_like", wraps=torch.empty_like),
+                mock.patch.object(chunk_o.torch, "zeros_like", wraps=torch.zeros_like),
+            ):
+                chunk_o.chunk_fwd_o(q, k, v, h, **kwargs)
+                call = kernel.__getitem__.return_value.call_args.kwargs
+                config = tuple(call[n] for n in ("BK", "BV", "num_warps", "num_stages"))
+                return config, chunk_o.torch.empty_like.called
+
+        upstream = ((128, 64, 4, 2), False)
+        self.assertEqual(launch(True, g=g), ((64, 128, 2, 3), True))
+        # MI300 and other targets keep the upstream launch and zero-filled output.
+        self.assertEqual(launch(False, g=g), upstream)
+        self.assertEqual(launch(True, g=None), upstream)
+
 
 if __name__ == "__main__":
     unittest.main()

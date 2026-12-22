@@ -12,7 +12,7 @@ from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.op import exp, safe_exp
 from sglang.kernels.ops.attention.fla.utils import check_shared_mem, is_nvidia_hopper
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.utils import is_hip, use_gfx115_kernels
+from sglang.srt.utils import is_gfx95_supported, use_gfx115_kernels
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
@@ -278,7 +278,8 @@ def chunk_fwd_o(
 
     if (out is None) != (output_indices is None):
         raise ValueError("out and output_indices must be supplied together")
-    use_hip_gdn_tuning = is_hip() and g is not None and K == V == 128
+    # Measured on gfx950 only; other targets keep the upstream launch.
+    use_hip_gdn_tuning = is_gfx95_supported() and g is not None and K == V == 128
     if out is None:
         o = torch.empty_like(v) if use_hip_gdn_tuning else torch.zeros_like(v)
     else:

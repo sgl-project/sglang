@@ -50,7 +50,7 @@ def _select_chunk_h_config(
 
     Other targets keep the configured default (BV 32, 4 warps, 2 stages); MI300
     also needs it to fit three stages in 64 KiB LDS. On gfx950 the grid is
-    (cdiv(V, BV), N * H) and every program re-reads k and w for its V slice, so
+    (N * H, cdiv(V, BV)) and every program re-reads k and w for its V slice, so
     BV is the widest tile that still fills three quarters of the CUs. Narrower
     tiles only add redundant loads, wider ones leave CUs idle. A long recurrence
     on a grid that does not already fill the device takes three stages, and the
