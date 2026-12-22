@@ -237,8 +237,6 @@ def _jit_sparse_module(
     pass_through_device_locs: bool = False,
     late_bound_host_base: bool = False,
 ) -> Module:
-    # The four bool flags are compile-time kernel flags; the all-False
-    # private-host instantiation stays byte-identical.
     template_args = make_cpp_args(
         block_size,
         num_top_k,
@@ -366,6 +364,18 @@ def _load_cache_to_device_buffer_mla(
         f"hot_buffer_size ({hot_buffer_size}) must be >= num_top_k ({num_top_k})"
     )
 
+    if (
+        top_k_tokens.ndim != 2
+        or top_k_tokens.shape[1] != num_top_k
+        or top_k_device_locs.shape != top_k_tokens.shape
+        or top_k_tokens.dtype != torch.int32
+        or top_k_device_locs.dtype != torch.int32
+        or top_k_tokens.stride(1) != 1
+        or top_k_device_locs.stride(1) != 1
+    ):
+        raise ValueError(
+            "HiSparse top-k must be int32 [batch, num_top_k] with contiguous columns."
+        )
     record_miss_plan = miss_src is not None
     # Both extra sources are opt-in per caller: passing the tensor compiles that
     # branch in, omitting it keeps the two-source private-host kernel.

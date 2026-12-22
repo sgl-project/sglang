@@ -147,7 +147,6 @@ fn insert_overlap_default_consumes_nothing() {
             session_id: None,
             track_adopted_ranges: false,
         },
-        false,
         &mut InsertResult::default(),
         &mut Vec::new(),
     );
@@ -382,6 +381,12 @@ fn reused_drivers_count_the_configured_components_backing() {
         assert_eq!(counted.reclaimable_value_len(core.arena.node(root)), 0);
         assert_eq!(core.component_evictable_size(component_type), counted_len);
         core.try_sanity_check(&[], &[]).unwrap();
+        if component_type == FULL {
+            assert_eq!(
+                core.mark_write_back_queued(node_id, Vec::new()).unwrap(),
+                counted_len
+            );
+        }
 
         // These ordinary drivers must consult their configured wrapper's count.
         let receipt =
