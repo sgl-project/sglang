@@ -76,10 +76,12 @@ def test_fp32_lm_head_keeps_logical_cpu_weight_layout(
     torch.testing.assert_close(model.lm_head.weight, checkpoint.float(), rtol=0, atol=0)
 
     hidden = torch.randn(3, 64, dtype=torch.bfloat16)
-    processor = object.__new__(LogitsProcessor)
-    torch.nn.Module.__init__(processor)
-    processor.use_fp32_lm_head = True
-    actual = processor._compute_lm_head(hidden, model.lm_head)
+    processor = SimpleNamespace(
+        use_fp32_lm_head=True,
+        use_fp32_lm_head_output=False,
+        rl_on_policy_target=None,
+    )
+    actual = LogitsProcessor._compute_lm_head(processor, hidden, model.lm_head)
     expected = torch.nn.functional.linear(hidden.float(), checkpoint.float())
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 

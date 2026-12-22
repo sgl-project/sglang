@@ -16,7 +16,7 @@ from sglang.srt.models import hunyuan_v3
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=3, suite="stage-a-test-cpu-intel")
+register_cpu_ci(est_time=3, suite="extra-test-cpu-intel")
 
 
 class _StubHYV3ModelWithEmbed(torch.nn.Module):
@@ -154,9 +154,7 @@ class TestHy3FP32LMHead(unittest.TestCase):
                             tp_size=tp_size,
                             rank=rank,
                         ),
-                        patch.object(
-                            hunyuan_v3, "HYV3Model", _StubHYV3ModelWithEmbed
-                        ),
+                        patch.object(hunyuan_v3, "HYV3Model", _StubHYV3ModelWithEmbed),
                         patch.object(
                             hunyuan_v3,
                             "LogitsProcessor",
@@ -276,9 +274,7 @@ class TestHy3FP32LMHead(unittest.TestCase):
             torch.device("cpu"),
         ):
             gpu_model = hunyuan_v3.HYV3ForCausalLM(config)
-            self.assertIs(
-                gpu_model.lm_head.weight, gpu_model.model.embed_tokens.weight
-            )
+            self.assertIs(gpu_model.lm_head.weight, gpu_model.model.embed_tokens.weight)
             self.assertEqual(gpu_model.lm_head.weight.dtype, torch.bfloat16)
 
     def test_checkpoint_head_precision_and_cpu_layout(self):
