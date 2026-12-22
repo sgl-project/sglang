@@ -2,9 +2,9 @@
 
 import json
 
-from sglang.srt.entrypoints.openai.protocol import Function, Tool
 from sglang.srt.function_call.hermes_detector import HermesDetector
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.function_call_fixtures import function_tool, weather_and_search_tools
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(2, "base-a-test-cpu")
@@ -12,43 +12,7 @@ register_cpu_ci(2, "base-a-test-cpu")
 
 class TestHermesDetector(CustomTestCase):
     def setUp(self):
-        self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    description="Get weather information",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "city": {"type": "string", "description": "City name"},
-                            "unit": {
-                                "type": "string",
-                                "enum": ["celsius", "fahrenheit"],
-                            },
-                        },
-                        "required": ["city"],
-                    },
-                ),
-            ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="search",
-                    description="Search the web",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "query": {
-                                "type": "string",
-                                "description": "Search query",
-                            },
-                        },
-                        "required": ["query"],
-                    },
-                ),
-            ),
-        ]
+        self.tools = weather_and_search_tools()
         self.detector = HermesDetector()
 
     # ==================== has_tool_call Tests ====================
@@ -174,17 +138,7 @@ class TestHermesDetector(CustomTestCase):
 
     def test_streaming_zero_arg_call_followed_by_arg_call(self):
         detector = HermesDetector()
-        tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_time",
-                    description="Get current time",
-                    parameters={"type": "object", "properties": {}},
-                ),
-            ),
-            *self.tools,
-        ]
+        tools = [function_tool(name="get_time"), *self.tools]
         stream = (
             '<tool_call>{"name": "get_time"}</tool_call>'
             '<tool_call>{"name": "get_weather", "arguments": {"city": "Tokyo"}}</tool_call>'

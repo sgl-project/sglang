@@ -7,7 +7,7 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for Qwen3-Next-80B-A3B-Instruct on the Ascend NPU. For environment setup, model weight download, feature configuration, and deployment instructions, etc., see the [Qwen3-Next-80B-A3B-Instruct Model Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_next_80b_a3b_instruct).
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count within one deployment instance; see [Cards, dies, and parallelism](/docs/hardware-platforms/ascend-npus/reference/glossary#cards-dies-and-parallelism) for details.
 </Note>
 
 <Warning>
@@ -19,20 +19,20 @@ The optimal configurations on this page are validated with the image `quay.io/as
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Qwen3-Next-80B-A3B-Instruct | A3 Series Products | 1 | PD Mixed | 3.5k+1.5k | 20ms | W8A8 INT8 | [Optimal Configuration](#qwen3-next-80b-a3b-instruct-w8a8-1p-in3k5-out1k5-20ms) |
-| Qwen3-Next-80B-A3B-Instruct | A3 Series Products | 2 | PD Mixed | 6k+1.5k | 15.62ms | W8A8 INT8 | [Optimal Configuration](#qwen3-next-80b-a3b-instruct-w8a8-2p-in6k-out1k5-bs16) |
+| Qwen3-Next-80B-A3B-Instruct | A3 Series Products | 1 | PD Mixed | 3.5k+1.5k | 20ms | W8A8 INT8 | [Optimal Configuration](#qwen3-next-80b-a3b-instruct-w8a8-1card-in3k5-out1k5-20ms) |
+| Qwen3-Next-80B-A3B-Instruct | A3 Series Products | 2 | PD Mixed | 6k+1.5k | 15.62ms | W8A8 INT8 | [Optimal Configuration](#qwen3-next-80b-a3b-instruct-w8a8-2cards-in6k-out1k5-bs16) |
 
 ### High Throughput
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Qwen3-Next-80B-A3B-Instruct | A3 Series Products | 2 | PD Mixed | 3.5k+1.5k | 50ms | W8A8 INT8 | [Optimal Configuration](#qwen3-next-80b-a3b-instruct-w8a8-2p-in3k5-out1k5-50ms) |
+| Qwen3-Next-80B-A3B-Instruct | A3 Series Products | 2 | PD Mixed | 3.5k+1.5k | 50ms | W8A8 INT8 | [Optimal Configuration](#qwen3-next-80b-a3b-instruct-w8a8-2cards-in3k5-out1k5-50ms) |
 
 ## Optimal Configuration
 
 <a id="single-node-pd-mixed" title="Referenced by external docs. Verify before removing."></a>
 
-### Qwen3-Next-80B-A3B-Instruct W8A8 1P IN3K5 OUT1K5 20ms
+### Qwen3-Next-80B-A3B-Instruct W8A8 1Card IN3K5 OUT1K5 20ms
 
 **Model**: Qwen3-Next-80B-A3B-Instruct
 
@@ -145,7 +145,7 @@ python -m sglang.benchmark.server_traffic \
     --seed 1
 ```
 
-### Qwen3-Next-80B-A3B-Instruct W8A8 2P IN3K5 OUT1K5 50ms
+### Qwen3-Next-80B-A3B-Instruct W8A8 2Cards IN3K5 OUT1K5 50ms
 
 **Model**: Qwen3-Next-80B-A3B-Instruct
 
@@ -260,7 +260,7 @@ python -m sglang.benchmark.server_traffic \
     --seed 1
 ```
 
-### Qwen3-Next-80B-A3B-Instruct W8A8 2P IN6K OUT1K5 BS16
+### Qwen3-Next-80B-A3B-Instruct W8A8 2Cards IN6K OUT1K5 BS16
 
 **Model**: Qwen3-Next-80B-A3B-Instruct
 
