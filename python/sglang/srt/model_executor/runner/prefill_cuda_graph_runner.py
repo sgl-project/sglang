@@ -1644,14 +1644,18 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         ``capture_hidden_mode=None`` when unknown at the call site (it is
         rank-uniform; forward-time-only checking cannot split the group).
         """
+        # Multimodal replay for the Qwen4-Exp HC target runner is validated on NPU.
+        qwen_bcg = self._qwen_bcg_hc_sidechannel and is_npu()
         if getattr(
             self, "enable_cp_bcg_capture", False
         ) and not self.prefill_cp_bcg_input.allows_replay(
             batch_size, num_tokens, prefix_lens, contains_mm_inputs
         ):
             return False
-        if contains_mm_inputs and (
-            self._qwen_bcg_hc_sidechannel or self._qwen_bcg_mtp_draft
+        if (
+            contains_mm_inputs
+            and not qwen_bcg
+            and (self._qwen_bcg_hc_sidechannel or self._qwen_bcg_mtp_draft)
         ):
             return False
         # Full replay bypasses forward_extend's Python image-mask guard.
@@ -1673,7 +1677,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return False
         if is_mixed and getattr(self, "prefer_eager_mixed_prefill", False):
             return False
-        if input_embeds is not None:
+        if input_embeds is not None and not qwen_bcg:
             return False
         if replace_embeds is not None:
             return False
@@ -1684,6 +1688,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # which this rank's vote cannot see.
         if (
             self._captured_mha_companion
+            and not (qwen_bcg and not get_flags().dp.prefill_graph_has_dp_gather)
             and prefix_lens is not None
             and any(prefix_lens)
         ):
