@@ -719,6 +719,23 @@ class TestPrepareServerArgs(CustomTestCase):
                     chunked_prefill_size=-1,
                 ).check_server_args()
 
+    def test_gc_freeze_batch_trigger_rejects_invalid_values(self):
+        for kwargs, message in (
+            (dict(gc_freeze_after_batches=-1), "must be >= 0"),
+            (dict(gc_freeze_every_batches=-1), "must be >= 0"),
+            (dict(gc_freeze_every_batches=70), "requires --gc-freeze-after-batches"),
+        ):
+            with (
+                self.subTest(**kwargs),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                ServerArgs(
+                    model_path="dummy",
+                    served_model_name="dummy",
+                    chunked_prefill_size=-1,
+                    **kwargs,
+                ).check_server_args()
+
     def test_disable_multimodal_rejects_enable_multimodal(self):
         with self.assertRaisesRegex(
             ValueError, "--disable-multimodal cannot be combined"
@@ -6644,6 +6661,7 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         "checkpoint_prepare_on_startup": ["--checkpoint-prepare-on-startup"],
         "return_input_ids": ["--return-input-ids"],
         "return_output_ids": ["--return-output-ids"],
+        "speculative_token_map_record": ["--speculative-token-map-record"],
     }
 
     @staticmethod
