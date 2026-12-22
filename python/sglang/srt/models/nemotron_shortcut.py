@@ -917,6 +917,8 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
         return (
             (not self.has_vision and name.startswith(self.vision_weight_prefixes))
             or ".mtp." in name
+            # The separate video embedder; video inputs are not served.
+            or name.startswith("model.video_patch_conv.")
             # NVFP4 KV-cache global scales; an FP8 KV cache runs at scale 1.
             or name.endswith(".k_scale")
             or name.endswith(".v_scale")
