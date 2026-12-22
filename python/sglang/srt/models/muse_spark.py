@@ -735,6 +735,7 @@ class MuseSpark1xAttention(nn.Module):
         self,
         output: torch.Tensor,
         o_gate: Optional[torch.Tensor],
+        *,
         gate_ready: bool = True,
     ) -> torch.Tensor:
         """Plugin hook point; keep the signature stable."""

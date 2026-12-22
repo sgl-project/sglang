@@ -486,7 +486,7 @@ class TestPluginFacingNames(CustomTestCase):
             MuseSparkTextForCausalLM.exit_gather_taps: {"num_tokens"},
             MuseSpark1xAttention.qk_norm_store: set(),
             MuseSpark1xAttention.attend: {"kv_stored"},
-            MuseSpark1xAttention.o_norm_gate: set(),
+            MuseSpark1xAttention.o_norm_gate: {"gate_ready"},
             MuseSpark1xAttention.output_projection: set(),
             MuseSpark1xAttention.fused_kv_store: set(),
             MuseSpark1xMoE.router_input: set(),
