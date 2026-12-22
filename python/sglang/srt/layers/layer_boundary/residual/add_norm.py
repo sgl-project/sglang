@@ -55,6 +55,7 @@ _is_sm90_supported = _is_cuda and get_platform().is_sm90
 _is_sm100_supported = _is_cuda and get_platform().is_sm100
 _use_aiter = use_aiter()
 if _use_aiter:
+    from sglang.kernels.ops.gemm.smallm_fp8_blockscale_gfx942 import prefers_bf16_input
     from sglang.kernels.ops.layernorm.dsr1_norm_quant_gfx942 import (
         try_add_rmsnorm_quant,
     )
@@ -276,6 +277,7 @@ def _update_and_read_residual_dsr1_gfx942(
         residual is not None
         and post_residual_addition is None
         and not isinstance(norm, GemmaRMSNorm)
+        and not prefers_bf16_input(hidden_states.shape[0])
     ):
         out = try_add_rmsnorm_quant(
             hidden_states, residual, norm.weight, norm.variance_epsilon

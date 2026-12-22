@@ -78,12 +78,12 @@ class TestSmallMFp8BlockscaleGfx942(CustomTestCase):
     def test_prequantized_input_bit_identical(self):
         (n, k), tiles = next(iter(B.SHAPES_TILED_QUANTIZED.items()))
         wq, ws = _w(n, k)
-        for m in (16, 17, 32, 33, 64, 65, 144, 145, 256, 257):
+        for m in (*range(1, 18), 32, 33, 64, 65, 144, 145, 256, 257):
             for kind in ("randn", "range"):
                 q, s = B._per1x128_quant()(_x(m, k, kind))
-                xs = s.t().contiguous().t()
+                xs = torch.as_strided(s.t().flatten(), s.shape, (1, m))
                 out = B.try_smallm_fp8_bs_linear(q, wq, ws, xs)
-                self.assertEqual(out is None, not 17 <= m <= 256, f"{m=}")
+                self.assertEqual(out is None, m > 256, f"{m=}")
                 self.assertIsNone(B.try_smallm_fp8_bs_linear(q, wq, ws, s.clone()))
                 with mock.patch.dict(os.environ, OFF):
                     ref = fp8_utils.aiter_w8a8_block_fp8_linear(

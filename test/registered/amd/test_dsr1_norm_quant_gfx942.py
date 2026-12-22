@@ -66,6 +66,20 @@ class TestDsr1NormQuantGfx942(CustomTestCase):
                 ref = _linear(out, w_qkv_a)
                 self.assertTrue(torch.equal(_linear(q, w_qkv_a, scale), ref), f"{m=}")
 
+    def test_small_m_keeps_bf16_norm(self):
+        from sglang.srt.layers.layer_boundary.residual import add_norm
+        from sglang.srt.layers.layernorm import RMSNorm
+
+        norm = RMSNorm(D.HIDDEN, EPS).to("cuda", torch.bfloat16)
+        for m, smallm, quantized in ((1, 1, 0), (8, 1, 0), (9, 1, 1), (1, 0, 1)):
+            x = _x(m, D.HIDDEN, "randn")
+            env = {"SGLANG_ROCM_SMALLM_FP8_BS": str(smallm)}
+            with torch.no_grad(), mock.patch.dict(os.environ, env):
+                out, _ = add_norm._update_and_read_residual_dsr1_gfx942(
+                    norm, x, x, None
+                )
+            self.assertEqual(isinstance(out, tuple), bool(quantized), f"{m=} {env}")
+
     def test_qk_rmsnorm_quant(self):
         from aiter.ops.enum import QuantType
         from aiter.ops.fused_qk_rmsnorm_group_quant import fused_qk_rmsnorm

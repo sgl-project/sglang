@@ -103,6 +103,9 @@ SHAPES_TILED = {
         ),
     ),
     (2112, 7168): (
+        Tile(1, 4, "smallm_fp8_bs_gfx942_n2112_k7168_q_m8.co", 16, 576, 2, True, True),
+        Tile(5, 8, "smallm_fp8_bs_gfx942_n2112_k7168_q_m8.co", 16, 640, 2, True, True),
+        Tile(9, 16, "smallm_fp8_bs_gfx942_n2112_k7168_m16.co", 16, 768, 2, False, True),
         Tile(
             17, 32, "smallm_fp8_bs_gfx942_n2112_k7168_m32.co", 16, 512, 2, False, False
         ),
@@ -143,7 +146,11 @@ SHAPES_TILED = {
     ),
 }
 SHAPES_TILED_QUANTIZED = {
-    (2112, 7168): SHAPES_TILED[2112, 7168][:2]
+    (2112, 7168): (
+        Tile(1, 4, "smallm_fp8_bs_gfx942_n2112_k7168_m16.co", 16, 576, 2, False, True),
+        Tile(5, 8, "smallm_fp8_bs_gfx942_n2112_k7168_m16.co", 16, 640, 2, False, True),
+    )
+    + SHAPES_TILED[2112, 7168][2:5]
     + (
         Tile(
             65,
@@ -235,6 +242,10 @@ def _kernel(key, co, name, device):
             logger.warning("smallm_fp8_bs_gfx942 %s disabled: %s", key, e)
             return None
     return fn or None
+
+
+def prefers_bf16_input(M):
+    return M <= 8 and envs.SGLANG_ROCM_SMALLM_FP8_BS.get()
 
 
 def try_smallm_fp8_bs_linear(x, WQ, w_scale, x_scale=None):
