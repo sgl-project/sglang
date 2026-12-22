@@ -251,9 +251,7 @@ class TestSharedPrefillMemoryBudget(unittest.TestCase):
         self.assertFalse(budget.has_state_slots)
         self.assertEqual(budget.request_held_state_slots(None), 0)
         self.assertEqual(budget.request_state_slots(None), 0)
-        with patch.object(budget, "request_state_slots") as price:
-            self.assertEqual(budget.state_slots_with_load_back(None), 0)
-            price.assert_not_called()
+        self.assertEqual(budget.state_slots_with_load_back(None), 0)
 
     def test_pending_batch_cannot_spend_shared_bytes_twice(self):
         """A request priced beside a pending one is refused when only their

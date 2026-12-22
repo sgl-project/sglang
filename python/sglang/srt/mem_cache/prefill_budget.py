@@ -281,7 +281,11 @@ class PrefillBudget:
         return self._state.pending_request_slots(self.tree_cache.req_to_token_pool, req)
 
     def state_slots_with_load_back(self, req) -> int:
-        """Price a fresh match. After restore only request_state_slots remain."""
+        """Price the working state and the current restore together.
+
+        Continuing chunks need only the request slots. The cache allocates
+        future copy-on-write checkpoints when it saves them.
+        """
         if not self.has_state_slots:
             return 0
         slots = self.request_state_slots(req)
@@ -292,14 +296,14 @@ class PrefillBudget:
         direct_hit = linker is not None and linker.has_hit(req.rid) is True
         # A direct linker load can write into the working slot already priced.
         shared = int(direct_hit and not req.kv.holds_mamba)
-        return slots + max(0, req.mamba_host_hit_length - shared)
+        return slots + req.mamba_host_hit_length - shared
 
     def defer_for_state_slots(self, req) -> None:
         cache = self._unified_cache
         if cache is not None and cache.buffer_pipeline is not None:
             cache.buffer_pipeline.defer_staged_admission(req, "mamba")
 
-    def full_load_back_tokens(self, req) -> int:
+    def full_load_back_charge(self, req) -> int:
         """Price the actual FULL transfer while the selected match is pinned."""
         cache = self._unified_cache
         if (

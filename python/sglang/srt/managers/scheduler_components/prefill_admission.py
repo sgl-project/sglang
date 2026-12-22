@@ -1320,7 +1320,7 @@ class PrefillAdder:
                     if isinstance(self.tree_cache, UnifiedRadixCache)
                     else nullcontext()
                 ):
-                    full_load_tokens = self.memory_budget.full_load_back_tokens(req)
+                    full_load_tokens = self.memory_budget.full_load_back_charge(req)
                     load_budget = dict(
                         state_slots=state_slots,
                         request_rows=self.memory_budget.request_rows(req),
