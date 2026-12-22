@@ -4305,7 +4305,9 @@ class DeepseekV4Model(nn.Module):
         )
         if not self.lora_bounded_replay:
             self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
-        if _is_gfx95_supported and envs.SGLANG_DSV4_TOKEN_PARALLEL_PREFILL.get():
+        if (
+            _is_gfx95_supported or _is_gfx942_supported
+        ) and envs.SGLANG_DSV4_TOKEN_PARALLEL_PREFILL.get():
             token_parallel.check_at_start_up(self)
 
     def get_input_embeddings(self) -> nn.Module:

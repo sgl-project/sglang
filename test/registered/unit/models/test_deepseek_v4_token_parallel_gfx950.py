@@ -1,13 +1,16 @@
-"""Row layout and collectives of DeepSeek-V4 token-parallel prefill on gfx950.
+"""Row layout and collectives of DeepSeek-V4 token-parallel prefill on gfx950 / gfx942.
 
-Four gloo ranks run the module's layout and collective helpers. Every gathered,
-reduce-scattered or selected row must equal the full-row reference bit for bit:
-the feature's accuracy rests on all gathers being exact, and on the exit gather
-returning exactly the tail rows the rest of the forward reads. Summed values are
-small integers, so fp32 / bf16 reductions are exact in any order.
+Four gloo ranks run the module's layout and collective helpers, through gfx942's
+ExactCollectives over a gloo stand-in for SGLang's TP GroupCoordinator (gfx950's
+INT4 reduce-scatter needs a GPU). Every gathered, reduce-scattered or selected row
+must equal the full-row reference bit for bit: the feature's accuracy rests on all
+gathers being exact, and on the exit gather returning exactly the tail rows the
+rest of the forward reads. Summed values are small integers, so fp32 / bf16
+reductions are exact in any order.
 
-A fake AITER engine checks the start-up path: the reduce-scatter engine is built
-with the mesh algorithm and preflighted, and a failed preflight fails the start.
+A fake AITER engine checks the start-up path: on gfx950 the reduce-scatter engine
+is built with the mesh algorithm and preflighted, and a failed preflight fails the
+start; gfx942 takes ExactCollectives and builds no AITER engine.
 """
 
 import socket
@@ -23,6 +26,7 @@ import torch.multiprocessing as mp
 
 from sglang.srt.models.deepseek_common.amd import deepseek_v4_token_parallel as tp
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
@@ -38,29 +42,28 @@ def _same(a: torch.Tensor, b: torch.Tensor) -> bool:
     )
 
 
-class _GlooCollectives(tp.Collectives):
-    """Exact all-gather of raw bytes; reduce-scatter as an fp32 all-reduce and a
-    slice (gloo has no reduce-scatter)."""
-
-    name = "gloo"
+class _GlooGroup:
+    """GroupCoordinator's all_gather_into_tensor / reduce_scatter_tensor on gloo: the
+    all-gather moves raw bytes; gloo has no reduce-scatter, so it is an fp32
+    all-reduce and this rank's slice."""
 
     def __init__(self):
-        self.world = dist.get_world_size()
-        self.rank = dist.get_rank()
+        self.world_size = dist.get_world_size()
+        self.rank_in_group = dist.get_rank()
 
-    def all_gather(self, out, inp):
-        o, i = tp.gather_view(out), tp.gather_view(inp.contiguous())
-        o = o.view(o.shape[0], -1).view(torch.uint8)
-        i = i.view(i.shape[0], -1).view(torch.uint8)
-        parts = list(o.chunk(self.world, 0))
+    def all_gather_into_tensor(self, output, input):
+        o = output.view(output.shape[0], -1).view(torch.uint8)
+        i = input.view(input.shape[0], -1).view(torch.uint8)
+        parts = list(o.chunk(self.world_size, 0))
         dist.all_gather(parts, i)
         for k, p in enumerate(parts):
             o[k * i.shape[0] : (k + 1) * i.shape[0]].copy_(p)
 
-    def reduce_scatter(self, out, inp):
-        full = inp.float().clone()
+    def reduce_scatter_tensor(self, output, input):
+        full = input.float().clone()
         dist.all_reduce(full)
-        out.copy_(full.chunk(self.world, 0)[self.rank].to(out.dtype))
+        chunk = full.chunk(self.world_size, 0)[self.rank_in_group]
+        output.copy_(chunk.to(output.dtype))
 
 
 class _AuxPacker:
@@ -151,6 +154,14 @@ def _check_gathers(comm, res):
         )
     )
     res.append(("packed scale", _same(got["scale"][:T].contiguous(), sc)))
+
+    # gfx942's latent has no fp8 grid: the bf16 normed q and the strided kv slice.
+    q16 = _full(4, (T, 64), torch.bfloat16)
+    q_got, kv_got = tp._gather_latent(
+        state=st, q_for_wqb=st.scatter(q16), kv=st.scatter(qkv)[:, 64:]
+    )
+    res.append(("bf16 latent q", _same(q_got, q16)))
+    res.append(("bf16 latent kv", _same(kv_got.contiguous(), qkv[:, 64:].contiguous())))
 
 
 def _check_reduce_scatter(comm, rank, res):
@@ -246,7 +257,7 @@ def _worker(rank, port, queue):
             rank=rank,
             world_size=WORLD,
         )
-        comm = _GlooCollectives()
+        comm = tp.ExactCollectives(_GlooGroup())
         res = []
         _check_layout(rank, res)
         _check_gathers(comm, res)
@@ -260,7 +271,7 @@ def _worker(rank, port, queue):
         queue.put((rank, None, traceback.format_exc()))
 
 
-class TestTokenParallelLayout(unittest.TestCase):
+class TestTokenParallelLayout(CustomTestCase):
     def test_rows_and_collectives_are_exact(self):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
@@ -308,19 +319,24 @@ class _FakeFlyQuickAllReduce:
         self.preflighted = True
 
 
-class TestReduceScatterStartUp(unittest.TestCase):
+class TestReduceScatterStartUp(CustomTestCase):
     def setUp(self):
+        super().setUp()
         quick_allreduce = ModuleType("aiter.ops.flydsl.quick_allreduce")
         quick_allreduce.FlyQuickAllReduce = _FakeFlyQuickAllReduce
         self.group = SimpleNamespace(world_size=WORLD, rank_in_group=1, cpu_group=None)
         runtime_context = ModuleType("sglang.srt.runtime_context")
         runtime_context.get_parallel = lambda: SimpleNamespace(tp_group=self.group)
+        # gfx950 unless a test says otherwise
+        self.utils = ModuleType("sglang.srt.utils")
+        self.utils.is_gfx95_supported = lambda: True
         modules = {
             "aiter": ModuleType("aiter"),
             "aiter.ops": ModuleType("aiter.ops"),
             "aiter.ops.flydsl": ModuleType("aiter.ops.flydsl"),
             "aiter.ops.flydsl.quick_allreduce": quick_allreduce,
             "sglang.srt.runtime_context": runtime_context,
+            "sglang.srt.utils": self.utils,
         }
         for patcher in (
             mock.patch.dict(sys.modules, modules),
@@ -360,11 +376,23 @@ class TestReduceScatterStartUp(unittest.TestCase):
             tp.check_at_start_up(self.model)
         self.assertTrue(tp._COMM._engine.preflighted)
 
+    def test_gfx942_takes_exact_collectives(self):
+        """gfx942 reduce-scatters unquantized through the TP group: its start builds
+        ExactCollectives and no AITER engine, so a broken AITER cannot fail it."""
+        self.utils.is_gfx95_supported = lambda: False
+        _FakeFlyQuickAllReduce.preflight_error = RuntimeError("residency check")
+        with mock.patch.object(tp, "_static_ineligible", return_value=None):
+            tp.check_at_start_up(self.model)
+        self.assertIsInstance(tp._COMM, tp.ExactCollectives)
+        self.assertIs(tp._COMM.group, self.group)
+        self.assertIsNone(tp._INT4_RS_ENGINE)
 
-class TestStaticCheck(unittest.TestCase):
+
+class TestStaticCheck(CustomTestCase):
     def test_process_wide_refusals(self):
-        """TP 1, DP / CP attention and a2a MoE must be refused by the static check:
-        the start-up check builds the AITER engine for every model it accepts."""
+        """TP 1, DP / CP attention and a2a MoE must be refused by the static check on
+        both archs: the start-up check builds the collectives (on gfx950 the AITER
+        engine) for every model it accepts."""
         model = SimpleNamespace(
             config=SimpleNamespace(model_type="deepseek_v41"),
             hc_pre_from_prev_sublayer=False,
@@ -383,9 +411,13 @@ class TestStaticCheck(unittest.TestCase):
             ("a2a MoE", pure_tp, False),
             ("needs the hc_pre_from_prev layer loop", pure_tp, True),
         ]
-        utils = ModuleType("sglang.srt.utils")
-        utils.is_hip = utils.is_gfx95_supported = lambda: True
-        for want, parallel, a2a_none in cases:
+        cases = [(arch, *case) for arch in ("gfx950", "gfx942") for case in cases]
+        cases.append((None, "needs ROCm gfx950 or gfx942", pure_tp, True))
+        for arch, want, parallel, a2a_none in cases:
+            utils = ModuleType("sglang.srt.utils")
+            utils.is_hip = lambda a=arch: a is not None
+            utils.is_gfx95_supported = lambda a=arch: a == "gfx950"
+            utils.is_gfx942_supported = lambda a=arch: a == "gfx942"
             runtime_context = ModuleType("sglang.srt.runtime_context")
             runtime_context.get_parallel = lambda p=parallel: SimpleNamespace(**p)
             moe = ModuleType("sglang.srt.layers.moe")
@@ -398,13 +430,13 @@ class TestStaticCheck(unittest.TestCase):
                 "sglang.srt.utils": utils,
             }
             with (
-                self.subTest(want=want, parallel=parallel),
+                self.subTest(arch=arch, want=want, parallel=parallel),
                 mock.patch.dict(sys.modules, modules),
             ):
                 self.assertEqual(tp._static_check(model), want)
 
 
-class TestStateScope(unittest.TestCase):
+class TestStateScope(CustomTestCase):
     def test_state_is_per_batch_and_cleared_on_errors(self):
         """A layer that raises inside the region must not leave a state that a
         later batch's wo_b would reduce-scatter with."""
