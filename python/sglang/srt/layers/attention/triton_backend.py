@@ -2514,7 +2514,10 @@ class TritonAttnBackend(AttentionBackend):
                 skip_prefix=True,
             )
 
-        if kv_indices.numel() == 0:
+        # Only skip collectives when the entire DCP group has no prefix.
+        # GPU-only batches may not have host lengths; avoid syncing for them.
+        prefix_lens = forward_batch.extend_prefix_lens_cpu
+        if prefix_lens is not None and not any(prefix_lens):
             return current_out.reshape(-1, layer.tp_q_head_num * layer.v_head_dim).to(
                 q.dtype
             )
@@ -2534,30 +2537,33 @@ class TritonAttnBackend(AttentionBackend):
             device=q.device,
             dtype=torch.float32,
         )
-        empty_k = k[:0].contiguous()
-        empty_v = v[:0].contiguous()
-        self.extend_attention_fwd(
-            q_all,
-            empty_k,
-            empty_v,
-            prefix_out,
-            k_buffer,
-            v_buffer,
-            self.forward_metadata.qo_indptr,
-            kv_indptr,
-            kv_indices,
-            None,
-            False,
-            None,
-            max_extend_len,
-            k_descale,
-            v_descale,
-            sm_scale=layer.scaling,
-            logit_cap=logits_soft_cap,
-            xai_temperature_len=layer.xai_temperature_len,
-            lse_extend=prefix_lse,
-            skip_extend=True,
-        )
+        # Short prefixes can leave a rank empty. It still joins the merge
+        # with the neutral partial initialized above (output=0, LSE=-inf).
+        if kv_indices.numel() > 0:
+            empty_k = k[:0].contiguous()
+            empty_v = v[:0].contiguous()
+            self.extend_attention_fwd(
+                q_all,
+                empty_k,
+                empty_v,
+                prefix_out,
+                k_buffer,
+                v_buffer,
+                self.forward_metadata.qo_indptr,
+                kv_indptr,
+                kv_indices,
+                None,
+                False,
+                None,
+                max_extend_len,
+                k_descale,
+                v_descale,
+                sm_scale=layer.scaling,
+                logit_cap=logits_soft_cap,
+                xai_temperature_len=layer.xai_temperature_len,
+                lse_extend=prefix_lse,
+                skip_extend=True,
+            )
 
         prefix_out, prefix_lse = cp_lse_ag_out_rs_mha(
             prefix_out, prefix_lse, group, return_lse=True
