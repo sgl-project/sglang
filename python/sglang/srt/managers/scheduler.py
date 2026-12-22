@@ -5565,7 +5565,9 @@ class Scheduler(
                 self._add_request_to_queue(req)
 
         waiting_held_rows = self._count_waiting_held_rows()
-        if not self._prefill_has_room(running_batch, waiting_held_rows):
+        if not self._prepare_prefill_admission(
+            running_batch=running_batch, waiting_held_rows=waiting_held_rows
+        ):
             return None, running_batch
 
         # After the early returns, so a full-batch pass does not scan the queue.
@@ -5649,10 +5651,10 @@ class Scheduler(
             resumed_req=resumed_req,
         )
 
-    def _prefill_has_room(
-        self, running_batch: ScheduleBatch, waiting_held_rows: int
+    def _prepare_prefill_admission(
+        self, *, running_batch: ScheduleBatch, waiting_held_rows: int
     ) -> bool:
-        """Check capacity before ranking the queue, crediting rows already held."""
+        """Reopen admission or reclaim a request row before ranking the queue."""
         if self.enable_priority_preemption or self.is_hybrid_swa or waiting_held_rows:
             # Reset batch_is_full to try preemption or admit session-owned rows.
             running_batch.batch_is_full = False
@@ -5869,8 +5871,10 @@ class Scheduler(
                         running_loras.add(req.lora_id)
 
                 if outcome.scan_verdict == AddReqResult.NO_TOKEN:
-                    running_batch.batch_is_full = (
-                        outcome.admitted or adder.batch_is_full_after_rejection(req)
+                    # A cache may free capacity even when this request
+                    # took the last token and kept its match.
+                    running_batch.batch_is_full = adder.batch_is_full_after_no_token(
+                        req
                     )
                     if not outcome.admitted:
                         self.prefill_admission_no_token = True
@@ -5950,7 +5954,7 @@ class Scheduler(
             req.storage_hit_length = loaded_tokens
             req.storage_hit_start = loaded_start
             # Cache-mode host memory is a resident L2 tier. Buffer mode
-            # marks the staged span below once it is surfaced.
+            # marks the staged span when the buffered hit is surfaced.
             req.host_hit_is_storage = False
         return True
 

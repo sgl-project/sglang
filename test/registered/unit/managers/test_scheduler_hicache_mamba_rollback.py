@@ -106,7 +106,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             memory_budget=SimpleNamespace(has_state_slots=False),
             budget_state=lambda: AddReqResult.CONTINUE,
             should_defer=Mock(return_value=(trigger == "should_defer")),
-            batch_is_full_after_rejection=Mock(return_value=True),
+            batch_is_full_after_no_token=Mock(return_value=True),
             add_one_req=Mock(
                 return_value=PrefillOutcome(
                     admitted=False, scan_verdict=AddReqResult.NO_TOKEN
@@ -323,13 +323,14 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             pass
 
         self.adder.add_one_req.side_effect = admit_last
+        self.adder.batch_is_full_after_no_token.return_value = False
         sched.invariant_checker = Mock()
         sched.invariant_checker.check_admitted.side_effect = Admitted
         with self.assertRaises(Admitted):
             sched.get_new_batch_prefill(sched.running_batch)
         sched.invariant_checker.check_admitted.assert_called_once_with([req])
         self.assertFalse(sched.prefill_admission_no_token)
-        self.adder.batch_is_full_after_rejection.assert_not_called()
+        self.assertFalse(sched.running_batch.batch_is_full)
         self.assertEqual(slots, [11, 12])
         self.assertEqual(req.kv.mamba_pool_idx.item(), 10)
         self.assertEqual(req.kv.mamba_cow_src_index.item(), 7)

@@ -1323,7 +1323,7 @@ class PrefillAdder:
         """whether admission must wait before staging cache transfers for this candidate"""
         return False
 
-    def batch_is_full_after_rejection(self, req: Req) -> bool:
+    def batch_is_full_after_no_token(self, req: Req) -> bool:
         """whether running work must finish before another admission attempt"""
         return bool(self.can_run_list) or not self.running_batch.is_empty()
 
