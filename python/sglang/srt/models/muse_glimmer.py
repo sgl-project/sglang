@@ -701,28 +701,14 @@ class MuseGlimmerVisionModel(nn.Module):
             chunk = hidden_states[offset : offset + num_tokens]
             offset += num_tokens
 
-            num_out_per_frame = (h // factor) * (w // factor)
-            block_perm = torch.arange(h * w, device=hidden_states.device)
-            block_perm = (
-                block_perm.view(h // factor, factor, w // factor, factor)
-                .permute(0, 2, 1, 3)
-                .reshape(-1)
-            )
-            if t > 1:
-                frame_offsets = (
-                    torch.arange(t, device=hidden_states.device) * h * w
-                ).view(t, 1)
-                block_perm = (block_perm.unsqueeze(0) + frame_offsets).reshape(-1)
-
-            merged = chunk[block_perm].view(t * num_out_per_frame, factor * factor, dim)
-            merged = (
-                merged.permute(0, 2, 1)
-                .contiguous()
-                .view(t * num_out_per_frame, dim * factor * factor)
+            # Keep blocks in raster order, with the patch offsets inside each channel.
+            blocks = chunk.reshape(t, h // factor, factor, w // factor, factor, dim)
+            merged = blocks.permute(0, 1, 3, 5, 2, 4).reshape(
+                t * (h // factor) * (w // factor), dim * factor * factor
             )
             outputs.append(merged)
 
-        return torch.cat(outputs, dim=0)
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
 
     def _pool_video_features(
         self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, pool_factor: int
