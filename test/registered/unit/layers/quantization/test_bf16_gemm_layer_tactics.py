@@ -83,27 +83,27 @@ class TestBf16AutoAndCustomTactic(CustomTestCase):
         self.assertEqual(self.mm_bf16.call_args.kwargs["backend"], "auto")
         self.assertTrue(self.mm_bf16.call_args.kwargs["pdl"])
 
-    def test_low_m_autotune_skipped_when_addend_present(self):
-        w = torch.randn(16, 128, dtype=torch.bfloat16)
-        x = torch.randn(64, 128, dtype=torch.bfloat16)
+    def test_low_m_autotune_adds_addend_without_mutating_it(self):
+        w_cpu = torch.randn(16, 128, dtype=torch.bfloat16)
+        x_cpu = torch.randn(64, 128, dtype=torch.bfloat16)
         addend = torch.randn(64, 16, dtype=torch.bfloat16)
-        expected = torch.addmm(addend, x, w.t())
+        before = addend.clone()
+        expected = x_cpu @ w_cpu.T + before
+        tuner = mock.Mock(is_tuning_mode=False)
         with (
+            mock.patch.object(unquant, "_flashinfer_autotuner", tuner),
+            mock.patch.object(unquant, "get_is_capture_mode", return_value=True),
             mock.patch.object(
-                unquant,
-                "_bf16_low_m_autotune",
-                side_effect=AssertionError(
-                    "must skip _bf16_low_m_autotune with addend"
-                ),
+                torch.cuda, "is_current_stream_capturing", return_value=False
             ),
-            mock.patch.object(unquant, "_enable_bf16_splitk_gemm", False),
-            mock.patch.object(unquant, "_use_cutedsl_bf16_gemm", None),
-            mock.patch.object(unquant, "_use_hopper_bf16_gemv", None),
-            mock.patch.object(unquant, "_use_hopper_bf16_tiny_gemv", None),
         ):
-            out = unquant._bf16_gemm_dispatch_impl(x, w, None, addend=addend)
-        self.mm_bf16.assert_not_called()
-        torch.testing.assert_close(out, expected)
+            out = unquant._bf16_gemm_dispatch_impl(
+                _FakeCudaTensor(x_cpu), _FakeCudaTensor(w_cpu), None, addend=addend
+            )
+        self.mm_bf16.assert_called_once()
+        self.assertIsNot(out, addend)
+        torch.testing.assert_close(addend, before, rtol=0, atol=0)
+        torch.testing.assert_close(out.as_subclass(torch.Tensor), expected)
 
     def test_bf16_gemm_with_custom_tactic_routes_all_forms(self):
         w_cpu = torch.randn(16, 128, dtype=torch.bfloat16)

@@ -806,10 +806,9 @@ def _bf16_gemm_dispatch_impl(
     bias: Optional[torch.Tensor],
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    if addend is None:
-        output = _bf16_low_m_autotune(x, weight, bias)
-        if output is not None:
-            return output
+    output = _bf16_low_m_autotune(x, weight, bias)
+    if output is not None:
+        return output if addend is None else output.add_(addend)
     m = x.numel() // x.shape[-1]
     if _sm120_pdl_gemv_eligible(x, weight, bias, rows=m):
         output = sm120_pdl_gemv(x, weight)

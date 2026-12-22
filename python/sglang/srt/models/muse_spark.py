@@ -13,7 +13,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
-from typing import Iterable, List, Optional, Tuple, Union
+from typing import Any, Iterable, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -284,6 +284,20 @@ def _gathers_expert_projection(
         )
         and gemm_ag_supported(comm, hidden_states, weight, pooler=True)
     )
+
+
+def _pooler_tactic(
+    moe: MuseSpark1xMoE, m: int, comm: Any = None
+) -> Optional[tuple[str, Any]]:
+    tactics = getattr(moe, "_pooler_custom_tactics", None)
+    if not tactics:
+        return None
+    n = (
+        moe.expert_hidden_size // comm.world_size
+        if comm is not None
+        else moe.expert_hidden_size
+    )
+    return tactics.get((m, n, moe.hidden_size))
 
 
 # Measured on H200 TP8: SP sizes for async-TP GEMMs / the o_proj all-to-all
@@ -1183,13 +1197,7 @@ class MuseSpark1xMoE(nn.Module):
                 self.experts._pre_norm_weight(self.pre_expert_norm),
                 self.pre_expert_norm.eps,
                 self.experts.w13_input_scale_quant,
-                custom_tactic=self._pooler_custom_tactics.get(
-                    (
-                        hidden_states.shape[0],
-                        self.expert_hidden_size // comm.world_size,
-                        self.hidden_size,
-                    )
-                ),
+                custom_tactic=_pooler_tactic(self, hidden_states.shape[0], comm),
             )
             prepared_input = (fp4, sf, None)
             # The experts read only its row count and dtype.
@@ -1352,34 +1360,29 @@ class MuseSpark1xMoE(nn.Module):
             tp_size=self.tp_size,
             sp_active=sp_active,
         ):
-            expert_input = gemm_ag(
-                comm,
-                hidden_states,
-                self.pre_expert_proj.weight,
-                custom_tactic=self._pooler_custom_tactics.get(
-                    (
-                        hidden_states.shape[0],
-                        self.expert_hidden_size // comm.world_size,
-                        self.hidden_size,
-                    )
-                ),
+            tactic = _pooler_tactic(self, hidden_states.shape[0], comm)
+            expert_input = (
+                gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
+                if tactic is None
+                else gemm_ag(
+                    comm,
+                    hidden_states,
+                    self.pre_expert_proj.weight,
+                    custom_tactic=tactic,
+                )
             )
         else:
             expert_input = glue.sliced_prefill_projection(
                 hidden_states, self.pre_expert_proj.weight
             )
         if expert_input is None:
-            expert_input = bf16_gemm_with_custom_tactic(
-                hidden_states,
-                self.pre_expert_proj.weight,
-                None,
-                self._pooler_custom_tactics.get(
-                    (
-                        hidden_states.shape[0],
-                        self.expert_hidden_size,
-                        self.hidden_size,
-                    )
-                ),
+            tactic = _pooler_tactic(self, hidden_states.shape[0])
+            expert_input = (
+                bf16_gemm_dispatch(hidden_states, self.pre_expert_proj.weight, None)
+                if tactic is None
+                else bf16_gemm_with_custom_tactic(
+                    hidden_states, self.pre_expert_proj.weight, None, tactic
+                )
             )
         return expert_input
 
