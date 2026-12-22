@@ -493,9 +493,10 @@ struct FloatRowKeys {
     asm volatile("" : "+v"(t));
     if (vec4) {
       const float4* base4 = reinterpret_cast<const float4*>(base);
-      const int n4 = n >> 2;
+      const int n4 = __builtin_amdgcn_readfirstlane(n >> 2);
 #pragma unroll
       for (int j = 0; j < kVecPer; ++j) {
+        if (j * kThreads > n4) break;
         const int i4 = j * kThreads + t;
         if (i4 < n4) {
           const float4 v = base4[i4];
@@ -509,16 +510,13 @@ struct FloatRowKeys {
           key[4 * j + 1] = (i + 1 < n) ? ordered_key(base[i + 1]) : 0u;
           key[4 * j + 2] = (i + 2 < n) ? ordered_key(base[i + 2]) : 0u;
           key[4 * j + 3] = 0u;
-        } else {
-          key[4 * j + 0] = 0u;
-          key[4 * j + 1] = 0u;
-          key[4 * j + 2] = 0u;
-          key[4 * j + 3] = 0u;
         }
       }
     } else {
+      const int nu = __builtin_amdgcn_readfirstlane(n);
 #pragma unroll
       for (int j = 0; j < kPer; ++j) {
+        if (j * kThreads >= nu) break;
         const int i = j * kThreads + t;
         key[j] = i < n ? ordered_key(base[i]) : 0u;
       }
@@ -530,9 +528,10 @@ struct FloatRowKeys {
     int t = tid;
     asm volatile("" : "+v"(t));
     if (vec4) {
-      const int n4 = n >> 2;
+      const int n4 = __builtin_amdgcn_readfirstlane(n >> 2);
 #pragma unroll
       for (int j = 0; j < kVecPer; ++j) {
+        if (j * kThreads > n4) break;
         const int i4 = j * kThreads + t;
         const int i = i4 << 2;
         if (i4 < n4) {
@@ -561,8 +560,10 @@ struct FloatRowKeys {
         if (tail < n) f(ordered_key(base[tail]), tail);
       }
     } else {
+      const int nu = __builtin_amdgcn_readfirstlane(n);
 #pragma unroll
       for (int j = 0; j < kPer; ++j) {
+        if (j * kThreads >= nu) break;
         const int i = j * kThreads + t;
         if (i < n) f(key[j], i);
       }
@@ -654,46 +655,89 @@ SGL_DEVICE void ll_exchange_lines(
   constexpr int kRowLines = CandTraits<kWorld>::kRowLines;
   constexpr int kGroupThreads = kThreads / kWorld;
   constexpr int kGroupWaves = kGroupThreads / kWave;
+  constexpr int kLinesPerThr = (kRowLines + kGroupThreads - 1) / kGroupThreads;
+  static_assert(kLinesPerThr <= 4, "small line batch per thread");
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
   const int g = wave / kGroupWaves;
   const int l = tid - g * kGroupThreads;
-  if (g < kWorld) {
-    if (g == p.rank) {
-      const int64_t base_line = row_line(p, flag, p.rank, row);
-      for (int line = l; line < kRowLines; line += kGroupThreads) {
+  // All (kWorld - 1) non-self groups push AND poll their XOR-rotated peer in parallel:
+  // 7x higher push parallelism (only 2 remote NT stores/thread at kWorld=8 instead of 14
+  // serialized on 1 wave) and zero 7-to-1 xGMI incast across ranks.
+  if (g < kWorld && g != p.rank) {
+    const int slot_id = (g > p.rank) ? g : (g + 1);
+    const int peer = __builtin_amdgcn_readfirstlane(p.rank ^ slot_id);
+    const uint32_t t = (flag & 0xffu) << 24;
+    const int64_t push_base = row_line(p, flag, p.rank, row);
+    uint4* const peer_dst = p.scratch[peer] + push_base;
+
+    // 1) Pre-load & pre-pack all kLinesPerThr lines from LDS, then fire back-to-back NT stores.
+    llx_v4u pkts[kLinesPerThr];
+#pragma unroll
+    for (int k = 0; k < kLinesPerThr; ++k) {
+      const int line = l + k * kGroupThreads;
+      if (line < kRowLines) {
         const Piece x = (line < payload_lines) ? load_piece(src_bytes + line * kLineBytes) : Piece{{0u, 0u, 0u, 0u}};
-#pragma nounroll
-        for (int s = 1; s < kWorld; ++s) {
-          const int peer = (p.rank + s) & (kWorld - 1);
-          push_line(p.scratch[peer] + base_line + line, x, flag);
+        pkts[k] = {
+            x.w[0],
+            (x.w[1] & 0x00ffffffu) | t,
+            (x.w[1] >> 24) | (x.w[2] << 8),
+            (x.w[2] >> 24) | ((x.w[3] & 0xffffu) << 8) | t,
+        };
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < kLinesPerThr; ++k) {
+      const int line = l + k * kGroupThreads;
+      if (line < kRowLines) {
+        __builtin_nontemporal_store(pkts[k], reinterpret_cast<llx_v4u*>(peer_dst + line));
+      }
+    }
+    asm volatile("" ::: "memory");
+
+    // 2) Poll all kLinesPerThr incoming lines from `peer` concurrently with s_sleep backoff.
+    const int64_t poll_base = row_line(p, flag, peer, row);
+    uint4 a[kLinesPerThr];
+    uint32_t pend = 0u;
+#pragma unroll
+    for (int k = 0; k < kLinesPerThr; ++k) {
+      if (l + k * kGroupThreads < kRowLines) pend |= (1u << k);
+    }
+    uint32_t polls = 0;
+    uint64_t t0 = 0;
+    while (pend != 0u) {
+#pragma unroll
+      for (int k = 0; k < kLinesPerThr; ++k) {
+        if (pend & (1u << k)) {
+          a[k] = ll_load(p.self_scratch + poll_base + (l + k * kGroupThreads));
         }
       }
-    } else {
-      const int64_t base_line = row_line(p, flag, g, row);
-      for (int line = l; line < kRowLines; line += kGroupThreads) {
-        const uint4* slot = p.self_scratch + base_line + line;
-        uint4 a;
-        uint32_t polls = 0;
-        uint64_t t0 = 0;
-        while (true) {
-          a = ll_load(slot);
-          if (line_ready(a, flag)) break;
-          if ((++polls % kCheckPolls) == 0) {
-            const uint64_t now = __builtin_amdgcn_s_memrealtime();
-            if (polls == kCheckPolls) t0 = now;
-            if (static_cast<int64_t>(now - t0) > p.deadline) {
-              fail_wait<kWorld, kStop>(p);
-              break;
-            }
-            if (const uint32_t failed = failure_flags(p)) {
-              note_failure<kWorld, kStop>(p, failed);
-              break;
-            }
+#pragma unroll
+      for (int k = 0; k < kLinesPerThr; ++k) {
+        if ((pend & (1u << k)) && line_ready(a[k], flag)) {
+          pend &= ~(1u << k);
+        }
+      }
+      if (pend != 0u) {
+        if ((++polls % kCheckPolls) == 0) {
+          const uint64_t now = __builtin_amdgcn_s_memrealtime();
+          if (polls == kCheckPolls) t0 = now;
+          if (static_cast<int64_t>(now - t0) > p.deadline) {
+            fail_wait<kWorld, kStop>(p);
+            break;
+          }
+          if (const uint32_t failed = failure_flags(p)) {
+            note_failure<kWorld, kStop>(p, failed);
+            break;
           }
         }
-        if (line < payload_lines) {
-          store_piece_14(sm.all_bytes[g] + line * kLineBytes, line_piece(a));
-        }
+        __builtin_amdgcn_s_sleep(2);
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < kLinesPerThr; ++k) {
+      const int line = l + k * kGroupThreads;
+      if (line < payload_lines) {
+        store_piece_14(sm.all_bytes[peer] + line * kLineBytes, line_piece(a[k]));
       }
     }
   }
@@ -957,14 +1001,12 @@ __global__ __launch_bounds__(kThreads, 2) void dcp_ll_topk_kernel(const Params<k
 
   // Stage 4A: Certified fast emit (>99.99% of rows).
   if (sm.cert_bcast != 0u) {
-    // Per-rank count of keys in the threshold tie bin (identical on every rank).
+    // Per-rank count of keys in the threshold tie bin directly from register-resident gkeys (0 LDS reads).
     if (g < kWorld) {
-      const int nr = min((glen + kWorld - 1 - g) / kWorld, kCandK);
-      const uint32_t* rk = sm.all_keys(g);
       uint32_t eqc = 0u;
-      for (int e = l; e < nr; e += kGroupThreads) {
-        eqc += (high_bits(rk[e] - t.kmin, t.shift) == t.prefix) ? 1u : 0u;
-      }
+      gkeys.for_each([&](uint32_t k, int) {
+        eqc += (high_bits(k - t.kmin, t.shift) == t.prefix) ? 1u : 0u;
+      });
       eqc = wave_sum(eqc);
       if constexpr (kGroupWaves == 1) {
         if ((l & 63) == 0) sm.rank_eq[g] = eqc;
