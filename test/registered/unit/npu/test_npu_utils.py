@@ -127,12 +127,12 @@ class TestAscend950(CustomTestCase):
 
 
 class TestUseArch35Mxfp8(CustomTestCase):
-    def _call(self, quant_config, wo_a=None, npu=True, arch35=True):
+    def _call(self, quant_config, wo_a=None, npu=True, arch35=True, **kwargs):
         with (
             patch.object(utils_mod, "_is_npu", npu),
             patch.object(utils_mod, "is_npu_arch35", MagicMock(return_value=arch35)),
         ):
-            return use_npu_arch35_mxfp8_wo_a(quant_config, wo_a)
+            return use_npu_arch35_mxfp8_wo_a(quant_config, wo_a, **kwargs)
 
     def test_requires_npu_and_arch35(self):
         config = SimpleNamespace(
@@ -160,6 +160,19 @@ class TestUseArch35Mxfp8(CustomTestCase):
             is_checkpoint_fp8_serialized=True, weight_block_size=(128, 128)
         )
         self.assertTrue(self._call(config))
+
+    def test_accepts_v41_32x32_ue8m0_when_selected(self):
+        config = SimpleNamespace(
+            is_checkpoint_fp8_serialized=True,
+            weight_block_size=(32, 32),
+            scale_fmt="ue8m0",
+        )
+        self.assertFalse(self._call(config))
+        self.assertTrue(self._call(config, allow_v41_block32=True))
+        self.assertFalse(self._call(config, wo_a=False, allow_v41_block32=True))
+        self.assertFalse(self._call(config, arch35=False, allow_v41_block32=True))
+        config.scale_fmt = None
+        self.assertFalse(self._call(config, allow_v41_block32=True))
 
 
 class TestSetDefaultServerArgs(CustomTestCase):

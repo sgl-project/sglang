@@ -34,12 +34,24 @@ class NPUDSV4KVLayout(str, enum.Enum):
     V41_BF16 = "v41_bf16"
     V41_SWA_FP8 = "v41_fp8"
     V41_CMP_FP4 = "v41_fp4"
+    V41_FLASHMLA_SWA_FP8 = "v41_flashmla_fp8"
+    V41_FLASHMLA_CMP_FP4 = "v41_flashmla_fp4"
+
+    @property
+    def is_flashmla(self) -> bool:
+        return self in (
+            NPUDSV4KVLayout.V41_FLASHMLA_SWA_FP8,
+            NPUDSV4KVLayout.V41_FLASHMLA_CMP_FP4,
+        )
 
     @property
     def is_compressed(self) -> bool:
         # A property of the pool role, not of the layer's compress ratio -- a
         # ratio-1 aggregate is still read as cmp_kv by the ds41 attention op.
-        return self is NPUDSV4KVLayout.V41_CMP_FP4
+        return self in (
+            NPUDSV4KVLayout.V41_CMP_FP4,
+            NPUDSV4KVLayout.V41_FLASHMLA_CMP_FP4,
+        )
 
     @property
     def quant_group(self) -> int:
@@ -50,6 +62,8 @@ class NPUDSV4KVLayout(str, enum.Enum):
             NPUDSV4KVLayout.V4_FP8: None,
             NPUDSV4KVLayout.V41_SWA_FP8: 32,
             NPUDSV4KVLayout.V41_CMP_FP4: 16,
+            NPUDSV4KVLayout.V41_FLASHMLA_SWA_FP8: 32,
+            NPUDSV4KVLayout.V41_FLASHMLA_CMP_FP4: 16,
         }[self]
 
     @property
@@ -65,6 +79,8 @@ class NPUDSV4KVLayout(str, enum.Enum):
             NPUDSV4KVLayout.V4_FP8: None,
             NPUDSV4KVLayout.V41_SWA_FP8: "mxfp8_bf16",
             NPUDSV4KVLayout.V41_CMP_FP4: "mxfp4_bf16",
+            NPUDSV4KVLayout.V41_FLASHMLA_SWA_FP8: None,
+            NPUDSV4KVLayout.V41_FLASHMLA_CMP_FP4: None,
         }[self]
 
     @property
@@ -81,6 +97,8 @@ class NPUDSV4KVLayout(str, enum.Enum):
             NPUDSV4KVLayout.V4_FP8: None,
             NPUDSV4KVLayout.V41_SWA_FP8: 32,
             NPUDSV4KVLayout.V41_CMP_FP4: 32,
+            NPUDSV4KVLayout.V41_FLASHMLA_SWA_FP8: None,
+            NPUDSV4KVLayout.V41_FLASHMLA_CMP_FP4: None,
         }[self]
 
     def kv_info(self, nope_dim: int, rope_dim: int) -> tuple:
@@ -104,7 +122,12 @@ class NPUDSV4KVLayout(str, enum.Enum):
             )
         head = nope_dim + rope_dim
         assert head > 0, head
-        data = head // 2 if self is NPUDSV4KVLayout.V41_CMP_FP4 else head
+        data = head // 2 if self.is_compressed else head
+        if self.is_flashmla:
+            # FlashMLA stores one scale byte per group immediately after the
+            # payload: UE8M0 for FP8 (528 B), E4M3 for FP4 (288 B).
+            assert head == 512, head
+            return data + head // self.quant_group, torch.uint8
         raw = data + 2 * -(-head // self.quant_group)
         align = self.row_alignment
         dtype = (
@@ -122,7 +145,10 @@ class NPUDSV4KVLayout(str, enum.Enum):
         """
         if self is NPUDSV4KVLayout.V41_BF16:
             return head_dim, 0, torch.bfloat16, torch.float32
-        if self in (NPUDSV4KVLayout.V41_SWA_FP8, NPUDSV4KVLayout.V41_CMP_FP4):
+        if self.is_flashmla or self in (
+            NPUDSV4KVLayout.V41_SWA_FP8,
+            NPUDSV4KVLayout.V41_CMP_FP4,
+        ):
             assert head_dim % 32 == 0, head_dim
             return head_dim // 2, head_dim // 32, torch.uint8, torch.uint8
         if self is NPUDSV4KVLayout.V4_FP8:
@@ -134,3 +160,17 @@ class NPUDSV4KVLayout(str, enum.Enum):
 # outside the class body — a tuple there would be unpacked into str.__new__
 # during member creation.
 NPUDSV4KVLayout.COMPRESSED_RATIOS = (1, 2)
+
+
+def select_v41_npu_kv_layout(arch35: bool, *, compressed: bool) -> NPUDSV4KVLayout:
+    from sglang.srt.environ import envs
+
+    if not arch35:
+        return NPUDSV4KVLayout.V41_BF16
+    if envs.SGLANG_NPU_DSV41_FUSED_FLASHMLA_DECODE.get():
+        return (
+            NPUDSV4KVLayout.V41_FLASHMLA_CMP_FP4
+            if compressed
+            else NPUDSV4KVLayout.V41_FLASHMLA_SWA_FP8
+        )
+    return NPUDSV4KVLayout.V41_CMP_FP4 if compressed else NPUDSV4KVLayout.V41_SWA_FP8

@@ -28,6 +28,7 @@ class Dsv4NpuRoPE:
         self._tables: dict[
             tuple[torch.dtype, torch.device], tuple[torch.Tensor, torch.Tensor]
         ] = {}
+        self._flashmla_table: Optional[torch.Tensor] = None
 
     @classmethod
     def for_freqs(
@@ -114,6 +115,33 @@ class Dsv4NpuRoPE:
         else:
             self._tables[(dtype, self.freqs_cis.device)] = (cos, sin)
         return cos, sin
+
+    def flashmla_table(self, *, allow_build: bool = True) -> torch.Tensor:
+        """Shared FP32 [cos | sin] table for FlashMLA's interleaved RoPE."""
+        name = "_npu_flashmla_cos_sin_cache"
+        cached = (
+            self._flashmla_table
+            if self.rotary_emb is None
+            else getattr(self.rotary_emb, name, None)
+        )
+        expected_shape = (self.freqs_cis.shape[0], self.freqs_cis.shape[1] * 2)
+        if (
+            cached is not None
+            and cached.shape == expected_shape
+            and cached.device == self.freqs_cis.device
+            and cached.dtype == torch.float32
+        ):
+            return cached
+        if not allow_build:
+            raise RuntimeError("Initialize the FlashMLA RoPE table before decode")
+        table = torch.cat(
+            (self.freqs_cis.real, self.freqs_cis.imag), dim=-1
+        ).contiguous()
+        if self.rotary_emb is None:
+            self._flashmla_table = table
+        else:
+            self._register_or_set_buffer(name, table)
+        return table
 
     def get_cos_sin(
         self,

@@ -27,6 +27,12 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     Dsv4PrefillGraphMetadata,
     Dsv41PrefillGraphMetadata,
 )
+from sglang.srt.hardware_backend.npu.attention.dsv41_flashmla_adapter import (
+    FlashMLADecodeParams,
+    flashmla_attention,
+    physical_flashmla_indices,
+    require_flashmla,
+)
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.cp.base import get_cp_strategy
@@ -2454,6 +2460,65 @@ class LowRatioCompressAscendBackendMixin:
         )
         return attn_out
 
+    def _forward_dsv41_flashmla(
+        self, q, layer, forward_batch, attn_sink, compress_ratio, fused
+    ):
+        fm = self.forward_metadata
+        pool = self.token_to_kv_pool
+        num_queries = q.shape[0]
+        live_rows = self._dsv41_live_rows_for(
+            fm, forward_batch, fm.dsv41_win_sparse_indices.shape[0]
+        )
+        index_kwargs = dict(
+            cu_q=fm.actual_seq_lengths_q_pa,
+            num_queries=num_queries,
+            decode=forward_batch.forward_mode.is_decode(),
+            live_rows=live_rows,
+        )
+        k_cache = pool.get_swa_buffer(layer.layer_id)
+        indices, lengths = physical_flashmla_indices(
+            fm.dsv41_win_sparse_indices,
+            fm.dsv41_win_topk_length,
+            fm.swa_page_table,
+            page_size=k_cache.shape[1],
+            num_pages=k_cache.shape[0],
+            **index_kwargs,
+        )
+        extra = {}
+        if compress_ratio:
+            topk = self._dsv41_topk_for_layer(fm, layer.layer_id, compress_ratio)
+            if topk is None:
+                raise RuntimeError(
+                    f"DeepSeek-V4.1 ratio-{compress_ratio} FlashMLA requires "
+                    f"top-k indices for layer {layer.layer_id}."
+                )
+            extra_cache = pool.get_compress_buffer(layer.layer_id)
+            extra_indices, extra_lengths = physical_flashmla_indices(
+                topk,
+                getattr(fm, f"dsv41_cmp_topk_length_c{compress_ratio}"),
+                getattr(fm, f"c{compress_ratio}_page_table"),
+                page_size=extra_cache.shape[1],
+                num_pages=extra_cache.shape[0],
+                **index_kwargs,
+            )
+            extra = dict(
+                extra_k_cache=extra_cache,
+                extra_indices=extra_indices,
+                extra_topk_length=extra_lengths,
+            )
+        return flashmla_attention(
+            q,
+            k_cache=k_cache,
+            indices=indices,
+            topk_length=lengths,
+            softmax_scale=layer.scaling,
+            sinks=self._dsv41_attention_sinks(
+                attn_sink, q.device, int(self._dsv4_q_head_num)
+            ).contiguous(),
+            fused=fused,
+            **extra,
+        )
+
     # ---- V4.1 metadata assembly ------------------------------------------------
     #
     # ``ds41.compressor`` emits ``min(T, T // ratio + B)`` rows: live rows
@@ -3115,6 +3180,14 @@ class DeepseekV4AscendAttnBackend(
         self._dsv4_has_low_ratio = any(
             ratio in (1, 2) for ratio in self._dsv4_compress_ratios
         )
+        swa_layout = getattr(
+            getattr(self.token_to_kv_pool, "swa_kv_pool", None), "layout", None
+        )
+        self._dsv41_flashmla = self._dsv4_has_low_ratio and getattr(
+            swa_layout, "is_flashmla", False
+        )
+        if self._dsv41_flashmla:
+            require_flashmla()
         if self._dsv4_is_v41_model and (self._dsv4_has_c4 or self._dsv4_has_c128):
             raise ValueError(
                 "DeepSeek-V4 generation mixes ratio 1/2 with ratio 4/128; the "
@@ -5116,7 +5189,8 @@ class DeepseekV4AscendAttnBackend(
         compress_ratio: int = 0,
         attn_sink: Optional[torch.Tensor] = None,
         save_kv_cache: bool = True,
-    ) -> torch.Tensor:
+        fused_flashmla: Optional[FlashMLADecodeParams] = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         # Generation-exclusive: V4.1 declares compress_ratios in (0, 1, 2),
         # V4 in (0, 4, 128); mixing them would route a ratio to an operator
         # that has no metadata for it.
@@ -5127,6 +5201,11 @@ class DeepseekV4AscendAttnBackend(
                 "V4 attention expects compress_ratio in (0, 4, 128); "
                 f"V4.1 in (0, 1, 2); got {compress_ratio}"
             )
+        if fused_flashmla is not None and (
+            not getattr(self, "_dsv41_flashmla", False)
+            or not forward_batch.forward_mode.is_decode()
+        ):
+            raise ValueError("Fused FlashMLA requires the V4.1 FlashMLA decode path")
         # idle ranks only feed the MoE collectives; skip attn + store_cache and return zeros
         if forward_batch.forward_mode.is_idle():
             return torch.zeros_like(q)
@@ -5136,8 +5215,10 @@ class DeepseekV4AscendAttnBackend(
                 layer_id=layer.layer_id, swa_k=k, forward_batch=forward_batch
             )
         if self._dsv4_has_low_ratio:
-            # V4.1 uses ds41.mixed_quant_sparse_flash_mla_dsl for every ratio:
-            # both sides are explicit sparse indices, so ratio 0 included.
+            if getattr(self, "_dsv41_flashmla", False):
+                return self._forward_dsv41_flashmla(
+                    q, layer, forward_batch, attn_sink, compress_ratio, fused_flashmla
+                )
             return self._forward_low_ratio_attention(
                 q, layer, forward_batch, attn_sink, compress_ratio
             )

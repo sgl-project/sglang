@@ -120,13 +120,17 @@ def is_ascend_950() -> bool:
 
 
 def use_npu_arch35_mxfp8_wo_a(
-    quant_config, wo_a_keeps_quant_config: Optional[bool] = None
+    quant_config,
+    wo_a_keeps_quant_config: Optional[bool] = None,
+    *,
+    allow_v41_block32: bool = False,
 ) -> bool:
     """Whether wo_a runs the native NPU arch35 MXFP8 GEMM.
 
     Only for serialized DeepSeek block-FP8 checkpoints — those are the ones
     ``Fp8LinearMethod.process_weights_after_loading`` can reinterpret into the
-    NPU arch35 MXFP8 scale layout.
+    NPU arch35 MXFP8 scale layout. The FlashMLA path also consumes the V4.1
+    checkpoint's 32x32 UE8M0 scales.
     """
     if (
         wo_a_keeps_quant_config is False
@@ -137,7 +141,12 @@ def use_npu_arch35_mxfp8_wo_a(
     ):
         return False
     weight_block_size = getattr(quant_config, "weight_block_size", None)
-    return tuple(weight_block_size or ()) == (128, 128)
+    block = tuple(weight_block_size or ())
+    return block == (128, 128) or (
+        allow_v41_block32
+        and block == (32, 32)
+        and getattr(quant_config, "scale_fmt", None) == "ue8m0"
+    )
 
 
 class NPUACLFormat(IntEnum):

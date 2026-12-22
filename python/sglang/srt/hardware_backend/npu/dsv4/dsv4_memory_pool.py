@@ -32,6 +32,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
     get_a3_c2_state_bank_count,
     pa_nd_num_pages,
+    select_v41_npu_kv_layout,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
@@ -127,7 +128,7 @@ def _write_dsv41_bf16_rows(buf, loc, cache):
 class DSV41NPUSingleKVPool(NPUDeepSeekV4SingleKVPool):
     """NPU DeepSeek-V4.1 KV pool.
 
-    A3 stores unquantized BF16 rows. A5 rows are fully quantized by
+    A3 stores unquantized BF16 rows. The default A5 rows are fully quantized by
     ``kv_compress_epilog_v2`` (no bf16 RoPE tail), so
     the row width and store dtype come from :class:`NPUDSV4KVLayout`.
     ``V41_SWA_FP8`` is the model-wide window/main pool (FP8 E4M3 group 32, 544 B)
@@ -136,6 +137,7 @@ class DSV41NPUSingleKVPool(NPUDeepSeekV4SingleKVPool):
     full page id). The ratio-1 compressed pool keeps the global page size like the
     window pool but still takes the compressed row format, pre-tagged through
     ``DSV4NPUTokenToKVPool.compressed_kv_layout()``.
+    The optional FlashMLA layouts use the same page geometry and one-byte scales.
     """
 
     def __init__(
@@ -149,6 +151,8 @@ class DSV41NPUSingleKVPool(NPUDeepSeekV4SingleKVPool):
             NPUDSV4KVLayout.V41_BF16,
             NPUDSV4KVLayout.V41_SWA_FP8,
             NPUDSV4KVLayout.V41_CMP_FP4,
+            NPUDSV4KVLayout.V41_FLASHMLA_SWA_FP8,
+            NPUDSV4KVLayout.V41_FLASHMLA_CMP_FP4,
         ), layout
         super().__init__(
             *args, layout=layout, kernel_page_size=kernel_page_size, **kwargs
@@ -481,13 +485,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         )
 
     def compressed_kv_layout(self, compress_ratio: int):
-        """V4.1 low ratios use BF16 on A3 and epilog_v2 FP4 rows on A5."""
+        """V4.1 low ratios use BF16 on A3 and packed FP4 rows on A5."""
         if compress_ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS and self._is_v41_model():
-            return (
-                NPUDSV4KVLayout.V41_CMP_FP4
-                if is_npu_arch35()
-                else NPUDSV4KVLayout.V41_BF16
-            )
+            return select_v41_npu_kv_layout(is_npu_arch35(), compressed=True)
         return NPUDSV4KVLayout.V4_FP8 if is_npu_arch35() else NPUDSV4KVLayout.V4_BF16
 
     def _window_kv_layout(self):
@@ -498,11 +498,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         pins that through ``npu_window_generation``.
         """
         if self._is_v41_model():
-            return (
-                NPUDSV4KVLayout.V41_SWA_FP8
-                if is_npu_arch35()
-                else NPUDSV4KVLayout.V41_BF16
-            )
+            return select_v41_npu_kv_layout(is_npu_arch35(), compressed=False)
         return NPUDSV4KVLayout.V4_FP8 if is_npu_arch35() else NPUDSV4KVLayout.V4_BF16
 
     def _make_kv_pool(
@@ -543,6 +539,8 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             NPUDSV4KVLayout.V41_BF16,
             NPUDSV4KVLayout.V41_SWA_FP8,
             NPUDSV4KVLayout.V41_CMP_FP4,
+            NPUDSV4KVLayout.V41_FLASHMLA_SWA_FP8,
+            NPUDSV4KVLayout.V41_FLASHMLA_CMP_FP4,
         ):
             # A V4.1 window page is the global page; a compressed page
             # holds global // ratio rows. Both keep their own page as
@@ -943,9 +941,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             if pool.layout is NPUDSV4KVLayout.V41_BF16:
                 _write_dsv41_bf16_rows(buf, loc, cache)
                 return
-            # A V4.1 window row is FP8 E4M3 group 32 (544 B), not the V4 584-byte
-            # arch35 row: the ds41 attention op reads ori_kv with all head_dim values
-            # quantized and 16 BF16 scales per 512 (DSL README L184-L189).
+            # V4.1 quantizes the entire window row, including the RoPE tail.
             self._write_dsv41_packed_kv(
                 buf=buf, loc=loc, cache=cache, layout=pool.layout
             )
@@ -999,11 +995,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         """Quantize ``cache`` (bf16, last dim ``qk_nope + qk_rope``) into a V4.1
         pool row at flat token positions ``loc``.
 
-        ``kv_compress_epilog_v2`` quantizes every head_dim value (no bf16 RoPE
-        tail, unlike the V4 ``_write_arch35_packed_kv``), so RoPE must already be
-        applied by the caller. ``layout`` selects the side: window/``ori_kv`` is
-        ``mxfp8_bf16`` group 32 (544 B), compressed/``cmp_kv`` is ``mxfp4_bf16``
-        group 16 (320 B).
+        Both A5 formats quantize every head_dim value, so RoPE must already
+        be applied by the caller. ``layout`` selects the FP8 window or FP4
+        compressed format and the scale encoding.
         """
         cache_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
         if cache.shape[-1] != cache_dim:
@@ -1019,6 +1013,13 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 f"{cache_2d.shape[0]} rows and {slot_mapping.shape[0]} slots."
             )
         if cache_2d.shape[0] == 0:
+            return
+        if layout.is_flashmla:
+            from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_kv import (
+                write_flashmla_kv,
+            )
+
+            write_flashmla_kv(buf, slot_mapping, cache_2d, layout)
             return
         quant_mode, quant_group_size = layout.quant
         kv_compress_epilog_v2(
