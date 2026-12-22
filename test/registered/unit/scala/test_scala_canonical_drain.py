@@ -16,8 +16,9 @@ from sglang.srt.model_executor.runner_backend_utils import replay_hooks
 from sglang.srt.scala import state as scala_state
 from sglang.srt.scala.dense_pool import ScalaDenseMHATokenToKVPool
 from sglang.srt.scala.engine import ScalaEngine
+from sglang.srt.scala.families import Ownership, StateFamily, TensorGeometry, Writeback
 from sglang.srt.scala.hybrid_pool import ScalaHybridMambaPool
-from sglang.srt.scala.membership import MembershipLedger
+from sglang.srt.scala.membership import MembershipLedger, MembershipSnapshot
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -75,18 +76,57 @@ class TestCanonicalWritebackDrain(unittest.TestCase):
         stream, compute = Mock(), Mock()
         first, second = Mock(), Mock()
         compute.record_event.side_effect = [first, second]
-        engine = ScalaEngine.__new__(ScalaEngine)
-        engine._poisoned = False
+        # Only descriptors are built on CPU. The mock machine never copies data.
+        geometry = TensorGeometry(
+            host_base=np.array([0x1000], dtype=np.int64),
+            arena_base=np.array([0x2000], dtype=np.int64),
+            row_bytes=4,
+            rows=8,
+        )
+        family = StateFamily(
+            name="kda",
+            layer_ids=(0,),
+            ownership=Ownership.REQUEST_SLOTS,
+            writeback=Writeback.FULL_STATE,
+            slot_base=0,
+            tensors=(geometry,),
+            arena_count=1,
+        )
+        machine = SimpleNamespace(
+            device=torch.device("cpu"),
+            consumer_order=family.layer_ids,
+            slot_of_layer={0: family.slot_of_ordinal(0)},
+            arena_state=torch.zeros(1, dtype=torch.int32),
+            transfer_streams=[stream],
+            enqueue=Mock(),
+        )
+        engine = ScalaEngine(families=(family,), machine=machine)
         engine.pd_enabled = True
-        engine.machine = SimpleNamespace(device="cuda:0", transfer_streams=[stream])
-        engine._slot_writers = np.empty(8, dtype=object)
+
+        def launch(version, slots, checkpoints=()):
+            snapshot = MembershipSnapshot(
+                mode="decode",
+                pages_version=0,
+                pages=np.empty(0, dtype=np.int64),
+                rows=np.empty(0, dtype=np.int64),
+                slots_version=version,
+                request_slots=np.array(slots, dtype=np.int64),
+                tracked_request_slots=checkpoints,
+            )
+            batch = SimpleNamespace(
+                forward_mode=ForwardMode.DECODE,
+                scala_membership=snapshot,
+                batch_size=len(slots),
+            )
+            with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+                engine.begin_unit(batch)
+            engine.launch_unit()
+
         with patch("torch.cuda.current_stream", return_value=compute):
-            for slots, checkpoints in (([1, 3], (4,)), ([3, 5], ())):
-                engine.unit_mode = "decode"
-                engine._launched = True
-                engine._write_slots = np.array(slots)
-                engine._track_slots = checkpoints
-                engine.finish_unit()
+            launch(1, [1, 3], checkpoints=(4,))
+            engine.finish_unit()
+            launch(2, [3, 5])
+            engine.finish_unit()
         self.assertEqual(
             [op[0] for op in compute.mock_calls],
             ["wait_stream", "record_event"] * 2,
@@ -103,7 +143,8 @@ class TestCanonicalWritebackDrain(unittest.TestCase):
         engine.wait_for_recurrent_slot(3)
         second.synchronize.assert_called_once_with()
         stream.synchronize.assert_not_called()
-        engine._poisoned = True
+        launch(3, [5])
+        engine.abort_unit()
         with self.assertRaisesRegex(RuntimeError, "poisoned"):
             engine.wait_for_recurrent_slot(5)
         second.synchronize.assert_called_once_with()
