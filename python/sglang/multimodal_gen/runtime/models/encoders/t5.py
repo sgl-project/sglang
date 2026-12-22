@@ -28,6 +28,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from sglang.multimodal_gen.configs.models.encoders import BaseEncoderOutput, T5Config
 from sglang.multimodal_gen.runtime.layers.activation import get_act_fn
@@ -79,6 +80,20 @@ class T5LayerNorm(nn.Module):
         self.eps = eps
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if (
+            current_platform.is_cuda()
+            and not torch.compiler.is_compiling()
+            and not torch.is_grad_enabled()
+            and hidden_states.is_cuda
+            and hidden_states.dtype == self.weight.dtype
+            and hidden_states.dtype in (torch.float16, torch.bfloat16)
+            and self.weight.is_contiguous()
+            and hidden_states.shape[-1] <= 8192
+            and hidden_states.numel() > 0
+        ):
+            from sglang.kernels.ops.diffusion.norm.t5_layer_norm import t5_layer_norm
+
+            return t5_layer_norm(hidden_states, self.weight, self.eps)
         hidden_states = hidden_states * torch.rsqrt(
             hidden_states.float().pow(2).mean(dim=-1, keepdim=True) + self.eps
         )
@@ -118,22 +133,29 @@ class T5DenseActDense(nn.Module):
         return hidden_states
 
 
+def _gelu_tanh_and_mul_cuda(x: torch.Tensor) -> torch.Tensor | None:
+    try:
+        import sgl_kernel
+    except ImportError:
+        return None
+    fn = getattr(sgl_kernel, "gelu_tanh_and_mul", None)
+    if fn is None:
+        return None
+    d = x.shape[-1] // 2
+    out = torch.empty(x.shape[:-1] + (d,), dtype=x.dtype, device=x.device)
+    fn(x, out)
+    return out
+
+
 class T5DenseGatedActDense(nn.Module):
     def __init__(
         self, config: T5Config, quant_config: QuantizationConfig | None = None
     ):
         super().__init__()
         tp_group = get_folding_tp_group(config)
-        self.wi_0 = MergedColumnParallelLinear(
+        self.gate_up_proj = MergedColumnParallelLinear(
             config.d_model,
-            [config.d_ff],
-            bias=False,
-            quant_config=quant_config,
-            tp_group=tp_group,
-        )
-        self.wi_1 = MergedColumnParallelLinear(
-            config.d_model,
-            [config.d_ff],
+            [config.d_ff, config.d_ff],
             bias=False,
             quant_config=quant_config,
             tp_group=tp_group,
@@ -147,12 +169,25 @@ class T5DenseGatedActDense(nn.Module):
             quant_config=quant_config,
             tp_group=tp_group,
         )
+        self.dense_act_fn = (config.dense_act_fn or "").lower()
         self.act = get_act_fn(config.dense_act_fn)
 
     def forward(self, hidden_states) -> torch.Tensor:
-        hidden_gelu = self.act(self.wi_0(hidden_states)[0])
-        hidden_linear, _ = self.wi_1(hidden_states)
-        hidden_states = hidden_gelu * hidden_linear
+        gate_up, _ = self.gate_up_proj(hidden_states)
+        if (
+            current_platform.is_cuda()
+            and not torch.compiler.is_compiling()
+            and not torch.is_grad_enabled()
+            and gate_up.is_cuda
+            and gate_up.dtype in (torch.bfloat16, torch.float16)
+            and self.dense_act_fn in ("gelu_new", "gelu_pytorch_tanh")
+        ):
+            fused = _gelu_tanh_and_mul_cuda(gate_up)
+            if fused is not None:
+                hidden_states, _ = self.wo(fused)
+                return hidden_states
+        hidden_gelu, hidden_linear = gate_up.chunk(2, dim=-1)
+        hidden_states = self.act(hidden_gelu) * hidden_linear
         hidden_states, _ = self.wo(hidden_states)
         return hidden_states
 
@@ -180,8 +215,41 @@ class T5LayerFF(nn.Module):
 
 # T5 has attn_bias and does not use softmax scaling
 class T5MultiHeadAttention(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self._cudnn_sdpa_failed = False
+
     def forward(self, q, k, v, attn_bias=None):
         b, _, n, c = q.shape
+        if (
+            q.is_cuda
+            and q.dtype in (torch.bfloat16, torch.float16)
+            and (attn_bias is None or attn_bias.dtype == q.dtype)
+        ):
+            qt = q.transpose(1, 2)
+            kt = k.transpose(1, 2)
+            vt = v.transpose(1, 2)
+            # Prefer cuDNN SDPA on CUDA for seq_len > 1: faster on Hopper/Blackwell
+            # and avoids MemEfficientAttention BF16 mask/softmax error with large
+            # negative T5 relative-bias padding masks.
+            if (
+                not self._cudnn_sdpa_failed
+                and k.shape[1] > 1
+                and not current_platform.is_rocm()
+                and not torch.compiler.is_compiling()
+            ):
+                try:
+                    with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                        x = F.scaled_dot_product_attention(
+                            qt, kt, vt, attn_mask=attn_bias, scale=1.0
+                        )
+                    return x.transpose(1, 2).reshape(b, -1, n * c)
+                except RuntimeError:
+                    self._cudnn_sdpa_failed = True
+            x = F.scaled_dot_product_attention(
+                qt, kt, vt, attn_mask=attn_bias, scale=1.0
+            )
+            return x.transpose(1, 2).reshape(b, -1, n * c)
         attn = torch.einsum("binc,bjnc->bnij", q, k)
         if attn_bias is not None:
             attn += attn_bias
@@ -360,6 +428,7 @@ class T5Attention(nn.Module):
         attn_bias = attn_metadata.attn_bias
         # Not compatible with CP here (as all encoder-decoder models),
         # as it assumes homogeneous batch (prefills or decodes).
+        local_bias_ready = False
         if self.has_relative_attention_bias:
             # Self-attention. Compute T5 relative positional encoding.
             # The bias term is computed on longest sequence in batch. Biases
@@ -370,21 +439,33 @@ class T5Attention(nn.Module):
             weight = getattr(embedding, "weight", None)
             if (
                 buckets is not None
-                and self.tp_world_size == 1
                 and type(embedding) is VocabParallelEmbedding
                 and isinstance(embedding.quant_method, UnquantizedEmbeddingMethod)
                 and weight is not None
                 and weight.device == q.device == buckets.device
                 and weight.dtype == q.dtype == torch.bfloat16
-                and weight.shape == (self.relative_attention_num_buckets, self.n_heads)
+                and weight.shape
+                == (self.relative_attention_num_buckets, self.total_num_heads)
                 and weight.is_contiguous()
             ):
                 from sglang.kernels.ops.diffusion.attention.umt5_relative_bias import (
                     masked_relative_bias,
                 )
 
-                attn_bias = masked_relative_bias(weight, buckets, attention_mask)
+                head_offset = (
+                    get_group_rank(self.tp_group) * self.n_heads
+                    if self.tp_world_size > 1
+                    else 0
+                )
+                attn_bias = masked_relative_bias(
+                    weight,
+                    buckets,
+                    attention_mask,
+                    head_offset=head_offset,
+                    num_heads=self.n_heads,
+                )
                 attention_mask = None  # the kernel already filled the padded keys
+                local_bias_ready = True
             else:
                 attn_bias = self.compute_bias(seq_len, seq_len).repeat(
                     num_seqs, 1, 1, 1
@@ -393,6 +474,7 @@ class T5Attention(nn.Module):
         else:
             # Encoder/Decoder Self-Attention Layer, attn bias already cached.
             assert attn_bias is not None
+            local_bias_ready = attn_bias.shape[1] == self.n_heads
 
         if attention_mask is not None:
             attention_mask = (
@@ -403,7 +485,7 @@ class T5Attention(nn.Module):
             mask_val = -1e4 if current_platform.is_mps() else torch.finfo(q.dtype).min
             attn_bias.masked_fill_(attention_mask == 0, mask_val)
 
-        if self.tp_world_size > 1:
+        if self.tp_world_size > 1 and not local_bias_ready:
             rank = get_group_rank(self.tp_group)
             attn_bias = attn_bias[
                 :, rank * self.n_heads : (rank + 1) * self.n_heads, :, :
@@ -609,6 +691,8 @@ class T5EncoderModel(TextEncoder):
             (".qkv_proj", ".q", "q"),
             (".qkv_proj", ".k", "k"),
             (".qkv_proj", ".v", "v"),
+            (".gate_up_proj", ".wi_0", 0),
+            (".gate_up_proj", ".wi_1", 1),
         ]
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
