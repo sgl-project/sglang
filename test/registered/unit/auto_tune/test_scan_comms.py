@@ -85,10 +85,10 @@ class ForwardingClassTest(CustomTestCase):
         "        return self.ring.all_reduce(inp)\n"
     )
 
-    def scan(self, tmp):
+    def scan(self, tmp, source=SOURCE):
         comms = Path(tmp) / SGLANG_COMMS
         comms.mkdir(parents=True)
-        (comms / "dispatch.py").write_text(self.SOURCE)
+        (comms / "dispatch.py").write_text(source)
         return scan_sglang(tmp)
 
     def test_it_is_planned_and_not_skipped(self):
@@ -101,6 +101,13 @@ class ForwardingClassTest(CustomTestCase):
             [name.split(".")[-1] for name in plan], ["RoutingCommunicator"]
         )
         self.assertEqual(skipped, ())
+
+    def test_a_dispatcher_over_other_candidates_is_not_planned(self):
+        source = self.SOURCE.replace("RoutingCommunicator", "CudaCommunicator")
+        with tempfile.TemporaryDirectory() as tmp:
+            sglang = self.scan(tmp, source)
+        plan, _, _, _ = backend_plan(AiterScan(None, (), (), (), ()), sglang, "FP")
+        self.assertEqual(plan, {})
 
     def test_the_csv_row_is_planned(self):
         with tempfile.TemporaryDirectory() as tmp:
