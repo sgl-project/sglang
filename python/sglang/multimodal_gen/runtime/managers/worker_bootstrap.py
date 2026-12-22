@@ -212,6 +212,8 @@ def _preload_mindiesd(server_args: ServerArgs) -> None:
         getattr(server_args.pipeline_config, "dit_config", None),
         MiniMaxH3DiTConfig,
     ):
+        # MiniMax-H3 DiT blocks use MindIE-SD fused modulation ops, which must
+        # register their custom OPP library before NPU initialization.
         try:
             import mindiesd  # noqa: F401
         except ImportError:

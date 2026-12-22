@@ -126,6 +126,7 @@ from sglang.multimodal_gen.runtime.layers.usp import (
     _usp_input_all_to_all_packed_qkv,
     _usp_output_all_to_all,
     ulysses_head_group_pipelined_attention,
+    ulysses_head_group_pipelined_prepacked_attention,
     uncached_a2a_staging,
 )
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
@@ -2024,13 +2025,9 @@ class MiniMaxH3Attention(nn.Module):
                     cu_seqlens_host=cu_seqlens_host,
                 )
 
-            out = ulysses_head_group_pipelined_attention(
-                None,
-                None,
-                None,
+            out = ulysses_head_group_pipelined_prepacked_attention(
+                packed,
                 _attend_group,
-                groups,
-                prepacked_qkv=packed,
             )
         else:
             q_g, k_g, v_g = _usp_exchange_prepacked_qkv(packed[0])

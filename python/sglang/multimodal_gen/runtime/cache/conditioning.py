@@ -26,6 +26,9 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_world_size,
     model_parallel_is_initialized,
 )
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    vae_fast_path_state,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -939,8 +942,9 @@ def cached_vae_encode(fn):
 
 
 def _vae_numeric_settings(vae):
-    # Tiling and slicing can change numerical results without changing x.
-    return {
+    # Tiling, slicing, and optional fast paths can change numerical results
+    # without changing x.
+    settings = {
         name: value
         for name, value in vars(vae).items()
         if name.startswith(
@@ -955,6 +959,8 @@ def _vae_numeric_settings(vae):
         )
         and type(value) in (int, float, bool, str, type(None))
     }
+    settings["vae_fast_path"] = vae_fast_path_state(vae)
+    return settings
 
 
 def cached_vae_call(vae, method, args, compute, *, group=None, nested=False):
