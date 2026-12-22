@@ -671,25 +671,30 @@ class TestPrefillAdder(CustomTestCase):
         # nothing and stall the queue every pass.
         self.mock_tree_cache.supports_mamba.return_value = False
         self.mock_tree_cache.supports_prefix_sharing.return_value = False
-        align = static_size = 4096
         cases = (
-            # (prompt tokens after the prefix, free KV tokens, chunk or None to wait)
-            (8192, 65536, 4096),  # a non-final continuation advances one unit
-            (8192, 4000, None),  # free KV below one unit: it waits
-            (3000, 65536, 3000),  # the final tail fits the prediction, unpadded
+            # (predicted, alignment, prompt tokens after the prefix, free KV
+            #  tokens, chunk size, extend or None to wait)
+            (3328, 4096, 8192, 65536, 4096, 4096),  # below one unit: static size
+            (3328, 4096, 8192, 4000, 4096, None),  # free KV below one unit: waits
+            (1024, 4096, 3000, 65536, 4096, 3000),  # below the final tail: static
+            (3328, 4096, 3000, 65536, 3328, 3000),  # covers the final tail: kept
+            (5120, 4096, 8192, 65536, 5120, 4096),  # at least one unit: kept
+            (3328, None, 8192, 65536, 3328, 3328),  # nothing to align to
+            (None, 4096, 8192, 65536, 4096, 4096),  # no prediction: static size
         )
-        for rest, available, expected in cases:
-            with self.subTest(rest=rest, available=available):
+        for predicted, align, rest, available, chunk, extend in cases:
+            with self.subTest(predicted=predicted, align=align, rest=rest):
                 req = self.create_shared_req("continuation")
                 req.prefix_len = 4096
                 req.full_untruncated_fill_ids = list(range(4096 + rest))
                 scheduler = SimpleNamespace(
-                    chunked_prefill_size=static_size,
+                    chunked_prefill_size=4096,
                     truncation_align_size=align,
                     chunked_req=req,
-                    dynamic_chunk_sizer=SimpleNamespace(predict=lambda _: 3328),
+                    dynamic_chunk_sizer=SimpleNamespace(predict=lambda _: predicted),
                 )
                 chunk_size = Scheduler.chunked_prefill_size_for_next_batch(scheduler)
+                self.assertEqual(chunk_size, chunk)
                 self.mock_token_allocator.available_size.return_value = available
                 adder = self.create_adder(
                     self.create_running_batch(),
@@ -697,32 +702,12 @@ class TestPrefillAdder(CustomTestCase):
                     rem_chunk_tokens=chunk_size,
                 )
                 adder.add_chunked_req(req, adder.chunk_budget(req), align)
-                if expected is None:
+                if extend is None:
                     self.assertEqual(adder.can_run_list, [])
                     self.assertTrue(adder.chunked_req_waits)
                 else:
                     self.assertEqual(adder.can_run_list, [req])
-                    self.assertEqual(req.extend_len, expected)
-
-    def test_dynamic_chunk_at_or_above_the_alignment_is_kept(self):
-        req = self.create_shared_req("continuation")
-        req.prefix_len = 4096
-        req.full_untruncated_fill_ids = list(range(4096 + 8192))
-        for predicted, alignment, expected in (
-            (5120, 4096, 5120),  # at least one unit: the prediction stands
-            (3328, None, 3328),  # nothing to align to
-            (None, 4096, 4096),  # no prediction: the static size
-        ):
-            with self.subTest(predicted=predicted, alignment=alignment):
-                scheduler = SimpleNamespace(
-                    chunked_prefill_size=4096,
-                    truncation_align_size=alignment,
-                    chunked_req=req,
-                    dynamic_chunk_sizer=SimpleNamespace(predict=lambda _: predicted),
-                )
-                self.assertEqual(
-                    Scheduler.chunked_prefill_size_for_next_batch(scheduler), expected
-                )
+                    self.assertEqual(req.extend_len, extend)
 
     def test_mamba_branch_cut_respects_prefill_alignment(self):
         """A branch below the cut alignment must not admit an empty chunk;

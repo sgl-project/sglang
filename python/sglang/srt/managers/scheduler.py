@@ -2309,9 +2309,8 @@ class Scheduler(
         align = self.truncation_align_size
         remaining = len(req.full_untruncated_fill_ids) - req.prefix_len
         if align is not None and dynamic_size < min(align, remaining):
-            # A cut is floored onto the alignment, so this chunk would admit
-            # nothing and stall the queue; the static size holds at least one
-            # unit (`check_truncation_align_fits_chunk`), and memory still caps it.
+            # The cut is floored onto the alignment and would admit nothing;
+            # `check_truncation_align_fits_chunk` keeps the static size at one unit.
             return static_size
         return dynamic_size
 
