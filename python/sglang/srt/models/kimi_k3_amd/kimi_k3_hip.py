@@ -301,7 +301,7 @@ def _wrap_kda_pipelined_inproj(layer, attn_bank) -> None:
         )
 
     def _run_self_attn_with_defer(
-        hidden_states, positions, forward_batch, zero_allocator
+        hidden_states, positions, forward_batch, zero_allocator, **kwargs
     ):
         deferred = attn.__dict__.get("_deferred_row_shard")
         if deferred is not None:
@@ -323,7 +323,7 @@ def _wrap_kda_pipelined_inproj(layer, attn_bank) -> None:
                     )
         try:
             return orig_run_self_attn(
-                hidden_states, positions, forward_batch, zero_allocator
+                hidden_states, positions, forward_batch, zero_allocator, **kwargs
             )
         finally:
             attn.__dict__.pop("_deferred_row_shard", None)
@@ -493,7 +493,7 @@ def _wrap_mla_pipelined_inproj(layer, attn_bank) -> None:
         )
 
     def _run_self_attn_with_defer(
-        hidden_states, positions, forward_batch, zero_allocator
+        hidden_states, positions, forward_batch, zero_allocator, **kwargs
     ):
         deferred = attn.__dict__.get("_deferred_row_shard")
         if deferred is not None:
@@ -519,7 +519,7 @@ def _wrap_mla_pipelined_inproj(layer, attn_bank) -> None:
                     )
         try:
             return orig_run_self_attn(
-                hidden_states, positions, forward_batch, zero_allocator
+                hidden_states, positions, forward_batch, zero_allocator, **kwargs
             )
         finally:
             attn.__dict__.pop("_deferred_row_shard", None)
