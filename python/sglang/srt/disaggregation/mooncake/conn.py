@@ -4329,6 +4329,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         wait_event: Optional[object] = None,
         indices_event: Optional[object] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
+        speculative_zero_prefix: bool = False,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         # Only a non-last PP stage can leave the last chunk's aux to another stage.
@@ -4361,6 +4362,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             trace_ctx=trace_ctx,
             wait_event=wait_event,
             indices_event=indices_event,
+            speculative_zero_prefix=speculative_zero_prefix,
         )
         if self._hold_until_transfer_info(kv_chunk):
             return
