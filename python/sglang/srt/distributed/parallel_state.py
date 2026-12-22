@@ -1981,6 +1981,8 @@ class GroupCoordinator:
                 f"Expecting a dictionary, got {type(tensor_dict)}"
             )
             metadata_list, tensor_list = _split_tensor_dict(tensor_dict)
+            # Receivers allocate contiguous tensors from shape-only layout metadata.
+            tensor_list = [tensor.contiguous() for tensor in tensor_list]
             # `metadata_list` lives in CPU memory.
             # `broadcast_object_list` has serialization & deserialization,
             # all happening on CPU. Therefore, we can use the CPU group.

@@ -717,6 +717,14 @@ def _run_variable_collectives_gloo(rank, init_method):
             use_mscclpp=False,
             use_torch_symm_mem_allreduce=False,
         )
+        view = torch.arange(24).view(4, 6).t()
+        payload = {"view": view, "slice": view[1::2]} if rank == 1 else None
+        received = comm.broadcast_tensor_dict(payload, src=1)
+        torch.testing.assert_close(received["view"], view)
+        torch.testing.assert_close(received["slice"], view[1::2])
+        if rank == 1:
+            assert received["view"] is view
+
         with (
             patch.object(parallel_state, "_is_cpu", True),
             parallel_state.envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(False),
@@ -742,7 +750,7 @@ def _run_variable_collectives_gloo(rank, init_method):
 
 
 def test_variable_collectives_on_gloo(tmp_path):
-    """Uneven and empty shards must work without a PyNccl communicator."""
+    """Exercise strided broadcasts and uneven or empty shards on Gloo."""
     mp.spawn(
         _run_variable_collectives_gloo,
         args=((tmp_path / "rendezvous").as_uri(),),
