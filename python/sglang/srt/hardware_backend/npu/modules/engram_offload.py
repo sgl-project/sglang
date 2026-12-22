@@ -598,6 +598,34 @@ class NpuEngramOffloadBackend:
         if ret != 0:
             raise RuntimeError(f"[engram_offload] entry_gather failed with code {ret}")
         staged = buffers.staging[: count * self._table.entry_bytes]
+        if (
+            envs.SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_DEQUANT.get()
+            and is_npu_arch35()
+            and self._code_dtype == torch.float8_e4m3fn
+            and self._table.entry_bytes == self._dim
+            and self._dim >= FP8_BLOCK_SIZE
+            and self._dim & (self._dim - 1) == 0
+            and indices.dtype == torch.int64
+            and self._scale is not None
+            and self._scale.is_contiguous()
+        ):
+            from sglang.kernels.ops.embeddings.engram_offload_dequant import (
+                engram_offload_dequant,
+            )
+
+            out = torch.empty(
+                (num_tokens, num_cols, self._dim),
+                dtype=torch.bfloat16,
+                device=indices.device,
+            )
+            engram_offload_dequant(
+                staged,
+                self._scale.view(torch.uint8),
+                indices,
+                out,
+                num_embed=self._scale.shape[0],
+            )
+            return out
         # A5 has no E8M0 cast; use the device-table path's byte decoder.
         rows = (
             staged.view(self._code_dtype)
