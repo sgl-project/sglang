@@ -662,6 +662,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # Speculative decoding
     spec_algorithm: SpeculativeAlgorithm = None
+    # Set for one launch only. No draft reads the grammar before target sampling.
+    gaad_decode_only: bool = False
 
     # Whether to return hidden states
     return_hidden_states: bool = False
@@ -799,6 +801,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.has_grammar
             and not self.spec_algorithm.is_none()
             and not self.spec_algorithm.supports_sampling_barrier()
+            # Drain one step before resuming host planning on a grammar-only batch.
+            and not (
+                self.gaad_decode_only and any(r.grammar is None for r in self.reqs)
+            )
         )
 
     def custom_logit_processor_needs_sync(self, *, mixed_chunk: bool) -> bool:

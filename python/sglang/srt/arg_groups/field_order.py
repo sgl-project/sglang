@@ -622,5 +622,6 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_token_map_size",
     "speculative_token_map_record",
     "speculative_token_map_record_path",
+    "speculative_gaad",
 )
 # fmt: on

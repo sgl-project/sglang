@@ -20,6 +20,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
 - [DFlash Decoding](#dflash-decoding)
 - [Standalone Speculative Decoding (Small Draft Model)](#standalone-speculative-decoding-small-draft-model)
 - [Speculative Decoding V2 (Overlap Scheduler)](#speculative-decoding-v2-overlap-scheduler)
+- [Grammar-as-a-Drafter (GaaD)](#grammar-as-a-drafter-gaad)
 - [Ngram Speculative Decoding](#ngram-speculative-decoding)
 - [MoE backends for the draft model](#moe-backends-for-the-draft-model)
 - [Full Parameter Reference](#full-parameter-reference)
@@ -36,7 +37,8 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
 - **You have a UNO adapter for the target model**: Use **UNO** with `--speculative-algorithm UNO` and `--uno-lora-path ...`.
 - **You have a DFlash draft checkpoint**: Use **DFLASH** with `--speculative-algorithm DFLASH` and `--speculative-draft-model-path ...`.
 - **You have a smaller draft LLM**: Use **STANDALONE** (`--speculative-algorithm STANDALONE`).
-- **No extra model available**: Use **NGRAM** (`--speculative-algorithm NGRAM`, CUDA, CPU, XPU, or Ascend NPU).
+- **Greedy structured output with XGrammar**: Use [GaaD](#grammar-as-a-drafter-gaad) without a draft model.
+- **Repetitive output without a draft model**: Use **NGRAM** (`--speculative-algorithm NGRAM`, CUDA, CPU, XPU, or Ascend NPU).
 
 ### Method comparison (mini table)
 
@@ -113,6 +115,13 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Yes</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>{"--speculative-algorithm STANDALONE"}</code> + <code>{"--speculative-draft-model-path ..."}</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Does <strong>not</strong> support DP attention (<code>{"--attn-dp-size"}</code> &gt; 1)</td>
+    </tr>
+<tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>GAAD</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Tokens forced by XGrammar</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>--speculative-algorithm GAAD</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA or CPU, greedy decoding only</td>
     </tr>
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>NGRAM</td>
@@ -998,6 +1007,33 @@ print(response.choices[0].message.content)
 
 ---
 
+## Grammar-as-a-Drafter (GaaD)
+
+GaaD uses XGrammar to propose tokens such as fixed JSON keys and delimiters.
+The target model verifies the proposed sequence in one pass. No draft model or corpus is required.
+
+```bash
+python -m sglang.launch_server \
+    --model-path Qwen/Qwen3-0.6B \
+    --speculative-algorithm GAAD \
+    --grammar-backend xgrammar
+```
+
+Send a [structured output request](/docs/advanced_features/structured_outputs) with `temperature=0`.
+GaaD requires a greedy batch and an XGrammar build with `find_jump_forward_tokens()`, such as 0.2.9.
+If no request has a draft, the batch runs a regular decode step. In a verification
+step, requests without drafts advance by one token.
+
+On single-GPU Triton deployments with a compatible decode CUDA graph, a batch
+that mixes constrained requests with ordinary text uses one-token decoding
+for all requests. Drafting resumes after the text requests leave and any
+pending grammar updates finish. To process new prompts alongside running
+requests, pass `--enable-mixed-chunk` with overlap scheduling enabled.
+
+`--speculative-num-draft-tokens` sets the verification width (2–64, default 8).
+One slot holds the last committed token, leaving up to seven proposals at the default width.
+GaaD supports CUDA and CPU. It does not support DP attention, disaggregated serving, or Qwen4 with PLE enabled.
+
 ## Ngram Speculative Decoding
 
 SGLang also supports **ngram-based speculative decoding** (no separate draft model). It retrieves draft tokens from an ngram cache built from previously generated tokens, and then verifies them with the target model.
@@ -1138,7 +1174,7 @@ When the draft model has MoE layers, `--speculative-moe-runner-backend` and `--s
 | EAGLE, EAGLE3 (including MTP checkpoints run with `EAGLE`), FROZEN_KV_MTP, STANDALONE | `--speculative-moe-runner-backend` | `--speculative-moe-a2a-backend` |
 | Multi-layer EAGLE (`--enable-multi-layer-eagle`, enabled automatically for some models such as MiMo-V2 and Step-3.5) | `--speculative-moe-runner-backend` | the target's `--moe-a2a-backend`; `--speculative-moe-a2a-backend` does not apply |
 | DFLASH, DSPARK (including Inkling2 MTP drafts) | the target's | the target's |
-| NGRAM, UNO, DFLY | no draft model | no draft model |
+| GAAD, NGRAM, UNO, DFLY | no draft model | no draft model |
 
 For the entries above that use a `--speculative-moe-*` flag, an unset flag gives the draft the target's resolved value, with these exceptions: a `flashinfer_megamoe` target runner gives the draft `flashinfer_trtllm` (draft layers are usually unquantized), a `lora_*` target runner gives the draft `auto` (the draft carries no adapters), and a `flashinfer_megamoe` target all-to-all gives the draft `none`. Entries that use the target's backend keep the target's choice unchanged, with none of these exceptions. Some model defaults set the draft's backends themselves, and DSpark with DP attention requires the draft all-to-all to equal the target's.
 
@@ -1172,7 +1208,7 @@ Below is a comprehensive list of all speculative decoding parameters available i
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-algorithm"}</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>str</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Algorithm to use: <code>UNO</code>, <code>DFLASH</code>, <code>EAGLE</code>, <code>EAGLE3</code>, <code>STANDALONE</code>, <code>NGRAM</code>, <code>NEXTN</code> (alias of <code>EAGLE</code>)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Algorithm to use: <code>UNO</code>, <code>DFLASH</code>, <code>EAGLE</code>, <code>EAGLE3</code>, <code>STANDALONE</code>, <code>NGRAM</code>, <code>GAAD</code>, <code>NEXTN</code> (alias of <code>EAGLE</code>)</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-draft-model-path"}</code></td>

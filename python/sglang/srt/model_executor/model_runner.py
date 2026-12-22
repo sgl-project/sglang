@@ -2043,6 +2043,13 @@ class ModelRunner:
         if self.decode_graph_runner_cls is not None:
             return self.decode_graph_runner_cls
 
+        if self.spec_algorithm == SpeculativeAlgorithm.GAAD:
+            from sglang.srt.model_executor.runner.gaad_cuda_graph_runner import (
+                GaaDCudaGraphRunner,
+            )
+
+            return GaaDCudaGraphRunner
+
         if self.spec_algorithm.is_uno():
             from sglang.srt.speculative.uno_cuda_graph_runner import (
                 UnoDecodeCudaGraphRunner,

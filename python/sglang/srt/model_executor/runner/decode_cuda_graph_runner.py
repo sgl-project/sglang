@@ -1041,7 +1041,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 forward_batch.batch_size * self.captured_req_width
                 == forward_batch.input_ids.numel()
             )
-            if self.model_runner.spec_algorithm.is_ngram()
+            if self.model_runner.spec_algorithm.uses_ngram_verify()
             else True
         )
 
@@ -2298,7 +2298,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 ragged_verify_layout=ragged_verify_layout,
             )
 
-        elif self.model_runner.spec_algorithm.is_ngram():
+        elif self.model_runner.spec_algorithm.uses_ngram_verify():
             from sglang.srt.speculative.ngram_info import NgramVerifyInput
 
             spec_info = NgramVerifyInput(

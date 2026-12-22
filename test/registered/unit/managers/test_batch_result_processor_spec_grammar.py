@@ -867,6 +867,26 @@ class _StreamModule:
 class TestSamplingBarrierOutput(CustomTestCase):
     """The sampling barrier streams queued results only on a scheduler that opts in."""
 
+    def test_combined_draft_budget_uses_retained_tokens_in_mixed_batches(self):
+        retire = _DecodeRetire(self)
+        grammar = _make_running_req("grammar", terminate_after=2)
+        plain = _make_running_req("plain", terminate_after=None)
+        result = _make_result(4, [3, 1], [101, 102, 103, 0, 201, 0, 0, 0])
+        scheduler = SimpleNamespace(
+            batch_result_processor=retire.processor,
+            inflight_steps=make_inflight_steps((_FakeBatch([grammar, plain]), result)),
+            still_in_batch=lambda req: True,
+            _emits_output_at_grammar_barrier=lambda: False,
+        )
+
+        pending = Scheduler._sampling_barrier(scheduler, include_grammar=True)
+        self.assertEqual(pending, {grammar: [101, 102], plain: [201]})
+        # Target verification may read the same result again before retirement.
+        self.assertEqual(Scheduler._sampling_barrier(scheduler), {})
+        self.assertEqual(grammar.grammar.accepted, [101, 102])
+        self.assertFalse(grammar.output_ids)
+        self.assertEqual(retire.outputs, [])
+
     def _run_barrier(self, scheduler_cls) -> Tuple[_DecodeRetire, Req, object]:
         """Runs the barrier as the worker's sample does, under the forward
         stream; ``sent_on`` holds the current stream at each payload sent."""

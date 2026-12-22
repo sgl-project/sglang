@@ -846,7 +846,7 @@ def validate_deepep_v2_speculative_draft(server_args: Any) -> None:
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         algorithm = SpeculativeAlgorithm.from_string(view.speculative_algorithm)
-        if not algorithm.is_ngram():
+        if not algorithm.uses_ngram_verify():
             draft_backend = view.moe_a2a_backend
     if draft_backend == "deepep_v2":
         arch = model_config_of(server_args).hf_config.architectures

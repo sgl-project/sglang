@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Protocol, Tuple
 
 import torch
 
@@ -86,6 +86,12 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
     from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
+
+    class SamplingBarrier(Protocol):
+        def __call__(
+            self, *, include_grammar: bool = False
+        ) -> Dict[Req, List[int]]: ...
+
 
 logger = logging.getLogger(__name__)
 
@@ -324,7 +330,7 @@ class TpModelWorker(BaseTpWorker):
         draft_attention_backend: Optional[str] = None,
         random_seed: Optional[int] = None,
         load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
-        sampling_barrier: Optional[Callable[[], Dict[Req, List[int]]]] = None,
+        sampling_barrier: Optional[SamplingBarrier] = None,
     ):
         # Parse args
         self.server_args = server_args
@@ -709,7 +715,7 @@ class TpModelWorker(BaseTpWorker):
         if self.sampling_barrier is None or batch is None:
             return False
         facts = forward_batch.sampling_info.facts
-        if self.enable_spec:
+        if self.enable_spec and not batch.gaad_decode_only:
             # A speculative mixed step's processors sync instead of reading
             # uncommitted output ids.
             return batch.forward_mode.is_mixed() and facts.grammar

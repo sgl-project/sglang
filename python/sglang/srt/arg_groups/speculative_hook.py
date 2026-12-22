@@ -102,6 +102,9 @@ def _resolve_speculative_algorithm_alias(
 ) -> Optional[str]:
     """Resolve CLI speculative algorithm; NEXTN/EAGLE may become FROZEN_KV_MTP for Gemma4 assistant drafts."""
 
+    if speculative_algorithm == "GAAD" and speculative_draft_model_path is not None:
+        raise ValueError("GAAD does not use --speculative-draft-model-path.")
+
     is_gemma4_draft = False
     if speculative_draft_model_path:
         if speculative_algorithm == "DSPARK" and not kwargs:
@@ -242,6 +245,9 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             f"(--speculative-algorithm {cfg.speculative_algorithm})"
         )
 
+    if cfg.speculative_gaad:
+        _validate_combined_gaad(cfg)
+
     if cfg.speculative_use_block_verification:
         if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DFLASH", "DSPARK"):
             raise ValueError(
@@ -352,6 +358,68 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             # itself: handed the stand-in, its `declare_resolution` calls would
             # stash on that instead.
             algo.handle_server_args(server_args)
+
+
+# Each handler opts in only after its worker can consume grammar drafts.
+# Use resolved names here so NEXTN follows EAGLE but EAGLE3 opts in separately.
+_GAAD_DEVICES: dict[str, tuple[str, ...]] = {}
+
+
+def _supports_combined_gaad(algorithm: str, *devices: str):
+    def register(handler):
+        _GAAD_DEVICES[algorithm] = devices
+        return handler
+
+    return register
+
+
+def _validate_combined_gaad(cfg) -> None:
+    """Validate the resolved model algorithm independently of standalone GAAD."""
+    devices = _GAAD_DEVICES.get(cfg.speculative_algorithm, ())
+    if cfg.device not in devices:
+        raise ValueError(
+            f"--speculative-gaad is unsupported for {cfg.speculative_algorithm} "
+            f"on {cfg.device}."
+        )
+    if cfg.device != "cuda" or get_platform().is_hip:
+        raise ValueError("--speculative-gaad requires CUDA.")
+    if cfg.grammar_backend not in (None, "xgrammar"):
+        raise ValueError("--speculative-gaad requires XGrammar.")
+    if cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
+        raise ValueError("--speculative-gaad does not support context parallelism.")
+    if (
+        cfg.tp_size != 1
+        or cfg.nnodes != 1
+        or cfg.pp_size != 1
+        or cfg.dp_size != 1
+        or attn_dp_enabled_of(cfg)
+        or cfg.disaggregation_mode != "null"
+    ):
+        raise ValueError(
+            "--speculative-gaad requires single-node CUDA TP1 "
+            "with PP=DP=1, no DP attention or disaggregation."
+        )
+    if (
+        cfg.speculative_adaptive
+        or cfg.speculative_use_rejection_sampling
+        or cfg.speculative_use_block_verification
+        or float(envs.SGLANG_SIMULATE_ACC_LEN.get()) > 0
+    ):
+        raise ValueError(
+            "--speculative-gaad requires fixed steps and greedy verification "
+            "without simulated acceptance."
+        )
+
+    if cfg.speculative_algorithm in ("DFLASH", "DSPARK"):
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyMode,
+            read_ragged_verify_mode,
+        )
+
+        if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
+            raise ValueError(
+                "--speculative-gaad requires SGLANG_RAGGED_VERIFY_MODE=static."
+            )
 
 
 def _handle_dflash(server_args: ServerArgs) -> None:
@@ -1950,6 +2018,54 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             f"{_PAGE_TREE_SPEC_BACKENDS}; got attention_backend="
             f"{view.attention_backend!r}. Use page_size == 1 or one of those backends."
         )
+
+
+def _handle_gaad(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    if cfg.device not in ("cuda", "cpu") or get_platform().is_hip:
+        raise ValueError("GAAD only supports CUDA and CPU devices.")
+    if cfg.grammar_backend not in (None, "xgrammar"):
+        raise ValueError("GAAD requires --grammar-backend xgrammar.")
+    if cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
+        raise ValueError("GAAD does not support context parallelism.")
+    if cfg.disaggregation_mode != "null" or attn_dp_enabled_of(cfg):
+        raise ValueError("GAAD does not support disaggregation or DP attention.")
+    if cfg.speculative_ngram_external_corpus_path is not None:
+        raise ValueError("GAAD does not use an external NGRAM corpus.")
+    if cfg.speculative_use_rejection_sampling:
+        raise ValueError("GAAD does not support --speculative-use-rejection-sampling.")
+    if cfg.speculative_eagle_topk not in (None, 1):
+        raise ValueError("GAAD requires --speculative-eagle-topk=1.")
+
+    width = cfg.speculative_num_draft_tokens
+    if width is None:
+        width = 8
+    # Grammar mask traversal recurses once per token in a linear draft.
+    if not 2 <= width <= 64:
+        raise ValueError("GAAD requires --speculative-num-draft-tokens in [2, 64].")
+    if cfg.speculative_num_steps not in (None, width - 1):
+        raise ValueError(f"GAAD requires --speculative-num-steps={width - 1}.")
+
+    # Grammar batches already retire early via ScheduleBatch.grammar_needs_sync.
+    # Leave ordinary CUDA batches on the overlapping scheduler.
+    _disable_overlap_schedule_for_cpu(server_args)
+    declare_resolution(
+        server_args,
+        "_handle_gaad",
+        enable_mixed_chunk=(
+            cfg.enable_mixed_chunk
+            and cfg.device == "cuda"
+            and (cfg.tp_size, cfg.pp_size) == (1, 1)
+            and not cfg.disable_overlap_schedule
+            and attention_backends_of(cfg) == ("triton", "triton")
+        ),
+        speculative_eagle_topk=1,
+        speculative_num_draft_tokens=width,
+        speculative_num_steps=width - 1,
+        max_running_requests=(
+            48 if cfg.max_running_requests is None else cfg.max_running_requests
+        ),
+    )
 
 
 def _handle_ngram(server_args: ServerArgs) -> None:

@@ -1269,6 +1269,7 @@ class Scheduler(
                 and (
                     self.spec_algorithm.is_none()
                     or self.spec_algorithm.supports_sampling_barrier()
+                    or self.spec_algorithm == SpeculativeAlgorithm.GAAD
                 )
                 else None
             ),
@@ -2703,9 +2704,13 @@ class Scheduler(
             )
         )
 
-    def _sampling_barrier(self) -> Dict[Req, List[int]]:
-        """Advance the grammar FSM over the queued results and return each custom
-        logit processor request's pending output ids. Idempotent.
+    def _sampling_barrier(
+        self, *, include_grammar: bool = False
+    ) -> Dict[Req, List[int]]:
+        """Advance queued grammars and return pending IDs for logit processors.
+
+        Combined GaaD also needs pending IDs to budget every row, including
+        unconstrained requests that may join a mixed batch. Idempotent.
 
         The resolve has waited for each result's tokens, so a scheduler that
         opts in (_emits_output_at_grammar_barrier) also streams them from here.
@@ -2718,18 +2723,19 @@ class Scheduler(
             # A prefill-only batch wrote placeholder tokens, not output ids.
             if prev_batch.is_prefill_only or not (mode.is_decode() or mode.is_extend()):
                 continue
-            processor_rows = [
+            pending_rows = [
                 i
                 for i, req in enumerate(prev_batch.reqs)
-                if req.custom_logit_processor is not None and self.still_in_batch(req)
+                if (include_grammar or req.custom_logit_processor is not None)
+                and self.still_in_batch(req)
             ]
             # Nothing this sample reads: do not wait on the batch's copy.
-            if not processor_rows and not prev_batch.has_grammar:
+            if not pending_rows and not prev_batch.has_grammar:
                 continue
             output_ids = self.batch_result_processor.resolve_output_ids(
                 prev_result, prev_batch
             )
-            for i in processor_rows:
+            for i in pending_rows:
                 pending_output_ids.setdefault(prev_batch.reqs[i], []).extend(
                     output_ids[i]
                 )
@@ -6548,6 +6554,16 @@ class Scheduler(
         # Run forward
         if self.is_generation:
             self._set_sampling_launch_state(batch)
+            if self.spec_algorithm == SpeculativeAlgorithm.GAAD:
+                batch.gaad_decode_only = (
+                    batch.forward_mode.is_decode()
+                    and self.model_worker.decode_only(
+                        batch,
+                        pending_grammar=any(
+                            step.batch.has_grammar for step in self.inflight_steps
+                        ),
+                    )
+                )
             if get_schedule().launches_before_result:
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
                 # no-ops (ForwardBatch.init_new lazily computes the sum).
@@ -6903,7 +6919,7 @@ class Scheduler(
         batch_result: GenerationBatchResult,
     ) -> None:
         """Stash this iter's relay payload for next iter's resolve_forward_inputs."""
-        if self.spec_algorithm.is_ngram():
+        if self.spec_algorithm.uses_ngram_verify():
             if batch_result.next_draft_input is not None:
                 payload = RelayPayload.from_ngram(batch_result.next_draft_input)
                 self.future_map.stash(future_indices, payload)

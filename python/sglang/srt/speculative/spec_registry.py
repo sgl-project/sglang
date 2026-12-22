@@ -103,6 +103,9 @@ class CustomSpecAlgo:
     def is_ngram(self) -> bool:
         return False
 
+    def uses_ngram_verify(self) -> bool:
+        return self.is_ngram()
+
     def supports_target_verify_for_draft(self) -> bool:
         return False
 

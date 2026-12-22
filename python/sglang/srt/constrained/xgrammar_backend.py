@@ -47,6 +47,7 @@ from sglang.srt.constrained.json_schema_validation import (
 )
 from sglang.srt.constrained.utils import is_legacy_structural_tag
 from sglang.srt.function_call.glm4_moe_detector import glm47_thinking_grammar_prefix
+from sglang.srt.speculative.gaad_planner import GrammarDraft, plan_grammar_draft
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.device import is_pin_memory_available
 
@@ -166,6 +167,28 @@ class XGrammarGrammar(BaseGrammarObject):
             accepted += 1
         return True
 
+    def can_plan_draft(self) -> bool:
+        return not self.finished and not self.is_terminated()
+
+    def plan_draft(
+        self,
+        *,
+        target_vocab_size: int,
+        max_draft_tokens: int,
+        remaining_tokens: int,
+        draft_tokens: Sequence[int] = (),
+    ) -> Optional[GrammarDraft]:
+        if not self.can_plan_draft():
+            return None
+
+        return plan_grammar_draft(
+            matcher=self.matcher,
+            target_vocab_size=target_vocab_size,
+            max_draft_tokens=max_draft_tokens,
+            remaining_tokens=remaining_tokens,
+            draft_tokens=draft_tokens,
+        )
+
     def is_terminated(self):
         return self.matcher.is_terminated()
 
@@ -273,6 +296,10 @@ class XGrammarThinkingGrammar(XGrammarGrammar):
         self.thinking_mask_overrides = thinking_mask_overrides
         self.phase = "thinking"
         self._fallback_start: Optional[int] = None
+
+    def can_plan_draft(self) -> bool:
+        # Safe thinking tokens bypass the matcher until fallback.
+        return self.phase != "thinking" and super().can_plan_draft()
 
     def is_terminated(self):
         return self.phase != "thinking" and super().is_terminated()

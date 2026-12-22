@@ -305,8 +305,10 @@ def _prepare_ple_batch(
     if forward_batch.tbo_parent_token_range is not None:
         raise NotImplementedError("Qwen4 PLE is not compatible with two-batch overlap")
     spec_algorithm = forward_batch.spec_algorithm
-    if spec_algorithm is not None and spec_algorithm.is_ngram():
-        raise NotImplementedError("Qwen4 PLE does not support NGRAM speculation")
+    if spec_algorithm is not None and spec_algorithm.uses_ngram_verify():
+        raise NotImplementedError(
+            "Qwen4 PLE does not support NGRAM or GAAD speculation"
+        )
     if (
         forward_batch.spec_info is not None
         and getattr(forward_batch.spec_info, "topk", 1) != 1

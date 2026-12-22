@@ -36,8 +36,8 @@ def decide_needs_cpu_seq_lens(
     """Whether FutureMap must publish seq_lens_cpu / sum.
 
     OR over per-backend needs_cpu_seq_lens; force True under TBO (it reads the
-    CPU mirror outside the backend layer to split the batch) or NGRAM (it
-    needs host lengths even when the attention backend opts out).
+    CPU mirror outside the backend layer to split the batch) or host drafts (they
+    need host lengths even when the attention backend opts out).
     """
     # Local import: keep overlap_utils' module-level deps leaf-only so it stays
     # importable everywhere; spec_info pulls in the spec/schedule_batch graph.
@@ -47,7 +47,7 @@ def decide_needs_cpu_seq_lens(
         # FIXME: support TBO without seq lens cpu value
         return True
     algo = SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm)
-    if algo.is_ngram():
+    if algo.uses_ngram_verify():
         # Full-mask backends use host lengths to size masks. Ascend uses them
         # to compute the KV lengths for FIA verification.
         return True
@@ -589,7 +589,7 @@ class FutureMap:
         )
 
     def _resolve_spec_extras(self, batch: ScheduleBatch) -> None:
-        if self.spec_algo.is_ngram():
+        if self.spec_algo.uses_ngram_verify():
             draft_input = batch.spec_info
             if draft_input is None or draft_input.future_indices is None:
                 return
@@ -710,6 +710,11 @@ class FutureMap:
                 self.publish_ready.synchronize()
             else:
                 self.publish_ready.wait()
+        if self.spec_algo.uses_ngram_verify():
+            # GaaD's relay stores a full row. Materialize just the last accepted
+            # token when a decode request joins a prefill, including after reorders.
+            last = self.accept_lens_buf[idx].long() - 1
+            self.stash_bonus_tokens(idx, self.accept_tokens_buf[idx, last])
         fresh = self.new_seq_lens_buf[idx]
         seq_lens = batch.seq_lens.clone()
         seq_lens[-n:] = fresh + 1
@@ -782,7 +787,8 @@ class FutureMap:
         else:
             batch.seq_lens = self.new_seq_lens_buf[fi]
 
-        if not self.needs_cpu_seq_lens:
+        # GaaD decode on dense Triton builds no full verify mask.
+        if not self.needs_cpu_seq_lens or batch.gaad_decode_only:
             # GPU gather above is kept (SB.seq_lens must advance each verify);
             # skip the .cpu() D2H. Downstream takes the GPU-only path.
             batch.seq_lens_cpu = None
@@ -856,7 +862,7 @@ class FutureMap:
         if indices.shape[0] == 0:
             # DP idle: payload is empty stub; lazy-init shape peek would IndexError.
             return
-        if self.spec_algo.is_ngram():
+        if self.spec_algo.uses_ngram_verify():
             self._maybe_init_ngram_bufs(payload)
             self.accept_tokens_buf[indices] = payload.accept_tokens
             self.accept_lens_buf[indices] = payload.accept_lens
