@@ -3,6 +3,8 @@ import shlex
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.test.server.testcase_configs import (
     MODELOPT_FLUX2_FP8_TRANSFORMER,
@@ -362,6 +364,11 @@ ONE_GPU_CASES: list[DiffusionTestCase] = [
             prompt=T2V_PROMPT,
             extras={"enable_frame_interpolation": True, "frame_interpolation_exp": 1},
         ),
+        pytest_marks=(
+            pytest.mark.skip(
+                reason="reducing CI load; covered by wan2_1_t2v_1.3b_frame_interp_2x_upscaling_4x"
+            ),
+        ),
     ),
     # Upscaling (Real-ESRGAN 4×)
     # Uses the same 1.3B model already in the suite;
@@ -373,6 +380,11 @@ ONE_GPU_CASES: list[DiffusionTestCase] = [
         DiffusionSamplingParams(
             prompt=T2V_PROMPT,
             extras={"enable_upscaling": True, "upscaling_scale": 4},
+        ),
+        pytest_marks=(
+            pytest.mark.skip(
+                reason="reducing CI load; covered by wan2_1_t2v_1.3b_frame_interp_2x_upscaling_4x"
+            ),
         ),
     ),
     # Combined: Frame interpolation (2×) + Upscaling (4×)
@@ -791,6 +803,11 @@ else:
             modality="image",
             sampling_params=MODELOPT_TI2I_CI_sampling_params,
             extras=["--transformer-path", MODELOPT_QWEN_IMAGE_EDIT_FP8_TRANSFORMER],
+            pytest_marks=(
+                pytest.mark.skip(
+                    reason="reducing CI load; runs no checks; FP8 path covered by qwen_image_modelopt_fp8_t2i"
+                ),
+            ),
         ),
     ]
     ONE_GPU_MODELOPT_NVFP4_CASES = [
@@ -1333,6 +1350,11 @@ TWO_GPU_CASES = [
             extras={"enable_teacache": True},
         ),
         run_perf_check=False,
+        pytest_marks=(
+            pytest.mark.skip(
+                reason="reducing CI load; TeaCache is a no-op on Wan2.2; same server as wan2_2_t2v_a14b_2gpu"
+            ),
+        ),
     ),
     # LoRA test case for transformer_2 support
     DiffusionTestCase(
@@ -1444,6 +1466,9 @@ TWO_GPU_CASES = [
         DiffusionServerArgs(
             model_path=DEFAULT_WAN_2_1_I2V_14B_480P_MODEL_NAME_FOR_TEST,
             extras=["--ulysses-degree=2"],
+        ),
+        pytest_marks=(
+            pytest.mark.skip(reason="reducing CI load; same architecture as wan2_1_i2v_14b_720P_2gpu"),
         ),
     ),
     DiffusionTestCase(
