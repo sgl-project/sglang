@@ -85,7 +85,7 @@ class SPCollectiveAGStager:
         self._group = group
 
     def stage(self, x: torch.Tensor, _parity=None) -> torch.Tensor | None:
-        if x.ndim != 2:
+        if x.ndim != 2 or not x.is_contiguous():
             return None
         rows, width = x.shape
         ws = _workspaces.get(("ag", self._group, width, x.dtype, x.device))

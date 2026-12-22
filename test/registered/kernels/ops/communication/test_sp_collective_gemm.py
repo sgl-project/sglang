@@ -70,7 +70,7 @@ def _check(out, x, w, group):
     torch.testing.assert_close(out, _ref_ag_mm(x, w, group), rtol=1e-2, atol=2e-2)
 
 
-@pytest.mark.parametrize("rows", [512, 1024, 1280])
+@pytest.mark.parametrize("rows", [512, 520, 1024, 1280])
 @torch.inference_mode()
 def test_ag_matmul_cublas_parity(rows: int):
     group = _init_group()
@@ -93,7 +93,10 @@ def test_back_to_back_calls_and_direct_staging():
     # Ineligible shapes/dtypes fall back without returning a staging view.
     assert stager.stage(x0[:256]) is None
     assert stager.stage(x0.to(torch.float16)) is None
-    assert stager.stage(x0.t()) is None
+    assert (
+        stager.stage(torch.empty((HIDDEN, rows), dtype=x0.dtype, device=x0.device).t())
+        is None
+    )
 
     # Default calls protect the previous call's peer reads with no collective between.
     inputs = [_make_inputs(rows, seed=10 + i) for i in range(4)]
