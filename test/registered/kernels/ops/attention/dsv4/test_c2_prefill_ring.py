@@ -13,6 +13,7 @@ from typing import List, Tuple
 
 import torch
 
+from sglang.kernels.ops.attention.dsv4.c2_decode_pool import c2_decode_pool
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.attention.dsv4.low_ratio_compress import (
     c2_decode_norm_rope_store,
@@ -186,6 +187,85 @@ class TestC2PrefillRing(CustomTestCase):
                         f"{caches[0].numel()}",
                     )
                     self.assertTrue(torch.equal(latents[0], latents[1]))
+
+
+class TestC2DecodePool(CustomTestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_pad_row_never_written(self):
+        """Padded rows (raw_out_loc == 0) must never write to pad_row in either
+        ring_size == 0 or ring_size > 0 mode."""
+        D = 512
+        for ring_size in (0, 32):
+            for pad_pos in (0, 1):
+                with self.subTest(ring_size=ring_size, pad_pos=pad_pos):
+                    num_state_rows = 4 * max(ring_size, 1) + 1
+                    pad_row = num_state_rows - 1
+                    state_kv = torch.zeros(
+                        num_state_rows, D, dtype=torch.float32, device="cuda"
+                    )
+                    state_score = torch.zeros(
+                        num_state_rows, D, dtype=torch.float32, device="cuda"
+                    )
+                    state_kv[pad_row].fill_(42.0)
+                    state_score[pad_row].fill_(13.0)
+
+                    # Row 0: live even token (req=1, raw_out_loc=64) -> must update live_row
+                    # Row 1: padded token (req=0, raw_out_loc=0) -> must NOT touch pad_row
+                    kv = (
+                        torch.tensor([5.0, 99.0], device="cuda")[:, None]
+                        .expand(2, D)
+                        .contiguous()
+                    )
+                    score = (
+                        torch.tensor([2.5, 7.5], device="cuda")[:, None]
+                        .expand(2, D)
+                        .contiguous()
+                    )
+                    pos = torch.tensor([0, pad_pos], dtype=torch.int64, device="cuda")
+                    raw_out_loc = torch.tensor(
+                        [64, 0], dtype=torch.int32, device="cuda"
+                    )
+                    out_loc = torch.tensor(
+                        [32, -1], dtype=torch.int32, device="cuda"
+                    )
+                    req = torch.tensor([1, 0], dtype=torch.int64, device="cuda")
+
+                    c2_decode_pool(
+                        kv,
+                        score,
+                        pos,
+                        raw_out_loc,
+                        out_loc,
+                        req,
+                        state_kv,
+                        state_score,
+                        pad_row,
+                        ring_size=ring_size,
+                    )
+
+                    self.assertTrue(
+                        torch.equal(
+                            state_kv[pad_row], torch.full((D,), 42.0, device="cuda")
+                        ),
+                        f"state_kv[pad_row] was modified for ring_size={ring_size}, pad_pos={pad_pos}",
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            state_score[pad_row], torch.full((D,), 13.0, device="cuda")
+                        ),
+                        f"state_score[pad_row] was modified for ring_size={ring_size}, pad_pos={pad_pos}",
+                    )
+                    live_row = 1 * ring_size if ring_size else 1
+                    self.assertTrue(
+                        torch.equal(
+                            state_kv[live_row], torch.full((D,), 5.0, device="cuda")
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            state_score[live_row], torch.full((D,), 2.5, device="cuda")
+                        )
+                    )
 
 
 if __name__ == "__main__":
