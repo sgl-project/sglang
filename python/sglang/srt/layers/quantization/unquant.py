@@ -269,9 +269,12 @@ _run_warp_splitk_dense = None
 _enable_bf16_splitk_gemm = False
 _mm_bf16 = None
 _flashinfer_autotuner = None
-# FlashInfer mm_bf16(backend="auto") tunes direct/warp/cluster split-K, TGV, and cuBLASLt for M <= 64.
-# Above M = 64, power-of-2 bucket winners (M=128/256) regress on non-power-of-2 verify M vs F.linear.
+# FlashInfer mm_bf16(backend="auto") tunes direct/warp/cluster split-K, TGV, and cuBLASLt.
+# On SM100/SM103, cap at M <= 64 (above 64, power-of-2 bucket winners can regress on non-power-of-2
+# verify M vs F.linear); on SM107, extend to M <= 256 where auto wins across M = 64..256.
 _BF16_LOW_M_AUTOTUNE_MAX_M = 64
+_BF16_SM107_LOW_M_AUTOTUNE_MAX_M = 256
+_bf16_low_m_autotune_max_m = _BF16_LOW_M_AUTOTUNE_MAX_M
 # FlashInfer's cute-dsl mm_bf16 raises, rather than falling back, unless K % CTA_K == 0.
 _CUTE_DSL_BF16_CTA_K = 128
 
@@ -544,7 +547,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
     global _warp_splitk_tactic, _run_warp_splitk_dense
     global _enable_bf16_splitk_gemm, _use_sm107_splitk_tactics
     global _active_warp_splitk_tactics
-    global _mm_bf16, _flashinfer_autotuner
+    global _mm_bf16, _flashinfer_autotuner, _bf16_low_m_autotune_max_m
     global _skip_aiter_unquant
     global _sm12x_bf16_gemv, _use_sm12x_bf16_gemv, _b12x_bf16_gemv
     global _sm120_qwen_request_rows
@@ -609,6 +612,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
     _active_warp_splitk_tactics = _BF16_WARP_SPLITK_TUNED_TACTICS
     _mm_bf16 = None
     _flashinfer_autotuner = None
+    _bf16_low_m_autotune_max_m = _BF16_LOW_M_AUTOTUNE_MAX_M
     if backend.is_cutedsl():
         from flashinfer.gemm import mm_bf16
         from flashinfer.gemm.kernels.dense_bf16_gemm_direct import (
@@ -641,6 +645,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
                 **_BF16_SM107_REGISTERED_WARP_TACTICS,
             }
             _use_sm107_splitk_tactics = True
+            _bf16_low_m_autotune_max_m = _BF16_SM107_LOW_M_AUTOTUNE_MAX_M
         if not get_exec().kernel.disable_flashinfer_autotune:
             from flashinfer.autotuner import AutoTuner
 
@@ -756,14 +761,15 @@ def _bf16_low_m_autotune(
 ) -> Optional[torch.Tensor]:
     """Use autotuned low-M kernels for CUDA graphs, avoiding eager dispatch overhead.
 
-    Under FlashInfer autotune, every other eligible call profiles M <= 64 bias-free.
+    Under FlashInfer autotune, every other eligible call profiles up to
+    ``_bf16_low_m_autotune_max_m`` (64 on SM100/SM103, 256 on SM107) bias-free.
     """
     if _mm_bf16 is None or _flashinfer_autotuner is None:
         return None
     m = x.numel() // x.shape[-1]
     taken = (
         bias is None
-        and 0 < m <= _BF16_LOW_M_AUTOTUNE_MAX_M
+        and 0 < m <= _bf16_low_m_autotune_max_m
         and (
             torch.compiler.is_compiling()
             or get_is_capture_mode()
@@ -784,7 +790,7 @@ def _bf16_low_m_autotune(
     ):
         return None
     output = _mm_bf16(
-        x.view(-1, x.shape[-1])[:_BF16_LOW_M_AUTOTUNE_MAX_M],
+        x.view(-1, x.shape[-1])[:_bf16_low_m_autotune_max_m],
         weight.T,
         None,
         pdl=True,
@@ -862,7 +868,14 @@ def bf16_gemm_with_custom_tactic(
     custom_tactic: Optional[tuple[str, Any]] = None,
 ) -> torch.Tensor:
     """Run ``x @ weight.T (+ bias)`` with a ``(backend, tactic)`` override, or default dispatch."""
-    if custom_tactic is None or bias is not None or _mm_bf16 is None:
+    if (
+        custom_tactic is None
+        or bias is not None
+        or _mm_bf16 is None
+        or not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+    ):
         return bf16_gemm_dispatch(x, weight, bias)
     backend, tactic = custom_tactic
     if backend == "cublas":
