@@ -171,12 +171,13 @@ def _finished_turn(tree_cache, req):
     return tree_cache.session.slots[req.session.session_id]
 
 
-@pytest.mark.parametrize("retry", [True, False])
-def test_retraction_keeps_the_append_private(retry):
+@pytest.mark.parametrize("outcome", ["retry", "abort", "cancel", "pause"])
+def test_retraction_keeps_the_append_private(outcome):
     """A yielded turn cannot be appended to or forked until it succeeds."""
     from array import array
 
     from sglang.srt.managers.io_struct import SessionParams, TokenizedGenerateReqInput
+    from sglang.srt.managers.schedule_batch import retract_all, retract_victim
     from sglang.srt.runtime_context import get_parallel
     from sglang.srt.sampling.sampling_params import SamplingParams
     from sglang.srt.session.session_controller import Session, SessionController
@@ -231,6 +232,22 @@ def test_retraction_keeps_the_append_private(retry):
                 SimpleNamespace(req=b, key=b.origin_input_ids, cow_mamba=False)
             )
             run(b, [6, 8])
+            if outcome in ("cancel", "pause"):
+                reason = FINISH_ABORT("client cancelled")
+                b.request_finish(reason)
+                if outcome == "pause":
+                    assert retract_all(reqs=[b], request_retirer=retirer) == [b]
+                else:
+                    assert not retract_victim(
+                        b, request_retirer=retirer, evict_for_req_count=1
+                    )
+                assert b.to_finish is reason
+                retirer.send_abort_output = lambda *args: None
+                retirer.abort_retracted(b, reason=b.to_finish)
+                assert not cache.session.slots and session._inflight_req is None
+                assert list(append("C", [7]).origin_input_ids) == [1, 2, 3, 7]
+                return
+            retry = outcome == "retry"
             assert retirer.retract(b, evict_for_req_count=0, offload_kv=False)
             assert SessionController._has_live_readers(session)
             assert append("blocked", [7]).to_finish is not None
