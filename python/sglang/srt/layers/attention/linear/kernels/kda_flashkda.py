@@ -281,6 +281,10 @@ class FlashKDAKernel(LinearAttnKernelBase):
         )
         return hi > max_seq_len
 
+    def _supports_stable_abi(self) -> bool:
+        _load_flash_kda()
+        return _supports_softplus_schema()
+
     def _flashkda_extend(
         self,
         q: torch.Tensor,
@@ -298,9 +302,13 @@ class FlashKDAKernel(LinearAttnKernelBase):
         beta_is_raw: bool = False,
         query_start_loc_i64: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        _load_flash_kda()
         softplus = lower_bound is None
-        stable_abi = _supports_softplus_schema()
+        try:
+            stable_abi = self._supports_stable_abi()
+        except ImportError:
+            if not softplus:
+                raise
+            stable_abi = False
         if softplus and not stable_abi:
             return _triton_fallback(
                 q,

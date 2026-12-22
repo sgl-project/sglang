@@ -169,9 +169,15 @@ def _require_sm90():
         pytest.skip("Kimi softplus FlashKDA is enabled only on SM90")
 
 
+def _require_stable_softplus_abi():
+    _require_sm90()
+    if not kda_flashkda._supports_softplus_schema():
+        pytest.skip("Fused softplus requires the stable FlashKDA ABI")
+
+
 @pytest.mark.parametrize("length", [64, 192, 2048, 4096, 8192])
 def test_flashkda_softplus_matches_triton_with_raw_beta_and_strided_state(length):
-    _require_sm90()
+    _require_stable_softplus_abi()
     torch.manual_seed(length)
     d = _make_inputs([length], beta_is_raw=True, cache_slot=4)
     assert not d["pool"].is_contiguous()
@@ -216,7 +222,7 @@ def test_flashkda_softplus_legacy_abi_falls_back_to_triton():
 def test_flashkda_softplus_state_handoff_matches_full_triton(
     total, split, expected_fused_calls
 ):
-    _require_sm90()
+    _require_stable_softplus_abi()
     torch.manual_seed(total)
     d = _make_inputs([total], beta_is_raw=True, cache_slot=2)
     ref_out, ref_state = _chunk_kda_ref(d, None)

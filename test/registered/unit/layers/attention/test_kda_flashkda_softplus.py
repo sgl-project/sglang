@@ -263,8 +263,36 @@ class TestFlashKDASoftplusCPU(CustomTestCase):
         self.assertTrue(triton.call_args.kwargs["beta_is_raw"])
         torch.testing.assert_close(inputs["ssm_states"], original, atol=0, rtol=0)
 
+    def test_softplus_missing_dependency_falls_back(self):
+        inputs = _adapter_inputs() | {"extend_seq_lens_cpu": [128]}
+        output = torch.empty_like(inputs["v"])
+
+        with (
+            patch.object(
+                kda_flashkda.FlashKDAKernel,
+                "_softplus_eligible",
+                return_value=True,
+            ),
+            patch.object(
+                kda_flashkda,
+                "_load_flash_kda",
+                side_effect=ImportError("flash_kda is not installed"),
+            ) as load,
+            patch.object(kda_flashkda, "_supports_softplus_schema") as schema,
+            patch.object(
+                kda_flashkda, "_triton_fallback", return_value=output
+            ) as triton,
+        ):
+            result = kda_flashkda.FlashKDAKernel().extend(**inputs)
+
+        self.assertIs(result, output)
+        load.assert_called_once()
+        schema.assert_not_called()
+        triton.assert_called_once()
+
     def test_softplus_adapter_raw_beta_int32_and_state_scatter(self):
         inputs = _adapter_inputs()
+        inputs["query_start_loc_i64"] = inputs["query_start_loc"] + 100
         original = inputs["ssm_states"].clone()
         calls = []
 
@@ -290,6 +318,9 @@ class TestFlashKDASoftplusCPU(CustomTestCase):
         self.assertEqual(args[4].dtype, torch.bfloat16)
         torch.testing.assert_close(args[4], inputs["beta"], atol=0, rtol=0)
         self.assertEqual(call_kwargs["cu_seqlens"].dtype, torch.int32)
+        torch.testing.assert_close(
+            call_kwargs["cu_seqlens"], inputs["query_start_loc"].to(torch.int32)
+        )
         self.assertEqual(args[7].shape, (16,))
         self.assertEqual(args[8].shape, (16, 128))
         self.assertEqual(args[7].dtype, torch.float32)
@@ -305,9 +336,10 @@ class TestFlashKDASoftplusCPU(CustomTestCase):
             rtol=0,
         )
 
-    def test_legacy_bounded_adapter_uses_int64(self):
+    def test_legacy_bounded_adapter_uses_precomputed_int64(self):
         inputs = _adapter_inputs()
         inputs["lower_bound"] = -5.0
+        inputs["query_start_loc_i64"] = inputs["query_start_loc"].to(torch.int64)
         calls = []
 
         def fake_fwd(*args, **kwargs):
@@ -323,6 +355,7 @@ class TestFlashKDASoftplusCPU(CustomTestCase):
         ):
             kda_flashkda.FlashKDAKernel()._flashkda_extend(**inputs)
         self.assertEqual(calls[0][1]["cu_seqlens"].dtype, torch.int64)
+        self.assertIs(calls[0][1]["cu_seqlens"], inputs["query_start_loc_i64"])
 
 
 if __name__ == "__main__":
