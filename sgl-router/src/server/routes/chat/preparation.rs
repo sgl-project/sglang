@@ -2308,11 +2308,17 @@ fn caller_input_ids_visual_deltas(
     let mut img_idx = 0usize;
     let mut load_delta = 0usize;
     let mut exact_delta = 0usize;
+    let mut remaining_placeholders = total_placeholders;
     for &run in runs {
+        remaining_placeholders = remaining_placeholders.saturating_sub(run);
         if img_idx >= est.image_count {
             return None;
         }
         let (tokens, is_exact) = est.per_image[img_idx];
+        let remaining_images_if_expanded = est.image_count.saturating_sub(img_idx + 1);
+        let matches_expanded = remaining_placeholders >= remaining_images_if_expanded
+            && ((run <= tokens && tokens.saturating_sub(run) <= 2)
+                || (!is_exact && run > 1 && img_idx + run > est.image_count));
         if run == 1 {
             let d = tokens.saturating_sub(1);
             load_delta = load_delta.saturating_add(d);
@@ -2320,9 +2326,11 @@ fn caller_input_ids_visual_deltas(
                 exact_delta = exact_delta.saturating_add(d);
             }
             img_idx += 1;
-        } else if run.saturating_add(2) >= tokens {
-            // Already-expanded image (with up to 2 framing tokens outside the
-            // placeholder run, e.g. MiniMax-M3's 200 image tokens + 2 boundary IDs).
+        } else if matches_expanded {
+            // Already-expanded image (exact match with 0..=2 framing tokens
+            // outside the placeholder run, e.g. MiniMax-M3's 200 image tokens +
+            // 2 boundary IDs), AND enough placeholder tokens remain for all
+            // subsequent images.
             img_idx += 1;
         } else if img_idx + run <= est.image_count {
             for &(t, exact) in &est.per_image[img_idx..img_idx + run] {

@@ -486,15 +486,13 @@ mod tests {
             width: 2240,
             height: 1120,
         });
-        for raw in [json!(156800)] {
-            let mm_cfg = json!({"image": {"max_pixels": raw}});
-            let cfg = MiniMaxM3VisionConfig {
-                patch_size: 14,
-                merge_size: 2,
-                max_pixels: parse_effective_max_pixels(Some(&mm_cfg)),
-            };
-            assert_eq!(compute(size, None, &cfg), TokenComputation::Exact(202));
-        }
+        let mm_cfg = json!({"image": {"max_pixels": 156800}});
+        let cfg = MiniMaxM3VisionConfig {
+            patch_size: 14,
+            merge_size: 2,
+            max_pixels: parse_effective_max_pixels(Some(&mm_cfg)),
+        };
+        assert_eq!(compute(size, None, &cfg), TokenComputation::Exact(202));
         for invalid in [
             json!(156800.0),
             json!("156800"),
