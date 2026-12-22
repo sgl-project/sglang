@@ -6604,7 +6604,7 @@ class TestDcpCommBackendDefault(CustomTestCase):
         with patch(
             "sglang.srt.arg_groups.overrides.is_fi_a2a_supported", return_value=False
         ):
-            self.assertEqual(self._resolved(dcp_size=2), "ag_rs")
+            self.assertEqual(self._resolved(dcp_size=2), "a2a")
 
     @override_platform(is_cuda=True, is_hip=False)
     def test_fi_a2a_where_supported(self):
@@ -6620,7 +6620,7 @@ class TestDcpCommBackendDefault(CustomTestCase):
         ):
             self.assertEqual(self._resolved(dcp_size=4), "a2a")
 
-    @override_platform(is_cuda=False, is_hip=False, is_xpu=False)
+    @override_platform(is_cuda=False, is_hip=False, is_xpu=False, is_npu=False)
     def test_ag_rs_off_cuda(self):
         with patch(
             "sglang.srt.arg_groups.overrides.is_fi_a2a_supported", return_value=False
@@ -6743,6 +6743,7 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         "checkpoint_prepare_on_startup": ["--checkpoint-prepare-on-startup"],
         "return_input_ids": ["--return-input-ids"],
         "return_output_ids": ["--return-output-ids"],
+        "speculative_token_map_record": ["--speculative-token-map-record"],
     }
 
     @staticmethod
