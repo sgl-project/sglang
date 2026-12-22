@@ -338,7 +338,7 @@ def _paged_decode_fused_kernel(
             kv_indices_ptr + kv_start + k_pos,
             mask=valid,
             other=0,  # any in-bounds slot; the read is masked out below
-        )
+        ).to(tl.int64)
 
         kv_raw = tl.load(
             unified_kv_ptr
@@ -504,7 +504,7 @@ def _paged_decode_split_kernel(
             kv_indices_ptr + kv_start + k_pos,
             mask=valid,
             other=0,  # any in-bounds slot; masked out below
-        )
+        ).to(tl.int64)
 
         kv_raw = tl.load(
             unified_kv_ptr
