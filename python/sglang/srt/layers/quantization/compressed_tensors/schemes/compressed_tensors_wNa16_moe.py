@@ -27,6 +27,7 @@ from sglang.srt.layers.quantization.marlin_utils import (
 )
 from sglang.srt.layers.quantization.utils import replace_parameter
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.utils import is_xpu
 from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
@@ -49,12 +50,19 @@ __all__ = [
 
 
 _use_aiter = use_aiter()
+_is_xpu = is_xpu()
 
 if _use_aiter:
     pass
 
 
 logger = logging.getLogger(__name__)
+
+
+def _use_xpu_w4a16_grouped_gemm() -> bool:
+    """Use sgl_kernel's int4 W4A16 grouped GEMM on XPU instead of the Triton kernel."""
+    return _is_xpu and not get_moe_runner_backend().is_triton()
+
 
 # compressed-tensors keeps the actorder string as written, so its alias-aware
 # enum equality never runs here; map the aliases to the forms compared below.
@@ -534,7 +542,9 @@ class CompressedTensorsWNA16TritonMoE(CompressedTensorsWNA16MoE):
 
     Inherits weight creation from CompressedTensorsWNA16MoE but converts
     weights to the uint8-packed format expected by the Triton fused MoE kernel
-    instead of the Marlin-specific format.
+    instead of the Marlin-specific format. On XPU the same packed layout is
+    consumed by sgl_kernel's int4 W4A16 grouped GEMM, used unless the runner
+    backend is explicitly ``triton``.
     """
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -561,6 +571,28 @@ class CompressedTensorsWNA16TritonMoE(CompressedTensorsWNA16MoE):
         w2_scale = w2_scale.transpose(1, 2).contiguous()
         layer.w2_weight_scale = torch.nn.Parameter(w2_scale, requires_grad=False)
 
+        if _use_xpu_w4a16_grouped_gemm():
+            # sgl_kernel's int4 grouped GEMM decodes packed nibbles as signed
+            # two's complement int4 when no zero point is passed, while W4A16
+            # checkpoints store unsigned offset-8 codes ((code - 8) * scale).
+            # Flipping each nibble's sign bit converts offset-8 to two's
+            # complement in place: code ^ 8 == code - 8 (mod 16). Its scales
+            # must also match the activation dtype (BF16), not the checkpoint's
+            # F16.
+            assert self.sym, "XPU W4A16 grouped GEMM requires symmetric INT4"
+            layer.w13_weight_packed = torch.nn.Parameter(
+                layer.w13_weight_packed.data ^ 0x88, requires_grad=False
+            )
+            layer.w2_weight_packed = torch.nn.Parameter(
+                layer.w2_weight_packed.data ^ 0x88, requires_grad=False
+            )
+            layer.w13_weight_scale = torch.nn.Parameter(
+                layer.w13_weight_scale.data.to(torch.bfloat16), requires_grad=False
+            )
+            layer.w2_weight_scale = torch.nn.Parameter(
+                layer.w2_weight_scale.data.to(torch.bfloat16), requires_grad=False
+            )
+
         layer.is_triton_converted = True
 
     def create_moe_runner(
@@ -586,6 +618,34 @@ class CompressedTensorsWNA16TritonMoE(CompressedTensorsWNA16MoE):
         layer: torch.nn.Module,
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
+        if _use_xpu_w4a16_grouped_gemm():
+            from sgl_kernel import fused_experts as sgl_fused_experts
+
+            from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+            config = self.moe_runner_config
+            assert config.is_gated and config.activation in ("silu", "gelu"), (
+                "XPU W4A16 MoE only supports gated SiLU and GELU, "
+                f"got {config.activation}."
+            )
+            topk_weights, topk_ids, _ = dispatch_output.topk_output
+            output = sgl_fused_experts(
+                dispatch_output.hidden_states,
+                layer.w13_weight_packed,
+                layer.w2_weight_packed,
+                topk_weights,
+                topk_ids,
+                use_int4_w4a16=True,
+                w1_scale=layer.w13_weight_scale,
+                w2_scale=layer.w2_weight_scale,
+                activation=config.activation,
+                routed_scaling_factor=config.routed_scaling_factor,
+                gemm1_alpha=config.gemm1_alpha,
+                gemm1_limit=config.gemm1_clamp_limit,
+                swiglu_limit=config.swiglu_limit,
+            )
+            return StandardCombineInput(hidden_states=output)
+
         quant_info = self.get_triton_quant_info(layer)
         return self.runner.run(dispatch_output, quant_info)
 
