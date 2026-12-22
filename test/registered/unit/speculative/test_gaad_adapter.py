@@ -14,7 +14,10 @@ register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 maybe_stub_sgl_kernel()
 
 from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
-from sglang.srt.constrained.xgrammar_backend import XGrammarGrammar
+from sglang.srt.constrained.xgrammar_backend import (
+    XGrammarGrammar,
+    XGrammarThinkingGrammar,
+)
 from sglang.srt.speculative.gaad_adapter import (
     can_plan_model_batch,
     merge_block_drafts,
@@ -156,6 +159,22 @@ class TestCombinedGaaD(CustomTestCase):
         ids = torch.tensor([[len(VOCAB), ord("c"), ord("x")]])
         plan = plan_model_batch(batch, ids, topk=1, width=4)
         self.assertEqual(plan.rows, (GrammarDraft((AB, ord("c")), 0),))
+
+    def test_thinking_skips_planning_until_fallback_and_after_rollback(self):
+        grammar = XGrammarThinkingGrammar(
+            self.grammar(), torch.zeros(1, 9, dtype=torch.int32), bytes(256)
+        )
+        batch = batch_for(grammar)
+        self.assertFalse(can_plan_model_batch(batch))
+        self.assertIsNone(
+            grammar.plan_draft(
+                target_vocab_size=len(VOCAB), max_draft_tokens=3, remaining_tokens=5
+            )
+        )
+        grammar.accept_token(ord("x"))
+        self.assertTrue(can_plan_model_batch(batch))
+        grammar.rollback(1)
+        self.assertFalse(can_plan_model_batch(batch))
 
     def test_preflight_does_not_cache_grammar_state(self):
         grammar = self.grammar()

@@ -100,6 +100,8 @@ class TestGaaDArgs(CustomTestCase):
             (dict(grammar_backend="outlines"), "xgrammar"),
             (dict(disaggregation_mode="decode"), "disaggregation"),
             (dict(attn_dp_size=2), "DP attention"),
+            (dict(attn_cp_size=2), "context parallel"),
+            (dict(dcp_size=2), "context parallel"),
         ]
         for options, error in cases:
             with self.subTest(**options), self.assertRaisesRegex(ValueError, error):
@@ -142,6 +144,8 @@ class TestCombinedGaaDArgs(CustomTestCase):
             nnodes=1,
             pp_size=1,
             dp_size=1,
+            attn_cp_size=1,
+            dcp_size=1,
             disaggregation_mode="null",
             speculative_adaptive=False,
             speculative_use_rejection_sampling=False,
@@ -170,6 +174,8 @@ class TestCombinedGaaDArgs(CustomTestCase):
                 dict(nnodes=2),
                 dict(pp_size=2),
                 dict(dp_size=2),
+                dict(attn_cp_size=2),
+                dict(dcp_size=2),
                 dict(disaggregation_mode="decode"),
                 dict(grammar_backend="outlines"),
                 dict(speculative_adaptive=True),

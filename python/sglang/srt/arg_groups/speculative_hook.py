@@ -384,6 +384,8 @@ def _validate_combined_gaad(cfg) -> None:
         raise ValueError("--speculative-gaad requires CUDA.")
     if cfg.grammar_backend not in (None, "xgrammar"):
         raise ValueError("--speculative-gaad requires XGrammar.")
+    if cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
+        raise ValueError("--speculative-gaad does not support context parallelism.")
     if (
         cfg.tp_size != 1
         or cfg.nnodes != 1
@@ -1815,6 +1817,8 @@ def _handle_gaad(server_args: ServerArgs) -> None:
         raise ValueError("GAAD only supports CUDA and CPU devices.")
     if cfg.grammar_backend not in (None, "xgrammar"):
         raise ValueError("GAAD requires --grammar-backend xgrammar.")
+    if cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
+        raise ValueError("GAAD does not support context parallelism.")
     if cfg.disaggregation_mode != "null" or attn_dp_enabled_of(cfg):
         raise ValueError("GAAD does not support disaggregation or DP attention.")
     if cfg.speculative_ngram_external_corpus_path is not None:

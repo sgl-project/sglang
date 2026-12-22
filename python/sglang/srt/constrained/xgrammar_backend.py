@@ -295,6 +295,10 @@ class XGrammarThinkingGrammar(XGrammarGrammar):
         self.phase = "thinking"
         self._fallback_start: Optional[int] = None
 
+    def can_plan_draft(self) -> bool:
+        # Safe thinking tokens bypass the matcher until fallback.
+        return self.phase != "thinking" and super().can_plan_draft()
+
     def is_terminated(self):
         return self.phase != "thinking" and super().is_terminated()
 
