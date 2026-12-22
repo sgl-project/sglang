@@ -42,7 +42,6 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.communication import ar_fusion
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.quantization.mxfp8_input import (
@@ -56,12 +55,13 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
 from sglang.srt.models.deepseek_v2 import MoEOutput
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_forward, get_parallel, get_platform
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_xpu
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_xpu
 
 _is_gfx95_supported = is_gfx95_supported()
 _is_hip = is_hip()
-_is_npu = is_npu()
+_model_ops = current_platform.get_dsv4_model_ops()
 _is_xpu = is_xpu()
 
 
@@ -146,6 +146,7 @@ class HcSubLayer(NamedTuple):
     norm: RMSNorm
     tf32_parts: Optional[Any] = None
     bf16_parts: Optional[Any] = None
+    sm103_packed: Optional[torch.Tensor] = None
 
 
 # ---------------------------------------------------------------------------
@@ -338,11 +339,8 @@ def use_stats_stream(cfg: HcConfig, forward_batch: ForwardBatch, x: torch.Tensor
     decode_like = forward_batch.forward_mode.is_decode() or (
         forward_batch.forward_mode.is_target_verify() and x.shape[0] > 0
     )
-    return decode_like and (
-        not get_platform().is_sm90
-        or x.shape[0] == 1
-        or (forward_batch.forward_mode.is_decode() and 1 < x.shape[0] <= 64)
-    )
+    # Only small Hopper batches leave enough idle SMs to overlap the stats.
+    return decode_like and (not get_platform().is_sm90 or 0 < x.shape[0] <= 128)
 
 
 def mix_stats(
@@ -366,17 +364,7 @@ def mix_stats_from_state(
     state: HcState,
     stats_stream: Optional[torch.cuda.Stream] = None,
 ) -> HcTriplet:
-    """``mix_stats``, unless the combine already stashed the triplet.
-
-    The NPU combine (``mhc_pre_dpskv4``, see ``_npu_combine_premix``) predicts
-    this sublayer's ``(pre, post, comb)`` as a by-product and parks it on
-    ``state.stats``.  This consumes the fused operator's coefficients exactly
-    like the target model does (``precomputed=state.stats`` through
-    ``run_attn_post`` / ``run_moe_post``), so the draft and the target run the
-    same operator; re-predicting would take the CUDA-only sinkhorn path, which
-    has no Ascend implementation.  Every other platform leaves ``state.stats``
-    unset, so this lands on plain ``mix_stats`` there.
-    """
+    """Reuse this sublayer's coefficients if combine already predicted them."""
     if state.stats is not None:
         return state.stats
     return mix_stats(hc, residual, stats_stream)
@@ -399,9 +387,14 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
 
     parts = bf16_parts = None
     hopper_medium = get_platform().is_sm90 and 32 <= x_flat.shape[0] < 4096
+    min_bf16_rows = (
+        16
+        if get_platform().device_sm == 103 and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
+        else 32
+    )
     if (
         x.is_cuda
-        and x_flat.shape[0] >= 32
+        and x_flat.shape[0] >= min_bf16_rows
         and x_flat.is_contiguous()
         and (
             get_platform().is_sm100 or get_platform().is_sm90 or get_platform().is_sm120
@@ -445,6 +438,7 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
                 cfg.rms_eps,
                 cfg.eps,
                 decode_grid=bf16_decode_grid,
+                sm103_packed=hc.sm103_packed,
             )
         elif parts is not None:
             from sglang.kernels.ops.layernorm.mhc import (
@@ -545,46 +539,6 @@ def combine(
     return _combine(hc, state, quantized)
 
 
-def _npu_combine_premix(
-    hc: HcSubLayer,
-    state: HcState,
-    x: torch.Tensor,
-    apply_pre: Optional[torch.Tensor],
-) -> torch.Tensor:
-    """Fold the previous pre-mix and cache the current triplet in one NPU call."""
-    cfg = hc.cfg
-    if x.shape[0] == 0:
-        # Idle / DP-padding rank: nothing to mix, and the coefficient writers
-        # below accept empty batches.
-        state.stats = (
-            x.new_empty((0, cfg.mult), dtype=torch.float32),
-            x.new_empty((0, cfg.mult), dtype=torch.float32),
-            x.new_empty((0, cfg.mult, cfg.mult), dtype=torch.float32),
-        )
-        return hc.norm(x[:, 0, :])
-    if apply_pre is None:
-        # The first sublayer has no previous pre-mix to fold; seed the identity
-        # one-hot (stream 0 on its own).
-        apply_pre = x.new_zeros((x.shape[0], cfg.mult), dtype=torch.float32)
-        apply_pre[:, 0] = 1.0
-    from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
-
-    y, post_mix, comb, pre = mhc_pre_dpskv4(
-        x,
-        hc.fn,
-        hc.scale,
-        hc.base,
-        cfg.mult,
-        cfg.sinkhorn_iters,
-        cfg.eps,
-        cfg.rms_eps,
-        pre_mix=apply_pre,
-        return_pre=True,
-    )
-    state.stats = (pre, post_mix, comb)
-    return hc.norm(y)
-
-
 def _combine(
     hc: HcSubLayer,
     state: HcState,
@@ -593,8 +547,9 @@ def _combine(
     """The combine computed from the residual's rows."""
     cfg, norm = hc.cfg, hc.norm
     x, apply_pre = state.residual, state.pre
-    if _is_npu and cfg.pre_from_prev:
-        return _npu_combine_premix(hc, state, x, apply_pre)
+    if _model_ops is not None and cfg.pre_from_prev:
+        mixed, state.stats = _model_ops.mhc.pre_with_stats(hc, x, apply_pre)
+        return norm(mixed)
     from sglang.kernels.ops.layernorm.mhc import mhc_combine
 
     quantize = quantized is not None
@@ -647,7 +602,13 @@ def _combine(
 
 def combine_premix(x: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
     """Collapse ``[T, mult, H]`` with a pre-mix, accumulating in FP32."""
-    return (pre.unsqueeze(-1) * x.float()).sum(dim=1).to(x.dtype)
+    if _model_ops is not None:
+        mixed = _model_ops.mhc.try_draft_premix(x, pre)
+        if mixed is not None:
+            return mixed
+    from sglang.kernels.ops.layernorm.mhc import mhc_combine
+
+    return mhc_combine(x.flatten(1), pre, x.shape[1], x.dtype)
 
 
 def post(
@@ -661,15 +622,10 @@ def post(
     if x.shape[0] == 0:
         return torch.empty((0, cfg.mult, x.shape[-1]), dtype=x.dtype, device=x.device)
 
-    if _is_npu:
-        if cfg.pre_from_prev and is_npu_arch35():
-            # V4.1 (A5) CANN mhc_post(x, hRes, hOut, hPost): the residual is
-            # the base stream, comb its res-mixing matrix, x the sublayer
-            # output and post its post-mix.
-            return torch.ops.cann_ops_transformer.mhc_post(residual, comb, x, post_mix)
-        from sgl_kernel_npu.operators.hyper_conn import mhc_post_dpskv4
-
-        return mhc_post_dpskv4(x, residual, post_mix, comb)
+    if _model_ops is not None:
+        return _model_ops.mhc.post(
+            x, residual, post_mix, comb, pre_from_prev=cfg.pre_from_prev
+        )
 
     if _is_xpu:
         from sglang.srt.models.deepseek_v4 import get_mhc_ops
@@ -880,7 +836,7 @@ def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:
     return (
         0 < rows <= DECODE_POST_COMBINE_MAX_ROWS
         # SM80 runs the kernel with one CTA per row (no clusters).
-        and (get_platform().is_blackwell or get_platform().device_sm == 80)
+        and (get_platform().is_blackwell or get_platform().device_sm in (80, 90))
         and cfg.pre_from_prev
         and cfg.mult == 4
         and cfg.hidden == 5120
@@ -964,6 +920,7 @@ def _post_fusion(
             next.norm.variance_epsilon,
             quant=quant,
             moe_input=None if moe_input is None else moe_input.views(),
+            residual_ready_before_pdl=True,
         )
         if quant:
             return HcState(

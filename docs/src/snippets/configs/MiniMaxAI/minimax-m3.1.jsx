@@ -70,11 +70,12 @@ const cfg = {
   // Orthogonal to the cell grid: the picked option layers onto whichever cell is
   // showing. Blackwell and AMD cells already carry --speculative-algorithm DSPARK
   // with block verification, so DSpark adds nothing; DFlash2 swaps both flags in
-  // place and adds its draft flag. H200 runs without speculation and hides the row.
+  // place and adds its draft flag. The H200 cells run without speculation and hide the
+  // row; the Playground's Speculative card turns DSpark on there.
   overlayDims: [
     {
       id: "spec",
-      title: "Speculative Decoding",
+      title: "Speculative",
       default: "dspark",
       showWhen: (s) => s.hw !== "h200",
       options: [
@@ -177,7 +178,8 @@ const cfg = {
     // The checkpoint ships the DSpark draft in its own dspark/ subfolder; the server
     // finds it there and defaults --speculative-draft-model-path to that folder
     // (local path or Hub snapshot), so no draft flag is needed.
-    // DSpark: Blackwell or AMD gfx950; Hopper is rejected. DFlash2: Blackwell only,
+    // DSpark: Blackwell, H200 or AMD gfx950. On H200 it has been measured at --tp 8,
+    // not with DP attention. DFlash2: Blackwell only,
     // no DP attention, colocated serving only (the note says so; this card is
     // applied before the PD card, so it cannot read the PD role).
     speculative: {
@@ -186,8 +188,10 @@ const cfg = {
         { id: "off",     label: "Off (greedy)" },
         { id: "dspark",  label: "DSpark",
           flags: ["--speculative-algorithm DSPARK", "--speculative-use-block-verification"],
-          disable: { hw: ["h200"] },
-          disableReason: "M3.1 NVFP4 DSpark requires Blackwell; the server rejects it on Hopper at argument resolution." },
+          disable: [
+            { when: { hw: ["h200"], dpAttnOn: [true] },
+              reason: "DSpark on H200 has been measured with --tp 8, not with DP attention. Turn DP-Attention off in the Attention card above to use it." },
+          ] },
         { id: "dflash2", label: "DFlash2",
           flags: DFLASH2_FLAGS,
           note: DFLASH2_NOTE,
@@ -242,7 +246,7 @@ const cfg = {
             "MC_FORCE_MNNVL=1",
           ],
           envWhen: { hw: ["gb200", "gb300"] } },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       ibDevices: [{ id: "auto", label: "Auto" }, "mlx5_0", "mlx5_7"],
       router: {

@@ -10,7 +10,7 @@ Qwen3.6-35B-A3B is a Mixture-of-Experts model in the Qwen3.6 series developed by
 parameters with 3B active parameters per token. It uses a hybrid architecture that combines Gated DeltaNet (linear,
 O(n) complexity) with full attention applied every Nth layer, enabling efficient long-context modeling. The model
 supports multimodal inputs (text, image, video) with long context lengths, and includes built-in multi-token prediction
-(NEXTN) for speculative decoding. It delivers strong performance in instruction following, reasoning, text
+(MTP) for speculative decoding. It delivers strong performance in instruction following, reasoning, text
 comprehension, and tool usage.
 
 This document demonstrates the deployment of Qwen3.6-35B-A3B on Ascend NPUs using SGLang, including single-node PD mixed
@@ -91,7 +91,7 @@ The command requires
 [Ascend Docker Runtime](/docs/hardware-platforms/ascend-npus/getting-started/installation#install-ascend-docker-runtime)
 on the host; it selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
 
-```bash Command
+```shell
 # ============================================================
 # Before running, update the following variables or use default values:
 #   NAME: container name
@@ -118,8 +118,8 @@ docker exec -it "$NAME" bash
 ```
 
 <Tip>
-- If the model weights have already been downloaded to a shared directory, use `-v` to mount the model path into the
-  container, for example: `-v /path/to/models:/models`.
+If the model weights have already been downloaded to a shared directory, use `-v` to mount the model path into the
+container, for example: `-v /path/to/models:/models`.
 </Tip>
 
 ## Online service deployment
@@ -162,8 +162,9 @@ For the complete optimized configuration, see the
 ## Functional verification
 
 The launch command runs the server in the foreground. Loading the weights and capturing graphs takes a few minutes.
-Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
-`docker exec -it ${NAME} bash` session) and invoke the model:
+Once the logs print `The server is fired up and ready to roll!`, open another terminal on the host (or run
+`docker exec -it sglang-qwen3-6-35b-a3b bash` to enter another container session; replace the container name if you
+changed `NAME` during installation) and invoke the model:
 
 ```shell
 curl http://127.0.0.1:6688/v1/chat/completions \

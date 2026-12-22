@@ -4,8 +4,10 @@ from typing import TYPE_CHECKING
 
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
+    pa_nd_num_pages,
 )
 from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
+from sglang.srt.runtime_context import get_exec
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
@@ -23,14 +25,29 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
             kvc.layer_info.start_layer : kvc.layer_info.end_layer
         ]
         arch35 = is_npu_arch35()
-        self._is_v41 = any(
-            ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS for ratio in model_ratios
-        )
+        self._compressed_layout = None
+        if any(r in NPUDSV4KVLayout.COMPRESSED_RATIOS for r in model_ratios):
+            self._compressed_layout = (
+                NPUDSV4KVLayout.V41_CMP_FP4 if arch35 else NPUDSV4KVLayout.V41_BF16
+            )
+        self._draft_swa_layers = 0
+        if (
+            self._compressed_layout is NPUDSV4KVLayout.V41_BF16
+            and kvc.spec_algorithm.is_dspark()
+            and not get_exec().features.enable_encoder_swa_bounded_replay
+        ):
+            # A3 draft stages own only a BF16 SWA pool, not compressed KV/indexers.
+            aux = kvc.spec_aux_config
+            self._draft_swa_layers = int(
+                aux.dspark_num_stages or aux.dflash_draft_num_layers or 0
+            )
+            assert self._draft_swa_layers > 0, "DSpark draft layer count is required"
+            self._draft_kv_priced_exactly = True
         v4_layout = NPUDSV4KVLayout.V4_FP8 if arch35 else NPUDSV4KVLayout.V4_BF16
         self._npu_kv_row_bytes: dict[int, int] = {}
         for ratio in dict.fromkeys((0, *stage_ratios)):
             layout = v4_layout
-            if self._is_v41:
+            if self._compressed_layout is not None:
                 if ratio == 0:
                     layout = (
                         NPUDSV4KVLayout.V41_SWA_FP8
@@ -38,11 +55,7 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
                         else NPUDSV4KVLayout.V41_BF16
                     )
                 elif ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS:
-                    layout = (
-                        NPUDSV4KVLayout.V41_CMP_FP4
-                        if arch35
-                        else NPUDSV4KVLayout.V41_BF16
-                    )
+                    layout = self._compressed_layout
             dim, dtype = layout.kv_info(cfg.qk_nope_head_dim, cfg.qk_rope_head_dim)
             self._npu_kv_row_bytes[ratio] = dim * dtype.itemsize
         swa_kv_bytes = self._npu_kv_row_bytes[0]
@@ -54,17 +67,41 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
     def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
         return self._npu_kv_row_bytes[compress_ratio]
 
+    @property
+    def num_swa_layers(self) -> int:
+        return super().num_swa_layers + self._draft_swa_layers
+
+    @property
+    def low_ratio_index_bytes(self) -> int:
+        if self._compressed_layout is None:
+            return super().low_ratio_index_bytes
+        k, scale, k_dtype, scale_dtype = self._compressed_layout.indexer_kv_info(
+            self.indexer_head_dim
+        )
+        return k * k_dtype.itemsize + scale * scale_dtype.itemsize
+
+    def _c2_state_bank_layout(
+        self, num_req_slots: int, ring_size: int
+    ) -> tuple[int, int]:
+        if self._compressed_layout is NPUDSV4KVLayout.V41_BF16:
+            from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
+                get_a3_c2_state_bank_count,
+            )
+
+            num_req_slots = get_a3_c2_state_bank_count(num_req_slots)
+        # Both NPU pools expose complete rings via state_cache_page_size.
+        return num_req_slots, ring_size
+
     def _get_low_ratio_kv_padding_bytes(self, full_tokens: int) -> float:
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             DSV41_INDEX_PAGE_SIZE,
         )
 
         padding_bytes = 0
-        if self._is_v41 or self.swa_cap_tokens is None:
-            swa_layers = self.num_swa_layers + self._npu_dspark_draft_layers
-            padding_bytes = self.page_size * self.kv_bytes * swa_layers
+        if self._compressed_layout is not None or self.swa_cap_tokens is None:
+            padding_bytes = self.page_size * self.kv_bytes * self.num_swa_layers
 
-        if self._is_v41:
+        if self._compressed_layout is not None:
             for ratio in (1, 2):
                 num_layers = self.num_layers(ratio)
                 if not num_layers:
@@ -74,13 +111,13 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
                 main_padding = page * self._get_paged_kv_bytes_per_token(ratio)
                 index_size = (full_tokens + self.page_size) // ratio
                 index_page = DSV41_INDEX_PAGE_SIZE
-                index_rows = ((index_size + index_page + 1) // index_page) * index_page
+                index_rows = pa_nd_num_pages(index_size, index_page) * index_page
                 index_padding = (
                     index_rows - full_tokens // ratio
                 ) * self.low_ratio_index_bytes
                 padding_bytes += (main_padding + index_padding) * num_layers
             # A3 V4.1 uses the unscaled physical padding budget.
-            if self._npu_low_ratio_bf16:
+            if self._compressed_layout is NPUDSV4KVLayout.V41_BF16:
                 return padding_bytes
 
         return padding_bytes * self._spec_infl

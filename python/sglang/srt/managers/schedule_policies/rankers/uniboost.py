@@ -35,6 +35,7 @@ class UniBoostRanker(BaseRanker):
         gamma: float,
         gamma_ada: Optional[GammaAdaController],
         rank_invariant: bool,
+        priority_sign: Optional[int] = None,
     ):
         """``gamma_ada``, when given, supplies the current gamma in place of
         ``gamma``; the ranker only reads it."""
@@ -42,6 +43,7 @@ class UniBoostRanker(BaseRanker):
         self.gamma = gamma
         self.alpha_s_per_token = envs.SGLANG_UNIBOOST_ALPHA_US_PER_TOKEN.get() / 1e6
         self.rank_invariant = rank_invariant
+        self.priority_sign = priority_sign
         self.gamma_ada = gamma_ada
         # A shared-prefix group's leader is its highest-priority member.
         self.match_plan = HeadWindowMatch(
@@ -67,7 +69,9 @@ class UniBoostRanker(BaseRanker):
             "processed tokens" if rank_invariant else "wall",
         )
 
-    def prefill_rank(self, r: Req, work: int, processed_tokens: int) -> float:
+    def prefill_rank(
+        self, r: Req, work: int, processed_tokens: int
+    ) -> tuple[int, float]:
         """``Phi = arrival - b(alpha * work)`` in seconds; lower is admitted first.
 
         ``b(w) = ln(1 / (1 - e^(-gamma * w))) / gamma`` decays to 0 for long work,
@@ -81,14 +85,15 @@ class UniBoostRanker(BaseRanker):
         gamma = self._current_gamma()
         # A resumed chunk may have no work left; b(0) is unbounded.
         gamma_w = gamma * self.alpha_s_per_token * max(work, 1)
-        return arrival + math.log(-math.expm1(-gamma_w)) / gamma
+        tier = r.priority * self.priority_sign if self.priority_sign is not None else 0
+        return tier, arrival + math.log(-math.expm1(-gamma_w)) / gamma
 
     def _current_gamma(self) -> float:
         if self.gamma_ada is not None:
             return self.gamma_ada.gamma
         return self.gamma
 
-    def _rank_key(self, r: Req) -> float:
+    def _rank_key(self, r: Req) -> tuple[int, float]:
         return self.prefill_rank(r, prefill_work(self.tree_cache, r), 0)
 
     def sort(
