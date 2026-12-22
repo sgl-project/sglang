@@ -338,7 +338,9 @@ def _expert_storage_view(
 ) -> torch.Tensor:
     """Return a writable byte alias, preserving the original tensor's descriptor."""
     if not layout.needs_storage_alias:
-        return weight.view(torch.uint8).view(layout.expert_byte_shape)
+        # A contiguous [..., 1] transpose can have a non-unit last stride.
+        # Append a unit-stride axis for the dtype view without copying data.
+        return weight.unsqueeze(-1).view(torch.uint8).view(layout.expert_byte_shape)
 
     import torch_npu
 
