@@ -25,6 +25,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     TreeLock,
 )
+from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_TOKEN, TREE_WINDOW
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -377,7 +378,7 @@ class TestMambaDonatedAllocRatio(CustomTestCase):
 
 
 class TestMambaDonationCheckpointIntegration(CustomTestCase):
-    """Exercise the scheduler's checkpoint entry point with real cache pools."""
+    """Exercise the running-chunk checkpoint with real cache pools."""
 
     cfg = CacheConfig(
         page_size=4,
@@ -442,16 +443,7 @@ class TestMambaDonationCheckpointIntegration(CustomTestCase):
             held.append(slot)
         ping_pong = req.kv.mamba_ping_pong_track_buffer.clone()
 
-        # The scheduler stashes a running chunk through the same path used
-        # after prefill, without launching a model or CUDA kernels.
-        from sglang.test.test_utils import maybe_stub_sgl_kernel
-
-        maybe_stub_sgl_kernel()
-        from sglang.srt.managers.scheduler import Scheduler
-
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.tree_cache = cache
-        scheduler.stash_chunked_request(req)
+        checkpoint_kv_cache(req, cache)
 
         match = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
         self.assertEqual(match.device_prefix_len, 0)
@@ -542,7 +534,10 @@ class TestPPMambaPoolSizing(CustomTestCase):
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(), num_hidden_layers=cls.TOTAL_LAYERS
             ),
+            post_capture_mamba_active=False,
         )
+        for name in ("_replayssm_spec_model", "_mamba2_replayssm_spec"):
+            setattr(fake, name, MethodType(getattr(KVCacheConfigurator, name), fake))
         with rc.get_context().override_server_args(
             disable_radix_cache=False,
             max_mamba_cache_size=None,
@@ -602,6 +597,7 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         pp_spec=False,
         gdn=False,
         total_mib=120,
+        post_capture=False,
         **schedule,
     ):
         from sglang.srt import runtime_context as rc
@@ -614,6 +610,7 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                     layers=[0, 1, 2, 3],
                     mamba_cache_per_req=4 << 20,
                     replayssm_ring_bytes_per_req=lambda record_len: 0,
+                    is_mamba2_ssd=False,
                 )
             ),
             extra_mamba_cache_bytes_per_req=extra_bytes,
@@ -629,10 +626,13 @@ class TestExtraMambaCacheSizing(CustomTestCase):
             _linear_lossless_verify_enabled=lambda: tuple_bytes_per_req is not None,
             hybrid_gdn_config=object() if gdn else None,
             hybrid_kda_config=None,
+            post_capture_mamba_active=post_capture,
         )
         fake._spec_intermediate_bytes = MethodType(
             KVCacheConfigurator._spec_intermediate_bytes, fake
         )
+        for name in ("_replayssm_spec_model", "_mamba2_replayssm_spec"):
+            setattr(fake, name, MethodType(getattr(KVCacheConfigurator, name), fake))
         args = dict(
             disable_radix_cache=False,
             max_mamba_cache_size=None,
@@ -691,6 +691,23 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                             remaining,
                             (120 << 20) - (slots + 1) * (12 << 20) // pp_size,
                         )
+
+    def test_post_capture_reserves_slots_and_charges_only_fixed_state(self):
+        """Sized after capture: the pool reserves VA for every slot the budget
+        could hold and charges nothing for it now; fixed request-row state and
+        the speculative scratch for the running requests are still allocated."""
+        mib = 1 << 20
+        self.assertEqual(self._size(0, post_capture=True), (29, 120 * mib))
+        self.assertEqual(self._size(4 * mib, post_capture=True), (14, 120 * mib))
+        self.assertEqual(
+            self._size(0, row_bytes=mib, max_running_requests=8, post_capture=True),
+            (26, 108 * mib),
+        )
+        # 4 running requests + the padding row, 2 draft snapshots of 4 MiB each.
+        self.assertEqual(
+            self._size(0, draft_tokens=2, max_running_requests=4, post_capture=True),
+            (29, 80 * mib),
+        )
 
     def test_speculative_auto_capacity_keeps_scratch_separate(self):
         # The mock's 3 pre-allocation scratch rows are guarded (upstream
@@ -855,6 +872,63 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         )
         self.assertEqual(on, off)
         self.assertEqual(off, (4, 96 << 20))
+
+
+class TestHostOnlyEmptyTrackingSlot(CustomTestCase):
+    """A running request's host-only checkpoint takes the empty-slot decision of
+    the device read from the request's host flag, without a sync."""
+
+    @staticmethod
+    def _prepare(buffer, empty, keep_idx):
+        comp = object.__new__(MambaComponent)
+        comp.host_only_checkpoint = True
+        comp.checkpoints_level = 3
+        comp.cache = SimpleNamespace(
+            enable_mamba_extra_buffer=True,
+            is_swa_enabled=False,
+            req_to_token_pool=SimpleNamespace(
+                get_mamba_ping_pong_keep_idx=lambda req: req.kv.mamba_last_track_idx
+            ),
+        )
+        req = SimpleNamespace(
+            bidir_prefix_len=-1,
+            kv=SimpleNamespace(
+                mamba_last_track_seqlen=64,
+                mamba_last_track_idx=keep_idx,
+                mamba_ping_pong_track_buffer=buffer,
+                mamba_ping_pong_empty=empty,
+            ),
+        )
+        params = InsertParams()
+        cache_len = comp.prepare_for_caching_req(
+            req, params, token_ids_len=100, is_finished=False
+        )
+        return cache_len, params
+
+    def test_empty_slot_decision_needs_no_device_read(self):
+        cuda = torch.cuda.is_available()
+        buffer = torch.tensor([5, -1], device="cuda" if cuda else "cpu")
+        for keep_idx, empty in ((0, False), (1, True)):
+            with self.subTest(keep_idx=keep_idx):
+                # The device read the host flag replaces.
+                self.assertEqual(int(buffer[keep_idx].item()) < 0, empty)
+                if cuda:
+                    torch.cuda.set_sync_debug_mode("error")
+                try:
+                    with patch.object(
+                        torch.Tensor, "item", side_effect=AssertionError("read")
+                    ):
+                        cache_len, params = self._prepare(
+                            buffer, [False, True], keep_idx
+                        )
+                finally:
+                    if cuda:
+                        torch.cuda.set_sync_debug_mode(0)
+                self.assertEqual(cache_len, 0 if empty else 64)
+                if empty:
+                    self.assertIsNone(params.mamba_host_src)
+                else:
+                    self.assertEqual(params.mamba_host_src.tolist(), [5])
 
 
 class TestBidirMambaCacheBoundaries(CustomTestCase):

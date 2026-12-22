@@ -106,6 +106,25 @@ def make_relabeled_decode_batch(seq_lens, num_tokens, track_mask=None):
 
 
 class TestMambaPrefillTrackMetadata(unittest.TestCase):
+    def test_torch_short_conv_graph_padding_uses_private_sink(self):
+        from sglang.srt.layers.attention.linear.short_conv_backend import (
+            ShortConvAttnBackend,
+        )
+
+        backend = object.__new__(ShortConvAttnBackend)
+        backend._torch_indexing = True
+        backend._cache_indices_buf = torch.empty(4, dtype=torch.long)
+        indices = torch.tensor([3, 2, 1, -1], dtype=torch.int32)
+        backend.forward_metadata = SimpleNamespace(mamba_cache_indices=indices)
+        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        with patch.object(MambaAttnBackendBase, "init_forward_metadata_out_graph"):
+            backend.init_forward_metadata_out_graph(batch)
+            self.assertEqual(backend._cache_indices.tolist(), [3, 2, 1, 0])
+            self.assertEqual(indices.tolist(), [3, 2, 1, -1])
+            batch.forward_mode = ForwardMode.TARGET_VERIFY
+            backend.init_forward_metadata_out_graph(batch)
+            self.assertEqual(backend._cache_indices.tolist(), [3, 2, 1, -1])
+
     def test_short_conv_cpu_capture_without_cuda_tracking_buffer(self):
         """CPU capture must initialize conv metadata without CUDA-only tracking."""
         from sglang.srt.layers.attention.linear.short_conv_backend import (
@@ -240,6 +259,7 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
                     bidir_prefix_len=-1,
                     kv=SimpleNamespace(kv_committed_len=64),
                     extend_is_final=True,
+                    eviction_request=None,
                 )
             ],
             device="cpu",
@@ -328,6 +348,7 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
                 origin_input_ids=[1, 2, 3],
                 kv=SimpleNamespace(kv_committed_len=3),
                 extend_is_final=True,
+                eviction_request=None,
             ),
             SimpleNamespace(
                 rid="b",
@@ -337,6 +358,7 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
                 origin_input_ids=[4, 5, 6, 7],
                 kv=SimpleNamespace(kv_committed_len=4),
                 extend_is_final=True,
+                eviction_request=None,
             ),
         ]
         runner = SimpleNamespace(
