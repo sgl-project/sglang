@@ -75,6 +75,7 @@ QUANT_PARAMETER = "quantization"
 COMM_NAME = re.compile(r"(AllReduce|Allreduce|Communicator)$")
 
 QUANT_CLASS = re.compile(r"QuickAllReduce(Int4|INT4|INT8|INT6|INT3|FP8|FP)$")
+FLY_MODULE_PREFIX = "aiter.ops.flydsl"
 
 # The environment variables a QuickReduce module reads to pick its regime and to decide
 # whether bf16 is cast to fp16. AITER spells them ``AITER_QUICK_REDUCE_...`` and SGLang

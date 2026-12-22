@@ -15,6 +15,7 @@ from sglang.auto_tune.scan_comms import (
     AiterScan,
     backend_plan,
     classification_rows,
+    scan_aiter,
     scan_sglang,
     skip_reason,
     tree_commit,
@@ -154,6 +155,31 @@ class InheritedCollectiveTest(CustomTestCase):
         found = self.found()
         self.assertEqual(found["LoopAllReduce"], ())
         self.assertEqual(found["OtherAllReduce"], ())
+
+
+class FlyModuleScopeTest(CustomTestCase):
+    """QUANT_CLASS and fly_quants only match modules under aiter.ops.flydsl."""
+
+    SOURCE = (
+        "class QuickAllReduceInt4:\n    def allreduce(self, inp, out):\n        pass\n"
+    )
+
+    def _scan_in(self, rel_dir):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / rel_dir
+            target.mkdir(parents=True)
+            (target / "qr.py").write_text(self.SOURCE)
+            return scan_aiter(tmp)
+
+    def test_flydsl_module_sets_quant_and_fly_quants(self):
+        scan = self._scan_in("aiter/ops/flydsl")
+        self.assertEqual(scan.fly_quants, ("INT4",))
+        self.assertEqual(scan.found[0].quant, "INT4")
+
+    def test_non_flydsl_module_does_not_set_quant_or_fly_quants(self):
+        scan = self._scan_in("aiter/dist/device_communicators")
+        self.assertEqual(scan.fly_quants, ())
+        self.assertEqual(scan.found[0].quant, "")
 
 
 class QuickReduceEnvironmentTest(CustomTestCase):
