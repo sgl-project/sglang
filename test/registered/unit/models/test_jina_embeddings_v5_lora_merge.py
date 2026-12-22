@@ -4,11 +4,21 @@ import json
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import torch
 from safetensors.torch import save_file
 
-from sglang.srt.models.jina_embeddings_v5 import _load_lora_deltas
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    _unsupported_derived_weight_cache_error,
+)
+from sglang.srt.models import jina_embeddings_v5
+from sglang.srt.models.jina_embeddings_v5 import (
+    JinaEmbeddingsV5Model,
+    _load_lora_deltas,
+)
+from sglang.srt.models.qwen3 import Qwen3ForCausalLM
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -58,6 +68,57 @@ class TestJinaEmbeddingsV5LoraMerge(CustomTestCase):
                 )
                 with self.assertRaisesRegex(ValueError, flag):
                     _load_lora_deltas(adapter_dir)
+
+
+class TestJinaEmbeddingsV5Loading(CustomTestCase):
+    def test_adapter_comes_from_the_base_weights_revision_and_cache(self):
+        """The adapter must be read at the --revision and --download-dir of the base weights."""
+        model_args = SimpleNamespace(revision="abc123", download_dir="/models")
+        with (
+            mock.patch.object(jina_embeddings_v5, "get_model", return_value=model_args),
+            mock.patch.object(
+                jina_embeddings_v5, "snapshot_download", return_value="/snapshot"
+            ) as download,
+        ):
+            adapter_dir = jina_embeddings_v5._resolve_adapter_dir(
+                name_or_path="jinaai/jina-embeddings-v5-text-small",
+                task="text-matching",
+            )
+
+        self.assertEqual(adapter_dir, "/snapshot/adapters/text-matching")
+        self.assertEqual(download.call_args.kwargs["revision"], "abc123")
+        self.assertEqual(download.call_args.kwargs["cache_dir"], "/models")
+
+    def test_rejects_a_presharded_load(self):
+        """A presharded cache is keyed by shapes only and would replay another task's merge."""
+        with mock.patch.object(
+            jina_embeddings_v5,
+            "get_model",
+            return_value=SimpleNamespace(load_format="presharded"),
+        ):
+            with self.assertRaisesRegex(ValueError, "presharded"):
+                JinaEmbeddingsV5Model(config=SimpleNamespace())
+
+    def test_rejects_online_weight_updates(self):
+        """An in-place weight update would not redo the adapter merge."""
+        config = SimpleNamespace(default_task="retrieval", task_names=["retrieval"])
+        with (
+            mock.patch.object(
+                jina_embeddings_v5,
+                "get_model",
+                return_value=SimpleNamespace(load_format="auto"),
+            ),
+            mock.patch.object(
+                Qwen3ForCausalLM,
+                "__init__",
+                lambda self, *args, **kwargs: torch.nn.Module.__init__(self),
+            ),
+        ):
+            model = JinaEmbeddingsV5Model(config=config)
+
+        self.assertIn(
+            "jina-embeddings-v5", _unsupported_derived_weight_cache_error(model)
+        )
 
 
 if __name__ == "__main__":
