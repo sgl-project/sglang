@@ -25,17 +25,6 @@ def is_indexer_amax_topk_enabled() -> bool:
 
 
 @cache_once
-def _jit_topk_v1_module():
-    args = make_cpp_args(is_arch_support_pdl())
-    return load_jit(
-        make_name("topk_v1"),
-        *args,
-        cuda_files=["deepseek_v4/topk_v1.cuh"],
-        cuda_wrappers=[("topk_transform", f"TopKKernel<{args}>::transform")],
-    )
-
-
-@cache_once
 def _jit_topk_v2_module(
     deterministic: bool = False,
     bf16_scores: bool = False,
@@ -278,7 +267,7 @@ def publish_identity_candidate_blocks_bf16(
     return out_blocks, out_phys_blocks, out_valid_lens
 
 
-def topk_transform_paged(
+def topk_transform_paged_aot(
     scores: torch.Tensor,
     seq_lens: torch.Tensor,
     page_tables: torch.Tensor,
@@ -286,6 +275,9 @@ def topk_transform_paged(
     page_size: int,
     out_raw_indices: Optional[torch.Tensor] = None,
 ) -> None:
+    """The ROCm / XPU AOT paged top-k (top-k <= 1024), for those platforms with
+    SGLANG_OPT_USE_TOPK_V2 off. CUDA has no such kernel: use
+    :func:`topk_transform_paged_v2`."""
     if is_hip_runtime():
         torch.ops.sgl_kernel.deepseek_v4_topk_transform_512(
             scores, seq_lens, page_tables, out_page_indices, page_size, out_raw_indices
@@ -295,10 +287,7 @@ def topk_transform_paged(
             scores, seq_lens, page_tables, out_page_indices, page_size, out_raw_indices
         )
     else:
-        module = _jit_topk_v1_module()
-        module.topk_transform(
-            scores, seq_lens, page_tables, out_page_indices, page_size, out_raw_indices
-        )
+        raise RuntimeError("CUDA paged top-k runs topk_transform_paged_v2")
 
 
 # metadata is (batch+1, 2) int32: row 0 = {cluster_threshold, num_cluster_items};
@@ -531,7 +520,7 @@ def topk_transform_paged_v2(
     """
     if is_xpu():
         if out_raw_indices is not None:
-            topk_transform_paged(
+            topk_transform_paged_aot(
                 scores,
                 seq_lens,
                 page_tables,

@@ -937,9 +937,6 @@ class DeepseekSparseAttnBackend(
         self.dsa_index_topk = get_dsa_index_topk(hf_config)
         kimi_k31 = is_kimi_k31(hf_config)
         self.plans_padded_extend_rows = kimi_k31
-        # Every model's PAGED extend takes the packed v2 top-k for an unsharded
-        # batch; this flag also sends prefill-CP shards to it (DSATopKBackend).
-        self.dsa_packed_extend_topk = _is_hip or kimi_k31
         self.dsa_fp4_index_k = get_exec().kernel.enable_dsa_fp4_indexer
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
         self.physical_page_size = model_runner.page_size // self.dsa_index_kpool
@@ -5927,7 +5924,6 @@ class DeepseekSparseAttnBackend(
             paged_mqa_schedule_metadata=self.forward_metadata.paged_mqa_schedule_metadata,
             paged_mqa_ctx_lens_2d=self.forward_metadata.paged_mqa_ctx_lens_2d,
             force_unfused_topk=force_unfused,
-            packed_extend_topk=self.dsa_packed_extend_topk,
             dcp_size=1 if self.dsa_shards_index_k else self.attn_dcp_size,
         )
 
