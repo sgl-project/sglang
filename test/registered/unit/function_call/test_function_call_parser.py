@@ -3905,6 +3905,53 @@ class TestLfm2Detector(unittest.TestCase):
         params = json.loads(result.calls[0].parameters)
         self.assertEqual(params["city"], "Paris")
 
+    def test_hyphenated_names(self):
+        tools = self.tools + [
+            function_tool(
+                name="get-weather",
+                description="Look up a city",
+                parameters={
+                    "type": "object",
+                    "properties": {"city-name": {"type": "string"}},
+                },
+            )
+        ]
+        for body, name, args in [
+            ('get-weather(city="Paris")', "get-weather", {"city": "Paris"}),
+            ('get_weather(city-name="Paris")', "get_weather", {"city-name": "Paris"}),
+            (
+                'get_weather(city-name="Paris", __lfm2_0="keep")',
+                "get_weather",
+                {"city-name": "Paris", "__lfm2_0": "keep"},
+            ),
+            (
+                'get-weather(city-name="Baden-Baden", from=-2)',
+                "get-weather",
+                {"city-name": "Baden-Baden", "from": -2},
+            ),
+        ]:
+            with self.subTest(body=body):
+                text = (
+                    '<|tool_call_start|>[search(query="get-weather(city-name=)"), '
+                    f"{body}]<|tool_call_end|>"
+                )
+                calls = Lfm2Detector().detect_and_parse(text, tools).calls
+                detector = Lfm2Detector()
+                streamed = [
+                    call
+                    for i in range(0, len(text), 7)
+                    for call in detector.parse_streaming_increment(
+                        text[i : i + 7], tools
+                    ).calls
+                ]
+                for result in (calls, streamed):
+                    self.assertEqual([c.name for c in result], ["search", name])
+                    self.assertEqual(
+                        json.loads(result[0].parameters),
+                        {"query": "get-weather(city-name=)"},
+                    )
+                    self.assertEqual(json.loads(result[1].parameters), args)
+
     def test_detect_and_parse_pythonic_invalid_escape(self):
         """An invalid Python escape (e.g. "\\d+") must not drop the tool call."""
         text = '<|tool_call_start|>[search(query="\\d+")]<|tool_call_end|>'

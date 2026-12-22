@@ -51,15 +51,17 @@ _QUOTE_FOLLOWERS = {",", ")", "]", "}", ":"}
 _RESERVED_KW_SUFFIX = "_pyreservedkw_"
 
 
-def _rename_reserved_kwargs(text: str) -> Tuple[str, bool]:
-    """Rename Python-keyword parameter names so the text parses.
+def _rewrite_pythonic_names(
+    text: str, hyphenated: Optional[Dict[str, str]] = None
+) -> Tuple[str, bool]:
+    """Rewrite names outside strings, leaving argument expressions alone.
 
-    Tools legitimately name parameters ``from``/``in``/``class``, but
-    ``memory_get(from=1)`` is a Python ``SyntaxError``. Rename ``from=`` to
-    ``from_pyreservedkw_=`` (outside string literals, keyword-argument
-    position only), parse, then restore via
-    :func:`_restore_reserved_kwarg_names`. Returns (rewritten_text, changed).
+    With a name map, mask hyphenated tool and keyword names before parsing:
+    Python accepts `get-weather()` as subtraction. Without one, recover
+    reserved keywords like `from=` after a syntax error.
     """
+    identifiers = set(re.findall(r"\w+", text)) if hyphenated is not None else set()
+    next_id = 0
     out: List[str] = []
     quote: Optional[str] = None
     changed = False
@@ -85,19 +87,31 @@ def _rename_reserved_kwargs(text: str) -> Tuple[str, bool]:
             continue
         if char.isalpha() or char == "_":
             end = index
-            while end < length and (text[end].isalnum() or text[end] == "_"):
+            while end < length and (
+                text[end].isalnum()
+                or text[end] == "_"
+                or (hyphenated is not None and text[end] == "-")
+            ):
                 end += 1
             name = text[index:end]
             look = end
             while look < length and text[look].isspace():
                 look += 1
-            if (
-                _python_keyword.iskeyword(name)
+            is_kwarg = (
+                last_sig in {"(", ","}
                 and look < length
                 and text[look] == "="
                 and (look + 1 >= length or text[look + 1] != "=")
-                and last_sig in {"(", ","}
-            ):
+            )
+            is_tool = last_sig in {"", "[", ","} and look < length and text[look] == "("
+            if hyphenated is not None and "-" in name and (is_kwarg or is_tool):
+                while (placeholder := f"__lfm2_{next_id}") in identifiers:
+                    next_id += 1
+                next_id += 1
+                hyphenated[placeholder] = name
+                out.append(placeholder)
+                changed = True
+            elif hyphenated is None and is_kwarg and _python_keyword.iskeyword(name):
                 out.append(name + _RESERVED_KW_SUFFIX)
                 changed = True
             else:
@@ -113,7 +127,7 @@ def _rename_reserved_kwargs(text: str) -> Tuple[str, bool]:
 
 
 def _restore_reserved_kwarg_names(arguments: dict) -> dict:
-    """Exact inverse of :func:`_rename_reserved_kwargs` on a decoded dict."""
+    """Exact inverse of :func:`_rewrite_pythonic_names` on a decoded dict."""
     restored = {}
     for key, value in arguments.items():
         if (
@@ -330,7 +344,7 @@ def _recovery_candidates(content: str) -> List[Tuple[str, bool]]:
     if requote_changed:
         candidates.append((_escape_ctrl_chars_in_strings(requoted), False))
     for text, _ in list(candidates):
-        renamed, kw_renamed = _rename_reserved_kwargs(text)
+        renamed, kw_renamed = _rewrite_pythonic_names(text)
         if kw_renamed:
             candidates.append((renamed, True))
             # A call can stack both quirks; renaming first lets requote
@@ -532,6 +546,7 @@ class Lfm2Detector(BaseFormatDetector):
         call_index: int,
         tool_indices: Dict[str, int],
         *,
+        hyphenated: Dict[str, str],
         restore_reserved_kwarg: bool = False,
     ) -> Optional[ToolCallItem]:
         """
@@ -541,6 +556,7 @@ class Lfm2Detector(BaseFormatDetector):
             call: AST Call node representing a function call
             call_index: Index of this call in the list of calls
             tool_indices: Mapping of tool names to their indices
+            hyphenated: Original names keyed by parser-only placeholders
             restore_reserved_kwarg: Whether the parsed text went through
                 reserved-keyword renaming
 
@@ -553,6 +569,8 @@ class Lfm2Detector(BaseFormatDetector):
                 f"Tool call function must be a name or dotted name, got: {type(call.func).__name__}"
             )
             return None
+
+        function_name = hyphenated.get(function_name, function_name)
 
         # Validate that the function exists in the tools
         if function_name not in tool_indices:
@@ -589,7 +607,8 @@ class Lfm2Detector(BaseFormatDetector):
                 arguments.update(unpacked)
                 continue
             try:
-                arguments[keyword.arg] = self._get_parameter_value(keyword.value)
+                name = hyphenated.get(keyword.arg, keyword.arg)
+                arguments[name] = self._get_parameter_value(keyword.value)
             except ValueError as e:
                 logger.warning(f"Failed to parse argument {keyword.arg}: {e}")
                 return None
@@ -631,6 +650,9 @@ class Lfm2Detector(BaseFormatDetector):
         tool_indices = self._get_tool_indices(tools)
 
         try:
+            hyphenated: Dict[str, str] = {}
+            if "-" in content:
+                content, _ = _rewrite_pythonic_names(content, hyphenated)
             kw_renamed = False
             try:
                 module = safe_ast_parse(content)
@@ -657,6 +679,7 @@ class Lfm2Detector(BaseFormatDetector):
                             call,
                             call_index,
                             tool_indices,
+                            hyphenated=hyphenated,
                             restore_reserved_kwarg=segment_kw_renamed,
                         )
                         if item is not None:
@@ -688,6 +711,7 @@ class Lfm2Detector(BaseFormatDetector):
                     call,
                     call_index,
                     tool_indices,
+                    hyphenated=hyphenated,
                     restore_reserved_kwarg=kw_renamed,
                 )
                 if item is not None:
