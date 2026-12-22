@@ -169,7 +169,6 @@ from sglang.srt.managers.positional_embeds_transport import PositionalEmbedsTran
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalProcessorOutput,
-    compute_image_patch_tokens,
     get_request_return_hidden_states_mode,
 )
 from sglang.srt.managers.scheduler_input_blocker import input_blocker_guard_region
@@ -1814,22 +1813,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         input_text=mm_processor_input,
                         request_obj=obj,
                     )
-
-                if mm_inputs and (
-                    get_schedule().max_mm_patch_tokens_per_request is not None
-                    or get_schedule().max_prefill_mm_patch_tokens is not None
-                ):
-                    mm_inputs.image_patch_tokens = compute_image_patch_tokens(
-                        mm_inputs.mm_items
-                    )
-                    total = sum(mm_inputs.image_patch_tokens)
-                    limit = get_schedule().max_mm_patch_tokens_per_request
-                    if limit is not None and total > limit:
-                        raise ValueError(
-                            f"The multimodal input requires {total} raw ViT patch tokens "
-                            f"after image alignment, exceeding the per-request limit of {limit}. "
-                            "Reduce the total image resolution."
-                        )
 
                 if mm_inputs and mm_inputs.input_ids is not None:
                     input_ids = mm_inputs.input_ids

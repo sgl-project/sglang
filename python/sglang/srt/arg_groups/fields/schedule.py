@@ -120,7 +120,7 @@ class Schedule(msgspec.Struct):
             help=(
                 "The maximum number of post-alignment raw ViT patch tokens in one "
                 "request. Unlike image-count limits, this allows arbitrary mixes "
-                "of large and small images within the same visual-work budget."
+                "of images and videos with patch grids. Precomputed embeddings are exempt."
             ),
             type_parser=human_readable_int,
         ),
@@ -130,8 +130,8 @@ class Schedule(msgspec.Struct):
         Arg(
             help=(
                 "The maximum total number of post-alignment raw ViT patch tokens "
-                "admitted to one prefill batch. Requests that do not fit remain "
-                "queued for a later batch."
+                "admitted to one prefill batch. Individually oversized requests are rejected; "
+                "other requests that do not fit wait for a later batch."
             ),
             type_parser=human_readable_int,
         ),

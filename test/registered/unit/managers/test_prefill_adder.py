@@ -253,6 +253,132 @@ class TestPrefillAdder(CustomTestCase):
         _add_req(next_adder, requests[2])
         self.assertEqual(next_adder.can_run_list, requests[2:])
 
+    def test_reject_visual_request_before_priority_preemption(self):
+        adder = self.create_adder(max_prefill_mm_patch_tokens=1500)
+        chosen = SimpleNamespace(
+            prefix_len=0,
+            extend_end=256,
+            multimodal_inputs=MultimodalInputs(
+                mm_items=[
+                    MultimodalDataItem(
+                        modality=Modality.IMAGE,
+                        offsets=[(0, 255)],
+                        model_specific_data={"image_grid_thw": [[1, 32, 32]]},
+                    )
+                ]
+            ),
+        )
+        adder._admit(chosen)
+        self.assertFalse(adder.preempt_to_schedule(chosen, MagicMock()))
+        adder.running_batch.filter_batch.assert_not_called()
+        self.assertFalse(adder.preempt_list)
+
+    def test_text_only_continuation_leaves_room_for_image(self):
+        adder = self.create_adder(max_prefill_mm_patch_tokens=1024)
+        mm = MultimodalInputs(
+            mm_items=[
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    offsets=[(0, 255)],
+                    model_specific_data={"image_grid_thw": [[1, 32, 32]]},
+                )
+            ]
+        )
+        req = SimpleNamespace(prefix_len=256, extend_end=270, multimodal_inputs=mm)
+        adder._admit(req)
+        self.assertEqual(adder.remaining_mm_patches, 1024)
+        self.assertTrue(adder._mm_patches_fit(req, 0, 256))
+
+    def test_patch_budget_on_assembled_session_and_unknown_grid(self):
+        def item():
+            return MultimodalDataItem(
+                modality=Modality.IMAGE,
+                model_specific_data={"image_grid_thw": torch.tensor([[1, 32, 32]])},
+            )
+
+        first = MultimodalInputs(mm_items=[item()])
+        second = MultimodalInputs(mm_items=[item()])
+        first.validate_vit_patch_budget(1500, None)
+        first.merge(second)
+        with self.assertRaisesRegex(ValueError, "2048.*per-request limit of 1500"):
+            first.validate_vit_patch_budget(1500, None)
+        with self.assertRaisesRegex(ValueError, "2048.*prefill batch limit of 1500"):
+            first.validate_vit_patch_budget(None, 1500)
+        unknown = MultimodalInputs(
+            mm_items=[MultimodalDataItem(modality=Modality.IMAGE)]
+        )
+        unknown.validate_vit_patch_budget(None, None)
+        with self.assertRaisesRegex(ValueError, "requires a patch grid"):
+            unknown.validate_vit_patch_budget(1500, None)
+
+    def test_video_and_precomputed_embedding_patch_cost(self):
+        mm = MultimodalInputs(
+            mm_items=[
+                MultimodalDataItem(
+                    modality=Modality.VIDEO,
+                    offsets=[(4, 7)],
+                    model_specific_data={"video_grid_thw": [[4, 8, 16]]},
+                ),
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    offsets=[(8, 11)],
+                    precomputed_embeddings=torch.empty(4, 16),
+                    model_specific_data={"image_grid_thw": [[1, 64, 64]]},
+                ),
+            ]
+        )
+        self.assertEqual(mm.vit_patch_tokens(), 512)
+        self.assertEqual(mm.vit_patch_tokens(0, 4), 0)
+        self.assertEqual(mm.vit_patch_tokens(7, 8), 512)
+        self.assertEqual(mm.vit_patch_tokens(8, 12), 0)
+        mm.validate_vit_patch_budget(512, 512)
+
+    def test_rust_converted_grid_uses_scheduler_patch_budget(self):
+        import numpy as np
+
+        from sglang.srt.managers.req_types import MultimodalProcessorOutput
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.rust_server.multimodal import RustMmProcessor
+
+        item = RustMmProcessor._wrap_item(
+            index=0,
+            item={
+                "modality": "image",
+                "hash": 7,
+                "identity": bytes(32),
+                "offsets": [(1, 256)],
+                "model_specific_data": {"image_grid_thw": [1, 32, 32]},
+            },
+            buffers={"mm.feature.0": np.zeros((1, 1), dtype=np.float32)},
+            stubs=[],
+        )
+        req = SimpleNamespace(
+            multimodal_inputs=MultimodalInputs.from_processor_output(
+                MultimodalProcessorOutput(mm_items=[item])
+            )
+        )
+        scheduler = SimpleNamespace(_reject_bad_request=MagicMock())
+        with get_context().override_server_args(max_mm_patch_tokens_per_request=1000):
+            self.assertTrue(Scheduler._reject_over_mm_patch_budget(scheduler, req))
+        error = scheduler._reject_bad_request.call_args.args[1]
+        self.assertIn("1024", error)
+        self.assertIn("per-request limit of 1000", error)
+
+    def test_disaggregated_encoder_patch_budget_rejected(self):
+        from sglang.srt.arg_groups.serving_hook import handle_multimodal
+
+        for encoder_only in (False, True):
+            args = SimpleNamespace(
+                encoder_only=encoder_only,
+                language_only=not encoder_only,
+                max_mm_patch_tokens_per_request=None,
+                max_prefill_mm_patch_tokens=1024,
+            )
+            with self.subTest(encoder_only=encoder_only), self.assertRaisesRegex(
+                ValueError, "colocated vision encoder"
+            ):
+                handle_multimodal(args)
+
     def test_max_requests_trace_does_not_change_admission(self):
         for tracing_enable in (False, True):
             with self.subTest(tracing_enable=tracing_enable):

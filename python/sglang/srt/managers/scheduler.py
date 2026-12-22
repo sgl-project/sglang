@@ -4373,6 +4373,9 @@ class Scheduler(
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)
 
+        if self._reject_over_mm_patch_budget(req):
+            return
+
         if req.eviction_request is not None:
             try:
                 req.eviction_request.validate_input(
@@ -4835,6 +4838,19 @@ class Scheduler(
             transfer_backend=self.transfer_backend,
         )
 
+    def _reject_over_mm_patch_budget(self, req: Req) -> bool:
+        if req.multimodal_inputs is not None:
+            schedule = get_schedule()
+            try:
+                req.multimodal_inputs.validate_vit_patch_budget(
+                    schedule.max_mm_patch_tokens_per_request,
+                    schedule.max_prefill_mm_patch_tokens,
+                )
+            except ValueError as error:
+                self._reject_bad_request(req, str(error))
+                return True
+        return False
+
     def _reject_bad_request(self, req: Req, error_msg: str) -> None:
         """Return a validation error as a 400 without running the model."""
         self._flush_linker_ingress_batch()
@@ -5060,6 +5076,9 @@ class Scheduler(
             req.extend_image_inputs(image_inputs)
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)
+
+        if self._reject_over_mm_patch_budget(req):
+            return
 
         # Validate prompts length
         error_msg = validate_input_length(
