@@ -29,10 +29,10 @@ pub use self::media::{
 pub(crate) use self::models::deepseek_v4_thinking;
 pub use self::models::{DeepSeekTokenizer, continues_final_message};
 use self::models::{
-    MINIMAX_M3_IMAGE_TOKEN, QWEN38_DEVELOPER_ERROR, deep_sort, encode_tools_to_typescript, is_beam,
-    is_glm53, is_minimax_m3, is_qwen38, is_step3p5, preserve_messages, prints_arguments_as_xml,
-    render_beam, render_deepseek_v4, render_glm53, render_kimi_k3, render_minimax_m3,
-    render_qwen38, render_step3p5, takes_content_parts,
+    KIMI_K3_IMAGE_TOKEN, MINIMAX_M3_IMAGE_TOKEN, QWEN38_DEVELOPER_ERROR, deep_sort,
+    encode_tools_to_typescript, is_beam, is_glm53, is_minimax_m3, is_qwen38, is_step3p5,
+    preserve_messages, prints_arguments_as_xml, render_beam, render_deepseek_v4, render_glm53,
+    render_kimi_k3, render_minimax_m3, render_qwen38, render_step3p5, takes_content_parts,
 };
 #[cfg(feature = "openai")]
 pub(crate) use self::models::{
@@ -276,7 +276,7 @@ impl ChatFormatter {
                 formatter,
                 message_context,
             } => render_glm53(formatter, message_context, request, default_kwargs).map(text),
-            ChatFormatter::KimiK3 => render_kimi_k3(request, default_kwargs),
+            ChatFormatter::KimiK3 => render_kimi_k3(request, default_kwargs, None),
             ChatFormatter::MiniMaxM3 {
                 formatter,
                 xml_arguments,
@@ -320,6 +320,10 @@ impl ChatFormatter {
     /// for formatters that decline media.
     pub fn media_placeholders(&self) -> MediaPlaceholders {
         match self {
+            ChatFormatter::KimiK3 => MediaPlaceholders {
+                image: Some(KIMI_K3_IMAGE_TOKEN),
+                ..MediaPlaceholders::default()
+            },
             ChatFormatter::MiniMaxM3 {
                 content_parts: Some(true),
                 ..
@@ -339,30 +343,37 @@ impl ChatFormatter {
         request: Value,
         default_kwargs: &HashMap<String, Value>,
     ) -> Result<MediaPrompt, TemplateError> {
-        let ChatFormatter::MiniMaxM3 {
-            formatter,
-            xml_arguments,
-            content_parts,
-            message_context,
-        } = self
-        else {
-            return Err(template_error(RenderError::Declined(
-                "this formatter's media".into(),
-            )));
-        };
         let mut media = Vec::new();
-        let (prompt, prefix) = render_minimax_m3(
-            formatter,
-            *xml_arguments,
-            *content_parts,
-            message_context,
-            request,
-            default_kwargs,
-            Some(&mut media),
-        )
-        .map_err(template_error)?;
+        let (prompt, prefix) = match self {
+            ChatFormatter::KimiK3 => {
+                render_kimi_k3(request, default_kwargs, Some(&mut media)).map_err(template_error)?
+            }
+            ChatFormatter::MiniMaxM3 {
+                formatter,
+                xml_arguments,
+                content_parts,
+                message_context,
+            } => {
+                let (prompt, prefix) = render_minimax_m3(
+                    formatter,
+                    *xml_arguments,
+                    *content_parts,
+                    message_context,
+                    request,
+                    default_kwargs,
+                    Some(&mut media),
+                )
+                .map_err(template_error)?;
+                (RenderedPrompt::text(prompt), prefix)
+            }
+            _ => {
+                return Err(template_error(RenderError::Declined(
+                    "this formatter's media".into(),
+                )));
+            }
+        };
         Ok(MediaPrompt {
-            prompt: RenderedPrompt::text(prompt),
+            prompt,
             prefix,
             media,
             placeholders: self.media_placeholders(),

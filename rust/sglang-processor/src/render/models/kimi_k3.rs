@@ -11,9 +11,14 @@ use super::pydantic_dump::{
 };
 use super::schema_types::normalize_json_schema_types;
 use crate::render::RenderError;
+use crate::render::media::MediaRef;
 use crate::render::reasoning::{requested_effort, requested_thinking};
 
 const IMAGE_PLACEHOLDER: &str = "<|kimi_image_placeholder|>";
+/// Single-token placeholder Kimi K3 / K3.1 emits per image (`media_placeholder_token_id`
+/// = 163605 in `config.json`), matching HF `encoding_k3.build_chat_segments` with
+/// `image_prompts=["<|media_pad|>"] * n` and SGLang's `KIMI_K3_IMAGE_SLOT`.
+pub(crate) const IMAGE_SLOT: &str = "<|media_pad|>";
 const THINKING_EFFORTS: [&str; 3] = ["low", "high", "max"];
 const TOKENIZER_ARGS: [&str; 8] = [
     "conversation",
@@ -29,9 +34,14 @@ const TOKENIZER_ARGS: [&str; 8] = [
 /// Render an SGLang chat request body. Returns the prompt, whose segments keep
 /// the special-token boundaries, and the `continue_final_message` prefix,
 /// which SGLang tokenizes separately.
+///
+/// When `media` is `Some`, image content parts (`image_url`, `input_image`,
+/// `image`) are rendered as `<|media_pad|>` control segments and collected into
+/// `media` in placeholder order.
 pub(crate) fn render(
     mut request: Value,
     defaults: &HashMap<String, Value>,
+    mut media: Option<&mut Vec<MediaRef>>,
 ) -> Result<(RenderedPrompt, String), RenderError> {
     // Read before `messages` is taken out of the request.
     let continuing = continues_final_message(&request)?;
@@ -40,8 +50,9 @@ pub(crate) fn render(
     };
     let mut messages = messages
         .into_iter()
-        .map(|message| prepare_message(engine_message(message)))
+        .map(|message| prepare_message(engine_message(message), media.as_deref_mut()))
         .collect::<Result<Vec<_>, _>>()?;
+    let rendered_images = media.as_deref().map_or(0, Vec::len);
     let request = &request;
     // `_handle_last_assistant_message`, which K3 runs only to continue the turn.
     let mut prefix = String::new();
@@ -51,6 +62,11 @@ pub(crate) fn render(
     {
         prefix = content.to_owned();
         messages.pop();
+    }
+    if rendered_images > 0 && !prefix.is_empty() {
+        return Err(RenderError::Declined(
+            "images with continue_final_message".into(),
+        ));
     }
 
     // The template kwargs: the request's, with `reasoning_effort` moved to the
@@ -85,13 +101,29 @@ pub(crate) fn render(
         .as_ref()
         .or_else(|| requested_effort(request))
         .or_else(|| defaults.get("reasoning_effort").filter(|e| !e.is_null()));
+    // Map OpenAI effort tiers that agree across Kimi K3 and K3.1
+    // (`serving_kimi_k3.py::_KIMI_K3_LEVEL_BY_TIER`). `medium` diverges between
+    // K3 (`high`) and K3.1 (`medium`), so decline media rendering rather than
+    // claiming an exact prompt token count when `thinking_effort` is unset.
+    if thinking
+        && media.is_some()
+        && kwargs.get("thinking_effort").is_none()
+        && effort.and_then(Value::as_str) == Some("medium")
+    {
+        return Err(RenderError::Declined(
+            "Kimi K3/K3.1 version-dependent medium reasoning_effort".into(),
+        ));
+    }
+    let mapped_effort = effort.and_then(|e| match e.as_str()? {
+        "minimal" | "low" => Some(Value::from("low")),
+        "high" => Some(Value::from("high")),
+        "xhigh" | "ultra" | "max" => Some(Value::from("max")),
+        _ => None,
+    });
     // The tokenizer's default is `max`.
     let thinking_effort = match kwargs.get("thinking_effort") {
         Some(thinking_effort) => thinking_effort.clone(),
-        None => effort
-            .filter(|effort| supported(effort))
-            .cloned()
-            .unwrap_or_else(|| "max".into()),
+        None => mapped_effort.unwrap_or_else(|| "max".into()),
     };
     // `build_chat_segments` rejects other efforts; Dynamo cannot leave out a null one.
     if thinking && !supported(&thinking_effort) {
@@ -201,25 +233,89 @@ pub(crate) fn render(
     let prompt = KimiK3Formatter::new(false)
         .render_prompt(&encoder_input)
         .map_err(|error| error.to_string())?;
+    let emitted_slots = prompt.segments().map_or(0, |segments| {
+        segments
+            .iter()
+            .filter(|seg| seg.allow_special && seg.text == IMAGE_SLOT)
+            .count()
+    });
+    if emitted_slots != rendered_images {
+        return Err(RenderError::Declined(
+            "Kimi K3 image placeholder count mismatch".into(),
+        ));
+    }
     Ok((prompt, prefix))
 }
 
 /// `_prepare_kimi_k3_messages` on one dumped message, after
 /// `normalize_assistant_tool_call_arguments(strict=False)`.
-fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
+fn prepare_message(
+    mut message: Value,
+    mut media: Option<&mut Vec<MediaRef>>,
+) -> Result<Value, RenderError> {
+    let mut content_was_array = false;
     if let Some(parts) = message["content"].as_array_mut() {
-        // Media expands into image tokens only on the engine.
-        if parts.iter().any(|part| {
-            matches!(
-                part["type"].as_str(),
-                Some("image_url" | "video_url" | "audio_url" | "input_audio")
-            )
-        }) {
-            return Err(RenderError::Declined("Kimi K3 media".into()));
+        content_was_array = true;
+        let mut prepared_parts: Vec<Value> = Vec::with_capacity(parts.len());
+        for mut part in parts.drain(..) {
+            match part["type"].as_str() {
+                Some("text" | "input_text") => {
+                    if let Some(text) = part["text"].as_str() {
+                        // Preserve per-part boundaries (do not merge consecutive text
+                        // parts) so BPE tokenization matches Kimi K3's per-segment
+                        // encoding.
+                        let neutralized = if text.contains(IMAGE_PLACEHOLDER) {
+                            text.replace(IMAGE_PLACEHOLDER, "<| kimi_image_placeholder |>")
+                        } else {
+                            text.to_owned()
+                        };
+                        if !neutralized.is_empty() {
+                            prepared_parts.push(json!({
+                                "type": "text",
+                                "text": neutralized,
+                            }));
+                        }
+                    } else {
+                        neutralize(&mut part);
+                        prepared_parts.push(part);
+                    }
+                }
+                Some("image_url" | "input_image") => {
+                    let Some(media_out) = media.as_deref_mut() else {
+                        return Err(RenderError::Declined("Kimi K3 media".into()));
+                    };
+                    let mut item =
+                        MediaRef::from_image_url(&part["image_url"]).ok_or_else(|| {
+                            RenderError::from("image content part has no image_url url")
+                        })?;
+                    if part["image_url"].is_string()
+                        && let Some(detail) = part.get("detail").filter(|d| !d.is_null())
+                    {
+                        item.options.insert("detail".into(), detail.clone());
+                    }
+                    media_out.push(item);
+                    prepared_parts.push(json!({"type": "image_url", "image_url": {"url": ""}}));
+                }
+                Some("image") => {
+                    let Some(media_out) = media.as_deref_mut() else {
+                        return Err(RenderError::Declined("Kimi K3 media".into()));
+                    };
+                    let item = MediaRef::from_image_url(&part["image"])
+                        .ok_or_else(|| RenderError::from("image content part has no image url"))?;
+                    media_out.push(item);
+                    prepared_parts.push(json!({"type": "image_url", "image_url": {"url": ""}}));
+                }
+                Some("video_url" | "audio_url" | "input_audio") => {
+                    return Err(RenderError::Declined("Kimi K3 media".into()));
+                }
+                _ => {}
+            }
         }
-        parts.retain(|part| part["type"] == "text");
+        *parts = prepared_parts;
     }
-    neutralize(&mut message["content"]);
+    if !content_was_array {
+        neutralize(&mut message["content"]);
+    }
     if let Some(reasoning) = message.get_mut("reasoning_content") {
         neutralize(reasoning);
     }
@@ -410,7 +506,7 @@ mod tests {
             "tools": [sample_tool("get_weather"), sample_tool("write_audit_log")],
             "tool_choice": {"type": "function", "function": {"name": "write_audit_log"}}
         });
-        let (prompt, _) = render(request, &HashMap::new()).unwrap();
+        let (prompt, _) = render(request, &HashMap::new(), None).unwrap();
         let text = prompt.as_str();
         assert!(text.contains("\"name\":\"write_audit_log\""));
         assert!(!text.contains("\"name\":\"get_weather\""));
@@ -427,7 +523,7 @@ mod tests {
             "tools": [sample_tool("get_weather")],
             "tool_choice": {"type": "function", "function": {"name": "write_audit_log"}}
         });
-        let (prompt, _) = render(request, &HashMap::new()).unwrap();
+        let (prompt, _) = render(request, &HashMap::new(), None).unwrap();
         let text = prompt.as_str();
         assert!(text.contains("\"name\":\"write_audit_log\""));
         assert!(!text.contains("\"name\":\"get_weather\""));

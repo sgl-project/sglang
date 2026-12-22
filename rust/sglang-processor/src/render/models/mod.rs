@@ -22,7 +22,7 @@ pub(crate) use self::deepseek_v4::{
     special_tokens as deepseek_v4_special_tokens, task as deepseek_v4_task,
 };
 pub(super) use self::glm53::{is_glm53, normalize_tool_content, render as render_glm53};
-pub(super) use self::kimi_k3::render as render_kimi_k3;
+pub(super) use self::kimi_k3::{IMAGE_SLOT as KIMI_K3_IMAGE_TOKEN, render as render_kimi_k3};
 pub(super) use self::kimi_k25::{deep_sort, encode_tools_to_typescript};
 pub(super) use self::minimax_m3::{
     IMAGE_PLACEHOLDER as MINIMAX_M3_IMAGE_TOKEN, is_minimax_m3, prints_arguments_as_xml,

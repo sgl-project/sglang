@@ -41,8 +41,8 @@ pub use deepseek_output::{
 pub use error::ProcessorError;
 #[cfg(feature = "mm-estimate")]
 pub use mm::tokens::{
-    FallbackReason, ImageSize, MiniMaxM3VisionConfig, TokenComputation, UNKNOWN_IMAGE_TOKENS,
-    VisionProfile,
+    FallbackReason, ImageSize, KimiK3VisionConfig, MiniMaxM3VisionConfig, TokenComputation,
+    UNKNOWN_IMAGE_TOKENS, VisionProfile,
 };
 #[cfg(feature = "mm")]
 pub use mm::{
