@@ -222,6 +222,7 @@ class TestFractionalQ4SelectorDraft(CustomTestCase):
         self.assertNotEqual((fc_input // 4) % GROUP_SIZE, 0)
         with (
             published_topology(tp_size=4),
+            mock.patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True),
             mock.patch.object(fractional_q4, "_create_linear_kernel", _DequantKernel),
         ):
             draft = self._make_draft()
