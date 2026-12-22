@@ -28,6 +28,10 @@ if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.server_args import Backend
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+from sglang.multimodal_gen.configs.pipeline_configs.flux import (
+    FluxPipelineConfig,
+    effective_transformer_is_flux1_schnell,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.flux3_action import (
     FLUX3_ACTION_HF_PATHS,
     is_flux3_action_package,
@@ -56,6 +60,11 @@ from sglang.multimodal_gen.configs.sensenova_u1 import (
     is_sensenova_u1_adapter_only_model,
     is_sensenova_u1_model,
 )
+from sglang.multimodal_gen.configs.task_type import (
+    ModelTaskType,
+    infer_task_type_from_diffusers_class_name,
+)
+from sglang.multimodal_gen.runtime import pipelines
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
@@ -81,73 +90,86 @@ _BUILTIN_PIPELINES_DISCOVERED = False
 _PIPELINE_CONFIG_REGISTRY: Dict[str, Tuple[Type[PipelineConfig], Type[Any]]] = {}
 
 
-def _discover_and_register_pipelines():
-    """
-    Automatically discover and register all ComposedPipelineBase subclasses.
-    This function scans the 'sglang.multimodal_gen.runtime.pipelines' package,
-    finds modules with an 'EntryClass' attribute, and maps the class's 'pipeline_name'
-    to the class itself in a global registry.
-    """
+_BUILTIN_MODULES = {
+    name: f"{pipelines.__name__}.{module}"
+    for module, names in pipelines.PIPELINES_BY_MODULE.items()
+    for name in names
+}
+
+
+def _register_pipeline_module(module_name: str) -> None:
+    try:
+        pipeline_module = importlib.import_module(module_name)
+    except Exception as exc:
+        logger.warning(
+            "Skipping pipeline module %s during discovery due to import failure: %s",
+            module_name,
+            exc,
+        )
+        logger.debug(
+            "Pipeline import failure details for %s",
+            module_name,
+            exc_info=True,
+        )
+        return
+    if not hasattr(pipeline_module, "EntryClass"):
+        return
+    entry_cls = pipeline_module.EntryClass
+    entry_cls_list = [entry_cls] if not isinstance(entry_cls, list) else entry_cls
+
+    for cls in entry_cls_list:
+        if not issubclass(cls, ComposedPipelineBase):
+            continue
+        # Loading a sibling from a multi-entry module must not undo an
+        # explicit out-of-tree override (including its config).
+        if cls.pipeline_name in _PIPELINE_REGISTRY:
+            continue
+        _PIPELINE_REGISTRY[cls.pipeline_name] = cls
+
+        # Special handling for ComfyUI Pipelines:
+        # Auto-register config classes if Pipeline class has them defined
+        # since comfyui get model from a single weight file, so we need to register the config classes here
+        if hasattr(cls, "pipeline_config_cls") and hasattr(cls, "sampling_params_cls"):
+            _PIPELINE_CONFIG_REGISTRY[cls.pipeline_name] = (
+                cls.pipeline_config_cls,
+                cls.sampling_params_cls,
+            )
+
+
+@lru_cache(maxsize=1)
+def _discover_unindexed_pipelines() -> None:
+    """Support extra modules on the package path, including bytecode and zip files."""
+    prefix = pipelines.__name__ + "."
+    for _, module, is_package in pkgutil.walk_packages(pipelines.__path__, prefix):
+        if (
+            not is_package
+            and module.removeprefix(prefix) not in pipelines.PIPELINES_BY_MODULE
+        ):
+            _register_pipeline_module(module)
+
+
+def _discover_and_register_pipelines() -> None:
+    """Explicitly materialize all available classes for registry inspection."""
     global _BUILTIN_PIPELINES_DISCOVERED
     if _BUILTIN_PIPELINES_DISCOVERED:
         return
-
     with defer_full_gc_for_imports():
-        package_name = "sglang.multimodal_gen.runtime.pipelines"
-        package = importlib.import_module(package_name)
-        _BUILTIN_PIPELINES_DISCOVERED = True
-
-        for _, module_name, ispkg in pkgutil.walk_packages(
-            package.__path__, package.__name__ + "."
-        ):
-            if not ispkg:
-                try:
-                    pipeline_module = importlib.import_module(module_name)
-                except Exception as exc:
-                    logger.warning(
-                        "Skipping pipeline module %s during discovery due to import failure: %s",
-                        module_name,
-                        exc,
-                    )
-                    logger.debug(
-                        "Pipeline import failure details for %s",
-                        module_name,
-                        exc_info=True,
-                    )
-                    continue
-                if hasattr(pipeline_module, "EntryClass"):
-                    entry_cls = pipeline_module.EntryClass
-                    entry_cls_list = (
-                        [entry_cls] if not isinstance(entry_cls, list) else entry_cls
-                    )
-
-                    for cls in entry_cls_list:
-                        if not issubclass(cls, ComposedPipelineBase):
-                            continue
-                        if cls.pipeline_name in _PIPELINE_REGISTRY:
-                            logger.warning(
-                                f"Duplicate pipeline name '{cls.pipeline_name}' found. Overwriting."
-                            )
-                        _PIPELINE_REGISTRY[cls.pipeline_name] = cls
-
-                        # Special handling for ComfyUI Pipelines:
-                        # Auto-register config classes if Pipeline class has them defined
-                        # since comfyui get model from a single weight file, so we need to register the config classes here
-                        if hasattr(cls, "pipeline_config_cls") and hasattr(
-                            cls, "sampling_params_cls"
-                        ):
-                            _PIPELINE_CONFIG_REGISTRY[cls.pipeline_name] = (
-                                cls.pipeline_config_cls,
-                                cls.sampling_params_cls,
-                            )
-    logger.debug(
-        f"Registering pipelines complete, {len(_PIPELINE_REGISTRY)} pipelines registered"
-    )
+        for module in dict.fromkeys(_BUILTIN_MODULES.values()):
+            _register_pipeline_module(module)
+        _discover_unindexed_pipelines()
+    _BUILTIN_PIPELINES_DISCOVERED = True
 
 
-def _ensure_registry_initialized() -> None:
-    _discover_and_register_pipelines()
+def _ensure_pipeline_registered(pipeline_class_name: str) -> None:
     load_external_model_package()
+    if pipeline_class_name in _PIPELINE_REGISTRY:
+        return
+    with defer_full_gc_for_imports():
+        module = _BUILTIN_MODULES.get(pipeline_class_name)
+        if module is None:
+            _discover_unindexed_pipelines()
+        else:
+            _register_pipeline_module(module)
 
 
 def get_pipeline_config_classes(
@@ -156,8 +178,7 @@ def get_pipeline_config_classes(
     """
     Get the configuration classes for a pipeline.
     """
-    # Ensure pipelines are discovered first
-    _ensure_registry_initialized()
+    _ensure_pipeline_registered(pipeline_class_name)
     return _PIPELINE_CONFIG_REGISTRY.get(pipeline_class_name)
 
 
@@ -165,13 +186,20 @@ def get_pipeline_class(
     pipeline_class_name: str,
 ) -> Type[ComposedPipelineBase] | None:
     """Get a registered pipeline class by name."""
-    _ensure_registry_initialized()
+    _ensure_pipeline_registered(pipeline_class_name)
     return _PIPELINE_REGISTRY.get(pipeline_class_name)
 
 
 def get_registered_pipeline_names() -> List[str]:
-    _ensure_registry_initialized()
+    """List successfully imported classes, including external pipelines."""
+    load_external_model_package()
+    _discover_and_register_pipelines()
     return list(_PIPELINE_REGISTRY)
+
+
+def get_declared_pipeline_names() -> List[str]:
+    """List known names for diagnostics without importing optional dependencies."""
+    return sorted(_BUILTIN_MODULES.keys() | _PIPELINE_REGISTRY.keys())
 
 
 # --- Part 2: Config Registration ---
@@ -197,6 +225,7 @@ _MODEL_NAME_DETECTORS: List[Tuple[str, Callable[[str], bool]]] = []
 # aliases next to the resolver that consumes them so CLI detection and
 # pipeline selection cannot drift apart
 KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS: Dict[str, str] = {
+    "abot-world-0-5-5b-iris": "ABotWorldIrisPipeline",
     "sana-video_2.0": "SanaVideo2Pipeline",
     "sana-video2": "SanaVideo2Pipeline",
     "sana_video2": "SanaVideo2Pipeline",
@@ -276,15 +305,15 @@ def register_pipeline(
     overwrite: bool = False,
 ) -> None:
     """Register an out-of-tree native diffusion pipeline and its configs."""
-    _discover_and_register_pipelines()
     if not issubclass(pipeline_cls, ComposedPipelineBase):
         raise TypeError("pipeline_cls must inherit from ComposedPipelineBase")
     if not issubclass(pipeline_config_cls, PipelineConfig):
         raise TypeError("pipeline_config_cls must inherit from PipelineConfig")
 
     pipeline_name = pipeline_cls.pipeline_name
-    existing_pipeline = _PIPELINE_REGISTRY.get(pipeline_name)
-    if existing_pipeline is not None and not overwrite:
+    if not overwrite and (
+        pipeline_name in _PIPELINE_REGISTRY or pipeline_name in _BUILTIN_MODULES
+    ):
         raise ValueError(
             f"Pipeline '{pipeline_name}' is already registered; pass overwrite=True to replace it"
         )
@@ -461,12 +490,37 @@ def has_registered_diffusion_model_path(model_path: str) -> bool:
     )
 
 
+def _flux1_schnell_config_info() -> ConfigInfo:
+    from sglang.multimodal_gen.configs.sample.flux import FluxSchnellSamplingParams
+
+    return ConfigInfo(
+        sampling_param_cls=FluxSchnellSamplingParams,
+        pipeline_config_cls=FluxPipelineConfig,
+    )
+
+
+def _pipeline_class_name(model_path: str, revision: str | None) -> str:
+    """The pipeline class the checkpoint's own index names, lowercased."""
+    name = get_non_diffusers_pipeline_name(model_path)
+    if name is None:
+        name = maybe_download_model_index(model_path, revision=revision).get(
+            "_class_name", ""
+        )
+    return name.lower()
+
+
 @lru_cache(maxsize=1)
 def _get_config_info(
-    model_path: str, model_id: Optional[str] = None, revision: str | None = None
+    model_path: str,
+    model_id: Optional[str] = None,
+    revision: str | None = None,
+    transformer_path: str | None = None,
 ) -> Optional[ConfigInfo]:
     """
     Gets the ConfigInfo for a given model path using mappings and detectors.
+
+    ``transformer_path`` is the ``--component-paths.transformer`` override: it replaces
+    the transformer the loader reads, so its own config decides the default recipe.
     """
     load_external_model_package()
     all_model_hf_paths = sorted(_MODEL_HF_PATH_TO_NAME.keys(), key=len, reverse=True)
@@ -513,17 +567,33 @@ def _get_config_info(
     if hunyuanvideo15_repo in _MODEL_HF_PATH_TO_NAME:
         return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[hunyuanvideo15_repo])
 
+    # A step-distilled transformer override takes the schnell recipe even when the base
+    # checkpoint resolves to another registered FLUX.1 model; the base pipeline class
+    # still has to be FLUX.1's.
+    if transformer_path is not None and effective_transformer_is_flux1_schnell(
+        model_path, transformer_path
+    ):
+        try:
+            base_pipeline_name = _pipeline_class_name(model_path, revision)
+        except Exception:
+            # An unreadable base index keeps the base's own registered config.
+            base_pipeline_name = ""
+        if base_pipeline_name == "fluxpipeline":
+            return _flux1_schnell_config_info()
+
     # 1/2/2b. Exact, short-name, or local HuggingFace cache path match
     registered_hf_id = _match_registered_hf_path(model_path)
     if registered_hf_id is not None:
         return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[registered_hf_id])
 
     # 3. Use detectors
-    pipeline_name = get_non_diffusers_pipeline_name(model_path)
-    if pipeline_name is None:
-        config = maybe_download_model_index(model_path, revision=revision)
-        pipeline_name = config.get("_class_name", "")
-    pipeline_name = pipeline_name.lower()
+    pipeline_name = _pipeline_class_name(model_path, revision)
+    # Other families' transformer configs also set guidance_embeds to false, so the
+    # pipeline class has to be FLUX.1's.
+    if pipeline_name == "fluxpipeline" and effective_transformer_is_flux1_schnell(
+        model_path, transformer_path
+    ):
+        return _flux1_schnell_config_info()
     # A local checkpoint that ships modular_model_index.json next to model_index.json
     # may name a finer-grained pipeline there (the Wan-Animate-2 variants);
     # maybe_download_model_index reads the modular file only when model_index.json is
@@ -575,6 +645,23 @@ class ModelInfo:
     pipeline_config_cls: Type[PipelineConfig]
 
 
+def _infer_diffusers_task_type(
+    model_path: str, revision: str | None = None
+) -> Optional[ModelTaskType]:
+    """Infer the task type from the diffusers pipeline class name."""
+    try:
+        model_index = maybe_download_model_index(model_path, revision=revision)
+        class_name = str(model_index.get("_class_name") or "")
+    except Exception:
+        return None
+    task_type = infer_task_type_from_diffusers_class_name(class_name)
+    if task_type is not None:
+        logger.info(
+            "Using task_type=%s for diffusers pipeline '%s'", task_type.name, class_name
+        )
+    return task_type
+
+
 def _get_diffusers_model_info(
     model_path: Optional[str] = None,
     model_id: Optional[str] = None,
@@ -618,6 +705,12 @@ def _get_diffusers_model_info(
                     "Inherited task_type=%s from native config for diffusers backend",
                     native_task_type.name,
                 )
+        else:
+            inferred = _infer_diffusers_task_type(model_path, revision=revision)
+            if inferred is not None:
+                pipeline_config_cls = DIFFUSERS_TASK_TYPE_TO_CONFIG.get(
+                    inferred, DiffusersGenericPipelineConfig
+                )
 
     return ModelInfo(
         pipeline_cls=DiffusersPipeline,
@@ -632,6 +725,7 @@ def get_model_info(
     backend: Optional[Union[str, "Backend"]] = None,
     model_id: Optional[str] = None,
     revision: str | None = None,
+    transformer_path: str | None = None,
 ) -> Optional[ModelInfo]:
     """
     Resolves all necessary classes (pipeline, sampling, config) for a given model path.
@@ -644,6 +738,7 @@ def get_model_info(
 
     Args:
         backend: Backend to use ('auto', 'sglang', 'diffusers'). If None, uses 'auto'.
+        transformer_path: The ``--component-paths.transformer`` override, if any.
 
     """
     # import Backend enum here to avoid circular imports
@@ -735,13 +830,18 @@ def get_model_info(
         else:
             logger.error(
                 f"Pipeline class '{pipeline_class_name}' specified in '{model_path}' is not a registered EntryClass in the framework. "
-                f"Available pipelines: {list(_PIPELINE_REGISTRY.keys())}. "
+                f"Known pipelines: {get_declared_pipeline_names()}. "
                 f"Consider using --backend diffusers to use vanilla diffusers pipeline."
             )
             return None
 
     # 3. Get configuration classes (sampling, pipeline config)
-    config_info = _get_config_info(model_path, model_id=model_id, revision=revision)
+    config_info = _get_config_info(
+        model_path,
+        model_id=model_id,
+        revision=revision,
+        transformer_path=transformer_path,
+    )
     if not config_info:
         if backend == Backend.AUTO:
             logger.warning(

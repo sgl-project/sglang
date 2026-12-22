@@ -103,9 +103,7 @@ def _build_unified_chain(cap, length=3):
 
 
 class TestMambaPathStateCap(unittest.TestCase):
-    def test_unified_cache_removes_only_shallow_mamba_state(self):
-        component, nodes, core, cache = _build_unified_chain(cap=2)
-
+    def _evict_path_states(self, component, nodes):
         device_frees = defaultdict(list)
         host_frees = defaultdict(list)
         cache_actions = []
@@ -113,6 +111,12 @@ class TestMambaPathStateCap(unittest.TestCase):
             nodes[-1], device_frees, host_frees, cache_actions
         )
         self.assertEqual(cache_actions, [])
+        return device_frees
+
+    def test_unified_cache_removes_only_shallow_mamba_state(self):
+        component, nodes, core, cache = _build_unified_chain(cap=2)
+
+        device_frees = self._evict_path_states(component, nodes)
 
         self.assertEqual(core.evicted, [nodes[0]])
         self.assertEqual(core.cascaded, [nodes[0]])
@@ -138,13 +142,7 @@ class TestMambaPathStateCap(unittest.TestCase):
         nodes[0].children["fork"] = fork_child
         nodes[1].component_data[ComponentType.MAMBA].lock_ref = 1
 
-        device_frees = defaultdict(list)
-        host_frees = defaultdict(list)
-        cache_actions = []
-        component._evict_excess_path_states(
-            nodes[-1], device_frees, host_frees, cache_actions
-        )
-        self.assertEqual(cache_actions, [])
+        self._evict_path_states(component, nodes)
 
         self.assertEqual(core.evicted, [nodes[2]])
         self.assertIsNotNone(nodes[0].component_data[ComponentType.MAMBA].value)
@@ -157,13 +155,7 @@ class TestMambaPathStateCap(unittest.TestCase):
         mamba_data = nodes[0].component_data[ComponentType.MAMBA]
         mamba_data.host_value = torch.tensor([10])
 
-        device_frees = defaultdict(list)
-        host_frees = defaultdict(list)
-        cache_actions = []
-        component._evict_excess_path_states(
-            nodes[-1], device_frees, host_frees, cache_actions
-        )
-        self.assertEqual(cache_actions, [])
+        self._evict_path_states(component, nodes)
 
         self.assertIsNone(mamba_data.value)
         self.assertIsNotNone(mamba_data.host_value)
@@ -268,6 +260,31 @@ class TestMambaPathStateCap(unittest.TestCase):
                 else:
                     self.assertEqual(freed_host, [])
                     self.assertIsNotNone(both.host_value)
+
+    def test_unified_cache_preserves_nearest_checkpoint_above_unaligned_fork(self):
+        # h0 -> h1 -> stateless fork -> mid -> tail
+        component, nodes, core, _ = _build_unified_chain(cap=1, length=5)
+        h0, h1, fork, mid, tail = nodes
+        fork.component_data[ComponentType.MAMBA].value = None
+        core.lru_lists[ComponentType.MAMBA].remove_node(fork)
+        core.component_evictable_size_[ComponentType.MAMBA] -= 1
+        sibling = UnifiedTreeNode(core.tree_components)
+        sibling.parent = fork
+        fork.children["sibling"] = sibling
+
+        device_frees = defaultdict(list)
+        host_frees = defaultdict(list)
+        component._evict_excess_path_states(tail, device_frees, host_frees, [])
+
+        self.assertEqual(core.evicted, [h0, mid])
+        self.assertIsNone(h0.component_data[ComponentType.MAMBA].value)
+        self.assertIsNotNone(h1.component_data[ComponentType.MAMBA].value)
+        self.assertIsNone(mid.component_data[ComponentType.MAMBA].value)
+        self.assertIsNotNone(tail.component_data[ComponentType.MAMBA].value)
+        self.assertEqual(
+            [v.item() for v in device_frees[ComponentType.MAMBA]],
+            [0, 3],
+        )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "mamba pool fixtures need CUDA")
