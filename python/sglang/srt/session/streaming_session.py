@@ -54,7 +54,7 @@ class SessionSlot:
     # Until the first turn finishes or is retracted, its checkpoints publish
     # the prompt into the tree and move the lock onto the deepest published node.
     publishes_prompt: bool = False
-    tree_namespace: tuple = ()
+    tree_namespace: Optional[tuple] = None
 
 
 def is_virtual_node(node: Any) -> bool:
@@ -62,7 +62,7 @@ def is_virtual_node(node: Any) -> bool:
     return isinstance(node, _VirtualNode)
 
 
-def _tree_namespace(req: Req) -> tuple:
+def tree_namespace(req: Req) -> tuple:
     """What a request's radix keys are scoped by besides their tokens, read off
     `RadixKey.from_req` so it follows the keys the tree stores."""
     key = RadixKey.from_req(req, array("q"))
@@ -159,7 +159,7 @@ class StreamingSession:
         # Under another key namespace (new media, another cache salt) a second
         # tree path would own the session's pages twice.
         req.shares_history = req.shares_history and (
-            _tree_namespace(req) == slot.tree_namespace
+            tree_namespace(req) == slot.tree_namespace
         )
 
         # Streaming sessions are append-only (session_controller rollback
@@ -294,10 +294,19 @@ class StreamingSession:
             return
         session_id = req.session.session_id
         assert session_id not in self.slots, f"{session_id=} already has a slot"
+        history = req.session.history_namespace
+        namespace = tree_namespace(req)
+        if history is not None and namespace != history:
+            req.shares_history = False
+            namespace = None
+        # Reallocating a lost row never grants a later turn permission to
+        # publish private history. A first-turn replay can include output too.
         slot = SessionSlot(
             kv=req.kv,
-            publishes_prompt=(req.eviction_request is None),
-            tree_namespace=_tree_namespace(req),
+            publishes_prompt=(
+                history is None and req.eviction_request is None and not req.output_ids
+            ),
+            tree_namespace=namespace,
         )
         if req.eviction_request is not None and req.kv.cache_protected_len != 0:
             raise RuntimeError(

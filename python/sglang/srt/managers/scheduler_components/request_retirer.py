@@ -104,6 +104,10 @@ class RequestRetirer:
         self.sampling_params_pool.release(req)
         if isinstance(req.finished_reason, FINISH_ABORT):
             self._detach(req)
+            if req.session is not None and req.session.streaming:
+                # Returning a failed loan detaches its slot. A subsequent tree
+                # insert would bypass the session's history sharing policy.
+                checkpoint = False
             # A checkpoint hands the KV to the cache, whose store settles the attempt.
             if not checkpoint:
                 self.tree_cache.finish(

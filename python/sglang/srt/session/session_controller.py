@@ -31,6 +31,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.mm_schedule import release_held_video_tail
 from sglang.srt.managers.req import Req
 from sglang.srt.session.attention_eviction import AttentionEvictionState
+from sglang.srt.session.streaming_session import tree_namespace
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
@@ -65,6 +66,9 @@ class Session:
         self.turns: Dict[str, Req] = {}
         self.close_on_finish: bool = False
         self._inflight_req: Optional[Req] = None
+        # The first committed turn fixes the sharing boundary even when a
+        # retry, abort or cache flush returns the entire device row.
+        self.history_namespace: Optional[tuple] = None
         self.eviction_state: Optional[AttentionEvictionState] = (
             AttentionEvictionState() if attention_eviction else None
         )
@@ -630,6 +634,8 @@ class Session:
             [prev_req] = self.turns.values()
             prev_req.session = None
             self.turns.clear()
+        else:
+            self.history_namespace = tree_namespace(req)
         self.turns[req.rid] = req
         # Confirm this req's token arrays as the session's rollback point.
         self.committed_origin_len = len(req.origin_input_ids)
