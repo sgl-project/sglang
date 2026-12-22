@@ -1,16 +1,28 @@
 import logging
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
 from sglang.srt.disaggregation.utils import TransferBackend
+from sglang.srt.dllm.admission import DllmAdmission, block_quota
+from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_ABORT
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    AddReqResult,
+    PrefillAdder,
+)
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc.demand import WindowRetirement
+from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
     CustomTestCase,
@@ -90,6 +102,7 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         scheduler.page_size = page_size
         scheduler.kv_shard_widening = kv_shard_widening
         scheduler.max_new_tokens_limit = envs.SGLANG_MAX_NEW_TOKENS_LIMIT.get()
+        scheduler.dllm_config = None
         scheduler.sliding_window_size = None
         scheduler.chunked_prefill_size = None
         scheduler.tree_cache = SimpleNamespace(
@@ -194,6 +207,139 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
                 self._init_and_check(scheduler, req),
                 max_total_num_tokens - paged_input_len - page_size - 1,
             )
+
+    def _dllm_request(self, scheduler, prompt, requested, *, block=256, separate=True):
+        scheduler.dllm_config = DllmConfig(
+            "NemotronFastDiffuser" if separate else "LowConfidence",
+            {},
+            block,
+            15,
+            8,
+            first_done_first_out_mode=True,
+            requires_separate_context_encoding=separate,
+        )
+        req = Req(
+            rid="dllm",
+            origin_input_text="",
+            origin_input_ids=array("q", [2] * prompt),
+            sampling_params=SamplingParams(max_new_tokens=requested, temperature=0),
+            vocab_size=16,
+            dllm_config=scheduler.dllm_config,
+        )
+        req.sampling_params.normalize(None)
+        scheduler.init_req_max_new_tokens(req)
+        return req
+
+    def test_dllm_limit_leaves_room_for_the_final_block(self):
+        for capacity, prompt, block, separate, requested, expected in (
+            (512, 128, 256, True, 257, 256),
+            (641, 128, 256, True, 257, 256),  # Admission needs strict headroom.
+            (642, 128, 256, True, 257, 257),
+            (512, 128, 256, True, 1, 1),
+            (512, 128, 256, True, 0, 0),
+            (4352, 128, 256, True, 4097, 4096),  # Beyond the admission estimate.
+            (512, 127, 32, False, 354, 353),  # First block shares the prompt tail.
+        ):
+            with self.subTest(capacity=capacity, prompt=prompt, requested=requested):
+                scheduler = self._new_scheduler(
+                    max_req_len=8192, max_total_num_tokens=capacity
+                )
+                req = self._dllm_request(
+                    scheduler, prompt, requested, block=block, separate=separate
+                )
+                self.assertIsNone(req.to_finish)
+                self.assertEqual(req.sampling_params.max_new_tokens, expected)
+
+    def test_dllm_unaligned_prompt_leaves_room_for_a_separate_canvas(self):
+        """Rounding the prompt before reserving the final canvas used to
+        reject a request one token below the strict admission limit."""
+        scheduler = self._new_scheduler(
+            max_req_len=8192, max_total_num_tokens=4096, page_size=32
+        )
+        for prompt, requested, expected in (
+            (4031, 1, 1),
+            (4031, 33, 32),
+            (3999, 33, 33),
+            (4032, 1, None),
+        ):
+            with self.subTest(prompt=prompt, requested=requested):
+                req = self._dllm_request(scheduler, prompt, requested, block=32)
+                if expected is None:
+                    self.assertIsInstance(req.to_finish, FINISH_ABORT)
+                else:
+                    self.assertIsNone(req.to_finish)
+                    self.assertEqual(req.sampling_params.max_new_tokens, expected)
+
+    def test_padded_cp_reserves_one_logical_page_for_mixed_blocks(self):
+        scheduler = self._new_scheduler(max_total_num_tokens=16, page_size=4)
+        scheduler.logical_page_size = 16
+        with (
+            patch(
+                "sglang.srt.managers.scheduler.is_cp_sharded_padded", return_value=True
+            ),
+            patch(
+                "sglang.srt.managers.scheduler.from_cp_sharded",
+                side_effect=lambda n: n * 4,
+            ),
+        ):
+            # Ordinary decode rounds 33 to 48 before reserving the guard page.
+            ordinary = self._new_req(max_new_tokens=9, input_len=33)
+            scheduler.init_req_max_new_tokens(ordinary)
+            self.assertEqual(ordinary.sampling_params.max_new_tokens, 0)
+            # The last mixed block ends at 44. The guard page fits beside it.
+            req = self._dllm_request(scheduler, 33, 9, block=4, separate=False)
+            self.assertIsNone(req.to_finish)
+            self.assertEqual(req.sampling_params.max_new_tokens, 9)
+
+    def test_dllm_prompt_must_leave_room_for_one_block(self):
+        scheduler = self._new_scheduler(
+            max_req_len=1024, max_total_num_tokens=384, page_size=32
+        )
+        req = self._dllm_request(scheduler, 100, 1)
+        self.assertIsInstance(req.to_finish, FINISH_ABORT)
+
+    def test_dllm_admission_retries_only_until_the_pool_drains(self):
+        scheduler = self._new_scheduler(max_req_len=512, max_total_num_tokens=512)
+        allocator = scheduler.token_to_kv_pool_allocator
+        cache = RadixCache.create_simulated(disable=True, mock_allocator=allocator)
+        busy = allocator.alloc(128)
+        req = self._dllm_request(scheduler, 128, 257)
+
+        def try_admit():
+            adder = PrefillAdder(
+                page_size=1,
+                tree_cache=cache,
+                token_to_kv_pool_allocator=allocator,
+                running_batch=ScheduleBatch(reqs=[]),
+                new_token_ratio=0.7,
+                rem_input_tokens=2048,
+                rem_chunk_tokens=None,
+                block_tokens=block_quota(scheduler.dllm_config, input_tokens=2048),
+            )
+            with cache.prefill_scan(adder.memory_budget, num_candidates=1) as scan:
+                with scan.match(req) as scope:
+                    outcome = DllmAdmission(req.dllm_config, adder).add_incoming(
+                        req, truncation_align_size=None
+                    )
+                    if outcome.admitted:
+                        scope.keep()
+                    return outcome
+
+        blocked = try_admit()
+        self.assertFalse(blocked.admitted)
+        self.assertEqual(blocked.scan_verdict, AddReqResult.NO_TOKEN)
+        allocator.free(busy)
+        self.assertTrue(try_admit().admitted)
+        self.assertEqual(req.sampling_params.max_new_tokens, 256)
+
+    def test_dcp_rounds_ordinary_prompts_to_the_allocator_page(self):
+        with get_parallel().override(attn_dcp_size=4):
+            scheduler = self._new_scheduler(max_total_num_tokens=128, page_size=8)
+            scheduler.token_to_kv_pool_allocator.page_size = 32
+            req = self._new_req(max_new_tokens=100, input_len=9)
+            scheduler.init_req_max_new_tokens(req)
+            # One logical prompt page, the guard page and one spare token.
+            self.assertEqual(req.sampling_params.max_new_tokens, 128 - 32 - 32 - 1)
 
     def test_dcp_budget_is_already_in_logical_tokens(self):
         with get_parallel().override(attn_dcp_size=4):

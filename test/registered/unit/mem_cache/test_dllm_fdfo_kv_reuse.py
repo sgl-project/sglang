@@ -290,11 +290,45 @@ class TestDllmCommittedTokens(unittest.TestCase):
         )
         req = self.make_req([1, 2, 3, 4, 5])
         req.init_next_round_input(cache)
+        self.assertTrue(req.is_dllm_prefill())
+        req.determine_dllm_phase()
         self.assertEqual(req.prefix_len, 4)
         self.assertEqual(req.dllm_block_offset, 4)
         self.assertFalse(req.is_dllm_prefill())
         self.assertFalse(req.dllm_has_literal_mask)
         self.assertEqual(list(req.full_untruncated_fill_ids[4:8]), [5, 99, 99, 99])
+
+    def test_admission_retries_scan_for_literal_masks_once_per_retraction(self):
+        """A fresh prefix match used to rescan the full prompt on every retry."""
+
+        class CountedPrompt(array):
+            scans = 0
+
+            def __contains__(self, token):
+                self.scans += 1
+                return super().__contains__(token)
+
+        for separate in (False, True):
+            with self.subTest(separate=separate):
+                req = self.make_req([1, 2, 3, 4])
+                req.dllm_config.requires_separate_context_encoding = separate
+                prompt = CountedPrompt("q", req.origin_input_ids)
+                req.origin_input_ids = prompt
+                cache = RadixCache.create_simulated(disable=True)
+
+                req.init_next_round_input(cache)
+                req.init_next_round_input(cache)
+                self.assertFalse(req.dllm_initialized)
+                self.assertFalse(req.dllm_has_literal_mask)
+                self.assertEqual(prompt.scans, 1)
+
+                req.determine_dllm_phase()
+                req.output_ids.append(req.dllm_config.mask_id)
+                req.reset_for_retract()
+                req.init_next_round_input(cache)
+                req.init_next_round_input(cache)
+                self.assertTrue(req.dllm_has_literal_mask)
+                self.assertEqual(prompt.scans, 2)
 
     def test_retraction_reencodes_committed_outputs_before_denoising(self):
         req = self.make_req([1, 99, 2], [7, 99, 8, 9, 10])
@@ -325,15 +359,12 @@ class TestDllmCommittedTokens(unittest.TestCase):
             dllm_config=req.dllm_config,
             model_config=SimpleNamespace(is_encoder_decoder=False, vocab_size=128),
         )
-        execution = SimpleNamespace(
-            features=SimpleNamespace(enable_encoder_swa_bounded_replay=False),
-            mamba=SimpleNamespace(enable_mamba_extra_buffer=False),
-        )
         # Allocation is a collaborator; exercise the scheduler's
         # real cache accounting on two revisits of the same fixed-size block.
         with (
-            patch(
-                "sglang.srt.managers.schedule_batch.get_exec", return_value=execution
+            get_context().override_server_args(
+                mamba_radix_cache_strategy="no_buffer",
+                enable_encoder_swa_bounded_replay=False,
             ),
             patch(
                 "sglang.srt.managers.schedule_batch.alloc_for_extend",
