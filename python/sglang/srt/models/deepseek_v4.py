@@ -1383,7 +1383,7 @@ class MqaAttentionBase(nn.Module):
         projections = [(self.wq_b, self.n_local_heads * self.head_dim)]
         indexer = getattr(self, "indexer", None)
         if indexer is not None:
-            projections.append((indexer.wq_b, indexer.wq_b.output_size_per_partition))
+            projections.append((indexer.wq_b, getattr(indexer.wq_b, "output_size_per_partition", indexer.wq_b.output_size)))
         for linear, width in projections:
             linear._npu_deepgemm_weight = (
                 prepare_fp8_projection(
@@ -3593,7 +3593,7 @@ class MQALayer(MqaAttentionBase):
             qk_nope_dim=self.qk_nope_head_dim,
         )
         o = o.view(o.shape[0], self.n_local_groups, -1)
-        x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(
+        x_fp8, x_scale = npu_quant_ops.dynamic_mx_quant(
             o, dst_type=torch.float8_e4m3fn
         )
         # [T, G, D/64, 2] u8 -> int16 [T, G, D/64], then MN-major for the kernel.
@@ -3644,7 +3644,7 @@ class MQALayer(MqaAttentionBase):
             qk_nope_dim=self.qk_nope_head_dim,
         )
         o = o.view(o.shape[0], self.n_local_groups, -1)
-        x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(
+        x_fp8, x_scale = npu_quant_ops.dynamic_mx_quant(
             o, dst_type=torch.float8_e4m3fn
         )
         # [T, G, D/64, 2] u8 -> int16 [T, G, D/64], then MN-major for the kernel.
@@ -3673,15 +3673,15 @@ class MQALayer(MqaAttentionBase):
             t, mid_dim // 64, 2
         )
         e8m0 = torch.float8_e8m0fnu
-        return torch.ops.npu.npu_quant_matmul(
+        return npu_matmul_ops.quant_matmul(
             mid_fp8.flatten(1, 2),
             self.wo_b.weight,
-            self.wo_b.weight_scale_inv,
+            scale=self.wo_b.weight_scale_inv,
             scale_dtype=e8m0,
             pertoken_scale=mid_sf_u8,
             pertoken_scale_dtype=e8m0,
             output_dtype=torch.bfloat16,
-            group_sizes=[1, 1, 32],
+            group_sizes=(1, 1, 32),
         )
 
     def _project_wo_b(self, o, defer_all_reduce: bool = False):

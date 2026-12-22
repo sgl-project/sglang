@@ -67,13 +67,11 @@ del _name
 
 
 for _name in ("npu_bf16_gemm", "npu_fp8_gemm"):
-    register_kernel(
-        KernelSpec(
-            op=f"gemm.{_name}",
-            backend=KernelBackend.DEEPGEMM,
-            target=f"sglang.kernels.ops.gemm.npu_deep_gemm:{_name}",
-            capabilities=frozenset({CapabilityRequirement.NPU}),
-        )
+    register_op(
+        f"gemm.{_name}",
+        KernelBackend.DEEPGEMM,
+        module="npu_deep_gemm",
+        capabilities=frozenset({CapabilityRequirement.NPU}),
     )
 del _name
 

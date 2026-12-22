@@ -1107,13 +1107,15 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         if self._use_fp32_lm_head and weight.is_floating_point():
             local_logits = F.linear(x.float(), weight.float())
         else:
-            from sglang.srt.hardware_backend.npu.dsv4.gemm import can_use_bf16_head
+            local_logits = None
+            if _is_npu and self._use_npu_bf16_lm_head:
+                from sglang.srt.hardware_backend.npu.dsv4.gemm import can_use_bf16_head
 
-            if self._use_npu_bf16_lm_head and can_use_bf16_head(x, weight):
-                from sglang.kernels.ops.gemm.npu_deep_gemm import npu_bf16_gemm
+                if can_use_bf16_head(x, weight):
+                    from sglang.kernels.ops.gemm.npu_deep_gemm import npu_bf16_gemm
 
-                local_logits = npu_bf16_gemm(x, weight)
-            else:
+                    local_logits = npu_bf16_gemm(x, weight)
+            if local_logits is None:
                 local_logits = project_through_lm_head(x, self.lm_head)
         if self._opt_markov_w2_tp_shard:
             return local_logits
