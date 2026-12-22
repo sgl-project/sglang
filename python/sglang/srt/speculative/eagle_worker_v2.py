@@ -5,7 +5,6 @@ from typing import Callable, List, Optional
 
 import torch
 
-from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
     draft_topk1_postprocess,
@@ -81,6 +80,7 @@ from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
 )
 from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
+    DraftExtendLogitsOutput,
     EAGLEDraftExtendCudaGraphRunner,
 )
 from sglang.srt.speculative.eagle_info import (
@@ -111,6 +111,7 @@ from sglang.srt.speculative.pp_draft_embedding import resolve_draft_embed_and_he
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
+    draft_top1_proposal,
     draft_tp_context,
     get_plan_stream,
     load_token_map,
@@ -150,10 +151,6 @@ _is_xpu = is_xpu()
 
 
 logger = logging.getLogger(__name__)
-
-# Draft top-1 logits of at least this many entries take the sampler's split-row argmax;
-# below it torch.argmax's GPU time is within the JIT call's extra host time.
-_DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS = 1 << 23
 
 
 def _select_spec_graph_runner_cls(
@@ -1543,10 +1540,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             f"draft_extend_for_decode (cuda_graph={can_run_decode_cuda_graph})",
         )
 
+        # The replay may also have computed the top-1 proposal and the seed rows
+        # (EAGLEDraftExtendCudaGraphRunner.captures_top1); graph-owned, the overlap
+        # scheduler copies them right after the forward.
+        top1_from_graph = (
+            can_run_decode_cuda_graph
+            and isinstance(draft_logits_output, DraftExtendLogitsOutput)
+            and draft_logits_output.topk_index is not None
+        )
+
         # Gather the per-request last-position indexer top-k as the next loop's
         # seed (select_index already picks the last accepted position per req).
         dsa_seed_topk_indices = None
-        if self.seed_dsa_topk_from_draft_extend:
+        if self.seed_dsa_topk_from_draft_extend and top1_from_graph:
+            dsa_seed_topk_indices = draft_logits_output.dsa_seed_topk
+        elif self.seed_dsa_topk_from_draft_extend:
             if can_run_decode_cuda_graph:
                 dsa_extend_topk_capture = self.cuda_graph_runner_for_draft_extend.buffers.dsa_seed_topk_capture
             else:
@@ -1584,14 +1592,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             elif self.topk == 1:
                 # Gated to CUDA: see #26358 — ROCm's argmax tie-break corrupts
                 # MTP draft selection on FP8 logits.
-                logits = draft_logits_output.next_token_logits
-                if _is_cuda and logits.numel() >= _DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS:
-                    # Same token as torch.argmax for finite logits (ties: lowest index);
-                    # a row with NaN differs (torch.argmax returns the NaN).
-                    ret_topk_index = sampling_argmax(logits).unsqueeze(-1)
-                else:
-                    ret_topk_index = torch.argmax(logits, dim=-1, keepdim=True)
-                ret_topk_p = torch.ones_like(ret_topk_index, dtype=torch.float32)
+                ret_topk_p, ret_topk_index = draft_top1_proposal(
+                    draft_logits_output.next_token_logits
+                )
             else:
                 probs = renorm_draft_probs(
                     draft_logits_output.next_token_logits,
@@ -1601,12 +1604,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 ret_topk_p, ret_topk_index = fast_topk(probs, self.topk, dim=-1)
             return None, ret_topk_p, ret_topk_index
 
-        ret_draft_probs, ret_topk_p, ret_topk_index = self.draft_runtime.extend_tokens(
-            runner=self.cuda_graph_runner_for_draft_extend,
-            batch=batch,
-            stock=stock_extend_tokens,
-            active=can_run_decode_cuda_graph,
-        )
+        if top1_from_graph:
+            ret_draft_probs, ret_topk_p, ret_topk_index = (
+                None,
+                draft_logits_output.topk_p,
+                draft_logits_output.topk_index,
+            )
+        else:
+            ret_draft_probs, ret_topk_p, ret_topk_index = (
+                self.draft_runtime.extend_tokens(
+                    runner=self.cuda_graph_runner_for_draft_extend,
+                    batch=batch,
+                    stock=stock_extend_tokens,
+                    active=can_run_decode_cuda_graph,
+                )
+            )
         ret_hidden_states = draft_logits_output.hidden_states
 
         # Construct the return values
