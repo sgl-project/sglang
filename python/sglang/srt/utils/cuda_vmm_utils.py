@@ -150,14 +150,23 @@ def adjacent_runs(bases: List[tuple]) -> List[List[int]]:
     return runs
 
 
-def make_rw_access_desc(device_id: int):
-    """A read-write, device-local ``CUmemAccessDesc`` for ``device_id``."""
+def make_access_desc(device_id: int, *, read_only: bool = False):
+    """Build a device-local CUDA access descriptor with the requested permissions."""
     drv = _get_cuda_driver()
     desc = drv.CUmemAccessDesc()
     desc.location.type = drv.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
     desc.location.id = device_id
-    desc.flags = drv.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+    desc.flags = (
+        drv.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READ
+        if read_only
+        else drv.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+    )
     return desc
+
+
+def make_rw_access_desc(device_id: int):
+    """Build a read-write access descriptor for ``device_id``."""
+    return make_access_desc(device_id)
 
 
 def _cuda_visible_device_entry(logical_index: int) -> Optional[str]:
@@ -261,19 +270,23 @@ def _gpu_fabric_clique(device: torch.device):
     """Return this GPU's NVLink fabric clique, or ``None`` if not joined."""
     if pynvml is None:
         return None
-    handle = _nvml_handle_for_device(device)
-    if (
-        _NVML_GPU_FABRIC_INFO_V3_TYPE is not None
-        and _NVML_GPU_FABRIC_INFO_V3_VERSION is not None
-    ):
-        fabric = _NVML_GPU_FABRIC_INFO_V3_TYPE()
-        fabric.version = _NVML_GPU_FABRIC_INFO_V3_VERSION
-        pynvml.nvmlDeviceGetGpuFabricInfoV(handle, ctypes.byref(fabric))
-        clique_id = fabric.cliqueId
-    else:
-        fabric = pynvml.c_nvmlGpuFabricInfo_t()
-        pynvml.nvmlDeviceGetGpuFabricInfo(handle, ctypes.byref(fabric))
-        clique_id = fabric.partitionId
+    pynvml.nvmlInit()
+    try:
+        handle = _nvml_handle_for_device(device)
+        if (
+            _NVML_GPU_FABRIC_INFO_V3_TYPE is not None
+            and _NVML_GPU_FABRIC_INFO_V3_VERSION is not None
+        ):
+            fabric = _NVML_GPU_FABRIC_INFO_V3_TYPE()
+            fabric.version = _NVML_GPU_FABRIC_INFO_V3_VERSION
+            pynvml.nvmlDeviceGetGpuFabricInfoV(handle, ctypes.byref(fabric))
+            clique_id = fabric.cliqueId
+        else:
+            fabric = pynvml.c_nvmlGpuFabricInfo_t()
+            pynvml.nvmlDeviceGetGpuFabricInfo(handle, ctypes.byref(fabric))
+            clique_id = fabric.partitionId
+    finally:
+        pynvml.nvmlShutdown()
     if fabric.state != _NVML_GPU_FABRIC_STATE_COMPLETED:
         return None
     return (bytes(fabric.clusterUuid), int(clique_id))
@@ -281,14 +294,8 @@ def _gpu_fabric_clique(device: torch.device):
 
 def is_gpu_fabric_ready(device: torch.device) -> bool:
     """Whether one CUDA GPU has completed NVLink fabric initialization."""
-    if pynvml is None:
-        return False
     try:
-        pynvml.nvmlInit()
-        try:
-            return _gpu_fabric_clique(device) is not None
-        finally:
-            pynvml.nvmlShutdown()
+        return _gpu_fabric_clique(device) is not None
     except Exception as error:
         logger.warning("GPU fabric readiness query failed: %r", error)
         return False
@@ -616,11 +623,13 @@ class VmmReservation:
         *,
         alignment: int = 0,
         requested_address: int = 0,
+        read_only: bool = False,
     ) -> None:
         drv = _get_cuda_driver()
         self.size = int(size)
         self._prop = prop
-        self._access_descs = [make_rw_access_desc(int(device_id))]
+        # read_only: a reader of memory that another process owns.
+        self._access_descs = [make_access_desc(int(device_id), read_only=read_only)]
         self.base = int(
             check_drv(
                 drv.cuMemAddressReserve(
@@ -734,6 +743,34 @@ class VmmReservation:
             raise
 
         self._mappings.append((address, size, None))
+
+    def unmap_range(self, offset: int, size: int) -> None:
+        """Unmap and release every mapping contained in ``[offset, offset + size)``."""
+        if self._closed:
+            raise RuntimeError("VmmReservation.unmap_range after close")
+        offset, size = int(offset), int(size)
+        if offset < 0 or size <= 0 or offset + size > self.size:
+            raise ValueError(
+                f"unmap range [{offset}, {offset + size}) is outside reservation "
+                f"[0, {self.size})"
+            )
+        start, end = self.base + offset, self.base + offset + size
+        drv = _get_cuda_driver()
+        kept = []
+        for address, map_size, handle in self._mappings:
+            map_end = address + map_size
+            if map_end <= start or address >= end:
+                kept.append((address, map_size, handle))
+                continue
+            if address < start or map_end > end:
+                raise ValueError(
+                    f"mapping [{address - self.base}, {map_end - self.base}) "
+                    f"partially overlaps unmap range [{offset}, {offset + size})"
+                )
+            check_drv(drv.cuMemUnmap(address, map_size), "cuMemUnmap(range)")
+            if handle is not None:
+                check_drv(drv.cuMemRelease(handle), "cuMemRelease(range)")
+        self._mappings = kept
 
     def close(self, *, release_handles: bool = True) -> None:
         """Unmap allocations, optionally release retained handles, and free VA."""
