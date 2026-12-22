@@ -157,12 +157,16 @@ class ProviderModulesValidationTest(CustomTestCase):
         draft = object.__new__(DeepseekV4ForCausalLMDSpark)
         torch.nn.Module.__init__(draft)
         draft.markov_head = markov_head
+        draft.uses_own_vocab_modules = False
         group = SimpleNamespace(world_size=1)
         parallel = SimpleNamespace(tp_group=group, attn_tp_group=group)
         embed, head = torch.nn.Embedding(3, 2), _HeadAdapter()
 
         with mock.patch(
             "sglang.srt.models.deepseek_v4_dspark.get_parallel", return_value=parallel
+        ), mock.patch(
+            "sglang.srt.models.deepseek_v4_dspark.lm_head_vp_spans_replicas",
+            return_value=False,
         ):
             draft.attach_shared_modules(embed_tokens=embed, lm_head=head)
 

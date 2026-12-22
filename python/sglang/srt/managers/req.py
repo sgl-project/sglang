@@ -23,6 +23,7 @@ import re
 import weakref
 from array import array
 from concurrent.futures import Future
+from enum import Enum, auto
 from functools import cached_property
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Tuple, Union
@@ -48,6 +49,7 @@ from sglang.srt.managers.mm_cache_proof import (
     MediaCacheProof,
 )
 from sglang.srt.managers.mm_prefix_key import media_prefix_for_prompt
+from sglang.srt.managers.mm_schedule import release_held_video_tail
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     FINISH_LENGTH,
@@ -55,6 +57,8 @@ from sglang.srt.managers.req_types import (
     FINISH_MATCHED_TOKEN,
     FINISHED_MATCHED_REGEX,
     BaseFinishReason,
+    InitialReasoningState,
+    InitialReasoningStateType,
     MultimodalDataItem,
     MultimodalInputs,
     ReturnHiddenStatesMode,
@@ -85,7 +89,6 @@ from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 from sglang.srt.utils.weight_versions import (
     WeightVersionEvent,
     WeightVersionSpans,
-    truncate_weight_version_events,
 )
 
 if TYPE_CHECKING:
@@ -97,6 +100,16 @@ if TYPE_CHECKING:
     from sglang.srt.session.session_controller import Session
 
 logger = logging.getLogger(__name__)
+
+# Consecutive refused host load-backs, with no device state to fall back on,
+# before a queued request matches from root and recomputes its prefix.
+LOAD_BACK_REFUSAL_LIMIT = 3
+
+
+class RetractionAction(Enum):
+    KEEP_OUTPUT = auto()
+    RESTART_GENERATION = auto()
+    ABORT = auto()
 
 
 @dataclasses.dataclass(slots=True, kw_only=True)
@@ -133,6 +146,14 @@ class ReqLogprob:
     )
     output_token_ids_logprobs_idx: Optional[list] = None
 
+    def reset_output(self) -> None:
+        self.output_token_logprobs_val = []
+        self.output_token_logprobs_idx = []
+        self.output_top_logprobs_val = []
+        self.output_top_logprobs_idx = []
+        self.output_token_ids_logprobs_val = []
+        self.output_token_ids_logprobs_idx = []
+
     @property
     def scores_input_token_ids(self) -> bool:
         return (
@@ -154,6 +175,10 @@ class ReqKvInfo:
     # This request already inserted [0, here) into the tree; later inserts count
     # a hit only on the nodes past it, so a request counts each node once.
     cache_inserted_len: int = 0
+    # Since its owner last reset it to None: whether an insert pointed the row
+    # past cache_protected_len at the tree's slots, freeing its own (or could
+    # not tell); False only once an insert reported that it did not.
+    row_rebound: Optional[bool] = None
     kv_committed_len: int = 0  # KV content committed up to here, <= kv_allocated_len
     kv_allocated_len: int = 0
 
@@ -277,10 +302,14 @@ class ReqKvInfo:
         """The tree owns [0, length) of the row; the request frees only past it."""
         self.cache_protected_len = length
 
-    def record_insert(self, length: int) -> None:
+    def record_insert(self, length: int, matched_len: Optional[int] = None) -> None:
         """The request inserted [0, length) into the tree; a shorter insert
-        than an earlier one leaves the record as it is."""
+        than an earlier one leaves the record as it is. ``matched_len``: the
+        prefix the tree already held (None: not reported); past
+        cache_protected_len the row then names the tree's slots."""
         self.cache_inserted_len = max(self.cache_inserted_len, length)
+        rebound = matched_len is None or matched_len > self.cache_protected_len
+        self.row_rebound = bool(self.row_rebound) or rebound
 
     def clear_tree_prefix(self) -> None:
         """The tree owns none of the row and the request inserted none of it."""
@@ -314,6 +343,7 @@ class Req(ReqDllmMixin):
     # The scheduler list holding the request; `ReqList` keeps it.
     owner_list: Optional[ReqList] = None
     dllm_config: Optional[DllmConfig] = None
+    eviction_request: Optional[Any] = None
 
     def __init__(
         self,
@@ -337,6 +367,7 @@ class Req(ReqDllmMixin):
         session: Optional[Session] = None,
         custom_logit_processor: Optional[str] = None,
         require_reasoning: bool = False,
+        initial_reasoning_state: Optional[InitialReasoningStateType] = None,
         return_hidden_states: ReturnHiddenStatesMode = False,
         return_routed_experts: bool = False,
         routed_experts_start_len: int = 0,
@@ -379,11 +410,6 @@ class Req(ReqDllmMixin):
             if origin_input_ids_unpadded
             else self.origin_input_ids
         )  # Before image padding
-        # Each decode stage's output ids. Append-only by contract:
-        # refresh_fill_ids infers how many output tokens are already in
-        # full_untruncated_fill_ids from lengths alone, so in-place rewrites
-        # that preserve length would silently corrupt fill_ids.
-        self.output_ids = array("q")
         # Full untruncated sequence: origin + output (+ DLLM mask block).
         # Kept in sync by refresh_fill_ids; admission only updates
         # extend_end, never mutates this array's length.
@@ -393,6 +419,12 @@ class Req(ReqDllmMixin):
         self.dllm_initialized: bool = False
 
         self.session = session
+        # SessionParams.share_history, unless the turn left its session's key
+        # namespace (settled at match).
+        self.shares_history = False
+        # A sessionless request (a fork) whose ids start with a streaming
+        # session's context it did not send.
+        self.inherits_session_context = False
         # media added by this turn, excluding the session's borrowed history
         self._session_mm_items: List[MultimodalDataItem] = []
         self.session_id = session_id
@@ -424,13 +456,9 @@ class Req(ReqDllmMixin):
 
         # Require reasoning for the request
         self.require_reasoning = require_reasoning
-
-        # State indicating whether the reasoning phase has finished (only meaningful when require_reasoning is True)
-        self._is_reasoning_over = False
-        self.reasoning_tokens = 0
-        self._think_end_matcher: Optional[TokenSequenceMatcher] = None
-        self._think_end_match_len = 0
-        self._think_start_match_len = 0
+        self.initial_reasoning_state: Optional[InitialReasoningStateType] = (
+            initial_reasoning_state
+        )
 
         # The request clips its limits in place; the incoming params stay as
         # received, since pipeline stages relay them onward.
@@ -444,14 +472,13 @@ class Req(ReqDllmMixin):
                 "__req__": weakref.proxy(self)
             }
         self.sampling_params = sampling_params
+        self.eviction_request = None
         # Seed this row samples with in a seeded batch when it has no sampling_seed.
         self.filler_seed = filler_seed
         # Index in the sampling params pool's PenaltyStatePool, held while the
         # request uses a penalty; a retraction keeps it.
         self.penalty_index: Optional[int] = None
         self.custom_logit_processor = custom_logit_processor
-        # Running page count of DeepseekOCRNoRepeatNGramLogitProcessor's page guard.
-        self.page_guard_state: Optional[PageGuardState] = None
         # Unlimited-OCR v2 split-document window state; None for other requests.
         self.uocr_doc: Optional[UocrReqState] = None
         self.return_hidden_states = return_hidden_states
@@ -491,11 +518,10 @@ class Req(ReqDllmMixin):
 
         # Check finish
         self.tokenizer = None
+        self._cached_stop_token_ids: Optional[frozenset[int]] = None
+        self._stop_ids_tokenizer = None
+        self._stop_ids_sampling_params = None
         self.finished_reason: Optional[BaseFinishReason] = None
-        # finished position (in output_ids), used when checking stop conditions with speculative decoding
-        self.finished_len = None
-        # With ignore_eos: the finished_len its first stop token would have set. Reported, never trimmed.
-        self.ignored_stop_token_len: Optional[int] = None
         # Whether this request has finished output
         self.finished_output = None
         # Set by exit_ledger (CI only).
@@ -536,6 +562,8 @@ class Req(ReqDllmMixin):
         # Host-hit tokens per window sub-pool.
         self.matched_window_host_hit_lengths: Mapping[str, int] = {}
         self.mamba_host_hit_length = 0
+        # See LOAD_BACK_REFUSAL_LIMIT; a load or a retraction starts it over.
+        self.load_back_refusals = 0
         # PP external linker: the prefix PP0 found restorable on every stage,
         # which later stages reuse instead of probing the store. None outside PP.
         self.external_cache_hit_length: Optional[int] = None
@@ -595,7 +623,6 @@ class Req(ReqDllmMixin):
         # Indicates if the req has ever been retracted.
         self.retracted_stain = False
 
-        self.weight_version_events: List[WeightVersionEvent] = []
         self.prefill_weight_versions: Optional[WeightVersionSpans] = None
 
         # Incremental streamining
@@ -629,24 +656,7 @@ class Req(ReqDllmMixin):
         self.temp_input_token_ids_logprobs_val: Optional[List[float]] = None
         self.temp_input_token_ids_logprobs_idx: Optional[List[int]] = None
 
-        if return_logprob:
-            # shape: (bs, 1)
-            self.logprob.output_token_logprobs_val = []
-            self.logprob.output_token_logprobs_idx = []
-            # shape: (bs, k)
-            self.logprob.output_top_logprobs_val = []
-            self.logprob.output_top_logprobs_idx = []
-            # Can contain either lists or GPU tensors (delayed copy optimization for prefill-only scoring)
-            self.logprob.output_token_ids_logprobs_val = []
-            self.logprob.output_token_ids_logprobs_idx = []
-        self.sampling_mask_rows: Optional[SamplingMaskRows] = (
-            SamplingMaskRows() if return_sampling_mask else None
-        )
-        self.hidden_states: List[List[float]] = []
-        self.hidden_states_tensor = None  # Note: use tensor instead of list to transfer hidden_states when PD + MTP
-        self.output_topk_p = None
-        self.output_topk_index = None
-        self.output_dsa_topk_indices = None
+        self._init_generation()
 
         # capture routed experts
         self.return_routed_experts = return_routed_experts
@@ -659,9 +669,6 @@ class Req(ReqDllmMixin):
         self.indexer_topk: Optional[torch.Tensor] = (
             None  # cpu tensor: shape (seqlen, num_indexer_layers, index_topk)
         )
-        # Customized info
-        self.customized_info: Optional[Dict[str, List[Any]]] = None
-
         # Embedding (return values)
         self.embedding = None
 
@@ -670,6 +677,7 @@ class Req(ReqDllmMixin):
         self.grammar: Optional[Union[BaseGrammarObject, Future[BaseGrammarObject]]] = (
             None
         )
+        self._initial_grammar: Optional[BaseGrammarObject] = None
         self.grammar_wait_ct = 0
 
         # The number of cached tokens that were already cached in the KV cache
@@ -686,6 +694,7 @@ class Req(ReqDllmMixin):
 
         # Per-request count of verification forward passes.
         self.spec_verify_ct = 0
+        self.spec_target_only_ct = 0
 
         # Per-request count of accepted draft tokens (excludes the bonus token).
         self.spec_num_correct_drafts = 0
@@ -746,6 +755,8 @@ class Req(ReqDllmMixin):
         # kv_send(req.input_ids[req.start_send_idx:req.extend_end])
         # start_send_idx = req.extend_end
         self.start_send_idx: int = 0
+        # PD prefill: the last send's indices, queued before its forward launched.
+        self.disagg_send_prefetch = None
         self.disagg_decode_prefix_len: int = 0
 
         # For overlap schedule, we delay the kv transfer until `process_batch_result_disagg_prefill` rather than `process_prefill_chunk` in non-overlap
@@ -763,6 +774,8 @@ class Req(ReqDllmMixin):
         # Used in overlap sequence to signal that an optimistic request should
         # abort chunking. Set in create_sender, consumed in process_batch_result.
         self.pending_bootstrap = False
+        # Agreed across PP stages before admission; unknown decode keeps the ring.
+        self.disagg_pp_local_result = False
         # Its last KV send is with the KV manager, queued when decode's transfer
         # info arrives.
         self.kv_sent_on_transfer_info = False
@@ -832,18 +845,25 @@ class Req(ReqDllmMixin):
     def resumable_by_rebootstrap(self) -> bool:
         """A rebootstrap recomputes the KV from token ids alone."""
         return (
-            self.multimodal_inputs is None
+            self.eviction_request is None
+            and self.multimodal_inputs is None
             and self.input_embeds is None
             and self.positional_embed_overrides is None
             # The replayed payload has no block boundaries, so its KV would be causal.
             and self.bidir_prefix_len < 0
         )
 
-    @property
-    def resumable_by_reprefill(self) -> bool:
-        """input_embeds cover only the prompt, so a re-prefill restarts the
-        generation; that is invisible until output has been sent."""
-        return self.input_embeds is None or self.send_token_offset == 0
+    def reprefill_action(self) -> RetractionAction:
+        if self.eviction_request is not None:
+            return RetractionAction.ABORT
+        # Only prompt tokens have embedding rows for replay.
+        if self.input_embeds is None:
+            return RetractionAction.KEEP_OUTPUT
+        if self.send_token_offset or self.send_output_token_logprobs_offset:
+            return RetractionAction.ABORT
+        if self.output_ids:
+            return RetractionAction.RESTART_GENERATION
+        return RetractionAction.KEEP_OUTPUT
 
     @property
     def is_beam_leader(self) -> bool:
@@ -949,6 +969,8 @@ class Req(ReqDllmMixin):
             self.mm_video_tokens += video_tokens
         if self.session is not None:
             self._extend_session_image_inputs(image_inputs)
+        elif self.inherits_session_context:
+            self._append_mm_after_context(image_inputs)
         elif self.multimodal_inputs is None:
             self.multimodal_inputs = image_inputs
         else:
@@ -976,6 +998,7 @@ class Req(ReqDllmMixin):
         if items and (
             envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
             or self.session is not None
+            or self.inherits_session_context
             or self.session_id is not None
             or self.input_embeds is not None
             or self.positional_embed_overrides is not None
@@ -1018,11 +1041,19 @@ class Req(ReqDllmMixin):
         self._session_mm_items.extend(image_inputs.mm_items)
         # Padding can change token values without changing their count.
         self.full_untruncated_fill_ids = array("q")
+        self._append_mm_after_context(image_inputs)
+
+    def _append_mm_after_context(self, image_inputs):
+        """Append media after context this request did not send (a session's
+        history, or a fork's cut), continuing its positions."""
         if self.multimodal_inputs is not None:
             # Branches and aborted turns must leave the parent's metadata intact.
             self.multimodal_inputs = dataclasses.replace(self.multimodal_inputs)
 
         positions = image_inputs.mrope_positions
+        if self.eviction_request is not None:
+            # explicit resident position table is carried on eviction_request
+            positions = None
         if positions is not None:
             prefix_len = len(self.origin_input_ids) - positions.shape[1]
             prefix = (
@@ -1032,19 +1063,10 @@ class Req(ReqDllmMixin):
             )
             if prefix is None:
                 prefix = positions.new_empty((3, 0))
-            prefix = prefix[:, :prefix_len]
-            next_position = prefix.max() + 1 if prefix.numel() else 0
-            text_len = prefix_len - prefix.shape[1]
-            text_positions = (
-                torch.arange(
-                    text_len, dtype=positions.dtype, device=positions.device
-                ).expand(3, -1)
-                + next_position
-            )
             # Fill the reply/text gap, then shift the new turn's media coordinates.
-            positions = torch.cat(
-                [prefix, text_positions, positions + next_position + text_len], dim=1
-            )
+            prefix = MultimodalInputs.fit_mrope_positions(prefix, prefix_len)
+            next_position = prefix.max() + 1 if prefix.numel() else 0
+            positions = torch.cat([prefix, positions + next_position], dim=1)
 
         if self.multimodal_inputs is None:
             self.multimodal_inputs = image_inputs
@@ -1064,6 +1086,7 @@ class Req(ReqDllmMixin):
 
     def release_mm_inputs_on_abort(self) -> None:
         """Release this turn's media without invalidating session history."""
+        release_held_video_tail(self.rid)
         if self.session is None:
             if self.multimodal_inputs is not None:
                 self.multimodal_inputs.release_features()
@@ -1133,6 +1156,18 @@ class Req(ReqDllmMixin):
         else:
             self.full_untruncated_fill_ids = self.origin_input_ids + self.output_ids
 
+    def _save_grammar_for_retry(self) -> None:
+        if self._initial_grammar is not None or not isinstance(
+            self.grammar, BaseGrammarObject
+        ):
+            return
+        if self.pending_bootstrap or (
+            self.input_embeds is not None
+            and get_disagg().disaggregation_mode != "decode"
+        ):
+            # Some matchers can only roll back a bounded number of tokens.
+            self._initial_grammar = self.grammar.copy()
+
     def init_next_round_input(
         self,
         tree_cache: Optional[BasePrefixCache] = None,
@@ -1140,6 +1175,8 @@ class Req(ReqDllmMixin):
         *,
         defer_cow_slot: bool = False,
     ):
+        self._save_grammar_for_retry()
+
         if self.is_dllm():
             self._init_fill_ids_for_dllm()
         else:
@@ -1169,8 +1206,12 @@ class Req(ReqDllmMixin):
         key_limit: Optional[int] = self._compute_max_prefix_len(input_len)
 
         # Disable prefix caching when embed overrides are present: same token IDs
-        # with different override vectors must not share cached KV values.
-        if self.positional_embed_overrides is not None:
+        # with different override vectors must not share cached KV values. A
+        # request whose host load-back keeps being refused recomputes instead.
+        if (
+            self.positional_embed_overrides is not None
+            or self.load_back_refusals >= LOAD_BACK_REFUSAL_LIMIT
+        ):
             token_ids_to_match = array("q")
             key_limit = None
 
@@ -1245,16 +1286,139 @@ class Req(ReqDllmMixin):
         self.detokenize_header_sent = True
         return due
 
-    def _stop_match_tail_len(self, new_accepted_len: int) -> int:
-        max_len_tail_str = max(
+    def mark_reasoning_over(self, end_idx: int) -> None:
+        self._is_reasoning_over = True
+        self._reasoning_end_idx = max(end_idx, 0)
+
+    def _stop_search_start_idx(self) -> Optional[int]:
+        if not self.sampling_params.ignore_stop_in_reasoning:
+            return 0
+        if self._is_reasoning_over:
+            return self._reasoning_end_idx or 0
+        if self.initial_reasoning_state == InitialReasoningState.CLOSED:
+            return 0
+        if (
+            self.initial_reasoning_state is None
+            and not self.require_reasoning
+            and self._think_start_match_len == 0
+            and self.reasoning_tokens == 0
+        ):
+            return 0
+        return None
+
+    def _stop_window_max_len(self) -> int:
+        return max(
             self.sampling_params.stop_str_max_len + 1,
             self.sampling_params.stop_regex_max_len + 1,
         )
+
+    def _stop_window_tail_len(
+        self,
+        total_len: int,
+        new_accepted_len: int,
+        start_idx: Optional[int],
+    ) -> int:
+        if start_idx is None:
+            return 0
+        avail = total_len - start_idx
+        if avail <= 0:
+            return 0
         # Cover all newly accepted tokens so an early stop string is not missed
         # when speculative decoding accepts multiple tokens per step.
         return min(
-            max_len_tail_str + max(new_accepted_len - 1, 0), len(self.output_ids)
+            self._stop_window_max_len() + max(new_accepted_len - 1, 0),
+            avail,
         )
+
+    def _stop_match_tail_len(self, new_accepted_len: int) -> int:
+        return self._stop_window_tail_len(
+            len(self.output_ids), new_accepted_len, self._stop_search_start_idx()
+        )
+
+    def _preview_stop_search_start_idx(
+        self, accepted_tokens: List[int], model_config: Any
+    ) -> Optional[int]:
+        """Preview ``_stop_search_start_idx`` over ``accepted_tokens`` without
+        mutating live reasoning state (so the scheduler advances it once)."""
+        if (
+            not self.sampling_params.ignore_stop_in_reasoning
+            or self._is_reasoning_over
+            or model_config is None
+        ):
+            return self._stop_search_start_idx()
+        from sglang.srt.managers.scheduler_components.batch_result_processor import (
+            update_req_reasoning_tokens,
+        )
+
+        saved = (
+            self._is_reasoning_over,
+            self._reasoning_end_idx,
+            self.reasoning_tokens,
+            self._think_end_matcher,
+            self._think_end_match_len,
+            self._think_implicit_end_matchers,
+            (
+                list(self._think_implicit_end_match_lens)
+                if self._think_implicit_end_match_lens is not None
+                else None
+            ),
+            self._think_start_match_len,
+        )
+        try:
+            update_req_reasoning_tokens(self, accepted_tokens, model_config)
+            return self._stop_search_start_idx()
+        finally:
+            (
+                self._is_reasoning_over,
+                self._reasoning_end_idx,
+                self.reasoning_tokens,
+                self._think_end_matcher,
+                self._think_end_match_len,
+                self._think_implicit_end_matchers,
+                self._think_implicit_end_match_lens,
+                self._think_start_match_len,
+            ) = saved
+
+    def find_str_stop_accepted_len(
+        self, accepted_tokens: List[int], model_config: Any = None
+    ) -> Optional[int]:
+        """Return the earliest 1-based prefix length of ``accepted_tokens`` that
+        matches a stop string or regex using the exact same tail window and
+        reasoning boundary as the scheduler, or None if no match occurs."""
+        stop_strs = self.sampling_params.stop_strs
+        stop_regex_strs = self.sampling_params.stop_regex_strs
+        if (
+            not accepted_tokens
+            or self.tokenizer is None
+            or (not stop_strs and not stop_regex_strs)
+        ):
+            return None
+        accepted_list = list(accepted_tokens)
+        start_idx = self._preview_stop_search_start_idx(accepted_list, model_config)
+        prev_len = len(self.output_ids)
+        new_len = len(accepted_list)
+        total_len = prev_len + new_len
+        tail_len = self._stop_window_tail_len(total_len, new_len, start_idx)
+        if tail_len <= 0:
+            return None
+        start = total_len - tail_len
+        if start < prev_len:
+            token_window = list(self.output_ids[start:]) + accepted_list
+        else:
+            token_window = accepted_list[start - prev_len :]
+        first_count = max(1, len(token_window) - new_len + 1)
+        for token_count in range(first_count, len(token_window) + 1):
+            text = self.tokenizer.decode(token_window[:token_count])
+            accepted_count = (start + token_count) - prev_len
+            if stop_strs and any(s in text for s in stop_strs):
+                return accepted_count
+            if stop_regex_strs:
+                try:
+                    if any(re.search(p, text) is not None for p in stop_regex_strs):
+                        return accepted_count
+                except (re.error, RecursionError):
+                    return accepted_count
+        return None
 
     def tail_str(self, new_accepted_len: int = 1) -> str:
         # Check stop strings and stop regex patterns together
@@ -1265,6 +1429,8 @@ class Req(ReqDllmMixin):
             return ""
 
         tail_len = self._stop_match_tail_len(new_accepted_len)
+        if tail_len <= 0:
+            return ""
         return self.tokenizer.decode(self.output_ids[-tail_len:])
 
     def check_match_stop_str_prefix(self) -> bool:
@@ -1293,23 +1459,34 @@ class Req(ReqDllmMixin):
 
         return False
 
+    def get_stop_token_ids(self) -> frozenset[int]:
+        """Resolve and cache token-stop membership for finishing and min-length masking."""
+        if (
+            self._cached_stop_token_ids is not None
+            and self._stop_ids_tokenizer is self.tokenizer
+            and self._stop_ids_sampling_params is self.sampling_params
+        ):
+            return self._cached_stop_token_ids
+        stop_token_ids = set(self.sampling_params.stop_token_ids or ())
+        if not getattr(self.sampling_params, "stop_token_ids_only", False):
+            stop_token_ids.update(self.eos_token_ids or ())
+            if self.tokenizer is not None:
+                if self.tokenizer.eos_token_id is not None:
+                    stop_token_ids.add(self.tokenizer.eos_token_id)
+                stop_token_ids.update(self.tokenizer.additional_stop_token_ids or ())
+        resolved = frozenset(stop_token_ids)
+        self._cached_stop_token_ids = resolved
+        self._stop_ids_tokenizer = self.tokenizer
+        self._stop_ids_sampling_params = self.sampling_params
+        return resolved
+
     def _check_token_based_finish(self, new_accepted_tokens: List[int]) -> bool:
         if self.sampling_params.ignore_eos and self.ignored_stop_token_len is not None:
             return False
 
-        # Check stop token ids
-        matched_eos = False
-
+        stop_token_ids = self.get_stop_token_ids()
         for i, token_id in enumerate(new_accepted_tokens):
-            if self.sampling_params.stop_token_ids:
-                matched_eos |= token_id in self.sampling_params.stop_token_ids
-            if self.eos_token_ids:
-                matched_eos |= token_id in self.eos_token_ids
-            if self.tokenizer is not None:
-                matched_eos |= token_id == self.tokenizer.eos_token_id
-                if self.tokenizer.additional_stop_token_ids:
-                    matched_eos |= token_id in self.tokenizer.additional_stop_token_ids
-            if matched_eos:
+            if token_id in stop_token_ids:
                 matched_pos = len(self.output_ids) - len(new_accepted_tokens) + i
                 if self.sampling_params.ignore_eos:
                     if matched_pos + 1 <= self.sampling_params.max_new_tokens:
@@ -1321,22 +1498,31 @@ class Req(ReqDllmMixin):
 
         return False
 
-    def _locate_str_stop_finished_len(
+    def _locate_str_stop_match(
         self,
         new_accepted_len: int,
         *,
+        tail_str: str,
         stop_str: Optional[str] = None,
         stop_regex: Optional[str] = None,
         full_window_matched: bool = True,
-    ) -> Optional[int]:
-        """Map a matched stop string/regex to output_ids length (stop included)."""
+    ) -> Optional[Tuple[int, str, int]]:
+        """Map a matched stop string/regex to (finished_len, matched_text, trim_suffix_len)."""
 
-        def matched(text: str) -> bool:
+        def find_match(text: str) -> Optional[Tuple[str, int]]:
             if stop_str is not None:
-                return stop_str in text
-            return re.search(stop_regex, text) is not None
+                pos = text.find(stop_str)
+                if pos == -1:
+                    return None
+                return stop_str, len(text) - (pos + len(stop_str))
+            match = re.search(stop_regex, text)
+            if match is None:
+                return None
+            return match.group(0), len(text) - match.end()
 
         tail_len = self._stop_match_tail_len(new_accepted_len)
+        if tail_len <= 0:
+            return None
         start = len(self.output_ids) - tail_len
         token_window = self.output_ids[start:]
 
@@ -1344,13 +1530,19 @@ class Req(ReqDllmMixin):
         for token_count in range(
             max(1, len(token_window) - new_accepted_len + 1), len(token_window)
         ):
-            if matched(self.tokenizer.decode(token_window[:token_count])):
-                return start + token_count
+            hit = find_match(self.tokenizer.decode(token_window[:token_count]))
+            if hit is not None:
+                matched_text, suffix_len = hit
+                return start + token_count, matched_text, suffix_len
 
         if not full_window_matched:
             return None
         # The full tail window is already known to match by the caller.
-        return len(self.output_ids)
+        hit = find_match(tail_str)
+        if hit is None:
+            return None
+        matched_text, suffix_len = hit
+        return len(self.output_ids), matched_text, suffix_len
 
     def _check_str_based_finish(self, new_accepted_len: int = 1):
         if (
@@ -1358,16 +1550,23 @@ class Req(ReqDllmMixin):
             or len(self.sampling_params.stop_regex_strs) > 0
         ):
             tail_str = self.tail_str(new_accepted_len)
+            if not tail_str:
+                return False
 
             # Check stop strings
             if len(self.sampling_params.stop_strs) > 0:
                 for stop_str in self.sampling_params.stop_strs:
                     if stop_str in tail_str:
-                        self.finished_reason = FINISH_MATCHED_STR(matched=stop_str)
-                        self.finished_len = self._locate_str_stop_finished_len(
-                            new_accepted_len, stop_str=stop_str
+                        match = self._locate_str_stop_match(
+                            new_accepted_len, tail_str=tail_str, stop_str=stop_str
                         )
-                        return True
+                        if match is not None:
+                            finished_len, _, suffix_len = match
+                            self.finished_reason = FINISH_MATCHED_STR(
+                                matched=stop_str, trim_suffix_len=suffix_len
+                            )
+                            self.finished_len = finished_len
+                            return True
 
             # Check stop regex
             if len(self.sampling_params.stop_regex_strs) > 0:
@@ -1394,22 +1593,28 @@ class Req(ReqDllmMixin):
                         )
                         break
                     if matched:
-                        finished_len = self._locate_str_stop_finished_len(
-                            new_accepted_len, stop_regex=stop_regex_str
+                        match = self._locate_str_stop_match(
+                            new_accepted_len,
+                            tail_str=tail_str,
+                            stop_regex=stop_regex_str,
                         )
                     elif new_accepted_len > 1:
                         # An end-anchored pattern can match after a token
                         # accepted mid-step but not after the last one.
-                        finished_len = self._locate_str_stop_finished_len(
+                        match = self._locate_str_stop_match(
                             new_accepted_len,
+                            tail_str=tail_str,
                             stop_regex=stop_regex_str,
                             full_window_matched=False,
                         )
                     else:
-                        finished_len = None
-                    if finished_len is not None:
+                        match = None
+                    if match is not None:
+                        finished_len, matched_text, suffix_len = match
                         self.finished_reason = FINISHED_MATCHED_REGEX(
-                            matched=stop_regex_str
+                            matched=stop_regex_str,
+                            matched_text=matched_text,
+                            trim_suffix_len=suffix_len,
                         )
                         self.finished_len = finished_len
                         return True
@@ -1510,10 +1715,75 @@ class Req(ReqDllmMixin):
             self.finished_reason = FINISH_MATCHED_TOKEN(matched=self.output_ids[-1])
             return
 
-    def reset_for_retract(self):
+    def _init_generation(self) -> None:
+        # refresh_fill_ids relies on append-only output within a generation.
+        self.output_ids = array("q")
+        # A speculative step may have accepted tokens past the stop position.
+        self.finished_len = None
+        # With ignore_eos the first stop is reported without trimming the output.
+        self.ignored_stop_token_len: Optional[int] = None
+        self.weight_version_events: List[WeightVersionEvent] = []
+
+        # Reasoning counts and stop-string matching share this boundary.
+        self._is_reasoning_over = (
+            self.initial_reasoning_state == InitialReasoningState.CLOSED
+        )
+        self._reasoning_end_idx: Optional[int] = 0 if self._is_reasoning_over else None
+        self.reasoning_tokens = 0
+        self._think_end_matcher: Optional[TokenSequenceMatcher] = None
+        self._think_end_match_len = 0
+        self._think_implicit_end_matchers: Optional[
+            Tuple[Tuple[TokenSequenceMatcher, bool], ...]
+        ] = None
+        self._think_implicit_end_match_lens: Optional[List[int]] = None
+        self._think_start_match_len = 0
+
+        # DeepseekOCRNoRepeatNGramLogitProcessor counts markers in the generated prefix.
+        self.page_guard_state: Optional[PageGuardState] = None
+
+        if self.return_logprob:
+            self.logprob.reset_output()
+        self.sampling_mask_rows: Optional[SamplingMaskRows] = (
+            SamplingMaskRows() if self.return_sampling_mask else None
+        )
+        self.hidden_states: List[List[float]] = []
+        self.hidden_states_tensor = None  # PD transfers MTP hidden states as a tensor.
+        self.output_topk_p = None
+        self.output_topk_index = None
+        self.output_dsa_topk_indices = None
+        self.customized_info: Optional[Dict[str, List[Any]]] = None
+
+    def try_restore_grammar(self) -> bool:
+        """Restore the matcher before releasing KV or discarding output history."""
+        saved = self._initial_grammar
+        if saved is None:
+            return True
+        live = self.grammar
+        assert isinstance(live, BaseGrammarObject)
+        if live is saved or not live.copy_is_independent:
+            # Only the live wrapper knows which tokens reached the inner matcher.
+            try:
+                if self.output_ids:
+                    live.rollback(len(self.output_ids))
+                saved = live.restore_after_rollback(saved)
+            except Exception:
+                logger.exception("Cannot roll back grammar for request %s", self.rid)
+                return False
+        self.grammar = saved
+        self._initial_grammar = None
+        return True
+
+    def discard_unsent_output(self) -> None:
+        assert self.send_token_offset == self.send_output_token_logprobs_offset == 0
+        assert self._initial_grammar is None
+        self._init_generation()
+
+    def reset_for_retract(self) -> None:
         # Increment retraction count before resetting other state. We should not reset this
         # since we are tracking the total number of retractions for each request.
         self.retraction_count += 1
+        # Prefill restarts; the next chunk boundaries may differ.
+        release_held_video_tail(self.rid)
 
         self.prefix_len = 0
         self.routed_experts = None
@@ -1534,6 +1804,7 @@ class Req(ReqDllmMixin):
         self.temp_input_token_ids_logprobs_val = None
         self.temp_input_token_ids_logprobs_idx = None
         self.mamba_branching_seqlen = None
+        self.load_back_refusals = 0
         self.already_computed = 0
         self.kv.reset_for_retract()
         self.prefill_weight_versions = None
@@ -1543,18 +1814,7 @@ class Req(ReqDllmMixin):
         self.pp_linker_verdict_end = self.pp_linker_owed_verdict_end()
         self.pp_linker_verdict_pending = False
 
-        # When using input_embeds, we cannot easily mix the original input embeddings
-        # with the newly generated output token IDs during re-prefill of retracted request.
-        # output_ids will have no use, but will lead to wrong size cache indexes.
-        # Therefore, we discard the generated output_ids and restart prefill and generation
-        # to ensure shape consistency in KV cache.
-        if self.input_embeds is not None:
-            self.output_ids = array("q")
-            self.ignored_stop_token_len = None
-            self.weight_version_events = truncate_weight_version_events(
-                self.weight_version_events, num_kept_tokens=self.send_token_offset
-            )
-        # Reads output_ids, which input_embeds discards above.
+        # dLLM selects its phase from the retained output length.
         self.reset_dllm_progress()
 
     def _mamba_pool_needing_backup(self, req_to_token_pool, allocator):
@@ -1577,11 +1837,24 @@ class Req(ReqDllmMixin):
                 token_indices,
                 mamba_indices=self.kv.mamba_pool_idx,
                 req_pool_index=self.kv.req_pool_idx,
+                kv=self.kv,
             ),
             mamba_cpu=(
                 mamba_pool.get_cpu_copy(self.kv.mamba_pool_idx.unsqueeze(0))
                 if mamba_pool is not None and self.kv.holds_mamba
                 else None
+            ),
+            draft_cpu_tensors=tuple(
+                pool.get_cpu_copy(
+                    token_indices,
+                    mamba_indices=self.kv.mamba_pool_idx if owns_state else None,
+                    req_pool_index=self.kv.req_pool_idx,
+                )
+                for pool, owns_state in zip(
+                    token_to_kv_pool_allocator.cpu_retraction_draft_pools,
+                    token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
+                    strict=True,
+                )
             ),
         )
 
@@ -1602,6 +1875,18 @@ class Req(ReqDllmMixin):
             mamba_indices=self.kv.mamba_pool_idx,
             req_pool_index=self.kv.req_pool_idx,
         )
+        for pool, owns_state, cpu_tensors in zip(
+            token_to_kv_pool_allocator.cpu_retraction_draft_pools,
+            token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
+            self.kv.retraction_backup.draft_cpu_tensors,
+            strict=True,
+        ):
+            pool.load_cpu_copy(
+                cpu_tensors,
+                token_indices,
+                mamba_indices=self.kv.mamba_pool_idx if owns_state else None,
+                req_pool_index=self.kv.req_pool_idx,
+            )
         self.kv.retraction_backup = None
 
     def build_rebootstrap_payload(self) -> dict:
@@ -1703,11 +1988,23 @@ class Req(ReqDllmMixin):
         self.bidir_prefix_len = -1
         self.return_logprob = False
         self.logprob_start_len = -1
+        # Positions in, and the layout of, the prompt that the one token replaced.
+        if self.eviction_request is not None:
+            if self.session is not None:
+                self.session.abort_req(self)
+            self.eviction_request = None
+        self.token_indices_to_pool = None
+        self.multi_item_delimiter_indices = None
+        self.decision_layout = None
         self.routed_experts_start_len = 0
         self.request_finish(FINISH_ABORT(error_msg, status_code, err_type))
 
     def update_reasoning_tokens(
-        self, token_id, think_end_ids, think_end_lookahead_id=None
+        self,
+        token_id,
+        think_end_ids,
+        think_end_lookahead_id=None,
+        think_implicit_end_ids=None,
     ):
         if self._is_reasoning_over:
             return
@@ -1716,28 +2013,85 @@ class Req(ReqDllmMixin):
             token_id = [token_id]
 
         if self._think_end_matcher is None:
+            if not think_end_ids:
+                self.mark_reasoning_over(0)
+                return
             self._think_end_matcher = TokenSequenceMatcher(think_end_ids)
+        if think_implicit_end_ids and self._think_implicit_end_matchers is None:
+            raw_specs = (
+                [(think_implicit_end_ids, False)]
+                if isinstance(think_implicit_end_ids[0], int)
+                else [
+                    spec
+                    if isinstance(spec, tuple)
+                    and len(spec) == 2
+                    and isinstance(spec[1], bool)
+                    else (spec, False)
+                    for spec in think_implicit_end_ids
+                ]
+            )
+            matchers = tuple(
+                (TokenSequenceMatcher(seq), skip_in_stop)
+                for seq, skip_in_stop in raw_specs
+                if seq
+                and not (
+                    think_end_lookahead_id is not None
+                    and seq == [think_end_lookahead_id]
+                )
+            )
+            self._think_implicit_end_matchers = matchers
+            self._think_implicit_end_match_lens = [0] * len(matchers)
 
         matched = self._think_end_match_len
+        implicit_matchers = self._think_implicit_end_matchers
+        implicit_lens = self._think_implicit_end_match_lens
+        base_tokens = self.reasoning_tokens
         for position, token in enumerate(token_id):
             if token == think_end_lookahead_id:
-                self.reasoning_tokens += position
-                self._is_reasoning_over = True
+                end_idx = base_tokens + position
+                self.reasoning_tokens = end_idx
+                self.mark_reasoning_over(end_idx)
                 return
             matched = self._think_end_matcher.advance(matched, token)
             if matched == len(self._think_end_matcher):
-                self.reasoning_tokens += position + 1
-                self._is_reasoning_over = True
+                end_idx = base_tokens + position + 1
+                self.reasoning_tokens = end_idx
+                self.mark_reasoning_over(end_idx)
                 return
+            if implicit_matchers:
+                for idx, (matcher, skip_in_stop) in enumerate(implicit_matchers):
+                    m_len = matcher.advance(implicit_lens[idx], token)
+                    implicit_lens[idx] = m_len
+                    if m_len == len(matcher):
+                        before_marker = max(
+                            0, base_tokens + position + 1 - len(matcher)
+                        )
+                        self.reasoning_tokens = before_marker
+                        stop_start = (
+                            base_tokens + position + 1
+                            if skip_in_stop
+                            else before_marker
+                        )
+                        self.mark_reasoning_over(stop_start)
+                        return
 
         self._think_end_match_len = matched
-        self.reasoning_tokens += len(token_id)
+        self.reasoning_tokens = base_tokens + len(token_id)
 
     def update_self_opened_reasoning_tokens(
-        self, token_id, think_start_ids, think_end_ids
+        self,
+        token_id,
+        think_start_ids,
+        think_end_ids,
+        think_end_lookahead_id=None,
+        think_implicit_end_ids=None,
     ):
         """Count reasoning the model opens itself; an output not opening with the start tag has none."""
         if self._is_reasoning_over:
+            return
+
+        if not think_start_ids:
+            self.mark_reasoning_over(0)
             return
 
         if not isinstance(token_id, list):
@@ -1748,14 +2102,19 @@ class Req(ReqDllmMixin):
             if consumed == len(token_id):
                 return
             if token_id[consumed] != think_start_ids[self._think_start_match_len]:
-                self._is_reasoning_over = True
+                self.mark_reasoning_over(0)
                 return
             self._think_start_match_len += 1
             consumed += 1
             if self._think_start_match_len == len(think_start_ids):
                 self.reasoning_tokens += len(think_start_ids)
 
-        self.update_reasoning_tokens(token_id[consumed:], think_end_ids)
+        self.update_reasoning_tokens(
+            token_id[consumed:],
+            think_end_ids,
+            think_end_lookahead_id=think_end_lookahead_id,
+            think_implicit_end_ids=think_implicit_end_ids,
+        )
 
     def __repr__(self):
         return (

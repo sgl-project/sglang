@@ -130,7 +130,7 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
         scheduler.gracefully_exit = False
         scheduler.pause_state = PauseState()
         scheduler.waiting_queue = []
-        scheduler.result_queue = deque()
+        scheduler.mlx_pending_jobs = deque()
         scheduler.ingest_requests.side_effect = recv_side_effect
         result = MagicMock()
         result.next_token_ids = None
@@ -292,7 +292,7 @@ class TestOverlapLoopGracefulExit(unittest.TestCase):
         scheduler.gracefully_exit = False
         scheduler.pause_state = PauseState()
         scheduler.waiting_queue = []
-        scheduler.result_queue = deque()
+        scheduler.mlx_pending_jobs = deque()
         recv_requests = MagicMock(side_effect=recv_side_effect)
 
         def ingest_requests():
@@ -354,7 +354,7 @@ class TestOverlapLoopGracefulExit(unittest.TestCase):
 class TestRetractPauseDrainsInflightJob(unittest.TestCase):
     """``pause_generation(mode="retract")`` must process the in-flight MLX job first.
 
-    The MLX overlap loop leaves a launched job queued in ``result_queue`` at
+    The MLX overlap loop leaves a launched job queued in ``mlx_pending_jobs`` at
     the top of each iteration.  A retract-mode pause that does not drain it
     retracts the job's requests and frees their KV, and on resume the loop
     processes the stale job for requests that are back in the waiting queue.
@@ -383,7 +383,7 @@ class TestRetractPauseDrainsInflightJob(unittest.TestCase):
         scheduler.dllm_config = None
         scheduler.last_batch = None
         scheduler.waiting_queue = []
-        scheduler.result_queue = deque()
+        scheduler.mlx_pending_jobs = deque()
         scheduler.metrics_reporter.current_scheduler_metrics_enabled = False
         for name in (
             "_prepare_mlx_launch",
@@ -490,7 +490,7 @@ class TestRetractPauseDrainsInflightJob(unittest.TestCase):
         scheduler = self._make_scheduler(
             ingest_steps=[
                 lambda s: None,
-                lambda s: (pause(s), queue_after_pause.append(len(s.result_queue))),
+                lambda s: (pause(s), queue_after_pause.append(len(s.mlx_pending_jobs))),
                 self._resume,
             ],
             events=events,
@@ -508,7 +508,7 @@ class TestRetractPauseDrainsInflightJob(unittest.TestCase):
             [("launch", ["r1"]), ("process", ["r1"]), ("retract", ["r1"])],
         )
         self.assertEqual(queue_after_pause, [0])
-        self.assertEqual(len(scheduler.result_queue), 0)
+        self.assertEqual(len(scheduler.mlx_pending_jobs), 0)
 
 
 if __name__ == "__main__":
