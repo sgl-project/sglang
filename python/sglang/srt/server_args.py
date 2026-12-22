@@ -676,8 +676,6 @@ def m3_fp8_attn_gemm_enabled(args) -> bool:
     This forces bf16 q with the widening sparse/indexer path without having to
     move off trtllm_mha.
     """
-    from sglang.srt.environ import envs
-
     return (
         args.kv_cache_dtype == "fp8_e4m3"
         and args.attention_backend == "trtllm_mha"

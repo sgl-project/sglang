@@ -587,6 +587,7 @@ _LEGACY_SWITCH_DEFAULTS["SGLANG_MUSA_FA3_FORCE_UPDATE_METADATA"] = False
 
 
 _legacy_switches: Dict[str, EnvBool] = {}
+_kernel_overrides: Dict[str, bool] = {}
 
 
 def _legacy_switch(name: str) -> EnvBool:
@@ -598,10 +599,6 @@ def _legacy_switch(name: str) -> EnvBool:
 
 
 class _KernelOverrides(EnvField):
-    def __init__(self):
-        super().__init__(None)
-        self.active: Dict[str, bool] = {}
-
     def parse(self, value: str) -> Dict[str, bool]:
         overrides = {}
         for item in value.split(","):
@@ -619,7 +616,8 @@ class _KernelOverrides(EnvField):
 
     def refresh(self):
         # Parse once at launch and on typed writes, never inside a layer.
-        self.active = self.get() or {}
+        global _kernel_overrides
+        _kernel_overrides = self.get() or {}
 
     def _changed(self):
         super()._changed()
@@ -643,33 +641,36 @@ class Envs:
                 return frozen[kernel]
             except KeyError:
                 pass
+        if _kernel_overrides and kernel in _kernel_overrides:
+            return _kernel_overrides[kernel]
+
         name, default_on, inverted = _KERNEL_SWITCHES[kernel]
-        overrides = self.SGLANG_KERNEL_OVERRIDES.active
-        if kernel in overrides:
-            enabled = overrides[kernel]
+        # Explicit None must go through the descriptor, which checks the raw
+        # value. Normal dispatch need not materialize a legacy descriptor.
+        if frozen is None and not (
+            _legacy_switches
+            and name in _legacy_switches
+            and _legacy_switches[name]._set_to_none
+        ):
+            try:
+                raw = os.environ[name]
+            except KeyError:
+                return default_on
+            if not raw:
+                return default_on
+            value = _BOOL_VALUES.get(raw.lower())
+            if value is not None:
+                return not value if inverted else value
+
+        if (
+            frozen is not None
+            and name not in _legacy_switches
+            and name not in os.environ
+        ):
+            value = frozen.setdefault(name, _LEGACY_SWITCH_DEFAULTS[name])
         else:
-            field = _legacy_switches.get(name)
-            # A typed None has an out-of-band marker. Its descriptor checks
-            # that another writer didn't replace the value under the scope.
-            if field is not None and field._set_to_none:
-                value = field.get()
-            elif frozen is None:
-                try:
-                    raw = os.environ[name]
-                except KeyError:
-                    return default_on
-                if not raw:
-                    return default_on
-                value = _BOOL_VALUES.get(raw.lower())
-                if value is not None:
-                    return not value if inverted else value
-                value = _legacy_switch(name).get()
-            elif name in os.environ:
-                value = _legacy_switch(name).get()
-            else:
-                # The old spelling can have been read before the environment changed.
-                value = frozen.setdefault(name, _LEGACY_SWITCH_DEFAULTS[name])
-            enabled = not value if inverted else value
+            value = _legacy_switch(name).get()
+        enabled = not value if inverted else value
         if frozen is not None:
             frozen[kernel] = enabled
         return enabled
@@ -2077,7 +2078,7 @@ class Envs:
     # Kernel selection and fused backends
     # ===================================================================
     # Per-kernel overrides are applied only within eligible device and shape paths.
-    SGLANG_KERNEL_OVERRIDES = _KernelOverrides()
+    SGLANG_KERNEL_OVERRIDES = _KernelOverrides(None)
     # Force dense attention instead of using the MiniCPM sparse path.
     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
 

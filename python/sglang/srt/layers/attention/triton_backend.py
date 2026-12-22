@@ -50,6 +50,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils import capture_mode
 from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule, get_spec
 from sglang.srt.speculative.eagle_utils import draft_step_writes
 from sglang.srt.speculative.spec_utils import (
@@ -2856,11 +2857,6 @@ class TritonAttnBackend(AttentionBackend):
         # are known, so lean_decode_seqlen_gate uses them. Deterministic inference requires
         # the batch-invariant standard path; the lean_attention=0 override
         # also forces that path. Otherwise, an explicit True/False override is respected.
-        from sglang.srt.environ import envs
-        from sglang.srt.model_executor.runner_utils.capture_mode import (
-            get_is_capture_mode,
-        )
-
         if (
             self.enable_deterministic
             or not envs.kernel_enabled("lean_attention")
@@ -2873,7 +2869,7 @@ class TritonAttnBackend(AttentionBackend):
             if enable_lean is None:
                 kv_group_num = layer.tp_q_head_num // layer.tp_k_head_num
                 is_mla = layer.qk_head_dim != layer.v_head_dim
-                if get_is_capture_mode():
+                if capture_mode.get_is_capture_mode():
                     enable_lean = self._lean_capture_policy(
                         layer.tp_q_head_num,
                         kv_group_num,
