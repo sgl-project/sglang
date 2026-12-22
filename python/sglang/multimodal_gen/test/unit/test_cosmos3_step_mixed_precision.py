@@ -14,7 +14,11 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.async_tp imp
     AsyncTp,
     AsyncTpPlan,
 )
-from sglang.multimodal_gen.runtime.layers.linear import ReplicatedLinear
+from sglang.multimodal_gen.runtime.layers.linear import (
+    MergedColumnParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+)
 from sglang.multimodal_gen.runtime.layers.quantization.modelopt_fp8 import (
     ModelOptFp8Config,
     ModelOptFp8LinearMethod,
@@ -295,18 +299,19 @@ class TestCosmos3AsyncTP(CustomTestCase):
         column.weight.fill_(0.5)
         plan = cosmos3_async_tp._band_plan(len(hidden))
         chunks = plan.producer_slices(len(hidden))
-        activation, write = cosmos3_async_tp._prepare_projection(row, hidden, "bf16")
+        write = cosmos3_async_tp._projector(row, hidden.dtype)
         output = torch.empty_like(hidden)
         for chunk in chunks:
-            write(activation[chunk], output[chunk])
+            write(hidden[chunk], output[chunk])
         torch.testing.assert_close(
             output, row.apply_quant_method(hidden)[0], rtol=0, atol=0
         )
 
         expected, _ = column(hidden)
         output = torch.empty_like(expected)
+        write = cosmos3_async_tp._projector(column, hidden.dtype)
         for chunk in chunks:
-            cosmos3_async_tp._write_column_rows(column, hidden[chunk], output[chunk])
+            write(hidden[chunk], output[chunk])
         torch.testing.assert_close(output, expected, rtol=0, atol=0)
         attn.to_out = torch.nn.Sequential(row)
         self.assertIsNone(model.async_tp_mode)
@@ -327,11 +332,9 @@ class TestCosmos3AsyncTP(CustomTestCase):
                 expected = weight.bfloat16() * scale.bfloat16().reshape(-1, 1)
                 torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
-    def test_tp2_fp8_producer_writes_directly_to_output_slice(self):
-        rows = torch.ones(7, 16, dtype=torch.bfloat16)
-        quantized = rows.to(torch.float8_e4m3fn)
+    def test_tp2_fp8_out_layout(self):
         layer = SimpleNamespace(
-            weight=torch.empty((32, 16), dtype=quantized.dtype).t(),
+            weight=torch.empty((32, 16), dtype=torch.float8_e4m3fn).t(),
             input_scale=torch.tensor(1.0),
             weight_scale=torch.ones(32, 1),
             input_size_per_partition=16,
@@ -349,27 +352,67 @@ class TestCosmos3AsyncTP(CustomTestCase):
                     self.assertFalse(cosmos3_async_tp._supports_fp8_out(layer))
         with mock.patch.object(layer, "input_scale", None):
             self.assertFalse(cosmos3_async_tp._supports_fp8_out(layer))
-        output = torch.empty(7, 32, dtype=rows.dtype)[4:]
+
+    def test_tp2_prepares_each_projection_once_per_step(self):
+        layer = RowParallelLinear(
+            32,
+            32,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            quant_config=ModelOptFp8Config(),
+            tp_group=SimpleNamespace(world_size=2, rank_in_group=0),
+        )
+        layer.weight.data.copy_(torch.ones_like(layer.weight, dtype=torch.float32))
+        layer.weight_scale.data.fill_(0.5)
+        layer.input_scale.data.fill_(1)
+        layer.quant_method.process_weights_after_loading(layer)
+        controller = StepMixedPrecisionController(first_steps=1, last_steps=1)
+        install_step_mixed_precision([], [layer], controller)
+        rows = torch.ones(7, 16, dtype=torch.bfloat16)
+        output = torch.empty(7, 32, dtype=rows.dtype)
+        quantized = rows.to(torch.float8_e4m3fn)
+
+        def submit(layer, inputs, like, *, write_rows, plan):
+            for region in plan.producer_slices(len(inputs)):
+                write_rows(inputs[region], output[region])
+            return PartialSum(output, torch.zeros_like(output))
+
         with (
+            mock.patch.object(cosmos3_async_tp.ASYNC_TP, "submit", submit),
             mock.patch.object(
                 cosmos3_async_tp, "static_quant_fp8", return_value=(quantized,)
             ) as quantize,
             mock.patch.object(cosmos3_async_tp, "fp8_scaled_mm_out") as gemm,
+            mock.patch.object(
+                cosmos3_async_tp,
+                "dequantize_fp8_w8a16_weight",
+                wraps=dequantize_fp8_w8a16_weight,
+            ) as dequantize,
         ):
-            activation, write = cosmos3_async_tp._prepare_projection(
-                layer, rows, "w8a8"
+            for step in range(3):
+                controller.set_step(step_index=step, num_steps=3)
+                output.fill_(float("nan"))
+                dequantize.reset_mock()
+                result = cosmos3_async_tp.cosmos3_row_parallel(
+                    layer, rows, output, plan=AsyncTpPlan(4)
+                )
+                if step == 1:
+                    dequantize.assert_not_called()
+                    quantize.assert_called_once()
+                    self.assertTrue(torch.equal(quantize.call_args.args[0], rows))
+                    self.assertIs(quantize.call_args.args[1], layer.input_scale)
+                else:
+                    dequantize.assert_called_once_with(layer, rows.dtype)
+                    self.assertTrue(
+                        torch.equal(result, layer.apply_quant_method(rows)[0])
+                    )
+        self.assertEqual(gemm.call_count, 4)
+        for call, region in zip(gemm.call_args_list, AsyncTpPlan(4).producer_slices(7)):
+            self.assertEqual(call.args[0].data_ptr(), quantized[region].data_ptr())
+            self.assertEqual(
+                call.args[1:], (layer.weight, layer.input_scale, layer.weight_scale)
             )
-            chunk = activation[4:]
-            write(chunk, output)
-        quantize.assert_called_once_with(rows, layer.input_scale)
-        self.assertIs(activation, quantized)
-        gemm.assert_called_once_with(
-            chunk,
-            layer.weight,
-            layer.input_scale,
-            layer.weight_scale,
-            out=output,
-        )
+            self.assertEqual(call.kwargs["out"].data_ptr(), output[region].data_ptr())
 
     def test_publishes_each_actual_chunk(self):
         # Five rows split into 2 + 2 + 1, so chunk 3 is already the final one.
@@ -405,9 +448,9 @@ class TestCosmos3AsyncTP(CustomTestCase):
                 (push, AsyncTpPlan(6, (1, 2, 3, 4, 5))),
                 (pull, AsyncTpPlan(4, (1, 2, 3))),
             ):
-                self.assertEqual(plans[0].attention.schedule, split)
-                self.assertEqual(plans[0].down.schedule, split)
-                self.assertEqual(plans[-1].down.schedule, AsyncTpPlan(split.chunks))
+                self.assertEqual(plans[0].attention, split)
+                self.assertEqual(plans[0].down, split)
+                self.assertEqual(plans[-1].down, AsyncTpPlan(split.chunks))
 
         with (
             mock.patch.multiple(
@@ -436,7 +479,7 @@ class TestCosmos3AsyncTP(CustomTestCase):
             args.enable_async_tp = True
 
             plans = plan("lossless")
-            self.assertEqual(plans[0].attention.precision, "bf16")
+            self.assertEqual(vote.call_args.args[0].tolist(), [1, 0, 0])
             check_bands(plans)
             args.allow_bf16_reduced_precision_reduction = True
             vote.reset_mock()
@@ -451,15 +494,16 @@ class TestCosmos3AsyncTP(CustomTestCase):
                 with self.subTest(step=step):
                     args.allow_bf16_reduced_precision_reduction = False
                     plans = plan("lossless", controller)
-                    for layer_plan in plans:
-                        self.assertEqual(layer_plan.attention.precision, precision)
-                        self.assertEqual(layer_plan.down.precision, precision)
+                    self.assertEqual(
+                        vote.call_args.args[0].tolist(),
+                        [0, 1, 0] if precision == "w8a8" else [0, 0, 1],
+                    )
                     if precision == "w8a8":
                         check_bands(plans, controller)
                     else:
-                        self.assertEqual(plans[0].attention.schedule, AsyncTpPlan(5))
-                        self.assertEqual(plans[0].down.schedule, AsyncTpPlan(4))
-                        self.assertEqual(plans[-1].down.schedule, AsyncTpPlan(4))
+                        self.assertEqual(plans[0].attention, AsyncTpPlan(5))
+                        self.assertEqual(plans[0].down, AsyncTpPlan(4))
+                        self.assertEqual(plans[-1].down, AsyncTpPlan(4))
                     args.allow_bf16_reduced_precision_reduction = True
                     self.assertEqual(plan("high", controller), plans)
                     self.assertEqual(
@@ -476,9 +520,7 @@ class TestCosmos3AsyncTP(CustomTestCase):
         layer.register_forward_hook(lambda _, args, result: (result[0] * 2, None))
         hidden = torch.ones(2, 3, dtype=torch.bfloat16)
         expected = torch.full_like(hidden, 4)
-        output_plan = cosmos3_async_tp.ProjectionPlan(
-            "bf16", cosmos3_async_tp._band_plan(len(hidden))
-        )
+        output_plan = cosmos3_async_tp._band_plan(len(hidden))
         for plan in (None, output_plan):
             with self.subTest(plan=plan):
                 actual = cosmos3_async_tp.cosmos3_row_parallel(
@@ -528,13 +570,12 @@ class TestCosmos3AsyncTP(CustomTestCase):
             carry.add_(rows)
             return carry * 2, carry
 
-        def write_rows(layer, rows, out):
-            self.assertIs(layer, column)
+        def write_rows(rows, out):
             projected.append(len(rows))
             out.copy_(rows[:, :2])
 
         bands = SimpleNamespace(consume=consume)
-        with mock.patch.object(cosmos3_async_tp, "_write_column_rows", write_rows):
+        with mock.patch.object(cosmos3_async_tp, "_projector", return_value=write_rows):
             output = cosmos3_async_tp.project_ready_rows(bands, norm, column, residual)
         self.assertEqual(projected, [2, 2, 2, 2])
         torch.testing.assert_close(output, expected[..., :2] * 2, rtol=0, atol=0)
@@ -555,46 +596,54 @@ class TestCosmos3AsyncTP(CustomTestCase):
         state.memops, state.copy_stream = mock.Mock(), mock.Mock()
         recv = x.new_zeros((2, x.numel()))
         state.buffers[x.dtype] = recv, recv, torch.zeros_like(recv)
-        group = SimpleNamespace(device_group=state.group)
-        down = SimpleNamespace(
-            tp_size=2, reduce_results=True, tp_group=group, input_scale=1
+        group = SimpleNamespace(device_group=state.group, world_size=2, rank_in_group=0)
+        config = ModelOptFp8Config() if precision == "w8a8" else None
+        down = RowParallelLinear(
+            4, 2, bias=False, params_dtype=x.dtype, quant_config=config, tp_group=group
         )
-        up = SimpleNamespace(
-            quant_method=None, input_scale=1, output_size_per_partition=4
+        up = MergedColumnParallelLinear(
+            2,
+            [4, 4],
+            bias=False,
+            params_dtype=x.dtype,
+            quant_config=config,
+            tp_group=group,
         )
+        if config is not None:
+            controller = StepMixedPrecisionController(first_steps=0, last_steps=0)
+            install_step_mixed_precision([], [up, down], controller)
+        else:
+            up.weight.copy_(torch.eye(2).repeat(2, 1))
+            down.weight.copy_(torch.eye(2))
+
+        attention = cosmos3_async_tp._band_plan(11, 6)
+        final = AsyncTpPlan(6)
+        projections = []
         mlp = SimpleNamespace(
             gate_up_proj=up, down_proj=down, act_fn=lambda t: t[:, :2] + 1
         )
-        attention = cosmos3_async_tp.ProjectionPlan(
-            precision, cosmos3_async_tp._band_plan(11, 6)
-        )
-        final = cosmos3_async_tp.ProjectionPlan(precision, AsyncTpPlan(6))
-        projections = []
 
-        def project(layer, rows, dst):
+        def project_fp8(layer, rows, dst):
             projections.append(("up" if layer is up else "down", len(rows)))
             dst.copy_(rows.repeat(1, 2) if layer is up else rows)
 
-        if precision == "bf16":
-            down.partial_into = lambda rows, dst: project(down, rows, dst)
-            kernels = mock.patch.object(cosmos3_async_tp, "_write_column_rows", project)
-        else:
-            kernels = mock.patch.multiple(
-                cosmos3_async_tp,
-                static_quant_fp8=lambda t, scale: (t,),
-                _write_fp8_rows=project,
-            )
         with (
             mock.patch.object(state, "ready", return_value=True),
             mock.patch.object(torch.cuda, "current_stream"),
             mock.patch.object(torch.cuda, "stream"),
-            kernels,
+            mock.patch.object(
+                cosmos3_async_tp, "_projector", wraps=cosmos3_async_tp._projector
+            ) as prepare,
+            mock.patch.object(
+                cosmos3_async_tp, "static_quant_fp8", lambda t, scale: (t,)
+            ),
+            mock.patch.object(cosmos3_async_tp, "_write_fp8_rows", project_fp8),
         ):
             pending = state.submit(
                 down,
                 x,
                 x,
-                plan=attention.schedule,
+                plan=attention,
                 write_rows=lambda rows, dst: dst.copy_(rows),
             )
             layer = SimpleNamespace(
@@ -614,8 +663,12 @@ class TestCosmos3AsyncTP(CustomTestCase):
                 tp_plan=cosmos3_async_tp.LayerPlan(attention, final),
             )
         self.assertEqual(
-            projections, [("up", 2), ("down", 2)] * 5 + [("up", 1), ("down", 1)]
+            prepare.call_args_list, [mock.call(up, x.dtype), mock.call(down, x.dtype)]
         )
+        if precision == "w8a8":
+            self.assertEqual(
+                projections, [("up", 2), ("down", 2)] * 5 + [("up", 1), ("down", 1)]
+            )
         self.assertTrue(torch.equal(carry, x * 3))
         self.assertTrue(torch.equal(actual, (x * 6 + 1) * 2))
 
