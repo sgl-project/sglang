@@ -90,7 +90,7 @@ POSITIONAL_FIELD_ORDER = (
     "enable_prefill_cp",
     "cp_strategy",
     "enable_dsa_cache_layer_split",
-    "enable_cp_decode_attn_tp",
+    "cp_decode_attn_mode",
     "enable_kv_cache_sharding",
     "enable_dp_attention_local_control_broadcast",
     "enable_dp_lm_head",
@@ -619,5 +619,8 @@ POSITIONAL_FIELD_ORDER = (
     "mm_decode_slots",
     "gc_freeze_after_batches",
     "gc_freeze_every_batches",
+    "speculative_token_map_size",
+    "speculative_token_map_record",
+    "speculative_token_map_record_path",
 )
 # fmt: on

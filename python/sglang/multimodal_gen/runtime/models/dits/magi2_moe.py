@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import functools
+import hashlib
+import socket
+
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.managers.forward_context import request_allows
 
 # gate * sigmoid(alpha * gate) * (up + 1), gate clamped above and up both ways;
@@ -21,6 +26,92 @@ ROUTE_NORM_EPS = 1e-12
 # moe_align_block_size runs 1024 threads and writes prefix[num_experts], so more
 # than this takes an illegal memory access. Experts run in head chunks that fit.
 MAX_KERNEL_EXPERTS = 1023
+
+
+# Stable within one host and different across hosts, so peers can tell whether
+# they share NVML's view of the devices.
+_HOST_TAG = int.from_bytes(
+    hashlib.blake2b(socket.gethostname().encode(), digest_size=8).digest(),
+    "big",
+    signed=True,
+)
+
+
+def _peer_devices(peers: list[torch.Tensor]) -> list[int]:
+    """The peers' physical device ids, or an empty list when the group is not one
+    host's worth of distinct devices.
+
+    NVML only answers about this host, and a device id names different GPUs on
+    different hosts, so a group that spans hosts cannot be queried at all.
+    """
+    hosts = {int(peer[1].item()) for peer in peers}
+    devices = [int(peer[0].item()) for peer in peers]
+    # A repeated id within one host means two ranks share a GPU, which no
+    # exchange can represent either.
+    if len(hosts) != 1 or len(set(devices)) != len(devices):
+        return []
+    return devices
+
+
+@functools.lru_cache(maxsize=None)
+def _exchange_group_is_nvlink(group: dist.ProcessGroup) -> bool:
+    """Whether every pair in ``group`` is NVLink-connected; identical on every rank.
+
+    Peers, not the node: NVML only answers about this host's devices, so a group
+    whose ranks sit on different hosts is never fully NVLink-connected and its
+    device ids are not comparable across ranks.
+    """
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    if not current_platform.is_cuda():
+        return False
+    from sglang.multimodal_gen.runtime.platforms.cuda import (
+        device_id_to_physical_device_id,
+    )
+
+    own = torch.tensor(
+        [device_id_to_physical_device_id(torch.cuda.current_device()), _HOST_TAG],
+        dtype=torch.int64,
+        device="cuda",
+    )
+    peers = [torch.zeros_like(own) for _ in range(dist.get_world_size(group=group))]
+    dist.all_gather(peers, own, group=group)
+    return _peers_are_nvlink(peers, current_platform.is_full_nvlink)
+
+
+def _peers_are_nvlink(peers: list[torch.Tensor], is_full_nvlink) -> bool:
+    """The group-wide decision, from the all-gathered (device, host) pairs."""
+    devices = _peer_devices(peers)
+    # An empty handle list would read as "no pair to check", i.e. fully connected.
+    return bool(devices) and is_full_nvlink(sorted(devices))
+
+
+def resolve_pipeline_groups(
+    *, local_heads: int, preferred: int, group: dist.ProcessGroup | None
+) -> int:
+    """Head groups an exchange over ``local_heads`` is split into; 1 keeps it sequential.
+
+    0 or 1 is off, N >= 2 is forced, and -1 picks ``preferred`` unless the
+    exchange's own peers are fully NVLink-connected.
+    """
+    requested = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
+    # The exchanges are not traceable, so a compiling block keeps the
+    # sequential path, as every other consumer of this knob does.
+    if torch.compiler.is_compiling():
+        return 1
+    if requested in (0, 1) or local_heads < 2:
+        return 1
+    if requested < 0:
+        # Measured on magi-2-preview: pipelining wins on a PCIe exchange and loses
+        # on an NVLink one, where the exchange is too cheap to hide.
+        if group is None or _exchange_group_is_nvlink(group):
+            return 1
+        groups = preferred
+    else:
+        groups = min(requested, local_heads)
+    while groups > 1 and local_heads % groups:
+        groups -= 1
+    return groups
 
 
 def _tensor_key(t):
@@ -181,6 +272,9 @@ class Magi2MultiHeadExperts(nn.Module):
             torch.empty(self.num_local_experts, head_dim, intermediate_size)
         )
 
+    # Opaque to dynamo: autotuning these GEMMs asks more shared memory than sm90
+    # has, so a compiled region containing them fails to build.
+    @torch._dynamo.disable()
     def _run_heads(
         self,
         tokens: torch.Tensor,
@@ -229,8 +323,26 @@ class Magi2MultiHeadExperts(nn.Module):
             fuse_swiglu_interleaved=True,
         ).type_as(tokens)
 
-    # Opaque to dynamo: autotuning these GEMMs asks more shared memory than sm90
-    # has, so a compiled region containing them fails to build.
+    def _run_head_range(
+        self,
+        tokens: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        start: int,
+        stop: int,
+    ) -> torch.Tensor:
+        """Run heads ``[start, stop)``; ids carry the head offset, so rebase them."""
+        per_head = self.num_experts_per_head
+        return self._run_heads(
+            tokens,
+            topk_ids - start * per_head,
+            topk_weights,
+            self.w13_weight[start * per_head : stop * per_head],
+            self.w2[start * per_head : stop * per_head],
+            (stop - start) * per_head,
+        )
+
     @torch._dynamo.disable()
     def forward(
         self,
@@ -256,17 +368,14 @@ class Magi2MultiHeadExperts(nn.Module):
         weights_3d = topk_weights.view(num_tokens, self.num_heads, -1)
         out = torch.empty_like(tokens_3d)
 
-        per_head = self.num_experts_per_head
         for start in range(0, self.num_heads, self.heads_per_call):
             stop = min(start + self.heads_per_call, self.num_heads)
-            chunk = self._run_heads(
+            chunk = self._run_head_range(
                 tokens_3d[:, start:stop].reshape(-1, self.head_dim),
-                # Ids carry the head offset, so rebase them onto the weight slice.
-                ids_3d[:, start:stop].reshape(-1, ids_3d.shape[-1]) - start * per_head,
+                ids_3d[:, start:stop].reshape(-1, ids_3d.shape[-1]),
                 weights_3d[:, start:stop].reshape(-1, weights_3d.shape[-1]),
-                self.w13_weight[start * per_head : stop * per_head],
-                self.w2[start * per_head : stop * per_head],
-                (stop - start) * per_head,
+                start=start,
+                stop=stop,
             )
             out[:, start:stop] = chunk.view(num_tokens, stop - start, self.head_dim)
         return out.reshape(-1, self.head_dim)
