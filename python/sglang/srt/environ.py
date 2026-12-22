@@ -678,6 +678,11 @@ class Envs:
     # Ragged verify takes its confidences from the online acceptance estimator even
     # when the draft checkpoint has a confidence head.
     SGLANG_DSPARK_USE_ONLINE_ESTIMATOR = EnvBool(False)
+    # Static verify: -1 disables capture, 0 gathers selected tokens only, >0
+    # also captures top-K. Intended for homogeneous greedy fixed-K batches;
+    # captured work runs on every static verify replay and non-matching batches
+    # (mixed K, sampling, token_ids_logprobs, watermark) fall back to eager.
+    SGLANG_NPU_DSV41_VERIFY_LOGPROB_GRAPH = EnvInt(-1)
     SGLANG_DSPARK_FOLDED_PROPOSAL = EnvBool(True)
     SGLANG_DSPARK_STACKED_CTX_KV = EnvBool(True)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
