@@ -4,22 +4,28 @@
 eager one goes in ``SGLANG_TUNED_EAGER_CONFIG``, the graph one in ``SGLANG_TUNED_GRAPH_CONFIG``.
 The server reads
 
-    metadata            ``mode``, ``tp_size``, ``architecture`` and ``fly_algorithm``
+    metadata            ``mode``, ``tp_size``, ``architecture``, ``fly_algorithm`` and the pins
     champions_by_size   ``size`` in bytes and ``champion`` of every row
     openers             per champion, the ``ScannedParams`` the tuner opened it with
 
 A table that does not fit this process is refused as a whole, with a warning, and the built-in
-all-reduce order stays. ``tuned_allreduce`` opens the champions and runs them.
+all-reduce order stays. A table measured on another AITER or SGLang commit is used, with one
+warning per pin. ``tuned_allreduce`` opens the champions and runs them.
 """
 
 from __future__ import annotations
 
+import functools
+import importlib.util
 import json
 import logging
+import os
 from typing import Any, Dict, Optional, Tuple
 
 import msgspec
 import torch
+
+from sglang.auto_tune.scan_comms import tree_commit
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +35,7 @@ class TuneTable(msgspec.Struct, frozen=True):
 
     source: str
     fly_algorithm: str
+    pins: Dict[str, str]  # package -> commit it was measured on
     rows: Tuple[Tuple[int, str], ...]  # (size in bytes, champion)
     openers: Dict[str, Dict[str, Any]]  # champion -> ScannedParams
 
@@ -41,6 +48,32 @@ def _architecture() -> str:
         return ""
     device = torch.cuda.current_device()
     return torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+
+
+@functools.cache
+def _running_commit(package: str) -> str:
+    """The commit of the checkout ``package`` is imported from, "unknown" outside a git tree."""
+    spec = importlib.util.find_spec(package)
+    if spec is None or not spec.origin:
+        return "unknown"
+    return tree_commit(os.path.dirname(os.path.realpath(spec.origin))) or "unknown"
+
+
+def _warn_on_other_pins(table: TuneTable) -> None:
+    """Warn once per process and pin when the table was measured on another commit than the one running.
+
+    The path is left out, so the eager and the graph table of one sweep give one warning per pin.
+    """
+    for package, measured in table.pins.items():
+        running = _running_commit(package)
+        if measured != running:
+            logger.warning_once(
+                "[AR] The all-reduce tune table was measured on %s %s, this server runs %s. "
+                "Its champions may not be the fastest here.",
+                package,
+                measured,
+                running,
+            )
 
 
 def _parse(path: str, world_size: int, mode: str) -> TuneTable:
@@ -81,7 +114,11 @@ def _parse(path: str, world_size: int, mode: str) -> TuneTable:
         raise ValueError(
             f"it does not say how to open {', '.join(unopenable)}: run the tuner again"
         )
-    return TuneTable(path, setup.get("fly_algorithm") or "mesh", rows, openers)
+    pins = {
+        package: setup.get(f"{package}_pin") or "unknown"
+        for package in ("aiter", "sglang")
+    }
+    return TuneTable(path, setup.get("fly_algorithm") or "mesh", pins, rows, openers)
 
 
 def load_tune_table(
@@ -91,7 +128,7 @@ def load_tune_table(
     if not path:
         return None
     try:
-        return _parse(path, world_size, mode)
+        table = _parse(path, world_size, mode)
     except (OSError, ValueError) as error:
         logger.warning(
             "[AR] Not using the %s tune table %s: %s. The built-in order stays.",
@@ -100,3 +137,5 @@ def load_tune_table(
             error,
         )
         return None
+    _warn_on_other_pins(table)
+    return table

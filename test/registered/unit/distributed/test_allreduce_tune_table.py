@@ -35,6 +35,8 @@ def summary(mode="eager", champions=((64, SMALL), (1024, LARGE)), **changes):
             "tp_size": "8",
             "architecture": "gfx950",
             "fly_algorithm": "mesh",
+            "aiter_pin": "aaa",
+            "sglang_pin": "bbb",
         },
         "champions_by_size": [
             {"size": size, "champion": name, "champion_us": 1.0}
@@ -90,11 +92,14 @@ class TableTestCase(CustomTestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = tmp.name
-        patcher = mock.patch.object(
-            allreduce_tune_table, "_architecture", return_value="gfx950"
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.running = {"aiter": "aaa", "sglang": "bbb"}
+        for name, value in (
+            ("_architecture", lambda: "gfx950"),
+            ("_running_commit", lambda package: self.running[package]),
+        ):
+            patcher = mock.patch.object(allreduce_tune_table, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def write(self, payload, name="summary.json"):
         path = os.path.join(self.dir, name)
@@ -141,6 +146,37 @@ class LoadTest(TableTestCase):
         self.refused(summary(champions=()), "no champions")
         with self.assertLogs(allreduce_tune_table.logger, "WARNING"):
             self.assertIsNone(load_tune_table(self.dir + "/missing", 8, "eager"))
+
+
+class PinTest(TableTestCase):
+    def warnings(self, *payloads):
+        """The pin warnings of loading ``payloads`` one after another. Every table must stay in use."""
+        logger = allreduce_tune_table.logger
+        with self.assertLogs(logger, "WARNING") as logs:
+            logger.warning("sentinel")  # assertLogs fails when nothing is logged
+            for payload in payloads:
+                mode = payload["metadata"]["mode"]
+                path = self.write(payload, f"{mode}.json")
+                self.assertIsNotNone(load_tune_table(path, 8, mode))
+        return logs.output[1:]
+
+    def test_the_measured_commits_give_no_warning(self):
+        self.assertEqual(self.warnings(summary()), [])
+
+    def test_each_other_pin_warns_once_over_both_tables_and_repeated_loads(self):
+        self.running = {"aiter": "once-a", "sglang": "once-b"}
+        warnings = self.warnings(summary(), summary("graph"), summary())
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("aiter aaa, this server runs once-a", warnings[0])
+        self.assertIn("sglang bbb, this server runs once-b", warnings[1])
+
+    def test_a_table_without_pins_says_unknown(self):
+        self.running = {"aiter": "none-a", "sglang": "none-b"}
+        payload = summary()
+        del payload["metadata"]["aiter_pin"], payload["metadata"]["sglang_pin"]
+        warnings = self.warnings(payload)
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("aiter unknown", warnings[0])
 
 
 class TunedAllReduceTest(TableTestCase):
