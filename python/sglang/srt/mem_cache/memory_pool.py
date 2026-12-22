@@ -558,9 +558,12 @@ class ReqToTokenPool:
         # Indices of reqs that already have a req_pool_idx and will reuse
         # their existing slot (e.g. chunked prefill continuing across chunks).
         reusing = [i for i, r in enumerate(reqs) if r.kv.holds_kv]
-        assert all(reqs[i].kv.kv_allocated_len > 0 for i in reusing), (
-            "a reused row must carry allocated KV"
-        )
+        # a streaming row can retain initialized recurrent state after its full-attention tail is evicted
+        assert all(
+            reqs[i].kv.kv_allocated_len > 0
+            or (reqs[i].kv.holds_mamba and not reqs[i].kv.mamba_needs_clear)
+            for i in reusing
+        ), "a reused row must carry allocated KV or initialized recurrent state"
 
         select_index = self.alloc_rows(len(reqs) - len(reusing))
         if select_index is None:
@@ -2037,7 +2040,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
 
         The req holds the authoritative buffer; this keeps the
         req_index_to_mamba_ping_pong_track_buffer_mapping in sync so that
-        set_mamba_track_indices_from_reqs reads correct slot indices.
+        the next device gather reads the correct slot indices.
         """
         if torch.is_tensor(value):
             req.kv.mamba_ping_pong_track_buffer[idx] = value
@@ -2283,6 +2286,10 @@ class KVCache(abc.ABC):
     def ensure_backed_tokens(self, num_tokens: int) -> None:
         """Back the first ``num_tokens`` slots of a post-capture pool before
         finalization."""
+        raise NotImplementedError(type(self).__name__)
+
+    def get_post_capture_buffer_spans(self) -> dict[int, int]:
+        """Return the finalized spans of the pool's post-capture allocations."""
         raise NotImplementedError(type(self).__name__)
 
     # Prepared before final KV sizing; reused by the host pool after resizing.
@@ -3201,6 +3208,9 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         """Token-count primitive shared by composite pools (e.g. SWA sub-pools)."""
         self._post_capture_owner.finalize(final_num_tokens)
         self.size = int(final_num_tokens)
+
+    def get_post_capture_buffer_spans(self) -> dict[int, int]:
+        return self._post_capture_owner.get_final_buffer_spans()
 
     @property
     def post_capture_backed_bytes(self) -> int:
@@ -5484,6 +5494,13 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         for owner, tokens_for in self._post_capture_owners:
             owner.finalize(tokens_for(final_num_tokens))
         self.size = int(final_num_tokens)
+
+    def get_post_capture_buffer_spans(self) -> dict[int, int]:
+        return {
+            ptr: span
+            for owner in self._post_capture_owners
+            for ptr, span in owner.get_final_buffer_spans().items()
+        }
 
     @property
     def post_capture_backed_bytes(self) -> int:

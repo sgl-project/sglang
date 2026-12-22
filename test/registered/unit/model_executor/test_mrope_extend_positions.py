@@ -34,7 +34,7 @@ def _mrope_batch(prefix, extend, *, mm=None, mirror=True, positions=None):
         prefix_lens=list(prefix),
         multimodal_inputs=mm if mm is not None else [None] * len(extend),
         dllm_config=None,
-        reqs=[SimpleNamespace(session=None) for _ in extend],
+        reqs=[SimpleNamespace(session=None, eviction_request=None) for _ in extend],
     )
     return fb, batch
 

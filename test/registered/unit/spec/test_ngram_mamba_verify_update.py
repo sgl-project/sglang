@@ -127,12 +127,18 @@ class TestPPReplaySSMVerifySourceRows(CustomTestCase):
                 torch.testing.assert_close(scatter.call_args.args[4], source_rows)
 
     def test_circular_commit_reads_pp_request_rows(self):
+        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+            GDNReplaySSMDispatcher,
+        )
         from sglang.srt.layers.attention.mamba.mamba2_metadata import (
             ForwardStateSlots,
         )
         from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
 
         target_worker = MagicMock()
+        target_worker.model_runner.attn_backend.replayssm_dispatcher = (
+            GDNReplaySSMDispatcher
+        )
         target_worker.model_runner.attn_backend.forward_state_slots.return_value = (
             ForwardStateSlots(
                 torch.tensor([5, 7], dtype=torch.int32),

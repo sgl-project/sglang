@@ -9,6 +9,7 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils.compile.sail_flags import filter_hgcc_flags
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_sm90_supported
 from sglang.srt.utils.device import is_sail
 
@@ -91,6 +92,29 @@ def _pick_inner_iter(
             if ni % larger == 0 and blocks >= 0.8 * slots * -(-blocks // slots):
                 return larger
     return it
+
+
+# Batch-invariant mode sums a row's selected key blocks in at most this many groups,
+# fixed by the block count; measured on MI350X, 4 runs prefill about as fast as the
+# default pick, while one block per group held 16x its transient partials.
+_BATCH_INVARIANT_MAX_GROUPS = 4
+
+
+def _batch_invariant_inner_iter(ni: int) -> int:
+    """The smallest divisor of ni that leaves at most _BATCH_INVARIANT_MAX_GROUPS
+    groups (ni is 33 for GLM-5.3-Flash's 2,048 + tail index columns, so not a power of 2)."""
+    lowest = -(-ni // _BATCH_INVARIANT_MAX_GROUPS)
+    return next(d for d in range(lowest, ni + 1) if ni % d == 0)
+
+
+def _sparse_fwd_inner_iter(
+    seq: int, ni: int, cu: int, block_per_cu: int, **pick_kwargs
+) -> int:
+    # A row's selected key blocks are summed in groups of inner_iter, so in
+    # batch-invariant mode the grouping must not follow the batch's token count.
+    if is_batch_invariant_mode_enabled():
+        return _batch_invariant_inner_iter(ni)
+    return _pick_inner_iter(seq, ni, cu, block_per_cu, **pick_kwargs)
 
 
 @tilelang.jit(
@@ -1288,7 +1312,7 @@ def tilelang_sparse_fwd(
                 block_I, threads, block_per_cu, cu = 64, 256, 1, 304
             ni = topk // block_I
             # Any divisor is measured on CUDA only; ROCm keeps trying ni, ni // 2, ...
-            inner_iter = _pick_inner_iter(
+            inner_iter = _sparse_fwd_inner_iter(
                 q.shape[0],
                 ni,
                 cu,
@@ -1319,7 +1343,7 @@ def tilelang_sparse_fwd(
                 else:
                     block_I, threads, block_per_cu, cu = 32, 128, 1, 304
                 ni = topk // block_I
-                inner_iter = _pick_inner_iter(q.shape[0], ni, cu, block_per_cu)
+                inner_iter = _sparse_fwd_inner_iter(q.shape[0], ni, cu, block_per_cu)
             kernel_partial = sparse_mla_fwd_decode_partial(
                 num_heads,
                 d_v,

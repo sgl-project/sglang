@@ -3,16 +3,19 @@ a violation, and the prefill budget's token-count questions price demands instea
 
 import unittest
 from array import array
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_prefill_memory_budget import (
     _cache,
+    _dllm_admission,
     _shared_allocator,
 )
 
+from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import InvariantCheckLevel, envs
-from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.scheduler_components.prefill_admission import AddReqResult
 from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
 )
@@ -27,6 +30,7 @@ from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingRequest
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.runtime_context import reset_context
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.dflash_info_v2 import _add_prealloc_pages
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -162,26 +166,57 @@ class TestPrefillBudgetPricesDemands(CustomTestCase):
                 self.assertFalse(fits(largest + 1, now))
 
 
-class TestDllmBlockWaitsWhenNoneFits(CustomTestCase):
-    """When no dLLM block fits a full FULL + window pool, the block size is zero,
-    so the request waits instead of being staged."""
-
-    def test_a_full_pool_leaves_no_block(self):
-        allocator = _shared_allocator()
-        budget = create_prefill_budget(allocator, _cache())
+class TestDllmBlockCapacity(CustomTestCase):
+    def test_full_pool_only_allows_a_retained_block(self):
+        allocator = _shared_allocator(pool_tokens=64)
+        self.addCleanup(reset_context)
+        cache = _cache()
+        cache.supports_swa = lambda: True
+        admission = _dllm_admission(allocator, cache, block_size=64)
+        budget = admission.adder.memory_budget
+        req = Req(
+            "block",
+            None,
+            array("q", [1] * 64),
+            SamplingParams(max_new_tokens=64),
+            dllm_config=DllmConfig("LowConfidence", {}, 64, 15, 2),
+        )
+        req.init_next_round_input()
+        self.assertTrue(budget.can_fit_block(req, width=64))
         while allocator.alloc(4) is not None:
             pass
         self.assertEqual(budget.largest_chunk_tokens(64), 0)
-        adder = SimpleNamespace(
-            memory_budget=budget,
-            dllm_config=SimpleNamespace(requires_separate_context_encoding=False),
-            rem_dllm_tokens=64,
-            dllm_block_size=64,
+        self.assertFalse(budget.can_fit_block(req, width=64))
+        self.assertEqual(admission.add_staged(req), AddReqResult.NO_TOKEN)
+        self.assertFalse(admission.adder.can_run_list)
+
+        req.dllm_incomplete_ids = array("q", [15] * 64)
+        req.kv.req_pool_idx = 1
+        req.init_next_round_input()
+        self.assertEqual(admission.add_staged(req), AddReqResult.CONTINUE)
+        self.assertEqual(admission.adder.can_run_list, [req])
+
+    def test_partial_page_fits_beside_both_current_and_committed_work(self):
+        allocator = _shared_allocator(page_size=4, pool_tokens=64)
+        self.addCleanup(reset_context)
+        budget = create_prefill_budget(allocator, _cache())
+        req = SimpleNamespace(
+            prefix_len=5,
+            full_untruncated_fill_ids=[0] * 13,
+            kv=SimpleNamespace(req_pool_idx=1),
         )
-        adder._get_dllm_remain_tokens_by_demand = MethodType(
-            PrefillAdder._get_dllm_remain_tokens_by_demand, adder
-        )
-        self.assertEqual(PrefillAdder._get_dllm_remain_tokens(adder), 0)
+        # Five cached positions leave three writable positions on the last page.
+        for current in (False, True):
+            with self.subTest(current=current):
+                budget.total_offset = 0 if current else 64
+                budget.current_offset = 64 if current else 0
+                for name, _ in budget.windows:
+                    budget.window_offsets[name] = budget.total_offset
+                    budget.window_current_offsets[name] = budget.current_offset
+                self.assertTrue(budget.can_fit_block(req, width=3, check_current=True))
+                self.assertFalse(budget.can_fit_block(req, width=4, check_current=True))
+                self.assertEqual(budget.can_fit_block(req, width=4), current)
+                self.assertEqual(budget.max_extend_tokens(req, limit=8), 3)
 
 
 class TestPlainTreeReclaimsADemand(CustomTestCase):

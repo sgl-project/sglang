@@ -181,13 +181,18 @@ class TestPPRowReuseOnDevice(CustomTestCase):
     hands R to the new owner meanwhile. Its read must still see the old owner."""
 
     SLEEP_CYCLES = 200_000_000
+    # Without the barrier the host must queue the reuse write before the read
+    # starts; a stall on a busy CI host outlasted SLEEP_CYCLES (~70 ms on a 5090).
+    RACE_READ_DELAY_CYCLES = 10 * SLEEP_CYCLES
 
     def setUp(self):
         super().setUp()
         enter_scope(self, published_topology(role="scheduler", pp_size=2))
         enter_scope(self, envs.SGLANG_FORCE_COARSE_WAR_BARRIER.override(False))
 
-    def _seen_by_running_chunk(self, *, barrier, reads_end_early):
+    def _seen_by_running_chunk(
+        self, *, barrier, reads_end_early, read_delay=SLEEP_CYCLES
+    ):
         schedule_stream = torch.cuda.Stream()
         forward_stream = torch.cuda.Stream()
         row = torch.zeros(1 << 16, dtype=torch.int32, device="cuda")
@@ -197,7 +202,7 @@ class TestPPRowReuseOnDevice(CustomTestCase):
         def launch_forward(batch):
             with torch.cuda.stream(forward_stream):
                 forward_stream.wait_stream(schedule_stream)
-                torch.cuda._sleep(self.SLEEP_CYCLES)
+                torch.cuda._sleep(read_delay)
                 seen[batch] = row.clone()
                 read_done = torch.cuda.Event()
                 read_done.record()
@@ -235,7 +240,11 @@ class TestPPRowReuseOnDevice(CustomTestCase):
         lands before the running chunk reads the row."""
         self.assertIn(
             NEW_OWNER,
-            self._seen_by_running_chunk(barrier=False, reads_end_early=True),
+            self._seen_by_running_chunk(
+                barrier=False,
+                reads_end_early=True,
+                read_delay=self.RACE_READ_DELAY_CYCLES,
+            ),
         )
 
 

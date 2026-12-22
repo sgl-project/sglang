@@ -12,7 +12,7 @@ import sys
 import tempfile
 import types
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -217,6 +217,7 @@ class TestDedicatedMetricsServer(CustomTestCase):
                         pass
 
                 with (
+                    ExitStack() as handlers,
                     patch.object(http_server, "app", fake_app),
                     patch.object(
                         http_server,
@@ -227,19 +228,6 @@ class TestDedicatedMetricsServer(CustomTestCase):
                             scheduler_info={},
                         ),
                     ),
-                    patch.object(http_server, "OpenAIServingCompletion"),
-                    patch.object(http_server, "OpenAIServingEmbedding"),
-                    patch.object(http_server, "CohereServingEmbedding"),
-                    patch.object(http_server, "OpenAIServingClassify"),
-                    patch.object(http_server, "OpenAIServingScore"),
-                    patch.object(http_server, "OpenAIServingDecisions"),
-                    patch.object(http_server, "OpenAIServingRerank"),
-                    patch.object(http_server, "OpenAIServingTokenize"),
-                    patch.object(http_server, "OpenAIServingDetokenize"),
-                    patch.object(http_server, "OpenAIServingTranscription"),
-                    patch.object(http_server, "OllamaServing"),
-                    patch.object(http_server, "AnthropicServing"),
-                    patch.object(http_server, "SystemOneServing"),
                     patch.object(
                         http_server,
                         "add_prometheus_middleware",
@@ -251,6 +239,22 @@ class TestDedicatedMetricsServer(CustomTestCase):
                     ) as mock_http_metrics,
                     patch.object(http_server, "_wait_and_warmup"),
                 ):
+                    for handler in (
+                        "OpenAIServingCompletion",
+                        "OpenAIServingEmbedding",
+                        "CohereServingEmbedding",
+                        "OpenAIServingClassify",
+                        "OpenAIServingScore",
+                        "OpenAIServingDecisions",
+                        "OpenAIServingRerank",
+                        "OpenAIServingTokenize",
+                        "OpenAIServingDetokenize",
+                        "OpenAIServingTranscription",
+                        "OllamaServing",
+                        "AnthropicServing",
+                        "SystemOneServing",
+                    ):
+                        handlers.enter_context(patch.object(http_server, handler))
                     # Set serving_chat_class on tokenizer_manager stub so OpenAI handlers initialize cleanly.
                     http_server._global_state.tokenizer_manager = SimpleNamespace(
                         serving_chat_class=lambda *a, **kw: SimpleNamespace(),
@@ -643,6 +647,8 @@ class TestMetricsPortReservation(unittest.TestCase):
         # Dual-stack --host :: serves both IPv6 [::1] and IPv4 127.0.0.1 scrapers.
         can_dual_stack = False
         try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as loopback:
+                loopback.bind(("::1", 0))
             with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
                 probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
                 probe.bind(("::", 0))

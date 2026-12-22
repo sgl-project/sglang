@@ -364,6 +364,43 @@ class TestDevicePoolGroup(CustomTestCase):
 
 
 class TestHybridDevicePoolAssembler(CustomTestCase):
+    def _register_mooncake_buffers(self, group):
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
+            MooncakeDirectLinker,
+        )
+
+        registrations = []
+        linker = SimpleNamespace(
+            pools=group.entry_map,
+            staging=None,
+            _register_buffer=lambda ptr, size: registrations.append((ptr, size)),
+        )
+        MooncakeDirectLinker.register_buffers(linker)
+        by_pointer = dict(registrations)
+        self.assertEqual(len(registrations), len(by_pointer))
+        return by_pointer
+
+    def test_mooncake_registers_dsa_indexer_and_packed_draft_spans(self):
+        from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+            _build_dsa_device_pool_group,
+        )
+
+        _, _, _, target, *_ = self._mamba_hybrid_fixture(dsa=True, draft_dsa=True)
+        _, _, _, draft, *_ = self._mamba_hybrid_fixture(dsa=True, draft_dsa=True)
+        spans = {}
+        for pool, kv_bytes, index_bytes in ((target, 18, 15), (draft, 12, 10)):
+            pool.post_capture_active = True
+            pool_spans = {
+                pool.kv_buffer[0].data_ptr(): kv_bytes,
+                pool.index_k_with_scale_buffer[0].data_ptr(): index_bytes,
+            }
+            pool._post_capture_owners = [
+                SimpleNamespace(get_final_buffer_spans=pool_spans.copy)
+            ]
+            spans.update(pool_spans)
+        group = _build_dsa_device_pool_group(target, 2, (draft,))
+        self.assertEqual(self._register_mooncake_buffers(group), spans)
+
     def test_mla_dedup_broadcasts_packed_draft_buffers_with_their_layer(self):
         """Dedup peers receive a packed MTP draft only through the broadcast of
         the transfer layer carrying it; that layer maps several buffers."""
@@ -700,6 +737,93 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             indexer = group.entry_map[PoolName.INDEXER]
             self.assertTrue(indexer.dcp_sharded)
             self.assertEqual(indexer.page_size, 1)
+
+    def test_mha_swa_direct_linker_pool_group(self):
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        kvcache = SWAKVPool(
+            size=6,
+            size_swa=6,
+            page_size=2,
+            dtype=torch.uint8,
+            head_num=1,
+            head_dim=3,
+            swa_attention_layer_ids=[4, 6],
+            full_attention_layer_ids=[5],
+            device="cpu",
+            enable_alt_stream=False,
+            kv_cache_layout="nhd",
+        )
+        draft = MHATokenToKVPool(
+            size=6,
+            page_size=2,
+            dtype=torch.uint8,
+            head_num=1,
+            head_dim=7,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
+            enable_alt_stream=False,
+            kv_cache_layout="nhd",
+        )
+        params = SimpleNamespace(
+            mtp_draft_device_pools=(), sidecar_draft_device_pools=(draft,)
+        )
+        group = resolve_hybrid_device_pool_group(
+            kvcache=kvcache,
+            page_size=2,
+            params=params,
+            components={ComponentType.FULL, ComponentType.SWA},
+        )
+        self.assertEqual(group.num_layers, 3)
+        self.assertEqual(
+            [group.entry_map[n].layer_mapping for n in (PoolName.KV, PoolName.SWA)],
+            [{1: (0, 1, 2, 3)}, {0: (0, 2), 2: (1, 3)}],
+        )
+        draft.follows_target_swa_ids = True
+        group = resolve_hybrid_device_pool_group(
+            kvcache=kvcache,
+            page_size=2,
+            params=params,
+            components={ComponentType.FULL, ComponentType.SWA},
+        )
+        self.assertEqual(
+            [group.entry_map[n].layer_mapping for n in (PoolName.KV, PoolName.SWA)],
+            [{1: (0, 1)}, {0: (0, 2), 2: (1, 3, 4, 5)}],
+        )
+        draft.post_capture_active = True
+        draft_spans = {
+            draft.k_buffer[0].data_ptr(): 28,
+            draft.v_buffer[0].data_ptr(): 28,
+        }
+        draft._post_capture_owner = SimpleNamespace(
+            get_final_buffer_spans=draft_spans.copy
+        )
+        for follows_swa in (False, True):
+            with self.subTest(follows_swa=follows_swa):
+                draft.follows_target_swa_ids = follows_swa
+                group = resolve_hybrid_device_pool_group(
+                    kvcache=kvcache,
+                    page_size=2,
+                    params=params,
+                    components={ComponentType.FULL, ComponentType.SWA},
+                )
+                # Fused K/V views share storage, which Mooncake registers once.
+                target_storages = (
+                    buffer.untyped_storage()
+                    for pool in (kvcache.full_kv_pool, kvcache.swa_kv_pool)
+                    for buffer in (*pool.k_buffer, *pool.v_buffer)
+                )
+                expected = {
+                    storage.data_ptr(): storage.nbytes() for storage in target_storages
+                }
+                self.assertEqual(
+                    self._register_mooncake_buffers(group), expected | draft_spans
+                )
+        draft_spans.pop(draft.v_buffer[0].data_ptr())
+        with self.assertRaisesRegex(RuntimeError, "Missing post-capture buffer span"):
+            self._register_mooncake_buffers(group)
 
 
 if __name__ == "__main__":
