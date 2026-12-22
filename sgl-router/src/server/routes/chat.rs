@@ -826,19 +826,18 @@ async fn lookup_prefix_matches(
         }
         // Without usable indexer inputs, try the in-process radix tree.
         None => {
-            let lookup = ctx
-                .radix_tree_prefix_provider
-                .as_ref()
-                .zip(tokens)
-                .and_then(|(provider, tokens)| {
-                    provider.match_request_tokens(&tokens.ids, namespace)
-                });
-            // Without a tree there is no lookup, so no span.
-            if let Some(lookup) = &lookup {
-                let span = spans::prefix_lookup_span("internal");
-                spans::set_prefix_lookup(&span, lookup.query_blocks, Ok(&lookup.outcome));
+            // Without a tree or tokens there is no lookup, so no span.
+            match ctx.radix_tree_prefix_provider.as_ref().zip(tokens) {
+                Some((provider, tokens)) => {
+                    let span = spans::prefix_lookup_span("internal");
+                    let lookup = provider.match_request_tokens(&tokens.ids, namespace);
+                    if let Some(lookup) = &lookup {
+                        spans::set_prefix_lookup(&span, lookup.query_blocks, Ok(&lookup.outcome));
+                    }
+                    lookup
+                }
+                None => None,
             }
-            lookup
         }
     };
     Ok(signal)
