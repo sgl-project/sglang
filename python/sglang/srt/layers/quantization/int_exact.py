@@ -220,6 +220,20 @@ class IntExactLinearMethod(LinearMethodBase):
         return y.view(*x.shape[:-1], layer.weight.shape[0])
 
 
+def request_problem(
+    return_sampling_mask: Any, sampling_params: Any
+) -> Optional[str]:
+    """Why int_exact cannot serve a request, or None: options the exact sampler does not
+    implement, which would move the whole batch onto the default sampler."""
+    masks = return_sampling_mask
+    if masks is True or (isinstance(masks, list) and any(masks)):
+        return "return_sampling_mask"
+    params = sampling_params if isinstance(sampling_params, list) else [sampling_params]
+    if any(isinstance(p, dict) and p.get("watermark") is not None for p in params):
+        return "watermark"
+    return None
+
+
 # --- exact forwards of RMSNorm, SiluAndMul and RotaryEmbedding ---
 
 
