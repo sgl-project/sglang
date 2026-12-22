@@ -142,6 +142,8 @@ class Gemma4UnifiedForConditionalGeneration(Gemma4ForConditionalGeneration):
     vision tower and conformer audio tower for the encoder-free embedders.
     """
 
+    vision_weight_prefixes = ()
+
     @classmethod
     def build_mm_input_validator(cls, hf_config) -> Optional[MultimodalInputValidator]:
         if hf_config.vision_config is None:
