@@ -329,10 +329,11 @@ def _hip_int4_w4a16_defaults_eligible(
     dtype: Optional[str],
     block_shape: Optional[List[int]],
     has_zp: Optional[bool],
+    device_index: Optional[int],
 ) -> bool:
     """Restrict untuned defaults to measured symmetric int4 shapes on gfx950.
 
-    Unknown zero-point presence preserves the existing policy.
+    Unknown zero-point presence or execution device preserves the existing policy.
     """
     return (
         _is_hip
@@ -345,7 +346,8 @@ def _hip_int4_w4a16_defaults_eligible(
         and not get_exec().deterministic.enable_deterministic_inference
         and _parse_triton_major_minor(triton.__version__)
         in _HIP_INT4_W4A16_TRITON_FAMILIES
-        and _is_gfx95
+        and device_index is not None
+        and is_gfx95_supported(device_index)
     )
 
 
@@ -419,8 +421,10 @@ def try_get_optimal_moe_config(
     per_channel_quant: bool = False,
     return_down_config: bool = False,
     has_zp: Optional[bool] = None,
+    device_index: Optional[int] = None,
 ):
-    """has_zp: whether either GEMM's weights have zero points; None if unknown."""
+    """has_zp: whether either GEMM's weights have zero points; None if unknown.
+    device_index: the GPU that runs the GEMMs; None if unknown."""
     from sglang.srt.layers.moe.moe_runner.triton_utils import (
         get_config,
         get_config_lookup,
@@ -469,6 +473,7 @@ def try_get_optimal_moe_config(
             dtype,
             block_shape,
             has_zp,
+            device_index,
         ):
             config, default_down_config = _get_hip_int4_w4a16_default_configs(M, E)
         else:

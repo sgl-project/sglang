@@ -530,6 +530,7 @@ def _prepare_fused_moe_run(
         per_channel_quant=per_channel_quant,
         return_down_config=True,
         has_zp=has_zp,
+        device_index=hidden_states.device.index,
     )
     # Copy config to avoid mutating the lru_cached dict returned by
     # get_moe_configs; we pop USE_TMA below.

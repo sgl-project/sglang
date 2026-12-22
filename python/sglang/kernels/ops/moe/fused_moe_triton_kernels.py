@@ -1125,7 +1125,7 @@ def invoke_fused_moe_kernel(
             use_int8_w8a16=use_int8_w8a16,
             # This kernel iterates over logical K, not the int4 packed width.
             even_Ks=A.shape[1] % config["BLOCK_SIZE_K"] == 0,
-            INT4_LOAD_PACKED_ONCE=use_int4_w4a16 and is_gfx95_supported(),
+            INT4_LOAD_PACKED_ONCE=use_int4_w4a16 and is_gfx95_supported(A.device.index),
             **config,
         )
 
