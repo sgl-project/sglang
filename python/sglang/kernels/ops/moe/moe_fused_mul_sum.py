@@ -86,7 +86,6 @@ def moe_fused_mul_sum_kernel(
 
 def _heuristic_config(
     num_tokens: int,
-    top_k: int,
     size: int,
     element_size: int,
 ):
@@ -95,37 +94,17 @@ def _heuristic_config(
     is_sm90_plus = major is not None and major >= 9
     is_sm80_before = major is None or major < 8
 
-    if is_sm90_plus:
-        # SM90/SM100+: prefer small tiles + many CTAs.
-        if is_fp32:
-            BLOCK_M = 1 if num_tokens <= 4 else 2
-        else:
-            if num_tokens <= 4:
-                BLOCK_M = 1
-            elif num_tokens <= 128:
-                BLOCK_M = 2
-            else:
-                BLOCK_M = 4
-    elif is_fp32:
-        if num_tokens <= 4:
-            BLOCK_M = 1
-        elif num_tokens <= 32:
-            BLOCK_M = 2
-        elif num_tokens <= 128:
-            BLOCK_M = 4
-        else:
-            BLOCK_M = 4
+    if num_tokens <= 4:
+        BLOCK_M = 1
+    elif is_sm90_plus:
+        # SM90 and later prefer small tiles and more CTAs.
+        BLOCK_M = 2 if is_fp32 or num_tokens <= 128 else 4
+    elif num_tokens <= 32:
+        BLOCK_M = 2
+    elif is_fp32 or num_tokens <= 128:
+        BLOCK_M = 4
     else:
-        if num_tokens <= 4:
-            BLOCK_M = 1
-        elif num_tokens <= 32:
-            BLOCK_M = 2
-        elif num_tokens <= 128:
-            BLOCK_M = 4
-        elif num_tokens <= 1024:
-            BLOCK_M = 16
-        else:
-            BLOCK_M = 8
+        BLOCK_M = 16 if num_tokens <= 1024 else 8
 
     if is_fp32:
         max_block_k = 256
@@ -142,14 +121,9 @@ def _heuristic_config(
     else:
         num_warps = max(4, min(16, total // 256))
 
-    if is_sm80_before:
+    if is_sm80_before or is_sm90_plus:
         num_warps = min(num_warps, 8)
-        num_stages = 2
-    elif is_sm90_plus:
-        num_warps = min(num_warps, 8)
-        num_stages = 4 if total <= 2048 else 2
-    else:
-        num_stages = 4 if total <= 2048 else 2
+    num_stages = 2 if is_sm80_before or total > 2048 else 4
 
     return BLOCK_M, BLOCK_K, num_warps, num_stages
 
@@ -202,7 +176,6 @@ def moe_fused_mul_sum(
     if not isinstance(inputs, FakeTensor):
         BLOCK_M, BLOCK_K, num_warps, num_stages = _heuristic_config(
             num_tokens,
-            top_k,
             size,
             inputs.element_size(),
         )
