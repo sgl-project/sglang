@@ -78,6 +78,37 @@ _TORCH_DTYPE_TO_ATEN = {
 }
 
 
+def _fullmesh_to_ccu_indices(
+    topk_ids: torch.Tensor,
+    x_active_mask: Optional[torch.Tensor],
+    local_expert_num: int,
+    ep_world_size: int,
+) -> torch.Tensor:
+    # Fullmesh returns (rank_id, token_id, topk_id) triples; CCU consumes
+    # rank-local positions in stable expert order as a flat int32 tensor.
+    shape = topk_ids.shape
+    expert = topk_ids.reshape(-1).to(torch.int64)
+    if x_active_mask is None:
+        active = torch.ones_like(expert, dtype=torch.bool)
+    else:
+        active = x_active_mask.reshape(-1, 1).expand(-1, shape[1]).reshape(-1)
+    num_experts = local_expert_num * ep_world_size
+    sort_key = torch.where(active, expert, torch.full_like(expert, num_experts))
+    # The keys are small non-negative ints, exact in float32.
+    order = torch.argsort(sort_key.float(), stable=True)
+    sorted_pos = torch.empty_like(order)
+    sorted_pos[order] = torch.arange(expert.numel(), device=expert.device)
+    expert_rank = torch.div(expert, local_expert_num, rounding_mode="floor")
+    rank_for_count = torch.where(active, expert_rank, ep_world_size)
+    counts = (
+        rank_for_count.unsqueeze(1)
+        == torch.arange(ep_world_size + 1, device=expert.device)
+    ).sum(dim=0)[:ep_world_size]
+    rank_start = counts.cumsum(0) - counts
+    flat = sorted_pos - rank_start[expert_rank]
+    return flat.masked_fill(~active, 0).to(torch.int32).reshape(-1)
+
+
 class AscendOpsDispatchOutput(NamedTuple):
     """Dispatcher output shared by the Ascend execution paths."""
 
@@ -482,6 +513,15 @@ class AscendOpsDispatcher(BaseDispatcher):
         self, hidden_states: torch.Tensor, state: _MC2State
     ) -> torch.Tensor:
         """Run ``npu_moe_distribute_combine_v2`` for the batch dispatched last."""
+        assist_info = state.assist_info_for_combine
+        ops_config = self.moe_ascend_ops_config
+        if ops_config.ll_combine_alg == "ccu" and ops_config.ll_dispatch_alg != "ccu":
+            assist_info = _fullmesh_to_ccu_indices(
+                state.topk_ids,
+                state.x_active_mask,
+                self.num_experts // self.ep_size,
+                self.ep_size,
+            )
         copy_args = (
             {"copy_expert_num": self.copy_expert_num, "ori_x": state.copy_expert_input}
             if state.copy_expert_input is not None
@@ -490,7 +530,7 @@ class AscendOpsDispatcher(BaseDispatcher):
         combined = torch_npu.npu_moe_distribute_combine_v2(
             hidden_states,
             state.topk_ids,
-            state.assist_info_for_combine,
+            assist_info,
             state.ep_send_counts,
             state.topk_weights,
             self._get_ep_comm_name(),
