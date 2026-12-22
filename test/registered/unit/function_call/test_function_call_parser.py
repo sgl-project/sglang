@@ -919,6 +919,28 @@ class TestPythonicDetector(unittest.TestCase):
         self.assertEqual(json.loads(result.calls[0].parameters), {"location": "Tokyo"})
 
 
+    def test_keyword_whitespace_around_equals(self):
+        """Spaces before '=' in keyword arguments produce the same Python AST
+        and must be detected and parsed identically to key=val."""
+        for op in ("=", "= ", " = ", " ="):
+            text = f'[get_weather(location{op}"Tokyo"), search(query="Tokyo")]'
+            self.assertTrue(self.detector.has_tool_call(text), f"failed for op={op!r}")
+
+            result = self.detector.detect_and_parse(text, self.tools)
+            self.assertEqual([c.name for c in result.calls], ["get_weather", "search"])
+            self.assertEqual(json.loads(result.calls[0].parameters), {"location": "Tokyo"})
+            self.assertEqual(json.loads(result.calls[1].parameters), {"query": "Tokyo"})
+
+        spaced = '[get_weather( location = "Tokyo" , unit = "celsius" )]'
+        self.assertTrue(self.detector.has_tool_call(spaced))
+        res_stream = self.detector.parse_streaming_increment(spaced, self.tools)
+        self.assertEqual([c.name for c in res_stream.calls], ["get_weather"])
+        self.assertEqual(
+            json.loads(res_stream.calls[0].parameters),
+            {"location": "Tokyo", "unit": "celsius"},
+        )
+
+
 class TestMistralDetector(unittest.TestCase):
     def setUp(self):
         """Set up test tools and detector for Mistral format testing."""
