@@ -868,6 +868,8 @@ class TestNpuDcpInt8(CustomTestCase):
         torch.testing.assert_close(rope[:, 0], self.rope[loc], atol=0, rtol=0)
 
     def test_decode_and_verify_match_physical_page_reference(self):
+        self.query = torch.randn(4, 96, 512).bfloat16() * 0.05
+        self.query_rope = torch.randn(4, 96, 64).bfloat16() * 0.05
         topk = torch.tensor(
             [[5, -1, 0], [1, 7, 4], [-1, -1, -1], [0, -1, 6]], dtype=torch.int32
         )
@@ -887,7 +889,7 @@ class TestNpuDcpInt8(CustomTestCase):
                 )
                 with patch.object(
                     _dsa_dcp, "sparse_flash_attention", side_effect=self._attention
-                ):
+                ) as kernel:
                     out, lse = forward_dcp_sparse_attention(
                         q_nope=self.query,
                         q_rope=self.query_rope,
@@ -904,6 +906,12 @@ class TestNpuDcpInt8(CustomTestCase):
                         fp8_attention=quant,
                     )
                 quant.assert_not_called()
+                for name in ("query", "query_rope"):
+                    padded = kernel.call_args.kwargs[name]
+                    self.assertEqual(padded.shape[1], 128)
+                    self.assertFalse(padded[:, 96:].any())
+                self.assertEqual(out.shape, self.query.shape)
+                self.assertEqual(lse.shape, self.query.shape[:2])
                 tables = (
                     md.dcp_spec_block_tables
                     if mode == "verify"
@@ -1031,10 +1039,10 @@ class TestNpuDcpInt8(CustomTestCase):
         tables = torch.tensor([[3, 1], [6, 2], [5, 4], [1, 7]], dtype=torch.int32)
         lengths = torch.tensor([6, 5, 0, 8], dtype=torch.int32)
 
-        def run(device):
+        def run(device, heads):
             return forward_dcp_sparse_attention(
-                q_nope=self.query.to(device),
-                q_rope=self.query_rope.to(device),
+                q_nope=self.query.repeat(1, heads // 2, 1).to(device),
+                q_rope=self.query_rope.repeat(1, heads // 2, 1).to(device),
                 k_nope=self.cache.to(device),
                 k_rope=None,
                 topk_indices=topk.to(device),
@@ -1049,13 +1057,19 @@ class TestNpuDcpInt8(CustomTestCase):
                 scaling=0.1,
             )
 
-        with patch.object(
-            _dsa_dcp, "sparse_flash_attention", side_effect=self._attention
-        ):
-            expected_out, expected_lse = run("cpu")
-        out, lse = run("npu")
-        torch.testing.assert_close(out.cpu(), expected_out, atol=0.01, rtol=0.02)
-        torch.testing.assert_close(lse.cpu(), expected_lse, atol=0.01, rtol=0.01)
+        for heads in (2, 96):
+            with self.subTest(heads=heads):
+                with patch.object(
+                    _dsa_dcp, "sparse_flash_attention", side_effect=self._attention
+                ):
+                    expected_out, expected_lse = run("cpu", heads)
+                out, lse = run("npu", heads)
+                torch.testing.assert_close(
+                    out.cpu(), expected_out, atol=0.01, rtol=0.02
+                )
+                torch.testing.assert_close(
+                    lse.cpu(), expected_lse, atol=0.01, rtol=0.01
+                )
 
 
 class TestNpuDcpBufferAndLseHelpers(CustomTestCase):
