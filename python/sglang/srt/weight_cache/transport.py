@@ -10,6 +10,8 @@ import socket
 import struct
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, Dict, List, MutableMapping, Optional, Sequence, Tuple
 
 import torch
@@ -317,26 +319,22 @@ class TorchIpcTransportBackend(WeightCacheTransportBackend):
         return MultiprocessingSerializer.deserialize(entry["handle"])
 
 
-class VmmFdTransportBackend(WeightCacheTransportBackend):
+class VmmWeightStorage:
     """Share weights as device VMM allocations passed as POSIX file descriptors.
 
     Daemon (``for_export`` + ``prepare_export``): copy every storage into a
     few large device-local allocations that can be exported as POSIX fds
     (layout in ``vmm_layout``), dropping its reference to each original once
-    it is copied. Each ``fetch_state`` gets the layout, then one freshly
-    exported fd per allocation over ``SCM_RIGHTS``.
+    it is copied. Each reader gets a fresh fd per allocation.
 
-    Engine (``recv_fetch_state_response`` + ``import_tensor``): reserve one
+    Engine (``_map_imported`` + ``import_tensor``): reserve one
     virtual address range, import and map every allocation into it, and build
     the tensors on top. The driver frees an allocation only after all
     of its mappings and handles are released, so the engine's mappings keep
     its weights valid even if the daemon exits. ``close`` unmaps them and
-    frees the address range; the IPC loader calls it only when a load fails,
-    since the tensors of a loaded model do not own the mappings (they stay
-    until the process exits).
+    frees the address range. The IPC loader only closes it before any tensors
+    may reference its mappings. After that the mappings stay until process exit.
     """
-
-    name = VMM_FD_BACKEND
 
     def __init__(
         self,
@@ -345,8 +343,13 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         prop: Any = None,
         granularity: int = 0,
         max_alloc_bytes: int = VMM_FD_MAX_ALLOC_BYTES,
+        read_only_cuda_imports: bool = True,
     ):
-        self._driver = HipVmmDriver() if is_hip() else CudaVmmDriver()
+        self._driver = (
+            HipVmmDriver()
+            if is_hip()
+            else CudaVmmDriver(read_only=read_only_cuda_imports)
+        )
         # Daemon-side allocation parameters, filled in by for_export().
         self._device = device
         self._prop = prop
@@ -366,22 +369,22 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         return len(self._alloc_sizes)
 
     @classmethod
-    def for_export(cls, device_id: int) -> VmmFdTransportBackend:
-        """Daemon-side backend for ``device_id``.
+    def for_export(cls, device_id: int) -> VmmWeightStorage:
+        """Daemon-side storage for ``device_id``.
 
         Creates and exports one granule as a probe, so a GPU or driver that
         cannot share POSIX-fd VMM memory fails before the model is loaded.
         """
-        backend = cls(device=torch.device("cuda", device_id))
-        driver = backend._driver
-        backend._prop = driver.prop(device_id)
-        backend._granularity = driver.granularity(backend._prop)
-        handle = driver.create(backend._granularity, backend._prop)
+        storage = cls(device=torch.device("cuda", device_id))
+        driver = storage._driver
+        storage._prop = driver.prop(device_id)
+        storage._granularity = driver.granularity(storage._prop)
+        handle = driver.create(storage._granularity, storage._prop)
         try:
             os.close(driver.export_fd(handle))
         finally:
             driver.release(handle)
-        return backend
+        return storage
 
     def prepare_export(
         self, state_tensors: MutableMapping[str, Tuple[torch.Tensor, bool]]
@@ -497,58 +500,33 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
                 largest_alloc,
             )
 
-    def _export_fds(self) -> List[int]:
-        """Export a fresh POSIX fd per allocation; the caller closes them."""
-        fds: List[int] = []
+    @property
+    def allocation_sizes(self) -> list[int]:
+        return self._alloc_sizes.copy()
+
+    @contextmanager
+    def export_fds(self) -> Iterator[list[int]]:
+        """Keep fresh descriptors open for one response, including its header."""
+        fds = []
         try:
             for handle in self._handles:
                 fds.append(self._driver.export_fd(handle))
-        except BaseException:
-            for fd in fds:
-                os.close(fd)
-            raise
-        return fds
-
-    def send_fetch_state_response(
-        self,
-        conn: socket.socket,
-        *,
-        config: Dict[str, Any],
-        entries: Dict[str, Dict[str, Any]],
-        pid: int,
-        preloaded_weights_bytes: int = 0,
-    ) -> None:
-        response = {
-            "status": "ok",
-            "config": config,
-            "entries": entries,
-            "pid": pid,
-            "transport_backend": self.name,
-            "preloaded_weights_bytes": preloaded_weights_bytes,
-            "allocation_sizes": list(self._alloc_sizes),
-        }
-        fds = self._export_fds()
-        try:
-            send_msg(conn, response)
-            send_fds(conn, fds)
+            yield fds
         finally:
             for fd in fds:
                 os.close(fd)
 
-    def recv_fetch_state_response(
-        self, sock: socket.socket, result: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        sizes = result.get("allocation_sizes")
-        # Reject a bad layout before reading any fd. Closing the socket makes
-        # the kernel drop the fds still queued on it.
-        validate_vmm_layout(result["entries"], sizes)
+    def send_fds(self, conn: socket.socket) -> None:
+        with self.export_fds() as fds:
+            send_fds(conn, fds)
+
+    def receive_fds(self, sock: socket.socket, sizes: Sequence[int]) -> None:
         fds = recv_fds(sock, len(sizes))
         try:
             self._map_imported(fds, sizes)
         finally:
             for fd in fds:
                 os.close(fd)
-        return result
 
     def _map_imported(self, fds: Sequence[int], sizes: Sequence[int]) -> None:
         """Import each allocation and map them into a contiguous address range."""
@@ -623,6 +601,76 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         reservation, self._reservation = self._reservation, None
         if reservation is not None:
             reservation.close()
+
+
+class VmmFdTransportBackend(WeightCacheTransportBackend):
+    """Serve the named-tensor fetch_state RPC over one set of VMM allocations."""
+
+    name = VMM_FD_BACKEND
+
+    def __init__(self, *, storage: Optional[VmmWeightStorage] = None, **storage_kwargs):
+        if storage is None:
+            # Legacy CUDA clients can mutate weights. HIP imports stay read-only.
+            storage = VmmWeightStorage(read_only_cuda_imports=False, **storage_kwargs)
+        elif storage_kwargs:
+            raise TypeError("Pass either a VMM storage or its allocation options")
+        self.storage = storage
+
+    @classmethod
+    def for_export(cls, device_id: int) -> VmmFdTransportBackend:
+        return cls(storage=VmmWeightStorage.for_export(device_id))
+
+    @property
+    def num_allocations(self) -> int:
+        return self.storage.num_allocations
+
+    @property
+    def exported_bytes(self) -> int:
+        return self.storage.exported_bytes
+
+    def prepare_export(
+        self, state_tensors: MutableMapping[str, Tuple[torch.Tensor, bool]]
+    ) -> Dict[str, Dict[str, Any]]:
+        return self.storage.prepare_export(state_tensors)
+
+    def send_fetch_state_response(
+        self,
+        conn: socket.socket,
+        *,
+        config: Dict[str, Any],
+        entries: Dict[str, Dict[str, Any]],
+        pid: int,
+        preloaded_weights_bytes: int = 0,
+    ) -> None:
+        response = {
+            "status": "ok",
+            "config": config,
+            "entries": entries,
+            "pid": pid,
+            "transport_backend": self.name,
+            "preloaded_weights_bytes": preloaded_weights_bytes,
+            "allocation_sizes": self.storage.allocation_sizes,
+        }
+        # Export every FD before reporting success to the client.
+        with self.storage.export_fds() as fds:
+            send_msg(conn, response)
+            send_fds(conn, fds)
+
+    def recv_fetch_state_response(
+        self, sock: socket.socket, result: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        sizes = result.get("allocation_sizes")
+        # Reject a bad layout before reading any fd. Closing the socket makes
+        # the kernel drop the fds still queued on it.
+        validate_vmm_layout(result["entries"], sizes)
+        self.storage.receive_fds(sock, sizes)
+        return result
+
+    def import_tensor(self, entry: Dict[str, Any]) -> torch.Tensor:
+        return self.storage.import_tensor(entry)
+
+    def close(self) -> None:
+        self.storage.close()
 
 
 def resolve_daemon_transport(requested: Optional[str]) -> str:

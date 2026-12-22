@@ -48,11 +48,11 @@ from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     checkpoint_weights_iterator,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     RESIDENT,
     ComponentResidencyError,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     is_fsdp_managed_module,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
@@ -947,7 +947,7 @@ class PlainStateDictComponentLoader(WeightOverrideComponentLoader):
 class ImageProcessorLoader(ComponentLoader):
     """Loader for image processor."""
 
-    component_names = ["image_processor"]
+    component_names = ["image_processor", "feature_extractor"]
     expected_library = "transformers"
 
     def load_customized(
