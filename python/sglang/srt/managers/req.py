@@ -860,9 +860,9 @@ class Req(ReqDllmMixin):
         return len(self.origin_input_ids) + len(self.output_ids)
 
     @property
-    def blocks_cache_flush(self) -> bool:
-        """A continuation can depend on session state before it borrows a row."""
-        return self.kv.holds_kv or (
+    def requires_session_state(self) -> bool:
+        """Consumed history can outlive the entire attention tail."""
+        return (
             self.eviction_request is not None
             and self.eviction_request.physical_start > 0
         )

@@ -45,6 +45,9 @@ class ListKind(enum.Enum):
     DEFERRED = enum.auto()
 
 
+# A paused reset can leave replayable requests in these queues.
+WAITING_KINDS = (ListKind.WAITING, ListKind.DLLM)
+
 PD_KINDS = frozenset(
     {
         ListKind.PD_BOOTSTRAP,

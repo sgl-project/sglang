@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import logging
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, List, Mapping, Optional, Sequence
 
 from sglang.srt.beam_search.fork import free_member_rows
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req, RetractionAction
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components.exit_ledger import record_exit
+from sglang.srt.managers.scheduler_components.request_list import (
+    WAITING_KINDS,
+    ListKind,
+    ReqList,
+)
 from sglang.srt.managers.utils import make_abort_req
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import (
@@ -81,6 +86,18 @@ class RequestRetirer:
             make_abort_req(req, finished_reason=finished_reason), req
         )
         self.release(req, checkpoint=checkpoint)
+
+    def abort_on_cache_reset(self, lists: Mapping[ListKind, ReqList]) -> None:
+        """Retire waiters whose next step needs the state about to be erased."""
+        for kind in WAITING_KINDS:
+            waiters = lists.get(kind, ())
+            for req in [r for r in waiters if r.requires_session_state]:
+                reason = FINISH_ABORT(
+                    "Cache reset discarded the state required to continue this session. "
+                    "Close the session and start a new one.",
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                )
+                self.abort(req, reason=reason, finished_reason=reason.to_json())
 
     def retire_unadmitted(self, req: Req) -> None:
         """Finish a request rejected before it was queued. It holds no device KV,

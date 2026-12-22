@@ -367,6 +367,7 @@ from sglang.srt.managers.scheduler_components.recv_skipper import (
     SchedulerRecvSkipper,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
+    WAITING_KINDS,
     IndexedReqList,
     KeyedReqList,
     ListKind,
@@ -7415,10 +7416,11 @@ class Scheduler(
                 ListKind.DEFERRED,
             }
         if ignore_waiting:
-            # Pausing leaves both request rows and session dependencies live.
-            for kind in (ListKind.WAITING, ListKind.DLLM):
+            # Requests with their own rows must drain before reset. Rowless
+            # waiters that depend on the cache retire only if reset proceeds.
+            for kind in WAITING_KINDS:
                 busy_lists.discard(kind)
-                idle &= not any(r.blocks_cache_flush for r in lists.get(kind, ()))
+                idle &= not any(r.kv.holds_kv for r in lists.get(kind, ()))
         idle &= not any(lists.get(name) for name in busy_lists)
 
         if not for_health_check:
@@ -7584,6 +7586,8 @@ class Scheduler(
         if pp_all_idle or self.is_fully_idle(ignore_waiting=self.pause_state.paused):
             self.cur_batch_for_debug = None
             self.last_batch = None
+            if self.pause_state.paused:
+                self.request_retirer.abort_on_cache_reset(self.request_lists())
             if self.uocr_runtime is not None:
                 # Before the pool clear, which returns the retained windows' KV.
                 self._abort_uocr_doc_windows(

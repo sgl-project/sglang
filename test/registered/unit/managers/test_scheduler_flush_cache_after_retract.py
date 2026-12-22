@@ -1,9 +1,10 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
     enter_scope,
@@ -25,13 +26,18 @@ from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
     ListKind,
+    move,
 )
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
+from sglang.srt.managers.scheduler_components.weight_updater import (
+    SchedulerWeightUpdaterManager,
+)
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.session.attention_eviction import AttentionEvictionState
+from sglang.srt.session.session_controller import Session
+from sglang.test.scheduler_test_utils import release_only_retirer
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -47,13 +53,10 @@ def _make_req(is_retracted: bool, holds_kv: bool = False) -> Req:
 class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
     """Regression coverage for flush_cache() no-oping while the engine is paused.
 
-    With generation paused and running_batch drained, nothing in waiting_queue
-    holds KV/pool state: neither requests pause_generation(mode="retract") just
-    moved there, nor requests that were never scheduled at all. The latter are
-    always present under high concurrency (in-flight targets exceed engine
-    parallelism), where gating the flush on them starves weight updates until
-    the caller's retry budget times out (reproduced in RL training at 512
-    in-flight requests)."""
+    A paused update can leave hundreds of replayable requests queued.
+    Waiting for those requests to drain would starve the update. A queued
+    request that owns a row must still prevent reset.
+    """
 
     def _new_scheduler(self) -> Scheduler:
         enter_scope(self, published_topology())
@@ -95,6 +98,8 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
             send_abort=None,
         )
         scheduler.tree_cache = MagicMock()
+        scheduler.request_retirer = release_only_retirer(scheduler.tree_cache)
+        scheduler.request_retirer.send_abort_output = MagicMock()
         scheduler.req_to_token_pool = MagicMock()
         scheduler.token_to_kv_pool_allocator = MagicMock()
         scheduler.draft_worker = None
@@ -115,21 +120,51 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         self.assertFalse(scheduler.flush_cache())
         scheduler.tree_cache.reset.assert_not_called()
 
-    def test_paused_flush_protects_rowless_continuation_with_empty_tail(self):
+    def test_paused_reset_retires_only_continuations_that_need_the_old_state(self):
         scheduler = self._new_scheduler()
-        req = _make_req(is_retracted=False)
-        scheduler.waiting_queue = [req]
-        for consumed in (128, 0):
-            state = AttentionEvictionState(physical_tokens=consumed)
+        queue = scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
+        continuation, first, replay = (_make_req(False) for _ in range(3))
+        for req, consumed in ((continuation, 128), (first, 0)):
+            req.session = Session(256, streaming=True, attention_eviction=True)
+            req.session._inflight_req = req
+            state = req.session.eviction_state
+            state.physical_tokens = consumed
             req.eviction_request = state.prepare(
                 [1], [[consumed]] * 3, evict_to=None, prefill_only=False
             )
             self.assertEqual(req.eviction_request.previous_committed_len, 0)
             self.assertFalse(req.kv.holds_kv)
-            self.assertEqual(scheduler.flush_cache(empty_cache=False), consumed == 0)
-            if consumed:
-                scheduler.tree_cache.reset.assert_not_called()
+        move([continuation, first, replay], queue)
+
+        scheduler.running_batch.is_empty.return_value = False
+        self.assertFalse(scheduler.flush_cache(empty_cache=False))
+        self.assertEqual(list(queue), [continuation, first, replay])
+        self.assertTrue(continuation.session._inflight)
+        scheduler.tree_cache.reset.assert_not_called()
+
+        scheduler.running_batch.is_empty.return_value = True
+        with get_parallel().override(tp_group=SimpleNamespace(cpu_group=None)):
+            updater = SchedulerWeightUpdaterManager(
+                tp_worker=MagicMock(),
+                draft_worker=None,
+                memory_saver_adapter=None,
+                flush_cache=scheduler.flush_cache,
+                is_fully_idle=scheduler.is_fully_idle,
+                scheduler=scheduler,
+            )
+        result = updater.flush_cache_after_weight_update(
+            SimpleNamespace(flush_cache=True, torch_empty_cache=False), True, "updated"
+        )
+        self.assertEqual(result, (True, "updated"))
         scheduler.tree_cache.reset.assert_called_once()
+        self.assertEqual(list(queue), [first, replay])
+        self.assertTrue(first.session._inflight)
+        self.assertFalse(continuation.session._inflight)
+        self.assertIsNone(continuation.eviction_request)
+        send = scheduler.request_retirer.send_abort_output
+        send.assert_called_once()
+        self.assertIs(send.call_args.args[1], continuation)
+        self.assertEqual(send.call_args.args[0].finished_reason["status_code"], 503)
 
     def test_flush_refuses_dllm_block_between_overlap_steps(self):
         scheduler = self._new_scheduler()
