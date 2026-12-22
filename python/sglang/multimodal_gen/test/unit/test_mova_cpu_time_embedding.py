@@ -70,9 +70,18 @@ def test_unquantized_linear_cpu_amx_weight_packing_defaults_true(monkeypatch):
         "_amx_process_weight_after_loading",
         lambda layer, names: calls.append((layer, names)),
     )
-    layer = torch.nn.Module()
-    linear.UnquantizedLinearMethod().process_weights_after_loading(layer)
+    layer = linear.LinearBase(32, 32)
+    assert layer.use_cpu_amx_weight_packing is True
+    layer.quant_method.process_weights_after_loading(layer)
     assert calls == [(layer, ["weight"])]
+
+
+def test_unquantized_linear_cpu_amx_weight_packing_requires_attribute(monkeypatch):
+    monkeypatch.setattr(linear, "USE_CPU_AMX", True)
+    with pytest.raises(AttributeError, match="use_cpu_amx_weight_packing"):
+        linear.UnquantizedLinearMethod().process_weights_after_loading(
+            torch.nn.Module()
+        )
 
 
 def test_mova_only_disables_cpu_time_projection_packing(monkeypatch):

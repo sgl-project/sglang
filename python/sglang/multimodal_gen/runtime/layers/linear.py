@@ -474,7 +474,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
         set_weight_attrs(weight, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if USE_CPU_AMX and getattr(layer, "use_cpu_amx_weight_packing", True):
+        if USE_CPU_AMX and layer.use_cpu_amx_weight_packing:
             _amx_process_weight_after_loading(layer, ["weight"])
 
     def apply(
