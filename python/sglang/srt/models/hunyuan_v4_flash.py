@@ -78,6 +78,9 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
+from sglang.srt.models.deepseek_common.attention_forward_methods import (
+    AttnForwardMethod,
+)
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
 )
@@ -99,7 +102,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     should_skip_vision_tower,
 )
-from sglang.srt.utils import BumpAllocator
+from sglang.srt.utils import BumpAllocator, is_npu
 
 logger = logging.getLogger(__name__)
 
@@ -164,21 +167,48 @@ class _MRopePositionStore:
 class _RowLayout:
     """Per query row: owning batch entry and logical position."""
 
-    def __init__(self, forward_batch: ForwardBatch, metadata, num_rows: int):
+    def __init__(
+        self,
+        forward_batch: ForwardBatch,
+        metadata,
+        num_rows: int,
+        kv_page_size: int = 64,
+        page_table: Optional[torch.Tensor] = None,
+    ):
         mode = forward_batch.forward_mode
         device = forward_batch.seq_lens.device
         if mode.is_decode_or_idle():
-            lengths = metadata.get_seqlens_int32()[:num_rows].to(torch.int64)
+            if metadata is not None:
+                lengths = metadata.get_seqlens_int32()[:num_rows].to(torch.int64)
+            else:
+                lengths = forward_batch.seq_lens[:num_rows].to(torch.int64)
             row_to_batch = torch.arange(num_rows, device=device)
         else:
-            lengths = metadata.get_seqlens_expanded()[:num_rows].to(torch.int64)
             if mode.is_target_verify():
                 row_to_batch = torch.arange(num_rows, device=device)
             else:
+                extend_lens = forward_batch.extend_seq_lens.to(torch.int64)
                 row_to_batch = torch.repeat_interleave(
                     torch.arange(forward_batch.batch_size, device=device),
-                    forward_batch.extend_seq_lens.to(torch.int64),
+                    extend_lens,
                     output_size=num_rows,
+                )
+            lengths = None
+            if metadata is not None:
+                try:
+                    lengths = metadata.get_seqlens_expanded()[:num_rows].to(torch.int64)
+                except NotImplementedError:
+                    lengths = None
+            if lengths is None:
+                extend_lens = forward_batch.extend_seq_lens.to(torch.int64)
+                starts = torch.cumsum(extend_lens, 0) - extend_lens
+                prefix_lens = (
+                    forward_batch.seq_lens[: forward_batch.batch_size].to(torch.int64)
+                    - extend_lens
+                )
+                token_idx = torch.arange(num_rows, device=device, dtype=torch.int64)
+                lengths = (
+                    prefix_lens[row_to_batch] + (token_idx - starts[row_to_batch]) + 1
                 )
         self.lengths = lengths
         self.positions = (lengths - 1).contiguous()
@@ -186,45 +216,91 @@ class _RowLayout:
         self.row_to_batch = row_to_batch
         self.metadata = metadata
         self.num_rows = num_rows
+        self.kv_page_size = kv_page_size
+        self._page_table = page_table
+
+    def _get_page_table_1(self) -> Optional[torch.Tensor]:
+        if self.metadata is None:
+            return None
+        try:
+            return self.metadata.get_page_table_1()
+        except NotImplementedError:
+            return None
+
+    def get_page_table(self) -> torch.Tensor:
+        if self._page_table is not None:
+            return self._page_table
+        return self.metadata.get_page_table_64()
 
     @property
     def max_tokens(self) -> int:
         """Token columns the page tables can address for every row."""
-        table = self.metadata.get_page_table_1()
+        table = self._get_page_table_1()
         if table is not None:
             return table.shape[1]
-        return self.metadata.get_page_table_64().shape[1] * 64
+        return self.get_page_table().shape[1] * self.kv_page_size
 
     def slots(self, logical: torch.Tensor, rows: Optional[torch.Tensor] = None):
         """Physical KV slots of logical token positions (int64, clamped in range).
 
         Decode CUDA graphs drop the page_size=1 table, so fall back to the
-        64-token page table."""
+        paged table."""
         if rows is None:
             rows = self.row_to_batch
         rows = rows.reshape(rows.shape + (1,) * (logical.ndim - rows.ndim))
         safe = logical.clamp_min(0)
-        table = self.metadata.get_page_table_1()
+        table = self._get_page_table_1()
         if table is not None:
             return table[rows, safe.clamp_max(table.shape[1] - 1)].to(torch.int64)
-        pages = self.metadata.get_page_table_64()
-        page = (safe // 64).clamp_max(pages.shape[1] - 1)
-        return pages[rows, page].to(torch.int64) * 64 + safe % 64
+        pages = self.get_page_table()
+        page = (safe // self.kv_page_size).clamp_max(pages.shape[1] - 1)
+        return (
+            pages[rows, page].to(torch.int64) * self.kv_page_size
+            + safe % self.kv_page_size
+        )
 
 
-def _row_layout(forward_batch: ForwardBatch, metadata, num_rows: int) -> _RowLayout:
-    """The row layout is the same for every layer of a forward pass; the model
-    resets `forward_batch.hy4f_layouts` at the start of each pass."""
+def _get_indexer_layout(
+    layer_id: int, forward_batch: ForwardBatch, num_rows: int
+) -> _RowLayout:
+    """Resolve `_RowLayout` for both CUDA DSA backends and Ascend NPU backends."""
+    attn_backend = get_attn_backend()
     cache = forward_batch.hy4f_layouts
-    key = (id(metadata.attn_metadata), num_rows)
+    try:
+        metadata = attn_backend.get_indexer_metadata(layer_id, forward_batch)
+    except NotImplementedError:
+        metadata = None
+    if metadata is not None:
+        key = (id(metadata.attn_metadata), num_rows)
+        layout = cache.get(key)
+        if layout is None:
+            kv_page_size = getattr(metadata.attn_metadata, "page_size", 0) or 64
+            layout = cache[key] = _RowLayout(
+                forward_batch, metadata, num_rows, kv_page_size=kv_page_size
+            )
+        return layout
+    fwd_meta = attn_backend.forward_metadata
+    key = (id(fwd_meta), num_rows)
     layout = cache.get(key)
     if layout is None:
-        layout = cache[key] = _RowLayout(forward_batch, metadata, num_rows)
+        kv_page_size = getattr(attn_backend, "page_size", 128) or 128
+        layout = cache[key] = _RowLayout(
+            forward_batch,
+            None,
+            num_rows,
+            kv_page_size=kv_page_size,
+            page_table=fwd_meta.block_tables,
+        )
     return layout
 
 
 def _ragged_offsets(layout: "_RowLayout") -> Optional[torch.Tensor]:
-    if layout.metadata.topk_transform_method != TopkTransformMethod.RAGGED:
+    if layout.metadata is None:
+        return None
+    if (
+        getattr(layout.metadata, "topk_transform_method", None)
+        != TopkTransformMethod.RAGGED
+    ):
         return None
     offsets = layout.metadata.attn_metadata.topk_indices_offset[: layout.num_rows]
     return offsets.to(torch.int64).contiguous()
@@ -244,15 +320,16 @@ class FlashWindowIndexer(nn.Module):
         num_rows = q_lora.shape[0]
         if forward_batch.forward_mode.is_idle() or num_rows == 0:
             return q_lora.new_full((num_rows, self.index_topk), -1, dtype=torch.int32)
-        metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
-        layout = _row_layout(forward_batch, metadata, num_rows)
+        layout = _get_indexer_layout(layer_id, forward_batch, num_rows)
         return indexpool_kernels.window_indices(
             layout.positions.contiguous(),
-            metadata.get_page_table_64(),
+            layout.get_page_table(),
             layout.row_to_batch.contiguous(),
             _ragged_offsets(layout),
             self.window,
             self.index_topk,
+            kv_page_size=layout.kv_page_size,
+            logical_only=is_npu(),
         )
 
 
@@ -409,13 +486,18 @@ class FlashIndexPool(nn.Module):
         raw_buf = self._raw_key_buffer(raw_key_proj.device)
         buf, page_size = self._index_buffer()
         rows = raw_key_proj.shape[0]
+        seq_lens = (
+            layout.metadata.get_seqlens_int32()[:rows]
+            if layout.metadata is not None
+            else layout.lengths[:rows].to(torch.int32)
+        )
         indexpool_kernels.indexpool_decode_update(
             raw_key_proj,
             self.token_key_norm.weight,
             self.token_key_norm.eps,
             forward_batch.out_cache_loc[:rows],
-            layout.metadata.get_seqlens_int32()[:rows],
-            layout.metadata.get_page_table_64(),
+            seq_lens,
+            layout.get_page_table(),
             raw_buf,
             *self._transposed_weights(),
             self.intra_group_ape,
@@ -426,6 +508,7 @@ class FlashIndexPool(nn.Module):
             page_size,
             rope_xyz=self.rope_store.buffer if self.rope_store is not None else None,
             mrope_section=self.mrope_section,
+            kv_page_size=layout.kv_page_size,
         )
 
     def _update_cache(self, keys, forward_batch, layout: "_RowLayout"):
@@ -515,15 +598,17 @@ class FlashIndexPool(nn.Module):
             else:
                 num_groups = max(int(positions.max().item()) // self.ratio, 1)
         # flashinfer's top-k needs aligned rows; padded columns score -inf.
-        num_groups = triton.cdiv(num_groups, 128) * 128
-        pages = layout.metadata.get_page_table_64()
+        use_cuda = q_fp8.is_cuda and not is_npu()
+        if use_cuda:
+            num_groups = triton.cdiv(num_groups, 128) * 128
+        pages = layout.get_page_table()
         row_to_batch = layout.row_to_batch.contiguous()
         buf, page_size = self._index_buffer()
         count = min(self.group_budget, num_groups)
         rows = positions.shape[0]
         chunk = max(1, self._LOGITS_BUDGET // (4 * num_groups)) if not decode else rows
 
-        if decode and count > 0:
+        if decode and count > 0 and use_cuda:
             from flashinfer.topk import top_k_ragged_transform
 
             # Decode CUDA graphs size the logits for the longest context; select
@@ -567,6 +652,7 @@ class FlashIndexPool(nn.Module):
                 buf,
                 page_size,
                 num_groups,
+                kv_page_size=layout.kv_page_size,
             )
             return _topk(logits, count)
 
@@ -590,6 +676,8 @@ class FlashIndexPool(nn.Module):
             row_to_batch,
             _ragged_offsets(layout),
             self.index_topk,
+            kv_page_size=layout.kv_page_size,
+            logical_only=is_npu(),
         )
 
     def _query_rope_positions(self, positions, layout: "_RowLayout"):
@@ -606,8 +694,7 @@ class FlashIndexPool(nn.Module):
         num_rows = q_lora.shape[0]
         if forward_batch.forward_mode.is_idle() or num_rows == 0:
             return q_lora.new_full((num_rows, self.index_topk), -1, dtype=torch.int32)
-        metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
-        layout = _row_layout(forward_batch, metadata, num_rows)
+        layout = _get_indexer_layout(layer_id, forward_batch, num_rows)
         raw_key_proj, head_weights = self._project_key_and_head_weights(x)
         if forward_batch.forward_mode.is_decode():
             self._decode_update_cache(raw_key_proj, forward_batch, layout)
@@ -641,9 +728,11 @@ def _topk(logits: torch.Tensor, k: int):
     if logits.shape[1] <= k:
         idx = torch.arange(logits.shape[1], device=logits.device)
         return logits, idx.expand(logits.shape[0], -1).contiguous()
-    import flashinfer
+    if logits.is_cuda and not is_npu():
+        import flashinfer
 
-    return flashinfer.top_k(logits, k)
+        return flashinfer.top_k(logits, k)
+    return torch.topk(logits, k, dim=-1, sorted=False)
 
 
 def layout_clamp(slots: torch.Tensor, size: int) -> torch.Tensor:
@@ -969,7 +1058,7 @@ class FlashEngram(nn.Module):
         if hidden.shape[0] == 0:
             return hidden
         table = self.multi_head_embedding
-        if table.weight.numel() and hidden.is_cuda:
+        if table.weight.numel() and hidden.is_cuda and not is_npu():
             x = hy4_flash_engram_lookup(
                 hashes,
                 table.head_start,
@@ -991,7 +1080,7 @@ class FlashEngram(nn.Module):
                 torch.cat([p.bias for p in self.key_projs] + [self.value_proj.bias]),
             )
         kv = _maybe_all_reduce(F.linear(x, *self._fused_kv))
-        if hidden.is_cuda:
+        if hidden.is_cuda and not is_npu():
             return hy4_flash_engram_combine(
                 kv,
                 hidden,
@@ -1129,6 +1218,15 @@ class HYV4FlashAttention(HYV4Attention):
     def should_run_indexer(self, prev_topk_indices=None) -> bool:
         return True
 
+    def dispatch_attn_forward_method(self, forward_batch):
+        if is_npu():
+            # Route NPU Hy4-Flash through the absorbed MLA forward path so
+            # FlashIndexPool/FlashWindowIndexer, gated MLA, and learnable sinks
+            # all execute via AscendAttnBackend.forward_sparse.
+            self.current_attention_backend = "ascend"
+            return AttnForwardMethod.MLA
+        return super().dispatch_attn_forward_method(forward_batch)
+
     @property
     def out_norm(self):
         return self.post_proj_norm
@@ -1239,7 +1337,9 @@ class HYV4FlashMoE(nn.Module):
             correction_bias=self.gate.e_score_correction_bias,
             quant_config=quant_config,
             routed_scaling_factor=self.routed_scaling_factor,
-            apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
+            apply_routed_scaling_factor_on_output=(
+                self.experts.should_fuse_routed_scaling_factor_in_topk or is_npu()
+            ),
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
@@ -1391,8 +1491,12 @@ class HYV4FlashDecoderLayer(nn.Module):
     ):
         """`pending` is the previous layer's (mlp output, post gates, deferred out
         norm); its iHC post is fused into this layer's iHC pre when possible."""
-        defer_norm = ihc_fuses_out_norm(
-            hidden_states.shape[0], single_pass=self.ihc_single_pass
+        defer_norm = (
+            hidden_states.is_cuda
+            and not is_npu()
+            and ihc_fuses_out_norm(
+                hidden_states.shape[0], single_pass=self.ihc_single_pass
+            )
         )
         if pending is not None and self.engram_layer is not None:
             hidden_states = self._finish_post(hidden_states, pending)

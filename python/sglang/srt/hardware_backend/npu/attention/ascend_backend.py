@@ -123,6 +123,36 @@ def _is_ngram_verify(spec_info: Optional[SpecInput]) -> bool:
     )
 
 
+def _apply_sparse_attn_sink(
+    attn_out: torch.Tensor,
+    softmax_max: torch.Tensor,
+    softmax_sum: torch.Tensor,
+    attn_sink: torch.Tensor,
+    num_q_heads: int,
+) -> torch.Tensor:
+    """Apply learnable attention sinks via exact LSE rescaling:
+    out_sink = out * sigmoid(lse - sink), where lse = softmax_max + log(softmax_sum).
+    """
+    num_tokens = attn_out.shape[0]
+    lse = softmax_max.float() + torch.log(softmax_sum.float())
+    lse_sq = lse.squeeze()
+    if lse_sq.ndim == 1:
+        lse_2d = lse_sq.reshape(num_tokens, -1)
+    elif lse_sq.shape[0] == num_tokens:
+        lse_2d = lse_sq
+    elif lse_sq.shape[1] == num_tokens:
+        lse_2d = lse_sq.transpose(0, 1)
+    else:
+        lse_2d = lse.reshape(num_tokens, -1)
+    lse_2d = lse_2d[:, :num_q_heads]
+    sink = attn_sink.to(device=attn_out.device, dtype=torch.float32).reshape(
+        1, num_q_heads
+    )
+    scale = torch.sigmoid(lse_2d - sink)
+    scale = torch.where(torch.isfinite(lse_2d), scale, torch.zeros_like(scale))
+    return (attn_out.float() * scale.unsqueeze(-1)).to(attn_out.dtype)
+
+
 def _expand_dsa_sparse_indices(topk_indices: torch.Tensor) -> torch.Tensor:
     """Expand [T, K] to [T, 1, K] for NPU sparse attention."""
     if topk_indices.dim() == 2:
@@ -2275,6 +2305,7 @@ class AscendAttnBackend(AttentionBackend):
         scaling,
         actual_seq_qlen,
         actual_seq_lengths_kv,
+        attn_sink: Optional[torch.Tensor] = None,
     ):
         # Before arch35, sparse attention requires a power-of-two head group.
         # Arch35 supports K3.1's 96 query heads without padding.
@@ -2285,7 +2316,13 @@ class AscendAttnBackend(AttentionBackend):
         if head_padding:
             q_nope = torch.nn.functional.pad(q_nope, (0, 0, 0, head_padding))
             q_pe = torch.nn.functional.pad(q_pe, (0, 0, 0, head_padding))
-        attn_out, _, _ = torch_npu.npu_sparse_flash_attention(
+        if attn_sink is not None:
+            from sgl_kernel_npu.operators.attention import sparse_flash_attention
+
+            sfa_fn = sparse_flash_attention
+        else:
+            sfa_fn = torch_npu.npu_sparse_flash_attention
+        attn_out, softmax_max, softmax_sum = sfa_fn(
             query=q_nope,
             key=k_nope,
             value=k_nope,
@@ -2305,9 +2342,15 @@ class AscendAttnBackend(AttentionBackend):
             layout_kv="PA_BSND",
             sparse_mode=3,
             attention_mode=2,
-            return_softmax_lse=False,
+            return_softmax_lse=attn_sink is not None,
         )
-        return attn_out[:, :num_q_heads] if head_padding else attn_out
+        if head_padding:
+            attn_out = attn_out[:, :num_q_heads]
+        if attn_sink is not None:
+            attn_out = _apply_sparse_attn_sink(
+                attn_out, softmax_max, softmax_sum, attn_sink, num_q_heads
+            )
+        return attn_out
 
     def _forward_fp8_sparse(
         self,
@@ -2321,7 +2364,12 @@ class AscendAttnBackend(AttentionBackend):
         *,
         block_table,
         tile_size=None,
+        attn_sink: Optional[torch.Tensor] = None,
     ):
+        if attn_sink is not None:
+            raise NotImplementedError(
+                "Ascend FP8 sparse attention does not support learnable attention sinks yet."
+            )
         if self.qk_rope_head_dim == 0 and (
             packed_kv.dtype == torch.int8 or is_npu_arch35()
         ):
@@ -2458,6 +2506,7 @@ class AscendAttnBackend(AttentionBackend):
         q_rope: Optional[torch.Tensor] = None,
         k_rope: Optional[torch.Tensor] = None,
         topk_indices: torch.Tensor = None,
+        attn_sink: Optional[torch.Tensor] = None,
     ):
 
         is_prefill = (
@@ -2512,7 +2561,16 @@ class AscendAttnBackend(AttentionBackend):
                 q_pe = q_nope.new_zeros((q.shape[0], layer.tp_q_head_num, 64))
 
         # The token shard replaces the query lengths, built once per forward.
+        # Only apply it when the caller actually token-sharded `q` (DSA_NPU
+        # path); head-sharded MLA callers (e.g. Hy4-Flash) pass the full
+        # unsharded query batch with `q.shape[0] == plan.num_tokens`.
         dsa_token_shard_plan = get_dsa_token_shard_plan(forward_batch)
+        if (
+            dsa_token_shard_plan is not None
+            and q.shape[0] == dsa_token_shard_plan.num_tokens
+            and dsa_token_shard_plan.rows != dsa_token_shard_plan.num_tokens
+        ):
+            dsa_token_shard_plan = None
         dsa_token_shard_qlen = None
         if dsa_token_shard_plan is not None:
             dsa_token_shard_qlen = dsa_token_shard_cumulative_query_lens(
@@ -2635,6 +2693,7 @@ class AscendAttnBackend(AttentionBackend):
                     actual_seq_qlen,
                     actual_seq_lengths_kv,
                     block_table=self.forward_metadata.block_tables,
+                    attn_sink=attn_sink,
                 )
             else:
                 attn_out = self._forward_unquantized_sparse(
@@ -2646,6 +2705,7 @@ class AscendAttnBackend(AttentionBackend):
                     scaling=layer.scaling,
                     actual_seq_qlen=actual_seq_qlen,
                     actual_seq_lengths_kv=actual_seq_lengths_kv,
+                    attn_sink=attn_sink,
                 )
 
         return attn_out
@@ -2747,6 +2807,7 @@ class AscendAttnBackend(AttentionBackend):
                 q_rope,
                 k_rope,
                 topk_indices,
+                attn_sink=kwargs.get("attn_sink") if sinks is None else sinks,
             )
         if (
             forward_batch.forward_mode.is_target_verify()
@@ -4675,6 +4736,7 @@ class AscendAttnBackend(AttentionBackend):
                 q_rope,
                 k_rope,
                 topk_indices,
+                attn_sink=kwargs.get("attn_sink") if sinks is None else sinks,
             )
 
         if (
