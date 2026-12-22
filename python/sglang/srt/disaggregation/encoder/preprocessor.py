@@ -48,6 +48,9 @@ from sglang.srt.multimodal.processors.glm4v import (
     split_glm_video_items,
 )
 from sglang.srt.multimodal.processors.qwen_vl import preprocess_video
+from sglang.srt.multimodal.qwen_vl_media_processing import (
+    resolve_video_image_factor,
+)
 from sglang.srt.runtime_context import (
     get_device,
     get_mm,
@@ -549,9 +552,15 @@ class EncoderPreprocessor:
         try:
             video_processor_kwargs = {}
             if "qwen" in self.model_type:
+                model_config = getattr(self, "model_config", None)
+                image_factor = resolve_video_image_factor(
+                    self, getattr(model_config, "hf_config", None)
+                )
                 video_processed = [
                     await preprocess_video(
-                        video, video_config=self.vision_config.get("video", {})
+                        video,
+                        image_factor=image_factor,
+                        video_config=self.vision_config.get("video", {}),
                     )
                     for video in video_items
                 ]

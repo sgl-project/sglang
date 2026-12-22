@@ -67,6 +67,7 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     is_qwen4_vl_processor,
     normalize_qwen_chat_messages,
     preprocess_video_sync,
+    resolve_video_image_factor,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     smart_nframes as smart_nframes,
@@ -237,11 +238,15 @@ async def preprocess_video(
 
 
 def preprocess_videos_sync(
-    videos, video_config: dict, retry_on_cpu_after_gpu_oom: bool
+    videos,
+    video_config: dict,
+    retry_on_cpu_after_gpu_oom: bool,
+    image_factor: int = IMAGE_FACTOR,
 ):
     return [
         preprocess_video_sync(
             video,
+            image_factor=image_factor,
             video_config=video_config,
             retry_on_cpu_after_gpu_oom=retry_on_cpu_after_gpu_oom,
         )
@@ -1387,6 +1392,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             mrope_positions = mrope_positions.squeeze(1)
         return input_ids_list, offsets, mrope_positions, mrope_position_delta
 
+    def _video_image_factor(self) -> int:
+        return resolve_video_image_factor(self._processor, self.hf_config)
+
     async def _preprocess_videos(self, videos):
         """Sample and resize a request's videos in one job, so none waits holding frames."""
         return await self.video_preprocess_executor.run_to_completion(
@@ -1395,6 +1403,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 videos,
                 self.video_config,
                 self.retry_on_cpu_after_gpu_oom,
+                image_factor=self._video_image_factor(),
             ),
         )
 
