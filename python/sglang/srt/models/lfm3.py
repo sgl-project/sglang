@@ -634,12 +634,13 @@ class Lfm3ShortConv(nn.Module):
             scratch_rows = torch.arange(bs, dtype=torch.int32, device=proj.device)
         scratch_rows = scratch_rows[:bs]
         # Step t's post-token state is the last K-1 inputs ending at token t:
-        # columns t+1 .. t+K-1 of [state | bx]. Write each step's window into
-        # the speculative tape because the tape's step rows may alias.
+        # columns t+1 .. t+K-1 of [state | bx]. Write all steps into the
+        # speculative tape in one indexed launch. Overlapping tape columns hold
+        # the same bx values, so the deduplicated view stays consistent.
         post = full.unfold(-1, K - 1, 1)[:, :, 1 : 1 + T, :]
-        post = post.to(intermediate_conv_window.dtype)
-        for t in range(T):
-            intermediate_conv_window[scratch_rows, t].copy_(post[:, :, t, :])
+        post = post.permute(0, 2, 1, 3).to(intermediate_conv_window.dtype)
+        steps = torch.arange(T, device=post.device)
+        intermediate_conv_window[scratch_rows[:, None], steps[None, :]] = post
         return out
 
     def _conv_decode(
