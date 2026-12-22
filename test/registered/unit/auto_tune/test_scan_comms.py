@@ -116,6 +116,46 @@ class ForwardingClassTest(CustomTestCase):
         self.assertEqual(row["status"], "planned")
 
 
+class InheritedCollectiveTest(CustomTestCase):
+    """A class that declares no collective takes the one of its base class in the same module, and no other."""
+
+    SOURCE = (
+        "class FlyQuickAllReduce:\n"
+        "    def allreduce(self, inp, out):\n"
+        "        pass\n"
+        "class QuickAllReduceInt4(FlyQuickAllReduce):\n"
+        "    def __init__(self, *, algorithm='mesh', **kwargs):\n"
+        "        super().__init__(algorithm=algorithm, **kwargs)\n"
+        "class SubAllReduce(RemoteAllReduce):\n"
+        "    pass\n"
+        "class LoopAllReduce(OtherAllReduce):\n"
+        "    pass\n"
+        "class OtherAllReduce(LoopAllReduce):\n"
+        "    pass\n"
+    )
+
+    def found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            comms = Path(tmp) / SGLANG_COMMS
+            comms.mkdir(parents=True)
+            (comms / "fly.py").write_text(self.SOURCE)
+            scan = scan_sglang(tmp)
+        return {item.qualname.rsplit(".", 1)[-1]: item.methods for item in scan.found}
+
+    def test_a_subclass_takes_the_collective_of_its_base_in_the_same_module(self):
+        found = self.found()
+        self.assertEqual(found["QuickAllReduceInt4"], ("allreduce",))
+        self.assertEqual(found["FlyQuickAllReduce"], ("allreduce",))
+
+    def test_a_base_imported_from_another_module_is_not_followed(self):
+        self.assertEqual(self.found()["SubAllReduce"], ())
+
+    def test_bases_that_name_each_other_end_without_a_collective(self):
+        found = self.found()
+        self.assertEqual(found["LoopAllReduce"], ())
+        self.assertEqual(found["OtherAllReduce"], ())
+
+
 class QuickReduceEnvironmentTest(CustomTestCase):
     """A QuickReduce module is built under the variables it reads itself, which the scan takes from its source."""
 

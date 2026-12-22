@@ -531,14 +531,15 @@ def _read_source(
     env = _env_name(tree, QR_ENV)
     cast_env = _env_name(tree, QR_CAST_ENV)
     regimes.extend(module_regimes)
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
             matched = QUANT_CLASS.search(node.name)
             quant = matched.group(1).upper() if matched else ""
             if quant:
                 fly.append(quant)
-            if _is_communicator(node, callable_methods):
-                methods = _comm_methods(node, callable_methods)
+            if _is_communicator(node, callable_methods, classes):
+                methods = _class_methods(node, classes, callable_methods)
                 hip = HIP_QR_METHOD in methods
                 found.append(
                     FoundComm(
@@ -620,13 +621,47 @@ def _comm_methods(
     return select_methods(names)
 
 
+def _class_methods(
+    node: ast.ClassDef,
+    classes: Dict[str, ast.ClassDef],
+    callable_methods: Sequence[str],
+    seen: Tuple[str, ...] = (),
+) -> Tuple[str, ...]:
+    """The collective methods of a class: its own, else those of its first base class in this module that has any."""
+    return _comm_methods(node, callable_methods) or _inherited_methods(
+        node, classes, callable_methods, seen
+    )
+
+
+def _inherited_methods(
+    node: ast.ClassDef,
+    classes: Dict[str, ast.ClassDef],
+    callable_methods: Sequence[str],
+    seen: Tuple[str, ...],
+) -> Tuple[str, ...]:
+    """The methods of the first base class of ``node`` defined in the same module that has a collective, up its bases.
+
+    Only a base named by a plain name is followed: one imported from another module is not in ``classes``.
+    """
+    for base in node.bases:
+        if not isinstance(base, ast.Name) or base.id in seen or base.id not in classes:
+            continue
+        methods = _class_methods(
+            classes[base.id], classes, callable_methods, (*seen, base.id)
+        )
+        if methods:
+            return methods
+    return ()
+
+
 def _is_communicator(
     node: ast.ClassDef,
     callable_methods: Sequence[str],
+    classes: Dict[str, ast.ClassDef],
 ) -> bool:
     if node.name.startswith("_") or node.name in SKIP_CLASSES:
         return False
-    if _comm_methods(node, callable_methods):
+    if _class_methods(node, classes, callable_methods):
         return True
     return bool(COMM_NAME.search(node.name) or QUANT_CLASS.search(node.name))
 

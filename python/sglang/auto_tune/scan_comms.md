@@ -16,7 +16,7 @@ flowchart TD
     cls -- no --> drop1["Ignored"]
     cls -- yes --> meth
 
-    meth["_comm_methods(class)<br/>Match (all_?reduce | fly_ar)<br/>Exclude method prefixes: _, should, init, uses, supports<br/>Exclude method substrings: fused, rmsnorm<br/>Exclude method suffixes: rms, residual, add"] --> sel
+    meth["_comm_methods(class), else _inherited_methods<br/>(first same-module base class by plain name<br/>that has a collective)<br/>Match (all_?reduce | fly_ar)<br/>Exclude method prefixes: _, should, init, uses, supports<br/>Exclude method substrings: fused, rmsnorm<br/>Exclude method suffixes: rms, residual, add"] --> sel
 
     sel["_select_methods<br/>• Prefer outplace* over other methods<br/>• Prefer all_reduce over custom_all_reduce<br/>• Keep lamport_all_reduce as separate entry"] --> found
 
