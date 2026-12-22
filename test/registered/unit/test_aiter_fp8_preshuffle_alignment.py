@@ -3,16 +3,16 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization import fp8_utils
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     apply_fp8_linear,
-    fp8_dtype,
     use_aiter_bpreshuffle_gemm,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.utils import is_gfx942_supported, is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported
 from sglang.srt.utils.aiter import use_aiter
 from sglang.test.ci.ci_register import register_amd_ci
 
@@ -244,7 +244,9 @@ class TestGfx942PartialFP8Blocks(unittest.TestCase):
             else "triton_gemm_a8w8_blockscale"
         )
         for activation in (x, (qx, x_scale)):
-            with patch.object(fp8_utils, gemm, wraps=getattr(fp8_utils, gemm)) as kernel:
+            with patch.object(
+                fp8_utils, gemm, wraps=getattr(fp8_utils, gemm)
+            ) as kernel:
                 output = method.apply(layer, activation)
             kernel.assert_called_once()
             if k % 128:
