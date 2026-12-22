@@ -2094,7 +2094,7 @@ class HybridCacheController(BaseHiCacheController):
         # Emit PrefetchAck to prefetch_sync_queue, even the operation has been canceled by the
         # scheduler thread.  The prefetch sync thread expects the same number of PrefetchAck objects
         # to perform all_reduce.
-        self.prefetch_sync_queue.put(
+        self._emit_prefetch_ack(
             PrefetchAck(
                 rid=operation.request_id,
                 operation=operation,

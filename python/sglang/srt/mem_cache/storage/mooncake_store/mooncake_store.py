@@ -1126,6 +1126,23 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         except TypeError as err:
             logger.error("Failed to register buffer to Mooncake Store: %s", err)
             raise TypeError("Mooncake Store Register Buffer Error.") from err
+        if (
+            self.unified_suffixes is None
+            and getattr(self, "split_factor", 1) == 1
+            and (self.is_mla_backend or isinstance(self.mha_suffix, str))
+        ):
+            self.registered_pools[PoolName.KV] = self.mem_pool_host
+
+    @property
+    def supports_fused_kv_get_v2(self) -> bool:
+        return (
+            self.mem_pool_host is not None
+            and getattr(self.mem_pool_host, "kv_buffer", None) is not None
+            and PoolName.KV in self.registered_pools
+            and self.unified_suffixes is None
+            and getattr(self, "split_factor", 1) == 1
+            and (self.is_mla_backend or isinstance(self.mha_suffix, str))
+        )
 
     def register_mem_host_pool_v2(self, host_pool: HostKVCache, host_pool_name):
         # KV anchor memory is already registered via register_mem_pool_host().
@@ -1326,7 +1343,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         pool_name = transfer.name
         suffixes = []
         if pool_name == PoolName.KV:
-            suffixes = [f"_{self.mla_suffix}_k"]
+            if self.is_mla_backend:
+                suffixes = [f"_{self.mla_suffix}_k"]
+            else:
+                suffixes = [f"_{self.mha_suffix}_k", f"_{self.mha_suffix}_v"]
         elif pool_name == PoolName.MAMBA:
             # Mamba stores one temporal object plus one object per conv state.
             # conv-only models have no ssm state; drop the 0-element temporal

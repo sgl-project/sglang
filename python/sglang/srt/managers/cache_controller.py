@@ -18,6 +18,8 @@ import logging
 import os
 import threading
 import time
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from queue import Empty, Queue
@@ -1507,6 +1509,24 @@ class HiCacheController:
         # owned page loaded, the full length lets other ranks set the limit.
         return positions[hits] if hits < len(positions) else len(hash_values)
 
+    def _storage_batch_size(self) -> int:
+        if getattr(self.storage_backend, "supports_fused_kv_get_v2", False):
+            return 2048
+        return STORAGE_BATCH_SIZE
+
+    def _prefetch_io_workers(self) -> int:
+        if getattr(self.storage_backend, "supports_fused_kv_get_v2", False):
+            return 4
+        return 1
+
+    def _emit_prefetch_ack(self, ack: PrefetchAck) -> None:
+        tls = getattr(self, "_ack_sink_tls", None)
+        sink = getattr(tls, "acks", None) if tls is not None else None
+        if sink is not None:
+            sink.append(ack)
+        else:
+            self.prefetch_sync_queue.put(ack)
+
     def _page_transfer(self, operation: PrefetchOperation) -> int:
         # Transfer batch by batch
         prefix_keys = operation.prefix_keys
@@ -1517,7 +1537,8 @@ class HiCacheController:
         ]
         all_success = True
         completed_pages = 0
-        for i in range(0, len(operation.hash_value), STORAGE_BATCH_SIZE):
+        batch_size = self._storage_batch_size()
+        for i in range(0, len(operation.hash_value), batch_size):
             # When an error is occurred, we should keep looping and produce the same number of
             # PrefetchAck as other ranks do, because prefetch_sync_thread (i.e. consumer of
             # prefetch_sync_queue) perform reduce on the results.  This is so tricky.
@@ -1528,7 +1549,7 @@ class HiCacheController:
             ):
                 all_success = False
             if all_success:
-                batch_hashes = operation.hash_value[i : i + STORAGE_BATCH_SIZE]
+                batch_hashes = operation.hash_value[i : i + batch_size]
                 batch_host_indices = operation.host_indices[
                     i * self.page_size : (i + len(batch_hashes)) * self.page_size
                 ]
@@ -1561,7 +1582,7 @@ class HiCacheController:
                 completed_tokens=completed_pages * self.page_size,
                 operation=operation,
             )
-            self.prefetch_sync_queue.put(ack)
+            self._emit_prefetch_ack(ack)
         return completed_pages
 
     def _page_transfer_kv_batch(
@@ -1579,6 +1600,32 @@ class HiCacheController:
 
         Here, "batch" means a single unit of L3 read, not a "batch" in model forward.
         """
+        if (
+            len(kv_derived_transfers) > 0
+            and self.page_get_func == self._page_get_zero_copy
+            and getattr(self.storage_backend, "supports_fused_kv_get_v2", False)
+        ):
+            fused_transfers = [
+                PoolTransfer(
+                    name=PoolName.KV,
+                    host_indices=batch_host_indices,
+                    keys=batch_hashes,
+                ),
+                *[
+                    PoolTransfer(
+                        name=transfer.name,
+                        host_indices=batch_host_indices,
+                        keys=batch_hashes,
+                    )
+                    for transfer in kv_derived_transfers
+                ],
+            ]
+            fused_results = self.storage_backend.batch_get_v2(
+                fused_transfers, extra_info=extra_info
+            )
+            fused_hits = count_pool_hits(fused_results)
+            return min(fused_hits.values()) if fused_hits else 0
+
         # Read from KV pool.
         kv_hits = self.page_get_func(
             operation, batch_hashes, batch_host_indices, extra_info
@@ -1620,36 +1667,104 @@ class HiCacheController:
         """
         Auxiliary function conducting IO operations for prefetching.
         """
-        # After the stop event the queued operations are still taken, and the
-        # worker waits for any producer still alive, so every rank publishes the
-        # acks of the same lockstep-dispatched operations (_page_transfer issues
-        # no backend read once the event is set).
-        while self._io_thread_should_run():
-            try:
-                operation = self.prefetch_buffer.get(block=True, timeout=1)
-            except Empty:
-                continue
-            if operation is None:
-                continue
-            try:
-                self._page_transfer(operation)
-            except Exception:
-                # An exception escaping the transfer ends this worker; the
-                # tick's dead-worker check then fails the rank loudly.
-                logger.error(
-                    "HiCache prefetch transfer failed for request %s; the "
-                    "prefetch IO worker exits",
-                    operation.request_id,
-                )
-                raise
-            finally:
-                self.prefetch_sync_queue.put(
-                    PrefetchAck(
-                        rid=operation.request_id,
-                        completed_req=True,
-                        operation=operation,
+        max_workers = self._prefetch_io_workers()
+        if max_workers <= 1:
+            # After the stop event the queued operations are still taken, and the
+            # worker waits for any producer still alive, so every rank publishes the
+            # acks of the same lockstep-dispatched operations (_page_transfer issues
+            # no backend read once the event is set).
+            while self._io_thread_should_run():
+                try:
+                    operation = self.prefetch_buffer.get(block=True, timeout=1)
+                except Empty:
+                    continue
+                if operation is None:
+                    continue
+                try:
+                    self._page_transfer(operation)
+                except Exception:
+                    # An exception escaping the transfer ends this worker; the
+                    # tick's dead-worker check then fails the rank loudly.
+                    logger.error(
+                        "HiCache prefetch transfer failed for request %s; the "
+                        "prefetch IO worker exits",
+                        operation.request_id,
                     )
+                    raise
+                finally:
+                    self.prefetch_sync_queue.put(
+                        PrefetchAck(
+                            rid=operation.request_id,
+                            completed_req=True,
+                            operation=operation,
+                        )
+                    )
+            return
+
+        if getattr(self, "_ack_sink_tls", None) is None:
+            self._ack_sink_tls = threading.local()
+
+        def _run_op(op: PrefetchOperation) -> List[PrefetchAck]:
+            acks: List[PrefetchAck] = []
+            self._ack_sink_tls.acks = acks
+            try:
+                self._page_transfer(op)
+            finally:
+                self._ack_sink_tls.acks = None
+            acks.append(
+                PrefetchAck(
+                    rid=op.request_id,
+                    completed_req=True,
+                    operation=op,
                 )
+            )
+            return acks
+
+        in_flight: deque[tuple[PrefetchOperation, Future]] = deque()
+        with ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="hicache-prefetch-io-w"
+        ) as pool:
+            def _drain_ready(block_head: bool = False) -> None:
+                while in_flight:
+                    op, fut = in_flight[0]
+                    if not block_head and not fut.done():
+                        break
+                    in_flight.popleft()
+                    try:
+                        acks = fut.result()
+                    except Exception:
+                        logger.error(
+                            "HiCache prefetch transfer failed for request %s; the "
+                            "prefetch IO worker exits",
+                            op.request_id,
+                        )
+                        self.prefetch_sync_queue.put(
+                            PrefetchAck(
+                                rid=op.request_id,
+                                completed_req=True,
+                                operation=op,
+                            )
+                        )
+                        raise
+                    for ack in acks:
+                        self.prefetch_sync_queue.put(ack)
+                    block_head = False
+
+            while self._io_thread_should_run():
+                _drain_ready(block_head=False)
+                if len(in_flight) >= max_workers:
+                    _drain_ready(block_head=True)
+                    continue
+                try:
+                    timeout = 0.001 if in_flight else 1.0
+                    operation = self.prefetch_buffer.get(block=True, timeout=timeout)
+                except Empty:
+                    continue
+                if operation is None:
+                    continue
+                in_flight.append((operation, pool.submit(_run_op, operation)))
+            while in_flight:
+                _drain_ready(block_head=True)
 
     def prefetch_rate_limited(self) -> bool:
         """
