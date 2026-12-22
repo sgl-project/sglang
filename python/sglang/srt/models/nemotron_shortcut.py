@@ -42,6 +42,7 @@ from sglang.srt.configs.nemotron_shortcut import (
     gdp_value_dim,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.layers.attention.linear.gdp_verify_glue import gates_prep
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
     dp_scatter,
@@ -317,6 +318,8 @@ class NemotronShortcutGDPMixer(nn.Module):
             parallel_group="attn_tp",
             prefix=add_prefix("in_proj", prefix),
         )
+        # Keep a padded NVFP4 output as strided views instead of slicing it into a copy.
+        self.in_proj.return_padded_view = True
         self.conv1d = _Conv1dWeight(self.conv_dim, config.gdp_conv_kernel)
         # FP32 so FlashInfer's decode kernel reads them in place.
         self.A_log = nn.Parameter(torch.empty(self.num_heads, dtype=torch.float32))
@@ -359,10 +362,15 @@ class NemotronShortcutGDPMixer(nn.Module):
     ) -> torch.Tensor:
         projected, _ = self.in_proj(hidden_states)
         z, mixed_vkq, b, a = projected.split(self.split_sizes, dim=-1)
-        a = self._clamp_decay_input(a)
-        core = self.attn(forward_batch, mixed_qkv=mixed_vkq.contiguous(), a=a, b=b)
+        if forward_batch.forward_mode.is_target_verify():
+            # The verify conv reads mixed_vkq in place and the norm reads z in place.
+            a, b = gates_prep(a, b, self._a_upper())
+        else:
+            a = self._clamp_decay_input(a)
+            mixed_vkq, z = mixed_vkq.contiguous(), z.contiguous()
+        core = self.attn(forward_batch, mixed_qkv=mixed_vkq, a=a, b=b)
         core = core.reshape(-1, self.value_dim)
-        core = self.norm(core, z.contiguous())
+        core = self.norm(core, z)
         out, _ = self.out_proj(core)
         return out
 
@@ -379,16 +387,19 @@ class NemotronShortcutGDPMixer(nn.Module):
                 .contiguous(),
             )
 
-    def _clamp_decay_input(self, a: torch.Tensor) -> torch.Tensor:
-        """g.clamp_min(-c) applied through a: the kernels form
-        g = -exp(A_log) * softplus(a + dt_bias), so g >= -c is exactly
-        a <= log(expm1(c * exp(-A_log))) - dt_bias."""
+    def _a_upper(self) -> torch.Tensor:
         upper = self._a_upper_cached
         if upper is None:
             upper = _decay_input_upper(
                 g_clamp_value=self.g_clamp_value, A_log=self.A_log, dt_bias=self.dt_bias
             )
-        return torch.minimum(a.float(), upper).to(a.dtype)
+        return upper
+
+    def _clamp_decay_input(self, a: torch.Tensor) -> torch.Tensor:
+        """g.clamp_min(-c) applied through a: the kernels form
+        g = -exp(A_log) * softplus(a + dt_bias), so g >= -c is exactly
+        a <= log(expm1(c * exp(-A_log))) - dt_bias."""
+        return torch.minimum(a.float(), self._a_upper()).to(a.dtype)
 
 
 def _decay_input_upper(

@@ -31,6 +31,10 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_update,
 )
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
+from sglang.srt.layers.attention.linear.gdp_verify_glue import (
+    seed_state,
+    verify_rows,
+)
 from sglang.srt.layers.attention.linear.utils import (
     build_verify_intermediate_state_indices,
     select_verify_intermediate_state_indices,
@@ -172,23 +176,22 @@ def gdp_verify_flashinfer(
     batch = num_tokens // num_draft_tokens
     head_v_dim = value.shape[-1]
     flat = scratch.view(-1, *scratch.shape[2:])
-    base = scratch_rows[:batch].to(torch.int64) * num_draft_tokens
     slots = cache_indices[:batch]
+    read_rows, write_rows = verify_rows(slots, scratch_rows[:batch], num_draft_tokens)
     # Seed step 0 with the live state: the kernel reads a row's state before it
     # writes that row's token-0 state over it.
-    flat[base] = ssm_states[slots.clamp(min=0).long()]
-    steps = torch.arange(num_draft_tokens, device=base.device)
+    seed_state(ssm_states, flat, slots, scratch_rows[:batch], num_draft_tokens)
     out, _ = cake_gated_delta_product_mtp(
         q=query.view(batch, num_draft_tokens, num_heads, head_k_dim),
         k=key.view(batch, num_draft_tokens, n, num_heads, head_k_dim),
         v=value.view(batch, num_draft_tokens, n, num_heads, head_v_dim),
         initial_state=flat,
-        initial_state_indices=torch.where(slots >= 0, base, -1).to(torch.int32),
+        initial_state_indices=read_rows,
         A_log=layer.A_log,
         a=a.view(batch, num_draft_tokens, num_heads),
         dt_bias=layer.dt_bias,
         b=b.view(batch, num_draft_tokens, n, num_heads),
-        ssm_state_indices=(base[:, None] + steps).to(torch.int32),
+        ssm_state_indices=write_rows,
         disable_state_update=False,
         use_qk_l2norm=True,
     )
@@ -480,7 +483,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
         scratch_rows = select_verify_intermediate_state_indices(
             self.verify_intermediate_state_indices,
             forward_batch.req_pool_indices,
-            cache_indices[:batch] >= 0,
+            lambda: cache_indices[:batch] >= 0,
             self.req_to_token_pool.size,
         )
         n, heads = self.num_householder, layer.num_v_heads
