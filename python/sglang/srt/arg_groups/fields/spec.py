@@ -128,6 +128,22 @@ class Spec(msgspec.Struct):
         "Use block verification for EAGLE/EAGLE3/NEXTN (requires topk=1) or for "
         "sampled DFLASH/DSPARK drafts, on CUDA or ROCm.",
     ] = False
+    speculative_dice: A[
+        bool,
+        "Enable DICE (https://arxiv.org/abs/2611.27891) for EAGLE/EAGLE3/NEXTN trees. "
+        "The verifier's sampling noise is known before drafting, so the tree keeps "
+        "the tokens this draw is likely to commit.",
+    ] = False
+    speculative_dice_alpha: A[
+        Optional[float],
+        "DICE weight of the draft logits. Default: the drafter's built-in value "
+        "(python/sglang/srt/speculative/dice_coefficients.py), else 2.0.",
+    ] = None
+    speculative_dice_sigma: A[
+        Optional[float],
+        "DICE scale of the child scores. Default: the drafter's built-in value, "
+        "else 2.0.",
+    ] = None
     speculative_token_map: A[
         Optional[str],
         "The path of the draft model's small vocab table.",

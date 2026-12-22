@@ -82,7 +82,9 @@ class _PoolTestCase(CustomTestCase):
     def setUp(self):
         super().setUp()
         self.exec_ns = _exec()
-        self.spec_ns = SimpleNamespace(speculative_algorithm=None)
+        self.spec_ns = SimpleNamespace(
+            speculative_algorithm=None, speculative_dice=False
+        )
         for module in (POOL, "sglang.srt.sampling.watermarking.runtime"):
             exec_patch = patch(f"{module}.get_exec", lambda: self.exec_ns)
             exec_patch.start()

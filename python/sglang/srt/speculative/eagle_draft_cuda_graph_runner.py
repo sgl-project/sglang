@@ -232,8 +232,11 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             )
             sampling_seeds = (
                 torch.zeros((self.max_bs,), dtype=torch.int64)
-                if get_exec().deterministic.enable_deterministic_inference
-                and get_spec().speculative_use_rejection_sampling
+                if (
+                    get_exec().deterministic.enable_deterministic_inference
+                    and get_spec().speculative_use_rejection_sampling
+                )
+                or get_spec().speculative_dice
                 else None
             )
             _hidden_size, _hidden_dtype = get_draft_recurrent_hidden_state_spec(
@@ -439,8 +442,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 capture_hook(self, out, forward_batch, num_tokens)
 
     def _read_sampling_params(self, slots: torch.Tensor) -> None:
-        """Rejection sampling's params, read in the graph from the batch's slots of
-        the sampling table, so a replay stages none of them."""
+        """The draft's sampling params (rejection sampling, DICE), read in the graph
+        from the batch's slots of the sampling table, so a replay stages none."""
         table = self.model_runner.sampling_params_pool.table
         num_seqs = slots.shape[0]
         self.temperatures[:num_seqs, 0].copy_(table.temperatures(slots))
@@ -599,7 +602,10 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 global_num_tokens_cpu,
             )
             set_is_extend_in_batch(False)
-            if get_spec().speculative_use_rejection_sampling:
+            if (
+                get_spec().speculative_use_rejection_sampling
+                or get_spec().speculative_dice
+            ):
                 self._read_sampling_params(req_pool_indices)
             return self.draft_runtime.run_draft_loop(
                 runner=self,

@@ -5,6 +5,7 @@ from typing import Callable, List, Optional
 
 import torch
 
+from sglang.kernels.ops.speculative.dice import dice_draft_scores
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
     draft_topk1_postprocess,
@@ -60,6 +61,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import eagle_megakernel
 from sglang.srt.speculative.adaptive_runtime_state import (
@@ -220,6 +222,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self.use_fused_draft_sample = False
         self.speculative_num_steps = get_spec().speculative_num_steps
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
+        self.speculative_dice = get_spec().speculative_dice
+        self.speculative_dice_alpha = get_spec().speculative_dice_alpha
+        self.speculative_dice_sigma = get_spec().speculative_dice_sigma
         self.speculative_algorithm = SpeculativeAlgorithm.from_string(
             get_spec().speculative_algorithm
         )
@@ -892,6 +897,29 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             return verify_input, parent_list, top_scores_index
         return verify_input
 
+    def _draft_child_probs(
+        self,
+        logits: torch.Tensor,
+        sampling_info: SamplingBatchInfo,
+        *,
+        positions: torch.Tensor,
+        rows_per_req: int,
+    ) -> torch.Tensor:
+        """Tree scores of the children of nodes at target ``positions``, one row each."""
+        if not self.speculative_dice or sampling_info.sampling_seeds is None:
+            return renorm_draft_probs(logits, sampling_info, False)
+        return dice_draft_scores(
+            logits,
+            seeds=sampling_info.sampling_seeds,
+            positions=positions,
+            temperatures=sampling_info.temperatures,
+            top_ks=sampling_info.top_ks,
+            token_ids=self.hot_token_id,
+            rows_per_req=rows_per_req,
+            alpha=self.speculative_dice_alpha,
+            sigma=self.speculative_dice_sigma,
+        )
+
     def draft_forward(self, forward_batch: ForwardBatch, *, greedy: bool):
         # Parse args
         spec_info: EagleDraftInput = forward_batch.spec_info
@@ -1053,10 +1081,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         topk_p = torch.ones_like(topk_index, dtype=torch.float32)
                         forward_batch.positions.add_(1)
                 else:
-                    probs = renorm_draft_probs(
+                    probs = self._draft_child_probs(
                         logits_output.next_token_logits,
                         forward_batch.sampling_info,
-                        needs_draft_probs,
+                        # A draft row sits one position before the node it expands.
+                        positions=forward_batch.positions + 1,
+                        rows_per_req=self.topk,
                     )
                     topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
                     forward_batch.positions.add_(1)
@@ -1386,8 +1416,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 fused=self.use_fused_draft_sample,
             )
         else:
-            probs = renorm_draft_probs(
-                logits_output.next_token_logits, batch.sampling_info, False
+            probs = self._draft_child_probs(
+                logits_output.next_token_logits,
+                batch.sampling_info,
+                positions=batch.seq_lens,
+                rows_per_req=1,
             )
             topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
         return EagleDraftInput(
@@ -1596,10 +1629,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     draft_logits_output.next_token_logits
                 )
             else:
-                probs = renorm_draft_probs(
+                probs = self._draft_child_probs(
                     draft_logits_output.next_token_logits,
                     batch.sampling_info,
-                    get_spec().speculative_use_rejection_sampling,
+                    positions=batch_result.new_seq_lens,
+                    rows_per_req=1,
                 )
                 ret_topk_p, ret_topk_index = fast_topk(probs, self.topk, dim=-1)
             return None, ret_topk_p, ret_topk_index
