@@ -44,6 +44,13 @@ def topk_softmax_triton_kernel(
     moe_softcapping,
     correction_bias_ptr,
     has_correction_bias: tl.constexpr,
+    stride_logits_row,
+    stride_logits_expert,
+    stride_ids_row,
+    stride_ids_k,
+    stride_weights_row,
+    stride_weights_k,
+    stride_bias,
     K: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_WIDTH_SIZE_UP: tl.constexpr,
@@ -61,15 +68,19 @@ def topk_softmax_triton_kernel(
     mask_expert = offset < num_experts
     mask_topk = k_offset < K
 
-    row_offset = curr_row_idx * num_experts
-
     logits = tl.load(
-        gating_output_ptr + row_offset + offset, mask=mask_expert, other=FLOAT_MINIMUM
+        gating_output_ptr
+        + curr_row_idx * stride_logits_row
+        + offset * stride_logits_expert,
+        mask=mask_expert,
+        other=FLOAT_MINIMUM,
     )
     logits = tl.cast(logits, tl.float32)
 
     if has_correction_bias:
-        bias = tl.load(correction_bias_ptr + offset, mask=mask_expert, other=0.0)
+        bias = tl.load(
+            correction_bias_ptr + offset * stride_bias, mask=mask_expert, other=0.0
+        )
         logits = logits + bias
 
     if moe_softcapping > 0.0:
@@ -102,12 +113,14 @@ def topk_softmax_triton_kernel(
         weights_local_final = weights_local_final / weights_selected_sum
 
     tl.store(
-        moe_weights_ptr + curr_row_idx * K + k_offset,
+        moe_weights_ptr
+        + curr_row_idx * stride_weights_row
+        + k_offset * stride_weights_k,
         weights_local_final,
         mask=mask_topk,
     )
     tl.store(
-        selected_expert_ptr + curr_row_idx * K + k_offset,
+        selected_expert_ptr + curr_row_idx * stride_ids_row + k_offset * stride_ids_k,
         selected_local_final,
         mask=mask_topk,
     )
@@ -123,6 +136,8 @@ def topk_softmax(
 ) -> None:
     """
     Compute top-k softmax for MoE routing.
+
+    Inputs and outputs may be strided views. Output elements must not overlap.
 
     Args:
         topk_weights: Output tensor for top-k weights [num_tokens, topk]
@@ -150,6 +165,10 @@ def topk_softmax(
         moe_softcapping,
         correction_bias,
         has_correction_bias,
+        *gating_output.stride(),
+        *topk_ids.stride(),
+        *topk_weights.stride(),
+        correction_bias.stride(0) if has_correction_bias else 0,
         K=topk,
         BLOCK_K=triton.next_power_of_2(topk),
         BLOCK_WIDTH_SIZE_UP=block_width_up,
@@ -186,6 +205,13 @@ def topk_sigmoid_triton_kernel(
     has_correction_bias: tl.constexpr,
     num_experts,
     num_tokens,  # for autotune key
+    stride_logits_row,
+    stride_logits_expert,
+    stride_ids_row,
+    stride_ids_k,
+    stride_weights_row,
+    stride_weights_k,
+    stride_bias,
     K: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_WIDTH_SIZE_UP: tl.constexpr,
@@ -203,10 +229,12 @@ def topk_sigmoid_triton_kernel(
     mask_expert = offset < num_experts
     mask_topk = k_offset < K
 
-    row_offset = curr_row_idx * num_experts
-
     x = tl.load(
-        gating_output_ptr + row_offset + offset, mask=mask_expert, other=FLOAT_MINIMUM
+        gating_output_ptr
+        + curr_row_idx * stride_logits_row
+        + offset * stride_logits_expert,
+        mask=mask_expert,
+        other=FLOAT_MINIMUM,
     )
     x = tl.cast(x, tl.float32)
 
@@ -221,7 +249,9 @@ def topk_sigmoid_triton_kernel(
     )
 
     if has_correction_bias:
-        bias = tl.load(correction_bias_ptr + offset, mask=mask_expert, other=0.0)
+        bias = tl.load(
+            correction_bias_ptr + offset * stride_bias, mask=mask_expert, other=0.0
+        )
         probs_for_choice = probs + bias
     else:
         probs_for_choice = probs
@@ -250,12 +280,14 @@ def topk_sigmoid_triton_kernel(
         weights_local_final = weights_local_final / weights_selected_sum
 
     tl.store(
-        moe_weights_ptr + curr_row_idx * K + k_offset,
+        moe_weights_ptr
+        + curr_row_idx * stride_weights_row
+        + k_offset * stride_weights_k,
         weights_local_final,
         mask=mask_topk,
     )
     tl.store(
-        selected_expert_ptr + curr_row_idx * K + k_offset,
+        selected_expert_ptr + curr_row_idx * stride_ids_row + k_offset * stride_ids_k,
         selected_local_final,
         mask=mask_topk,
     )
@@ -270,6 +302,8 @@ def topk_sigmoid(
 ) -> None:
     """
     Compute top-k sigmoid for MoE routing.
+
+    Inputs and outputs may be strided views. Output elements must not overlap.
 
     Args:
         topk_weights: Output tensor for top-k weights [num_tokens, topk]
@@ -294,6 +328,10 @@ def topk_sigmoid(
         has_correction_bias,
         num_experts,
         num_tokens,
+        *gating_output.stride(),
+        *topk_ids.stride(),
+        *topk_weights.stride(),
+        correction_bias.stride(0) if has_correction_bias else 0,
         K=topk,
         BLOCK_K=triton.next_power_of_2(topk),
         BLOCK_WIDTH_SIZE_UP=block_width_up,
