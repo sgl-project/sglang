@@ -523,11 +523,14 @@ export const AgentX = ({ data: input }) => {
   const point = pointInfo(cell, cell.points[pi]);
   const kv = kvChoice && kvSelectable(cell, point, kvChoice) ? kvChoice : point.kv;
   const routerData = cell.routers[router];
-  const fileIds = ((cell.points[pi] || {}).files || {})[router] || routerData.files;
   const blocks = blocksFor(cellIdx, pi, router, kv);
+  const blockText = blocks.map(formatBlock);
+  // A derived KV tier can drop the process that names a file (the standalone stores' JSON configs,
+  // InfX #5721): show only the files a shown command still names.
+  const fileIds = (((cell.points[pi] || {}).files || {})[router] || routerData.files)
+    .filter((fid) => kv === point.kv || blockText.some((t) => t.includes(data.files[fid].name)));
   const status = router === cell.submitted && kv === point.kv ? point.status : "derived";
   const workerCount = blocks.filter((b) => b.kind === "worker").reduce((n, b) => n + (b.workers || 1), 0);
-  const blockText = blocks.map(formatBlock);
   const sidecars = blocks.some((b) => b.kind === "dynamo-sidecar");
   const blockTitle = (b) => (b.kind === "worker" ? ROLE_TITLE[b.role]
     : b.kind === "dynamo-sidecar" ? `${ROLE_TITLE[b.role]} (Dynamo sidecar)`
