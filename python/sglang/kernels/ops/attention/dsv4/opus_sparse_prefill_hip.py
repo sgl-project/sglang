@@ -94,9 +94,9 @@ def _takes_num_kv_splits(entry: Callable) -> bool:
         params = ()
     if any(p.name == "num_kv_splits" for p in params):
         return True
-    # Older aiter torch_compile_guard wrappers hide the signature behind
-    # (*args, **kwargs), and Python cannot read every callable's; then the
-    # release decides.
+    # aiter releases before 0.1.30 hide the signature behind a (*args, **kwargs)
+    # torch_compile_guard wrapper, and Python cannot read every callable's;
+    # then the release decides.
     hidden = all(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in params)
     return hidden and _aiter_release_takes_num_kv_splits()
 

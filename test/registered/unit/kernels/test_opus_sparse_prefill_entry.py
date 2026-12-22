@@ -18,25 +18,25 @@ HEADS, DIM = 4, 8
 
 
 def _pa_unsplit(*args, out=None):
-    """aiter 0.1.24's pa_sparse_prefill_opus, without num_kv_splits."""
+    """The parameters of aiter 0.1.24's pa_sparse_prefill_opus: no num_kv_splits."""
     return args[0]
 
 
 def _pa_split(*args, out=None, num_kv_splits=None):
-    """aiter 0.1.25 to 0.1.27's pa_sparse_prefill_opus."""
+    """The parameters of aiter 0.1.25 to 0.1.27's pa_sparse_prefill_opus."""
     _pa_split.calls.append(dict(sink=args[7], num_kv_splits=num_kv_splits))
     return args[0]
 
 
 def _mla(*args, out=None, num_kv_splits=None, backend=None):
-    """aiter >= 0.1.28's mla_sparse_prefill."""
+    """The parameters of aiter >= 0.1.28's mla_sparse_prefill."""
     _mla.calls.append(dict(sink=args[7], num_kv_splits=num_kv_splits, extend=args[5]))
     return args[0]
 
 
 def _pa_hidden(*args, **kwargs):
     """pa_sparse_prefill_opus behind a torch_compile_guard that hides its
-    signature, as in aiter 285579b62."""
+    signature, as in every aiter release before 0.1.30."""
     _pa_hidden.calls.append(dict(sink=args[7], num_kv_splits=kwargs["num_kv_splits"]))
     return args[0]
 
@@ -96,6 +96,8 @@ def test_an_aiter_without_num_kv_splits_is_not_admitted(aiter_build):
     assert not opus.opus_sparse_prefill_without_sink_available()
     with pytest.raises(RuntimeError, match="without a sink"):
         _call()
+    # A call with a sink (the DeepSeek-V4 caller) passes no num_kv_splits.
+    _call(attn_sink=torch.zeros(HEADS))
 
 
 @pytest.mark.parametrize("aiter_build", ["legacy split-capable"], indirect=True)
