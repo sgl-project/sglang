@@ -87,7 +87,16 @@ wrapper. Both are unchanged except for the import paths (`flash_attn.cute_legacy
 is shared. The copy is never synced with upstream and keeps main's kernels: the MXFP8
 block-scaled forward and the sheared relative-bias path (`shearing_bias.py`,
 `cu_blocks_kernels.py`, the bias stage in `flash_fwd_sm100.py` / `flash_fwd_sm90.py`). The only
-edits allowed in it are those a new CuTe DSL version needs to import and compile it.
+edits allowed in it are those a new CuTe DSL version needs to import and compile it, and fixes
+main makes to the same pre-sync code after the freeze. Those so far:
+
+- SGLang PR 55118 (SM120 relative-bias tile of `tile_m` rows for ldmatrix), which main made in
+  both copies.
+- SGLang PR 53808 (varlen split-KV combine grid bounded by `max_seqlen_q`), which main made in
+  this directory's pre-sync combine. It goes into the copy because SM12x runs the copy and
+  `fa4_sm120/runtime.py` passes the bound to its combine. This directory's synced combine does
+  not need it: its varlen tile scheduler sizes the grid from total_q, not batch * total_q, so it
+  takes no `max_seqlen_q`, and `test_split_kv_combine_query_bound` calls it without one.
 
 Routing rule, in `flash_attn_varlen_func` of `flash_attention_v4.py`, before any beta43 handling.
 "Rows" is `max_seqlen_q` when given (the copy uses it, dense q too), else `q.shape[1]` for dense

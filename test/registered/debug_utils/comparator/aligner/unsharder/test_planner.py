@@ -22,6 +22,68 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=10, stage="weekly", runner_config="cpu")
 
 
+def _cp_tp_grid() -> list[dict[ParallelAxis, AxisInfo]]:
+    return [
+        {
+            ParallelAxis.CP: AxisInfo(axis_rank=cp, axis_size=2),
+            ParallelAxis.TP: AxisInfo(axis_rank=tp, axis_size=2),
+        }
+        for cp in range(2)
+        for tp in range(2)
+    ]
+
+
+def _tp_pair() -> list[dict[ParallelAxis, AxisInfo]]:
+    return [{ParallelAxis.TP: AxisInfo(axis_rank=tp, axis_size=2)} for tp in range(2)]
+
+
+def _tp_cp_sp_edp_grid() -> list[dict[ParallelAxis, AxisInfo]]:
+    return [
+        {
+            ParallelAxis.TP: AxisInfo(axis_rank=tp, axis_size=2),
+            ParallelAxis.CP: AxisInfo(axis_rank=cp, axis_size=2),
+            ParallelAxis.SP: AxisInfo(axis_rank=tp, axis_size=2),
+            ParallelAxis.EDP: AxisInfo(axis_rank=cp * 2 + tp, axis_size=4),
+        }
+        for cp in range(2)
+        for tp in range(2)
+    ]
+
+
+def _split_tp_ranks() -> list[dict[ParallelAxis, AxisInfo]]:
+    return [
+        {
+            ParallelAxis.TP: AxisInfo(axis_rank=rank, axis_size=4),
+            ParallelAxis.ATTN_TP: AxisInfo(axis_rank=rank % 2, axis_size=2),
+            ParallelAxis.MOE_TP: AxisInfo(axis_rank=rank // 2, axis_size=2),
+        }
+        for rank in range(4)
+    ]
+
+
+def _tp_cp_grid() -> list[dict[ParallelAxis, AxisInfo]]:
+    return [
+        {
+            ParallelAxis.TP: AxisInfo(axis_rank=tp, axis_size=2),
+            ParallelAxis.CP: AxisInfo(axis_rank=cp, axis_size=2),
+        }
+        for cp in range(2)
+        for tp in range(2)
+    ]
+
+
+def _tp_cp_edp_grid() -> list[dict[ParallelAxis, AxisInfo]]:
+    return [
+        {
+            ParallelAxis.TP: AxisInfo(axis_rank=tp, axis_size=2),
+            ParallelAxis.CP: AxisInfo(axis_rank=cp, axis_size=2),
+            ParallelAxis.EDP: AxisInfo(axis_rank=cp * 2 + tp, axis_size=4),
+        }
+        for cp in range(2)
+        for tp in range(2)
+    ]
+
+
 class TestComputeUnsharderPlan:
     def test_tp4_plan(self) -> None:
         dim_specs = parse_dims("b s h[tp] d").dims
@@ -79,24 +141,7 @@ class TestComputeUnsharderPlan:
     def test_multi_axis_plan(self) -> None:
         """Multi-axis (TP + CP) produces a 2-step plan."""
         dim_specs = parse_dims("s[cp] h[tp]").dims
-        parallel_infos = [
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-        ]
+        parallel_infos = _cp_tp_grid()
         plans = compute_unsharder_plan(dim_specs, parallel_infos)
 
         assert len(plans) == 2
@@ -180,9 +225,7 @@ class TestComputeUnsharderPlan:
 
     def test_reduction_partial_returns_reduce_sum(self) -> None:
         dim_specs = parse_dims("h[tp:partial]").dims
-        parallel_infos = [
-            {ParallelAxis.TP: AxisInfo(axis_rank=i, axis_size=2)} for i in range(2)
-        ]
+        parallel_infos = _tp_pair()
         plans = compute_unsharder_plan(dim_specs, parallel_infos)
 
         assert len(plans) == 1
@@ -366,10 +409,7 @@ class TestComputeUnsharderPlan:
     def test_sp_in_dims_but_not_in_parallel_info(self) -> None:
         """s[sp] in dims but SP absent from parallel_info (SP disabled), should auto-skip."""
         dim_specs = parse_dims("s[sp] b h[tp]").dims
-        parallel_infos = [
-            {ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2)},
-            {ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2)},
-        ]
+        parallel_infos = _tp_pair()
         plans = compute_unsharder_plan(dim_specs, parallel_infos)
         assert len(plans) == 1
         assert plans[0].axis == ParallelAxis.TP
@@ -428,32 +468,7 @@ class TestComputeUnsharderPlan:
         Simulates tp=2, cp=2, ep=1, etp=1 on 4 GPUs.
         """
         dim_specs = parse_dims("t[cp:zigzag,sp] h # tp:replicated").dims
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.SP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.EDP: AxisInfo(axis_rank=0, axis_size=4),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.SP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.EDP: AxisInfo(axis_rank=1, axis_size=4),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.SP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.EDP: AxisInfo(axis_rank=2, axis_size=4),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.SP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.EDP: AxisInfo(axis_rank=3, axis_size=4),
-            },
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _tp_cp_sp_edp_grid()
         plans = compute_unsharder_plan(
             dim_specs,
             parallel_infos,
@@ -470,24 +485,7 @@ class TestExplicitReplicatedAxes:
         """CP2 TP2, dims='b s[cp] d # tp:replicated' → PickPlan(TP) + ConcatPlan(CP)."""
         dim_specs = parse_dims("b s[cp] d # tp:replicated").dims
         replicated = frozenset({ParallelAxis.TP})
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _cp_tp_grid()
         plans = compute_unsharder_plan(
             dim_specs, parallel_infos, explicit_replicated_axes=replicated
         )
@@ -507,24 +505,7 @@ class TestExplicitReplicatedAxes:
         """CP2 TP2, dims='b h d # cp:replicated tp:replicated' → PickPlan(CP) + PickPlan(TP)."""
         dim_specs = parse_dims("b h d # cp:replicated tp:replicated").dims
         replicated = frozenset({ParallelAxis.CP, ParallelAxis.TP})
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _cp_tp_grid()
         plans = compute_unsharder_plan(
             dim_specs, parallel_infos, explicit_replicated_axes=replicated
         )
@@ -668,24 +649,7 @@ class TestExplicitReplicatedAxes:
     def test_undeclared_active_axis_raises(self) -> None:
         """Active axis not declared as sharded or replicated raises ValueError."""
         dim_specs = parse_dims("b s[cp] d").dims
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _cp_tp_grid()
         with pytest.raises(ValueError, match="tp.*not declared"):
             compute_unsharder_plan(dim_specs, parallel_infos)
 
@@ -693,9 +657,7 @@ class TestExplicitReplicatedAxes:
         """Declaring replicated axis not in parallel_infos raises ValueError."""
         dim_specs = parse_dims("h[tp] # ep:replicated").dims
         replicated = frozenset({ParallelAxis.EP})
-        parallel_infos = [
-            {ParallelAxis.TP: AxisInfo(axis_rank=i, axis_size=2)} for i in range(2)
-        ]
+        parallel_infos = _tp_pair()
         with pytest.raises(ValueError, match="not found in parallel_infos"):
             compute_unsharder_plan(
                 dim_specs, parallel_infos, explicit_replicated_axes=replicated
@@ -705,9 +667,7 @@ class TestExplicitReplicatedAxes:
         """Planner-level defense: replicated overlaps sharded → ValueError."""
         dim_specs = parse_dims("h[tp]").dims
         replicated = frozenset({ParallelAxis.TP})
-        parallel_infos = [
-            {ParallelAxis.TP: AxisInfo(axis_rank=i, axis_size=2)} for i in range(2)
-        ]
+        parallel_infos = _tp_pair()
         with pytest.raises(ValueError, match="both sharded and replicated"):
             compute_unsharder_plan(
                 dim_specs, parallel_infos, explicit_replicated_axes=replicated
@@ -718,9 +678,7 @@ class TestComputeUnsharderPlanFusedDims:
     def test_fused_dim_tp2(self) -> None:
         """Fused dim "(num_heads*head_dim)[tp]" should unshard on the fused tensor name."""
         dim_specs = parse_dims("t (num_heads*head_dim)[tp]").dims
-        parallel_infos = [
-            {ParallelAxis.TP: AxisInfo(axis_rank=i, axis_size=2)} for i in range(2)
-        ]
+        parallel_infos = _tp_pair()
         plans = compute_unsharder_plan(dim_specs, parallel_infos)
 
         assert len(plans) == 1
@@ -732,9 +690,7 @@ class TestComputeUnsharderPlanFusedDims:
     def test_fused_dim_modifier_on_second_sub(self) -> None:
         """Modifier on fused dim: "(a*b)[tp]" should produce concat plan."""
         dim_specs = parse_dims("t (a*b)[tp]").dims
-        parallel_infos = [
-            {ParallelAxis.TP: AxisInfo(axis_rank=i, axis_size=2)} for i in range(2)
-        ]
+        parallel_infos = _tp_pair()
         plans = compute_unsharder_plan(dim_specs, parallel_infos)
 
         assert len(plans) == 1
@@ -746,9 +702,7 @@ class TestComputeUnsharderPlanFusedDims:
         """Fused dim without modifier + explicit replicated TP → PickParams."""
         dim_specs = parse_dims("t (a*b) # tp:replicated").dims
         replicated = frozenset({ParallelAxis.TP})
-        parallel_infos = [
-            {ParallelAxis.TP: AxisInfo(axis_rank=i, axis_size=2)} for i in range(2)
-        ]
+        parallel_infos = _tp_pair()
         plans = compute_unsharder_plan(
             dim_specs, parallel_infos, explicit_replicated_axes=replicated
         )
@@ -759,9 +713,7 @@ class TestComputeUnsharderPlanFusedDims:
     def test_fused_dim_with_reduction(self) -> None:
         """Fused dim with partial reduction: "(a*b)[tp:partial]"."""
         dim_specs = parse_dims("t (a*b)[tp:partial]").dims
-        parallel_infos = [
-            {ParallelAxis.TP: AxisInfo(axis_rank=i, axis_size=2)} for i in range(2)
-        ]
+        parallel_infos = _tp_pair()
         plans = compute_unsharder_plan(dim_specs, parallel_infos)
 
         assert len(plans) == 1
@@ -774,28 +726,7 @@ class TestAxisContainment:
         """tp:replicated + attn_tp/moe_tp active but undeclared → no error, correct pick."""
         dim_specs = parse_dims("t h # tp:replicated").dims
         replicated = frozenset({ParallelAxis.TP})
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=4),
-                ParallelAxis.ATTN_TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.MOE_TP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=4),
-                ParallelAxis.ATTN_TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.MOE_TP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=2, axis_size=4),
-                ParallelAxis.ATTN_TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.MOE_TP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=3, axis_size=4),
-                ParallelAxis.ATTN_TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.MOE_TP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _split_tp_ranks()
         plans = compute_unsharder_plan(
             dim_specs, parallel_infos, explicit_replicated_axes=replicated
         )
@@ -809,24 +740,7 @@ class TestAxisContainment:
         """cp independent of tp → cp undeclared still raises."""
         dim_specs = parse_dims("t h # tp:replicated").dims
         replicated = frozenset({ParallelAxis.TP})
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _tp_cp_grid()
         with pytest.raises(ValueError, match="cp.*not declared"):
             compute_unsharder_plan(
                 dim_specs, parallel_infos, explicit_replicated_axes=replicated
@@ -840,28 +754,7 @@ class TestAxisContainment:
         replicated = frozenset(
             {ParallelAxis.TP, ParallelAxis.ATTN_TP, ParallelAxis.MOE_TP}
         )
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=4),
-                ParallelAxis.ATTN_TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.MOE_TP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=4),
-                ParallelAxis.ATTN_TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.MOE_TP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=2, axis_size=4),
-                ParallelAxis.ATTN_TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.MOE_TP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=3, axis_size=4),
-                ParallelAxis.ATTN_TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.MOE_TP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _split_tp_ranks()
         with pytest.raises(ValueError, match="not orthogonal"):
             compute_unsharder_plan(
                 dim_specs, parallel_infos, explicit_replicated_axes=replicated
@@ -983,9 +876,7 @@ class TestDpFilteredAxis:
     def test_dp_filtered_not_in_parallel_infos_is_harmless(self) -> None:
         """dp_filtered_axis=DP but DP not in parallel_infos → no error, no effect."""
         dim_specs = parse_dims("t h[tp]").dims
-        parallel_infos = [
-            {ParallelAxis.TP: AxisInfo(axis_rank=i, axis_size=2)} for i in range(2)
-        ]
+        parallel_infos = _tp_pair()
         plans = compute_unsharder_plan(
             dim_specs, parallel_infos, dp_filtered_axis=ParallelAxis.DP
         )
@@ -1076,10 +967,7 @@ class TestIsDependentAxis:
 
     def test_child_absent_from_all_infos(self) -> None:
         """Child axis not in any info → vacuously True."""
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2)},
-            {ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2)},
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _tp_pair()
         assert _is_dependent_axis(
             parallel_infos, parent=ParallelAxis.TP, child=ParallelAxis.DP
         )
@@ -1161,24 +1049,7 @@ class TestComputeDependentAxes:
 
     def test_independent_child_not_found(self) -> None:
         """parent={TP}, candidate={CP}, cp independent → returns empty."""
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _tp_cp_grid()
         result = _compute_dependent_axes(
             parent_axes={ParallelAxis.TP},
             candidate_axes={ParallelAxis.CP},
@@ -1400,24 +1271,7 @@ class TestValidateExplicitReplicated:
 
     def test_sharded_axis_does_not_resolve_independent_child(self) -> None:
         """TP sharded, CP active but independent of TP → still raises."""
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _tp_cp_grid()
         with pytest.raises(ValueError, match="cp.*not declared"):
             _validate_explicit_replicated(
                 explicit_replicated_axes=frozenset(),
@@ -1441,32 +1295,7 @@ class TestValidateExplicitReplicated:
         Simulates tp=2, cp=2, ep=1, etp=1 on 4 GPUs where edp_size=4
         and edp_rank = unique per (tp_rank, cp_rank) combination.
         """
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.SP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.EDP: AxisInfo(axis_rank=0, axis_size=4),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.SP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.EDP: AxisInfo(axis_rank=1, axis_size=4),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.SP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.EDP: AxisInfo(axis_rank=2, axis_size=4),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.SP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.EDP: AxisInfo(axis_rank=3, axis_size=4),
-            },
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _tp_cp_sp_edp_grid()
         _validate_explicit_replicated(
             explicit_replicated_axes=frozenset({ParallelAxis.TP}),
             sharded_axes={ParallelAxis.CP, ParallelAxis.SP},
@@ -1505,28 +1334,7 @@ class TestValidateExplicitReplicated:
 class TestIsJointlyDetermined:
     def test_edp_determined_by_tp_and_cp(self) -> None:
         """EDP rank = unique per (TP, CP) combination → True."""
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.EDP: AxisInfo(axis_rank=0, axis_size=4),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.EDP: AxisInfo(axis_rank=1, axis_size=4),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.EDP: AxisInfo(axis_rank=2, axis_size=4),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.EDP: AxisInfo(axis_rank=3, axis_size=4),
-            },
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _tp_cp_edp_grid()
         assert _is_jointly_determined(
             parallel_infos,
             parent_axes=frozenset({ParallelAxis.TP, ParallelAxis.CP}),
@@ -1622,28 +1430,7 @@ class TestIsJointlyDetermined:
 
     def test_two_parents_jointly_determine_child(self) -> None:
         """(tp_rank, cp_rank) tuple uniquely determines edp_rank → True."""
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.EDP: AxisInfo(axis_rank=0, axis_size=4),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.EDP: AxisInfo(axis_rank=1, axis_size=4),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.EDP: AxisInfo(axis_rank=2, axis_size=4),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.EDP: AxisInfo(axis_rank=3, axis_size=4),
-            },
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _tp_cp_edp_grid()
         assert _is_jointly_determined(
             parallel_infos,
             parent_axes=frozenset({ParallelAxis.TP, ParallelAxis.CP}),
@@ -1866,10 +1653,7 @@ class TestIsJointlyDetermined:
 
     def test_child_absent_from_all_infos_returns_false(self) -> None:
         """Child not present in any info → mapping is empty → False."""
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2)},
-            {ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2)},
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _tp_pair()
         assert not _is_jointly_determined(
             parallel_infos,
             parent_axes=frozenset({ParallelAxis.TP}),
@@ -1967,28 +1751,7 @@ class TestReplicatedAxesOrthogonality:
 
     def test_three_axes_two_overlapping_pairs_raises(self) -> None:
         """TP4 + ATTN_TP2 + MOE_TP2, TP determines both → error mentions two pairs."""
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=4),
-                ParallelAxis.ATTN_TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.MOE_TP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=4),
-                ParallelAxis.ATTN_TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.MOE_TP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=2, axis_size=4),
-                ParallelAxis.ATTN_TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.MOE_TP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=3, axis_size=4),
-                ParallelAxis.ATTN_TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.MOE_TP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _split_tp_ranks()
         with pytest.raises(ValueError, match="not orthogonal") as exc_info:
             _validate_replicated_axes_orthogonal(
                 explicit_replicated_axes=frozenset(
@@ -2027,10 +1790,7 @@ class TestReplicatedAxesOrthogonality:
 
     def test_single_replicated_axis_no_check(self) -> None:
         """Only one replicated axis → no orthogonality check needed, passes."""
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2)},
-            {ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2)},
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _tp_pair()
         _validate_replicated_axes_orthogonal(
             explicit_replicated_axes=frozenset({ParallelAxis.TP}),
             parallel_infos=parallel_infos,
@@ -2038,24 +1798,7 @@ class TestReplicatedAxesOrthogonality:
 
     def test_two_independent_axes_ok(self) -> None:
         """TP2 + CP2 fully orthogonal → no error."""
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-            {
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _tp_cp_grid()
         _validate_replicated_axes_orthogonal(
             explicit_replicated_axes=frozenset({ParallelAxis.TP, ParallelAxis.CP}),
             parallel_infos=parallel_infos,
