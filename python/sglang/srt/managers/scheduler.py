@@ -4270,6 +4270,15 @@ class Scheduler(
             isinstance(self.spec_algorithm, SpeculativeAlgorithm)
             and self.spec_algorithm.is_some()
             and req.sampling_params.min_p > 0
+            # CUDA EAGLE chains filter every target row, including the bonus
+            # token, in _tree_accept. NEXTN resolves to EAGLE.
+            and not (
+                self.spec_algorithm
+                in (SpeculativeAlgorithm.EAGLE, SpeculativeAlgorithm.EAGLE3)
+                and self.device == "cuda"
+                and is_cuda()
+                and get_spec().speculative_eagle_topk == 1
+            )
         ):
             error_msg = (
                 f"min_p is not supported with {self.spec_algorithm.name} "
