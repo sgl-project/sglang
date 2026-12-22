@@ -696,10 +696,20 @@ mod tests {
             ..Default::default()
         };
         let mut counts = CoreOutput::default();
-        for _ in 0..1024 {
+        let mut full = CoreOutput::default();
+        for i in 1..=131_072 {
+            full.append_delta(&delta);
             counts.accumulate_stream_counts(&delta);
+            if matches!(i, 16_384 | 65_536 | 131_072) {
+                assert_eq!(counts.completion_tokens, full.completion_tokens);
+                assert_eq!(full.token_ids.len(), i);
+                assert_eq!(full.extras.as_ref().unwrap().out_lp_val.len(), i);
+                assert_eq!(full.text.len(), i * delta.text.len());
+                assert_eq!(counts.text.capacity(), 0);
+                assert_eq!(counts.token_ids.capacity(), 0);
+            }
         }
-        assert_eq!(counts.completion_tokens, 1024);
+        assert_eq!(counts.completion_tokens, 131_072);
         assert!(counts.token_ids.is_empty());
         assert!(counts.text.is_empty());
         assert!(counts.extras.is_none());
