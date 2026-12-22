@@ -12,8 +12,8 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=184, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=180, suite="stage-b-test-1-gpu-small-amd")
+register_cuda_ci(est_time=276, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=270, suite="base-b-test-1-gpu-small-amd")
 
 
 class TestMixedChunkedPrefill(GSM8KMixin, CustomTestCase):
@@ -49,6 +49,13 @@ class TestMixedChunkedPrefillNoRadixCache(TestMixedChunkedPrefill):
         "32",
         "--disable-radix-cache",
     ]
+
+
+class TestMixedChunkedPrefillSkipped(TestMixedChunkedPrefill):
+    @classmethod
+    def setUpClass(cls):
+        with envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.override(0.5):
+            super().setUpClass()
 
 
 if __name__ == "__main__":

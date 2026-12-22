@@ -8,6 +8,7 @@ import torch
 from torch import nn
 
 from sglang.multimodal_gen.configs.models.encoders import (
+    AudioEncoderConfig,
     BaseEncoderOutput,
     EncoderConfig,
     ImageEncoderConfig,
@@ -190,6 +191,9 @@ class EncoderTensorParallelMixin:
     def bind_encoder_tp_group(self, tp_group: GroupCoordinator) -> None:
         self._encoder_tp_group = tp_group
 
+    def _prepare_encoder_kwargs(self, kwargs):
+        return kwargs
+
     def __call__(self, *args, **kwargs):
         tp_group = self._encoder_tp_group
         forward = super().__call__
@@ -198,9 +202,10 @@ class EncoderTensorParallelMixin:
             cache_group = get_tp_group()
 
         def run():
-            return cached_encoder_call(
-                self, args, kwargs, lambda: forward(*args, **kwargs), cache_group
-            )
+            def compute():
+                return forward(*args, **self._prepare_encoder_kwargs(kwargs))
+
+            return cached_encoder_call(self, args, kwargs, compute, cache_group)
 
         if tp_group is None:
             return run()
@@ -259,6 +264,16 @@ class TextEncoder(
     def supported_attention_backends(self) -> set[AttentionBackendEnum]:
         return self._supported_attention_backends
 
+    def validate_weight_update_source(self, *, weights_path: str | None) -> None:
+        """Reject a weight update this encoder cannot stay coherent under.
+
+        Called before any weight is written, so a rejection leaves the served
+        model untouched. ``weights_path`` is the new on-disk source, or None
+        for in-memory (tensor RPC) updates. Default no-op; encoders that hold
+        load-time quantization state or weight-derived state override this.
+        """
+        return None
+
 
 class ImageEncoder(
     EncoderTensorParallelMixin, nn.Module, ABC, LayerwiseOffloadableModuleMixin
@@ -284,6 +299,24 @@ class ImageEncoder(
     @abstractmethod
     def forward(self, pixel_values: torch.Tensor, **kwargs) -> BaseEncoderOutput:
         pass
+
+    @property
+    def supported_attention_backends(self) -> set[AttentionBackendEnum]:
+        return self._supported_attention_backends
+
+
+class AudioEncoder(nn.Module, ABC):
+    _supported_attention_backends: set[AttentionBackendEnum] = (
+        AudioEncoderConfig()._supported_attention_backends
+    )
+
+    def __init__(self, config: AudioEncoderConfig) -> None:
+        super().__init__()
+        self.config = config
+        if not self.supported_attention_backends:
+            raise ValueError(
+                f"Subclass {self.__class__.__name__} must define _supported_attention_backends"
+            )
 
     @property
     def supported_attention_backends(self) -> set[AttentionBackendEnum]:

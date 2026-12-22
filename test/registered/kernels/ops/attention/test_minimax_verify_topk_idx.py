@@ -24,8 +24,8 @@ from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.quant_ref_utils import nvfp4_kv_quantize
 
 # Portable Triton indexer; the MI35x suite also covers the gfx950 fused kernels.
-register_amd_ci(est_time=120, stage="jit-kernel-unit", runner_config="amd")
-register_amd_ci(est_time=30, suite="stage-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=120, stage="base-a-jit-kernel-unit", runner_config="amd")
+register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 # MiniMax-M3 / M3.1 sparse layers: 128-token blocks, top-16, no init block.
 BLOCK_SIZE = 128
@@ -313,6 +313,25 @@ def _build_paged(prefixes, *, num_draft, k_dtype, seed, tied_pages=False):
     )
 
 
+def _fused_args(indexer, inputs, num_draft, init_blocks, local_blocks, **overrides):
+    kwargs = dict(
+        num_draft=num_draft,
+        block_size=BLOCK_SIZE,
+        topk=TOPK,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        sm_scale=overrides.pop("sm_scale", None),
+        q_scale=None,
+        k_scale=overrides.pop("k_scale", 0.5),
+        **overrides,
+        **inputs,
+    )
+    assert indexer.can_fuse_verify_topk(
+        inputs["q"], inputs["k_cache"], num_draft, TOPK, local_blocks, 128, 128
+    )
+    return kwargs
+
+
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 fused verify indexer")
 @NUM_DRAFTS
 @pytest.mark.parametrize("k_dtype", [torch.float8_e4m3fn, torch.bfloat16])
@@ -331,19 +350,8 @@ def test_fused_verify_indexer_matches_score_topk(
     prefixes = [BLOCK_SIZE * (60 + 37 * (r % 16)) - r for r in range(num_reqs)]
     prefixes[3], prefixes[9] = 3 * BLOCK_SIZE - 2, 777  # rows with <= topk blocks
     inputs = _build_paged(prefixes, num_draft=num_draft, k_dtype=k_dtype, seed=7)
-    kwargs = dict(
-        num_draft=num_draft,
-        block_size=BLOCK_SIZE,
-        topk=TOPK,
-        init_blocks=init_blocks,
-        local_blocks=local_blocks,
-        sm_scale=None,
-        q_scale=None,
-        k_scale=0.5,
-        **inputs,
-    )
-    assert verify_topk_gfx950.can_fuse_verify_topk(
-        inputs["q"], inputs["k_cache"], num_draft, TOPK, local_blocks, 128, 128
+    kwargs = _fused_args(
+        verify_topk_gfx950, inputs, num_draft, init_blocks, local_blocks
     )
     two_pass = verify_topk_idx(**kwargs)
     out = torch.full_like(two_pass, -7)
@@ -387,20 +395,14 @@ def test_fused_verify_indexer_on_nvfp4_matches_score_topk(
         prefixes, num_draft=num_draft, k_dtype=torch.bfloat16, seed=11
     )
     inputs["k_cache"] = _nvfp4_pool(inputs["k_cache"])
-    kwargs = dict(
-        num_draft=num_draft,
-        block_size=BLOCK_SIZE,
-        topk=TOPK,
-        init_blocks=init_blocks,
-        local_blocks=local_blocks,
+    kwargs = _fused_args(
+        verify_topk_gfx950,
+        inputs,
+        num_draft,
+        init_blocks,
+        local_blocks,
         sm_scale=0.07,
-        q_scale=None,
-        k_scale=0.5,
         page_size=BLOCK_SIZE,
-        **inputs,
-    )
-    assert verify_topk_gfx950.can_fuse_verify_topk(
-        inputs["q"], inputs["k_cache"], num_draft, TOPK, local_blocks, 128, 128
     )
     out = torch.full(
         (1, len(prefixes) * num_draft, TOPK), -7, dtype=torch.int32, device=DEVICE
@@ -439,20 +441,8 @@ def test_fused_verify_ids_do_not_depend_on_the_split(monkeypatch, nvfp4, split_c
         inputs["k_cache"] = _nvfp4_pool(inputs["k_cache"])
     else:
         inputs["k_cache"] = inputs["k_cache"].to(torch.float8_e4m3fn)
-    kwargs = dict(
-        num_draft=8,
-        block_size=BLOCK_SIZE,
-        topk=TOPK,
-        init_blocks=0,
-        local_blocks=1,
-        sm_scale=None,
-        q_scale=None,
-        k_scale=None,
-        page_size=BLOCK_SIZE,
-        **inputs,
-    )
-    assert verify_topk_gfx950.can_fuse_verify_topk(
-        inputs["q"], inputs["k_cache"], 8, TOPK, 1, 128, 128
+    kwargs = _fused_args(
+        verify_topk_gfx950, inputs, 8, 0, 1, k_scale=None, page_size=BLOCK_SIZE
     )
     monkeypatch.setattr(verify_topk_gfx950, "_split_config", lambda *a: split_config)
     fused = verify_topk_idx(**kwargs)
