@@ -1775,10 +1775,11 @@ class SchedulerDisaggregationPrefillMixin:
                         )
         # Transfer kv for prefill completed requests and add it into disagg_prefill_transfer_queue
         next_token_ids = result.next_token_ids.tolist()
-        self.batch_result_processor.move_logprobs_to_cpu(
-            batch=batch,
-            logits_output=logits_output,
-        )
+        if not result.skipped_output_comm:
+            self.batch_result_processor.move_logprobs_to_cpu(
+                batch=batch,
+                logits_output=logits_output,
+            )
         if logits_output is not None and logits_output.sampling_mask_output is not None:
             self.batch_result_processor.materialize_sampling_mask_output(
                 batch.reqs, logits_output
@@ -1880,7 +1881,7 @@ class SchedulerDisaggregationPrefillMixin:
                 else:
                     req.hidden_states_tensor = None
                     req.output_dsa_topk_indices = None
-                if req.return_logprob:
+                if req.return_logprob and not result.skipped_output_comm:
                     assert extend_logprob_start_len_per_req is not None
                     assert extend_input_len_per_req is not None
                     extend_logprob_start_len = extend_logprob_start_len_per_req[i]
@@ -1953,7 +1954,7 @@ class SchedulerDisaggregationPrefillMixin:
                     req.time_stats.set_last_chunked_prefill_finish_time()
                     continue
 
-                if req.return_logprob:
+                if req.return_logprob and not result.skipped_output_comm:
                     extend_logprob_start_len = extend_logprob_start_len_per_req[i]
                     extend_input_len = extend_input_len_per_req[i]
                     if extend_logprob_start_len < extend_input_len:

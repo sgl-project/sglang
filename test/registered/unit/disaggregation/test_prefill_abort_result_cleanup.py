@@ -478,6 +478,41 @@ class TestEarlySentLastChunkResult(CustomTestCase):
                         req, len(req.origin_input_ids), send_aux=send_aux
                     )
 
+    @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
+    def test_earlier_stage_skips_output_logprobs_for_final_and_middle_chunks(self, _):
+        scheduler = _Scheduler()
+        scheduler.disagg_prefill_early_send_on = False
+        scheduler.tree_cache = Mock(spec=RadixCache)
+        finished, chunk = [
+            Req(
+                rid,
+                None,
+                array("q", [1, 2, 3, 4]),
+                SamplingParams(max_new_tokens=4),
+                return_logprob=True,
+                bootstrap_host="10.0.0.1",
+            )
+            for rid in ("finished", "chunk")
+        ]
+        for slot, req in enumerate((finished, chunk)):
+            req.logprob_start_len = len(req.origin_input_ids)
+            req.metadata_buffer_index = slot
+        finished.extend_end = 4
+        chunk.extend_end = chunk.end_send_idx = 2
+        batch = _batch(finished)
+        batch.return_logprob = True
+        batch.reqs.append(chunk)
+        scheduler.chunked_req = batch.chunked_req = chunk
+        move(batch.reqs, scheduler.prefill_launched_reqs)
+        placeholder = GenerationBatchResult(
+            next_token_ids=torch.zeros(2, dtype=torch.int64), skipped_output_comm=True
+        )
+        scheduler.process_batch_result_disagg_prefill(batch, placeholder)
+        scheduler.batch_result_processor.move_logprobs_to_cpu.assert_not_called()
+        scheduler.send_kv.assert_any_call(finished, send_aux=False)
+        self.assertEqual(finished.logprob.output_token_logprobs_val, [])
+        self.assertEqual(list(chunk.output_ids), [])
+
     def test_stages_that_disagree_on_early_send_hold_and_free_alike(self):
         # Stage A sent the last chunk early, stage B kept the result path (e.g. a
         # PP-matched decode). Both checkpoint now, hold the dedup's frees, and free

@@ -140,6 +140,16 @@ def _pp_can_skip_output_comm(batch: ScheduleBatch) -> bool:
     )
 
 
+def _pp_req_needs_prompt_logprobs(req: Req) -> bool:
+    # Use the full prompt on every stage, even for chunks before the first
+    # scored token. Stage 0 streams prompt logprobs to the router.
+    return req.return_logprob and (
+        0 <= req.logprob_start_len < len(req.origin_input_ids)
+        or req.token_indices_to_pool is not None
+        or req.multi_item_delimiter_indices is not None
+    )
+
+
 def _pp_routed_experts_slots(result: GenerationBatchResult) -> Optional[torch.Tensor]:
     output = result.routed_experts_output
     if output is None or output.host_cache is None:
@@ -515,8 +525,9 @@ class SchedulerPPMixin:
 
     def _pp_pd_local_result(self: Scheduler, batch: ScheduleBatch) -> bool:
         """Whether this PD prefill micro-batch's result stays on each stage: the
-        output ring would bring an earlier stage nothing but the sampled token and
-        draft state, which only decode's aux needs and the last stage writes."""
+        output ring would bring an earlier stage nothing but the sampled token,
+        its output logprobs, and draft state, which only decode's aux needs and
+        the last stage writes."""
         return (
             self._pp_pd_local_result_on
             and batch.forward_mode == ForwardMode.EXTEND
@@ -524,11 +535,11 @@ class SchedulerPPMixin:
             and not _pp_can_skip_output_comm(batch)
             # The output trip carries the linker load verdict back to every stage.
             and not batch.pp_linker_load
-            and not batch.return_logprob
             and not any(
                 req.grammar is not None
                 or req.return_sampling_mask
                 or not req.disagg_pp_local_result
+                or (batch.return_logprob and _pp_req_needs_prompt_logprobs(req))
                 # No decode reads the aux: the first stage may stream this token as
                 # the whole response, and the fake sender takes no ``send_aux``.
                 or req.bootstrap_host in (None, FAKE_BOOTSTRAP_HOST)
@@ -550,6 +561,19 @@ class SchedulerPPMixin:
             self.copy_stream.wait_event(ready_event)
             batch_result = self._pp_prep_batch_result(batch, mb_metadata, local_outputs)
             batch_result.next_token_ids = async_d2h(batch_result.next_token_ids)
+            if batch.return_logprob:
+                logits = batch_result.logits_output
+                if logits.next_token_logprobs is not None:
+                    logits.next_token_logprobs = async_d2h(logits.next_token_logprobs)
+                # Per-request lists were copied at launch. Uniform top-k uses
+                # a pair of dense tensors instead.
+                if torch.is_tensor(logits.next_token_top_logprobs_val):
+                    logits.next_token_top_logprobs_val = async_d2h(
+                        logits.next_token_top_logprobs_val
+                    )
+                    logits.next_token_top_logprobs_idx = async_d2h(
+                        logits.next_token_top_logprobs_idx
+                    )
             d2h_event = self._pp_result_done_event(mb_metadata)
         return None, batch_result, d2h_event
 
@@ -2461,6 +2485,9 @@ class SchedulerPPMixin:
                             key: value.clone() if torch.is_tensor(value) else value
                             for key, value in tensor_dict.items()
                         }
+                        if cur_batch.return_logprob:
+                            # The shallow clone above misses lists of tensor views.
+                            pp_output_rows_to_host(tensor_dict)
                         ready_event = self.device_module.Event()
                         ready_event.record(self.device_module.current_stream())
                     elif pp_output_rows_to_host(tensor_dict):
