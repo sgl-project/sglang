@@ -5788,6 +5788,15 @@ class UnifiedRadixCache(BasePrefixCache):
             self._drain_queued_backups()
         self.cache_controller.start_writing()
 
+    def drain_inflight_backups(self) -> bool:
+        """Block until queued/in-flight write-through backups release their KV locks."""
+        if self.cache_controller is None or self.buffer_pipeline is not None:
+            return False
+        if not self.queued_backups and not self.ongoing_write_through:
+            return False
+        self.writing_check(write_back=True)
+        return True
+
     def _queue_write_through_backup(self, action: BackupKV) -> None:
         for node_id in action.node_ids:
             if node_id in self.queued_backups or node_id in self.ongoing_write_through:

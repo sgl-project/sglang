@@ -937,6 +937,13 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """
         pass
 
+    def drain_inflight_backups(self) -> bool:
+        """Finish pending host backups so their locked device KV can be evicted.
+
+        Returns True if any pending backup was drained.
+        """
+        return False
+
     def take_events(self):
         return [] if self.kv_events is None else self.kv_events.take()
 

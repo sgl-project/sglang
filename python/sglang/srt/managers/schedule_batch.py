@@ -325,23 +325,35 @@ def retract_decode(
     if len(sorted_indices) <= 1 and not batch.check_decode_mem(
         selected_indices=sorted_indices
     ):
-        # Even the last remaining request cannot fit in memory.
-        # Instead of crashing the scheduler, gracefully abort it.
-        last_idx = sorted_indices.pop()
-        last_req = batch.reqs[last_idx]
-        request_retirer.retract_to_abort(
-            last_req,
-            reason=FINISH_ABORT(
-                "Out of memory even after retracting all other requests "
-                "in the decode batch. Aborting the last request.",
-                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-            ),
-            evict_for_req_count=0,
+        drain_backups = getattr(batch.tree_cache, "drain_inflight_backups", None)
+        drained = (
+            bool(sorted_indices)
+            and callable(drain_backups)
+            and (drain_backups() is True)
         )
-        reqs_to_abort.append(last_req)
-        logger.warning(
-            "retract_decode: aborted last request %s due to OOM", last_req.rid
-        )
+        if not (drained and batch.check_decode_mem(selected_indices=sorted_indices)):
+            # Even the last remaining request cannot fit in memory.
+            # Instead of crashing the scheduler, gracefully abort it.
+            last_idx = sorted_indices.pop()
+            last_req = batch.reqs[last_idx]
+            request_retirer.retract_to_abort(
+                last_req,
+                reason=FINISH_ABORT(
+                    "Out of memory even after retracting all other requests "
+                    "in the decode batch. Aborting the last request.",
+                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                ),
+                evict_for_req_count=0,
+            )
+            reqs_to_abort.append(last_req)
+            logger.warning(
+                "retract_decode: aborted last request %s due to OOM", last_req.rid
+            )
+        else:
+            logger.info(
+                "retract_decode: drained in-flight HiCache backups and kept last request %s",
+                batch.reqs[sorted_indices[0]].rid,
+            )
 
     batch.filter_batch(keep_indices=sorted_indices)
 
