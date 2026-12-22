@@ -1124,6 +1124,10 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
     def resolve_quant_algo(self, prefix: str) -> Optional[str]:
         return self._resolve_quant_algo(prefix)
 
+    def can_fuse_qkv(self, prefix: str) -> bool:
+        # Keep q/k/v unfused so mixed-precision checkpoints resolve per shard.
+        return False
+
     def can_fuse_shared_expert(self) -> bool:
         # Fusion puts shared and routed experts in the same packed buffers.
         # MIXED_PRECISION can leave shared experts in BF16 beside NVFP4 experts.

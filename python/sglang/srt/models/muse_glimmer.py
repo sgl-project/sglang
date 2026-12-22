@@ -193,8 +193,10 @@ class MuseGlimmerAttention(nn.Module):
         self.use_qk_norm = config.use_qk_norm
         self.use_output_gate = config.use_attn_output_gate
 
-        # Split q/k/v; one module holds one quant format.
-        self.unfused_qkv = quant_config is not None
+        # Split q/k/v only when the quant config cannot hold all three in one module.
+        self.unfused_qkv = quant_config is not None and not quant_config.can_fuse_qkv(
+            prefix
+        )
         if self.unfused_qkv:
             if self.total_num_kv_heads < tp_size:
                 raise ValueError(

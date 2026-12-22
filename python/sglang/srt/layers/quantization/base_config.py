@@ -219,6 +219,10 @@ class QuantizationConfig(ABC):
         """Whether shared experts can fuse into the routed-expert FusedMoE."""
         return True
 
+    def can_fuse_qkv(self, prefix: str) -> bool:
+        """Whether q/k/v projections under ``prefix`` can fuse into QKVParallelLinear."""
+        return True
+
     @abstractmethod
     def get_name(self) -> str:
         """Name of the quantization method."""

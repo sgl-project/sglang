@@ -106,6 +106,11 @@ class GGUFConfig(QuantizationConfig):
     def get_name(self) -> str:
         return "gguf"
 
+    def can_fuse_qkv(self, prefix: str) -> bool:
+        # GGUF checkpoints can assign different weight types to q/k/v shards,
+        # while a single QKVParallelLinear holds one qweight_type.
+        return False
+
     def get_supported_act_dtypes(self) -> list[torch.dtype]:
         return [torch.half, torch.bfloat16, torch.float32]
 
