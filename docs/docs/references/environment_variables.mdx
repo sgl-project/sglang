@@ -159,7 +159,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_DECODE_PROJECTION_HEADROOM` | Scale the projected decode peak that admits an `ignore_eos` request; values below 1 count as 1 | `1.0` |
 | `SGLANG_DETOKENIZER_MAX_STATES` | Maximum states for detokenizer | `65536` |
 | `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK` | Enable checks for memory imbalance across Tensor Parallel ranks | `true` |
-| `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` | Configure the custom memory pool type for Mooncake. Supports `NVLINK`, `BAREX`, `INTRA_NODE_NVLINK`. If set to `true`, it defaults to `NVLINK`. | `None` |
+| `SGLANG_CUSTOM_MEM_POOL` | Allocate the KV cache from a custom memory pool for PD disaggregation, with either the Mooncake or the NIXL transfer backend. Supports `NVLINK` (cuMemCreate fabric memory for MNNVL), `BAREX` and `INTRA_NODE_NVLINK` (Mooncake only). If set to `true`, it defaults to `NVLINK`. `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` is a deprecated alias. | `None` |
 
 ## Model-Specific Options
 
@@ -225,7 +225,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_TCP_STORE_PORT` | Port for the torch.distributed TCPStore. | `29600` |
 | `SGLANG_SYNC_TOKEN_IDS_ACROSS_TP` | Synchronize sampled token ids across tensor-parallel ranks. | `false` |
 | `SGLANG_GATED_TRANSFER_WATCHDOG_MS` | Gated background transfers: force open a transfer gate whose pause has been held this many milliseconds, and log an error. A pause that never resumes means work the resume depends on is stuck behind a parked chunk (a hardware queue shared with it, a lazy module load or a device sync inside a pause); the transfer then overlaps the foreground op instead of hanging it. `0` disables the watchdog. | `1000` |
-| `SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER` | With `--enable-kv-cache-sharding`, allocate the prefix gather scratch of single-node shard groups with PyTorch symmetric memory and run the all-gather on copy engines (zero SMs) through its CUDA multicast mapping, in chunks that a foreground NVLink transfer pause can stop. GPUs without multicast, `--enable-memory-saver`, and `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` keep the NCCL all-gather. Set to `false` to keep the NCCL all-gather. | `true` |
+| `SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER` | With `--enable-kv-cache-sharding`, allocate the prefix gather scratch of single-node shard groups with PyTorch symmetric memory and run the all-gather on copy engines (zero SMs) through its CUDA multicast mapping, in chunks that a foreground NVLink transfer pause can stop. GPUs without multicast, `--enable-memory-saver`, and `SGLANG_CUSTOM_MEM_POOL` keep the NCCL all-gather. Set to `false` to keep the NCCL all-gather. | `true` |
 
 ## PD Disaggregation — Staging Buffer (Heterogeneous TP)
 
