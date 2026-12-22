@@ -10,6 +10,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
     trailing_padding_used_len,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 
 # Laser attention stores unscaled QK scores and V in FP16.
 _BF16_LASER_SCALE = 256.0
@@ -45,7 +46,7 @@ class LaserAttentionImpl(AttentionImpl):
             raise NotImplementedError(
                 "Laser attention requires non-causal attention with zero dropout"
             )
-        if torch.npu.get_soc_version() >= 260:
+        if is_ascend_950():
             raise NotImplementedError("Laser attention is supported only on Ascend 910")
         self.softmax_scale = (
             head_size**-0.5 if softmax_scale is None else float(softmax_scale)
