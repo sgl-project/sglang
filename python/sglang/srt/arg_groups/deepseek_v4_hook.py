@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 from sglang.srt.arg_groups.engram_config import (
     EngramConfig,
     EngramLookup,
-    EngramPlacement,
     EngramPoolConfig,
     EngramReplication,
     cols_per_rank,
@@ -80,10 +79,6 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
             raise ValueError("--engram-config applies to DeepSeek-V4.1 only.")
         return
     config = EngramConfig() if raw is None else EngramConfig.from_dict(raw)
-    if config.placement == EngramPlacement.SSD and (
-        not is_npu() or cfg.dp_size != 1 or cfg.pp_size != 1 or cfg.nnodes != 1
-    ):
-        raise ValueError("SSD Engram requires an NPU and DP=PP=nnodes=1")
     if config.host_uva and (
         cfg.load_format == "remote_instance"
         or cfg.remote_instance_weight_loader_start_seed_via_transfer_engine

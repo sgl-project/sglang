@@ -1021,7 +1021,7 @@ class TestPlacementRouting(CustomTestCase):
         with (
             _routing_patches(config, soc_version=260),
             patch(
-                "sglang.srt.hardware_backend.npu.modules.engram_ssd.NpuEngramSsdBackend"
+                "sglang.srt.hardware_backend.npu.modules.engram_ssd.NpuEngramExternalBackend"
             ) as backend,
         ):
             embed = self._embedding(self._int8_storage)

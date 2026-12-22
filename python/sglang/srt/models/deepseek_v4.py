@@ -5695,6 +5695,19 @@ class DeepseekV4ForCausalLM(
             time.perf_counter() - tic - compile_secs,
         )
 
+    def _engram_scales_preloaded(self, layer_id: int) -> bool:
+        layers = getattr(getattr(self, "model", None), "layers", None)
+        if layers is None or not 0 <= layer_id < len(layers):
+            return False
+        embed = getattr(getattr(layers[layer_id], "engram", None), "embed", None)
+        return bool(getattr(embed, "scales_preloaded", False))
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        if not name.endswith(".engram.embed.scale"):
+            return False
+        layer_id = get_layer_id(name)
+        return layer_id is not None and self._engram_scales_preloaded(layer_id)
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
@@ -6068,6 +6081,12 @@ class DeepseekV4ForCausalLM(
             skipped_checking_patterns.extend(["lm_head", "hc_head_"])
         if is_nextn:
             skipped_checking_patterns.extend(["lm_head", "embed_tokens"])
+        else:
+            for layer_id in range(len(self.model.layers)):
+                if self._engram_scales_preloaded(layer_id):
+                    skipped_checking_patterns.append(
+                        f"model.layers.{layer_id}.engram.embed.scale"
+                    )
         unloaded_params = {
             p
             for p in unloaded_params

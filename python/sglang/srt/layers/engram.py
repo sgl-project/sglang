@@ -1271,7 +1271,7 @@ def resolve_engram_config(columns: int) -> EngramConfig:
     per process, at model construction, when the parallel layout and the GPUs are
     known; the result is recorded in the config so later layers read it."""
     config = get_exec().offload.engram_config or EngramConfig()
-    if config.lookup != EngramLookup.AUTO or config.placement == EngramPlacement.SSD:
+    if config.lookup != EngramLookup.AUTO or config.placement == EngramPlacement.EXTERNAL:
         return config
     parallel = get_parallel()
     tp = parallel.tp_size
@@ -1448,7 +1448,7 @@ class EngramEmbedding(nn.Module):
                 raise ValueError("--engram-config: host_uva requires an Ascend A2 NPU")
             if not int8_storage:
                 raise ValueError("--engram-config: host_uva requires an INT8 table")
-        elif config.placement in (EngramPlacement.CPU, EngramPlacement.SSD):
+        elif config.placement in (EngramPlacement.CPU, EngramPlacement.EXTERNAL):
             if config.placement == EngramPlacement.CPU and int8_storage:
                 from sglang.srt.hardware_backend.npu.utils import (
                     is_npu_arch22,
@@ -1462,8 +1462,8 @@ class EngramEmbedding(nn.Module):
                     layout, dim, layer_id, storage, config.placement
                 )
                 return
-            if config.placement == EngramPlacement.SSD:
-                raise ValueError("SSD Engram requires an Ascend A5 NPU")
+            if config.placement == EngramPlacement.EXTERNAL:
+                raise ValueError("External Engram requires an Ascend A5 NPU")
         tp_rank = get_parallel().tp_rank
         self.row_start, row_end = shard_range(
             num_embeddings, column_bounds, tp_rank, self.tp_size
@@ -1555,12 +1555,14 @@ class EngramEmbedding(nn.Module):
             "NPU Engram offload needs the layer's EngramLayout; "
             "Engram must pass layout= to EngramEmbedding"
         )
-        if placement == EngramPlacement.SSD:
+        if placement == EngramPlacement.EXTERNAL:
             from sglang.srt.hardware_backend.npu.modules.engram_ssd import (
-                NpuEngramSsdBackend,
+                NpuEngramExternalBackend,
             )
 
-            self._offload_backend = NpuEngramSsdBackend(layout, dim, layer_id, storage)
+            self._offload_backend = NpuEngramExternalBackend(
+                layout, dim, layer_id, storage
+            )
         else:
             from sglang.srt.hardware_backend.npu.modules.engram_offload import (
                 NpuEngramOffloadBackend,
@@ -1657,6 +1659,11 @@ class EngramEmbedding(nn.Module):
             self.peer.connect(self.row_start, label)
         if self.host_table is not None:
             self.host_table.finish_load(label)
+
+    @property
+    def scales_preloaded(self) -> bool:
+        """Scales come from the external table backend instead of the checkpoint."""
+        return bool(getattr(self._offload_backend, "scales_preloaded", False))
 
     def forward(
         self,

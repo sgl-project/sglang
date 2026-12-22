@@ -728,6 +728,13 @@ class DefaultModelLoader(BaseModelLoader):
         """Get an iterator for the model weights based on the load format."""
         extra_config = self.load_config.model_loader_extra_config
         use_multithread = extra_config.get("enable_multithread_load", True)
+        # The hook expects original checkpoint names; prefixing and draft-layer
+        # remapping change that name domain (same guard as file selection).
+        is_unused_weight = (
+            source.is_unused_weight
+            if not source.prefix and self.load_config.draft_model_idx is None
+            else None
+        )
 
         if resolved_source is None:
             hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
@@ -832,6 +839,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                     max_inflight_bytes=extra_config.get("max_inflight_bytes"),
+                    is_unused_weight=is_unused_weight,
                 )
             else:
                 if "max_inflight_bytes" in extra_config:
@@ -845,6 +853,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    is_unused_weight=is_unused_weight,
                 )
 
         else:

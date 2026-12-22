@@ -3,14 +3,14 @@ server-argument resolution imports it without torch."""
 
 import dataclasses
 from typing import Any, Dict, Optional
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 
 class EngramPlacement:
     GPU = "gpu"
     CPU = "cpu"
-    SSD = "ssd"
-    ALL = (GPU, CPU, SSD)
+    EXTERNAL = "external"
+    ALL = (GPU, CPU, EXTERNAL)
 
 
 class EngramReplication:
@@ -77,25 +77,42 @@ class EngramPoolConfig:
 
 
 @dataclasses.dataclass(frozen=True)
-class EngramSsdConfig:
-    manifest: str
-    connection: str
-    model_revision: str
+class EngramExternalConfig:
+    table: str
 
     @classmethod
-    def from_dict(cls, raw: Dict[str, Any]) -> "EngramSsdConfig":
+    def from_dict(cls, raw: Dict[str, Any]) -> "EngramExternalConfig":
         if (
             not isinstance(raw, dict)
-            or set(raw) != {"manifest", "connection", "model_revision"}
-            or any(
-                not isinstance(value, str) or not value.strip()
-                for value in raw.values()
-            )
+            or set(raw) != {"table"}
+            or not isinstance(raw["table"], str)
+            or not raw["table"].strip()
         ):
             raise ValueError(
-                "--engram-config: ssd requires nonempty manifest, connection and model_revision"
+                "--engram-config: external requires nonempty table spec"
             )
         return cls(**raw)
+
+
+def _legacy_ssd_spec(raw: Dict[str, Any]) -> str:
+    if (
+        not isinstance(raw, dict)
+        or set(raw) != {"manifest", "connection", "model_revision"}
+        or any(
+            not isinstance(value, str) or not value.strip() for value in raw.values()
+        )
+    ):
+        raise ValueError(
+            "--engram-config: ssd requires nonempty manifest, connection and model_revision"
+        )
+    query = urlencode(
+        {
+            "manifest": raw["manifest"],
+            "connections": raw["connection"],
+            "revision": raw["model_revision"],
+        }
+    )
+    return f"mf://engram/ssd?{query}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -109,12 +126,25 @@ class EngramConfig:
     group_store: str = ""
     pool: Optional[EngramPoolConfig] = None
     host_uva: bool = False
-    ssd: Optional[EngramSsdConfig] = None
+    external: Optional[EngramExternalConfig] = None
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "EngramConfig":
         raw = dict(raw)
-        ssd = EngramSsdConfig.from_dict(raw.pop("ssd")) if "ssd" in raw else None
+        if "ssd" in raw and "external" in raw:
+            raise ValueError(
+                "--engram-config: use external settings or legacy ssd settings, not both"
+            )
+        if "ssd" in raw:
+            legacy = _legacy_ssd_spec(raw.pop("ssd"))
+            raw["external"] = {"table": legacy}
+        if raw.get("placement") == "ssd":
+            raw["placement"] = EngramPlacement.EXTERNAL
+        external = (
+            EngramExternalConfig.from_dict(raw.pop("external"))
+            if "external" in raw
+            else None
+        )
         pool = EngramPoolConfig.from_dict(raw.pop("pool")) if "pool" in raw else None
         if raw.get("lookup") == EngramLookup.COLLECTIVE:
             raw = {**raw, "lookup": EngramLookup.AUTO}
@@ -131,18 +161,20 @@ class EngramConfig:
             raise ValueError(
                 f"--engram-config: invalid {', '.join(invalid)}; choices: {choices}"
             )
-        config = cls(**raw, pool=pool, ssd=ssd)
-        if config.placement == EngramPlacement.SSD:
+        config = cls(**raw, pool=pool, external=external)
+        if config.placement == EngramPlacement.EXTERNAL:
             if (
-                ssd is None
+                external is None
                 or config.replication != EngramReplication.NONE
                 or config.lookup != EngramLookup.AUTO
             ):
                 raise ValueError(
-                    "--engram-config: SSD requires ssd settings, replication 'none' and lookup 'auto'"
+                    "--engram-config: external requires external settings, replication 'none' and lookup 'auto'"
                 )
-        elif ssd is not None:
-            raise ValueError("--engram-config: ssd settings require placement 'ssd'")
+        elif external is not None:
+            raise ValueError(
+                "--engram-config: external settings require placement 'external'"
+            )
         if config.host_uva and (
             config.placement != EngramPlacement.CPU
             or config.replication != EngramReplication.NONE

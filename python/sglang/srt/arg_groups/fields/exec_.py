@@ -1337,8 +1337,8 @@ class ExecOffload(msgspec.Struct):
         Optional[Dict[str, Any]],
         Arg(
             help="Where the DeepSeek-V4.1 Engram tables live, as JSON: "
-            "'placement' gpu|cpu|ssd (device memory, host memory or local SSD; "
-            "on NPU, cpu uses the MemFabric host pool by default), 'replication' "
+            "'placement' gpu|cpu|external (device memory, host memory or an external "
+            "table; on NPU, cpu uses the MemFabric host pool by default), 'replication' "
             "none|per_node|group_shards, 'lookup' "
             "auto|all_reduce|reduce_scatter|all_to_all|peer_read; an omitted key "
             "takes the first value. 'group_shards' also takes 'group_size' and "
@@ -1349,8 +1349,10 @@ class ExecOffload(msgspec.Struct):
             "discovers contributors. Omit 'pool' to use a node-local pool. "
             "On Ascend A2, 'host_uva': true maps each rank's INT8 shard directly "
             "with 'placement': 'cpu', 'replication': 'none', and no 'pool'. "
-            "Experimental Ascend A5 SSD offload requires the 'ssd' object with "
-            "'manifest', 'connection' and 'model_revision'. "
+            "Experimental Ascend A5 external Engram offload requires the 'external' "
+            "object with 'table': an mf://engram/ssd?manifest=...&connections=...&"
+            "revision=... spec. Legacy 'placement': 'ssd' with the 'ssd' object "
+            "('manifest', 'connection', 'model_revision') is still accepted. "
             "See docs/advanced_features/engram.",
             type_parser=json.loads,
         ),

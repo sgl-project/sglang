@@ -19,7 +19,7 @@ defaults:
 
 | Key | Question | Values |
 |---|---|---|
-| `placement` | Where do the rows live? | `gpu` (default): device memory, including NPU HBM. `cpu`: host memory, read in place on CUDA or through a MemFabric host pool on Ascend. On Ascend A2, `host_uva` also supports direct reads of INT8 shards. `ssd`: [local SSD on Ascend A5](#ascend-a5-ssd-tables-experimental). |
+| `placement` | Where do the rows live? | `gpu` (default): device memory, including NPU HBM. `cpu`: host memory, read in place on CUDA or through a MemFabric host pool on Ascend. On Ascend A2, `host_uva` also supports direct reads of INT8 shards. `external`: an [external SSD table on Ascend A5](#ascend-a5-ssd-tables-experimental). |
 | `replication` | How many copies are there? | `none` (default): one table, its rows split across the TP group. `per_node`: each node holds the whole table, mapped by all of its ranks. `group_shards`: one table split across the GPUs of several servers (for example every prefill server of a disaggregated deployment), in their GPU or host memory (`placement`); each rank reads its tokens' rows in place. |
 | `lookup` | How does a rank get rows another rank holds? Only with `replication` `none`; `group_shards` always reads in place. | `auto` (default): `peer_read` for GPU tables whose TP group is one NVLink domain, otherwise a collective SGLang picks for each step. `all_reduce`, `reduce_scatter`, `all_to_all`: that collective (see below). `peer_read`: each rank reads its tokens' rows straight from the owning GPU's shard over NVLink, with no collective. |
 | `pool` | Which NPU ranks share and contribute host memory? | Optional MemFabric pool object; see [Ascend host pools](#ascend-host-pools). |
@@ -122,27 +122,34 @@ synchronization APIs must be upgraded.
 On A5 the staged host path accepts both FP8 E4M3FN and ModelSlim INT8 codes.
 It gathers the original bytes and applies E8M0 scales on the device.
 
-## Ascend A5 SSD tables (experimental)
+## Ascend A5 external SSD tables (experimental)
 
 Use local SSD storage when the Engram codes would otherwise consume too much
 host memory. This option trades memory capacity for I/O latency. It requires
-an MFlashKV target and a matching MemFabric build with
-`memfabric_hybrid.ssd_offload.SsdSession`, `check_async()` and
-`libmf_ssd_session.so`. The host pool API alone is insufficient.
+an MFlashKV target and a MemFabric build with `memfabric_hybrid.ssd_offload`
+and `libmf_ssd_session.so`. MemFabric owns the session, manifest, scales and
+gather kernel; the framework only supplies the table spec and receives BF16 rows.
 
-Prepare and verify the complete, read-only table image offline. Supply the
-following argument when launching DeepSeek-V4.1 on a single Ascend A5 host:
+Supply the following argument when launching DeepSeek-V4.1 on a single Ascend A5
+host:
 
 ```bash
---engram-config '{"placement":"ssd","ssd":{"manifest":"/path/to/manifest.json","connection":"/path/to/connection.json","model_revision":"MODEL_REVISION"}}'
+--engram-config '{"placement":"external","external":{"table":"mf://engram/ssd?manifest=/path/to/manifest.json&connections=/path/to/connection.json&revision=MODEL_REVISION"}}'
 ```
 
-- **Manifest:** Set `format` to `engram_raw_v1` and `model_revision` to the
-  same revision as the launch argument. Include one entry in `tables` per
-  Engram layer with `layer_id`, `rows`, `row_bytes`, `dtype` (`int8` or
-  `fp8_e4m3fn`) and `offset_bytes` relative to the target extent. Startup
-  checks metadata and bounds, not the contents of the SSD. The checkpoint
-  still supplies E8M0 scales and code tensor metadata.
+The legacy form `{"placement":"ssd","ssd":{"manifest":...,"connection":...,"model_revision":...}}`
+is converted to the same spec.
+
+- **Table spec:** `mf://engram/ssd` requires `manifest`, `connections` and
+  `revision`. Optional query keys are `capacity` and `library`; the connection
+  JSON supplies them when omitted.
+- **Manifest:** Use format `engram_ssd_manifest_v2` with `model_revision`,
+  `checkpoint_root` and one entry in `tables` per Engram layer. Each entry
+  carries `layer_id`, `rows`, `row_bytes`, `dtype` (`int8` or `fp8_e4m3fn`),
+  `offset_bytes`, `blocksize` (32) and `scales` metadata (`file`, `key`, `dtype`
+  `F8_E8M0`, `rows`, `cols`, `sha256`). MemFabric streams E8M0 scales from the
+  checkpoint safetensors; legacy `engram_raw_v1` manifests still accept scales
+  through the checkpoint weight loader.
 - **Connection:** For one worker, use the MemFabric session JSON. For multiple
   TP workers, set `format` to `engram_ssd_connections_v1`. Set `library`,
   `capacity` and `data_bytes` at the top level. Provide one `workers` entry per
@@ -155,10 +162,10 @@ following argument when launching DeepSeek-V4.1 on a single Ascend A5 host:
   MXFP4 and online weight updates are unsupported.
 
 MFlashKV reads the requested codes through target DRAM into registered HBM
-buffers. SGLang splits lookups at the session capacity and reconstructs BF16
-rows using device-resident scales. The scheduler checks graph replay status
-before publishing the corresponding batch. Eager gathers and direct replays
-outside the scheduler check errors synchronously.
+buffers. The MemFabric gather kernel fuses E8M0 dequantization and returns BF16
+rows. SGLang splits lookups at the session capacity. The scheduler checks graph
+replay status before publishing the corresponding batch. Eager gathers and
+direct replays outside the scheduler check errors synchronously.
 
 ## Choosing a configuration
 
