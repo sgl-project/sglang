@@ -70,7 +70,8 @@ class Spec(msgspec.Struct):
     ] = None
     speculative_dflash_block_size: A[
         Optional[int],
-        "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
+        "DFLASH draft input block size. Equal to --speculative-num-draft-tokens "
+        "except for DMTP checkpoints whose verify window includes an extra proposal.",
     ] = None
     speculative_domino_candidate_pool_size: A[
         int,
@@ -131,6 +132,23 @@ class Spec(msgspec.Struct):
         Optional[str],
         "The path of the draft model's small vocab table.",
     ] = None
+    speculative_token_map_record: A[
+        bool,
+        "Profiling run: dump finished requests once the server is up and, at "
+        "graceful shutdown, write a --speculative-token-map list of their most "
+        "frequent generated token ids (plus the raw counts beside it).",
+    ] = False
+    speculative_token_map_record_path: A[
+        Optional[str],
+        "Where --speculative-token-map-record writes the token map list "
+        "(default: speculative_token_map.pt in the working directory); the counts "
+        "go beside it, with a trailing .pt replaced by .counts.pt.",
+    ] = None
+    speculative_token_map_size: A[
+        int,
+        "Number of token ids in the list --speculative-token-map-record writes "
+        "(at most the vocabulary).",
+    ] = 65536
     speculative_attention_mode: A[
         str,
         Arg(
