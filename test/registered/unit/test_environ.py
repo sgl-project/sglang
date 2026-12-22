@@ -201,6 +201,21 @@ class TestEnvField(unittest.TestCase):
 
 
 class TestKernelSelection(unittest.TestCase):
+    def test_legacy_launch_with_warnings_as_errors(self):
+        name = "SGLANG_DISABLE_GFX115_KERNELS"
+        with (
+            patch.dict(os.environ, {name: "1"}, clear=True),
+            warnings.catch_warnings(),
+            self.assertLogs(environ_module.__name__, level="WARNING") as logs,
+        ):
+            warnings.simplefilter("error", UserWarning)
+            environ_module._handle_deprecated_envs()
+            self.assertEqual(os.environ, {name: "1"})
+        self.assertIn(name, logs.output[0])
+        self.assertIn("SGLANG_KERNEL_OVERRIDES", logs.output[0])
+        self.assertIn("gfx115_kernels", logs.output[0])
+        self.assertIn("1 becomes 0", logs.output[0])
+
     def test_default_and_inverted_switches(self):
         with (
             envs.SGLANG_KERNEL_OVERRIDES.override(""),

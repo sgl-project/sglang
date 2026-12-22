@@ -2928,7 +2928,13 @@ class _DeprecatedEnv:
             message += f" Please use {self.replacement} instead."
         if self.note is not None:
             message += f" {self.note}"
-        warnings.warn(message)
+        if old_name in _LEGACY_SWITCH_DEFAULTS:
+            # Existing kernel overrides must still launch under -Werror.
+            import logging
+
+            logging.getLogger(__name__).warning(message)
+        else:
+            warnings.warn(message)
         if self.replacement is not None:
             value = os.environ[old_name]
             if self.transform is not None:
@@ -2962,9 +2968,10 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = (
     }
     | {
         name: _DeprecatedEnv(
-            note=f"Use {kernel} in SGLANG_KERNEL_OVERRIDES (1 enables, 0 disables)."
+            note=f"Use {kernel} in SGLANG_KERNEL_OVERRIDES."
+            + (" Invert the value (1 becomes 0, 0 becomes 1)." if inverted else "")
         )
-        for kernel, (name, _, _) in _KERNEL_SWITCHES.items()
+        for kernel, (name, _, inverted) in _KERNEL_SWITCHES.items()
     }
     | {
         "SGLANG_MUSA_FA3_FORCE_UPDATE_METADATA": _DeprecatedEnv(
