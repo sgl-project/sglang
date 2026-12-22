@@ -38,6 +38,7 @@ from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.common import get_allocator_type
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
+from sglang.srt.mem_cache.pool_host.hybrid import HybridHostPool, hybrid_physical_tokens
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import (
     MHATokenToKOnlyPoolHost,
@@ -52,6 +53,7 @@ from sglang.srt.mem_cache.pool_host.page_interleave import (
 )
 from sglang.srt.mem_cache.pool_host.page_unified import resolve_kv_host_geometry
 from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
+from sglang.srt.mem_cache.pool_host.sdsa import SdsaIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.unified_cache.component_type import (
     ComponentType,
@@ -213,8 +215,6 @@ def build_kv_host_pool(
     if get_memory().hicache_host_memory_mode == "hybrid" and not isinstance(
         kv_pool, PageInterleaveKVPoolMixin
     ):
-        from sglang.srt.mem_cache.pool_host.hybrid import hybrid_physical_tokens
-
         hybrid_buffer_tokens = (
             int(_device_capacity_tokens(kv_pool) * get_memory().hicache_ratio)
             // page_size
@@ -237,8 +237,6 @@ def build_kv_host_pool(
     if isinstance(kv_pool, PageInterleaveKVPoolMixin):
         return PageInterleaveHostPool(host_pool, kv_pool.placement)
     if hybrid_buffer_tokens is not None:
-        from sglang.srt.mem_cache.pool_host.hybrid import HybridHostPool
-
         return HybridHostPool(host_pool, hybrid_buffer_tokens)
     return host_pool
 
@@ -1792,10 +1790,6 @@ def build_unified_host_stack(
     def build_host(name, drafts):
         from sglang.srt.mem_cache.kv.layout.mha import MHAHostLayout
         from sglang.srt.mem_cache.kv.layout.mla import MLAHostLayout
-        from sglang.srt.mem_cache.pool_host.hybrid import (
-            HybridHostPool,
-            hybrid_physical_tokens,
-        )
 
         layout = storage.host_layout(name)
         buffer_tokens = None
@@ -1960,18 +1954,33 @@ def build_host_pool_group(*, config: HostPoolGroupConfig) -> HostPoolGroup:
 
 def _build_sidecar_host_pool(
     *, config: HostPoolConfig, root: Any, root_host_pool: Any
-) -> DSAIndexerPoolHost | QSAIndexerPoolHost:
-    if config.buffer_info.key_layout is IndexKeyLayout.KEY_ROWS:
-        return _build_qsa_indexer_host_pool(
-            config=config, root_host_pool=root_host_pool
-        )
-    from sglang.srt.mem_cache.pool_host.hybrid import HybridHostPool
-
-    physical_root = (
-        root_host_pool.backing_pool
-        if isinstance(root_host_pool, HybridHostPool)
-        else root_host_pool
+) -> DSAIndexerPoolHost | QSAIndexerPoolHost | SdsaIndexerPoolHost | HybridHostPool:
+    # Each index needs physical space for both staging and retained pages.
+    # Only its staging IDs follow the anchor's allocation lifetime.
+    hybrid = isinstance(root_host_pool, HybridHostPool)
+    host = _build_physical_sidecar_host_pool(
+        config=config,
+        root=root,
+        root_host_pool=root_host_pool.backing_pool if hybrid else root_host_pool,
     )
+    if not hybrid:
+        return host
+    sidecar = HybridHostPool(host, root_host_pool.size)
+    sidecar.follow(root_host_pool)
+    return sidecar
+
+
+def _build_physical_sidecar_host_pool(
+    *, config: HostPoolConfig, root: Any, root_host_pool: Any
+) -> DSAIndexerPoolHost | QSAIndexerPoolHost | SdsaIndexerPoolHost:
+    if config.buffer_info.key_layout is IndexKeyLayout.KEY_ROWS:
+        # One key per token is SDSA's; compressed keys are QSA's.
+        build = (
+            _build_sdsa_indexer_host_pool
+            if config.buffer_info.compress_ratio == 1
+            else _build_qsa_indexer_host_pool
+        )
+        return build(config=config, root_host_pool=root_host_pool)
     host = DSAIndexerPoolHost(
         config.buffer_info,
         layer_mapping=config.device_to_host_layer,
@@ -1980,9 +1989,9 @@ def _build_sidecar_host_pool(
         # pages the widened transfer indices untranslated. A sharded one does
         # not, and keeps the per-rank page count.
         num_host_pages=(
-            physical_root.page_num
+            root_host_pool.page_num
             if dsa_shards_index_k()
-            else physical_root.page_num * root_host_pool.dcp_size
+            else root_host_pool.page_num * root_host_pool.dcp_size
         ),
         transfer_page_size=root_host_pool.page_size,
         layout=root_host_pool.layout,
@@ -1998,9 +2007,6 @@ def _build_sidecar_host_pool(
         io_backend=root_host_pool.io_backend,
     )
     host.start_layer, host.end_layer = root.start_layer, root.end_layer
-    if isinstance(root_host_pool, HybridHostPool):
-        host = HybridHostPool(host, root_host_pool.size)
-        host.follow(root_host_pool)
     return host
 
 
@@ -2021,25 +2027,36 @@ def _build_qsa_indexer_host_pool(
             f"compress_ratio={info.compress_ratio}, page_size={info.page_size}, "
             f"device_to_host_layer={config.device_to_host_layer}"
         )
-    from sglang.srt.mem_cache.pool_host.hybrid import HybridHostPool
-
-    physical_root = (
-        root_host_pool.backing_pool
-        if isinstance(root_host_pool, HybridHostPool)
-        else root_host_pool
-    )
-    host = QSAIndexerPoolHost(
+    return QSAIndexerPoolHost(
         info,
-        num_host_pages=physical_root.page_num,
+        num_host_pages=root_host_pool.page_num,
         layout=root_host_pool.layout,
         device=root_host_pool.device,
         pin_memory=root_host_pool.pin_memory,
         allocator_type=_get_allocator_type(),
     )
-    if isinstance(root_host_pool, HybridHostPool):
-        host = HybridHostPool(host, root_host_pool.size)
-        host.follow(root_host_pool)
-    return host
+
+
+def _build_sdsa_indexer_host_pool(
+    *, config: HostPoolConfig, root_host_pool: Any
+) -> SdsaIndexerPoolHost:
+    info = config.buffer_info
+    if info.page_size != root_host_pool.page_size or any(
+        host != device for device, host in config.device_to_host_layer.items()
+    ):
+        raise ValueError(
+            f"{config.pool_name}: SDSA index host requires {root_host_pool.page_size}-token "
+            f"pages with every device layer, got page_size={info.page_size}, "
+            f"device_to_host_layer={config.device_to_host_layer}"
+        )
+    return SdsaIndexerPoolHost(
+        info,
+        num_host_pages=root_host_pool.page_num,
+        layout=root_host_pool.layout,
+        device=root_host_pool.device,
+        pin_memory=root_host_pool.pin_memory,
+        allocator_type=_get_allocator_type(),
+    )
 
 
 def _kv_budget_index_bytes(config: HostPoolGroupConfig) -> int:
@@ -2194,8 +2211,6 @@ def build_full_draft_pools(
     else:
         # Note(kpham-sgl): DCP x DSpark draft KV is replicated and spans the
         # virtual loc space, so match the target host's logical_size.
-        from sglang.srt.mem_cache.pool_host.hybrid import HybridHostPool
-
         target_host = (
             host_pool_group.anchor_entry.host_pool
             if get_memory().hicache_host_memory_mode == "hybrid"
