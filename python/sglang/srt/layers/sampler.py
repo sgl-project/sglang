@@ -23,6 +23,7 @@ from sglang.srt.layers.logits_processor import (
 from sglang.srt.layers.logprob_processor import (
     OutputLogprobProcessor,
 )
+from sglang.srt.layers.sampling_renorm import request_top_p_renorm
 from sglang.srt.runtime_context import get_exec, get_parallel, get_server_args
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
@@ -266,24 +267,35 @@ class Sampler(nn.Module):
                     logprobs = logprobs_via_logsoftmax_kernel
             else:
                 # Standard path: do softmax and sample from probs.
+                need_log_softmax = (
+                    return_logprob
+                    and logprobs_via_logsoftmax_kernel is None
+                    and not SGLANG_RETURN_ORIGINAL_LOGPROB
+                    and target_logprobs is None
+                )
                 if self.enable_deterministic:
                     logits.div_(sampling_info.temperatures)
                     # Deterministic inference must derive the returned logprobs
                     # from F.log_softmax — the same kernel prefill rescoring uses —
-                    # not log(softmax(x)) below: the two disagree at ~1e-6 despite
+                    # rather than log(softmax(x)): the two disagree at ~1e-6 despite
                     # being mathematically equivalent, which breaks bitwise
                     # prefill/decode logprob alignment.
-                    if (
-                        return_logprob
-                        and logprobs_via_logsoftmax_kernel is None
-                        and not SGLANG_RETURN_ORIGINAL_LOGPROB
-                        and target_logprobs is None
-                    ):
+                    if need_log_softmax:
                         logprobs_via_logsoftmax_kernel = (
                             torch.nn.functional.log_softmax(logits, dim=-1)
                         )
                     logits[:] = torch.softmax(logits, dim=-1)
                 else:
+                    if need_log_softmax:
+                        # Derive returned logprobs from F.log_softmax on a separate
+                        # scaled tensor before sampler_softmax overwrites logits
+                        # in-place, keeping the fused temperature path for the draw
+                        # so requesting logprobs cannot perturb sampled tokens.
+                        logprobs_via_logsoftmax_kernel = (
+                            torch.nn.functional.log_softmax(
+                                logits / sampling_info.temperatures, dim=-1
+                            )
+                        )
                     # Temperature fused; the probs overwrite the logits in place.
                     sampler_softmax(logits, sampling_info.temperatures, out=logits)
                 probs = logits
@@ -299,11 +311,8 @@ class Sampler(nn.Module):
                     and not SGLANG_RETURN_ORIGINAL_LOGPROB
                     and target_logprobs is None
                 ):
-                    logprobs = (
-                        logprobs_via_logsoftmax_kernel
-                        if logprobs_via_logsoftmax_kernel is not None
-                        else torch.log(probs)
-                    )
+                    assert logprobs_via_logsoftmax_kernel is not None
+                    logprobs = logprobs_via_logsoftmax_kernel
                 del probs
 
         if return_logprob:
@@ -401,7 +410,12 @@ class Sampler(nn.Module):
                     # the identity when no row asks for it, so skip it rather than
                     # allocating a full [B, V] copy that changes nothing.
                     if sampling_info.facts.need_top_p:
-                        probs = top_p_renorm_prob(probs, sampling_info.top_ps)
+                        probs = request_top_p_renorm(
+                            probs,
+                            sampling_info.top_ps,
+                            sampling_info,
+                            top_p_renorm_prob,
+                        )
                     if sampling_info.facts.need_top_k:
                         probs = top_k_renorm_prob(probs, sampling_info.top_ks)
                     batch_next_token_ids = min_p_sampling_from_probs(
@@ -450,8 +464,12 @@ class Sampler(nn.Module):
                                 capture_probs, capture_top_ks
                             )
                         if sampling_info.facts.need_top_p:
-                            top_p_probs = top_p_renorm_prob(
-                                capture_probs, capture_top_ps
+                            top_p_probs = request_top_p_renorm(
+                                capture_probs,
+                                capture_top_ps,
+                                sampling_info,
+                                top_p_renorm_prob,
+                                capture_indices=capture_rows,
                             )
                             if filtered_probs is capture_probs:
                                 filtered_probs = top_p_probs
