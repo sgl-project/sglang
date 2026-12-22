@@ -1247,7 +1247,7 @@ def _make_modelopt_ci_case(
     env_vars: dict[str, str] | None = None,
     run_consistency_check: bool = False,
     run_perf_check: bool = False,
-    pytest_marks: tuple[pytest.MarkDecorator, ...] = field(default=(), compare=False),
+    pytest_marks: tuple[pytest.MarkDecorator, ...] = (),
 ) -> DiffusionTestCase:
     return DiffusionTestCase(
         case_id,
