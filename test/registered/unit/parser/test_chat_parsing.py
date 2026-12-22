@@ -553,7 +553,12 @@ class ResponseEventStreamTest(CustomTestCase):
     def test_end_anchor_before_chunk_final_newline(self):
         """A newline at a chunk boundary must not close a field and discard its first line."""
         first, second = "firstEND\n", "secondEND"
-        cases = (("$", first + second), ("END$", first + "second"), (r"(?=\n\Z)", first + second))
+        cases = (
+            ("$", first + second),
+            ("(?=$)", first + second),
+            ("END$", first + "second"),
+            (r"(?=\n\Z)", first + second),
+        )
         for pattern, expected in cases:
             with self.subTest(pattern=pattern):
                 spec = {"start_anchor": "[BEGIN]", "fields": {"content": {"close_pattern": pattern}}}

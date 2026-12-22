@@ -1096,10 +1096,18 @@ class TestResponseTemplateAdapters(CustomTestCase):
             "<arg:days>3</arg>",
         ]
 
-        text, calls = _collect_tool_stream(_assistant_detector(template), chunks)
+        parser = _template_parser(template)
+        results = [parser.parse_stream_chunk(chunk) for chunk in chunks]
+        results.append(parser.parse_stream_end())
+        calls = [call for _, delta in results for call in delta]
 
-        self.assertEqual(text, "")
-        self.assertEqual(calls, [("get_weather", {"location": "Paris", "days": 3})])
+        self.assertEqual("".join(text for text, _ in results), "")
+        self.assertEqual({call.tool_index for call in calls}, {0})
+        self.assertEqual([call.name for call in calls if call.name], ["get_weather"])
+        self.assertEqual(
+            json.loads("".join(call.parameters for call in calls)),
+            {"location": "Paris", "days": 3},
+        )
 
     def test_streamed_call_without_closer_stays_incomplete(self):
         for template, first_call, cut_call in (
