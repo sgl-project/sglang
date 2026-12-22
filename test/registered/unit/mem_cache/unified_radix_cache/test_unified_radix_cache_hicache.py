@@ -12,6 +12,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
     TreeLock,
 )
+from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
@@ -236,6 +237,49 @@ class TestUnifiedRadixCacheBatchedWriteThrough(CustomTestCase):
             [[parent, child]],
         )
         self._assert_all_backed_up(cache, [parent, child])
+
+    def test_batched_swa_backup_reclaims_only_shortfall(self):
+        # A batched [parent, child] SWA backup must reclaim only its shortfall
+        # (need_size - available_size), not need_size, so an older prefix's
+        # H-leaf window tail survives when evicting its out-of-window parent
+        # already closes the gap.
+        cache, allocator = self._build(cfg=self.swa_cfg)
+        seq1 = list(range(1, 13))
+        c1 = self._insert(cache, allocator, seq1)
+        p1 = node_parent(cache, c1)
+        self.assertEqual(node_key_length(cache, p1), 8)
+        self.assertEqual(node_key_length(cache, c1), 4)
+        cache.flush_pending_backups()
+        self._assert_all_backed_up(cache, [p1, c1])
+
+        # Put p1 ahead of c1 in the SWA host LRU, matching SWA-pool eviction of
+        # the out-of-window parent before Full-pool eviction of the leaf.
+        swa_pool_name = cache.window_sub_pool_of_slot(ComponentType.SWA)
+        cache.evict(EvictParams(window_num_tokens={swa_pool_name: 8}))
+        cache.evict(EvictParams(num_tokens=12))
+        self.assertTrue(cache.tree_core.is_full_device_evicted(c1))
+        self.assertTrue(cache.tree_core.is_full_device_evicted(p1))
+
+        # Leave exactly 4 SWA host tokens free; the next 12-token batched backup
+        # has a shortfall of 8 (which p1 alone covers) and must spare c1.
+        host_group = cache.cache_controller.mem_pool_host
+        swa_avail = host_group.available_size(PoolName.SWA)
+        self.assertGreater(swa_avail, 4)
+        filler = host_group.alloc(swa_avail - 4, pool=PoolName.SWA)
+        self.assertIsNotNone(filler)
+        self.addCleanup(host_group.free, filler, pool=PoolName.SWA)
+
+        seq2 = list(range(101, 113))
+        c2 = self._insert(cache, allocator, seq2)
+        p2 = node_parent(cache, c2)
+        self.assertEqual(list(cache.queued_backups), [p2, c2])
+
+        cache.flush_pending_backups()
+        self._assert_all_backed_up(cache, [p2, c2])
+        self.assertTrue(cache.tree_core.contains_node(c1))
+        self.assertIsNone(node_host_value(cache, p1, ComponentType.SWA))
+        self.assertIsNotNone(node_host_value(cache, c1, ComponentType.SWA))
+        self.assertEqual(match_prefix(cache, seq1).host_hit_length, len(seq1))
 
     def test_queued_full_backed_parent_owns_its_ack_ahead_of_a_queued_child(self):
         # The parent's Full is backed but its SWA is device-only, and its own

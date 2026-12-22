@@ -1034,6 +1034,41 @@ class TestHostPoolGroup(CustomTestCase):
         self.assertEqual(group.available_size(PoolName.KV), 0)
         self.assertEqual(group.available_size(PoolName.MAMBA), 0)
 
+    def test_alloc_reclaims_shortfall_instead_of_full_need_size(self):
+        group = self._group(kv=4, swa=4)
+        held = group.alloc(3, pool=PoolName.SWA)
+        self.assertEqual(group.available_size(PoolName.SWA), 1)
+
+        reclaimed: list[int] = []
+
+        def reclaim(count: int) -> int:
+            reclaimed.append(count)
+            return group.free(held[:count], pool=PoolName.SWA)
+
+        allocated = group.alloc(3, pool=PoolName.SWA, reclaim=reclaim)
+        self.assertIsNotNone(allocated)
+        self.assertEqual(reclaimed, [2])
+        self.assertEqual(group.available_size(PoolName.SWA), 0)
+
+        # When total free slots cover need_size yet alloc() still fails (e.g. a
+        # sharded host pool short on one owner class), fall back to need_size.
+        group_sharded = self._group(kv=4, swa=4)
+        fallback_reclaimed: list[int] = []
+        swa_pool = group_sharded.get_pool(PoolName.SWA)
+        real_alloc = swa_pool.alloc
+        attempts = [0]
+
+        def fail_once(size: int):
+            attempts[0] += 1
+            return None if attempts[0] == 1 else real_alloc(size)
+
+        with unittest.mock.patch.object(swa_pool, "alloc", side_effect=fail_once):
+            allocated = group_sharded.alloc(
+                2, pool=PoolName.SWA, reclaim=fallback_reclaimed.append
+            )
+        self.assertIsNotNone(allocated)
+        self.assertEqual(fallback_reclaimed, [2])
+
     def test_write_rolls_back_unsubmitted_pools_on_side_allocation_failure(self):
         from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
             HybridCacheController,
