@@ -54,6 +54,7 @@ from sglang.multimodal_gen.runtime.server_args import (
 from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import (
     ensure_distributed_env_defaults,
 )
+from sglang.srt.model_executor.prefill_only import prefill_only
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and current_platform.is_cuda()),
@@ -585,7 +586,7 @@ def test_cached_steps_copy_the_prefix_only_for_text(
 
 
 @pytest.mark.parametrize("kv_pack", ["cuda", "triton", "eager"])
-@torch.no_grad()
+@torch.inference_mode()
 def test_padded_prefix_replays_one_graph_across_prompt_lengths(
     bf16_model_hd128, monkeypatch, kv_pack
 ):
@@ -621,11 +622,23 @@ def test_padded_prefix_replays_one_graph_across_prompt_lengths(
             stage._bcg_run(runner, warmup, model)
         assert len(runner.entries) == 2
         replays.clear()
-        lengths = (2, 7, 8, 13, 16, 2)
+        # Reuse the same 16-row graph for text and image-conditioned prefixes.
+        lengths = (2, 7, 8, 13, None, 16, 2)
         for seed, text_tokens in enumerate(lengths, start=20):
-            kwargs = prompt_inputs_hd128(seed, text_tokens)
+            kwargs = (
+                inputs_hd128(seed, True)
+                if text_tokens is None
+                else prompt_inputs_hd128(seed, text_tokens)
+            )
             with set_forward_context(
-                None, None, Req(sampling_params=QwenImage21SamplingParams())
+                None,
+                None,
+                Req(
+                    sampling_params=QwenImage21SamplingParams(),
+                    extra={
+                        "qwen21_positive": {"prefix_caches": kwargs["prefix_caches"]}
+                    },
+                ),
             ):
                 model(**kwargs)
                 for timestep in (300.0, 100.0):
@@ -637,6 +650,12 @@ def test_padded_prefix_replays_one_graph_across_prompt_lengths(
                     )
                     actual = stage._bcg_run(runner, kwargs, model)
                     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+            first, second = replays[-2:]
+            assert first is second
+            assert first.static_kwargs["prefix_pad"].device.type == "cpu"
+            owner, version, _ = first.readonly[id(first.static_kwargs["prefix_kv"])]
+            assert owner() is padded["prefix_kv"]
+            assert version == padded["prefix_kv"]._version
             packed = weakref.ref(padded["prefix_kv"])
             del kwargs, padded
             assert packed() is None  # captured graphs must not retain request storage
@@ -709,6 +728,7 @@ def test_packed_qkv_weights_share_storage_and_survive_in_place_updates(
     assert torch.equal(packed[2 * rows :], attn.to_v.weight)
 
 
+@pytest.mark.usefixtures("srt_runtime")
 @torch.no_grad()
 def test_text_encoder_graphs_replay_bit_exact_and_follow_weights():
     # A toy text-only forward: the second request of a length captures, later ones
@@ -719,7 +739,12 @@ def test_text_encoder_graphs_replay_bit_exact_and_follow_weights():
     ).cuda()
 
     def run(inputs):
-        return encoder(inputs["input_ids"]) * inputs["attention_mask"][..., None]
+        ids = inputs["input_ids"]
+        positions = torch.arange(ids.shape[1], device=ids.device)
+        with prefill_only([ids.shape[1]], positions) as batch:
+            assert batch.seq_lens_cpu.device.type == "cpu"
+            assert batch.seq_lens.device == batch.extend_seq_lens.device == ids.device
+            return encoder(ids) * inputs["attention_mask"][..., None]
 
     def request(length, seed):
         generator = torch.Generator(device="cuda").manual_seed(seed)
