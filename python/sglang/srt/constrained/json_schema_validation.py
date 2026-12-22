@@ -175,6 +175,18 @@ def validate_xgrammar_json_schema(schema: Any) -> None:
                 f"keyword(s) {', '.join(unsupported)} would be ignored",
             )
 
+        all_of = subschema.get("allOf")
+        if isinstance(all_of, list) and len(all_of) != 1:
+            # XGrammar 0.2.x warns that multi-branch allOf support is still
+            # ongoing and falls back to accepting any JSON. An empty allOf is
+            # likewise not enforced; only a single branch is compiled.
+            _raise_unsupported(
+                "xgrammar",
+                f"{pointer}/allOf",
+                f"allOf with {len(all_of)} branches is not enforced "
+                "(only a single branch is supported)",
+            )
+
         if _can_describe_string(subschema) and "format" in subschema:
             format_name = subschema["format"]
             if (

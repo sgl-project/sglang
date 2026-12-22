@@ -1,5 +1,6 @@
 """Unit tests for backend-specific JSON Schema prevalidation."""
 
+import re
 import unittest
 from unittest.mock import MagicMock
 
@@ -50,6 +51,134 @@ class TestXGrammarJSONSchemaValidation(unittest.TestCase):
                     UnsupportedJSONSchemaFeature, rf"keyword\(s\) {keyword}"
                 ):
                     validate_xgrammar_json_schema({keyword: {}})
+
+    def test_rejects_unenforced_allof_branches(self):
+        cases = (
+            (
+                "multi_branch_numeric",
+                {
+                    "allOf": [
+                        {"type": "integer", "minimum": 5},
+                        {"type": "integer", "maximum": 10},
+                    ]
+                },
+                "#/allOf",
+            ),
+            (
+                "multi_branch_object",
+                {
+                    "allOf": [
+                        {
+                            "type": "object",
+                            "properties": {"a": {"type": "integer"}},
+                            "required": ["a"],
+                        },
+                        {
+                            "type": "object",
+                            "properties": {"b": {"type": "string"}},
+                        },
+                    ]
+                },
+                "#/allOf",
+            ),
+            (
+                "multi_branch_with_ref",
+                {
+                    "$defs": {
+                        "A": {
+                            "type": "object",
+                            "properties": {"name": {"type": "string"}},
+                            "required": ["name"],
+                        }
+                    },
+                    "allOf": [
+                        {"$ref": "#/$defs/A"},
+                        {
+                            "type": "object",
+                            "properties": {"age": {"type": "integer"}},
+                        },
+                    ],
+                },
+                "#/allOf",
+            ),
+            (
+                "three_branches",
+                {
+                    "allOf": [
+                        {"type": "integer", "minimum": 1},
+                        {"type": "integer", "maximum": 10},
+                        {"type": "integer", "enum": [2, 3, 4, 5]},
+                    ]
+                },
+                "#/allOf",
+            ),
+            (
+                "empty_allof",
+                {"allOf": []},
+                "#/allOf",
+            ),
+            (
+                "nested_property",
+                {
+                    "type": "object",
+                    "properties": {
+                        "x": {
+                            "allOf": [
+                                {"type": "integer", "minimum": 5},
+                                {"type": "integer", "maximum": 10},
+                            ]
+                        }
+                    },
+                },
+                "#/properties/x/allOf",
+            ),
+            (
+                "nested_items",
+                {
+                    "type": "array",
+                    "items": {
+                        "allOf": [
+                            {"type": "string", "minLength": 1},
+                            {"type": "string", "maxLength": 4},
+                        ]
+                    },
+                },
+                "#/items/allOf",
+            ),
+        )
+        for name, schema, pointer in cases:
+            with self.subTest(case=name):
+                with self.assertRaisesRegex(
+                    UnsupportedJSONSchemaFeature,
+                    rf"{re.escape(pointer)}.*allOf with \d+ branches",
+                ):
+                    validate_xgrammar_json_schema(schema)
+
+    def test_accepts_single_branch_allof(self):
+        validate_xgrammar_json_schema(
+            {
+                "$defs": {
+                    "Item": {
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}},
+                        "required": ["name"],
+                    }
+                },
+                "allOf": [{"$ref": "#/$defs/Item"}],
+            }
+        )
+        validate_xgrammar_json_schema(
+            {
+                "allOf": [
+                    {
+                        "type": "object",
+                        "properties": {"a": {"type": "integer"}},
+                        "required": ["a"],
+                    }
+                ],
+                "description": "single-branch allOf is compiled by XGrammar",
+            }
+        )
 
     def test_rejects_unknown_format(self):
         with self.assertRaisesRegex(
@@ -199,6 +328,20 @@ class TestBackendJSONSchemaPrevalidation(unittest.TestCase):
         )
 
         self.assertIsInstance(result, InvalidGrammarObject)
+        backend.grammar_compiler.compile_json_schema.assert_not_called()
+
+    def test_xgrammar_rejects_multi_branch_allof_before_compilation(self):
+        backend = object.__new__(XGrammarGrammarBackend)
+        backend.grammar_compiler = MagicMock()
+
+        result = backend.dispatch_json(
+            '{"type":"object","allOf":['
+            '{"required":["a"]},'
+            '{"properties":{"b":{"type":"string"}},"required":["b"]}]}'
+        )
+
+        self.assertIsInstance(result, InvalidGrammarObject)
+        self.assertIn("allOf with 2 branches", result.error_message)
         backend.grammar_compiler.compile_json_schema.assert_not_called()
 
     def test_outlines_rejects_before_regex_compilation(self):
