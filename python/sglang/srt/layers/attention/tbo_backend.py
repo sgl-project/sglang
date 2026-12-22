@@ -68,9 +68,7 @@ class TboAttnBackend(AttentionBackend):
         HSA_STATUS_ERROR_OUT_OF_RESOURCES. Eager prefill TBO (init_forward_metadata)
         is unaffected; only the *_graph paths are gated.
         """
-        return is_tbo_graph_enabled() and getattr(
-            self.primary, "tbo_supports_cuda_graph", True
-        )
+        return is_tbo_graph_enabled() and self.primary.tbo_supports_cuda_graph
 
     def init_forward_metadata_out_graph(
         self,

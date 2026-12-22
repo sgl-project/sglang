@@ -247,9 +247,17 @@ def fused_moe_gguf(
     qweight_type: int,
     qweight_type2: int,
     activation: str,
+    is_gated: bool = True,
 ) -> torch.Tensor:
+    def relu2(x: torch.Tensor) -> torch.Tensor:
+        return torch.relu(x).square()
+
     def act(x: torch.Tensor, *, routed: bool = False):
-        if activation == "silu":
+        if not is_gated:
+            if activation != "relu2":
+                raise ValueError(f"Unsupported ungated activation: {activation}")
+            activation_fn = relu2
+        elif activation == "silu":
             activation_fn = silu_and_mul
         elif activation == "gelu":
             activation_fn = gelu_and_mul
@@ -397,6 +405,48 @@ def apply_gguf_embedding(
         raise NotImplementedError(f"Unsupported GGUF quantization type: {qweight_type}")
 
 
+def _register_gguf_linear_weights(
+    layer: torch.nn.Module,
+    input_size_per_partition: int,
+    output_partition_sizes: list[int],
+    extra_weight_attrs: dict[str, Any],
+) -> None:
+    output_size_per_partition = sum(output_partition_sizes)
+
+    tensor_shape = (output_size_per_partition, input_size_per_partition)
+    qweight = GGUFUninitializedParameter(requires_grad=False)
+    set_weight_attrs(
+        qweight,
+        {
+            "input_dim": 1,
+            "output_dim": 0,
+            "tensor_shape": tensor_shape,
+            "is_gguf_weight": True,
+            "data_container": [],
+            "shard_id": [],
+            "shard_id_map": {},
+        },
+    )
+    set_weight_attrs(qweight, extra_weight_attrs)
+    layer.register_parameter("qweight", qweight)
+
+    qweight_type = Parameter(
+        torch.empty(len(output_partition_sizes), dtype=torch.uint8),
+        requires_grad=False,
+    )
+    set_weight_attrs(
+        qweight_type,
+        {
+            "is_gguf_weight_type": True,
+            "weight_type": 0,
+            "shard_weight_type": {},
+            "ignore_warning": True,
+        },
+    )
+    set_weight_attrs(qweight_type, extra_weight_attrs)
+    layer.register_parameter("qweight_type", qweight_type)
+
+
 class GGUFLinearMethod(LinearMethodBase):
     """Linear method for GGUF.
 
@@ -418,40 +468,9 @@ class GGUFLinearMethod(LinearMethodBase):
         **extra_weight_attrs,
     ):
         self.params_dtype = params_dtype
-        output_size_per_partition = sum(output_partition_sizes)
-
-        tensor_shape = (output_size_per_partition, input_size_per_partition)
-        qweight = GGUFUninitializedParameter(requires_grad=False)
-        set_weight_attrs(
-            qweight,
-            {
-                "input_dim": 1,
-                "output_dim": 0,
-                "tensor_shape": tensor_shape,
-                "is_gguf_weight": True,
-                "data_container": [],
-                "shard_id": [],
-                "shard_id_map": {},
-            },
+        _register_gguf_linear_weights(
+            layer, input_size_per_partition, output_partition_sizes, extra_weight_attrs
         )
-        set_weight_attrs(qweight, extra_weight_attrs)
-        layer.register_parameter("qweight", qweight)
-
-        qweight_type = Parameter(
-            torch.empty(len(output_partition_sizes), dtype=torch.uint8),
-            requires_grad=False,
-        )
-        set_weight_attrs(
-            qweight_type,
-            {
-                "is_gguf_weight_type": True,
-                "weight_type": 0,
-                "shard_weight_type": {},
-                "ignore_warning": True,
-            },
-        )
-        set_weight_attrs(qweight_type, extra_weight_attrs)
-        layer.register_parameter("qweight_type", qweight_type)
 
     def process_weights_after_loading(self, layer: torch.nn.Module):
         qweight_type = layer.qweight_type.weight_type
@@ -709,40 +728,9 @@ class GGUFLinearAscendMethod(LinearMethodBase):
         **extra_weight_attrs,
     ):
         self.params_dtype = params_dtype
-        output_size_per_partition = sum(output_partition_sizes)
-
-        tensor_shape = (output_size_per_partition, input_size_per_partition)
-        qweight = GGUFUninitializedParameter(requires_grad=False)
-        set_weight_attrs(
-            qweight,
-            {
-                "input_dim": 1,
-                "output_dim": 0,
-                "tensor_shape": tensor_shape,
-                "is_gguf_weight": True,
-                "data_container": [],
-                "shard_id": [],
-                "shard_id_map": {},
-            },
+        _register_gguf_linear_weights(
+            layer, input_size_per_partition, output_partition_sizes, extra_weight_attrs
         )
-        set_weight_attrs(qweight, extra_weight_attrs)
-        layer.register_parameter("qweight", qweight)
-
-        qweight_type = Parameter(
-            torch.empty(len(output_partition_sizes), dtype=torch.uint8),
-            requires_grad=False,
-        )
-        set_weight_attrs(
-            qweight_type,
-            {
-                "is_gguf_weight_type": True,
-                "weight_type": 0,
-                "shard_weight_type": {},
-                "ignore_warning": True,
-            },
-        )
-        set_weight_attrs(qweight_type, extra_weight_attrs)
-        layer.register_parameter("qweight_type", qweight_type)
 
     def process_weights_after_loading(self, layer: torch.nn.Module):
         qweight_type = layer.qweight_type.weight_type

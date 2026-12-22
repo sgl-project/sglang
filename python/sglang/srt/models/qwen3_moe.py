@@ -52,7 +52,7 @@ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK, TopKOutputChecker
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
-    filter_moe_weight_param_global_expert,
+    get_local_expert_weights,
     is_deepep_class_backend,
     sum_post_experts_output,
 )
@@ -70,7 +70,6 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.qwen2_moe import Qwen2MoeMLP as Qwen3MoeMLP
 from sglang.srt.models.qwen2_moe import Qwen2MoeModel
-from sglang.srt.models.utils import is_non_idle_and_non_empty
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.utils import (
     LazyValue,
@@ -283,6 +282,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             quant_config=gate_quant_config,
             prefix=add_prefix("gate", prefix),
         )
+        self.gate.is_moe_router = True
         self.topk = self._make_topk(config, layer_id, norm_topk_prob)
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
@@ -330,14 +330,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             return self.forward_deepep(hidden_states, forward_batch)
 
     def get_moe_weights(self):
-        return [
-            x.data
-            for name, x in self.experts.named_parameters()
-            if name not in ["correction_bias"]
-            and filter_moe_weight_param_global_expert(
-                name, x, self.experts.num_local_experts
-            )
-        ]
+        return get_local_expert_weights(self)
 
     def forward_normal(
         self,
@@ -418,14 +411,15 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         )
 
     def op_mlp(self, state):
-        state.hidden_states_mlp_output = self.forward_normal(
-            state.pop("hidden_states_mlp_input")
-        )
+        with get_global_expert_distribution_recorder().with_current_layer(
+            self.layer_id
+        ):
+            state.hidden_states_mlp_output = self.forward_normal(
+                state.pop("hidden_states_mlp_input")
+            )
 
     def op_gate(self, state):
-        if is_non_idle_and_non_empty(
-            state.forward_batch.forward_mode, state.hidden_states_mlp_input
-        ):
+        if state.hidden_states_mlp_input.shape[0] > 0:
             # router_logits: (num_tokens, n_experts)
             state.router_logits, _ = self.gate(state.hidden_states_mlp_input)
         else:
@@ -1143,6 +1137,13 @@ class Qwen3MoeForCausalLM(nn.Module):
         self.capture_aux_hidden_states = True
         self.model.set_dflash_layers_to_capture([val + 1 for val in layer_ids])
 
+    @staticmethod
+    def _is_unused_checkpoint_weight(name: str, is_mtp: bool) -> bool:
+        return "rotary_emb.inv_freq" in name or (("mtp" in name) != is_mtp)
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return self._is_unused_checkpoint_weight(name, is_mtp=False)
+
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
     ):
@@ -1166,10 +1167,9 @@ class Qwen3MoeForCausalLM(nn.Module):
         params_dict = dict(self.named_parameters())
 
         for name, loaded_weight in weights:
+            if self._is_unused_checkpoint_weight(name, is_mtp):
+                continue
             if is_mtp:
-                if "mtp" not in name:
-                    continue
-
                 if name in [
                     "mtp.fc.weight",
                     "mtp.pre_fc_norm_embedding.weight",
@@ -1178,8 +1178,6 @@ class Qwen3MoeForCausalLM(nn.Module):
                     name = name.replace("mtp.", "")
                 else:
                     name = name.replace("mtp", "model")
-            elif "mtp" in name:
-                continue
 
             layer_id = get_layer_id(name)
             if (
@@ -1192,8 +1190,6 @@ class Qwen3MoeForCausalLM(nn.Module):
             ):
                 continue
 
-            if "rotary_emb.inv_freq" in name:
-                continue
             if _is_npu and ".fa_" in name:
                 name = maybe_remap_kv_scale_name(name, params_dict)
                 if name is None:

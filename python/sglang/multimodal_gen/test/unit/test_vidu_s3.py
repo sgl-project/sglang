@@ -32,7 +32,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.generate_session 
 from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
     get_realtime_model_adapter,
 )
-from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import ViduS3Checkpoint
+from sglang.multimodal_gen.runtime.loader.checkpoints.vidu_s3 import ViduS3Checkpoint
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3_media import (
     VIDU_REALTIME_CHUNK_BYTES,
     VIDU_REALTIME_PCM_CONDITION,
@@ -111,6 +111,209 @@ def test_native_root_without_diffusers_metadata(tmp_path):
     assert info.pipeline_cls.pipeline_name == "ViduS3Pipeline"
     assert info.sampling_param_cls is ViduS3SamplingParams
     assert info.pipeline_config_cls is ViduS3PipelineConfig
+
+
+@pytest.mark.parametrize(
+    ("num_gpus", "available_gb", "overrides", "text_encoder", "dit_cpu_offload"),
+    [
+        (2, 94, {}, "resident", False),
+        (2, 38, {}, "resident", True),
+        (2, 37, {}, "component-offload", True),
+        (2, 31, {}, "component-offload", True),
+        (2, 94, {"dit_cpu_offload": False}, "resident", False),
+        (2, 94, {"text_encoder_cpu_offload": True}, "component-offload", False),
+        (4, 35, {}, "resident", True),
+        (4, 33, {}, "component-offload", True),
+    ],
+)
+def test_auto_text_encoder_residency_follows_free_memory(
+    tmp_path, num_gpus, available_gb, overrides, text_encoder, dit_cpu_offload
+):
+    from sglang.multimodal_gen.runtime.server_args import ServerArgs
+    from sglang.multimodal_gen.test.unit.conftest import mock_cuda_platform
+
+    (tmp_path / "model_index.json").write_text(
+        json.dumps({"_library": "vidu-s3", "_class_name": "ViduS3Pipeline"})
+    )
+    with mock_cuda_platform(memory_gb=96, available_memory_gb=available_gb):
+        args = ServerArgs.from_dict(
+            dict(
+                model_path=str(tmp_path),
+                model_variant="editing-mini",
+                num_gpus=num_gpus,
+                **overrides,
+            )
+        )
+        assert args.residency_mode("text_encoder") == text_encoder
+        assert args.dit_cpu_offload is dit_cpu_offload
+
+
+@pytest.mark.parametrize(
+    ("num_gpus", "available_gb", "overrides", "text_encoder"),
+    [
+        (1, 20, {}, "resident"),
+        (2, 94, {}, "resident"),
+        (2, 38, {}, "resident"),
+        (2, 37, {}, "component-offload"),
+        (2, 31, {}, "component-offload"),
+        (2, 94, {"text_encoder_cpu_offload": True}, "component-offload"),
+        (2, 31, {"text_encoder_cpu_offload": False}, "resident"),
+        (
+            2,
+            31,
+            {"layerwise_offload_components": ["text_encoder"]},
+            "layerwise-offload",
+        ),
+        (4, 35, {}, "resident"),
+        (4, 33, {}, "component-offload"),
+    ],
+)
+def test_memory_text_encoder_residency_follows_free_memory(
+    tmp_path, num_gpus, available_gb, overrides, text_encoder
+):
+    from sglang.multimodal_gen.runtime.server_args import ServerArgs
+    from sglang.multimodal_gen.test.unit.conftest import mock_cuda_platform
+
+    (tmp_path / "model_index.json").write_text(
+        json.dumps({"_library": "vidu-s3", "_class_name": "ViduS3Pipeline"})
+    )
+    with mock_cuda_platform(memory_gb=96, available_memory_gb=available_gb):
+        args = ServerArgs.from_dict(
+            dict(
+                model_path=str(tmp_path),
+                model_variant="editing-mini",
+                num_gpus=num_gpus,
+                performance_mode="memory",
+                **overrides,
+            )
+        )
+        assert args.residency_mode("text_encoder") == text_encoder
+        assert args.dit_cpu_offload is True
+
+
+@pytest.mark.parametrize(
+    ("num_gpus", "sized", "queried"),
+    [(2, False, False), (1, True, False), (2, True, True)],
+)
+def test_memory_mode_reads_free_memory_only_for_a_sized_encoder(
+    tmp_path, num_gpus, sized, queried
+):
+    """Memory mode asks for free memory only to place a sized encoder, and then
+    without a CUDA context, so models that size nothing launch as before."""
+    from unittest.mock import patch
+
+    from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+    from sglang.multimodal_gen.runtime.server_args import ServerArgs
+    from sglang.multimodal_gen.test.unit.conftest import mock_cuda_platform
+
+    (tmp_path / "model_index.json").write_text(
+        json.dumps({"_library": "vidu-s3", "_class_name": "ViduS3Pipeline"})
+    )
+    resident_component_gb = (
+        ViduS3PipelineConfig.resident_component_gb
+        if sized
+        else PipelineConfig.resident_component_gb
+    )
+    with mock_cuda_platform(memory_gb=96, available_memory_gb=31):
+        with (
+            patch.object(
+                ViduS3PipelineConfig, "resident_component_gb", resident_component_gb
+            ),
+            patch.object(
+                current_platform,
+                "get_available_gpu_memory",
+                side_effect=AssertionError("memory mode created a CUDA context"),
+            ),
+            patch.object(
+                current_platform,
+                "get_available_gpu_memory_without_context",
+                return_value=31,
+            ) as without_context,
+        ):
+            args = ServerArgs.from_dict(
+                dict(
+                    model_path=str(tmp_path),
+                    model_variant="editing-mini",
+                    num_gpus=num_gpus,
+                    performance_mode="memory",
+                )
+            )
+        assert without_context.called is queried
+        assert args.text_encoder_cpu_offload is queried
+
+
+@pytest.mark.parametrize("performance_mode", ["auto", "memory"])
+def test_text_encoder_placement_reads_the_workers_gpus(tmp_path, performance_mode):
+    """A monolithic server puts its workers on GPUs 0..num_gpus-1 whatever
+    base_gpu_id says, so a busy GPU outside them must not offload the encoder."""
+    from sglang.multimodal_gen.runtime.server_args import ServerArgs
+    from sglang.multimodal_gen.test.unit.conftest import mock_cuda_platform
+
+    (tmp_path / "model_index.json").write_text(
+        json.dumps({"_library": "vidu-s3", "_class_name": "ViduS3Pipeline"})
+    )
+    with mock_cuda_platform(memory_gb=96, available_memory_gb={0: 94, 1: 94, 2: 20}):
+        args = ServerArgs.from_dict(
+            dict(
+                model_path=str(tmp_path),
+                model_variant="editing-mini",
+                num_gpus=2,
+                base_gpu_id=1,
+                performance_mode=performance_mode,
+            )
+        )
+        assert args.residency_mode("text_encoder") == "resident"
+
+
+@pytest.mark.parametrize("num_gpus", [1, 2])
+def test_auto_placement_reads_free_memory_without_a_cuda_context(tmp_path, num_gpus):
+    """Asking torch for free memory creates a CUDA context that stays on every
+    GPU for the server's lifetime, so the launcher reads it through NVML.
+
+    Only auto is swept. Memory mode selects layerwise offload for this model
+    before anything is sized against a card, so it reads no free memory here and
+    would pass whatever the launcher asked for.
+    """
+    from unittest.mock import patch
+
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+    from sglang.multimodal_gen.runtime.server_args import ServerArgs
+    from sglang.multimodal_gen.test.unit.conftest import mock_cuda_platform
+
+    (tmp_path / "model_index.json").write_text(
+        json.dumps({"_library": "vidu-s3", "_class_name": "ViduS3Pipeline"})
+    )
+    read_devices = []
+
+    def read_without_context(device_id=0, **_kwargs):
+        read_devices.append(device_id)
+        return 94
+
+    with mock_cuda_platform(memory_gb=96, available_memory_gb=94):
+        with (
+            patch.object(
+                current_platform,
+                "get_available_gpu_memory",
+                side_effect=AssertionError("the launcher created a CUDA context"),
+            ),
+            patch.object(
+                current_platform,
+                "get_available_gpu_memory_without_context",
+                side_effect=read_without_context,
+            ),
+        ):
+            ServerArgs.from_dict(
+                dict(
+                    model_path=str(tmp_path),
+                    model_variant="editing-mini",
+                    num_gpus=num_gpus,
+                    performance_mode="auto",
+                )
+            )
+
+    # without this the test also passes on a launcher that reads nothing at all
+    assert sorted(set(read_devices)) == list(range(num_gpus))
 
 
 @pytest.mark.parametrize("variant", ["editing-mini", "avatar-mini"])
@@ -244,6 +447,89 @@ def test_editing_reference_matches_reference_preprocessing(tmp_path):
     assert torch.equal(pixels, torch.ones_like(pixels))
 
 
+def test_editing_rgb_reuses_only_matching_pixels(monkeypatch):
+    from contextlib import nullcontext
+    from dataclasses import replace
+
+    from sglang.multimodal_gen.runtime.cache.conditioning import ConditioningCache
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages import (
+        vidu_s3,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages import (
+        vidu_s3_media as media,
+    )
+
+    class Encoder(torch.nn.Module):
+        def encode(self, pixels, *, image):
+            assert not image
+            return pixels.clone()
+
+    monkeypatch.setattr(
+        vidu_s3, "get_replica_group", lambda: SimpleNamespace(world_size=1)
+    )
+    stage = SimpleNamespace(
+        vae=Encoder().eval(),
+        use_declared_component=lambda **kwargs: nullcontext(),
+    )
+    raw = bytes(range(18))
+    rgb = media._EditingRGB(raw, (3, 2), (6, 4), 1, torch.device("cpu"))
+    changed = replace(rgb, data=raw[:-1] + b"\xff")
+    reshaped = replace(rgb, source_size=(2, 3))
+    larger = replace(rgb, size=(8, 4))
+    cache = ConditioningCache(1 << 20)
+    calls = []
+    resize = media._EditingRGB.resize
+
+    def counted(self):
+        calls.append(self)
+        return resize(self)
+
+    monkeypatch.setattr(media._EditingRGB, "resize", counted)
+    with torch.inference_mode(), cache.scope():
+        for source in (rgb, changed, reshaped, larger, replace(rgb)):
+            expected = resize(source)
+            value = vidu_s3.ViduS3VisualEncodingStage._encode(
+                stage, source, image=False
+            )
+            assert torch.equal(value, expected)
+            value.zero_()
+
+    assert calls == [rgb, changed, reshaped, larger]
+    assert cache.stats()["hits"] == 1
+
+
+def test_editing_rgb_validates_the_complete_decode(monkeypatch):
+    from dataclasses import replace
+    from subprocess import CalledProcessError
+
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages import (
+        vidu_s3_media as media,
+    )
+
+    data = bytes(range(24))
+
+    def read(blocks, device=torch.device("cuda")):
+        monkeypatch.setattr(media, "_read_video", lambda *a, **kw: iter(blocks))
+        return media._video("clip", (4, 4), 2, (2, 2), device, defer_resize=True)[0]
+
+    rgb = read([data])
+    eager = read([data], device=None)
+    assert rgb.shape == eager.shape == (1, 3, 9, 4, 4)
+    assert torch.equal(replace(rgb, device=torch.device("cpu")).resize(), eager)
+    assert torch.equal(eager[:, :, 1:2], eager[:, :, -1:])
+
+    def failed():
+        yield data
+        raise CalledProcessError(1, "ffmpeg")
+
+    with pytest.raises(CalledProcessError):
+        read(failed())
+    with pytest.raises(ValueError, match="Incomplete RGB frame"):
+        read([data[:-1]])
+    with pytest.raises(ValueError, match="expected 2"):
+        read([data[:12]])
+
+
 def test_avatar_reference_timeline(tmp_path):
     (tmp_path / "timeline.json").write_text(
         json.dumps(
@@ -325,7 +611,7 @@ def test_virtual_tensor_parallel_slices(tmp_path, tp_size, tp_rank):
     rows keep their slice axis, BF16 rows concatenate along the input."""
     from safetensors.torch import save_file
 
-    from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import load_weights
+    from sglang.multimodal_gen.runtime.loader.checkpoints.vidu_s3 import load_weights
     from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import (
         GroupedW4A8Linear,
         W4A8Linear,
