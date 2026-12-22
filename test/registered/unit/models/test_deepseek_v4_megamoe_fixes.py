@@ -83,6 +83,7 @@ def low_ratio_sources(meta, fb, num_layers=1):
     backend = SimpleNamespace(
         forward_metadata=meta,
         tail_source_kv_layer_id=None,
+        enable_decode_dp_for_prefill_cp=False,
         _low_ratio_in_prefill_graph=lambda: False,
         _low_ratio_compress=lambda layer, x, req, pos, fb, **_: seen.append(
             (x.shape[0], req, pos)
