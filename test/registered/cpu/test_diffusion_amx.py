@@ -28,6 +28,13 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=10, suite="extra-test-cpu-intel")
 
 _SELECTOR = "sglang.multimodal_gen.runtime.layers.attention.selector"
+# flash_attn_varlen_func packs K/V in VNNI-2 layout for cpublas::brgemm;
+# FP16 VNNI-2 brgemm requires AMX-FP16 (Granite Rapids+), absent on SPR.
+_PACKED_VARLEN_DTYPES = (
+    [torch.bfloat16, torch.float16]
+    if getattr(torch.cpu, "_is_amx_fp16_supported", lambda: False)()
+    else [torch.bfloat16]
+)
 
 
 class TestCpuAttentionBackendSelection(CustomTestCase):
@@ -150,7 +157,7 @@ class TestAMXAttentionBatch(CustomTestCase):
         torch.testing.assert_close(out, expected, atol=tolerance, rtol=tolerance)
 
     @parametrize(
-        dtype=[torch.bfloat16, torch.float16],
+        dtype=_PACKED_VARLEN_DTYPES,
         causal=[False, True],
         lengths=[(64,), (35, 96, 7), (0, 35, 0, 96), (55, 9)],
         strided=[False, True],
