@@ -15,7 +15,7 @@ When using the diffusers backend, `--attention-backend` is passed through to dif
 `set_attention_backend` (e.g., `flash`, `_flash_3_hub`, `sage`, `xformers`, `native`).
 
 - **CUDA**: prefers FlashAttention (FA3/FA4) when supported; otherwise falls back to PyTorch SDPA. On SM100/SM103 (B200/B300), dense non-causal fp16/bf16 native attention prefers cuDNN SDPA and falls back to FA4 if cuDNN has no compatible kernel.
-- **ROCm**: on Instinct (CDNA, gfx9) GPUs, defaults to `aiter` when `--attention-backend` is not set; on Radeon (RDNA) GPUs, use `torch_sdpa`. `aiter_sage`, `aiter_quant` and `torch_sdpa` can be selected explicitly. FlashAttention dispatches through FA3, which is CUDA-only, so `fa` falls back to PyTorch SDPA on ROCm.
+- **ROCm**: on Instinct (CDNA, gfx9) GPUs, defaults to `aiter` when `--attention-backend` is not set; on Radeon (RDNA) GPUs, use `torch_sdpa`. `aiter_sage`, `aiter_quant`, `hybrid_window_attn_h3` (VDN-H3) and `torch_sdpa` can be selected explicitly. FlashAttention dispatches through FA3, which is CUDA-only, so `fa` falls back to PyTorch SDPA on ROCm.
 - **Intel XPU**: uses XPU Flash Attention backend (fp16/bf16, head sizes 64/96/128/192/256); otherwise falls back to PyTorch SDPA.
 - **MUSA**: uses FlashAttention when available; also supports Sage Attention when installed; otherwise falls back to PyTorch SDPA.
 - **MPS**: always uses PyTorch SDPA.
@@ -120,7 +120,7 @@ For SGLang-native pipelines, the CLI accepts the lowercase names of `AttentionBa
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`hybrid_window_attn_h3`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}>`HYBRID_WINDOW_ATTN_H3`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>VDN-H3 hybrid attention: chunk-aligned window softmax (exact, gated) plus the Video Delta linear branch over the window complement. The window runs as a union of FlashAttention varlen calls (FA4 on SM100 / SM103 / SM120, FA3 on SM90; on SM80 / SM86 / SM89 the same FA3 build runs its Sm80 mainloop at FA2-class speed). Configure via <code>{"--attention-backend-config"}</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>VDN-H3 hybrid attention: chunk-aligned window softmax (exact, gated) plus the Video Delta linear branch over the window complement. The window runs as a union of FlashAttention varlen calls (FA4 on SM100 / SM103 / SM120, FA3 on SM90; on SM80 / SM86 / SM89 the same FA3 build runs its Sm80 mainloop at FA2-class speed). On ROCm the window runs on AITER fmha v3 varlen. Configure via <code>{"--attention-backend-config"}</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`vmoba_attn`</td>
@@ -460,6 +460,10 @@ Hybrid window attention constraints:
 - Ulysses sequence parallelism is supported (QK-norm + RoPE run after the
   all-to-all on the head shard); `--ring-degree` greater than 1,
   `torch.compile`, and breakable CUDA graph execution are rejected.
+- On ROCm the window softmax runs on AITER fmha v3 varlen
+  (`aiter.flash_attn_varlen_func`), and the full-cover dense leg and the text
+  encoder's dense attention run on the `aiter` backend. AITER is required.
+  Validated on MI355X (gfx950).
 
 **V-MoBA (`vmoba_attn`)**
 
@@ -604,7 +608,7 @@ These keys are read from the nested `moba_config` object, for example `--attenti
 **Ascend sparse attention (`ascend_sparse_attn`)**
 
 On Linux with Ascend NPUs, install the [NPU software stack](/docs/sglang-diffusion/installation#ascend-npu)
-with CANN >= 9.2.0 and [MindIE-SD 3.3.3](https://pypi.org/project/mindiesd/3.3.3/) exposing
+with CANN >= 9.2.0 and [MindIE-SD 3.3.4](https://pypi.org/project/mindiesd/3.3.4/) exposing
 `sparse_attention` and the native operators for your selected sparse mode.
 Backend loading reports a missing MindIE-SD dependency before model execution.
 
@@ -1302,18 +1306,18 @@ root `requirements.txt` specifies Torch/TorchNPU >= 2.9.0 and must not override
 your SGLang environment. The CANN requirement here applies to the MindIE-SD
 quantized and sparse attention backends, not to native Ascend FA.
 
-Install the official [3.3.3 wheel](https://pypi.org/project/mindiesd/3.3.3/#files)
+Install the official [3.3.4 wheel](https://pypi.org/project/mindiesd/3.3.4/#files)
 if its Python, architecture, glibc, and Torch ABI match your environment.
 
 ```bash
-python3 -m pip install --no-deps --only-binary=:all: "mindiesd==3.3.3"
+python3 -m pip install --no-deps --only-binary=:all: "mindiesd==3.3.4"
 ```
 
 `--no-deps` preserves the installed Torch/TorchNPU versions.
 
 If no compatible wheel is available, build the pinned `dev` source below in a
 user-owned directory. The pinned commit includes the FIA helper visibility fix.
-Use `MINDIE_SD_VERSION_OVERRIDE=3.3.3` for the local wheel. This source snapshot is built separately from the PyPI wheel.
+Use `MINDIE_SD_VERSION_OVERRIDE=3.3.4` for the local wheel. This source snapshot is built separately from the PyPI wheel.
 The example sets `ASCEND_COMPUTE_UNIT=ascend950` for quantized FA on Ascend 950.
 For sparse attention on a supported 910-series device, set `ASCEND_COMPUTE_UNIT`
 to the target chip or leave it unset to use the SDK defaults for your CANN version.
@@ -1323,12 +1327,12 @@ to the target chip or leave it unset to use the SDK defaults for your CANN versi
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 git clone --branch dev --single-branch https://gitcode.com/Ascend/MindIE-SD.git
 cd MindIE-SD
-git checkout b4544d3896647aaa1e95c9e1661fdf3419030f74
+git checkout 27f62c0e9a0b8bfbc35fe667e509609f9c10bdfe
 python3 -m pip install "setuptools>=65.5" build wheel "cmake<4.1"
 
-MINDIE_SD_VERSION_OVERRIDE=3.3.3 ASCEND_COMPUTE_UNIT=ascend950 \
+MINDIE_SD_VERSION_OVERRIDE=3.3.4 ASCEND_COMPUTE_UNIT=ascend950 \
   python3 -m build --wheel --no-isolation
-python3 -m pip install --no-deps dist/mindiesd-3.3.3-*.whl
+python3 -m pip install --no-deps dist/mindiesd-3.3.4-*.whl
 ```
 
 You also need the CANN development toolchain; see the
