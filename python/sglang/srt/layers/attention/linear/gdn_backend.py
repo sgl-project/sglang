@@ -5,6 +5,9 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
+from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+    GDNReplaySSMDispatcher,
+)
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     CAUSAL_CONV1D_FWD_BLOCK_M,
 )
@@ -35,13 +38,18 @@ from sglang.srt.layers.attention.linear.kda_prefill_graph import (
     KDAPrefillTrackRows,
     build_track_rows,
 )
-from sglang.srt.layers.attention.linear.kernels.gdn_flydsl import FlyDSLGDNKernel
+from sglang.srt.layers.attention.linear.kernels.gdn_flydsl import (
+    FlyDSLGDNKernel,
+    create_flydsl_gdn_kernel,
+)
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
 from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
+    ArenaVerifyIndices,
     PoolStaging,
+    arena_verify_indices,
     stage_pool_states,
     unstage_pool_states,
 )
@@ -55,6 +63,7 @@ from sglang.srt.layers.attention.linear.utils import (
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -67,10 +76,16 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
 from sglang.srt.utils.aiter import use_aiter
-from sglang.srt.utils.device import is_gfx95_supported, is_pin_memory_available
+from sglang.srt.utils.device import (
+    is_gfx95_supported,
+    is_pin_memory_available,
+    is_sm100_supported,
+)
 from sglang.srt.utils.log_utils import rank0_log
 
 _is_hip = is_hip()
+# Up to this many requests the Triton ReplaySSM verify is faster than the CUDA one (GB300).
+_REPLAYSSM_VERIFY_TRITON_MAX_BATCH = 8
 _use_aiter = use_aiter()
 
 if not is_cpu():
@@ -156,7 +171,7 @@ def build_gdn_mis_metadata(
     *,
     cache_indices: Optional[torch.Tensor] = None,
 ) -> GDNMISMetadata:
-    """Build compact query/item segments from request-local MIS delimiters."""
+    """Build item-only segments, retaining delimiter readouts for empty items."""
     if not forward_batch.is_prefill_only:
         raise ValueError("GDN MIS is only supported for prefill-only requests")
 
@@ -206,11 +221,14 @@ def build_gdn_mis_metadata(
             query_seq_lens_cpu.append(query_len)
             query_request_indices.append(request_idx)
 
-        branch_ends = delimiters[1:] + [seq_len]
-        for branch_start, branch_end in zip(delimiters, branch_ends):
-            branch_len = branch_end - branch_start
+        for branch_start, branch_end in zip(delimiters, delimiters[1:]):
+            item_start = branch_start + 1
+            if item_start == branch_end:
+                # Preserve the existing delimiter readout for an empty item.
+                item_start = branch_start
+            branch_len = branch_end - item_start
             item_token_indices.extend(
-                range(request_start + branch_start, request_start + branch_end)
+                range(request_start + item_start, request_start + branch_end)
             )
             item_seq_lens_cpu.append(branch_len)
             item_request_indices.append(request_idx)
@@ -292,7 +310,11 @@ elif is_xpu():
     causal_conv1d_update = causal_conv1d_update_xpu_dispatch
 
 
-def _validate_gdn_linear_attn_backends(backends: LinearAttnBackends) -> None:
+def _validate_gdn_linear_attn_backends(
+    backends: LinearAttnBackends,
+    *,
+    ssm_state_dtype: Optional[torch.dtype] = None,
+) -> None:
     if (
         get_exec().deterministic.enable_deterministic_inference
         and backends.prefill.is_flashinfer()
@@ -310,6 +332,23 @@ def _validate_gdn_linear_attn_backends(backends: LinearAttnBackends) -> None:
             "FlyDSL GDN prefill is not supported with "
             "--enable-deterministic-inference. Use "
             "--linear-attn-prefill-backend triton."
+        )
+    # CuTe DSL GDN prefill emits per-chunk entering states `h` in activation
+    # dtype (bf16), so caching `h` into a float32 Mamba pool drops the low
+    # mantissa bits kept by uninterrupted recurrence and breaks prefix-hit
+    # determinism under --enable-deterministic-inference
+    if (
+        get_exec().deterministic.enable_deterministic_inference
+        and backends.prefill.is_cutedsl()
+        and get_exec().mamba.enable_mamba_extra_buffer
+        and ssm_state_dtype == torch.float32
+    ):
+        raise ValueError(
+            "CuTe DSL GDN prefill with --enable-deterministic-inference and "
+            "Mamba radix-cache tracking does not support float32 SSM state "
+            "because CuTe DSL emits bf16 chunk-boundary states. Use "
+            "--linear-attn-prefill-backend triton, --mamba-ssm-dtype bfloat16, "
+            "--mamba-radix-cache-strategy no_buffer, or --disable-radix-cache."
         )
 
 
@@ -346,6 +385,7 @@ class GDNKernelDispatcher:
         verify_backend: LinearAttnKernelBackend,
         *,
         round_beta_to_input_dtype: bool = False,
+        ssm_state_dtype: Optional[torch.dtype] = None,
     ):
         """Build the resolved kernels, rejecting one this device cannot run."""
         triton_kernel = TritonGDNKernel(
@@ -431,7 +471,7 @@ class GDNKernelDispatcher:
                     "The FlyDSL GDN prefill backend requires AMD gfx95 and "
                     "SGLANG_USE_AITER=1"
                 )
-            self.extend_kernel = FlyDSLGDNKernel()
+            self.extend_kernel = create_flydsl_gdn_kernel(ssm_state_dtype)
         elif prefill_backend.is_helion():
             raise ValueError(
                 "The Helion linear-attention backend supports KDA only, not GDN."
@@ -640,10 +680,61 @@ class GDNKernelDispatcher:
 class GDNAttnBackend(MambaAttnBackendBase):
     """Attention backend for GDN (Gated Delta Network) linear attention."""
 
+    supports_request_scratch: bool = True
+    supports_retained_recurrent_state: bool = True
+    # TritonGDNKernel binds the XPU kernels on XPU.
+    request_scratch_refused_on_xpu: bool = True
+
+    def _arena_verify_indices(
+        self,
+        layer_id: int,
+        cache_indices: torch.Tensor,
+        scratch_rows: torch.Tensor,
+        draft_token_num: int,
+    ) -> Optional[ArenaVerifyIndices]:
+        """This layer's slots for FlashInfer verify through the arena view, from
+        one build per forward that every layer shares (None off that path)."""
+        if not (
+            self.kernel_dispatcher.verify_kernel_is_flashinfer
+            and self.state_pool.verify_scratch_by_request_unit
+        ):
+            return None
+        metadata = self.forward_metadata
+        state = self.state_layer(layer_id)
+        if metadata.arena_verify_indices is None:
+            cache = state.view.mamba_cache
+            batch_size = metadata.query_start_loc.shape[0] - 1
+            metadata.arena_verify_indices = arena_verify_indices(
+                cache.temporal,
+                cache.intermediate_ssm,
+                cache_indices[:batch_size],
+                scratch_rows[:batch_size],
+                draft_token_num,
+                ADDRESS_GRANULE_BYTES,
+            )
+        return metadata.arena_verify_indices.layer(state.view_layer_id)
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        # Warmup and capture share one metadata object: drop the previous run's
+        # build so the capture records its own.
+        super().init_forward_metadata_in_graph(forward_batch)
+        if self.forward_metadata is not None:
+            self.forward_metadata.arena_verify_indices = None
+
+    def request_scratch_verify_kernels(self) -> dict:
+        dispatcher = self.kernel_dispatcher
+        return {
+            "verify": dispatcher.verify_kernel,
+            "tree verify": dispatcher.tree_verify_kernel,
+        }
+
     needs_cpu_seq_lens: bool = False
     supports_mis: bool = True
     requires_contiguous_prefill_state: bool = True
     kernel_prefill_metadata = None
+    _kernel_dispatcher_cls = GDNKernelDispatcher
+    replayssm_dispatcher = GDNReplaySSMDispatcher
+    _replayssm_verify_cuda: bool = False
 
     # Set while a breakable prefill CUDA graph captures or replays a bucket:
     # forward_extend then runs the graph-safe chain on these static tables.
@@ -660,18 +751,21 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 False,
             )
         )
-        return GDNKernelDispatcher(
+        return self._kernel_dispatcher_cls(
             backends.decode,
             backends.prefill,
             backends.verify,
             round_beta_to_input_dtype=self._round_beta_to_input_dtype,
+            ssm_state_dtype=self.state_pool.mamba_cache.temporal.dtype,
         )
 
     def __init__(self, model_runner: ModelRunner):
         backends = bound_linear_attn_backends()
-        _validate_gdn_linear_attn_backends(backends)
         _validate_gdn_target_verify_layout(model_runner)
         super().__init__(model_runner)
+        _validate_gdn_linear_attn_backends(
+            backends, ssm_state_dtype=self.state_pool.mamba_cache.temporal.dtype
+        )
         self.enable_mis = get_exec().features.enable_mis
         self.mis_metadata: Optional[GDNMISMetadata] = None
         self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
@@ -697,6 +791,18 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # Checked once at the first lossless verify (see
         # _assert_lossless_verify_kernel).
         self._lossless_kernel_checked = False
+        # The kernel's KernelSpec admits SM100 and SM103 only; other GPUs keep Triton.
+        self._replayssm_verify_cuda = (
+            envs.SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA.get()
+            and is_sm100_supported()
+            and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+        )
+        if self._replayssm_verify_cuda:
+            from sglang.kernels.ops.attention.linear.gdn_replayssm_verify_cuda import (
+                prewarm_gdn_replayssm_verify_cuda,
+            )
+
+            prewarm_gdn_replayssm_verify_cuda()
         # A prefill batch never holds more requests than the pool.
         self.prefill_graph_max_seqs = min(
             self.req_to_token_pool.size, envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get()
@@ -870,6 +976,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             cache_indices=cache_indices,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
             track_rows=track_rows,
+            retained_recurrent_state=getattr(
+                forward_batch, "retained_recurrent_state", None
+            ),
         )
         if track_rows is None and forward_batch.mamba_track_indices is not None:
             meta.track_dst[: forward_batch.batch_size].copy_(
@@ -926,9 +1035,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         self.mis_metadata = None
         self.kernel_prefill_metadata = None
         extend_kernel = self.kernel_dispatcher.extend_kernel
+        # DP-attention padding can label a decode batch as extend; the linear
+        # layers dispatch on the logical mode, so build no schedule for it.
         if (
             isinstance(extend_kernel, FlyDSLGDNKernel)
-            and forward_batch.forward_mode.is_extend()
+            and forward_batch.logical_forward_mode.is_extend()
             and not forward_batch.forward_mode.is_target_verify()
             and not forward_batch.forward_mode.is_mixed()
             and not forward_batch.eager_mixed_as_extend
@@ -1273,7 +1384,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 replayssm_write_pos=replayssm_write_pos,
                 replayssm_force_flush=replayssm_force_flush,
             )
-            self._track_mamba_state_decode(
+            self.track_mamba_state_decode(
                 forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
             )
             return (core_attn_out, z) if return_z else core_attn_out
@@ -1302,7 +1413,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             query_start_loc=query_start_loc,
         )
 
-        self._track_mamba_state_decode(
+        self.track_mamba_state_decode(
             forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
         )
 
@@ -1341,13 +1452,17 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if not conv_states.is_contiguous() and not is_cpu()
             else causal_conv1d_fn
         )
+        has_initial_state = forward_batch.extend_prefix_lens > 0
+        retained = getattr(forward_batch, "retained_recurrent_state", None)
+        if retained is not None:
+            has_initial_state = has_initial_state | retained
         return conv_fn(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,
             layer.bias,
             activation=layer.activation,
             conv_states=conv_states,
-            has_initial_state=forward_batch.extend_prefix_lens > 0,
+            has_initial_state=has_initial_state,
             cache_indices=cache_indices,
             query_start_loc=self.forward_metadata.query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
@@ -1362,10 +1477,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
     @staticmethod
     def _split_prefill_qkv(
-        layer: RadixLinearAttention, mixed_qkv: torch.Tensor
+        layer: RadixLinearAttention, mixed_qkv: torch.Tensor, use_fused: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """forward_extend's q / k / v split for a plain extend on CUDA."""
-        if layer.q_dim + layer.k_dim + layer.v_dim <= MAX_FUSED_QKV_SPLIT_DIM:
+        """CUDA graph prefill always allows the fused split for supported widths."""
+        if (
+            use_fused
+            and layer.q_dim + layer.k_dim + layer.v_dim <= MAX_FUSED_QKV_SPLIT_DIM
+        ):
             return fused_qkv_split_gdn_prefill(
                 mixed_qkv,
                 layer.num_q_heads,
@@ -1449,6 +1567,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             chunk_indices=meta.chunk_indices,
             chunk_offsets=meta.chunk_offsets,
             track_state=h_track,
+            needs_track_state=meta.track and h_track is None,
             track_chunk_idx=meta.track_chunk_idx if h_track is not None else None,
         )
         if h_track is not None:
@@ -1469,6 +1588,76 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 cache_indices=meta.cache_indices,
             )
         return core_attn_out
+
+    def _split_eager_qkv(self, layer, mixed_qkv):
+        return self._split_prefill_qkv(
+            layer,
+            mixed_qkv,
+            use_fused=(is_cuda() or is_hip() or is_xpu())
+            and not self._use_strided_target_verify_qkv,
+        )
+
+    def _forward_prefill(
+        self,
+        layer,
+        forward_batch,
+        mixed_qkv,
+        a,
+        b,
+        ssm_states,
+        cache_indices,
+        query_start_loc,
+        **kwargs,
+    ):
+        """Run non-verify prefill; platform subclasses may override this path."""
+        forward_metadata = self.forward_metadata
+        query, key, value = self._split_eager_qkv(layer, mixed_qkv)
+        if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
+            g = beta = None
+        else:
+            g, beta = self._prefill_gates(layer, a, b)
+        needs_track_state = (
+            forward_metadata.has_mamba_track_mask
+            and forward_metadata.track_ssm_h_src is not None
+            and forward_metadata.track_ssm_h_src.numel() > 0
+        )
+        h_track_buf = None
+        if needs_track_state and use_track_state_snapshot(
+            self.kernel_dispatcher.extend_kernel
+        ):
+            assert forward_metadata.track_chunk_idx is not None
+            h_track_buf = torch.empty(
+                (len(cache_indices), *ssm_states.shape[1:]),
+                dtype=torch.float32,
+                device=ssm_states.device,
+            )
+        result = self.kernel_dispatcher.extend(
+            q=query,
+            k=key,
+            v=value,
+            g=g,
+            beta=beta,
+            ssm_states=ssm_states,
+            cache_indices=cache_indices,
+            query_start_loc=query_start_loc,
+            state_checkpoint_cu_starts=forward_metadata.state_checkpoint_cu_starts,
+            num_state_checkpoints=forward_metadata.num_state_checkpoints,
+            state_checkpoint_every_n_tokens=forward_metadata.state_checkpoint_every_n_tokens,
+            a=a,
+            b=b,
+            A_log=layer.A_log,
+            dt_bias=layer.dt_bias,
+            output=kwargs.get("linear_attn_output"),
+            prefill_metadata=self.kernel_prefill_metadata,
+            layer_id=layer.layer_id,
+            extend_prefix_lens=forward_batch.extend_prefix_lens,
+            track_state=h_track_buf,
+            needs_track_state=bool(needs_track_state),
+            track_chunk_idx=forward_metadata.track_chunk_idx
+            if h_track_buf is not None
+            else None,
+        )
+        return (*result, h_track_buf)
 
     def forward_extend(
         self,
@@ -1524,6 +1713,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 forward_batch.req_pool_indices,
                 lambda: cache_indices[: query_start_loc.shape[0] - 1] >= 0,
                 self.req_to_token_pool.size,
+                forward_metadata.verify_scratch_rows,
             )
             # Lossless verify writes (u, k, g) tuples instead of the full
             # [HV, V, K] state cache (None unless the pool allocated the tuples).
@@ -1602,33 +1792,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 state_cache_indices,
             )
 
-        actual_seq_len = mixed_qkv.shape[0]
-        qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
-        if (
-            (is_cuda() or is_hip() or is_xpu())
-            and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
-            and not self._use_strided_target_verify_qkv
-        ):
-            query, key, value = fused_qkv_split_gdn_prefill(
-                mixed_qkv,
-                layer.num_q_heads,
-                layer.num_k_heads,
-                layer.num_v_heads,
-                layer.head_q_dim,
-                layer.head_k_dim,
-                layer.head_v_dim,
-            )
-        else:
-            query, key, value = torch.split(
-                mixed_qkv,
-                [layer.q_dim, layer.k_dim, layer.v_dim],
-                dim=-1,
-            )
-            query = query.view(1, actual_seq_len, layer.num_q_heads, layer.head_q_dim)
-            key = key.view(1, actual_seq_len, layer.num_k_heads, layer.head_k_dim)
-            value = value.view(1, actual_seq_len, layer.num_v_heads, layer.head_v_dim)
-
         if is_target_verify:
+            query, key, value = self._split_eager_qkv(layer, mixed_qkv)
             # ReplaySSM verify protocols: fold-every-commit (ring-write during
             # verify, fold on commit), circular ring, or the snapshotting
             # fallback when neither ring is allocated.
@@ -1701,63 +1866,30 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     cache_steps=forward_batch.spec_info.draft_token_num,
                     retrieve_parent_token=retrieve_parent_token,
                     stable_rows=pp_spec_stable_rows_enabled(),
+                    # Scratch in request entries shares the arena with the
+                    # committed states; FlashInfer reaches both in place.
+                    arena_scratch_rows=mamba_pool.verify_scratch_by_request_unit,
+                    arena_indices=self._arena_verify_indices(
+                        layer.layer_id,
+                        cache_indices,
+                        intermediate_state_indices,
+                        forward_batch.spec_info.draft_token_num,
+                    ),
                     u_states_buffer=u_tuple_cache,
                     k_states_buffer=k_tuple_cache,
                     g_states_buffer=g_tuple_cache,
                 )
         else:
-            if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
-                g = beta = None
-            else:
-                g, beta = self._prefill_gates(layer, a, b)
-            h_track_buf = None
-            if (
-                forward_metadata.has_mamba_track_mask
-                and forward_metadata.track_ssm_h_src.numel() > 0
-                and use_track_state_snapshot(self.kernel_dispatcher.extend_kernel)
-            ):
-                # Snapshot-capable kernels can supply just the selected FP32
-                # checkpoint instead of materializing all per-chunk states.
-                assert forward_metadata.track_chunk_idx is not None
-                h_track_buf = torch.empty(
-                    (len(cache_indices), *ssm_states.shape[1:]),
-                    dtype=torch.float32,
-                    device=ssm_states.device,
-                )
-            core_attn_out, last_recurrent_state, h = self.kernel_dispatcher.extend(
-                q=query,
-                k=key,
-                v=value,
-                g=g,
-                beta=beta,
-                ssm_states=ssm_states_contig,
-                cache_indices=state_cache_indices,
-                query_start_loc=query_start_loc,
-                state_checkpoint_cu_starts=(
-                    forward_metadata.state_checkpoint_cu_starts
-                ),
-                num_state_checkpoints=forward_metadata.num_state_checkpoints,
-                state_checkpoint_every_n_tokens=(
-                    forward_metadata.state_checkpoint_every_n_tokens
-                ),
-                a=a,
-                b=b,
-                A_log=layer.A_log,
-                dt_bias=layer.dt_bias,
-                output=kwargs.get("linear_attn_output"),
-                prefill_metadata=self.kernel_prefill_metadata,
-                layer_id=layer.layer_id,
-                extend_prefix_lens=forward_batch.extend_prefix_lens,
-                track_state=h_track_buf,
-                needs_track_state=(
-                    forward_metadata.has_mamba_track_mask
-                    and forward_metadata.track_ssm_h_src.numel() > 0
-                ),
-                track_chunk_idx=(
-                    forward_metadata.track_chunk_idx
-                    if h_track_buf is not None
-                    else None
-                ),
+            core_attn_out, last_recurrent_state, h, h_track_buf = self._forward_prefill(
+                layer,
+                forward_batch,
+                mixed_qkv,
+                a,
+                b,
+                ssm_states_contig,
+                state_cache_indices,
+                query_start_loc,
+                **kwargs,
             )
 
             if is_npu() and last_recurrent_state is not None:
@@ -2003,6 +2135,68 @@ class GDNAttnBackend(MambaAttnBackendBase):
             replayssm_beta=layer_cache.replayssm_beta,
         )
 
+    def _replayssm_target_verify_cuda(
+        self,
+        *,
+        layer: RadixLinearAttention,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        out: torch.Tensor,
+        mamba_pool: MambaPool,
+        layer_cache: "MambaPool.SpeculativeState",
+        cache_indices: torch.Tensor,
+        replay_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        draft_token_num: int,
+    ) -> bool:
+        """Runs the SM100 CUDA verify into ``out``; returns False for other layouts and
+        for batches small enough that the Triton verify is faster."""
+        if cache_indices.shape[0] <= _REPLAYSSM_VERIFY_TRITON_MAX_BATCH:
+            return False
+        from sglang.kernels.ops.attention.linear.gdn_replayssm_verify_cuda import (
+            gdn_replayssm_verify_cuda,
+            gdn_replayssm_verify_cuda_supported,
+        )
+
+        verify_args = dict(
+            q=q,
+            k=k,
+            v=v,
+            a=a,
+            b=b,
+            A_log=layer.A_log.detach(),
+            dt_bias=layer.dt_bias.detach(),
+            checkpoint_state=layer_cache.temporal,
+            d_cache=layer_cache.replayssm_d,
+            k_cache=layer_cache.replayssm_k,
+            g_cache=layer_cache.replayssm_g,
+            d_residual_cache=layer_cache.replayssm_rawv,
+            k_residual_cache=layer_cache.replayssm_rawk,
+            query_start_loc=query_start_loc,
+            ssm_state_indices=cache_indices,
+            replay_indices=replay_indices,
+            write_pos=mamba_pool.replayssm_spec_write_pos,
+            cache_base=mamba_pool.replayssm_cache_base,
+        )
+        is_flush = mamba_pool.replayssm_is_flush
+        if not gdn_replayssm_verify_cuda_supported(
+            **verify_args,
+            is_flush=is_flush,
+            beta_cache=layer_cache.replayssm_beta,
+            max_spec_len=draft_token_num,
+        ):
+            return False
+        gdn_replayssm_verify_cuda(
+            **verify_args,
+            out=out,
+            is_flush=is_flush,
+            scale=layer.head_k_dim**-0.5,
+        )
+        return True
+
     def _replayssm_target_verify(
         self,
         *,
@@ -2033,10 +2227,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
         ([slots, HV, K, V]) is consumed directly as the kernel's [slots, HV, V, K]
         checkpoint.
         """
-        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
-            gdn_replayssm_spec_decode,
-        )
-
         H, K = layer.num_k_heads, layer.head_k_dim
         HV, V = layer.num_v_heads, layer.head_v_dim
         # q/k/v may be [1, seq, *] (fallback split) or [seq, *] (fused split);
@@ -2050,7 +2240,25 @@ class GDNAttnBackend(MambaAttnBackendBase):
         d_cache = layer_cache.replayssm_d  # [slots, HV, L, V]
         max_cache_len = d_cache.shape[-2]  # ring length L
         out = q.new_empty(seq_len, HV, V)
-        gdn_replayssm_spec_decode(
+        if self._replayssm_verify_cuda and (
+            self._replayssm_target_verify_cuda(
+                layer=layer,
+                q=q,
+                k=k,
+                v=v,
+                a=a,
+                b=b,
+                out=out,
+                mamba_pool=mamba_pool,
+                layer_cache=layer_cache,
+                cache_indices=cache_indices,
+                replay_indices=replay_indices,
+                query_start_loc=query_start_loc,
+                draft_token_num=draft_token_num,
+            )
+        ):
+            return out.reshape(value.shape)
+        self.replayssm_dispatcher.verify(
             q=q,
             k=k,
             v=v,
