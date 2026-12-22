@@ -27,9 +27,10 @@ if os.environ.get("CUTE_DSL_PTXAS_PATH", None) is not None:
     cute_dsl_ptxas.patch()
 
 
+from sglang.kernels.ops.attention import fa4_sm120
 from sglang.kernels.ops.attention.fa4_sm120.dispatch import (
     get_forward_host,
-    try_cached_paged_decode,
+    try_cached_paged,
     try_cached_varlen,
 )
 from sglang.kernels.ops.attention.flash_attn.cute import fa_logging, utils
@@ -463,7 +464,7 @@ def _flash_attn_fwd(
             )
         )
     ):
-        fast_result = try_cached_paged_decode(
+        fast_result = try_cached_paged(
             arch=arch,
             q=q,
             k=k,
@@ -812,6 +813,17 @@ def _flash_attn_fwd(
             head_dim_v=head_dim_v,
             tile_mn=tile_mn,
             has_bias=rel_bias is not None,
+            is_plain_packed_self_attention=(
+                cu_seqlens_q is not None
+                and cu_seqlens_q is cu_seqlens_k
+                and seqused_q is None
+                and seqused_k is None
+                and not use_block_sparsity
+                and score_mod is None
+                and mask_mod is None
+                and softcap is None
+                and learnable_sink is None
+            ),
             total_q_rows=total_q * num_head,
             num_sms=None if fake_mode else num_SMs,
             num_batch=batch_size,
@@ -972,9 +984,15 @@ def _flash_attn_fwd(
         # The qv kernel has no split-KV variant.
         num_splits = 1
 
-    fp32_out_sm90 = arch // 10 == 9 and out.dtype == torch.float32 and num_splits == 1
-    is_split_kv = num_splits > 1 or fp32_out_sm90
-    if fp32_out_sm90:
+    # SM90 and forward-host kernels write FP32 only as split partials;
+    # a single split's partial is the output itself.
+    fp32_out_one_split = (
+        (arch // 10 == 9 or arch_forward_host is not None)
+        and out.dtype == torch.float32
+        and num_splits == 1
+    )
+    is_split_kv = num_splits > 1 or fp32_out_one_split
+    if fp32_out_one_split:
         out_partial = out.unsqueeze(0)
         lse_partial = (
             lse.unsqueeze(0)
@@ -1157,8 +1175,11 @@ def _flash_attn_fwd(
                 and window_size_left + window_size_right + 1 == rel_extent
             )
         ), "for relative bias, require causal or window length == rel_extent"
+        # SM120 loads the bias tile with ldmatrix, so it stages all tile_m rows.
         tile_bias = (
-            (seqlen_q_packgqa + 7) // 8 * 8 if seqlen_q_packgqa < tile_m else tile_m
+            (seqlen_q_packgqa + 7) // 8 * 8
+            if seqlen_q_packgqa < tile_m and arch_forward_host is None
+            else tile_m
         )
     if rel_bias is not None and rel_bias_presheared:
         # The caller already wrote the sheared layout this call's shear step
@@ -1909,7 +1930,7 @@ def _flash_attn_fwd(
                     pack_gqa=pack_gqa,
                 )
             compiled_fwd(*call_args)
-    if is_split_kv and not fp32_out_sm90:
+    if is_split_kv and not fp32_out_one_split:
         _flash_attn_fwd_combine(
             out_partial,
             lse_partial.transpose(-1, -2),
@@ -1917,11 +1938,13 @@ def _flash_attn_fwd(
             lse.transpose(-1, -2) if lse is not None else None,
             cu_seqlens_q,
             seqused_q,
+            max_seqlen_q=max_seqlen_q,
         )
     if (
         not fake_mode
         and not torch.cuda.is_current_stream_capturing()
         and arch_forward_host is not None
+        and not fp32_out_one_split
         and q is not None
         and k is not None
         and qv is None
@@ -1959,7 +1982,7 @@ def _flash_attn_fwd(
                 None,
             )
             compiled_combine = _flash_attn_fwd_combine.compile_cache[combine_key]
-        arch_forward_host.register_paged_decode(
+        arch_forward_host.register_paged(
             arch=arch,
             compiled_fn=compiled_fwd,
             compile_key=compile_key,
@@ -1990,7 +2013,10 @@ def _flash_attn_fwd(
 def _get_jit_cache(name: str):
     return get_jit_cache(
         name,
-        source_paths=(os.path.dirname(os.path.abspath(__file__)),),
+        source_paths=(
+            os.path.dirname(os.path.abspath(__file__)),
+            os.path.dirname(os.path.abspath(fa4_sm120.__file__)),
+        ),
         enable_tvm_ffi=True,
     )
 
@@ -2551,6 +2577,7 @@ def _compile_fwd_combine(
         mNumSplitsDynamic,
         mVarlenBatchIdx,
         mSemaphore,
+        Int32(1) if has_cu_seqlens else None,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
@@ -2595,6 +2622,8 @@ def _flash_attn_fwd_combine(
     num_splits_dynamic_ptr: Optional[torch.Tensor] = None,
     varlen_batch_idx: Optional[torch.Tensor] = None,
     semaphore_to_reset: Optional[torch.Tensor] = None,
+    *,
+    max_seqlen_q: Optional[int] = None,
 ) -> None:
     """Forward combine kernel for split attention computation.
 
@@ -2612,7 +2641,7 @@ def _flash_attn_fwd_combine(
         seqused: Used sequence lengths for each batch
         num_splits_dynamic_ptr: Dynamic number of splits per batch
         semaphore_to_reset: Semaphore for synchronization
-        k_block_size: Block size for head dimension
+        max_seqlen_q: Upper bound on each packed query length, including on graph replay.
 
     Returns:
         None
@@ -2626,8 +2655,6 @@ def _flash_attn_fwd_combine(
         assert (
             out_partial.is_cuda and lse_partial.is_cuda
         ), "tensors must be on CUDA device"
-    # Determine if this is variable length based on dimensions
-    is_varlen = out_partial.dim() == 4
     # Validate optional tensors
     for t, name in [
         (cu_seqlens, "cu_seqlens"),
@@ -2656,6 +2683,10 @@ def _flash_attn_fwd_combine(
             *compile_key, use_pdl=use_pdl
         )
     if not is_fake_mode():
+        grid_q = None
+        if cu_seqlens is not None:
+            total_q = out_partial.shape[1]
+            grid_q = Int32(min(max_seqlen_q or total_q, total_q))
         _flash_attn_fwd_combine.compile_cache[compile_key](
             out_partial,
             lse_partial,
@@ -2666,6 +2697,7 @@ def _flash_attn_fwd_combine(
             num_splits_dynamic_ptr,
             varlen_batch_idx,
             semaphore_to_reset,
+            grid_q,
         )
 
 

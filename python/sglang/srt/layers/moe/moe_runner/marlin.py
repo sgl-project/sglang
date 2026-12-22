@@ -10,11 +10,8 @@ import triton.language as tl
 from sglang.srt.layers.moe.moe_runner.base import (
     MoeQuantInfo,
     MoeRunnerConfig,
-    RunnerInput,
-    RunnerOutput,
     register_fused_func,
 )
-from sglang.srt.layers.moe.utils import MoeRunnerBackend
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -58,31 +55,6 @@ def _fused_unpack_packed_topk(packed: torch.Tensor):
 
 
 @dataclass
-class MarlinRunnerInput(RunnerInput):
-    """Input bundle passed to the Marlin runner core."""
-
-    hidden_states: torch.Tensor
-    topk_weights: torch.Tensor
-    topk_ids: torch.Tensor
-    router_logits: torch.Tensor
-
-    @property
-    def runner_backend(self) -> MoeRunnerBackend:
-        return MoeRunnerBackend.MARLIN
-
-
-@dataclass
-class MarlinRunnerOutput(RunnerOutput):
-    """Output bundle returned from the Marlin runner core."""
-
-    hidden_states: torch.Tensor
-
-    @property
-    def runner_backend(self) -> MoeRunnerBackend:
-        return MoeRunnerBackend.MARLIN
-
-
-@dataclass
 class MarlinMoeQuantInfo(MoeQuantInfo):
     """Quantization payload consumed by the Marlin backend."""
 
@@ -110,6 +82,8 @@ class MarlinMoeQuantInfo(MoeQuantInfo):
     w2_global_scale: Optional[torch.Tensor] = None
     w13_bias: Optional[torch.Tensor] = None
     w2_bias: Optional[torch.Tensor] = None
+    # ScalarType id of the weights; None infers it from weight_bits and scales.
+    quant_type_id: Optional[int] = None
 
 
 @register_fused_func("none", "marlin")
@@ -120,7 +94,6 @@ def fused_experts_none_to_marlin(
 ) -> StandardCombineInput:
     from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import fused_marlin_moe
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
-    from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
     hidden_states = dispatch_output.hidden_states
     topk_output = dispatch_output.topk_output
@@ -143,15 +116,13 @@ def fused_experts_none_to_marlin(
         assert runner_config.activation in {
             "silu",
             "situ",
-        }, f"Only gated SiLU/SiTU is supported, got {runner_config.activation}."
+            "gelu",
+            "gelu_tanh",
+        }, f"Only gated SiLU/SiTU/GELU is supported, got {runner_config.activation}."
     elif runner_config.activation not in {"silu", "relu2"}:
         raise ValueError(
             f"Unsupported Marlin MoE activation: {runner_config.activation}"
         )
-
-    # Use a per-call workspace so captured graphs cannot alias Marlin's
-    # inter-block reduction locks and deadlock during capture.
-    workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
 
     marlin_hidden_states = hidden_states
     # Avoid aliasing the MoE input buffer until Marlin output semantics are
@@ -191,8 +162,11 @@ def fused_experts_none_to_marlin(
         w2_global_scale=quant_info.w2_global_scale,
         w1_bias=quant_info.w13_bias,
         w2_bias=quant_info.w2_bias,
-        workspace=workspace,
+        # None: fused_marlin_moe allocates a per-call workspace (so captured graphs
+        # cannot alias Marlin's inter-block reduction locks) only on the paths that use one.
+        workspace=None,
         num_bits=quant_info.weight_bits,
+        quant_type_id=quant_info.quant_type_id,
         is_k_full=quant_info.is_k_full,
         inplace=marlin_inplace,
         routed_scaling_factor=runner_config.routed_scaling_factor,
@@ -206,6 +180,8 @@ def fused_experts_none_to_marlin(
         is_gated=runner_config.is_gated,
         no_combine=runner_config.no_combine,
         no_combine_keep_router_weight=runner_config.no_combine_keep_router_weight,
+        apply_router_weight_on_input=runner_config.apply_router_weight_on_input,
+        paged_expert_info=runner_config.paged_expert_info,
     ).to(hidden_states.dtype)
 
     return StandardCombineInput(

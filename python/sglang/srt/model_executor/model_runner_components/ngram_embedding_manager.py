@@ -31,7 +31,8 @@ else:
 if TYPE_CHECKING:
     from sglang.srt.layers.engram import EngramHasher
     from sglang.srt.layers.engram_staging import EngramRowStager
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
@@ -93,11 +94,7 @@ class NgramEmbeddingManager:
             # Sized to mirror req_to_token (indexed by req_pool_idx).
             token_table = torch.empty(
                 req_to_token_pool.req_to_token.shape[0],
-                (
-                    req_to_token_pool.req_to_token.shape[1]
-                    if _is_npu
-                    else model_config.context_len
-                ),
+                req_to_token_pool.row_width,
                 dtype=torch.int32,
                 device=device,
             )
@@ -175,12 +172,12 @@ class NgramEmbeddingManager:
         *,
         verify_ids_2d: torch.Tensor,
         req_pool_indices: torch.Tensor,
-        commit_lens: torch.Tensor,
+        accept_lens: torch.Tensor,
     ) -> None:
         if self.engram_hasher is None:
             return
         self.engram_hasher.commit_after_verify(
-            verify_ids_2d, req_pool_indices, commit_lens
+            verify_ids_2d, req_pool_indices, accept_lens
         )
 
     def prepare_for_forward(
@@ -199,7 +196,11 @@ class NgramEmbeddingManager:
         if not self.enabled:
             return batch
         batch.ne_token_table = self.table
-        if batch.forward_mode == ForwardMode.EXTEND:
+        # Per-forward mask; a stale one no longer matches the next decode batch.
+        batch.ne_skip_token_table_update = None
+        if batch.forward_mode.is_prebuilt():
+            self._seed_prebuilt_token_table(batch)
+        elif batch.forward_mode == ForwardMode.EXTEND:
             all_tokens = []
             column_starts = []
             request_lengths = []
@@ -247,6 +248,32 @@ class NgramEmbeddingManager:
                     else None
                 )
         return batch
+
+    def _seed_prebuilt_token_table(self, batch: ScheduleBatch) -> None:
+        # PD decode receives KV for the committed prefix. The token at
+        # seq_lens_cpu is the pending decode input and must also be in the OE
+        # table. Earlier columns cannot be read by the n-gram lookup.
+        tokens = []
+        column_starts = []
+        req_lens = []
+        for req, position in zip(batch.reqs, batch.seq_lens_cpu.tolist(), strict=True):
+            start = max(0, position - self.n + 1)
+            # The handoff may have appended a token after KV allocation.
+            history = (req.origin_input_ids[-self.n :] + req.output_ids[-self.n :])[
+                -self.n :
+            ]
+            tokens.extend(history)
+            column_starts.append(start)
+            req_lens.append(len(history))
+        table = self.table
+        device = table.device
+        _update_token_table(
+            tokens=async_h2d(tokens, dtype=table.dtype, device=device),
+            ne_token_table=table,
+            row_indices=batch.req_pool_indices,
+            column_starts=async_h2d(column_starts, dtype=torch.int32, device=device),
+            req_lens=async_h2d(req_lens, dtype=torch.int32, device=device),
+        )
 
     def _prepare_engram_history(self, batch: ScheduleBatch) -> None:
         """Refresh extend predecessors after prefix hits, retraction, or slot reuse."""
