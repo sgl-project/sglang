@@ -18,7 +18,7 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.image_encoder_loader
 from sglang.multimodal_gen.runtime.loader.component_loaders.text_encoder_loader import (
     _configure_encoder_quantization,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
 )
 from sglang.multimodal_gen.runtime.models.encoders.clip import CLIPVisionModel
