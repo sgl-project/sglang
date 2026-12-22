@@ -23,6 +23,9 @@ _HIPBLASLT_ROWS = {
     **dict.fromkeys(
         ((6016, 7168), (6144, 7168), (7168, 3584), (7168, 1536)), (257, 512)
     ),
+    # Kimi-K3.1 replicated shared gate_up (20480, 7168): at M=2048/3072 (16K/24K prefill),
+    # native hipBLASLt (torch.mm) beats AITER's hipbsolgemm by -35.8/-104.4 us/L (-1.86/-5.43 ms/52L on MI355X 2004987).
+    (20480, 7168): (1536, 3072),
     # Muse Spark TP4 QKV + output gate projection: 0.74-0.86x at 136-256 rows on MI355X, level from 320.
     (4608, 8192): (129, 256),
 }
@@ -33,12 +36,10 @@ def a16w16_is_tuned(m: int, n: int, k: int, has_bias: bool) -> bool:
     """Whether AITER's bf16 GEMM table holds a tuned kernel for this shape."""
     from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
 
-    return (
-        get_GEMM_A16W16_tuned_config(
-            m, n, k, has_bias, str(torch.bfloat16), str(torch.bfloat16)
-        )
-        is not None
+    cfg = get_GEMM_A16W16_tuned_config(
+        m, n, k, has_bias, str(torch.bfloat16), str(torch.bfloat16)
     )
+    return cfg is not None and cfg["libtype"] != "torch"
 
 
 @functools.lru_cache(maxsize=4096)

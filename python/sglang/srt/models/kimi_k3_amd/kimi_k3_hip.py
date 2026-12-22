@@ -71,8 +71,7 @@ def k3_bf16_gemm_hip(
             x.shape[0], weight.shape[0], weight.shape[1], str(out.dtype)
         )
         if lib == "torch":
-            if out.dtype == torch.float32 or x.shape[0] > 512:
-                return None
+            return None
         elif lib in ("hipblaslt", "opus", "asm", "triton"):
             if x.is_contiguous() and weight.is_contiguous():
                 from aiter.tuned_gemm import tgemm
