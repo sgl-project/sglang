@@ -34,16 +34,14 @@ from sglang.srt.disaggregation.encoder.server import (
     await_task_completion_on_cancel,
     launch_encoder,
 )
-from sglang.srt.entrypoints.server_utils import set_prometheus_multiproc_dir
-from sglang.srt.environ import envs
-from sglang.srt.managers.io_struct import (
-    ProfileReq,
-    ProfileReqType,
+from sglang.srt.disaggregation.encoder.wire import (
     async_sock_recv,
     async_sock_send,
     sock_send,
-    wrap_as_pickle,
 )
+from sglang.srt.entrypoints.server_utils import set_prometheus_multiproc_dir
+from sglang.srt.environ import envs
+from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.metrics_collector import EncoderMetricsCollector
 from sglang.srt.observability.req_time_stats import EncoderReqTimeStats
@@ -680,14 +678,12 @@ class EncoderScheduler:
                 for sock in self.send_sockets:
                     sock_send(
                         sock,
-                        wrap_as_pickle(
-                            {
-                                "type": "batch_encode",
-                                "modality": modality.name,
-                                "requests": requests,
-                                "enter_time": start,
-                            }
-                        ),
+                        {
+                            "type": "batch_encode",
+                            "modality": modality.name,
+                            "requests": requests,
+                            "enter_time": start,
+                        },
                     )
 
                 logger.info(
@@ -731,7 +727,7 @@ class EncoderScheduler:
                         max(0.0, start - p.submit_time), modality=modality_str
                     )
                 for sock in self.send_sockets:
-                    sock_send(sock, wrap_as_pickle(req))
+                    sock_send(sock, req)
                 result = await self.encoder.encode(
                     mm_items=req["mm_items"],
                     modality=modality,
@@ -874,9 +870,7 @@ class DPDispatcher:
             try:
                 await async_sock_send(
                     self.release_sockets[rank],
-                    wrap_as_pickle(
-                        {"_dp_type": _DP_RELEASE_AFTER_ENCODE, "req_id": req_id}
-                    ),
+                    {"_dp_type": _DP_RELEASE_AFTER_ENCODE, "req_id": req_id},
                 )
             except Exception:
                 logger.exception(
@@ -989,9 +983,7 @@ class DPDispatcher:
             async with self._mapping_condition:
                 self.req_id_to_rank[req_id] = rank
                 try:
-                    await async_sock_send(
-                        self.dispatch_sockets[rank], wrap_as_pickle(request)
-                    )
+                    await async_sock_send(self.dispatch_sockets[rank], request)
                     dispatched = True
                 except BaseException:
                     self._drop_pending_and_mapping(rank, req_id)
@@ -1060,9 +1052,7 @@ class DPDispatcher:
             "_dp_register_key": key,
         }
         try:
-            await async_sock_send(
-                self.dispatch_sockets[rank], wrap_as_pickle(worker_request)
-            )
+            await async_sock_send(self.dispatch_sockets[rank], worker_request)
             return await asyncio.wait_for(
                 future, timeout=server_module.ENCODER_REQ_TIMEOUT
             )
@@ -1127,9 +1117,7 @@ class DPDispatcher:
             "_dp_metadata_key": key,
         }
         try:
-            await async_sock_send(
-                self.dispatch_sockets[rank], wrap_as_pickle(worker_request)
-            )
+            await async_sock_send(self.dispatch_sockets[rank], worker_request)
             return await asyncio.wait_for(
                 future, timeout=server_module.ENCODER_REQ_TIMEOUT
             )
@@ -1183,7 +1171,7 @@ class DPDispatcher:
             f"dp_rank={rank}, send_key={key}, pending={self.pending_counts}"
         )
         try:
-            await async_sock_send(self.dispatch_sockets[rank], wrap_as_pickle(request))
+            await async_sock_send(self.dispatch_sockets[rank], request)
             return await asyncio.wait_for(
                 future, timeout=server_module.ENCODER_REQ_TIMEOUT
             )
@@ -1231,9 +1219,7 @@ class DPDispatcher:
                 self.req_id_to_rank[req_id] = rank
                 rank_keys.append((rank, req_id))
                 request_copy = {**request, "req_id": req_id}
-                await async_sock_send(
-                    self.dispatch_sockets[rank], wrap_as_pickle(request_copy)
-                )
+                await async_sock_send(self.dispatch_sockets[rank], request_copy)
                 futures.append(future)
             # Concurrent wait → total bounded by eff_timeout, not
             # dp_size × eff_timeout.
@@ -1641,7 +1627,7 @@ async def execute_encode_pipeline(
                 # NCCL launch order matching the ZMQ dispatch order rank>0 sees.
                 async with enc.encode_dispatch_lock:
                     for socket in send_sockets:
-                        sock_send(socket, wrap_as_pickle(request))
+                        sock_send(socket, request)
                     result = await _run_dispatched_encode(enc, request, modality)
             elif dispatch_lock is not None:
                 # Serialize non-batched DP encodes (e.g. VIDEO) with the async GPU thread.
@@ -1908,7 +1894,7 @@ async def _dp_worker_handle_request(
     # pyzmq async send isn't safe for concurrent senders.
     try:
         async with send_lock:
-            await async_sock_send(send_sock, wrap_as_pickle(envelope))
+            await async_sock_send(send_sock, envelope)
     except Exception:
         logger.error(
             f"DP worker {dp_rank} failed to send envelope for "

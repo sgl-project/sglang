@@ -44,8 +44,8 @@ def index_topk(q, weights, req, req_table, lens, table, capacity, paged):
 )
 @marker.benchmark("impl", ["slots", "paged"])
 def benchmark(batch, length, capacity, impl):
-    if torch.cuda.get_device_capability()[0] != 9:
-        marker.skip("Hopper decode indexer")
+    if torch.cuda.get_device_capability()[0] not in (9, 12):
+        marker.skip("paged decode indexer (SM90 / SM120)")
     q = torch.randn(batch, 32, 128, device="cuda", dtype=torch.bfloat16)
     weights = torch.randn(batch, 32, device="cuda", dtype=torch.bfloat16)
     keys = torch.randn(batch * length, 128, device="cuda", dtype=torch.bfloat16)
