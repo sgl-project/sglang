@@ -7,7 +7,7 @@ from typing import Dict, List, Optional, Union
 
 import torch
 
-from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
+from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.apertus_mm import Apertus1p5ForConditionalGeneration
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.base_processor import (
@@ -16,6 +16,9 @@ from sglang.srt.multimodal.processors.base_processor import (
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultiModalProcessorOutput,
     MultimodalSpecialTokens,
+)
+from sglang.srt.multimodal.token_space_mm_process.expansion import (
+    expand_token_placeholders,
 )
 
 _DEFAULT_IMAGE_TOKEN_ID = 131079
@@ -27,13 +30,36 @@ _DEFAULT_AUDIO_END_TOKEN_ID = 131081
 _DEFAULT_AUDIO_SAMPLE_RATE = 24_000
 
 
-def _as_payloads(payload, *, split_batched_tensor: bool = False):
+def _as_payloads(payload):
     """Return source payloads without splitting a single rank-2 embedding."""
     if isinstance(payload, (list, tuple)):
         return list(payload)
-    if split_batched_tensor and isinstance(payload, torch.Tensor) and payload.dim() > 2:
+    if isinstance(payload, torch.Tensor) and payload.dim() > 2:
         return list(payload.unbind(dim=0))
     return [payload]
+
+
+def _split_precomputed_embeddings(embeddings, lengths):
+    if (
+        len(lengths) > 1
+        and isinstance(embeddings, torch.Tensor)
+        and embeddings.ndim == 2
+    ):
+        if embeddings.shape[0] != sum(lengths):
+            raise ValueError("Apertus embedding rows do not match the prompt spans.")
+        return embeddings.split(lengths)
+
+    # The model concatenates supplied rows with encoded rows in mixed batches.
+    # Flatten spatial axes and remove padding before concatenation.
+    payloads = _as_payloads(embeddings)
+    for i, (tensor, length) in enumerate(zip(payloads, lengths)):
+        if tensor.ndim < 2:
+            raise ValueError("Apertus embeddings need a token and a hidden dimension.")
+        rows = tensor.flatten(0, -2)
+        if rows.shape[0] < length:
+            raise ValueError("Apertus embedding rows do not match the prompt spans.")
+        payloads[i] = rows[:length]
+    return payloads
 
 
 class Apertus1p5SGLangProcessor(SGLangBaseProcessor):
@@ -86,6 +112,7 @@ class Apertus1p5SGLangProcessor(SGLangBaseProcessor):
         videos=None,
         audios=None,
         processor=None,
+        canonical_input_ids=None,
         **kwargs,
     ) -> Dict[str, torch.Tensor | List[torch.Tensor]]:
         outputs = super().process_mm_data(
@@ -96,7 +123,12 @@ class Apertus1p5SGLangProcessor(SGLangBaseProcessor):
             processor=processor,
             **kwargs,
         )
-        result = {"input_ids": outputs["input_ids"]}
+        input_ids = outputs["input_ids"]
+        if canonical_input_ids is not None:
+            input_ids = self._expand_raw_placeholders(
+                canonical_input_ids, input_ids.flatten()
+            )
+        result = {"input_ids": input_ids}
         if images:
             result.update(self._normalize_image_outputs([outputs]))
         if audios:
@@ -132,161 +164,71 @@ class Apertus1p5SGLangProcessor(SGLangBaseProcessor):
 
         return {"input_values": input_values}
 
-    def _get_delimited_mm_offsets(
-        self,
-        input_ids: torch.Tensor,
-        start_token_id: int,
-        end_token_id: int,
-        mm_token_id: int,
-    ) -> List[List[tuple[int, int]]]:
-        """Generate per-item placeholder offsets from Apertus's expanded prompt.
-
-        It first finds each start/end delimiter pair, then extracts contiguous
-        ``mm_token_id`` spans fully inside that pair. A monotonic cursor assigns
-        each span to its delimiter range, excluding layout tokens such as rows.
-
-        Image token IDs to offset spans: ``[BOI, IMAGE, IMAGE, ROW, IMAGE, EOI]`` -> ``[(1, 2), (4, 4)]``.
-        Audio token IDs to offset spans: ``[BOA, AUDIO, AUDIO, EOA]`` -> ``[(1, 2)]``.
-        """
-        # Assumption: canonical input IDs contain ordered, non-nested Apertus
-        # start/end delimiters around every source media item.
-        item_regions = self.get_mm_items_offset_by_pair(
-            input_ids, start_token_id, end_token_id
-        )
-        token_offsets = self.get_mm_items_offset(input_ids, mm_token_id)
-        item_offsets = []
-        offset_index = 0
-        for region_start, region_end in item_regions:
-            while (
-                offset_index < len(token_offsets)
-                and token_offsets[offset_index][1] < region_start
-            ):
-                offset_index += 1
-
-            offsets = []
-            while (
-                offset_index < len(token_offsets)
-                and token_offsets[offset_index][0] <= region_end
-            ):
-                if token_offsets[offset_index][1] <= region_end:
-                    offsets.append(token_offsets[offset_index])
-                offset_index += 1
-            item_offsets.append(offsets)
-
-        return item_offsets
-
-    def _get_mm_item_offsets(self, input_ids: torch.Tensor, modality: Modality):
-        """Derive per-media embedding spans from Apertus's expanded prompt layout."""
+    def get_mm_item_offsets(self, input_ids, mm_tokens, modality):
+        # Split once per source. One image can contain many rows of patch tokens.
         if modality == Modality.IMAGE:
-            start_token_id = self.image_start_token_id
-            end_token_id = self.image_end_token_id
+            start, end = self.image_start_token_id, self.image_end_token_id
         else:
-            start_token_id = self.audio_start_token_id
-            end_token_id = self.audio_end_token_id
+            start, end = self.audio_start_token_id, self.audio_end_token_id
+        return self.get_mm_items_offset_by_pair(input_ids, start, end)
 
-        # The boundaries assign fragments to one image/audio item; selecting only
-        # the modality token excludes Apertus layout tokens such as row separators.
-        return self._get_delimited_mm_offsets(
-            input_ids,
-            start_token_id,
-            end_token_id,
-            self.mm_tokens.get_token_id_by_modality(modality),
-        )
+    def _prepare_bundle(self, bundle, modality, input_ids):
+        """Give the shared splitter one tensor per image or audio clip."""
+        fmt = self._get_bundle_format(bundle)
+        data = {"format": fmt}
+        if fmt == MultimodalInputFormat.PRECOMPUTED_EMBEDDING:
+            if bundle.get("feature") is None:
+                raise ValueError(f"Missing Apertus {modality.name.lower()} features.")
+            # Expanding raw media of another modality can shift these regions
+            # but cannot change their number of embedding rows.
+            token = self.mm_tokens.get_token_id_by_modality(modality)
+            regions = self.get_mm_item_offsets(input_ids, self.mm_tokens, modality)
+            lengths = [
+                int((input_ids[start : end + 1] == token).sum())
+                for start, end in regions
+            ]
+            data["feature"] = _split_precomputed_embeddings(bundle["feature"], lengths)
+        else:
+            if bundle.get("pixel_values") is not None:
+                data.update(self._normalize_image_outputs([bundle]))
+            if bundle.get("input_values") is not None:
+                data.update(self._normalize_audio_outputs([bundle]))
+            if len(data) == 1:
+                raise ValueError(f"Missing Apertus {modality.name.lower()} features.")
+        return data
 
-    def _expand_mm_items_with_apertus_offsets(
-        self, mm_items: List[MultimodalDataItem], input_ids: torch.Tensor
-    ) -> None:
-        """Expand bundled media into per-item records aligned with prompt spans.
-
-        Processor outputs may bundle padded image or audio tensors, while
-        precomputed embeddings may be batched. Normalize and split every payload
-        into one ``MultimodalDataItem`` per source media item, then match it to
-        the corresponding ordered image/audio spans in Apertus's expanded prompt.
-
-        Generic ``process_and_combine_mm_data`` spans assume contiguous media
-        tokens, so replace them with delimiter-derived Apertus spans as needed.
-        The media-item count must equal the number of delimiter-derived prompt
-        span groups. The original modality items are replaced in place with the
-        aligned items, whose stale hash and padding metadata are reset.
-        """
-        for modality in (Modality.IMAGE, Modality.AUDIO):
-            modality_items = [item for item in mm_items if item.modality == modality]
-            if not modality_items:
-                continue
-            offsets_per_item = self._get_mm_item_offsets(input_ids, modality)
-
-            expanded_items = []
-            for bundled_item in modality_items:
-                if bundled_item.format == MultimodalInputFormat.PROCESSOR_OUTPUT:
-                    if modality == Modality.IMAGE:
-                        image_sizes = bundled_item.model_specific_data.get(
-                            "image_sizes"
-                        )
-                        payloads = self._normalize_image_outputs(
-                            [
-                                {
-                                    "pixel_values": bundled_item.feature,
-                                    "image_sizes": image_sizes,
-                                }
-                            ]
-                        )["pixel_values"]
-                    else:
-                        padding_mask = bundled_item.model_specific_data.get(
-                            "padding_mask"
-                        )
-                        payloads = self._normalize_audio_outputs(
-                            [
-                                {
-                                    "input_values": bundled_item.feature,
-                                    "padding_mask": padding_mask,
-                                }
-                            ]
-                        )["input_values"]
-                elif bundled_item.format == MultimodalInputFormat.PRECOMPUTED_EMBEDDING:
-                    embeddings = bundled_item.precomputed_embeddings
-                    if embeddings is None:
-                        # The shared collector keeps this payload in ``feature``.
-                        embeddings = bundled_item.feature
-                    payloads = _as_payloads(
-                        embeddings,
-                        split_batched_tensor=True,
-                    )
-                else:
-                    payloads = _as_payloads(bundled_item.feature)
-
-                for payload in payloads:
-                    model_specific_data = dict(bundled_item.model_specific_data)
-                    if bundled_item.format == MultimodalInputFormat.PROCESSOR_OUTPUT:
-                        model_specific_data.pop("image_sizes", None)
-                        model_specific_data.pop("padding_mask", None)
-                    is_precomputed = (
-                        bundled_item.format
-                        == MultimodalInputFormat.PRECOMPUTED_EMBEDDING
-                    )
-                    item = MultimodalDataItem(
-                        modality=bundled_item.modality,
-                        format=bundled_item.format,
-                        feature=None if is_precomputed else payload,
-                        precomputed_embeddings=payload if is_precomputed else None,
-                        model_specific_data=model_specific_data,
-                    )
-                    expanded_items.append(item)
-
-            if len(expanded_items) != len(offsets_per_item):
+    def _postprocess_mm_items_before_transport(self, mm_items, *, images):
+        # The shared splitter keeps list features in single-element lists.
+        # A count mismatch leaves the bundle unsplit. Reject it before CUDA IPC.
+        seen = set()
+        for item in mm_items:
+            if len(item.offsets) != 1 or len(item.feature) != 1:
                 raise ValueError(
                     "Apertus multimodal feature count does not match the number of "
-                    f"{modality.name.lower()} prompt spans."
+                    f"{item.modality.name.lower()} prompt spans."
                 )
+            # A complete processor_output can contain both images and audio.
+            key = (item.modality, item.offsets[0])
+            if key in seen:
+                raise ValueError(
+                    "Multiple Apertus features for the same prompt region."
+                )
+            seen.add(key)
+            item.feature = item.feature[0]
+            item.model_specific_data.pop("format", None)
+        # The combined helper collects raw items before formatted items.
+        mm_items.sort(key=lambda item: item.modality == Modality.AUDIO)
+        return super()._postprocess_mm_items_before_transport(mm_items, images=images)
 
-            for item, offsets in zip(expanded_items, offsets_per_item):
-                item.offsets = offsets
-                item.hash = None
-                item.pad_value = None
-                if item.format != MultimodalInputFormat.NORMAL:
-                    item.set_pad_value()
-
-            mm_items[:] = [item for item in mm_items if item.modality != modality]
-            mm_items.extend(expanded_items)
+    def _set_placeholder_offsets(self, mm_items, input_ids):
+        # Only offsets change here. Published features can be CUDA IPC proxies.
+        for item in mm_items:
+            token_id = self.mm_tokens.get_token_id_by_modality(item.modality)
+            (start, end) = item.offsets[0]
+            # Include both delimiters so runs at slice boundaries stay separate.
+            base = start - 1
+            rows = self.get_mm_items_offset(input_ids[base : end + 2], token_id)
+            item.offsets = [(base + left, base + right) for left, right in rows]
 
     @staticmethod
     def _has_special_format(image_data, audio_data) -> bool:
@@ -306,27 +248,51 @@ class Apertus1p5SGLangProcessor(SGLangBaseProcessor):
                 raw_items.append(item)
         return raw_items, preprocessed_items
 
+    @staticmethod
+    def _get_bundle_format(bundle: Dict) -> MultimodalInputFormat:
+        fmt = bundle["format"]
+        return MultimodalInputFormat[fmt.upper()] if isinstance(fmt, str) else fmt
+
     def _get_raw_only_prompt(self, raw_images, raw_audios) -> str:
         return " ".join(
             [self.mm_tokens.image_token] * len(raw_images)
             + [self.mm_tokens.audio_token] * len(raw_audios)
         )
 
+    def _expand_raw_placeholders(self, input_ids, raw_ids):
+        """Insert HF media regions without retokenizing the caller's text."""
+        expansions = {}
+        for modality, start, end in (
+            (Modality.IMAGE, self.image_start_token_id, self.image_end_token_id),
+            (Modality.AUDIO, self.audio_start_token_id, self.audio_end_token_id),
+        ):
+            if start in input_ids:
+                # This modality already has its expanded layout.
+                continue
+            regions = self.get_mm_items_offset_by_pair(raw_ids, start, end)
+            if regions:
+                token = self.mm_tokens.get_token_id_by_modality(modality)
+                # The offset helper excludes the start and end delimiters.
+                expansions[token] = [
+                    raw_ids[i - 1 : j + 2].tolist() for i, j in regions
+                ]
+        if not expansions:
+            return input_ids
+        return torch.tensor(expand_token_placeholders(input_ids.tolist(), expansions))
+
     async def _prepare_special_format(self, image_data, audio_data, input_text):
         """Prepare precomputed/processor-output requests with canonical IDs.
 
         Assumptions:
-        - One canonical, fully expanded Apertus ``input_ids`` sequence is
-          supplied directly, or ``input_text`` is its expanded token text. It
-          describes the complete prompt, including any raw media.
+        - The caller supplies the complete prompt as token IDs or text.
+          Raw media can use bare placeholders or already-expanded regions.
         - Formatted payloads are already in Apertus processor output or
           embedding form and must not be sent back through the HF processor.
         - Raw and formatted payloads are not mixed within one modality; the
           shared multimodal validation below enforces that existing contract.
 
         Raw media is loaded and processed against a synthetic raw-only prompt.
-        Its resulting IDs are temporary: final IDs and offsets always come
-        from the canonical expanded sequence returned with the base output.
+        Only its media regions are used to expand bare placeholders.
         """
         self.validate_mm_data(image_data=image_data, audio_data=audio_data)
 
@@ -350,23 +316,27 @@ class Apertus1p5SGLangProcessor(SGLangBaseProcessor):
                 multimodal_tokens=self.mm_tokens,
                 audio_sample_rate=self.audio_sample_rate,
             )
-            base_output.images.extend(formatted_images)
-            base_output.audios.extend(formatted_audios)
         else:
             base_output = BaseMultiModalProcessorOutput(
                 input_text="",
                 input_ids=canonical_input_ids,
-                images=formatted_images,
-                audios=formatted_audios,
             )
 
+        for modality, bundles, target in (
+            (Modality.IMAGE, formatted_images, base_output.images),
+            (Modality.AUDIO, formatted_audios, base_output.audios),
+        ):
+            for bundle in bundles:
+                target.append(
+                    self._prepare_bundle(bundle, modality, canonical_input_ids)
+                )
         return base_output, canonical_input_ids
 
     async def process_mm_data_async(
         self,
         image_data: Optional[List[Union[str, bytes, Dict]]] = None,
         audio_data: Optional[List[Union[str, bytes, Dict]]] = None,
-        input_text: str = "",
+        input_text: Union[str, List[int]] = "",
         request_obj=None,
         *args,
         **kwargs,
@@ -387,12 +357,15 @@ class Apertus1p5SGLangProcessor(SGLangBaseProcessor):
                 audio_sample_rate=self.audio_sample_rate,
             )
 
-        mm_items, input_ids, _ = self.process_and_combine_mm_data(
-            base_output, self.mm_tokens
-        )
-        if canonical_input_ids is not None:
-            input_ids = canonical_input_ids
-        self._expand_mm_items_with_apertus_offsets(mm_items, input_ids)
+        if canonical_input_ids is not None and not (
+            base_output.images or base_output.audios
+        ):
+            mm_items, input_ids = [], canonical_input_ids
+        else:
+            mm_items, input_ids, _ = await self.process_and_combine_mm_data_async(
+                base_output, self.mm_tokens, canonical_input_ids=canonical_input_ids
+            )
+            self._set_placeholder_offsets(mm_items, input_ids)
 
         return MultimodalProcessorOutput(
             input_ids=input_ids.tolist(),

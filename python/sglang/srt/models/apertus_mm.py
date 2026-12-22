@@ -4,17 +4,13 @@
 """Inference-only discrete image/audio fusion for Apertus 1.5."""
 
 import copy
-from collections.abc import Iterable
-from typing import List, Optional, Tuple
+from array import array
+from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 from torch import nn
-from transformers import (
-    Apertus1p5Config,
-    Apertus1p5VisionTokenizerModel,
-    WavTokenizerEncoderModel,
-)
 
 from sglang.srt.layers.logits_processor import (
     LogitsMetadata,
@@ -27,17 +23,17 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from sglang.srt.managers.mm_utils import (
-    MultiModalityDataPaddingPatternMultimodalTokens,
-    general_mm_embed_routine,
-)
+from sglang.srt.managers.mm_utils import general_mm_embed_routine, pad_mm_tokens
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.apertus import ApertusForCausalLM
+from sglang.srt.multimodal.modality import MultimodalInputFormat
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import flatten_nested_list
+
+if TYPE_CHECKING:
+    from transformers import Apertus1p5Config
 
 _DEFAULT_IMAGE_TOKEN_OFFSET = 131272
 _DEFAULT_AUDIO_TOKEN_OFFSET = 262344
@@ -69,8 +65,8 @@ class _ApertusLogitsProcessor(LogitsProcessor):
             embedding_bias=embedding_bias,
             use_logits_buffer=use_logits_buffer,
         )
-        # Pad input-only IDs with -inf so repetition penalties and other sampling
-        # behavior can operate on the full input vocabulary.
+        # Pad input-only IDs with the dtype's minimum finite value so repetition
+        # penalties and other sampling operations can use the full input vocabulary.
         if logits.shape[-1] < self.input_vocab_size:
             logits = F.pad(
                 logits,
@@ -85,7 +81,7 @@ class Apertus1p5ForConditionalGeneration(ApertusForCausalLM):
 
     def __init__(
         self,
-        config: Apertus1p5Config,
+        config: "Apertus1p5Config",
         quant_config=None,
         prefix: str = "",
     ) -> None:
@@ -94,6 +90,11 @@ class Apertus1p5ForConditionalGeneration(ApertusForCausalLM):
         self.vision_tower: nn.Module | None = None
         self.audio_tower: nn.Module | None = None
         if self.pp_group.is_first_rank:
+            from transformers import (
+                Apertus1p5VisionTokenizerModel,
+                WavTokenizerEncoderModel,
+            )
+
             # Both tokenizers assign discrete codes by nearest-neighbour/argmax.
             # Keeping them in fp32 is required for checkpoint parity.
             with set_default_torch_dtype(torch.float32):
@@ -115,93 +116,76 @@ class Apertus1p5ForConditionalGeneration(ApertusForCausalLM):
         self._pad_logits_to_input_vocab = (
             self._output_vocab_size != self._input_vocab_size
         )
-        self.pattern = MultiModalityDataPaddingPatternMultimodalTokens()
 
-        if self._pad_logits_to_input_vocab:
+        if not self.pp_group.is_last_rank:
+            self.lm_head = PPMissingLayer()
+        elif self._pad_logits_to_input_vocab:
             if self.config.tie_word_embeddings:
                 raise ValueError(
-                    "Apertus 1.5 cannot tie input embeddings when output_vocab_size "
-                    "is smaller than the multimodal input vocabulary."
+                    "Apertus 1.5 cannot tie a pruned LM head to input embeddings."
                 )
-            if self.pp_group.is_last_rank:
-                # Apertus accepts image, audio, and text IDs but generates text only,
-                # so the output vocabulary omits the image and audio ID ranges.
-                self.lm_head = ParallelLMHead(
-                    self._output_vocab_size,
-                    self.config.hidden_size,
-                    quant_config=quant_config,
-                    prefix=add_prefix("lm_head", prefix),
-                    use_attn_tp_group=get_parallel().enable_dp_lm_head,
-                )
+            # Apertus accepts image, audio, and text IDs but generates text only,
+            # so the output vocabulary omits the image and audio ID ranges.
+            self.lm_head = ParallelLMHead(
+                self._output_vocab_size,
+                self.config.hidden_size,
+                quant_config=quant_config,
+                prefix=add_prefix("lm_head", prefix),
+                use_attn_tp_group=get_parallel().enable_dp_lm_head,
+            )
             logits_config = copy.copy(self.config)
             logits_config.vocab_size = self._output_vocab_size
             self.logits_processor = _ApertusLogitsProcessor(
                 logits_config, self._input_vocab_size
             )
 
-        if not self.pp_group.is_last_rank:
-            self.lm_head = PPMissingLayer()
-
-    def pad_input_ids(
-        self, input_ids: List[int], mm_inputs: MultimodalInputs
-    ) -> List[int]:
-        return self.pattern.pad_input_tokens(input_ids, mm_inputs)
-
-    @staticmethod
-    def _module_device_dtype(module: nn.Module) -> Tuple[torch.device, torch.dtype]:
-        parameter = next(module.parameters())
-        return parameter.device, parameter.dtype
+    def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
+        return pad_mm_tokens(input_ids, mm_inputs)
 
     def _embed_code_ids(self, ids_per_item: List[torch.Tensor]) -> torch.Tensor:
-        if not ids_per_item:
-            return torch.empty(
-                0,
-                self.config.hidden_size,
-                device=self.model.embed_tokens.weight.device,
-                dtype=self.model.embed_tokens.weight.dtype,
-            )
-        all_ids = torch.cat(ids_per_item).to(self.model.embed_tokens.weight.device)
-        embeddings = self.model.embed_tokens(all_ids)
+        return self.model.embed_tokens(torch.cat(ids_per_item))
 
-        return embeddings
+    def _get_media_feature(
+        self,
+        items: List[MultimodalDataItem],
+        encode: Callable[[torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
+        # Encode each raw item separately for HF parity, then look up all codes once.
+        supplied = MultimodalInputFormat.PRECOMPUTED_EMBEDDING
+        ids = [encode(item.feature) for item in items if item.format != supplied]
+        if not ids:
+            # A cache entry must outlive the input CUDA IPC lease.
+            return torch.cat([item.feature for item in items])
+        embeddings = self._embed_code_ids(ids)
+        if len(ids) == len(items):
+            return embeddings
+
+        # Different requests can supply embeddings and encoder inputs in one batch.
+        rows = iter(embeddings.split([x.numel() for x in ids]))
+        return torch.cat(
+            [
+                item.feature.to(embeddings) if item.format == supplied else next(rows)
+                for item in items
+            ]
+        )
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        assert self.vision_tower is not None
-        device, dtype = self._module_device_dtype(self.vision_tower)
-        image_ids = []
-        # The vision tower expects a single image with a batch dimension;
-        # per-item encoding avoids observed quality degradation from tokenizer batching.
-        for image in flatten_nested_list([item.feature for item in items]):
-            if not isinstance(image, torch.Tensor):
-                continue
-            if image.dim() == 3:
-                image = image.unsqueeze(0)
-            with torch.inference_mode():
-                codes = self.vision_tower.encode(
-                    image.to(device=device, dtype=dtype)
-                ).image_tokens
-            image_ids.append(codes.flatten().to(torch.long) + self.image_token_offset)
-        return self._embed_code_ids(image_ids)
+        return self._get_media_feature(items, self._image_code_ids)
+
+    @torch.inference_mode()
+    def _image_code_ids(self, image: torch.Tensor) -> torch.Tensor:
+        image = image[None].to(next(self.vision_tower.parameters()))
+        output = self.vision_tower.encode(image)
+        return output.image_tokens.flatten().long() + self.image_token_offset
 
     def get_audio_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        assert self.audio_tower is not None
-        device, dtype = self._module_device_dtype(self.audio_tower)
-        audio_ids = []
-        # The audio tower expects a single audio item with batch dimensions;
-        # per-item encoding avoids observed quality degradation from tokenizer batching.
-        for audio in flatten_nested_list([item.feature for item in items]):
-            if not isinstance(audio, torch.Tensor):
-                continue
-            with torch.inference_mode():
-                output = self.audio_tower.encode(
-                    audio.unsqueeze(0).unsqueeze(0).to(device=device, dtype=dtype),
-                    return_dict=True,
-                )
-            audio_ids.append(
-                output.audio_codes.squeeze(0).squeeze(0).to(torch.long)
-                + self.audio_token_offset
-            )
-        return self._embed_code_ids(audio_ids)
+        return self._get_media_feature(items, self._audio_code_ids)
+
+    @torch.inference_mode()
+    def _audio_code_ids(self, audio: torch.Tensor) -> torch.Tensor:
+        audio = audio[None, None].to(next(self.audio_tower.parameters()))
+        output = self.audio_tower.encode(audio, return_dict=True)
+        return output.audio_codes.flatten().long() + self.audio_token_offset
 
     @torch.no_grad()
     def forward(
@@ -213,14 +197,24 @@ class Apertus1p5ForConditionalGeneration(ApertusForCausalLM):
         get_embedding: bool = False,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> LogitsProcessorOutput:
-        hidden_states = general_mm_embed_routine(
-            input_ids=input_ids,
-            forward_batch=forward_batch,
-            language_model=self.model,
-            multimodal_model=self,
-            positions=positions,
-            pp_proxy_tensors=pp_proxy_tensors,
-        )
+        # Text-only requests with input_embeds carry dummy token IDs.
+        if input_embeds is not None and not forward_batch.contains_mm_inputs():
+            hidden_states = self.model(
+                input_ids=input_ids,
+                positions=positions,
+                forward_batch=forward_batch,
+                input_embeds=input_embeds,
+                pp_proxy_tensors=pp_proxy_tensors,
+            )
+        else:
+            hidden_states = general_mm_embed_routine(
+                input_ids=input_ids,
+                forward_batch=forward_batch,
+                language_model=self.model,
+                multimodal_model=self,
+                positions=positions,
+                pp_proxy_tensors=pp_proxy_tensors,
+            )
 
         aux_hidden_states = None
         if self.capture_aux_hidden_states:

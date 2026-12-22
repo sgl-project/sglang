@@ -138,10 +138,8 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         self.tool_close_token_ids = tool_close_token_ids(
             get_serving().tool_call_parser, self.tokenizer
         )
-        self.apertus_tools_suffix_token_id = (
-            self.tokenizer.get_vocab().get("<|tools_suffix|>")
-            if self.tokenizer is not None
-            else None
+        self.is_tool_call_parser_apertus2509 = (
+            get_serving().tool_call_parser == "apertus2509"
         )
 
         self.soft_watchdog = Watchdog.create(
@@ -218,9 +216,8 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             if no_stop_trim:
                 return output
             # These tool-call delimiters are also EOS tokens and must reach their parsers.
-            # Lightweight detokenizer test doubles may not initialize optional token IDs.
             if (output[-1] == 200012 and self.is_tool_call_parser_gpt_oss) or (
-                output[-1] == getattr(self, "apertus_tools_suffix_token_id", None)
+                output[-1] == 72 and self.is_tool_call_parser_apertus2509
             ):
                 return output
             if output[-1] in self.tool_close_token_ids:
