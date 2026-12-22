@@ -299,6 +299,7 @@ def _get_quantization_config(
         # pass mappings by reference to quant_config
         if hf_to_sglang_mapper is not None and quant_config is not None:
             quant_config.apply_weight_name_mapper(hf_to_sglang_mapper)
+        quant_config.model_post_load_weights = hasattr(model_class, "post_load_weights")
         return quant_config
     return None
 

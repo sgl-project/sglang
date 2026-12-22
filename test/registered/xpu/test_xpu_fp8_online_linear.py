@@ -4,11 +4,15 @@ quantize each weight while it loads (``XPUOnlineFp8LinearMethod`` in
 identical to the path without it (``Fp8LinearMethod``): load the weight in the
 checkpoint dtype and quantize it after loading."""
 
+import tempfile
 import unittest
 from unittest import mock
 
 import torch
+from transformers import DeepseekV2Config, Qwen2Config
 
+from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.hardware_backend.xpu.quantization.fp8_online_linear import (
     XPUOnlineFp8LinearMethod,
 )
@@ -19,6 +23,7 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+from sglang.srt.model_loader.loader import _get_quantization_config
 from sglang.srt.runtime_context import SpawnRanks, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_xpu
@@ -313,6 +318,56 @@ class TestXpuOnlineFp8Linear(CustomTestCase):
                 HIDDEN, HIDDEN, bias=False, params_dtype=BF16, quant_config=ONLINE
             )
         self.assertIs(type(off_xpu.quant_method), Fp8LinearMethod)
+        # A model whose post_load_weights reads the checkpoint weights (MLA
+        # kv_b_proj absorption) keeps quantizing after loading.
+        after_load = Fp8Config(is_checkpoint_fp8_serialized=False)
+        after_load.model_post_load_weights = True
+        with torch.device(DEV):
+            kv_b_proj = ReplicatedLinear(
+                HIDDEN, HIDDEN, bias=False, params_dtype=BF16, quant_config=after_load
+            )
+        self.assertIs(type(kv_b_proj.quant_method), Fp8LinearMethod)
+        # MLA kv_b_proj is absorbed from the checkpoint weight, in post_load_weights
+        # or (MiniCPM3, the DeepSeek loader) inside load_weights.
+        with torch.device(DEV):
+            mla = ReplicatedLinear(
+                HIDDEN,
+                HIDDEN,
+                bias=False,
+                params_dtype=BF16,
+                quant_config=ONLINE,
+                prefix="model.layers.0.self_attn.kv_b_proj",
+            )
+        self.assertIs(type(mla.quant_method), Fp8LinearMethod)
+
+    def test_loader_flags_models_with_post_load_weights(self):
+        # The loader sets model_post_load_weights from the model class: MLA models
+        # (DeepseekV2 and the models built on it) define post_load_weights.
+        for config_cls, arch, expected in (
+            (DeepseekV2Config, "DeepseekV2ForCausalLM", True),
+            (Qwen2Config, "Qwen2ForCausalLM", False),
+        ):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as path:
+                config_cls(
+                    num_hidden_layers=1,
+                    hidden_size=256,
+                    intermediate_size=512,
+                    num_attention_heads=4,
+                    num_key_value_heads=4,
+                    vocab_size=1024,
+                    architectures=[arch],
+                    torch_dtype="bfloat16",
+                ).save_pretrained(path)
+                server_args = ServerArgs(
+                    model_path=path, device=DEV, quantization="fp8"
+                )
+                reset_context()
+                publish(server_args, role="test", ranks=SpawnRanks(world_rank=0))
+                quant_config = _get_quantization_config(
+                    ModelConfig.from_server_args(server_args), LoadConfig()
+                )
+                self.assertIsInstance(quant_config, Fp8Config)
+                self.assertIs(quant_config.model_post_load_weights, expected)
 
 
 if __name__ == "__main__":

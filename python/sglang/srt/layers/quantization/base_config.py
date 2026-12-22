@@ -206,6 +206,11 @@ class QuantizationConfig(ABC):
     # None means the global default applies; a config sets it to decide for
     # itself whether its MXFP8 weights are converted to block-FP8 at load.
     convert_mxfp8_to_block_fp8: Optional[bool] = None
+    # Set by the model loader: the model class defines ``post_load_weights``, which
+    # may read or rewrite layer weights (e.g. MLA kv_b_proj absorption) before
+    # ``process_weights_after_loading``. A method that transforms weights while they
+    # load must then keep them as the checkpoint has them.
+    model_post_load_weights: bool = False
 
     def __init__(self):
         super().__init__()

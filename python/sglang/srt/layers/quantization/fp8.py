@@ -433,6 +433,11 @@ class Fp8Config(QuantizationConfig):
                 and not self.is_checkpoint_fp8_serialized
                 and not self.use_mxfp8
                 and self.weight_block_size is None
+                # These read the checkpoint weights before they are quantized after
+                # loading: a model's post_load_weights, and MLA kv_b_proj absorption,
+                # which some models also do inside load_weights.
+                and not self.model_post_load_weights
+                and not prefix.endswith("kv_b_proj")
             ):
                 from sglang.srt.hardware_backend.xpu.quantization.fp8_online_linear import (
                     XPUOnlineFp8LinearMethod,
