@@ -2742,6 +2742,7 @@ class DeepseekV2AttentionMLA(
         tensor_attrs = [
             (self, "w_kc", 0),
             (self, "w_vc", 0),
+            (self, "w_vc_bf16", 0),
             (self, "w_scale_k", 0),
             (self, "w_scale_v", 0),
         ]

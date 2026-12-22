@@ -11,17 +11,22 @@ needs a ForwardBatch to evaluate and so is not part of that predicate.
 
 On gfx942 an FP8 ``w_vc`` reaches the V absorb's torch.bmm, which takes bf16.
 ``post_load_weights`` dequantizes it once (``w_vc_bf16``); a reload writes into the
-same tensor, which CUDA graphs captured before the reload still read.
+same tensor, which CUDA graphs captured before the reload still read. CP decode
+attention TP cuts ``w_vc`` to a rank's heads for a decode step, and the kept
+tensor with it.
 """
 
 import unittest
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
+from sglang.srt.layers.cp import cp_decode_attn_tp
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models import deepseek_v2
 from sglang.srt.models.deepseek_common import deepseek_weight_loader
 from sglang.srt.models.deepseek_common.attention_forward_methods import (
     forward_mla_rocm,
@@ -309,6 +314,43 @@ def _v_absorb(attn, attn_output, *, piecewise):
         return forward_mla_rocm.rocm_absorb_v_bmm(attn, attn_output)
 
 
+@contextmanager
+def _decode_attn_tp(attn, *, size, rank):
+    """``attn`` inside DeepseekV2AttentionMLA.maybe_use_decode_attn_tp, on a decode
+    step of rank ``rank`` of ``size`` attention CP ranks."""
+    # what the method reads of the module besides its absorbed weights
+    attn.q_lora_rank = _RANK
+    attn.num_heads = _HEADS
+    attn.q_b_proj = SimpleNamespace(output_size_per_partition=_HEADS)
+    attn.o_proj.output_size_per_partition = _HEADS
+    attn.attn_mqa = SimpleNamespace(tp_q_head_num=_HEADS)
+    attn.defer_cp_decode_attn_tp = False
+    # the switch under both of its names: the older flag and the mode after it
+    parallel = SimpleNamespace(
+        enable_cp_decode_attn_tp=True,
+        cp_decode_attn_mode="tp",
+        attn_cp_size=size,
+        attn_cp_rank=rank,
+    )
+    with ExitStack() as stack:
+        stack.enter_context(
+            mock.patch.multiple(
+                cp_decode_attn_tp,
+                get_parallel=lambda: parallel,
+                is_cp_active=lambda forward_batch: False,
+                dsa_use_prefill_cp=lambda forward_batch: False,
+            )
+        )
+        ctx = cp_decode_attn_tp.CpDecodeAttnTpContext()
+        stack.enter_context(
+            mock.patch.object(deepseek_v2, "get_cp_decode_attn_tp_ctx", lambda: ctx)
+        )
+        stack.enter_context(
+            deepseek_v2.DeepseekV2AttentionMLA.maybe_use_decode_attn_tp(attn, _batch())
+        )
+        yield
+
+
 class TestVAbsorbWeight(CustomTestCase):
     def test_no_copy_where_torch_bmm_does_not_read_one(self):
         """Only gfx942 keeps one. gfx95 with aiter runs an FP8 batched GEMM, gfx1250
@@ -357,6 +399,37 @@ class TestVAbsorbWeight(CustomTestCase):
                     out = _v_absorb(attn, attn_output, piecewise=piecewise)
                 self.assertEqual(out.shape, (3, _HEADS * _V))
                 self.assertTrue(torch.equal(out, per_call))
+
+    def test_cp_decode_attn_tp_cuts_the_kept_weight_with_w_vc(self):
+        """Under CP decode attention TP a decode step runs on this rank's heads:
+        maybe_use_decode_attn_tp cuts w_vc to them for the block, and the absorb
+        reads the kept tensor of the same heads. Both are whole again after it."""
+        attn = _unloaded_attn(*_fp8_kv_b_proj(0))
+        _post_load(attn)
+        whole, whole_kept = attn.w_vc, attn.w_vc_bf16
+        size, rank = 2, 1
+        heads = _HEADS // size
+        mine = slice(rank * heads, (rank + 1) * heads)
+        attn_output = torch.randn(3, heads, _RANK).bfloat16()
+        with _decode_attn_tp(attn, size=size, rank=rank):
+            self.assertEqual(attn.num_local_heads, heads)
+            self.assertEqual(attn.w_vc.shape[0], heads)
+            kept = attn.w_vc_bf16
+            # the kept tensor is the dequantized slice of w_vc
+            sliced = forward_mla_rocm._absorb_weight_bf16(attn.w_vc, attn.w_scale)
+            self.assertTrue(torch.equal(kept, sliced))
+            self.assertTrue(torch.equal(kept, whole_kept[mine]))
+            for piecewise in (False, True):
+                with self.subTest(piecewise=piecewise):
+                    attn.w_vc_bf16 = None
+                    per_call = _v_absorb(attn, attn_output, piecewise=piecewise)
+                    attn.w_vc_bf16 = kept
+                    out = _v_absorb(attn, attn_output, piecewise=piecewise)
+                    self.assertEqual(out.shape, (3, heads * _V))
+                    self.assertTrue(torch.equal(out, per_call))
+        self.assertIs(attn.w_vc, whole)
+        self.assertIs(attn.w_vc_bf16, whole_kept)
+        self.assertEqual(attn.num_local_heads, _HEADS)
 
 
 if __name__ == "__main__":
