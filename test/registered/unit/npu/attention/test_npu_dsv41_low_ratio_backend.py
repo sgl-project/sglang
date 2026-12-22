@@ -48,6 +48,7 @@ from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
     NPURequestWindowController,
     NPURequestWindowMemory,
 )
+from sglang.srt.mem_cache import dsv41_request_window
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DSV41_INDEX_PAGE_SIZE,
@@ -735,6 +736,7 @@ class TestWindowIndices(CustomTestCase):
                     )
                 )
                 ring = window.buffer(1)
+                self.assertIs(window.buffer(1), ring)
                 self.assertEqual(ring.data_ptr(), ptrs[1])
                 self.assertEqual(ring.dtype, dtype)
                 self.assertTrue((ring[128:256].view(torch.uint8) == 17).all())
@@ -960,22 +962,27 @@ class TestWindowIndices(CustomTestCase):
         )
         window.activate(staged)
         with (
-            patch.object(npu_request_window, "get_is_capture_mode", return_value=True),
             patch.object(
-                npu_request_window,
-                "resolve_level",
-                return_value=npu_request_window.InvariantCheckLevel.WARN,
+                dsv41_request_window, "get_is_capture_mode", return_value=True
             ),
-            patch.object(npu_request_window, "expect") as validate,
+            patch.object(
+                dsv41_request_window,
+                "resolve_level",
+                return_value=dsv41_request_window.InvariantCheckLevel.WARN,
+            ),
+            patch.object(dsv41_request_window, "expect") as validate,
         ):
-            window.buffer(0)
+            staged_rows = window.buffer(0)
+            self.assertIs(window.buffer(0), staged_rows)
             self.assertEqual(window.prepared, (0, True))
             validate.assert_not_called()
             with patch.object(
-                npu_request_window, "get_is_capture_mode", return_value=False
+                dsv41_request_window, "get_is_capture_mode", return_value=False
             ):
                 with patch.object(
-                    npu_request_window, "is_device_stream_capturing", return_value=True
+                    dsv41_request_window,
+                    "is_device_stream_capturing",
+                    return_value=True,
                 ):
                     window.buffer(0)
                     validate.assert_not_called()

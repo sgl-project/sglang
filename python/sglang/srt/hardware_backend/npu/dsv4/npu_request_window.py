@@ -6,7 +6,6 @@ from typing import Optional
 import msgspec
 import torch
 
-from sglang.srt.environ import InvariantCheckLevel
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
 from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
     identity_page_table,
@@ -14,18 +13,15 @@ from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
 )
 from sglang.srt.mem_cache import dsv41_request_window as _rw
 from sglang.srt.mem_cache.dsv41_request_window import (
-    _SWA_HISTORY_PRESENT,
     RequestWindow,
     RequestWindowSpec,
     WindowLayout,
     window_layout,
 )
 from sglang.srt.mem_cache.kv.memory.request_window import RequestWindowMemory
-from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.speculative.ragged_verify import ragged_verify_token_rows
 from sglang.srt.utils.common import ceil_div
-from sglang.srt.utils.device import async_h2d, is_device_stream_capturing
-from sglang.srt.utils.invariants import expect, resolve_level
+from sglang.srt.utils.device import async_h2d
 
 
 def npu_request_window_spec(
@@ -121,8 +117,8 @@ class NPURequestWindow(RequestWindow):
         width = state.kv_cache_total_dim
         self._state_bytes = tuple(buf.view(-1, width) for buf in state.kv_buffer)
         self._workspace_bytes = workspace.kv_buffer[0].view(-1, width)
-        self._state_rows = tuple(buf.view(state.dtype) for buf in self._state_bytes)
-        self._workspace_rows = self._workspace_bytes.view(workspace.dtype)
+        self._state_buffers = tuple(buf.view(state.dtype) for buf in self._state_bytes)
+        self._workspace_buffer = self._workspace_bytes.view(workspace.dtype)
         self._ring_page_pattern = torch.arange(
             self.capacity // self.page_size, dtype=torch.int32, device=tags.device
         )
@@ -346,36 +342,14 @@ class NPURequestWindow(RequestWindow):
             self.tags[:, layout.history_src.to(torch.int64)] = layout.history_pos
         self.prepared = None
 
-    def buffer(self, layer: int) -> torch.Tensor:
-        """Return the layer's ring or stage its history in the workspace."""
-        if self.layout is not None and self.layout.direct:
-            return self._state_rows[layer]
-        in_capture = get_is_capture_mode() or is_device_stream_capturing(
-            self.tags.device
+    def _copy_history(self, layer: int, layout: WindowLayout) -> None:
+        self._workspace_bytes.index_copy_(
+            0,
+            layout.history_loc.to(torch.int64),
+            self._state_bytes[layer].index_select(
+                0, layout.history_src.to(torch.int64)
+            ),
         )
-        prepared_key = (layer, in_capture)
-        if self.prepared != prepared_key:
-            layout = self.layout
-            if layout is None:
-                raise RuntimeError("request-window metadata was not activated")
-            if layout.history_src.numel() == 0:
-                self.prepared = prepared_key
-                return self._workspace_rows
-            src = layout.history_src.to(torch.int64)
-            if not in_capture and resolve_level() >= InvariantCheckLevel.WARN:
-                expect(
-                    _SWA_HISTORY_PRESENT,
-                    (self.tags[layer, src] == layout.history_pos)
-                    | ~layout.history_valid,
-                    msg="replay or window ownership is invalid",
-                )
-            self._workspace_bytes.index_copy_(
-                0,
-                layout.history_loc.to(torch.int64),
-                self._state_bytes[layer].index_select(0, src),
-            )
-            self.prepared = prepared_key
-        return self._workspace_rows
 
     def commit(self, layer: int) -> None:
         layout = self.layout

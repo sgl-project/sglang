@@ -11,6 +11,7 @@ from sglang.kernels.ops.kvcache.dsv4_request_window_copy import (
 from sglang.srt.environ import InvariantCheckLevel
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.device import is_device_stream_capturing
 from sglang.srt.utils.invariants import Bucket, Invariant, IsTrue, expect, resolve_level
 
 _is_hip = is_hip()
@@ -383,6 +384,9 @@ class RequestWindow:
             raise ValueError("request-window tags do not match the declared extent")
         self.tags = tags
         self.workspace = workspace
+        # Attention may use typed views while PD exports the original packed pages.
+        self._state_buffers = state.kv_buffer
+        self._workspace_buffer = workspace.kv_buffer[0]
         self.layout = None
         self.prepared = None
         self._idle_layout = None
@@ -447,39 +451,44 @@ class RequestWindow:
         self.prepared = None
 
     def buffer(self, layer):
-        if _is_hip and self.layout is not None and self.layout.direct:
-            return self.state.kv_buffer[layer]
+        if self.layout is not None and self.layout.direct:
+            return self._state_buffers[layer]
         # The runner's capture scope includes eager warmups before CUDA capture
         # starts, so the phase is part of the key: leaving the scope revalidates.
-        in_capture = get_is_capture_mode() or _capturing()
+        in_capture = get_is_capture_mode() or is_device_stream_capturing(
+            self.tags.device
+        )
         prepared_key = (layer, in_capture)
         if self.prepared != prepared_key:
             layout = self.layout
             if layout is None:
                 raise RuntimeError("request-window metadata was not activated")
             src = layout.history_src
-            # Signal-only: skip building the predicate when detection is off.
-            if not in_capture and resolve_level() >= InvariantCheckLevel.WARN:
-                expect(
-                    _SWA_HISTORY_PRESENT,
-                    (self.tags[layer, src] == layout.history_pos)
-                    | ~layout.history_valid,
-                    msg="replay or window ownership is invalid",
-                )
-            copy_packed_tokens(
-                self.state.kv_buffer[layer],
-                self.workspace.kv_buffer[0],
-                src,
-                layout.history_loc,
-                page_size=self.page_size,
-                layout=self.state.kv_layout,
-            )
+            if src.numel():
+                if not in_capture and resolve_level() >= InvariantCheckLevel.WARN:
+                    expect(
+                        _SWA_HISTORY_PRESENT,
+                        (self.tags[layer, src] == layout.history_pos)
+                        | ~layout.history_valid,
+                        msg="replay or window ownership is invalid",
+                    )
+                self._copy_history(layer, layout)
             self.prepared = prepared_key
-        return self.workspace.kv_buffer[0]
+        return self._workspace_buffer
+
+    def _copy_history(self, layer: int, layout: WindowLayout) -> None:
+        copy_packed_tokens(
+            self.state.kv_buffer[layer],
+            self.workspace.kv_buffer[0],
+            layout.history_src,
+            layout.history_loc,
+            page_size=self.page_size,
+            layout=self.state.kv_layout,
+        )
 
     def commit(self, layer):
         layout = self.layout
-        if _is_hip and layout.direct:
+        if layout is not None and layout.direct:
             # The store already wrote the ring. Every layer gets the same rows, so
             # one tag update at the forward's first layer covers all of them.
             if self._tags_layout is not layout or layer <= self._tags_layer:
