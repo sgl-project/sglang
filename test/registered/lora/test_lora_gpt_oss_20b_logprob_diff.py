@@ -62,8 +62,6 @@ class TestLoRAGptOss20BLogprobDiff(CustomTestCase):
         engine = sgl.Engine(
             model_path=BASE_MODEL,
             tp_size=TP_SIZE,
-            # Leave room for the FP32 logits cast when scoring the full prompt.
-            mem_fraction_static=None if is_hip() else 0.8,
             enable_lora=True,
             max_lora_rank=MAX_LORA_RANK,
             lora_paths={"my_lora": adapter_path},
