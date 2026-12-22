@@ -30,7 +30,7 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     dcp_extend_gathers_kv,
     dcp_issue_gather_chunks,
 )
-from sglang.srt.hardware_backend.npu.utils import is_ascend_950
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.dsa.dsa_npu_indexer import scattered_to_tp_attn_full
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_redistribute_heads,
@@ -475,9 +475,14 @@ def forward_dsa_prepare_npu(
     if mla_preprocess_used:
         pass
     elif (
-        is_ascend_950()
+        is_npu_arch35()
         and m.alt_stream is not None
         and m.rotary_emb is None
+        # The indexer shares m.alt_stream; if it applies RoPE itself
+        # (rope_head_dim > 0) it queues wq_b + q_rope onto that same stream
+        # behind this overlap, stalling the indexer instead. Only overlap
+        # when the indexer is RoPE-free too.
+        and getattr(m.indexer, "rotary_emb", None) is None
         and forward_batch.forward_mode.is_decode_or_idle()
         and not (_use_ag_after_qlora and input_on_attn_tp_slices)
         and not dsa_use_prefill_cp(forward_batch)
@@ -502,12 +507,11 @@ def forward_dsa_prepare_npu(
                 [m.kv_lora_rank, m.qk_rope_head_dim], dim=-1
             )
             k_nope = m.kv_a_layernorm(k_nope)
+            # fused_qkv_a_proj_out and q_lora were allocated on the main
+            # stream and are read here; the alt-stream outputs below are
+            # consumed on the main stream after wait_event.
             fused_qkv_a_proj_out.record_stream(m.alt_stream)
             q_lora.record_stream(m.alt_stream)
-            q_nope_out.record_stream(m.alt_stream)
-            q_pe.record_stream(m.alt_stream)
-            k_nope.record_stream(m.alt_stream)
-            k_pe.record_stream(m.alt_stream)
             _alt_event = m.alt_stream.record_event()
         topk_indices = m.indexer(
             hidden_states,
