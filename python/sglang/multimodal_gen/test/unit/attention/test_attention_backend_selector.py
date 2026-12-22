@@ -1,10 +1,14 @@
+import importlib.util
+import sys
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
 from sglang.multimodal_gen.configs.attention_roles import AttentionRole
+from sglang.multimodal_gen.runtime.layers.attention import autotune
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
     AttentionRequirements,
 )
@@ -34,9 +38,12 @@ from sglang.multimodal_gen.runtime.pipelines.diffusers_pipeline import (
     DiffusersPipeline,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.platforms.rocm import RocmPlatform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.utils.logging_utils import _print_warning_once
 
 _SELECTOR = "sglang.multimodal_gen.runtime.layers.attention.selector"
+_ROCM_PLATFORM = "sglang.multimodal_gen.runtime.platforms.rocm"
 
 
 class _ServerArgs(ServerArgs):
@@ -764,6 +771,130 @@ class TestComponentAttentionBackendScope(unittest.TestCase):
                     has_requested_component_attention_backends=lambda: True
                 ),
             )
+
+
+class _NonRocmFaToSdpaPlatform(_FakePlatform):
+    @classmethod
+    def is_rocm(cls) -> bool:
+        return False
+
+    @classmethod
+    def get_attn_backend_cls_str(cls, selected_backend, _head_size, _dtype):
+        return "fake.SDPABackend"
+
+
+class TestRocmExplicitFaWarning(unittest.TestCase):
+    """On ROCm without a usable FA path, `fa` resolves to torch_sdpa. Only the global
+    `--attention-backend fa` request warns, even when an automatic candidate or an
+    autotune probe already cached the same platform result, and the hint never
+    points gfx1151 at aiter."""
+
+    def setUp(self) -> None:
+        _cached_get_attn_backend.cache_clear()
+        _print_warning_once.cache_clear()
+        self.addCleanup(_cached_get_attn_backend.cache_clear)
+        self.addCleanup(_print_warning_once.cache_clear)
+
+    @contextmanager
+    def _selection(self, platform, server_args, *, gfx1151=False, aiter_installed=True):
+        real_find_spec = importlib.util.find_spec
+
+        def find_spec(name, *args, **kwargs):
+            if name == "aiter":
+                return object() if aiter_installed else None
+            return real_find_spec(name, *args, **kwargs)
+
+        warning = Mock()
+        with (
+            patch.dict(sys.modules, {"flash_attn": None}),
+            patch(f"{_SELECTOR}.get_global_forced_attn_backend", return_value=None),
+            patch(f"{_SELECTOR}.get_component_forced_attn_backend", return_value=None),
+            patch(f"{_SELECTOR}.get_global_server_args", return_value=server_args),
+            patch("sglang.multimodal_gen.runtime.platforms.current_platform", platform),
+            patch.object(RocmPlatform, "is_gfx1151", return_value=gfx1151),
+            patch("importlib.util.find_spec", side_effect=find_spec),
+            patch(f"{_SELECTOR}.logger.warning", warning),
+            patch(f"{_ROCM_PLATFORM}.logger.warning", warning),
+        ):
+            yield lambda: [
+                call.args[0] % call.args[1:] for call in warning.call_args_list
+            ]
+
+    def _resolve(self, platform, server_args, **device):
+        with self._selection(platform, server_args, **device) as warnings:
+            backend = get_attn_backend(
+                128,
+                torch.bfloat16,
+                default_attention_backend=AttentionBackendEnum.FA,
+            )
+            return backend.get_enum(), warnings()
+
+    def test_only_explicit_fa_request_warns(self):
+        auto_enum, auto_warnings = self._resolve(
+            RocmPlatform(), _ServerArgs(None, explicit=False)
+        )
+        explicit_enum, explicit_warnings = self._resolve(
+            RocmPlatform(), _ServerArgs("fa", explicit=True)
+        )
+
+        self.assertEqual(auto_enum, AttentionBackendEnum.TORCH_SDPA)
+        self.assertEqual(auto_warnings, [])
+        self.assertEqual(explicit_enum, AttentionBackendEnum.TORCH_SDPA)
+        self.assertEqual(len(explicit_warnings), 1)
+        self.assertIn("Select aiter", explicit_warnings[0])
+
+    def test_autotune_probe_stays_silent_before_global_fa_warns(self):
+        supported = {AttentionBackendEnum.AITER, AttentionBackendEnum.FA}
+        layer = SimpleNamespace(
+            _attn_impl_ctor_kwargs={},
+            backend=AttentionBackendEnum.AITER,
+            attn_impl=None,
+            _supported_attention_backends=supported,
+            head_size=128,
+            dtype=torch.bfloat16,
+        )
+        with self._selection(
+            RocmPlatform(), _ServerArgs("aiter", explicit=False)
+        ) as warnings:
+            probed = autotune._candidates(layer)
+            probe_warnings = warnings()
+        with self._selection(
+            RocmPlatform(), _ServerArgs("fa", explicit=True)
+        ) as warnings:
+            backend = get_attn_backend(
+                128, torch.bfloat16, supported_attention_backends=supported
+            )
+            global_warnings = warnings()
+
+        # FA resolved to SDPA, so the probe discarded it and AITER stays active.
+        self.assertEqual(probed, [])
+        self.assertEqual(probe_warnings, [])
+        self.assertEqual(backend.get_enum(), AttentionBackendEnum.TORCH_SDPA)
+        self.assertEqual(len(global_warnings), 1)
+
+    def test_no_aiter_hint_where_aiter_is_unsupported(self):
+        for gfx1151, aiter_installed in ((True, True), (False, False)):
+            with self.subTest(gfx1151=gfx1151, aiter_installed=aiter_installed):
+                _cached_get_attn_backend.cache_clear()
+                _print_warning_once.cache_clear()
+                _, warnings = self._resolve(
+                    RocmPlatform(),
+                    _ServerArgs("fa", explicit=True),
+                    gfx1151=gfx1151,
+                    aiter_installed=aiter_installed,
+                )
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("Select torch_sdpa", warnings[0])
+                self.assertNotIn("aiter", warnings[0])
+
+    def test_non_rocm_platform_does_not_warn(self):
+        with patch(f"{_SELECTOR}.resolve_name", side_effect=_FAKE_BACKENDS.__getitem__):
+            enum, warnings = self._resolve(
+                _NonRocmFaToSdpaPlatform, _ServerArgs("fa", explicit=True)
+            )
+
+        self.assertEqual(enum, AttentionBackendEnum.TORCH_SDPA)
+        self.assertEqual(warnings, [])
 
 
 if __name__ == "__main__":
