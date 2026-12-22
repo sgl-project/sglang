@@ -2453,6 +2453,12 @@ class Envs:
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
+    SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE = EnvBool(False)
+    SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE = EnvBool(False)
+    # Opt in to the shared Triton Engram hash kernel on Ascend A5.
+    SGLANG_NPU_ENGRAM_HASH_TRITON = EnvBool(False)
+    SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_ENCODE = EnvBool(False)
+    SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_DEQUANT = EnvBool(False)
     # Debug: compare every staged engram layer with the table lookup (one sync a layer).
     SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)
 
@@ -2487,6 +2493,8 @@ class Envs:
     # DeepSeek-V4.1 ratio-1/2 index layers: the DeepGEMM fp4 logits kernels store bf16 instead
     # of fp32 (the reference ranks bf16 scores); every consumer of those logits must take bf16.
     # Unset: bf16 on SM100 (with bf16 head weights), fp32 elsewhere.
+    # Experimental Ascend A5 prefill graph metadata fusion.
+    SGLANG_NPU_DSV41_FUSED_PREFILL_WINDOW = EnvBool(False)
     SGLANG_OPT_DSV41_BF16_INDEX_LOGITS = EnvBool(None)
     # Use the shared FP8 scorer and ragged top-k for Hopper prefill candidates.
     SGLANG_OPT_DSV41_SM90_DEEPGEMM_PREFILL = EnvBool(False)

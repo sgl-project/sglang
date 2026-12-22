@@ -48,6 +48,16 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE</code></td>
+      <td>Set to <code>1</code> on every rank of an eligible Ascend 950 Prefill worker to route Engram hash IDs to column owners and return the vectors with two all-to-all exchanges. See <a href="#engram-column-exchange">Engram column exchange</a> for requirements.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE</code></td>
+      <td>Set to <code>1</code> on every rank of an eligible Ascend 950 Decode worker to use direct Engram column exchange for eligible Decode and target-verify batches. See <a href="#engram-column-exchange">Engram column exchange</a> for requirements.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT</code></td>
       <td>Disable casting model weight tensor to a specific NPU <br/> ACL format.</td>
       <td><code>false</code></td>
@@ -288,3 +298,33 @@ See [Mooncake Store deployment on Ascend NPU](/docs/advanced_features/hicache_be
     </tr>
   </tbody>
 </table>
+
+
+## Engram column exchange
+
+The Prefill and Decode switches are independent and disabled by default. Set the
+switch on every rank before starting the corresponding worker. The optimization
+sends hash IDs to the rank holding their columns, then returns the BF16 vectors
+to the requesting rank.
+
+Both switches require Ascend 950 (NPU architecture 35), a single node, TP 8,
+attention DP 8, and attention CP 1. The Engram table must be device-resident,
+with no replication, evenly partitioned columns, and `all_reduce` as the
+configured lookup. Scheduler DP metadata gathering must be enabled.
+PD role switching, single-batch overlap, and two-batch overlap must be disabled.
+
+- Prefill requires a Prefill worker, speculative decoding disabled, and the
+  Prefill graph backend disabled. It uses the exchange for equal, nonzero
+  per-rank token counts with no padding in `SUM_LEN` mode.
+- Decode requires a Decode worker. Eager batches must have equal, nonzero live
+  token counts with no padding. Decode and target-verify graph buckets must
+  have matching global forward modes and equal, nonzero rows per rank.
+
+Batches that do not meet these conditions use the configured lookup. For
+example, to enable the Prefill option before starting a Prefill worker:
+
+```bash
+export SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE=1
+```
+
+For a Decode worker, set `SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE=1` instead.
