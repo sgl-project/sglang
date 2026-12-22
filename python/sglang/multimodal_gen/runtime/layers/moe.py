@@ -155,6 +155,34 @@ class LingBotVideoSparseMoeBlock(nn.Module):
             self.shared_experts = LingBotVideoMLP(
                 hidden_size, intermediate_size * n_shared_experts
             )
+        self._runner_config = None
+        self._triton_moe_ops = None
+        self._empty_router_logits: dict[torch.device, torch.Tensor] = {}
+
+    def _get_triton_moe_runner(self):
+        if self._runner_config is None:
+            from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
+            from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
+                fused_experts,
+            )
+            from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+            # Router pre-scales the topk scores; fused_experts must not apply routed_scaling_factor.
+            self._runner_config = MoeRunnerConfig(
+                num_experts=self.num_experts,
+                num_local_experts=self.num_experts,
+                hidden_size=self.hidden_size,
+                intermediate_size_per_partition=self.intermediate_size,
+                top_k=self.top_k,
+                activation="silu",
+                is_gated=True,
+                inplace=False,
+                apply_router_weight_on_input=False,
+                routed_scaling_factor=None,
+                gate_up_interleaved=False,
+            )
+            self._triton_moe_ops = (fused_experts, StandardTopKOutput)
+        return self._runner_config, self._triton_moe_ops
 
     def _run_sglang_triton_experts(
         self,
@@ -162,38 +190,36 @@ class LingBotVideoSparseMoeBlock(nn.Module):
         top_scores: torch.Tensor,
         top_indices: torch.Tensor,
     ) -> torch.Tensor:
-        from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
-        from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
-            fused_experts,
+        runner_config, (fused_experts, StandardTopKOutput) = (
+            self._get_triton_moe_runner()
         )
-        from sglang.srt.layers.moe.topk import StandardTopKOutput
+        router_logits = self._empty_router_logits.get(tokens.device)
+        if router_logits is None:
+            router_logits = torch.empty(0, device=tokens.device)
+            self._empty_router_logits[tokens.device] = router_logits
 
         topk_output = StandardTopKOutput(
             topk_weights=top_scores.float(),
             topk_ids=top_indices.to(torch.int32),
-            router_logits=torch.empty(0, device=tokens.device),
+            router_logits=router_logits,
         )
-        # Router pre-scales the topk scores; fused_experts must not apply routed_scaling_factor.
-        runner_config = MoeRunnerConfig(
-            num_experts=self.num_experts,
-            num_local_experts=self.num_experts,
-            hidden_size=self.hidden_size,
-            intermediate_size_per_partition=self.intermediate_size,
-            top_k=self.top_k,
-            activation="silu",
-            is_gated=True,
-            inplace=False,
-            apply_router_weight_on_input=False,
-            routed_scaling_factor=None,
-            gate_up_interleaved=False,
+        tokens_bf16 = (
+            tokens
+            if tokens.dtype == torch.bfloat16 and tokens.is_contiguous()
+            else tokens.contiguous().bfloat16()
         )
-        return fused_experts(
-            tokens.contiguous().bfloat16(),
-            self.experts.w13_weight.bfloat16(),
-            self.experts.w2.bfloat16(),
+        w13 = self.experts.w13_weight
+        w13_bf16 = w13 if w13.dtype == torch.bfloat16 else w13.bfloat16()
+        w2 = self.experts.w2
+        w2_bf16 = w2 if w2.dtype == torch.bfloat16 else w2.bfloat16()
+        out = fused_experts(
+            tokens_bf16,
+            w13_bf16,
+            w2_bf16,
             topk_output,
             runner_config,
-        ).type_as(tokens)
+        )
+        return out if out.dtype == tokens.dtype else out.type_as(tokens)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         b = hidden_states.shape[0]

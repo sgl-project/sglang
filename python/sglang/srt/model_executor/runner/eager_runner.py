@@ -52,6 +52,7 @@ from sglang.srt.model_executor.runner_utils.shared_read_event import (
 )
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
     get_parallel,
     get_spec,
     max_prefill_buffer_tokens,
@@ -335,6 +336,7 @@ class EagerRunner(BaseRunner):
         )
         with (
             device_timer_ctx(model_runner.device_timer, category),
+            get_forward().scoped(forward_batch=forward_batch),
             forward_context(get_forward_context(), forward_batch=forward_batch),
         ):
             if cp_active and (
@@ -361,6 +363,13 @@ class EagerRunner(BaseRunner):
         rank-local slice, then gather hidden states before the logits step.
         """
         model = self.model_runner.model
+        # VLM wrappers without a `.model` keep the text body, head and logits
+        # processor on `.language_model` (same order as resolve_language_model).
+        text_model = (
+            model
+            if hasattr(model, "model")
+            else getattr(model, "language_model", model)
+        )
 
         input_ids = forward_batch.input_ids
         if prepare_inputs := getattr(model, "prepare_cp_inputs", None):
@@ -387,11 +396,16 @@ class EagerRunner(BaseRunner):
             input_ids,
         ) as (sharded_input_embeds, sharded_positions, model_input_ids):
             model_kwargs["input_embeds"] = sharded_input_embeds
-            body = model.model
-            if hasattr(body, "logits_processor"):
-                # A multimodal wrapper exposes its causal LM as `.model`; run
-                # that LM's text body, as the gather/logits tail below does.
-                body = body.model
+            # Wrappers whose decoder is not ``model.model`` name it explicitly;
+            # exposing ``model`` would change how other runners resolve them.
+            if hasattr(model, "get_cp_language_model"):
+                body = model.get_cp_language_model()
+            else:
+                body = getattr(model, "model", text_model.model)
+                if hasattr(body, "logits_processor"):
+                    # A multimodal wrapper exposes its causal LM as `.model`; run
+                    # that LM's text body, as the gather/logits tail below does.
+                    body = body.model
             hidden_states = body(
                 model_input_ids,
                 sharded_positions,
@@ -432,10 +446,10 @@ class EagerRunner(BaseRunner):
             # DSpark aux capture is on, else it overrides the packed aux.
             if aux_hidden_states is None:
                 logits_kwargs["hidden_states_before_norm"] = hidden_states_before_norm
-        return model.logits_processor(
+        return text_model.logits_processor(
             input_ids,
             hidden_states,
-            model.lm_head,
+            text_model.lm_head,
             forward_batch,
             aux_hidden_states,
             **logits_kwargs,

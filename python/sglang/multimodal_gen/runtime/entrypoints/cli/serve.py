@@ -7,12 +7,15 @@ import os
 from collections.abc import Sequence
 from typing import cast
 
-from sglang.multimodal_gen.apps.webui import run_sgl_diffusion_webui
+from sglang.multimodal_gen.apps.webui import (
+    require_gradio_json_redirect,
+    run_sgl_diffusion_webui,
+)
 from sglang.multimodal_gen.runtime.entrypoints.cli.cli_types import CLISubcommand
 from sglang.multimodal_gen.runtime.entrypoints.cli.utils import (
     add_resolved_pipeline_config_cli_args,
 )
-from sglang.multimodal_gen.runtime.launch_server import (
+from sglang.multimodal_gen.runtime.entrypoints.launch_server import (
     dispatch_launch,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
@@ -46,6 +49,10 @@ def execute_serve_cmd(args: argparse.Namespace, unknown_args: list[str] | None =
             unknown_args,
             default_args={"warmup_mode": "server"},
         )
+
+    if server_args.webui:
+        # Before anything launches, so an unsafe install never starts serving.
+        require_gradio_json_redirect()
 
     dispatch_launch(server_args)
 
