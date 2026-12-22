@@ -870,13 +870,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         )
 
     def _image_processor_device(self, processor) -> Optional[str]:
-        if (
-            hasattr(processor, "image_processor")
-            and isinstance(processor.image_processor, BaseImageProcessor)
-            and not self.disable_fast_image_processor
-        ):
-            return self._fast_image_processor_device(processor)
-        return None
+        return self._processor_call_device(processor, False)
 
     def _call_with_cpu_fallback(self, call, *, processor_device, kwargs, what: str):
         return retry_on_cpu_after_gpu_oom(

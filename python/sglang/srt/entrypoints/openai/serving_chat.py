@@ -5319,19 +5319,7 @@ class OpenAIServingChat(OpenAIServingBase):
             if isinstance(template, str)
             else json.dumps(template, sort_keys=True, default=str)
         )
-        rendering_kwargs = {
-            k: v
-            for k, v in (self.default_chat_template_kwargs or {}).items()
-            if k != "chat_template"
-        }
-        if not rendering_kwargs:
-            return hashlib.sha256(canonical_template.encode("utf-8")).hexdigest()
-        payload = json.dumps(
-            {"template": canonical_template, "kwargs": rendering_kwargs},
-            sort_keys=True,
-            default=str,
-        )
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return hashlib.sha256(canonical_template.encode("utf-8")).hexdigest()
 
     def _input_ids_media(
         self, request: ChatCompletionRequest, is_multimodal: bool
@@ -5365,10 +5353,9 @@ class OpenAIServingChat(OpenAIServingBase):
         # These templates pair tool results by position.
         sort_text_runs = self.is_minimax_m3 or self.is_gigachat4
         mm_processor = self.tokenizer_manager.mm_processor if is_multimodal else None
-        normalize_chat_messages = getattr(mm_processor, "normalize_chat_messages", None)
         normalized = (
-            normalize_chat_messages(messages, template_kwargs or {})
-            if normalize_chat_messages is not None
+            mm_processor.normalize_chat_messages(messages, template_kwargs or {})
+            if mm_processor is not None
             else None
         )
         if normalized is not None:
@@ -5380,6 +5367,9 @@ class OpenAIServingChat(OpenAIServingBase):
             messages = self._canonicalize_tool_message_order(
                 messages, sort_text_runs=sort_text_runs
             )
+        media_placeholders = self._string_content_media_placeholders(
+            template_content_format, is_multimodal
+        )
         image_data, video_data, audio_data, modalities = [], [], [], []
         processed = []
         for msg_dict in copy.deepcopy(messages):
@@ -5393,6 +5383,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     video_data,
                     audio_data,
                     modalities,
+                    media_placeholders=media_placeholders,
                 )
             )
         return processed, (image_data, video_data, audio_data, modalities)

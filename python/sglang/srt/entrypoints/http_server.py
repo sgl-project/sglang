@@ -971,11 +971,9 @@ async def server_info(request: Request):
                 # sgl-router's /v1/messages reads it to place inline system turns.
                 "supports_inline_system": chat.supports_inline_system,
                 "supports_mistral_common_thinking": chat.supports_mistral_common_thinking,
-                "supports_image_input_ids": getattr(
-                    chat, "supports_image_input_ids", False
-                ),
-                "image_input_ids_template_fingerprint": getattr(
-                    chat, "image_input_ids_template_fingerprint", None
+                "supports_image_input_ids": chat.supports_image_input_ids,
+                "image_input_ids_template_fingerprint": (
+                    chat.image_input_ids_template_fingerprint
                 ),
             }
         )

@@ -105,6 +105,8 @@ def _call_server_info_with(
         chat = SimpleNamespace(
             supports_inline_system=supports_inline_system,
             supports_mistral_common_thinking=False,
+            supports_image_input_ids=False,
+            image_input_ids_template_fingerprint=None,
         )
         request = SimpleNamespace(
             app=SimpleNamespace(state=SimpleNamespace(openai_serving_chat=chat))

@@ -299,15 +299,49 @@ async fn dispatch_once<T: Transport>(
         .preprocessor
         .tokenizers()
         .chat_template_fingerprint(&request.model.0);
+    let router_default_kwargs = &ctx.config.model.default_chat_template_kwargs;
     let allow_image_input_ids =
         std::iter::once(prefill.as_ref())
             .chain(decode_worker)
             .all(|worker| {
-                worker.supports_image_input_ids()
-                    && match worker.image_input_ids_template_fingerprint() {
-                        Some(worker_fp) => router_template_fp.as_deref() == Some(worker_fp),
-                        None => true,
-                    }
+                if !worker.supports_image_input_ids() {
+                    return false;
+                }
+                let template_matches = worker
+                    .image_input_ids_template_fingerprint()
+                    .is_some_and(|worker_fp| router_template_fp.as_deref() == Some(worker_fp));
+                if !template_matches {
+                    tracing::warn!(
+                        worker = %worker.url,
+                        model = %request.model.0,
+                        "skipping image input_ids forwarding: chat template fingerprint mismatch or missing"
+                    );
+                    return false;
+                }
+                let worker_kwargs: std::collections::HashMap<_, _> = worker
+                    .openai_settings()
+                    .and_then(|s| s.default_chat_template_kwargs.as_ref())
+                    .map(|m| {
+                        m.iter()
+                            .filter(|(k, _)| k.as_str() != "chat_template")
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let router_kwargs: std::collections::HashMap<_, _> = router_default_kwargs
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != "chat_template")
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if worker_kwargs != router_kwargs {
+                    tracing::warn!(
+                        worker = %worker.url,
+                        model = %request.model.0,
+                        "skipping image input_ids forwarding: default_chat_template_kwargs differ"
+                    );
+                    return false;
+                }
+                true
             });
     let body = request.outgoing_body(
         &ctx.metrics,

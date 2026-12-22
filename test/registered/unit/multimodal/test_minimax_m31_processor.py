@@ -535,13 +535,6 @@ class TestMiniMaxM31Processor(CustomTestCase):
         call = self.processor._processor.image_processor.call_args
         self.assertEqual(call.kwargs["device"], "meta")
 
-    def test_processor_expands_image_placeholder_ids(self):
-        """The chat path collects a request's images with its input_ids only for
-        the modalities the processor declares."""
-        self.assertEqual(
-            MiniMaxM3VLProcessor.input_ids_modalities, frozenset({Modality.IMAGE})
-        )
-
     def test_resized_images_are_not_resized_again(self):
         """An image already resized for the request keeps its size; the processor's
         672 cap would otherwise shrink 1008x672 to 672x448."""

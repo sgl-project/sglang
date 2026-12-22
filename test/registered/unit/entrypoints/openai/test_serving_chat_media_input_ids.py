@@ -87,8 +87,12 @@ def _serving(test, *, mm_processor, reorders_tool_results=False):
     return OpenAIServingChat(manager, template_manager)
 
 
-def _expands(*modalities):
-    return SimpleNamespace(input_ids_modalities=frozenset(modalities))
+def _expands(*modalities, string_content_media_placeholders=None):
+    return SimpleNamespace(
+        input_ids_modalities=frozenset(modalities),
+        normalize_chat_messages=lambda messages, kwargs: None,
+        string_content_media_placeholders=string_content_media_placeholders,
+    )
 
 
 def _image(url, **options):
@@ -251,6 +255,32 @@ class TestJinjaInputIdsImages(CustomTestCase):
         encoding_spec = _serving(self, mm_processor=_expands(Modality.IMAGE))
         encoding_spec.chat_encoding_spec = "kimi_k3"
         self.assertFalse(encoding_spec.supports_image_input_ids)
+
+    def test_string_template_preserves_media_placeholders(self):
+        from sglang.srt.multimodal.modality import Modality
+
+        serving = _serving(
+            self,
+            mm_processor=_expands(
+                Modality.IMAGE,
+                string_content_media_placeholders={"image": "<image>"},
+            ),
+        )
+        processed, media = serving._template_messages_and_media(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "what is this"},
+                        _image("https://example.test/a.png"),
+                    ],
+                }
+            ],
+            "string",
+            is_multimodal=True,
+        )
+        self.assertEqual(processed[0]["content"], "what is this<image>")
+        self.assertEqual(len(media[0]), 1)
 
 
 if __name__ == "__main__":

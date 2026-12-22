@@ -653,8 +653,14 @@ fn image_chat() -> Value {
 #[tokio::test]
 async fn image_chat_forwards_input_ids_unless_switched_off() {
     let chat = image_chat();
+    let (_fp_dir, fp_cfg) = minimax_image_config();
+    let matching_fp = TokenizerRegistry::load_from_config(&fp_cfg)
+        .unwrap()
+        .chat_template_fingerprint(MODEL)
+        .expect("minimax fixture should have chat template fingerprint");
     for (disable_ids, disable_image_ids, worker_supports, template_fp, outcome) in [
-        (false, false, true, None, "forwarded"),
+        (false, false, true, Some(matching_fp.as_str()), "forwarded"),
+        (false, false, true, None, "ineligible_multimodal"),
         (
             false,
             false,
@@ -662,9 +668,21 @@ async fn image_chat_forwards_input_ids_unless_switched_off() {
             Some("mismatched-template-fingerprint"),
             "ineligible_multimodal",
         ),
-        (false, false, false, None, "ineligible_multimodal"),
-        (false, true, true, None, "ineligible_multimodal"),
-        (true, false, true, None, "disabled"),
+        (
+            false,
+            false,
+            false,
+            Some(matching_fp.as_str()),
+            "ineligible_multimodal",
+        ),
+        (
+            false,
+            true,
+            true,
+            Some(matching_fp.as_str()),
+            "ineligible_multimodal",
+        ),
+        (true, false, true, Some(matching_fp.as_str()), "disabled"),
     ] {
         let (_dir, mut cfg) = minimax_image_config();
         cfg.model.disable_input_ids_forwarding = disable_ids;
@@ -747,6 +765,7 @@ async fn pd_prefill_and_decode_get_the_same_image_chat_body() {
             };
             let profile = EngineProfile {
                 supports_image_input_ids,
+                image_input_ids_template_fingerprint: tokenizers.chat_template_fingerprint(MODEL),
                 ..WireProtocol::default().into()
             };
             registry.add_with_cb(spec, None, profile).unwrap();
