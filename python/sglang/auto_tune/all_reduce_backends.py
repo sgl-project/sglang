@@ -1,5 +1,8 @@
 """Common all-reduce backend interface, family adapters, and AITER/SGLang scan constants.
 
+An adapter needs a process group and a device, no server and no model. ``check`` answers for a
+tensor of any shape and dtype, not only for the flat bf16 buffers the tuner makes.
+
 All AITER- and SGLang-specific knowledge lives here: the source directories to scan
 (``SCAN_DIRS``), skipped classes (``SKIP_CLASSES``), quantization/env patterns, the
 default callable method allowlist (``CALLABLE_METHODS``), and the ``CALLABLE_ADAPTER_MAP``
@@ -218,8 +221,11 @@ class AllReduceBackend(ABC):
             comm, "close", getattr(comm, "destroy", lambda: None)
         )
 
-    def prepare(self, sizes: Sequence[int]) -> None:
-        """Optional one-time preparation before timing begins (e.g. kernel preloading)."""
+    def prepare(self, sizes: Optional[Sequence[int]] = None) -> None:
+        """Optional one-time preparation before the first call (e.g. kernel preloading).
+
+        ``sizes`` are the only message sizes that will be reduced, None when any size may come.
+        """
 
     def capture(self) -> ContextManager[None]:
         """The class's own graph capture scope, or a no-op context when it brings none."""
@@ -240,7 +246,7 @@ class AllReduceBackend(ABC):
 
     @abstractmethod
     def _reduce(self, tensor: torch.Tensor) -> Optional[torch.Tensor]:
-        """Run one out-of-place all-reduce of ``tensor``."""
+        """Run one out-of-place all-reduce: ``tensor`` is kept, the result has its shape."""
 
     def check(self, tensor: torch.Tensor) -> Optional[str]:
         with self.scope():
@@ -289,7 +295,12 @@ class CustomARBackend(AllReduceBackend):
         if not self._lift_cap:
             return _declined(tensor, "should_custom_ar")
         # Everything should_custom_ar weighs except size holds for a 16B head of the same tensor.
-        if not self.comm.should_custom_ar(tensor[: 16 // tensor.element_size()]):
+        # The head is taken from the flat view: slicing a 2-D tensor would take whole rows.
+        if nbytes % 16 or not tensor.is_contiguous():
+            return _declined(tensor, "should_custom_ar", ", and not for its size")
+        if not self.comm.should_custom_ar(
+            tensor.view(-1)[: 16 // tensor.element_size()]
+        ):
             return _declined(tensor, "should_custom_ar", ", and not for its size")
         if nbytes > self._pool:
             return (
@@ -347,8 +358,12 @@ class QuantARBackend(AllReduceBackend):
         self._has_preload = callable(getattr(comm, "preload", None))
         self._device = getattr(comm, "device", None)
 
-    def prepare(self, sizes: Sequence[int]) -> None:
+    def prepare(self, sizes: Optional[Sequence[int]] = None) -> None:
         if not self._has_preload:
+            return
+        if sizes is None:
+            self.comm.preload()
+            torch.cuda.synchronize(self._device)
             return
         usable = [size for size in sizes if size >= self._floor]
         if not usable:
@@ -360,6 +375,11 @@ class QuantARBackend(AllReduceBackend):
         nbytes = tensor.numel() * tensor.element_size()
         if nbytes < self._floor:
             return f"{nbytes}B is below the {self._floor}B floor the class declares"
+        # The class has no predicate of its own: it raises on a tensor its kernels cannot read.
+        if tensor.dtype != torch.bfloat16 or not tensor.is_contiguous():
+            return f"{tensor.dtype} is not a contiguous bf16 tensor"
+        if nbytes % 16 or tensor.data_ptr() % 16:
+            return f"{nbytes}B at {tensor.data_ptr():#x} is not 16-byte aligned"
         return None
 
     def _reduce(self, tensor: torch.Tensor) -> Optional[torch.Tensor]:
@@ -388,13 +408,15 @@ class PcieIpcBackend(AllReduceBackend):
     """FlashInfer PCIe IPC all-reduce, reshaping 1-D buffers to ``(1, -1)``."""
 
     def _check(self, tensor: torch.Tensor) -> Optional[str]:
+        if not tensor.is_contiguous():
+            return "the tensor is not contiguous"
         if self.comm.should_pcie_ipc_ar(tensor.view(1, -1)):
             return None
         return _declined(tensor, "should_pcie_ipc_ar")
 
     def _reduce(self, tensor: torch.Tensor) -> Optional[torch.Tensor]:
         out = self.comm.pcie_ipc_all_reduce(tensor.view(1, -1))
-        return None if out is None else out.view(-1)
+        return None if out is None else out.view(tensor.shape)
 
 
 class PlainARBackend(AllReduceBackend):
@@ -422,6 +444,9 @@ class PlainARBackend(AllReduceBackend):
         return None
 
     def _reduce(self, tensor: torch.Tensor) -> Optional[torch.Tensor]:
+        # MSCCL++ reduces into its input, so it gets a copy, as in ``GroupCoordinator``.
+        if self._has_mscclpp_check:
+            tensor = tensor.clone()
         return getattr(self.comm, self._method)(tensor)
 
 
