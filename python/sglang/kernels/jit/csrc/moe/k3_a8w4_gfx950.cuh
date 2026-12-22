@@ -1730,7 +1730,11 @@ __global__ __launch_bounds__(MAX_THREADS, MIN_WAVES) void reduce_i8_kernel(
     const auto y_rsrc = make_rsrc(y + (size_t)ch_s * y_chunk_bytes, y_chunk_bytes);
     const auto ys_rsrc =
         make_rsrc(reinterpret_cast<const uint8_t*>(y_sc) + (size_t)ch_s * ys_chunk_bytes, ys_chunk_bytes);
-    float acc[16] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    using f32x2 = float __attribute__((ext_vector_type(2)));
+    f32x2 acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      acc[i] = (f32x2){0.f, 0.f};
 
 #pragma nounroll
     for (int s0 = 0; s0 < TOPK; s0 += kBatch) {
@@ -1752,24 +1756,28 @@ __global__ __launch_bounds__(MAX_THREADS, MIN_WAVES) void reduce_i8_kernel(
 #pragma unroll
       for (int k = 0; k < kBatch; ++k) {
         const float sc = wt[k] * __builtin_bit_cast(float, ((u32)sc_b[k]) << 16);
+        const f32x2 sc2 = {sc, sc};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
           const u32 word = v[k][i];
-          acc[i * 4 + 0] += sc * (float)(int32_t)(int8_t)(word);
-          acc[i * 4 + 1] += sc * (float)(int32_t)(int8_t)(word >> 8);
-          acc[i * 4 + 2] += sc * (float)(int32_t)(int8_t)(word >> 16);
-          acc[i * 4 + 3] += sc * (float)(int32_t)(int8_t)(word >> 24);
+          const f32x2 lo = {(float)(int32_t)(int8_t)(word), (float)(int32_t)(int8_t)(word >> 8)};
+          const f32x2 hi = {(float)(int32_t)(int8_t)(word >> 16), (float)(int32_t)(int8_t)(word >> 24)};
+          asm("v_pk_fma_f32 %0, %1, %2, %0" : "+v"(acc[i * 2 + 0]) : "v"(sc2), "v"(lo));
+          asm("v_pk_fma_f32 %0, %1, %2, %0" : "+v"(acc[i * 2 + 1]) : "v"(sc2), "v"(hi));
         }
       }
     }
 
     const u32x4 o0 = {
-        bf16x2_rne(acc[0], acc[1]), bf16x2_rne(acc[2], acc[3]), bf16x2_rne(acc[4], acc[5]), bf16x2_rne(acc[6], acc[7])};
+        bf16x2_rne(acc[0][0], acc[0][1]),
+        bf16x2_rne(acc[1][0], acc[1][1]),
+        bf16x2_rne(acc[2][0], acc[2][1]),
+        bf16x2_rne(acc[3][0], acc[3][1])};
     const u32x4 o1 = {
-        bf16x2_rne(acc[8], acc[9]),
-        bf16x2_rne(acc[10], acc[11]),
-        bf16x2_rne(acc[12], acc[13]),
-        bf16x2_rne(acc[14], acc[15])};
+        bf16x2_rne(acc[4][0], acc[4][1]),
+        bf16x2_rne(acc[5][0], acc[5][1]),
+        bf16x2_rne(acc[6][0], acc[6][1]),
+        bf16x2_rne(acc[7][0], acc[7][1])};
     uint16_t* dst = out + (size_t)dst_row * (size_t)ldo + (size_t)ch_s * 512 + c * 16;
     *reinterpret_cast<u32x4*>(dst) = o0;
     *reinterpret_cast<u32x4*>(dst + 8) = o1;

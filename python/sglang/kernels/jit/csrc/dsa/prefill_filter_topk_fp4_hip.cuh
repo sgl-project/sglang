@@ -136,6 +136,51 @@ __device__ __forceinline__ float lane_score_fp4(const f32x16& acc, const uint32_
   return add_xor32_fp4(st[0] + st[1]) * weight_scale;
 }
 
+__device__ __forceinline__ float lane_score_fp4_lds(const f32x16& acc, const f32x2* w_lds) {
+  auto relu2 = [](float a, float b) { return f32x2{fmaxf(a, 0.f), fmaxf(b, 0.f)}; };
+  f32x2 s0 = pk_mul_f32(relu2(acc[0], acc[1]), w_lds[0]);
+  f32x2 s1 = pk_mul_f32(relu2(acc[2], acc[3]), w_lds[1]);
+  s0 = pk_fma_f32(relu2(acc[4], acc[5]), w_lds[2], s0);
+  s1 = pk_fma_f32(relu2(acc[6], acc[7]), w_lds[3], s1);
+  s0 = pk_fma_f32(relu2(acc[8], acc[9]), w_lds[4], s0);
+  s1 = pk_fma_f32(relu2(acc[10], acc[11]), w_lds[5], s1);
+  s0 = pk_fma_f32(relu2(acc[12], acc[13]), w_lds[6], s0);
+  s1 = pk_fma_f32(relu2(acc[14], acc[15]), w_lds[7], s1);
+  const f32x2 st = pk_add_f32(s0, s1);
+  return add_xor32_fp4(st[0] + st[1]);
+}
+
+__device__ __forceinline__ void load_row_fp4_qa_and_lds_w(
+    i32x4 (&qa)[2],
+    uint32_t& qs_pk,
+    f32x2* s_w_row,
+    const uint8_t* __restrict__ q_payload,
+    const uint8_t* __restrict__ q_scale,
+    const uint16_t* __restrict__ wgt,
+    float weight_scale,
+    int index,
+    int lane) {
+  const int n = lane & 31, g = lane >> 5;
+  const uint8_t* qp = q_payload + (static_cast<size_t>(index) * kHeads + n) * kQPayloadBytes + g * 16;
+  __builtin_memcpy(&qa[0], qp, 16);
+  __builtin_memcpy(&qa[1], qp + 32, 16);
+
+  const uint8_t* qsp = q_scale + static_cast<size_t>(index) * kQScaleRowBytes + (n & 15) * 4 + (n >> 4);
+  qs_pk = static_cast<uint32_t>(qsp[g * 64]) | (static_cast<uint32_t>(qsp[(2 + g) * 64]) << 8);
+
+  if (n < 8) {
+    const int m = n >> 1;
+    const int sub = n & 1;
+    const uint16_t* wp = wgt + static_cast<size_t>(index) * kHeads + g * 4 + m * 8 + sub * 2;
+    uint32_t pk;
+    __builtin_memcpy(&pk, wp, 4);
+    f32x2 f2{__uint_as_float(pk << 16), __uint_as_float(pk & 0xffff0000u)};
+    f2[0] *= weight_scale;
+    f2[1] *= weight_scale;
+    s_w_row[g * 8 + n] = f2;
+  }
+}
+
 template <int RPW, bool FILTER>
 __global__ __launch_bounds__(64) void score_kernel_fp4(
     const uint8_t* __restrict__ q_payload,
@@ -155,6 +200,9 @@ __global__ __launch_bounds__(64) void score_kernel_fp4(
     uint32_t* __restrict__ cnt_out,
     int splits) {
   __shared__ uint64_t s_stage[FILTER ? RPW * kStage : 1];
+  // Half-wave-uniform pre-unpacked & pre-scaled head weights (512 B for RPW=4),
+  // freeing 8 VGPRs/row and eliminating per-tile bf16->f32 unpack VALU instructions.
+  __shared__ f32x2 s_w_f32[RPW * 2 * 8];
   const int lane = threadIdx.x;
   const int n = lane & 31, g = lane >> 5;
   const int groups = (rows + RPW - 1) / RPW;
@@ -215,15 +263,17 @@ __global__ __launch_bounds__(64) void score_kernel_fp4(
   const int tb = min(ta + per, tile_lo + tiles);
   if (ta >= tb) return;
 
-  Fp4RowOperands ops[RPW];
+  i32x4 qa[RPW][2];
+  uint32_t qs_pk[RPW];
   uint32_t cnt[RPW];
 #pragma unroll
   for (int r = 0; r < RPW; ++r) {
     const int row = row0 + r;
     const int rl = row < rows ? row : rows - 1;
-    load_row_fp4(ops[r], q_payload, q_scale, wgt, rl, lane);
+    load_row_fp4_qa_and_lds_w(qa[r], qs_pk[r], &s_w_f32[r * 16], q_payload, q_scale, wgt, weight_scale, rl, lane);
     cnt[r] = 0;
   }
+  __syncthreads();
 
   const auto flush = [&](int r) {
     const uint32_t num = cnt[r];
@@ -279,54 +329,41 @@ __global__ __launch_bounds__(64) void score_kernel_fp4(
       const int slot = t * kTile + n;
       const int col = FILTER ? slot : slot * stride;
 
-      // 2-way pipelined accumulators cap live accumulator registers at 32 (same as RPW=2)
-      // while amortizing each KV tile load across all RPW query rows.
-      constexpr int kAcc = (RPW >= 2) ? 2 : 1;
-#pragma unroll
-      for (int r0 = 0; r0 < RPW; r0 += kAcc) {
-        f32x16 acc[kAcc];
-        const f32x16 zero = {};
-#pragma unroll
-        for (int dr = 0; dr < kAcc; ++dr) {
-          const int r = r0 + dr;
-          if (r < RPW) {
-            acc[dr] = mfma_fp4<0, 0>(ops[r].qa[0], b0, zero, ops[r].qs_pk, ks_sh);
-          }
-        }
-#pragma unroll
-        for (int dr = 0; dr < kAcc; ++dr) {
-          const int r = r0 + dr;
-          if (r < RPW) {
-            acc[dr] = mfma_fp4<1, 2>(ops[r].qa[1], b1, acc[dr], ops[r].qs_pk, ks_sh);
-          }
-        }
-#pragma unroll
-        for (int dr = 0; dr < kAcc; ++dr) {
-          const int r = r0 + dr;
-          if (r >= RPW) continue;
-          const float v = lane_score_fp4(acc[dr], ops[r].w_pk, weight_scale);
-          if constexpr (FILTER) {
-            const bool in_win = interior || ((col >= rs[r]) & (col < re[r]));
-            const bool hit = (g == 0) & in_win & (v >= t_row[r]);
-            const uint64_t mask = __ballot(hit);
-            if (mask != 0) {
-              const uint32_t pos = cnt[r] + __builtin_amdgcn_mbcnt_hi(
-                  static_cast<uint32_t>(mask >> 32),
-                  __builtin_amdgcn_mbcnt_lo(static_cast<uint32_t>(mask), 0u));
-              if (hit) {
-                s_stage[r * kStage + pos] =
-                    (static_cast<uint64_t>(__float_as_uint(v)) << 32) | static_cast<uint32_t>(col - rs[r]);
-              }
-              cnt[r] += static_cast<uint32_t>(__popcll(mask));
-              if (cnt[r] > static_cast<uint32_t>(kStage - kTile)) flush(r);
+      auto emit_row = [&](int r, float v) {
+        if constexpr (FILTER) {
+          const bool in_win = interior || ((col >= rs[r]) & (col < re[r]));
+          const bool hit = (g == 0) & in_win & (v >= t_row[r]);
+          const uint64_t mask = __ballot(hit);
+          if (mask != 0) {
+            const uint32_t pos = cnt[r] + __builtin_amdgcn_mbcnt_hi(
+                static_cast<uint32_t>(mask >> 32),
+                __builtin_amdgcn_mbcnt_lo(static_cast<uint32_t>(mask), 0u));
+            if (hit) {
+              s_stage[r * kStage + pos] =
+                  (static_cast<uint64_t>(__float_as_uint(v)) << 32) | static_cast<uint32_t>(col - rs[r]);
             }
-          } else {
-            if ((g == 0) & (col >= rs[r]) & (col < re[r])) {
-              sample[static_cast<size_t>(row0 + r) * sample_stride + slot] = v;
-            }
+            cnt[r] += static_cast<uint32_t>(__popcll(mask));
+            if (cnt[r] > static_cast<uint32_t>(kStage - kTile)) flush(r);
+          }
+        } else {
+          if ((g == 0) & (col >= rs[r]) & (col < re[r])) {
+            sample[static_cast<size_t>(row0 + r) * sample_stride + slot] = v;
           }
         }
+      };
+
+      // Software-pipelined MFMA / VALU co-issue across RPW rows (caps live accumulators at 32 VGPRs).
+      const f32x16 zero = {};
+      f32x16 cur = mfma_fp4<0, 0>(qa[0][0], b0, zero, qs_pk[0], ks_sh);
+      cur = mfma_fp4<1, 2>(qa[0][1], b1, cur, qs_pk[0], ks_sh);
+#pragma unroll
+      for (int r = 0; r < RPW - 1; ++r) {
+        f32x16 nxt = mfma_fp4<0, 0>(qa[r + 1][0], b0, zero, qs_pk[r + 1], ks_sh);
+        nxt = mfma_fp4<1, 2>(qa[r + 1][1], b1, nxt, qs_pk[r + 1], ks_sh);
+        emit_row(r, lane_score_fp4_lds(cur, &s_w_f32[(r * 2 + g) * 8]));
+        cur = nxt;
       }
+      emit_row(RPW - 1, lane_score_fp4_lds(cur, &s_w_f32[((RPW - 1) * 2 + g) * 8]));
     };
 
     const int it_a = FILTER ? max(ta, (i0 + kTile - 1) / kTile) : tb;
