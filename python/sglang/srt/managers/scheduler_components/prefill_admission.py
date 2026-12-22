@@ -524,7 +524,13 @@ class PrefillAdder:
                 check_decode_tokens=0
                 if is_chunked
                 else self._remaining_decode_tokens(req),
-                host_hit_tokens=host_hit_tokens,
+                checked_input_tokens=(
+                    self.ceil_paged_tokens(host_hit_tokens + extend_len)
+                    + self.per_req_token_overhead
+                    + slot_reserve
+                    if host_hit_tokens or self.page_size != self.memory_budget.page_size
+                    else None
+                ),
                 window_host_hit_lengths=window_host_hit_lengths,
             )
         )
@@ -1164,10 +1170,11 @@ class PrefillAdder:
                     return _REJECTED[AddReqResult.OTHER]
 
             self._commit_prefill_admission(req, admission)
-            if match is not None:
-                match.keep()
 
-        return _ADMITTED[self.budget_state()]
+        outcome = _ADMITTED[self.budget_state()]
+        if match is not None:
+            match.keep()
+        return outcome
 
     def _prefill_charge(
         self, req: Req, input_tokens: int, output_tokens: int

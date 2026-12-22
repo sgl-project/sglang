@@ -553,7 +553,8 @@ class TestHostHitChargedAlike(CustomTestCase):
             fits = budget.can_allocate_prefill(
                 budget.price(
                     PrefillWrite(
-                        host_hit_tokens=host_hit,
+                        checked_input_tokens=budget.ceil_paged_tokens(host_hit + extend)
+                        + overhead,
                         extend_input_len=extend,
                         max_new_tokens=max_new,
                         chunk_limit=None,

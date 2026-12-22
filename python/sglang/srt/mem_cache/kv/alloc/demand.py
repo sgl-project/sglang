@@ -91,7 +91,9 @@ class PrefillWrite(msgspec.Struct, frozen=True):
     is_chunked_continuation: bool = False
     commit_unfinished: bool = False
     check_decode_tokens: int | None = None
-    host_hit_tokens: int = 0
+    # The gate counts host rows at the scheduler's page width. A DCP
+    # allocation can reserve a wider group after that check.
+    checked_input_tokens: int | None = None
     window_host_hit_lengths: Mapping[str, int] | None = None
 
     @property
