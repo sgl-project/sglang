@@ -3492,11 +3492,7 @@ def apply_fp8_linear(
             output_2d_shape = (0, weight.shape[1])
             if torch.broadcast_shapes(output_2d_shape, bias.shape) != output_2d_shape:
                 raise ValueError("FP8 linear bias must broadcast to the output shape")
-        if (
-            not input_prequantized
-            and not compressed_tensor_quant
-            and input_scale is not None
-        ):
+        if not input_prequantized and input_scale is not None:
             assert input_scale.numel() == 1
         return input.new_empty(output_shape, dtype=output_dtype)
 

@@ -178,10 +178,18 @@ class TestSmallMFp8ProjGfx950(CustomTestCase):
             with self.subTest(shape=invalid_input.shape, bias="bias" in kwargs):
                 with self.assertRaises((RuntimeError, ValueError)):
                     fp8.apply_fp8_linear(invalid_input, weight, weight_scale, **kwargs)
-        with self.assertRaises(AssertionError):
-            fp8.apply_fp8_linear(
-                x.to(torch.bfloat16), weight, weight_scale, input_scale=bad_static_scale
-            )
+        for compressed_tensor_quant in (False, True):
+            with (
+                self.subTest(compressed_tensor_quant=compressed_tensor_quant),
+                self.assertRaises(AssertionError),
+            ):
+                fp8.apply_fp8_linear(
+                    x.to(torch.bfloat16),
+                    weight,
+                    weight_scale,
+                    input_scale=bad_static_scale,
+                    compressed_tensor_quant=compressed_tensor_quant,
+                )
 
     def test_empty_fp8_linear_without_aiter(self):
         fp8 = self.fp8_utils
