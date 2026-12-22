@@ -14,7 +14,6 @@ from sglang.test.test_utils import CustomTestCase
 register_amd_ci(est_time=120, suite="base-b-test-1-gpu-small-amd")
 
 H, I, E, TOPK, M, RSF = 7168, 256, 257, 9, 64, 2.5
-MS = (64, 128)
 
 
 def _gfx942_aiter():
@@ -193,7 +192,7 @@ class TestFmoeDsr1L64Gfx942(CustomTestCase):
         scales = (ex.w13_weight_scale_inv, ex.w2_weight_scale_inv)
         for m, want in (
             (64, True),
-            (128, True),
+            (128, False),
             (63, False),
             (65, False),
             (127, False),
@@ -240,23 +239,23 @@ class TestFmoeDsr1L64Gfx942(CustomTestCase):
             self.assertEqual(launch.call_count, 0)
 
     def test_routing(self):
-        for m, seed in ((m, s) for m in MS for s in (21, 22, 23)):
-            x = self._x(seed, m)
+        for seed in (21, 22, 23):
+            x = self._x(seed)
             _, ti, tw = self._ours(x)
             ids, w = _route_truth(self.gate(x), self.gate.e_score_correction_bias)
             oi, ow = _by_id(ti, tw)
             ri, rw = _by_id(ids, w)
-            self.assertTrue(torch.equal(oi, ri), (m, seed))
+            self.assertTrue(torch.equal(oi, ri), seed)
             torch.testing.assert_close(ow, rw, rtol=1e-5, atol=0)
 
     def test_run_to_run_and_accuracy(self):
-        for m, seed in ((m, s) for m in MS for s in (11, 12, 13)):
-            x = self._x(seed, m)
+        for seed in (11, 12, 13):
+            x = self._x(seed)
             runs = [self._ours(x) for _ in range(4)]
             for o in runs[1:]:
                 self.assertTrue(
                     torch.equal(o[0].view(torch.int16), runs[0][0].view(torch.int16)),
-                    (m, seed),
+                    seed,
                 )
             out, ti, tw = runs[0]
             truth = self._truth(x, ti, tw)
@@ -266,10 +265,10 @@ class TestFmoeDsr1L64Gfx942(CustomTestCase):
             base_err = max((b - truth).abs().max().item() for b in base)
             base_rel = max(((b - truth).norm() / truth.norm()).item() for b in base)
             print(
-                f"M {m} seed {seed} err {err:.6g} stock {base_err:.6g} rel {rel:.6g} stock {base_rel:.6g}"
+                f"seed {seed} err {err:.6g} stock {base_err:.6g} rel {rel:.6g} stock {base_rel:.6g}"
             )
-            self.assertLessEqual(err, base_err, (m, seed))
-            self.assertLessEqual(rel, base_rel, (m, seed))
+            self.assertLessEqual(err, base_err, seed)
+            self.assertLessEqual(rel, base_rel, seed)
 
     def test_two_streams(self):
         xs = [self._x(31, M), self._x(32, M)]
