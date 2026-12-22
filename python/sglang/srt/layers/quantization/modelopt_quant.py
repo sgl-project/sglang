@@ -3011,15 +3011,29 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         import deep_gemm
         from deep_gemm.utils.math import transform_ue4m3_sf_into_required_layout
 
-        from sglang.srt.layers.moe.mega_moe import check_mega_moe_shapes
+        from sglang.srt.layers.moe.mega_moe import (
+            MEGA_MOE_RELU2_NVFP4_ROW_PERM,
+            check_mega_moe_relu2_nvfp4_api,
+            check_mega_moe_shapes,
+            is_mega_moe_relu2,
+        )
 
-        assert layer.moe_runner_config.is_gated, "MegaMoE NVFP4 needs a gated MLP"
+        is_gated = layer.moe_runner_config.is_gated
+        relu2 = is_mega_moe_relu2(layer.moe_runner_config)
+        if not is_gated and not relu2:
+            raise ValueError(
+                "MegaMoE NVFP4 needs a gated MLP or a non-gated ReLU2 MLP; got "
+                f"activation={layer.moe_runner_config.activation!r}."
+            )
+        if relu2:
+            check_mega_moe_relu2_nvfp4_api()
         n1 = layer.w13_weight.shape[1]
         n2 = layer.w2_weight.shape[1]
         check_mega_moe_shapes(
             hidden=layer.w13_weight.shape[2] * 2,
-            intermediate=n1 // 2,
+            intermediate=n1 if relu2 else n1 // 2,
             mma_type="nvfp4xnvfp4",
+            relu2=relu2,
         )
         w13_sf = transform_ue4m3_sf_into_required_layout(
             layer.w13_weight_scale.data.view(torch.float8_e4m3fn), n1
@@ -3027,15 +3041,23 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         w2_sf = transform_ue4m3_sf_into_required_layout(
             layer.w2_weight_scale.data.view(torch.float8_e4m3fn), n2
         )
+        transform_kwargs = {}
+        if relu2:
+            transform_kwargs = {
+                "activation": "relu2",
+                "relu2_row_perm": MEGA_MOE_RELU2_NVFP4_ROW_PERM,
+            }
         l1_pair, l2_pair = deep_gemm.transform_weights_for_mega_moe(
             (layer.w13_weight.data.view(torch.int8), w13_sf),
             (layer.w2_weight.data.view(torch.int8), w2_sf),
             mma_type="nvfp4xnvfp4",
+            **transform_kwargs,
         )
 
         num_local = layer.num_local_experts
         ones = torch.ones(num_local, dtype=torch.float32, device=l1_pair[0].device)
-        g1_gate, g1_up = _compute_gemm1_alphas(layer.w13_weight_scale_2, ones, True)
+        # A non-gated layer has one W1 scale; the kernel reads the gate column.
+        g1_gate, g1_up = _compute_gemm1_alphas(layer.w13_weight_scale_2, ones, is_gated)
         l1_alphas = torch.stack([g1_gate, g1_up], dim=1).contiguous()
         w2_input_scale = _input_scale_to_local_experts(
             layer.w2_input_scale, num_local, layer.num_experts, layer.moe_ep_rank

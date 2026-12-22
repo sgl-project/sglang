@@ -778,6 +778,224 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 "combine_epilogue", self.deep_gemm.fp8_fp4_mega_moe.call_args.kwargs
             )
 
+    def _make_relu2_nvfp4_experts(self, swiglu_limit=16.0):
+        _, experts = self._make_nvfp4_mega_fixture()
+        experts.moe_runner_config = SimpleNamespace(
+            activation="relu2", is_gated=False, swiglu_limit=swiglu_limit
+        )
+        return experts
+
+    def _run_nvfp4(self, experts, buf, **kwargs):
+        with (
+            patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}),
+            patch.object(mega_moe, "_device_sm", 100),
+            patch.object(mega_moe, "_mega_moe_global_tokens_hint", return_value=None),
+        ):
+            return mega_moe.run_mega_routed_experts(
+                experts,
+                torch.zeros((4, 128), dtype=torch.bfloat16),
+                torch.zeros((4, 2), dtype=torch.int32),
+                torch.ones((4, 2), dtype=torch.float32),
+                hidden_size=128,
+                intermediate_size=256,
+                top_k=2,
+                num_tokens=4,
+                buf=buf,
+                **kwargs,
+            )
+
+    def test_gated_nvfp4_launch_is_unchanged_by_relu2_support(self):
+        buf, experts = self._make_nvfp4_mega_fixture()
+        self._run_nvfp4(experts, buf, activation_clamp=7.0)
+        kwargs = self.deep_gemm.fp8_fp4_mega_moe.call_args.kwargs
+        self.assertEqual(kwargs["activation"], "swiglu")
+        self.assertEqual(kwargs["activation_clamp"], 7.0)
+        self.assertNotIn("relu2_scale_mech", kwargs)
+
+    def test_relu2_nvfp4_launch_names_the_row_permutation_and_clamp(self):
+        buf, _ = self._make_nvfp4_mega_fixture()
+        experts = self._make_relu2_nvfp4_experts(swiglu_limit=16.0)
+        self._run_nvfp4(experts, buf)
+        kwargs = self.deep_gemm.fp8_fp4_mega_moe.call_args.kwargs
+        self.assertEqual(kwargs["activation"], "relu2")
+        self.assertEqual(kwargs["activation_clamp"], 16.0)
+        self.assertEqual(
+            kwargs["relu2_scale_mech"], mega_moe.MEGA_MOE_RELU2_NVFP4_ROW_PERM
+        )
+        self.assertEqual(kwargs["recipe"], (1, 1, 16))
+        self.assertTrue(kwargs["use_x_scales"])
+        pre_dispatch = self.deep_gemm.mega_moe_pre_dispatch.call_args.kwargs
+        self.assertEqual(pre_dispatch["group_size"], 16)
+        self.assertEqual(pre_dispatch["mma_type"], "nvfp4xnvfp4")
+
+        # A caller's clamp wins over the layer's.
+        self._run_nvfp4(experts, buf, activation_clamp=4.0)
+        self.assertEqual(
+            self.deep_gemm.fp8_fp4_mega_moe.call_args.kwargs["activation_clamp"], 4.0
+        )
+
+        # Without a configured clamp the kernel runs unclamped.
+        experts = self._make_relu2_nvfp4_experts(swiglu_limit=None)
+        self._run_nvfp4(experts, buf)
+        self.assertIsNone(
+            self.deep_gemm.fp8_fp4_mega_moe.call_args.kwargs["activation_clamp"]
+        )
+
+    def test_relu2_nvfp4_buffer_is_allocated_for_relu2(self):
+        experts = self._make_relu2_nvfp4_experts()
+        with (
+            patch.object(
+                mega_moe, "mega_moe_symm_buffer", side_effect=RuntimeError("stop")
+            ) as symm_buffer,
+            self.assertRaisesRegex(RuntimeError, "stop"),
+        ):
+            self._run_nvfp4(experts, None)
+        self.assertEqual(symm_buffer.call_args.kwargs["activation"], "relu2")
+        self.assertEqual(symm_buffer.call_args.kwargs["mma_type"], "nvfp4xnvfp4")
+
+    def test_nvfp4_activation_must_match_the_built_weights(self):
+        buf, gated = self._make_nvfp4_mega_fixture()
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            self._run_nvfp4(gated, buf, activation="relu2")
+        relu2 = self._make_relu2_nvfp4_experts()
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            self._run_nvfp4(relu2, buf, activation="swiglu")
+
+    def test_relu2_nvfp4_api_check_names_what_the_build_lacks(self):
+        dg = self.deep_gemm
+        dg.transform_weights_for_mega_moe = lambda l1, l2, activation="swiglu": None
+        dg.fp8_fp4_mega_moe = lambda y, l1, l2, buf: None
+        with patch.dict(sys.modules, {"deep_gemm": dg}):
+            with self.assertRaisesRegex(
+                RuntimeError, r"relu2_row_perm.*relu2_scale_mech"
+            ):
+                mega_moe.check_mega_moe_relu2_nvfp4_api()
+
+            dg.transform_weights_for_mega_moe = (
+                lambda l1, l2, activation="swiglu", relu2_row_perm=None: None
+            )
+            with self.assertRaisesRegex(RuntimeError, "relu2_scale_mech"):
+                mega_moe.check_mega_moe_relu2_nvfp4_api()
+
+            dg.fp8_fp4_mega_moe = lambda y, l1, l2, buf, relu2_scale_mech=None: None
+            mega_moe.check_mega_moe_relu2_nvfp4_api()
+
+    def test_relu2_nvfp4_shape_check_needs_256_aligned_intermediate(self):
+        mega_moe.check_mega_moe_shapes(1536, 7168, "nvfp4xnvfp4", relu2=True)
+        with self.assertRaisesRegex(ValueError, "multiple of 256"):
+            mega_moe.check_mega_moe_shapes(1536, 7040, "nvfp4xnvfp4", relu2=True)
+
+    def _build_nvfp4_mega_weights(self, *, is_gated, activation, dg):
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptNvFp4FusedMoEMethod,
+        )
+
+        experts, hidden, inter = 2, 512, 256
+        n1 = 2 * inter if is_gated else inter
+        layer = torch.nn.Module()
+        layer.moe_runner_config = SimpleNamespace(
+            is_gated=is_gated, activation=activation
+        )
+        layer.w13_weight = torch.nn.Parameter(
+            torch.zeros(experts, n1, hidden // 2, dtype=torch.uint8),
+            requires_grad=False,
+        )
+        layer.w13_weight_scale = torch.nn.Parameter(
+            torch.zeros(experts, n1, hidden // 16, dtype=torch.uint8),
+            requires_grad=False,
+        )
+        layer.w2_weight = torch.nn.Parameter(
+            torch.zeros(experts, hidden, inter // 2, dtype=torch.uint8),
+            requires_grad=False,
+        )
+        layer.w2_weight_scale = torch.nn.Parameter(
+            torch.zeros(experts, hidden, inter // 16, dtype=torch.uint8),
+            requires_grad=False,
+        )
+        layer.w13_weight_scale_2 = torch.tensor([[2.0], [3.0]])
+        layer.w2_weight_scale_2 = torch.tensor([5.0, 7.0])
+        layer.w2_input_scale = torch.tensor([0.5, 0.25])
+        layer.num_local_experts = experts
+        layer.num_experts = experts
+        layer.moe_ep_rank = 0
+
+        math_module = ModuleType("deep_gemm.utils.math")
+        math_module.transform_ue4m3_sf_into_required_layout = lambda sf, n: sf
+        utils_module = ModuleType("deep_gemm.utils")
+        utils_module.math = math_module
+        method = object.__new__(ModelOptNvFp4FusedMoEMethod)
+        method.use_flashinfer_trtllm_weight_layout = False
+        with patch.dict(
+            sys.modules,
+            {
+                "deep_gemm": dg,
+                "deep_gemm.utils": utils_module,
+                "deep_gemm.utils.math": math_module,
+            },
+        ):
+            method._build_mega_moe_weights(layer)
+        return layer
+
+    def test_modelopt_nvfp4_builds_non_gated_relu2_weights(self):
+        dg = self.deep_gemm
+        calls = []
+
+        def transform(
+            l1, l2, activation="swiglu", mma_type="fp8xfp4", relu2_row_perm=None
+        ):
+            calls.append(
+                dict(
+                    activation=activation,
+                    mma_type=mma_type,
+                    relu2_row_perm=relu2_row_perm,
+                )
+            )
+            return l1, l2
+
+        dg.transform_weights_for_mega_moe = transform
+        dg.fp8_fp4_mega_moe = lambda y, l1, l2, buf, relu2_scale_mech=None: None
+        layer = self._build_nvfp4_mega_weights(
+            is_gated=False, activation="relu2", dg=dg
+        )
+        self.assertEqual(
+            calls,
+            [
+                dict(
+                    activation="relu2",
+                    mma_type="nvfp4xnvfp4",
+                    relu2_row_perm=mega_moe.MEGA_MOE_RELU2_NVFP4_ROW_PERM,
+                )
+            ],
+        )
+        # The kernel reads the first alpha column of a non-gated layer.
+        self.assertEqual(layer.mega_l1_alphas.tolist(), [[2.0, 2.0], [3.0, 3.0]])
+        self.assertEqual(layer.mega_l2_alphas.tolist(), [2.5, 1.75])
+        self.assertEqual(layer.mega_l2_act_scales.tolist(), [2.0, 4.0])
+        self.assertTrue(layer._mega_moe_nvfp4)
+        self.assertTrue(layer._mega_moe_weights_built)
+
+    def test_modelopt_nvfp4_gated_build_passes_no_relu2_arguments(self):
+        dg = self.deep_gemm
+        dg.transform_weights_for_mega_moe = MagicMock(
+            side_effect=lambda l1, l2, **kwargs: (l1, l2)
+        )
+        layer = self._build_nvfp4_mega_weights(is_gated=True, activation="silu", dg=dg)
+        self.assertEqual(
+            dg.transform_weights_for_mega_moe.call_args.kwargs,
+            {"mma_type": "nvfp4xnvfp4"},
+        )
+        self.assertTrue(layer._mega_moe_nvfp4)
+
+    def test_modelopt_nvfp4_refuses_non_gated_non_relu2_and_old_deep_gemm(self):
+        dg = self.deep_gemm
+        dg.transform_weights_for_mega_moe = MagicMock()
+        with self.assertRaisesRegex(ValueError, "non-gated ReLU2"):
+            self._build_nvfp4_mega_weights(is_gated=False, activation="silu", dg=dg)
+        dg.transform_weights_for_mega_moe = lambda l1, l2, mma_type="fp8xfp4": None
+        dg.fp8_fp4_mega_moe = lambda y, l1, l2, buf: None
+        with self.assertRaisesRegex(RuntimeError, "sgl-deep-gemm"):
+            self._build_nvfp4_mega_weights(is_gated=False, activation="relu2", dg=dg)
+
     def test_mega_moe_uses_fp8_combine_env_parsing(self):
         for val, expected in (("0", False), ("", False), ("1", True)):
             mega_moe.mega_moe_uses_fp8_combine.cache_clear()

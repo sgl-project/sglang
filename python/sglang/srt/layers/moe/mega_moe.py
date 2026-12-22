@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 import os
 from contextlib import contextmanager, nullcontext
@@ -106,6 +107,33 @@ def is_mega_moe_relu2(experts_or_config) -> bool:
         and not getattr(config, "is_gated", True)
         and getattr(config, "activation", None) == "relu2"
     )
+
+
+# Non-gated ReLU2 with NVFP4 activations and weights: the L1 epilogue quantizes
+# its output to FP4 per 16 hidden units, so the W1 rows are permuted per group of
+# 32 at load (`relu2_row_perm`) and the kernel call names the same permutation
+# (`relu2_scale_mech`). The two must be equal; "B" is the only one that exists.
+MEGA_MOE_RELU2_NVFP4_ROW_PERM = "B"
+
+
+def check_mega_moe_relu2_nvfp4_api() -> None:
+    """Refuse a DeepGEMM build without the non-gated NVFP4 ReLU2 MegaMoE API."""
+    import deep_gemm
+
+    required = (
+        (deep_gemm.transform_weights_for_mega_moe, "relu2_row_perm"),
+        (deep_gemm.fp8_fp4_mega_moe, "relu2_scale_mech"),
+    )
+    missing = [
+        f"{fn.__name__}({param}=...)"
+        for fn, param in required
+        if param not in inspect.signature(fn).parameters
+    ]
+    if missing:
+        raise RuntimeError(
+            "Non-gated ReLU2 NVFP4 MegaMoE requires an sgl-deep-gemm build with "
+            f"{', '.join(missing)} (sgl-project/DeepGEMM#213)."
+        )
 
 
 def _mega_moe_ep_rank(layer=None) -> Optional[int]:
@@ -693,7 +721,7 @@ def run_mega_routed_experts(
     num_tokens: int,
     activation_clamp: Optional[float] = None,
     routed_scaling_factor: float = 1.0,
-    activation: str = "swiglu",
+    activation: Optional[str] = None,
     num_shared_experts: int = 0,
     shared_l1_weights=None,
     shared_l2_weights=None,
@@ -721,6 +749,21 @@ def run_mega_routed_experts(
     )
 
     mma_type = _mega_moe_mma_type(experts)
+    # Non-gated NVFP4 experts run ReLU2 (their weights are built for it) and take
+    # the clamp from the layer's config unless the caller gives one.
+    relu2_nvfp4 = mma_type == "nvfp4xnvfp4" and is_mega_moe_relu2(experts)
+    if relu2_nvfp4:
+        if activation is None:
+            activation = "relu2"
+        if activation_clamp is None:
+            activation_clamp = experts.moe_runner_config.swiglu_limit
+    if activation is None:
+        activation = "swiglu"
+    if relu2_nvfp4 != (mma_type == "nvfp4xnvfp4" and activation == "relu2"):
+        raise ValueError(
+            f"MegaMoE NVFP4 activation {activation!r} does not match the experts' "
+            f"weights (non-gated ReLU2 weights: {relu2_nvfp4})."
+        )
     if buf is None:
         buf = mega_moe_symm_buffer(
             experts,
@@ -796,6 +839,8 @@ def run_mega_routed_experts(
             "l2_alphas": experts.mega_l2_alphas,
             "l2_act_scales": experts.mega_l2_act_scales,
         }
+        if relu2_nvfp4:
+            mega_kwargs["relu2_scale_mech"] = MEGA_MOE_RELU2_NVFP4_ROW_PERM
         if experts._mega_moe_trtllm_layout:
             mega_kwargs["weight_layout"] = "trtllm"
     elif mma_type == "mxf4xmxf4":
