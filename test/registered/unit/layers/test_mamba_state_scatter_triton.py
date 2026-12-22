@@ -2,12 +2,14 @@ from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cpu_ci,
     register_cuda_ci,
+    register_ppu_ci,
     register_xpu_ci,
 )
 
 register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, suite="base-b-test-1-gpu-small-amd-mi35x")
 register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
+register_ppu_ci(est_time=15, suite="extra-test-1-gpu-ppu")
 # The dst layout-contract tests run on CPU (no kernel launch).
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
@@ -254,14 +256,38 @@ class TestMambaStateScatterCorrectness(unittest.TestCase):
         torch.testing.assert_close(ssm_fused, ssm_ref)
         torch.testing.assert_close(conv_fused, conv_ref)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA-compatible device required.")
+    def test_shared_scatter_bounds_and_partial_tiles_are_graph_safe(self):
+        # Only row zero is valid; every rejected address must leave dst untouched.
+        device = "cuda"
+        dst_indices = torch.tensor([1, -1, 3, 0, 0, 0, 0], device=device)
+        src_indices = torch.tensor([0, 0, 0, -1, 2, 0, 0], device=device)
+        steps = torch.tensor([1, 0, 0, 0, 0, -1, 2], device=device)
+        for scatter_fn, src_shape in (
+            (fused_mamba_state_scatter_with_mask, (1, 2, 2, 37, 3)),
+            (fused_conv_window_scatter_with_mask, (1, 2, 2, 37, 3)),
+        ):
+            with self.subTest(scatter=scatter_fn.__name__):
+                src = torch.arange(444, device=device, dtype=torch.float32).reshape(
+                    src_shape
+                )
+                dst = torch.full((1, 3, 37, 3), -7.0, device=device)
+                expected = dst.clone()
+                expected[:, 1] = src[:, 0, 1]
+                scatter_fn(dst, src, dst_indices, steps, src_indices)
+                torch.testing.assert_close(dst, expected, rtol=0, atol=0)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    scatter_fn(dst, src, dst_indices, steps, src_indices)
+                dst.fill_(-7)
+                graph.replay()
+                torch.cuda.synchronize()
+                torch.testing.assert_close(dst, expected, rtol=0, atol=0)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for this test.")
     def test_conv_window_scatter_raw_indices_match_cast_path(self):
         """int64 and int32 indices read uncast, scratch rows implicit or given, land
         the rows the cast path lands."""
-        from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
-            fused_conv_window_scatter_with_mask,
-        )
-
         torch.manual_seed(11)
         device = torch.device("cuda")
         layers, slots, dim, km1, B, D = 3, 9, 40, 3, 5, 4
