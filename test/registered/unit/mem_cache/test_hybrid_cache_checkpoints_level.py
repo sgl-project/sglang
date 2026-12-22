@@ -767,11 +767,11 @@ def _spec_request_states(
     prompt_len,
     accept_lens,
     stop_at,
-    prompt_end=False,
     *,
+    prompt_end=False,
     strip_thinking=False,
 ):
-    case = _SpecRequest(level, strategy, overlap, prompt_len, prompt_end)
+    case = _SpecRequest(level, strategy, overlap, prompt_len, prompt_end=prompt_end)
     if strip_thinking:
         case.req.reasoning_tokens = 1
     with get_context().override_server_args(
@@ -907,12 +907,20 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
             self.assertEqual(case.written[turn.kv.mamba_cow_src_index.item()], 24)
 
     def test_every_kept_state_holds_its_key(self):
-        configs = [config + (False,) for config in SPEC_CONFIGS] + [
-            config + (True,) for config in SPEC_CONFIGS if config[0] == 2
+        # --strip-thinking-cache turns the prompt-end checkpoint on at level 2.
+        configs = [config + (False, False) for config in SPEC_CONFIGS] + [
+            config + (True, strip_thinking)
+            for config in SPEC_CONFIGS
+            if config[0] == 2
+            for strip_thinking in (False, True)
         ]
-        for level, strategy, overlap, prompt_end in configs:
+        for level, strategy, overlap, prompt_end, strip_thinking in configs:
             with self.subTest(
-                level=level, strategy=strategy, overlap=overlap, prompt_end=prompt_end
+                level=level,
+                strategy=strategy,
+                overlap=overlap,
+                prompt_end=prompt_end,
+                strip_thinking=strip_thinking,
             ):
                 for prompt_len, accept_lens in itertools.product(
                     (5, 8, 11), itertools.product((1, 3, 4), repeat=3)
@@ -925,7 +933,8 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
                             prompt_len,
                             accept_lens,
                             stop_at,
-                            prompt_end,
+                            prompt_end=prompt_end,
+                            strip_thinking=strip_thinking,
                         )
                         wrong = [(key, got) for key, got in states if key != got]
                         self.assertFalse(
