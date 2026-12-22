@@ -1,11 +1,79 @@
-"""Use the deployment TP layout while running a single scheduler replica."""
+"""Use the deployment intra-stage TP/EP layout while preserving native PP stages."""
 
+import sys
 from contextlib import contextmanager
 from copy import copy
+from inspect import signature
 from typing import TYPE_CHECKING, Any
 
 from msgspec.structs import asdict
+from sglang_simulator.hook import BaseHook
+from sglang_simulator.simulation.manager.env import Envs
 from sglang_simulator.utils import get_logger
+
+
+def get_pp_rank_and_size() -> tuple[int, int]:
+    """Return the active (pp_rank, pp_size) from SGLang's parallel context."""
+    try:
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+        return int(parallel.pp_rank), int(parallel.pp_size)
+    except Exception:
+        return 0, 1
+
+
+def is_pp_rank_zero() -> bool:
+    """Return True for single-stage runs or the first pipeline stage."""
+    pp_rank, _ = get_pp_rank_and_size()
+    return pp_rank == 0
+
+
+def repair_tensor_metadata_module() -> None:
+    """Repair ``TensorMetadata.__module__`` when import hooks shift namedtuple frames."""
+    mod_name = "sglang.srt.distributed.parallel_state"
+    mod = sys.modules.get(mod_name)
+    tensor_metadata = getattr(mod, "TensorMetadata", None)
+    if (
+        tensor_metadata is not None
+        and getattr(tensor_metadata, "__module__", None) != mod_name
+    ):
+        tensor_metadata.__module__ = mod_name
+
+
+class C_CPUGroupCoordinatorHook(BaseHook):
+    HOOK_CLASS_NAME = "GroupCoordinator"
+    HOOK_MODULE_NAME = "sglang.srt.distributed.parallel_state"
+    REQUIRED = False
+
+    @classmethod
+    def hook(cls, target):
+        repair_tensor_metadata_module()
+        if getattr(target, "_sim_cpu_group_patched", False):
+            return
+        original = target.__init__
+        parameters = signature(original)
+        gpu_only_flags = [
+            name
+            for name in (
+                "use_pynccl",
+                "use_mscclpp",
+                "use_custom_allreduce",
+                "use_quick_allreduce",
+                "use_torch_symm_mem_all_reduce",
+            )
+            if name in parameters.parameters
+        ]
+
+        def init(self, *args, **kwargs):
+            call = parameters.bind(self, *args, **kwargs)
+            if call.arguments.get("torch_distributed_backend") == "gloo":
+                call.arguments.update({flag: False for flag in gpu_only_flags})
+            return original(*call.args, **call.kwargs)
+
+        target.__init__ = init
+        target._sim_cpu_group_patched = True
+
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -17,54 +85,143 @@ def _check_parallelism(fields: dict[str, Any]) -> None:
     unsupported = [
         f"--{name.replace('_', '-')}={fields[name]}"
         for name in (
-            "pp_size",
-            "dp_size",
-            "attn_dp_size",
-            "attn_cp_size",
-            "dcp_size",
             "moe_dp_size",
             "dwdp_size",
-            "nnodes",
         )
         if fields[name] != 1
     ]
-    if fields["enable_prefill_cp"]:
-        unsupported.append("--enable-prefill-cp")
+    nnodes = fields.get("nnodes", 1)
+    pp_size = fields.get("pp_size", 1)
+    attn_dp_size = fields.get("attn_dp_size", 1)
+    if nnodes != 1 and attn_dp_size <= 1 and (pp_size <= 1 or pp_size % nnodes != 0):
+        unsupported.append(
+            f"--nnodes={nnodes} requires Attention DP or PP with pp_size % nnodes == 0"
+        )
     if unsupported:
         raise NotImplementedError(
-            "SGLang Simulator supports single-node, single-replica TP/EP only. "
             f"Unsupported parallel options: {', '.join(unsupported)}"
         )
 
 
 def simulation_server_args(server_args: "ServerArgs") -> "ServerArgs":
+    from sglang_simulator.simulation.manager import ConfigManager
+
+    distribution = ConfigManager.get_correct_drafts_distribution(0)
+    if distribution.enabled:
+        algorithm = (server_args.speculative_algorithm or "NEXTN").upper()
+        if algorithm not in ("NEXTN", "EAGLE", "DFLASH") or (
+            algorithm != "DFLASH"
+            and server_args.speculative_eagle_topk not in (None, 1)
+        ):
+            raise ValueError(
+                "spec_correct_drafts_histogram models a linear NEXTN/EAGLE/DFLASH draft chain"
+            )
+        steps = server_args.speculative_num_steps
+        width = server_args.speculative_num_draft_tokens
+        if width is None:
+            width = (
+                steps + 1 if steps is not None else distribution.max_correct_drafts + 1
+            )
+        if width <= distribution.max_correct_drafts or (
+            algorithm != "DFLASH" and steps is not None and width != steps + 1
+        ):
+            raise ValueError(
+                "Speculative verify width must cover spec_correct_drafts_histogram and equal speculative_num_steps + 1 when steps are set"
+            )
+        # The mock target worker performs verification and native KV allocation.
+        server_args.speculative_algorithm = None
+        server_args.speculative_draft_model_path = None
+        server_args.speculative_num_draft_tokens = None
+        server_args.speculative_num_steps = None
+        server_args.enable_mixed_chunk = False
+
+    resolved = _simulation_parallel_args(server_args)
+    if distribution.enabled:
+        resolved._simulator_verify_width = width
+    return resolved
+
+
+def _simulation_parallel_args(server_args: "ServerArgs") -> "ServerArgs":
     from sglang.srt.arg_groups.fields.parallel import Parallel
 
     override_kwargs: dict[str, Any] = asdict(server_args)
-    _check_parallelism(override_kwargs)
     server_args.resolve_once()
-    if server_args.tp_size == 1:
+    resolved_server_args: dict[str, Any] = server_args.resolved_dict()
+    _check_parallelism(resolved_server_args)
+    dp_size = resolved_server_args["dp_size"]
+    attn_dp_size = resolved_server_args["attn_dp_size"]
+    attn_cp_size = resolved_server_args["attn_cp_size"]
+    dcp_size = resolved_server_args["dcp_size"]
+    ep_size = resolved_server_args["ep_size"]
+    enable_prefill_cp = bool(resolved_server_args["enable_prefill_cp"])
+    # DP replicas need native workers and IPC; collapse intra-replica TP/CP/DCP.
+    if dp_size != 1 or attn_dp_size != 1:
+        if Envs.simulation_mode() != "BLOCKING":
+            raise ValueError(
+                "Multiple replicas (--dp-size or --attn-dp-size > 1) require BLOCKING mode"
+            )
+    sim_tp_size = attn_dp_size
+    needs_folding = (
+        server_args.tp_size != sim_tp_size
+        or ep_size != 1
+        or attn_cp_size != 1
+        or dcp_size != 1
+        or enable_prefill_cp
+    )
+    if not needs_folding:
+        if dp_size != 1 or attn_dp_size != 1:
+            server_args.check_server_args()
         return server_args
     server_args.check_server_args()
-    resolved_server_args: dict[str, Any] = server_args.resolved_dict()
-    override_kwargs.update(tp_size=1, ep_size=1)
+    override_kwargs.update(
+        tp_size=sim_tp_size,
+        ep_size=1,
+        attn_cp_size=1,
+        dcp_size=1,
+        dcp_comm_backend=None,
+        dcp_replicate_q_proj=None,
+        enable_prefill_cp=False,
+        cp_strategy=None,
+        cp_kv_layout=None,
+        enable_cp_tp_group_sharing=False,
+        cp_decode_attn_mode=None,
+        enable_kv_cache_sharding=False,
+        enable_dsa_cache_layer_split=False,
+    )
     # These defaults depend on the deployment width and device memory.
     for field_name in (
         "mem_fraction_static",
         "chunked_prefill_size",
         "page_size",
         "ple_offload_embedding",
+        "disable_overlap_schedule",
     ):
-        override_kwargs[field_name] = resolved_server_args[field_name]
+        if field_name not in resolved_server_args:
+            continue
+        value = resolved_server_args[field_name]
+        # handle_data_parallelism divides chunked_prefill_size by attn_dp_size
+        # when override_server_args resolves again; restore the pre-division size.
+        if (
+            field_name == "chunked_prefill_size"
+            and attn_dp_size > 1
+            and value is not None
+        ):
+            value = value * attn_dp_size
+        override_kwargs[field_name] = value
     override_server_args = type(server_args)(**override_kwargs)
     deployment_parallel = Parallel(
         **{name: resolved_server_args[name] for name in Parallel.__struct_fields__}
     )
     override_server_args._simulator_parallel = deployment_parallel
     logger.info(
-        "Simulating deployment TP=%d EP=%d with one scheduler process",
+        "Simulating deployment TP=%d EP=%d PP=%d ADP=%d CP=%d DCP=%d with %d scheduler process(es)",
         deployment_parallel.tp_size,
         deployment_parallel.ep_size,
+        deployment_parallel.pp_size,
+        deployment_parallel.attn_dp_size,
+        deployment_parallel.attn_cp_size,
+        deployment_parallel.dcp_size,
+        sim_tp_size * deployment_parallel.pp_size * deployment_parallel.dp_size,
     )
     return override_server_args
 
@@ -80,12 +237,27 @@ def model_parallel_layout(server_args):
 
     parallel = get_parallel()
     tp, ep = topology.tp_size, topology.ep_size
+    attn_dp = topology.attn_dp_size
+    attn_cp = topology.attn_cp_size
+    attn_tp = tp // (attn_dp * attn_cp)
+    tp_rank = (
+        parallel.attn_dp_rank * attn_cp + parallel.attn_cp_rank
+    ) * attn_tp + parallel.attn_tp_rank
     fields = dict(
-        tp_size=tp, ep_size=ep, moe_ep_size=ep, attn_tp_size=tp, moe_tp_size=tp // ep
+        tp_size=tp,
+        tp_rank=tp_rank,
+        ep_size=ep,
+        moe_ep_size=ep,
+        attn_tp_size=attn_tp,
+        attn_dp_size=attn_dp,
+        attn_cp_size=attn_cp,
+        enable_cp_tp_group_sharing=topology.enable_cp_tp_group_sharing,
+        moe_tp_size=tp // ep,
     )
     for name, width in (
         ("tp_group", tp),
-        ("attn_tp_group", tp),
+        ("attn_tp_group", attn_tp),
+        ("attn_cp_group", attn_cp),
         ("moe_ep_group", ep),
         ("moe_tp_group", tp // ep),
     ):

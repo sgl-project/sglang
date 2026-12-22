@@ -40,9 +40,11 @@ from sglang.srt.mem_cache.capacity import observe_only_read
 from sglang.srt.mem_cache.kv.alloc.band import (
     Band,
     FloatBand,
+    PinnedPages,
     allocator_operation,
     chain_byte_accounting_violations,
     flush_deferred_free_group,
+    network_pinned_pages,
     settle_pending_for_recovery,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import (
@@ -64,6 +66,7 @@ from sglang.srt.mem_cache.kv.alloc.pricing import (
     TakePlan,
     feasible,
     first_plan,
+    flush_ends_plan,
     move_order,
 )
 from sglang.srt.mem_cache.kv.alloc.pricing import plan as plan_layout
@@ -103,6 +106,26 @@ def _units_key(demands: Mapping[str, int]) -> Tuple[Tuple[str, int], ...]:
     return tuple(sorted(demands.items()))
 
 
+def _own_take_extent(
+    band: Band, take, extent: Optional[Tuple[int, int]]
+) -> Optional[Tuple[int, int]]:
+    """Widen a flushed end's pinned ``extent`` to cover its own post-take
+    frontier (``take``), decided purely from logical state so every rank picks
+    the exact same packed span on both device pack and host flush."""
+    if band.grow_direction == "float" or take is None or take.count() == 0:
+        return extent
+    first, end = band._span_range()
+    if band.grow_direction == "up":
+        keep_end = min(end, take.high_byte // band.entry_bytes_per_page)
+        if extent is not None:
+            keep_end = max(keep_end, extent[1])
+        return (first, keep_end) if keep_end > first else extent
+    keep_first = max(first, take.low_byte // band.entry_bytes_per_page)
+    if extent is not None:
+        keep_first = min(keep_first, extent[0])
+    return (keep_first, end) if keep_first < end else extent
+
+
 def _one_operation(method):
     """Run a chain allocation as one allocator operation over every member
     (`band.py::allocator_operation`): its host reads come before its first
@@ -133,7 +156,7 @@ class _ScopedPhysicalTakes:
         # issued, so the takes then fit in place, in whatever order they come.
         # Under pipeline stages, which decide on snapshots that fix no page, none is
         # fixed here: a host load's reservation ends inside the scope that took it.
-        if not allocator.lay_out_for(self.demands):
+        if not allocator.lay_out_for(self.demands, keep_host_holes=True):
             raise RuntimeError(
                 "physical reservation needs reclamation before its scope"
             )
@@ -279,6 +302,13 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
     def size(self, value) -> None:
         pass
 
+    def register_cpu_retraction_draft_pools(self, pools) -> None:
+        # Draft pools are indexed by physical rows, but this chain hands out virtual ids.
+        raise NotImplementedError(
+            "CPU retraction of separate draft KV pools is not supported with the "
+            "unified memory pool"
+        )
+
     def __init__(
         self,
         *,
@@ -371,6 +401,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                 virtual_num_pages=request_rows,
                 page_size=1,
                 lazy_compaction=False,
+                pads_inside_sink=True,
                 **band,
             )
             for name in roles.requests
@@ -1073,32 +1104,8 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                 return window
         raise KeyError(f"no window sub-pool {sub_pool!r}")
 
-    def prealloc_fits(
-        self,
-        demand: KVDemand,
-        *,
-        evictable: Dict[str, int],
-        full_budget_tokens: int,
-        window_budget_tokens: Optional[Dict[str, int]] = None,
-    ) -> bool:
-        """A decode-node preallocation on the admission rule: its tokens, window
-        tails and state slots priced together. The scheduler's budgets count from
-        zero (`capacity.shares_memory`): each is minus what it holds back for pending
-        work, charged as pending demand, never as a per-side cap, since the sides
-        share bytes."""
-        demand = demand.checked(self.window_pool_names())
-        windows = dict(demand.window_tokens)
-        for name, budget in (window_budget_tokens or {}).items():
-            windows[name] += max(0, -budget)
-        return self.admits(
-            KVDemand(
-                demand.full_tokens + max(0, -full_budget_tokens),
-                windows,
-                demand.state_slots,
-                demand.request_rows,
-            ),
-            evictable=evictable,
-        )
+    def prealloc_fits(self, demand: KVDemand, **budgets) -> bool:
+        raise TypeError("Shared memory requires ChainPrefillBudget.admits")
 
     def prealloc_shortfall(self, demand: KVDemand) -> str | None:
         """None when a preallocation of ``demand`` fits now, else the shortfall;
@@ -1279,7 +1286,6 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             "sglang.srt.mem_cache.capacity instead"
         )
 
-    admit_preallocation = _asks_the_cache
     create_prefill_budget = _asks_the_cache
     evict_to_free_tokens = _asks_the_cache
     check_decode_capacity = _asks_the_cache
@@ -1482,14 +1488,27 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
     def cpu_copy_carries_mamba(self) -> bool:
         return self.roles.state is not None
 
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None, kv=None):
         """Retraction backup: `Req.offload_kv_cache` hands over `req_to_token`
         rows, which hold VIRTUAL ids here; each sub-pool's view copies its
-        physical ones."""
+        physical ones. ``kv``, the request's KV record, names the window rows
+        already released (as `KVStorage.free_row` reads them), which the copy
+        skips."""
         from sglang.srt.mem_cache.kv.memory.snapshot import copy_to_cpu
 
+        released = None
+        if kv is not None:
+            lo = kv.window_dead_lo(self.page_size)
+            released = {
+                name: (lo, max(lo, kv.get_evicted_seqlen(name)))
+                for name in self.window_allocators
+            }
         return copy_to_cpu(
-            self, indices, state_indices=mamba_indices, request_row=req_pool_index
+            self,
+            indices,
+            state_indices=mamba_indices,
+            request_row=req_pool_index,
+            released=released,
         )
 
     def load_cpu_copy(
@@ -1570,7 +1589,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         state_writes_unknown: bool = False,
         state_slots_owned: bool = False,
     ) -> None:
-        """Hand the forward's metadata to every member; token bands translate the
+        """Publish the latest forward and its writes together to every member; token bands translate the
         write set through their own v2p. The state band, written in place by
         state kernels rather than through `out_cache_loc`, takes the virtual
         state slots the forward writes; a request band takes the batch's request
@@ -1590,6 +1609,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             )
             rows, copy_rows = _shared_copy(request_rows, len(requests))
             for member in self.members:
+                member.set_latest_forward_done_event(forward_done)
                 if member in requests:
                     member.set_inflight_forward(
                         forward_done, rows, writes_unknown=False, copy=copy_rows
@@ -1694,6 +1714,19 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             # The extend kernel hands new pages out in token order, so the tail is
             # a slice, not a data-dependent filter that would block the host.
             bind = new_virtual_pages[new_virtual_pages.numel() - num_pages :]
+            if (
+                window_tail_pages is None
+                and consumer == Consumer.FORWARD
+                and window.grow_direction != "float"
+                and bind.numel() > 1
+                and (pages is not None or window.grow_direction == "up")
+            ):
+                # A prompt's early tokens are retired by SWA right after prefill
+                # while its tail survives into the radix tree and HiCache D2H
+                # backup. Placing early virtual pages at the frontier-most
+                # physical pages lets SWA retirement vacate the frontier cleanly
+                # without leaving active backup readers blocking peer growth.
+                bind = bind.flip(0)
             if pages is None:
                 if window.place_pages(bind, num_pages, consumer) is None:
                     raise RuntimeError(
@@ -1775,28 +1808,34 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             )
 
     @_one_operation
-    def lay_out_for(self, demands: Dict[str, int]) -> bool:
+    def lay_out_for(
+        self, demands: Dict[str, int], *, keep_host_holes: bool = False
+    ) -> bool:
         """Make the least rearrangement after which ``demands`` (pages per band)
         fit without moving a page, for takes issued later in any order; False
-        exactly when `feasible` says no."""
+        exactly when `feasible` says no. A scoped reservation sets
+        ``keep_host_holes``: its later takes may reserve the holes this demand
+        reuses by their host names, so a pack keeps that copy, read before its
+        first stream wait."""
         demands = {name: n for name, n in demands.items() if n > 0}
-        with self._relief(demands) as plan:
+        with self._relief(demands, keep_host_holes=keep_host_holes) as plan:
             if plan is None:
                 return False
             self._lay_out(plan)
             return True
 
     @contextmanager
-    def _relief(self, demands: Dict[str, int]):
+    def _relief(self, demands: Dict[str, int], *, keep_host_holes: bool = False):
         """The plan serving ``demands``, and the scope it is laid out in.
 
         Plans but the last resort keep out of the bytes unreleased network sends
-        still read (`held_snapshot`). A rearrangement reads every band's host
-        state before the layout's first stream wait, and keeps rows a network
-        transfer touches in place when some layout serves that way; only
-        otherwise does it move them, and a copy or reuse of their bytes then
-        waits on the host for the engine (`set_network_waiter`). The choice
-        reads logical releases only, alike on every rank."""
+        still read (`held_snapshot`), and a rearrangement keeps rows a network
+        transfer touches in place when some layout serves that way. It first
+        packs the ends on the device when that layout needs nothing more
+        (`_pack_ends_on_device`); a layout that does reads every band's host
+        state before its first stream wait, and only the last resort moves a
+        held row, waiting on the host for the engine (`set_network_waiter`).
+        The choice reads logical releases only, alike on every rank."""
         in_place = plan_layout(
             self.held_snapshot(), demands, NO_MOVE, growth=self._growth
         )
@@ -1807,7 +1846,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             # No layout serves it: refused before any pending page settles.
             yield None
             return
-        packed = self._pack_ends_on_device(demands)
+        packed = self._pack_ends_on_device(demands, keep_host_holes=keep_host_holes)
         if packed is not None:
             yield packed
             return
@@ -1816,34 +1855,124 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         with self.settle_pending_for_recovery(self.bands):
             yield from self._relief_plan(demands)
 
-    def _pack_ends_on_device(self, demands: Dict[str, int]) -> Optional[TakePlan]:
-        """Lay the chain out for ``demands`` with no host read, when its least
-        rearrangement only packs ends that can pack on the device
-        (`Band.pack_on_device`): pack them, and return the plan's takes left
-        to realize. None, with nothing changed, otherwise.
+    def _pack_ends_on_device(
+        self, demands: Dict[str, int], *, keep_host_holes: bool = False
+    ) -> Optional[TakePlan]:
+        """Lay the chain out for ``demands`` when its least rearrangement only
+        packs ends that can pack on the device (`Band.pack_on_device`): pack
+        them, and return the plan's takes left to realize. None, with nothing
+        changed, otherwise.
 
-        Without a recorded transfer, a fixed page, or a float holding pending
-        pages, the plan and the layout are the ones a host relief makes after
-        settling. The choice reads counts and logical state alone, alike on
-        every rank."""
-        if self.full_attn_allocator.network_waiter is not None or any(
-            band.records_transfers
-            or band.usage.fixed
+        The unpinned flush plan comes first. When it packs only ends with no
+        network rows, and no end left in place holds a network-held pending
+        page, that plan is already the pinned one and nothing is read back;
+        pinned extents only tighten a layout, so no unpinned plan also means
+        no readback. Otherwise the planner sees the snapshot a host relief
+        plans on after fixing the ends' network rows, with one read carrying
+        every end's pinned extent (`network_pinned_pages`), since the
+        frontier is host state. Only an end can pack, and a float stays where
+        it is on this route, so a float's network rows decide nothing here;
+        held bytes still bound every extension. A fixed page, a float holding
+        pending pages or relocating, and a demand that only fits through held
+        rows or bytes keep the host relief. With ``keep_host_holes``, the
+        geometry of every band whose take reuses holes is read first, so a
+        scoped reservation names them without reading behind the pack's
+        waits."""
+        if any(
+            band.usage.fixed
             or (band.grow_direction == "float" and band._pending_until_retire)
             for band in self.bands
         ):
             return None
-        plan = first_plan(self.pricing_snapshot(), demands, growth=self._growth)
         bands = {band.sub_pool_name: band for band in self.bands}
+        ends = tuple(b for b in self.bands if b.grow_direction != "float")
+        op = self.bands[0]._operation
+        snapshot = self.held_snapshot()
+        # The caller already refused NO_MOVE, and RELAYOUT would only be
+        # rejected here. This unpinned plan is also the precheck: pinned
+        # extents only tighten it, so a demand that needs a float relocation
+        # never pays the extent readback.
+        plan = flush_ends_plan(snapshot, demands, growth=self._growth)
+        if plan is None:
+            return None
+        flush = set(plan.flush)
+        # A bound network row on an end left in place changes neither its
+        # span nor its holes. A network-held pending page would count as
+        # occupied in the pinned snapshot, though, and a packed end with any
+        # network row needs its frontier read, so neither plan is reused.
+        needs_pinned = any(
+            bands[name].has_network_rows() for name in plan.flush
+        ) or any(
+            band.usage.network_held_pending()
+            for band in ends
+            if band.sub_pool_name not in flush
+        )
+        has_readers = any(band.has_stream_readers() for band in ends)
+        read_readers = has_readers and not op.waited
+        pinned = {band.sub_pool_name: PinnedPages() for band in ends}
+        if needs_pinned or read_readers:
+            if needs_pinned and op.waited and any(b.has_network_rows() for b in ends):
+                # The extents are a host read behind that wait. The bands read
+                # ahead before it, so the host relief reads nothing new.
+                return None
+            pinned = network_pinned_pages(ends, include_stream_readers=read_readers)
+            if needs_pinned and any(pin.extent for pin in pinned.values()):
+                no_pinned = PinnedPages(None, ())
+                snapshot = msgspec.structs.replace(
+                    snapshot,
+                    bands=tuple(
+                        snap
+                        if pinned.get(snap.name, no_pinned).extent is None
+                        else msgspec.structs.replace(
+                            snap,
+                            fixed=pinned[snap.name].extent,
+                            blocked=True,
+                            live=snap.live + len(pinned[snap.name].pending),
+                        )
+                        for snap in snapshot.bands
+                    ),
+                )
+                plan = flush_ends_plan(snapshot, demands, growth=self._growth)
         if (
             plan is None
-            or plan.targets
             or not plan.flush
             or not all(bands[name].can_pack_on_device() for name in plan.flush)
         ):
             return None
+        # Clamp each flushed end's packed extent to at least its own post-take
+        # frontier (`plan.takes[name]`): evacuating interior holes that the same
+        # band will immediately re-extend into wastes copies and makes the
+        # band's own acquire stall on any backup reader of those pages.
+        # Decided strictly from shared `plan` + logical pinned extents (alike on
+        # every rank); `reader_ranges` never alters layout and only tightens
+        # rank-local GPU `StreamTransfer` fences inside `Band._move_packed_pages`.
+        pinned = {
+            name: (
+                PinnedPages(
+                    _own_take_extent(bands[name], plan.takes.get(name), pin.extent),
+                    pin.pending,
+                    pin.reader_ranges,
+                )
+                if name in plan.flush
+                else pin
+            )
+            for name, pin in pinned.items()
+        }
+        if keep_host_holes:
+            # The reservation's demand is known, so its takes can name only
+            # the holes their reuse counts cover -- in a float or an end left
+            # in place as well as a packed one. Read those bands now, before
+            # any pack queues a stream wait.
+            flush_set = set(plan.flush)
+            for name, take in plan.takes.items():
+                if take.reuse or (
+                    name in flush_set and pinned[name].extent is not None
+                ):
+                    bands[name]._read_ahead_geometry()
+        # Before the first wait, so no pack reads another band ahead.
+        op.packed.update(id(bands[name]) for name in plan.flush)
         for name in plan.flush:
-            bands[name].pack_on_device()
+            bands[name].pack_on_device(pinned[name])
         # The other ends settle too, as at a host relief's entry, so their
         # takes choose among the same holes.
         for band in self.bands:
@@ -1888,23 +2017,15 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         bands = {band.sub_pool_name: band for band in self.bands}
         for name in plan.flush:
             band = bands[name]
-            band.flush_for_allocation()
+            keep = _own_take_extent(band, plan.takes.get(name), band.fixed_extent())
+            band.flush_for_allocation(keep_extent=keep)
             low_byte = band._byte_low_frontier()
             high_byte = band._byte_high_frontier()
             live = band.occupied_pages() if band.lazy_compaction else None
             if live is not None:
                 e = band.entry_bytes_per_page
-                fixed = band.fixed_extent()
-                if band.grow_direction == "up":
-                    top = band.min_page_index + live
-                    if fixed is not None:
-                        top = max(top, fixed[1])
-                    packed = (band.min_page_index * e, top * e)
-                else:
-                    bottom = band.num_pages - live
-                    if fixed is not None:
-                        bottom = min(bottom, fixed[0])
-                    packed = (bottom * e, band.num_pages * e)
+                pages = band._packed_span(live, keep)
+                packed = (pages[0] * e, pages[1] * e)
                 if (low_byte, high_byte) != packed:
                     raise RuntimeError(
                         f"{name}: an urgent flush left {(low_byte, high_byte)}, "
@@ -2425,6 +2546,9 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         self._clear_inverse_history()
 
     def clear(self) -> None:
+        if self.forward_steps is not None:
+            # A retraction copy may still read pages the clear frees.
+            self.forward_steps.wait_copies()
         for member in self.members:
             member.clear()
         if self.state is not None:

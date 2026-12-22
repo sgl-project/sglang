@@ -15,6 +15,7 @@ import torch
 import sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe as fused_moe_module
 import sglang.srt.layers.quantization.fp8 as fp8_module
 from sglang.srt import runtime_context
+from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe_triton_config import (
     try_get_optimal_moe_config,
@@ -163,7 +164,7 @@ class TestFp8MoETpBlockRefine(CustomTestCase):
                 out = out[0] if isinstance(out, tuple) else out.hidden_states
             return model.experts.quant_method, out.float()
 
-    def _assert_ranks_match_tp1(self, backend, *, blocks, num_tokens):
+    def _assert_ranks_match_tp1(self, backend, *, blocks, num_tokens, tp_size=TP):
         from sglang.srt.layers.moe.topk import TopKConfig, select_experts
 
         torch.manual_seed(0)
@@ -179,9 +180,9 @@ class TestFp8MoETpBlockRefine(CustomTestCase):
 
         _, tp1 = self._forward(backend, shards, x, topk_output, tp_size=1, tp_rank=0)
         summed = torch.zeros_like(tp1)
-        for rank in range(TP):
+        for rank in range(tp_size):
             method, out = self._forward(
-                backend, shards, x, topk_output, tp_size=TP, tp_rank=rank
+                backend, shards, x, topk_output, tp_size=tp_size, tp_rank=rank
             )
             self.assertEqual(
                 (method.weight_block_size, method.w2_weight_block_size), blocks
@@ -208,6 +209,20 @@ class TestFp8MoETpBlockRefine(CustomTestCase):
         # must be refused, not dequantized with misplaced scales.
         with self.assertRaises(NotImplementedError):
             select_comparable_weight(method)
+
+    @unittest.skipUnless(
+        fp8_module.cutlass_fp8_supported(),
+        "Triton FP8 MoE forward needs native FP8 tensor cores",
+    )
+    def test_triton_refined_w2_tail(self):
+        """A 160-wide shard needs five GEMM2 scale columns with a K block of 32."""
+        with set_batch_invariant_mode(False):
+            self._assert_ranks_match_tp1(
+                MoeRunnerBackend.TRITON,
+                blocks=([32, BLOCK], [BLOCK, 32]),
+                num_tokens=33,
+                tp_size=4,
+            )
 
     @unittest.skipUnless(
         fp8_module.cutlass_fp8_supported(),
