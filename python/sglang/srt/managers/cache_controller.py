@@ -1667,9 +1667,16 @@ class HiCacheController:
         return need_size <= self.mem_pool_host.logical_size
 
     def free_prefetch_host_buffers(
-        self, operation: StorageOperation, host_indices: torch.Tensor
+        self,
+        operation: StorageOperation,
+        host_indices: torch.Tensor,
+        *,
+        defer_separate: bool = False,
     ) -> None:
         """Roll back a hit-sized host bounce before transfer ownership moves."""
+        if defer_separate:
+            self.append_host_mem_release(host_indices=host_indices)
+            return
         self.mem_pool_host.free(host_indices)
 
     def _storage_hit_query(self, operation) -> tuple[list[str], int]:

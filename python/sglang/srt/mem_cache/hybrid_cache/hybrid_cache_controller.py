@@ -1115,9 +1115,18 @@ class HybridCacheController(BaseHiCacheController):
         return host_indices, alloc_len
 
     def free_prefetch_host_buffers(
-        self, operation: StorageOperation, host_indices: torch.Tensor
+        self,
+        operation: StorageOperation,
+        host_indices: torch.Tensor,
+        *,
+        defer_separate: bool = False,
     ) -> None:
         """Roll back an unsubmitted prefetch's anchor and independent pools."""
+        if defer_separate and not uses_shared_host_layout(
+            self.mem_pool_host.anchor_entry.host_pool
+        ):
+            self.append_host_mem_release(host_indices=host_indices)
+            return
         pool_transfers = operation.pool_transfers or []
         self.mem_pool_host.free(host_indices)
         for transfer in pool_transfers:

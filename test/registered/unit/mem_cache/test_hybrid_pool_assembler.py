@@ -1293,6 +1293,167 @@ class TestPrefetchAuxStagingRollback(CustomTestCase):
         self.assertEqual(full_pool.available_size(), initial_avail)
         cache.revoke_pending_prefetch.assert_called_once_with(req)
 
+    def test_buffer_mode_aux_staging_shortfall_defers_release_for_separate_pools(self):
+        from queue import Queue
+        from unittest.mock import MagicMock
+
+        from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+
+        page_size = 4
+        hit_tokens = 2 * page_size
+        allocated = torch.arange(hit_tokens, dtype=torch.int64)
+        kv_pool = MagicMock()
+        kv_pool.page_size = page_size
+        kv_pool.logical_size = 64
+        kv_pool.shared_allocation_domain = None
+        kv_pool.alloc.return_value = allocated
+
+        cc = HybridCacheController.__new__(HybridCacheController)
+        cc.page_size = page_size
+        cc.host_memory_mode = "buffer_only"
+        cc.attn_cp_group = cc.attn_tp_group = cc.tp_group = None
+        cc.host_mem_release_queue = Queue()
+        cc.extra_host_mem_release_queues = {}
+        cc.mem_pool_host = HostPoolGroup(
+            [PoolEntry(PoolName.KV, kv_pool, None, None)]
+        )
+
+        req = CacheRequestHandle("req-separate", 0)
+        operation = PrefetchOperation(req, list(range(hit_tokens)), pool_transfers=[])
+        operation.hash_value = ["h0", "h1"]
+
+        cache = MagicMock()
+        cache.cache_controller = cc
+        cache.prefetch_threshold = page_size
+        cache.evict_host = lambda _: 0
+        cache._alloc_prefetch_aux_staging.return_value = False
+
+        pipeline = BufferModePipeline.__new__(BufferModePipeline)
+        pipeline._cache = cache
+        pipeline._prefetch_prefix_ctx = {req: ([], None, None, None)}
+        pipeline._defer_prefetch_for_host_capacity = MagicMock(return_value=False)
+        pipeline._queue_prefetch = MagicMock()
+        info = SimpleNamespace(operation=operation)
+
+        self.assertFalse(
+            pipeline.allocate_and_queue_prefetch(operation, info, hit_tokens, hit_tokens)
+        )
+        # Separate pools must keep deferred release rather than taking the KV
+        # host pool lock inline on every parked-hit retry tick.
+        kv_pool.free.assert_not_called()
+        queued = []
+        while not cc.host_mem_release_queue.empty():
+            queued.append(cc.host_mem_release_queue.get_nowait())
+        self.assertEqual(len(queued), hit_tokens // page_size)
+        self.assertTrue(torch.equal(torch.cat(queued), allocated))
+
+    def test_cache_mode_aux_staging_shortfall_defers_release_for_separate_pools(self):
+        from queue import Queue
+        from unittest.mock import MagicMock
+
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        page_size = 4
+        hit_tokens = 2 * page_size
+        allocated = torch.arange(hit_tokens, dtype=torch.int64)
+        kv_pool = MagicMock()
+        kv_pool.page_size = page_size
+        kv_pool.logical_size = 64
+        kv_pool.shared_allocation_domain = None
+        kv_pool.alloc.return_value = allocated
+
+        cc = HybridCacheController.__new__(HybridCacheController)
+        cc.page_size = page_size
+        cc.host_memory_mode = "cache"
+        cc.attn_cp_group = cc.attn_tp_group = cc.tp_group = None
+        cc.host_mem_release_queue = Queue()
+        cc.extra_host_mem_release_queues = {}
+        cc.prefetch_buffer = Queue()
+        cc.prefetch_hit_queue = Queue()
+        cc.ack_prefetch_queue = Queue()
+        cc.ack_backup_queue = Queue()
+        cc.mem_pool_host = HostPoolGroup(
+            [PoolEntry(PoolName.KV, kv_pool, None, None)]
+        )
+
+        req = CacheRequestHandle("req-cache-separate", 0)
+        operation = PrefetchOperation(req, list(range(hit_tokens)), pool_transfers=[])
+        operation.hash_value = ["h0", "h1"]
+        operation.storage_hit_count = hit_tokens
+        operation.storage_start = 0
+
+        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache.host_memory_mode = "cache"
+        cache.buffer_pipeline = None
+        cache.cache_controller = cc
+        cache.tree_core = SimpleNamespace(page_size=page_size)
+        cache.prefetch_threshold = page_size
+        cache.enable_storage_metrics = False
+        cache.storage_metrics_collector = None
+        cache.pp_size = 1
+        cache.evict_host = lambda _: 0
+        cache._alloc_prefetch_aux_staging = MagicMock(return_value=False)
+        cache._finish_storage_prefetch = MagicMock()
+        cache.revoke_pending_prefetch = MagicMock()
+        cache.storage_prefetch_retries = MagicMock()
+        cache._log_storage_prefetch_deferred = MagicMock()
+        cache._invalidate_absent_from_hit_query = MagicMock()
+        cache._record_storage_swa_gap = MagicMock()
+        cache._record_storage_prefetch_hit = MagicMock()
+        cache._check_hybrid_prefetch_result = MagicMock(return_value=False)
+        cache._prefetch_rotation_base = lambda *_: None
+        info = SimpleNamespace(
+            operation=operation,
+            rotation_base=None,
+            comp_xfers={},
+            anchor_node_id=0,
+            prefetch_key=None,
+        )
+        cache.ongoing_prefetch = {req: info}
+
+        cc.prefetch_hit_queue.put(operation)
+        cache._drain_storage_control_queues_impl(
+            n_storage_hit=1,
+            n_ack_prefetch=0,
+            n_backup=0,
+            n_release=0,
+            extra_release_counts={},
+            log_metrics=False,
+        )
+
+        kv_pool.free.assert_not_called()
+        queued = []
+        while not cc.host_mem_release_queue.empty():
+            queued.append(cc.host_mem_release_queue.get_nowait())
+        self.assertEqual(len(queued), hit_tokens // page_size)
+        self.assertTrue(torch.equal(torch.cat(queued), allocated))
+        cache.revoke_pending_prefetch.assert_called_once_with(req)
+
+    def test_base_controller_free_prefetch_host_buffers_defer_separate(self):
+        from queue import Queue
+        from unittest.mock import MagicMock
+
+        from sglang.srt.managers.cache_controller import HiCacheController
+
+        page_size = 4
+        indices = torch.arange(2 * page_size, dtype=torch.int64)
+        cc = HiCacheController.__new__(HiCacheController)
+        cc.mem_pool_host = MagicMock(page_size=page_size)
+        cc.host_mem_release_queue = Queue()
+        op = SimpleNamespace()
+
+        cc.free_prefetch_host_buffers(op, indices, defer_separate=True)
+        cc.mem_pool_host.free.assert_not_called()
+        queued = [
+            cc.host_mem_release_queue.get_nowait(),
+            cc.host_mem_release_queue.get_nowait(),
+        ]
+        self.assertTrue(cc.host_mem_release_queue.empty())
+        self.assertTrue(torch.equal(torch.cat(queued), indices))
+
+        cc.free_prefetch_host_buffers(op, indices)
+        cc.mem_pool_host.free.assert_called_once_with(indices)
+
 
 if __name__ == "__main__":
     unittest.main()

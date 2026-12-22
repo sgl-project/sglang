@@ -4576,7 +4576,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 return True
             if not self._alloc_prefetch_aux_staging(info, aux_hit_tokens):
                 # Same outcome as a KV shortfall: nothing stays staged.
-                cc.free_prefetch_host_buffers(operation, host_indices)
+                cc.free_prefetch_host_buffers(
+                    operation, host_indices, defer_separate=True
+                )
                 self._finish_storage_prefetch(
                     request, fulfilled_tokens=0, reason="host_capacity"
                 )
