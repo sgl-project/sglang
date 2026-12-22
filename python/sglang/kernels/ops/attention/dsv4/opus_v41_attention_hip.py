@@ -148,6 +148,141 @@ def _rows(cache: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     return values, rows[:, data:]
 
 
+def _two_source_csr(
+    n: int,
+    device: torch.device,
+    k_cache: torch.Tensor,
+    indices: torch.Tensor,
+    topk_length: torch.Tensor,
+    extra_k_cache: Optional[torch.Tensor],
+    extra_indices: Optional[torch.Tensor],
+    extra_topk_length: Optional[torch.Tensor],
+    csr_cache: Optional[dict],
+):
+    """((swa values, scales, CSR indices, indptr), (compressed ...)): the SWA cache as the
+    extend source, the compressed cache (or an empty list on the SWA rows) as the prefix."""
+    swa_values, swa_scales = _rows(k_cache)
+    key = (
+        "opus_swa_csr",
+        indices.data_ptr(),
+        tuple(indices.shape),
+        topk_length.data_ptr(),
+    )
+    swa_csr = csr_cache.get(key) if csr_cache is not None else None
+    if swa_csr is None:
+        swa_csr = dense_to_csr(indices.reshape(n, -1), topk_length)
+        if csr_cache is not None:
+            csr_cache[key] = swa_csr
+    swa_idx, swa_ptr = swa_csr
+    if extra_k_cache is not None:
+        prefix_values, prefix_scales = _rows(extra_k_cache)
+        prefix_idx, prefix_ptr = dense_to_csr(
+            extra_indices.reshape(n, -1), extra_topk_length
+        )
+    else:
+        prefix_values, prefix_scales = swa_values, swa_scales
+        prefix_idx = swa_idx[:1]
+        prefix_ptr = torch.zeros(n + 1, dtype=torch.int32, device=device)
+    return (
+        (swa_values, swa_scales, swa_idx, swa_ptr),
+        (prefix_values, prefix_scales, prefix_idx, prefix_ptr),
+    )
+
+
+@functools.cache
+def aiter_fused_norm_rope_attn_rope_cast():
+    """aiter's fused Q RoPE + two-source MXFP8 sparse attention + inverse RoPE + group32
+    MXFP8 output, or None on an aiter without it."""
+    try:
+        from aiter.ops.fused_norm_rope_attn_rope_cast import (
+            fused_norm_rope_attn_rope_cast,
+        )
+    except ImportError:
+        return None
+    return fused_norm_rope_attn_rope_cast
+
+
+def opus_v41_fused_attention_supported(
+    q: torch.Tensor, k_cache: torch.Tensor, extra_k_cache: Optional[torch.Tensor]
+) -> bool:
+    """Whether opus_v41_fused_attention_rope_cast takes this call: MXFP8 caches on both
+    sources (the fused entry reads no FP4 rows) and a head count it was built for."""
+    if aiter_fused_norm_rope_attn_rope_cast() is None:
+        return False
+    from aiter.ops.fused_norm_rope_attn_rope_cast import (
+        is_fused_norm_rope_attn_rope_cast_supported,
+    )
+
+    mxfp8 = KVLayout.V41_NEW.bytes_per_token
+    return (
+        q.dtype == torch.bfloat16
+        and q.shape[-1] == 512
+        and k_cache.shape[-1] == mxfp8
+        and (extra_k_cache is None or extra_k_cache.shape[-1] == mxfp8)
+        and is_fused_norm_rope_attn_rope_cast_supported(q.shape[-2], 512)
+    )
+
+
+def opus_v41_fused_attention_rope_cast(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    indices: torch.Tensor,
+    topk_length: torch.Tensor,
+    attn_sink: Optional[torch.Tensor],
+    softmax_scale: float,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    positions: torch.Tensor,
+    extra_k_cache: Optional[torch.Tensor] = None,
+    extra_indices: Optional[torch.Tensor] = None,
+    extra_topk_length: Optional[torch.Tensor] = None,
+    csr_cache: Optional[dict] = None,
+    q_is_rotated: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """opus_v41_sparse_attention followed by the wo_a front end in one aiter launch:
+    returns the inverse-RoPE'd attention output as fp8 [n, h/8, 4096] codes and uint8
+    e8m0 [n, h/8, 128] group32 scales, the operands of the block32 wo_a GEMM.
+    cos/sin are bf16 [P, 32] adjacent-pair tables and positions [n] index them."""
+    n, h, d = q.shape
+    if n == 0:
+        return (
+            torch.empty((0, h // 8, 8 * d), dtype=torch.float8_e4m3fn, device=q.device),
+            torch.empty((0, h // 8, 8 * d // 32), dtype=torch.uint8, device=q.device),
+        )
+    (
+        (swa_values, swa_scales, swa_idx, swa_ptr),
+        (prefix_values, prefix_scales, prefix_idx, prefix_ptr),
+    ) = _two_source_csr(
+        n,
+        q.device,
+        k_cache,
+        indices,
+        topk_length,
+        extra_k_cache,
+        extra_indices,
+        extra_topk_length,
+        csr_cache,
+    )
+    out, out_scale, _ = aiter_fused_norm_rope_attn_rope_cast()(
+        q.contiguous(),
+        prefix_values,
+        prefix_scales,
+        prefix_idx,
+        prefix_ptr,
+        swa_values,
+        swa_scales,
+        swa_idx,
+        swa_ptr,
+        attn_sink.float().contiguous() if attn_sink is not None else None,
+        softmax_scale,
+        cos=cos,
+        sin=sin,
+        positions=positions.reshape(-1),
+        q_is_rotated=q_is_rotated,
+    )
+    return out, out_scale.view(torch.uint8)
+
+
 @functools.cache
 def aiter_mla_sparse_prefill_v41():
     """aiter's opus ``mla_sparse_prefill_v41`` (aiter #6675 and later); raises ImportError
@@ -186,28 +321,20 @@ def opus_v41_sparse_attention(
         q8, q_scale = fp8_grid_quantize(q.reshape(n * h, d))
     q8 = q8.view(n, h, d)
     q_scale = q_scale.view(n, h, d // 32)
-    swa_values, swa_scales = _rows(k_cache)
-    key = (
-        "opus_swa_csr",
-        indices.data_ptr(),
-        tuple(indices.shape),
-        topk_length.data_ptr(),
+    (
+        (swa_values, swa_scales, swa_idx, swa_ptr),
+        (prefix_values, prefix_scales, prefix_idx, prefix_ptr),
+    ) = _two_source_csr(
+        n,
+        q.device,
+        k_cache,
+        indices,
+        topk_length,
+        extra_k_cache,
+        extra_indices,
+        extra_topk_length,
+        csr_cache,
     )
-    swa_csr = csr_cache.get(key) if csr_cache is not None else None
-    if swa_csr is None:
-        swa_csr = dense_to_csr(indices.reshape(n, -1), topk_length)
-        if csr_cache is not None:
-            csr_cache[key] = swa_csr
-    swa_idx, swa_ptr = swa_csr
-    if extra_k_cache is not None:
-        prefix_values, prefix_scales = _rows(extra_k_cache)
-        prefix_idx, prefix_ptr = dense_to_csr(
-            extra_indices.reshape(n, -1), extra_topk_length
-        )
-    else:
-        prefix_values, prefix_scales = swa_values, swa_scales
-        prefix_idx = swa_idx[:1]
-        prefix_ptr = torch.zeros(n + 1, dtype=torch.int32, device=q.device)
     return mla_sparse_prefill_v41(
         q8,
         q_scale,
