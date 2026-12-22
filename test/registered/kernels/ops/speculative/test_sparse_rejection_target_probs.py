@@ -1,3 +1,4 @@
+import math
 import sys
 import types
 from unittest.mock import patch
@@ -136,6 +137,34 @@ def test_a_tie_wider_than_the_window_depends_on_whether_the_batch_is_compact():
     assert torch.equal(alone, compact_peer)
     assert (alone > 0).sum(-1).eq(160).all()
     assert (dense_peer > 0).sum(-1).eq(256).all()
+
+
+def test_a_top_p_boundary_group_differs_from_dense_only_at_the_exact_boundary():
+    """Weights 1 (x12), 1/2 (x7) and 1/4 (x2) put the seven half-weight tokens exactly
+    at the top_p=0.75 cutoff, where the rescaled FP32 threshold may drop the group that
+    the dense cutoff keeps. One FP32 step to either side the two paths agree."""
+    vocab_size = 151936
+    logits = torch.full((ROWS_PER_REQUEST, vocab_size), float("-inf"), device="cuda")
+    logits[:, :12] = 0.0
+    logits[:, 12:19] = -math.log(2.0)
+    logits[:, 19:21] = -math.log(4.0)
+
+    def supports(top_p):
+        info = _sampling_info([19], [top_p], [1.0])
+        sparse = _sparse_rejection_target_probs(logits, info, ROWS_PER_REQUEST) > 0
+        return sparse, _dense_target_probs(logits, info) > 0
+
+    boundary = torch.tensor(0.75)
+    for neighbor in (0.0, 1.0):
+        top_p = torch.nextafter(boundary, torch.tensor(neighbor)).item()
+        sparse, dense = supports(top_p)
+        assert torch.equal(sparse, dense), top_p
+
+    sparse, dense = supports(0.75)
+    assert not (sparse & ~dense).any()
+    kept = sparse.sum(-1)
+    assert ((kept == 12) | (kept == 19)).all()
+    assert dense.sum(-1).eq(19).all()
 
 
 @pytest.mark.parametrize(
