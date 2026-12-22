@@ -7,7 +7,7 @@ from torch.nn.parameter import Parameter
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import (
     NPUACLFormat,
-    is_ascend_950,
+    is_npu_arch35,
     npu_format_cast,
 )
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
@@ -1322,6 +1322,15 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
     gmm1 quantizes only when no activation scales were supplied.
     """
 
+    # DeepEP low-latency dispatch quantizes activations to MXFP8 (E8M0 block
+    # scales); normal dispatch stays BF16 because Ascend 950 MXFP8 normal
+    # dispatch is intranode-only, which also preserves multi-node prefill when
+    # ``deepep-mode=auto``.
+    DISPATCHER_QUANT_CONFIG = {
+        "normal_dispatcher_output_dtype": "bf16",
+        "low_latency_dispatcher_output_dtype": "mxfp8",
+    }
+
     def __init__(self, weight_prefix: str):
         super().__init__(quant_config=None)
         if weight_prefix == "w13":
@@ -1412,15 +1421,14 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
             dispatcher_dtype = "bf16" if get_moe_a2a_backend().is_deepep() else "mxfp8"
             self._set_moe_dispatch_dtype(layer, dispatcher_dtype)
             # Ascend 950+ only: DeepEP low-latency dispatch outputs MXFP8
-            # directly, saving one activation requant. SoC-gated; 910B/910C
-            # and non-NPU backends keep the upstream dtype path.
-            if get_moe_a2a_backend().is_deepep() and is_ascend_950():
-                layer.dispatcher.set_quant_config(
-                    {
-                        "normal_dispatcher_output_dtype": "bf16",
-                        "low_latency_dispatcher_output_dtype": "mxfp8",
-                    }
-                )
+            # directly, saving one activation requant.
+            if (
+                weight_prefix == "w13"
+                and get_moe_a2a_backend().is_deepep()
+                and is_npu_arch35()
+                and hasattr(layer, "dispatcher")
+            ):
+                layer.dispatcher.set_quant_config(dict(self.DISPATCHER_QUANT_CONFIG))
 
     def apply_fused_gmm1_swiglu(
         self,
@@ -1443,6 +1451,11 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
         """
         if pertoken_scale is None:
             hidden_states, pertoken_scale = self.hidden_states_quantizer(hidden_states)
+        else:
+            # Incoming MXFP8 scales may be flat or already pair-split.
+            pertoken_scale = pertoken_scale.reshape(
+                hidden_states.shape[0], hidden_states.shape[1] // 64, 2
+            )
 
         e8m0_dtype = _require_e8m0_dtype()
         return self.matmul.forward(
