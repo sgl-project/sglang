@@ -363,6 +363,12 @@ def test_split_kv_combine_query_bound():
         )
         torch.testing.assert_close(out, expected_out, atol=0, rtol=0)
         torch.testing.assert_close(lse, expected_lse, atol=0, rtol=0)
+        # Independent reference: the log-sum-exp merge of the splits.
+        ref_lse = torch.logsumexp(partial_lse, dim=0)
+        weights = torch.exp(partial_lse - ref_lse).unsqueeze(-1)
+        ref_out = (weights * partial_out).sum(dim=0).to(out.dtype)
+        torch.testing.assert_close(lse, ref_lse, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(out, ref_out, atol=1e-2, rtol=1e-2)
 
     combine(3)
     assert_matches_unbounded()
