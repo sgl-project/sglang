@@ -859,15 +859,16 @@ class DFlashWorkerV2(BaseSpecWorker):
             if model_block_size is None:
                 model_block_size = getattr(self.draft_model, "block_size", None)
             if model_block_size is not None and int(model_block_size) != int(
-                self.block_size
+                self._resolve_draft_block_size()
             ):
                 logger.warning(
                     "DFLASH block size mismatch: using speculative_num_draft_tokens=%s but draft config block_size=%s.",
                     self.block_size,
                     model_block_size,
                 )
+        self.draft_block_size = self._resolve_draft_block_size()
         with draft_model_scope():
-            self.draft_model.set_block_size(self.block_size)
+            self.draft_model.set_block_size(self.draft_block_size)
         self.speculative_num_draft_tokens = int(self.block_size)
         if self._is_domino and self.block_size <= 1:
             raise ValueError(
@@ -933,7 +934,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._selector_sample: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         self._draft_seq_lens_cpu_buf: Optional[torch.Tensor] = None  # [cap_bs] on CPU
         self._draft_block_spec_info = make_draft_block_spec_info(
-            draft_token_num=int(self.block_size), device=self.device
+            draft_token_num=self.draft_block_size, device=self.device
         )
         self._draft_greedy_gathered_max_buf: Optional[torch.Tensor] = None
         self._draft_greedy_gathered_ids_buf: Optional[torch.Tensor] = None
@@ -1258,6 +1259,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self.draft_kv_ring is not None:
             return HiCacheDraftPlan()
         return super()._build_hicache_draft_plan()
+
+    def _resolve_draft_block_size(self) -> int:
+        return int(self.block_size)
 
     def init_attention_backends(self):
         if not self._hosts_draft:
@@ -3844,6 +3848,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         block_size = int(self.block_size)
+        draft_block_size = self.draft_block_size
         self._ensure_draft_block_buffers(bs)
         assert self._draft_block_ids_buf is not None
         assert self._draft_block_positions_buf is not None
@@ -3924,6 +3929,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
         self._fill_draft_block(batch, block_ids)
 
+        draft_ids = block_ids[:, :draft_block_size]
         draft_mask_embedding = getattr(self.draft_model, "mask_embedding", None)
         if draft_mask_embedding is not None:
             anchor_ids = block_ids[:, :1]
@@ -3938,7 +3944,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             mask_embeds = (
                 draft_mask_embedding.to(anchor_embed.dtype)
                 .view(1, 1, -1)
-                .expand(bs, block_size - 1, -1)
+                .expand(bs, draft_block_size - 1, -1)
             )
             noise_embedding = torch.cat((anchor_embed, mask_embeds), dim=1)
         else:
@@ -3946,10 +3952,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 # A borrowed embedding may use target-wide collectives, while
                 # other DP replicas are idle or looking up different token IDs.
                 noise_embedding = torch.nn.functional.embedding(
-                    block_ids, self._full_embed_gpu
+                    draft_ids, self._full_embed_gpu
                 )
             else:
-                noise_embedding = embed_module(block_ids)
+                noise_embedding = embed_module(draft_ids)
             if self._noise_embed_scale != 1.0:
                 noise_embedding = noise_embedding * self._noise_embed_scale
         input_embeds = self._condition_draft_embeds(
@@ -3999,7 +4005,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             if batch.seq_lens_cpu is not None:
                 # Host bound = committed prefix + one verify block.
                 seq_lens_cpu.copy_(batch.seq_lens_cpu)
-                seq_lens_cpu.add_(block_size)
+                seq_lens_cpu.add_(draft_block_size)
                 draft_seq_lens_sum = int(seq_lens_cpu.sum())
             elif draft_input.nxt_kv_lens_cpu is not None:
                 # GPU-only backend: reserved is a safe over-estimate.
@@ -4014,23 +4020,23 @@ class DFlashWorkerV2(BaseSpecWorker):
         forward_batch = ForwardBatch(
             forward_mode=ForwardMode.TARGET_VERIFY,
             batch_size=bs,
-            input_ids=block_ids.flatten(),
+            input_ids=draft_ids.flatten(),
             req_pool_indices=batch.req_pool_indices,
             seq_lens=draft_seq_lens,
             out_cache_loc=verify_out_cache_loc,
             seq_lens_sum=draft_seq_lens_sum,
             seq_lens_cpu=seq_lens_cpu,
-            positions=positions,
+            positions=positions_2d[:, :draft_block_size].reshape(-1),
             input_embeds=input_embeds,
             spec_algorithm=SpeculativeAlgorithm.DFLASH,
             spec_info=self._draft_block_spec_info,
             capture_hidden_mode=CaptureHiddenMode.NULL,
             num_token_non_padded=(
-                torch.full((), bs * block_size, dtype=torch.int32, device=device)
+                torch.full((), bs * draft_block_size, dtype=torch.int32, device=device)
                 if enable_num_token_non_padded()
                 else None
             ),
-            global_num_token_non_padded_cpu=bs * block_size,
+            global_num_token_non_padded_cpu=bs * draft_block_size,
             can_run_decode_cuda_graph=batch.can_run_decode_cuda_graph,
         )
         # The draft block writes the whole window. A compact draft reads its
@@ -4041,12 +4047,16 @@ class DFlashWorkerV2(BaseSpecWorker):
                 draft_translator,
                 seq_lens=draft_seq_lens,
                 seq_lens_cpu=seq_lens_cpu,
-                read_extent=block_size,
+                read_extent=draft_block_size,
             )
-            if self.use_compact_draft_cache
+            if self.use_compact_draft_cache or draft_block_size != block_size
             else iteration_ids
         )
-        draft_plan.bind(forward_batch, draft_translator)
+        draft_plan.bind(
+            forward_batch,
+            draft_translator,
+            cols=slice(0, draft_block_size) if draft_block_size != block_size else None,
+        )
         if self.draft_kv_ring is not None:
             if ring_block_locs is None:
                 ring_block_locs = self.draft_kv_ring.block_locs(
