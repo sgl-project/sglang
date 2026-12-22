@@ -28,8 +28,10 @@ from huggingface_hub import snapshot_download
 from safetensors.torch import load_file
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.models.qwen3 import Qwen3ForCausalLM
+from sglang.srt.runtime_context import get_model
 
 # The adapter the reference model loads first.
 _DEFAULT_TASK = "retrieval"
@@ -39,7 +41,13 @@ def _resolve_adapter_dir(*, name_or_path: str, task: str) -> str:
     if os.path.isdir(name_or_path):
         root = name_or_path
     else:
-        root = snapshot_download(name_or_path, allow_patterns=[f"adapters/{task}/*"])
+        # Same revision and cache as the base weights, so the adapter matches them.
+        root = snapshot_download(
+            name_or_path,
+            revision=get_model().revision,
+            cache_dir=get_model().download_dir,
+            allow_patterns=[f"adapters/{task}/*"],
+        )
     return os.path.join(root, "adapters", task)
 
 
@@ -66,12 +74,23 @@ def _load_lora_deltas(adapter_dir: str) -> Dict[str, torch.Tensor]:
 
 
 class JinaEmbeddingsV5Model(Qwen3ForCausalLM):
+    _derived_weight_cache_error = (
+        "Online weight updates are not supported for jina-embeddings-v5: the task "
+        "adapter is merged into the base weights at load; restart the server instead."
+    )
+
     def __init__(
         self,
         config: PretrainedConfig,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
     ) -> None:
+        # A presharded cache is keyed by shapes only, so it would replay another task's merge.
+        if get_model().load_format.lower() == LoadFormat.PRESHARDED.value:
+            raise ValueError(
+                "jina-embeddings-v5 does not support --load-format presharded: the "
+                "cached weights already contain one task's merged adapter."
+            )
         super().__init__(config, quant_config=quant_config, prefix=prefix)
         self.task = getattr(config, "default_task", None) or _DEFAULT_TASK
         if self.task not in config.task_names:
