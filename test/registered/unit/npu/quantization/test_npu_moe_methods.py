@@ -1203,6 +1203,10 @@ class TestMXFP8Method(CustomTestCase):
             ],
             "mxfp8",
         )
+        # The layer attribute stays in sync with the config's normal mode.
+        self.assertEqual(
+            moe_mod.ascend_dispatch.get_dispatch_dtype(layer).value, "bf16"
+        )
 
     def test_process_weights_deepep_without_dispatcher_does_not_raise(self):
         # The shared _Layer stand-in carries no dispatcher attribute; the
@@ -1230,7 +1234,11 @@ class TestMXFP8Method(CustomTestCase):
             moe_mod.ascend_dispatch.get_dispatch_dtype(layer).value, "bf16"
         )
 
-    def test_process_weights_deepep_non_arch35_skips_dispatcher_config(self):
+    def test_process_weights_deepep_non_arch35_keeps_base_dispatch_selection(self):
+        # Non-arch35 keeps the base per-mode selection: only the single-key
+        # dispatcher_output_dtype write happens, never the arch35 two-key
+        # DISPATCHER_QUANT_CONFIG (whose low_latency=mxfp8 would requant on
+        # SoCs that dispatch BF16).
         with _PatchRuntime():
             method = NPUMXFP8MoEMethod("w13")
         layer = _Layer(
@@ -1251,7 +1259,9 @@ class TestMXFP8Method(CustomTestCase):
             patch.object(moe_mod, "is_npu_arch35", MagicMock(return_value=False)),
         ):
             method.process_weights_after_loading(layer, "w13")
-        layer.dispatcher.set_quant_config.assert_not_called()
+        layer.dispatcher.set_quant_config.assert_called_once_with(
+            {"dispatcher_output_dtype": "bf16"}
+        )
 
     def test_apply_fused_quantizes_when_scale_missing(self):
         with _PatchRuntime():

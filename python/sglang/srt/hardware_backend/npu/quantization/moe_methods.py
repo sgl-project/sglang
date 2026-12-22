@@ -1416,19 +1416,31 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
         if weight_prefix == "w13":
             from sglang.srt.layers.moe import get_moe_a2a_backend
 
-            # The online/ModelSlim loading path retains BF16 DeepEP dispatch;
-            # checkpoint-specific adapters may select MXFP8 per mode instead.
-            dispatcher_dtype = "bf16" if get_moe_a2a_backend().is_deepep() else "mxfp8"
-            self._set_moe_dispatch_dtype(layer, dispatcher_dtype)
-            # Ascend 950+ only: DeepEP low-latency dispatch outputs MXFP8
-            # directly, saving one activation requant.
+            # Ascend 950+ DeepEP: configure both dispatch modes in one
+            # guarded write — normal stays BF16 (950 MXFP8 normal dispatch
+            # is intranode-only, preserving multi-node prefill), low
+            # latency gets MXFP8 directly (saves one activation requant).
+            # Other paths keep the base per-mode dtype selection below.
             if (
-                weight_prefix == "w13"
-                and get_moe_a2a_backend().is_deepep()
+                get_moe_a2a_backend().is_deepep()
                 and is_npu_arch35()
                 and hasattr(layer, "dispatcher")
             ):
+                # Keep the layer attribute in sync with the config's normal
+                # mode (BF16, matching the base DeepEP selection) for any
+                # get_dispatch_dtype consumer; the dispatcher gets both modes
+                # in a single write instead of a redundant single-key write
+                # followed by the full config.
+                ascend_dispatch.set_dispatch_dtype(layer, "bf16")
                 layer.dispatcher.set_quant_config(dict(self.DISPATCHER_QUANT_CONFIG))
+            else:
+                # The online/ModelSlim loading path retains BF16 DeepEP
+                # dispatch; checkpoint-specific adapters may select MXFP8
+                # per mode instead.
+                dispatcher_dtype = (
+                    "bf16" if get_moe_a2a_backend().is_deepep() else "mxfp8"
+                )
+                self._set_moe_dispatch_dtype(layer, dispatcher_dtype)
 
     def apply_fused_gmm1_swiglu(
         self,
