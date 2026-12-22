@@ -367,25 +367,23 @@ def _rowgroup_plan(
         make_fp4_mqa_plan,
     )
 
-    # On gfx950 (256 CUs), for speculative verify (L=6, page_size=64):
+    # On gfx950 (256 CUs), for speculative verify (L=6, page_size in {8, 64}):
     # - H=32 with static graph max_seq_len <= 131072 (Kimi-K3.1 DCP8): at real
-    #   AgentX C48 contexts (128K..673K global / 16K..84K local, run 2004884),
-    #   rows_per_wave=1 re-reads KV pages 6x and regresses +0.09..+0.13 ms/step,
-    #   while default rows_per_wave=6, num_warps=8, workgroups=256 with out_nt=True
-    #   (non-temporal streaming stores for the 44+ MiB/layer logits buffer) is
-    #   bit-exact and beats both default (-0.02..-0.04 ms) and r1w6 (-0.12..-0.17 ms)
-    #   across B=16..40 while preserving L2 for KV/weights.
-    # - H=64 with max_seq_len <= 4096: avoids default_workgroups capping CTAs to B,
-    #   bit-exact (max_diff=0.0), -0.075..-0.197 ms/step on MI355X.
+    #   AgentX C48 contexts (201K uniform & 6K..84K skewed, MI355X run 2005203),
+    #   pages_per_block=8 with kv_nt=True and out_nt=True is bit-exact and beats
+    #   both default (-0.06..-0.07 ms at page_size=8, -0.04..-0.06 ms at page_size=64)
+    #   and out_nt-only across B=16..28 while avoiding MALL thrash.
+    # - H=64 with max_seq_len <= 4096 (page_size=64): avoids default_workgroups
+    #   capping CTAs to B, bit-exact (max_diff=0.0), -0.075..-0.197 ms/step on MI355X.
     plan_kwargs = {}
     if (
-        page_size == 64
+        page_size in (8, 64)
         and max_qlen == 6
         and os.environ.get("SGLANG_ROCM_FP4_MQA_WIDE_PLAN", "1") != "0"
     ):
         if heads == 32 and max_seq_len <= 131072 and 4 <= num_seqs <= 48:
-            plan_kwargs = dict(out_nt=True)
-        elif heads == 64 and max_seq_len <= 4096 and 4 <= num_seqs <= 24:
+            plan_kwargs = dict(pages_per_block=8, kv_nt=True, out_nt=True)
+        elif page_size == 64 and heads == 64 and max_seq_len <= 4096 and 4 <= num_seqs <= 24:
             plan_kwargs = dict(rows_per_wave=1, num_warps=6, workgroups=256)
 
     return make_fp4_mqa_plan(

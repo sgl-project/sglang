@@ -1478,7 +1478,7 @@ struct DownWsA4I8Cfg {
 };
 
 template <int BM, int NW, int KS>
-__global__ __launch_bounds__(NW * 64, (BM <= 64 ? 4 : 1)) void down_ws_a4w4_i8_kernel(const DownParams p) {
+__global__ __launch_bounds__(NW * 64, ((BM <= 64 || KS == 3) ? 4 : 1)) void down_ws_a4w4_i8_kernel(const DownParams p) {
   using C = DownWsA4I8Cfg<BM, NW, KS>;
   constexpr int RT = C::RT, NTILE = C::NTILE, K1 = C::K1;
 

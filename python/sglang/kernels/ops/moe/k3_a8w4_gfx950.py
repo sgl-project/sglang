@@ -348,9 +348,9 @@ def k3_a4w4_moe(
         float(linear_beta),
     )
     dev = inter.device
-    # On MI355X (run 2004887), seg_blocks=3 saves -2.3 ms at 4K (bm=64) and
-    # -1.9..-3.2 ms at 16K (bm=128), while seg_blocks=2 stays fastest at 24K.
-    seg_blocks = 3 if num_tokens <= 16384 else _DOWN_A4W4_HOT_SEG_BLOCKS
+    # On MI355X (runs 2004887 & 2005218), seg_blocks=3 wins at 4K (bm=64, -2.3 ms),
+    # 16K (bm=128, -1.9..-3.2 ms), and 24K with real K3.1 skew (bm=128, -1.61 ms).
+    seg_blocks = 3 if num_tokens <= 24576 else _DOWN_A4W4_HOT_SEG_BLOCKS
     max_items = -(-expert_ids.shape[0] // seg_blocks) + w2.shape[0]
     work = torch.empty(4 * (1 + max_items), dtype=torch.int32, device=dev)
     y_i8, y_sc = _get_a4w4_y_i8_bufs(dev, sorted_ids.shape[0], w2.shape[1])
