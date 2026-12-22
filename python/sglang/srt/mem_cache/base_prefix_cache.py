@@ -871,6 +871,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         auxiliary-only load or a recompute fallback."""
         raise NotImplementedError()
 
+    def replacement_load(self, req: Req) -> KVDemand | None:
+        """Extra destinations before releasing a parked row, if known."""
+        return None
+
     def load_back_is_cache_owned(self) -> bool:
         """Whether the slots loaded by ``init_load_back`` belong to this cache.
 

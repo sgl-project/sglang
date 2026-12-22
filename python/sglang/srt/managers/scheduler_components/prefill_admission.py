@@ -677,6 +677,10 @@ class PrefillAdder:
         """Add the unfinished chunked request's next chunk; returns it while it is
         unfinished. A 0-token chunk is a skip: it runs nothing and holds its rest;
         a chunk that finds no room waits and closes this pass."""
+        with self.memory_budget.continuation(req):
+            return self._add_chunked_req(req, chunk_tokens, truncation_align_size)
+
+    def _add_chunked_req(self, req, chunk_tokens, truncation_align_size):
         if chunk_tokens == 0:
             # Its rest is priced at the chunks later passes will cut it into.
             new_len, chunk_limit = 0, self.chunk_budget(req)

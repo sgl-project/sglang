@@ -3235,12 +3235,14 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
     def is_backuped(self, node_id: NodeId) -> bool:
-        return self.tree_core.is_backuped(node_id)
+        return not is_virtual_node(node_id) and self.tree_core.is_backuped(node_id)
 
     def is_root(self, node_id: NodeId) -> bool:
-        return self.tree_core.is_root(node_id)
+        return not is_virtual_node(node_id) and self.tree_core.is_root(node_id)
 
     def get_last_hash_value(self, node_id: NodeId) -> Optional[str]:
+        if is_virtual_node(node_id):
+            return None
         return self.tree_core.get_last_hash_value(node_id)
 
     def get_prefix_hash_values(self, node_id: NodeId) -> list[str]:
@@ -5646,6 +5648,21 @@ class UnifiedRadixCache(BasePrefixCache):
                 return None
 
         return 0, last_best_match_device_node_id
+
+    def replacement_load(self, req: Req) -> KVDemand | None:
+        """What a local restore takes before the extension can reuse old pages."""
+        if self.linker is not None or self.buffer_pipeline is not None:
+            return None
+        # HiCache writes the working slot supplied by the request. Only a
+        # device tree copy needs an additional state slot. FULL and window
+        # transfers have their own destinations even for host-only state.
+        return KVDemand(
+            full_tokens=req.host_hit_length,
+            window_tokens=dict(req.window_host_hit_lengths),
+            state_slots=0
+            if self._mamba_host_only_checkpoint()
+            else req.mamba_host_hit_length,
+        )
 
     def load_back_is_cache_owned(self) -> bool:
         # Linker-loaded slots stay request-owned until the load succeeds.

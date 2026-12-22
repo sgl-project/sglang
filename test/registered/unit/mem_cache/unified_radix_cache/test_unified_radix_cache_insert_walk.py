@@ -14,7 +14,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
     TreeLock,
 )
-from sglang.srt.mem_cache.common import release_kv_cache
+from sglang.srt.mem_cache.common import release_kv_cache, storage_prefetch_end
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeDeviceKV,
@@ -1097,6 +1097,9 @@ class TestStreamingSessionLockLifecycle(
         req = self._turn(list(range(1, 8)), session)
         req.init_next_round_input(cache)
         self.assertLessEqual(req.prefix_len, 7 - self.cfg.sliding_window_size)
+        self.assertEqual(
+            storage_prefetch_end(cache, req, 6), 7 - self.cfg.sliding_window_size
+        )
         self.assertIs(cache.session.slots["s"], slot)
         self.assertFalse(req.kv.holds_kv)
         cache.session.release_session("s")
@@ -1119,6 +1122,10 @@ class TestStreamingSessionLockLifecycle(
         req.init_next_round_input(cache)
         self.assertIn("s", cache.session.slots)
         self.assertEqual(req.prefix_len, 8)
+        # Neither L3 host mode can hash a session's private node.
+        self.assertFalse(cache.is_root(req.last_host_node))
+        self.assertFalse(cache.is_backuped(req.last_host_node))
+        self.assertIsNone(cache.get_last_hash_value(req.last_host_node))
 
         cache.session.release_session("s")
         cache.sanity_check()

@@ -42,6 +42,8 @@ from sglang.srt.mem_cache.prefill_plan import GridPolicy, PrefillCuts
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.mem_cache.unified_cache.components.mamba import MambaComponent
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
 from sglang.srt.observability.req_time_stats import RequestStage, SchedulerReqTimeStats
 from sglang.srt.runtime_context import get_context
@@ -130,6 +132,7 @@ class TestPrefillAdder(CustomTestCase):
         tree_cache.buffer_pipeline = None
         tree_cache.window_checkpoint_interval.return_value = 0
         tree_cache.window_reprefill_tail_tokens.return_value = 0
+        tree_cache.is_session_owned.return_value = False
         tree_cache.logical_page_size = 1
         return tree_cache
 
@@ -174,6 +177,7 @@ class TestPrefillAdder(CustomTestCase):
     def create_mock_req(self, rid, priority, max_new_tokens, output_len=0, wait_time=0):
         req = MagicMock(spec=Req)
         req.kv = ReqKvInfo()
+        req.session = None
         req.rid = str(rid)
         req.cache_request_handle = CacheRequestHandle(req.rid, 0)
         req.priority = priority
@@ -1796,6 +1800,188 @@ class TestPrefillAdder(CustomTestCase):
         budget.replacement = None
         self.assertEqual(budget.pending_request_rows, 1)
         self.assertFalse(budget._fits(0, {"swa": 0}))
+
+    def _resume_row(self, adder, prefix, end, *, decode=0, exact=False):
+        cache = self.mock_tree_cache
+        cache.page_size = cache.logical_page_size = adder.memory_budget.page_size
+        cache.supports_mamba.return_value = False
+        cache.session_windows_cover.return_value = True
+        if not isinstance(cache.session, StreamingSession):
+            cache.session = StreamingSession(cache)
+        session = cache.session
+        cache.is_session_owned.side_effect = lambda r: (
+            session.borrowed_slot(r) is not None
+        )
+        rid = str(len(session.slots))
+        req = self.create_shared_req(rid, max_new_tokens=decode)
+        req.sampling_params.ignore_eos = exact
+        req.full_untruncated_fill_ids = list(range(end))
+        req.session = SimpleNamespace(streaming=True, session_id=rid)
+        req.to_finish = None
+        req.shares_history = False
+        req.prefix_match_alignment = 1
+        req.prefix_len = prefix
+        slot = session.slots[rid] = SessionSlot(
+            kv=ReqKvInfo(
+                req_pool_idx=int(rid), kv_allocated_len=prefix, kv_committed_len=prefix
+            )
+        )
+        req.last_node = slot.virtual_node
+        budget = adder.memory_budget
+        budget.replacement = session.offer(req, slot)
+        try:
+            outcome = adder.add_one_req(
+                req, has_chunked_req=False, truncation_align_size=None
+            )
+            if outcome.admitted:
+                budget.replacement.accept()
+                return req
+        finally:
+            budget.replacement = None
+
+    def test_host_only_state_restore_reuses_the_working_destination(self):
+        for host in (0, 8):
+            with self.subTest(host=host):
+                self._restore_parked_state(host)
+
+    def _restore_parked_state(self, host):
+        cache = self.create_tree_cache()
+        self.mock_tree_cache = cache
+        cache.supports_mamba.return_value = True
+        cache.linker = None
+        cache._mamba_host_only_checkpoint.return_value = True
+        cache.replacement_load.side_effect = lambda req: (
+            UnifiedRadixCache.replacement_load(cache, req)
+        )
+        cache.page_size = 1
+        cache.token_to_kv_pool_allocator = self.mock_token_allocator
+        self.mock_token_allocator.available_size.return_value = 32
+        session = cache.session = StreamingSession(cache)
+        slot = session.slots["host"] = SessionSlot(
+            kv=ReqKvInfo(
+                req_pool_idx=1,
+                kv_allocated_len=160,
+                kv_committed_len=160,
+                cache_protected_len=128,
+                mamba_pool_idx=torch.tensor(9),
+            )
+        )
+        req = self.create_shared_req("host", max_new_tokens=0)
+        req.full_untruncated_fill_ids = list(range(168))
+        req.session = SimpleNamespace(streaming=True, session_id="host")
+        req.to_finish = None
+        req.shares_history = False
+        req.prefix_len = 128
+        req.best_match_node = req.last_node
+        req.mamba_host_hit_length = 1
+        req.needs_host_load_back.return_value = True
+        req.host_hit_length = host
+        component = MagicMock(spec=MambaComponent)
+        component._alloc_request_state_slot.return_value = None
+
+        def load(params):
+            MambaComponent.prepare_load_back(component, params.best_match_node, req=req)
+            self.assertEqual(req.kv.mamba_pool_idx.item(), 9)
+            if succeed:
+                self.mock_token_allocator.available_size.return_value -= host
+                return host, req.last_node
+            return None
+
+        cache.init_load_back.side_effect = load
+        for succeed in (False, True):
+            # Each scan starts with fresh request metadata. The only occupied
+            # working slot stays parked until the successful restore.
+            req.kv = ReqKvInfo()
+            adder = self.create_adder()
+            budget = adder.memory_budget
+            offer = budget.replacement = session.offer(req, slot)
+            self.assertEqual(offer.load.full_tokens, host)
+            self.assertEqual(offer.load.state_slots, 0)
+            self.assertEqual(budget.remaining_total, 64)
+            outcome = adder.add_one_req(
+                req, has_chunked_req=False, truncation_align_size=None
+            )
+            self.assertEqual(outcome.admitted, succeed)
+            self.assertIs(session.slots["host"], slot)
+            cache.free_kv_row.assert_not_called()
+            if succeed:
+                offer.accept()
+                self.assertEqual(budget.total_offset, 40 - host)
+            budget.replacement = None
+        component._alloc_request_state_slot.assert_not_called()
+        cache.free_kv_row.assert_called_once_with(slot.kv, [(128, 160)])
+        self.assertEqual(req.kv.mamba_pool_idx.item(), 9)
+        self.assertIsNone(slot.kv.mamba_pool_idx)
+
+    def test_private_rows_reserve_decode_pages_independently(self):
+        for exact in (False, True):
+            with self.subTest(exact=exact):
+                self.mock_token_allocator.available_size.return_value = 640
+                self.mock_tree_cache.logical_page_size = 128
+                adder = self.create_adder(page_size=128)
+                admitted = [
+                    self._resume_row(adder, 256, 384, decode=2, exact=exact) is not None
+                    for _ in range(3)
+                ]
+                self.assertEqual(admitted, [True, True, False])
+                self.assertEqual(adder.memory_budget.current_offset, 256)
+                self.assertEqual(adder.memory_budget.total_offset, 512)
+                self.assertIsNotNone(
+                    self._resume_row(adder, 256, 382, decode=2, exact=exact)
+                )
+                self.assertEqual(adder.memory_budget.total_offset, 640)
+
+    def test_private_ring_needs_no_second_request_row(self):
+        adder, _ = self._build_hicache_restore_admission(available_swa=0, ring=True)
+        self.assertIsNotNone(self._resume_row(adder, 256, 384))
+        self.assertEqual(adder.memory_budget.swa_offset, 0)
+        self.assertEqual(adder.memory_budget.remaining_window_tokens, 0)
+        # A miss must bind a different row. Credit the one returned by the
+        # replacement only during the quote, then reserve the new binding.
+        budget = adder.memory_budget
+        slot = self.mock_tree_cache.session.slots["0"]
+        fresh = self.create_shared_req("miss")
+        fresh.shares_history = False
+        budget.replacement = self.mock_tree_cache.session.offer(fresh, slot)
+        self.assertEqual(budget.remaining_window_tokens, 4096)
+        budget.reserve(128, 0)
+        budget.replacement = None
+        self.assertEqual(budget.swa_offset, 4096)
+
+    def test_private_continuation_can_use_the_last_window_page(self):
+        adder, _ = self._build_hicache_restore_admission(
+            available_swa=256, chunk_tokens=128
+        )
+        self.mock_token_allocator.window_pool_names.return_value = ("swa",)
+        self.mock_token_allocator.full_available_size.return_value = 256
+        req = self._resume_row(adder, 256, 512)
+        self.assertIs(adder.new_chunked_req, req)
+        self.assertEqual(req.extend_end, 384)
+        req.prefix_len = req.extend_end
+        self.mock_token_allocator.full_available_size.return_value = 128
+        self.mock_token_allocator.swa_available_size.return_value = 128
+        next_pass = self.create_adder(page_size=128, rem_chunk_tokens=128)
+        self.assertIsNone(next_pass.add_chunked_req(req, 128))
+        self.assertEqual(req.extend_end, 512)
+        self.assertEqual(next_pass.memory_budget.swa_offset, 128)
+        self.assertEqual(next_pass.memory_budget.total_offset, 128)
+
+    def test_private_continuation_can_use_the_last_shared_page(self):
+        adder = self.create_shared_adder(total_bytes=8192)
+        allocator = adder.token_to_kv_pool_allocator
+        self.assertIsNotNone(allocator.alloc(largest_take(allocator) - 20))
+        req = self._resume_row(adder, 8, 28)
+        self.assertIs(adder.new_chunked_req, req)
+        self.assertEqual(req.extend_end, 24)
+        self.assertIsNotNone(allocator.alloc(16))
+        req.prefix_len = req.extend_end
+        self.assertEqual(largest_take(allocator), 4)
+        last = self._next_pass(allocator)
+        self.assertIsNone(last.add_chunked_req(req, 16))
+        self.assertEqual(req.extend_end, 28)
+        self.assertEqual(last.memory_budget.current_offset, 4)
+        self.assertEqual(last.memory_budget.total_offset, 4)
+        self.assertIsNotNone(allocator.alloc(4))
 
     def test_shared_admission_reuses_the_last_page_of_a_parked_row(self):
         """No additional page is available. Selection, the final check and

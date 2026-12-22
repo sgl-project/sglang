@@ -19,6 +19,7 @@ from sglang.srt.mem_cache.common import (
     trims_inflight_sampled_tail,
 )
 from sglang.srt.mem_cache.kv.advance import tracking_up_to
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.state_storage import ResumePoint
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -77,6 +78,12 @@ class SessionOffer(msgspec.Struct, kw_only=True):
     point: ResumePoint | None
     shares_history: bool
     retained_state: bool = False
+    load: KVDemand | None = None
+
+    @property
+    def can_price_return(self) -> bool:
+        """An unknown transfer must fit alongside the entire parked record."""
+        return self.load is not None or not self.req.needs_host_load_back()
 
     def valid(self) -> bool:
         if (
@@ -97,8 +104,7 @@ class SessionOffer(msgspec.Struct, kw_only=True):
     def returned_tokens(self, page: int, window: str | None = None) -> int:
         """Exclusive whole pages this cut returns, excluding each window's hole."""
         kv = self.original
-        if self.req.needs_host_load_back() or kv.restore_done_event is not None:
-            # Load-back must fit before we can accept the cut.
+        if not self.can_price_return or kv.restore_done_event is not None:
             return 0
         keep = self.point.depth if self.point is not None else kv.cache_protected_len
         start = ceil_align(max(keep, kv.cache_protected_len), page)
@@ -284,6 +290,7 @@ class StreamingSession:
         original = slot.kv
         point = None
         retain = False
+        load = None
         if req.last_node is slot.virtual_node:
             point = self.resume_point(slot, req, req.prefix_len)
             if point is None or point.depth != req.prefix_len:
@@ -294,10 +301,16 @@ class StreamingSession:
             if req.eviction_request is not None:
                 raise ValueError("Cannot discard a non-replayable streaming prefix")
             projected = req.kv
+            # A local restore writes the supplied working slot only on
+            # success. Account for its other destinations independently.
+            transfer = req.needs_host_load_back()
+            if transfer and original.restore_done_event is None:
+                load = self.cache.replacement_load(req)
             retain = (
                 original.holds_mamba
                 and not projected.holds_mamba
-                and not req.needs_host_load_back()
+                and original.restore_done_event is None
+                and (not transfer or load is not None)
             )
             if retain:
                 projected.mamba_pool_idx = original.mamba_pool_idx
@@ -316,6 +329,7 @@ class StreamingSession:
             point=point,
             shares_history=req.shares_history,
             retained_state=retain,
+            load=load,
         )
         # No second tree namespace may publish these private pages.
         req.shares_history = (
