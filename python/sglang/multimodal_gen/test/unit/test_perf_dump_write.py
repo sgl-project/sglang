@@ -10,13 +10,15 @@ from sglang.multimodal_gen.runtime.entrypoints.cli.generate import (
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import GenerationResult
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
-from sglang.multimodal_gen.runtime.utils import perf_logger as perf_logger_module
-from sglang.multimodal_gen.runtime.utils.perf_logger import (
+from sglang.multimodal_gen.runtime.observability import (
+    perf_logger as perf_logger_module,
+)
+from sglang.multimodal_gen.runtime.observability.perf_logger import (
     MemorySnapshot,
     PerformanceLogger,
     RequestMetrics,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 
 
 def _metrics(request_id: str) -> SimpleNamespace:

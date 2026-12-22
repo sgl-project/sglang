@@ -50,6 +50,18 @@ def _swa_per_token(mr):
     return mc.get_swa_num_kv_heads(1) * (mc.swa_head_dim + mc.swa_v_head_dim) * KV_SIZE
 
 
+def _eagle_swa_pool_sizes(mr, available):
+    mr.spec_algorithm.is_eagle.return_value = True
+    mr.spec_algorithm.is_none.return_value = False
+    mr.spec_aux_config.eagle_draft_num_layers = 1
+    mr.spec_aux_config.eagle_draft_swa_num_layers = 1
+
+    with mock_cpu_env():
+        cfg = _make_configurator(mr)
+        config = cfg.calculate_pool_sizes(available, page_size=1)
+    return config
+
+
 def _actual_memory_used(mr, config):
     """Compute actual memory consumed by the pool sizes in config."""
     mc = mr.model_config
@@ -362,9 +374,8 @@ class TestHybridSWAConfigurator(CustomTestCase):
             int(config.full_max_total_num_tokens * 0.5),
         )
 
-    def test_swa_request_cap_accounts_for_spec_topk_page_rounding(self):
-        available = 1_000_000
-        mr = _make_model_runner(
+    def _spec_swa_runner(self, *, page_size, disable_overlap_schedule):
+        return _make_model_runner(
             self,
             is_hybrid_swa=True,
             full_attention_layer_ids=[0],
@@ -374,14 +385,18 @@ class TestHybridSWAConfigurator(CustomTestCase):
             disable_radix_cache=True,
             chunked_prefill_size=4,
             sliding_window_size=8,
-            page_size=4,
+            page_size=page_size,
             max_running_requests=2,
             speculative_algorithm="EAGLE",
             speculative_num_steps=3,
             speculative_eagle_topk=2,
             speculative_num_draft_tokens=5,
-            disable_overlap_schedule=True,
+            disable_overlap_schedule=disable_overlap_schedule,
         )
+
+    def test_swa_request_cap_accounts_for_spec_topk_page_rounding(self):
+        available = 1_000_000
+        mr = self._spec_swa_runner(page_size=4, disable_overlap_schedule=True)
         with mock_cpu_env():
             cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available, page_size=4)
@@ -396,24 +411,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
         # decode_alloc = reach = 2 * max(6, 5) = 12 (page 1); per req = trailing
         # 29 + 12 = 41; cap = 41 * 2 + 2 chunks * 4 + page 1 = 91.
         available = 1_000_000
-        mr = _make_model_runner(
-            self,
-            is_hybrid_swa=True,
-            full_attention_layer_ids=[0],
-            swa_attention_layer_ids=[1],
-            swa_num_kv_heads=4,
-            swa_full_tokens_ratio=0.5,
-            disable_radix_cache=True,
-            chunked_prefill_size=4,
-            sliding_window_size=8,
-            page_size=1,
-            max_running_requests=2,
-            speculative_algorithm="EAGLE",
-            speculative_num_steps=3,
-            speculative_eagle_topk=2,
-            speculative_num_draft_tokens=5,
-            disable_overlap_schedule=False,
-        )
+        mr = self._spec_swa_runner(page_size=1, disable_overlap_schedule=False)
         with mock_cpu_env():
             cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available, page_size=1)
@@ -436,14 +434,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
             page_size=1,
             max_running_requests=2,
         )
-        mr.spec_algorithm.is_eagle.return_value = True
-        mr.spec_algorithm.is_none.return_value = False
-        mr.spec_aux_config.eagle_draft_num_layers = 1
-        mr.spec_aux_config.eagle_draft_swa_num_layers = 1
-
-        with mock_cpu_env():
-            cfg = _make_configurator(mr)
-            config = cfg.calculate_pool_sizes(available, page_size=1)
+        config = _eagle_swa_pool_sizes(mr, available)
 
         full_tokens = config.full_max_total_num_tokens
         swa_tokens = config.swa_max_total_num_tokens
@@ -530,6 +521,151 @@ class TestHybridSWAConfigurator(CustomTestCase):
         # cap = 10 * 10 + 5 * 2 = 110.
         self.assertEqual(config.swa_max_total_num_tokens, 110)
         self.assertLessEqual(_actual_memory_used(mr, config), available)
+
+
+class TestKVCacheDtypeSkipLayersSizing(CustomTestCase):
+    """--kv-cache-dtype-skip-layers: FP8 full rows beside BF16 sliding-window rows."""
+
+    ROW = 4 * (64 + 64)  # KV elements per token per layer
+    FULL_LAYERS = 4
+    SWA_LAYERS = 12
+    AVAILABLE = 100_000_000
+
+    def _pool_sizes(
+        self,
+        skip_layers,
+        draft_swa_layers=0,
+        draft_full_layers=0,
+        draft_model_config=None,
+    ):
+        import torch
+
+        mr = _make_model_runner(
+            self,
+            is_hybrid_swa=True,
+            full_attention_layer_ids=list(range(self.FULL_LAYERS)),
+            swa_attention_layer_ids=list(
+                range(self.FULL_LAYERS, self.FULL_LAYERS + self.SWA_LAYERS)
+            ),
+            swa_num_kv_heads=4,
+            swa_full_tokens_ratio=0.5,
+        )
+        if draft_swa_layers or draft_full_layers:
+            mr.spec_algorithm.is_eagle.return_value = True
+            mr.spec_algorithm.is_none.return_value = False
+            mr.spec_aux_config.eagle_draft_num_layers = (
+                draft_swa_layers + draft_full_layers
+            )
+            mr.spec_aux_config.eagle_draft_swa_num_layers = draft_swa_layers
+            mr.spec_aux_config.draft_model_config = draft_model_config
+        mr.kv_cache_dtype = torch.float8_e4m3fn
+        mr.model_dtype = torch.bfloat16
+        _publish_config(self, kv_cache_dtype_skip_layers=skip_layers)
+        with (
+            mock_cpu_env(),
+            patch(
+                "torch._utils._element_size",
+                side_effect=lambda dtype: 2 if dtype == torch.bfloat16 else 1,
+            ),
+        ):
+            from sglang.srt.model_executor.pool_configurator import (
+                create_memory_pool_configurator,
+            )
+
+            cfg = create_memory_pool_configurator(mr)
+            return cfg.calculate_pool_sizes(self.AVAILABLE, page_size=1)
+
+    def _used(self, config, swa_element_size):
+        return (
+            config.full_max_total_num_tokens * self.ROW * self.FULL_LAYERS
+            + config.swa_max_total_num_tokens
+            * self.ROW
+            * swa_element_size
+            * self.SWA_LAYERS
+        )
+
+    def test_swa_rows_priced_at_the_model_dtype(self):
+        config = self._pool_sizes(["sliding_window"])
+
+        used = self._used(config, swa_element_size=2)
+        self.assertLessEqual(used, self.AVAILABLE)
+        self.assertGreater(used, self.AVAILABLE * 0.99)
+
+    def test_draft_swa_rows_priced_at_the_cache_dtype(self):
+        """The flag covers the target only: draft sliding-window rows stay FP8."""
+        draft_layers = 2
+        config = self._pool_sizes(["sliding_window"], draft_swa_layers=draft_layers)
+
+        used = (
+            self._used(config, swa_element_size=2)
+            + config.swa_max_total_num_tokens * self.ROW * draft_layers
+        )
+        self.assertLessEqual(used, self.AVAILABLE)
+        self.assertGreater(used, self.AVAILABLE * 0.99)
+
+    def test_draft_rows_priced_at_the_draft_kv_dtype(self):
+        """--speculative-draft-kv-cache-dtype sizes the draft's full and
+        sliding-window rows, with the flag set or not."""
+        import torch
+
+        for skip_layers, swa_element_size in ((None, 1), (["sliding_window"], 2)):
+            with self.subTest(skip_layers=skip_layers):
+                with patch(
+                    "sglang.srt.model_executor.pool_configurator."
+                    "_eagle_draft_kv_cache_dtype",
+                    return_value=torch.bfloat16,
+                ):
+                    config = self._pool_sizes(
+                        skip_layers, draft_swa_layers=2, draft_full_layers=1
+                    )
+
+                used = (
+                    self._used(config, swa_element_size=swa_element_size)
+                    + config.swa_max_total_num_tokens * self.ROW * 2 * 2
+                    + config.full_max_total_num_tokens * self.ROW * 2 * 1
+                )
+                self.assertLessEqual(used, self.AVAILABLE)
+                self.assertGreater(used, self.AVAILABLE * 0.99)
+
+    def test_draft_rows_priced_at_the_draft_head_geometry(self):
+        """A draft with its own checkpoint and twice the KV heads costs twice
+        the bytes per row."""
+        draft_model_config = SimpleNamespace(
+            attention_arch=AttentionArch.MHA,
+            get_num_kv_heads=lambda tp_size: 8,
+            get_swa_num_kv_heads=lambda tp_size: 8,
+            head_dim=64,
+            v_head_dim=64,
+            swa_head_dim=64,
+            swa_v_head_dim=64,
+        )
+        config = self._pool_sizes(
+            None,
+            draft_swa_layers=2,
+            draft_full_layers=1,
+            draft_model_config=draft_model_config,
+        )
+
+        used = (
+            self._used(config, swa_element_size=1)
+            + config.swa_max_total_num_tokens * self.ROW * 2 * 2
+            + config.full_max_total_num_tokens * self.ROW * 2 * 1
+        )
+        self.assertLessEqual(used, self.AVAILABLE)
+        self.assertGreater(used, self.AVAILABLE * 0.99)
+
+    def test_capacity_sits_between_all_fp8_and_all_bf16(self):
+        all_fp8 = self._pool_sizes(None)
+        mixed = self._pool_sizes(["sliding_window"])
+
+        self.assertLessEqual(self._used(all_fp8, swa_element_size=1), self.AVAILABLE)
+        self.assertLess(
+            mixed.full_max_total_num_tokens, all_fp8.full_max_total_num_tokens
+        )
+        # All-BF16 holds half of all-FP8's tokens.
+        self.assertGreater(
+            mixed.full_max_total_num_tokens, all_fp8.full_max_total_num_tokens // 2
+        )
 
 
 class TestPerWorkerRequestSplit(CustomTestCase):
@@ -813,14 +949,7 @@ class TestEagleConfigurator(CustomTestCase):
             swa_v_head_dim=32,
             swa_full_tokens_ratio=ratio,
         )
-        mr.spec_algorithm.is_eagle.return_value = True
-        mr.spec_algorithm.is_none.return_value = False
-        mr.spec_aux_config.eagle_draft_num_layers = 1
-        mr.spec_aux_config.eagle_draft_swa_num_layers = 1
-
-        with mock_cpu_env():
-            cfg = _make_configurator(mr)
-            config = cfg.calculate_pool_sizes(available, page_size=1)
+        config = _eagle_swa_pool_sizes(mr, available)
 
         full_tokens = config.full_max_total_num_tokens
         swa_tokens = config.swa_max_total_num_tokens
@@ -907,6 +1036,62 @@ class TestDflashDraftKvBudget(CustomTestCase):
             memory_pool_config=None,
         )
 
+    def _fp8_pool(self, *, draft):
+        from dataclasses import replace
+
+        import torch
+
+        from sglang.srt.environ import envs
+        from sglang.srt.mem_cache import kv_cache_configurator, memory_pool
+
+        with (
+            envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.override(True),
+            patch.object(kv_cache_configurator, "_is_hip", True),
+            patch.object(memory_pool, "is_hip", return_value=True),
+        ):
+            cfg = replace(
+                self._ring_target_configurator(page_size=1, num_layers=1),
+                is_draft_worker=draft,
+                use_mla_backend=True,
+                kv_cache_dtype=torch.float8_e4m3fn,
+            )
+            return cfg._build_mla_kv_pool(
+                max_total_num_tokens=8, mla_pool_class=memory_pool.MLATokenToKVPool
+            )
+
+    def test_only_the_dflash_draft_pool_casts_fp8_on_write(self):
+        """The saturating FP8 store must never change the target's keys."""
+        self.assertFalse(self._fp8_pool(draft=False).rocm_fp8_cast_on_write)
+        self.assertTrue(self._fp8_pool(draft=True).rocm_fp8_cast_on_write)
+
+    def test_draft_fp8_empty_and_strided_writes(self):
+        """Empty writes are no-ops. A strided key or RoPE slice must use its actual columns."""
+        import torch
+
+        from sglang.srt.platforms.cpu import CpuSRTPlatform
+
+        pool = self._fp8_pool(draft=True)
+        layer = SimpleNamespace(layer_id=0)
+        loc = torch.tensor([1, 3])
+        rows = torch.randn(2, 1, pool.kv_cache_dim, dtype=torch.bfloat16)
+        dst = pool.kv_buffer[0]
+        dst.zero_()
+        pool.set_kv_buffer(layer, loc[:0], rows[:0], None)
+        self.assertEqual(dst.count_nonzero().item(), 0)
+
+        for side in (0, 1):
+            parts = list(rows.split([pool.kv_lora_rank, pool.qk_rope_head_dim], dim=-1))
+            parts[side] = parts[side].repeat_interleave(2, dim=-1)[..., ::2]
+            dst.zero_()
+            with (
+                patch("sglang.srt.platforms.current_platform", CpuSRTPlatform()),
+                get_parallel().override(attn_dcp_rank=0),
+            ):
+                pool.set_mla_kv_buffer(layer, loc, *parts)
+            self.assertTrue(
+                torch.equal(dst[loc], rows.to(pool.dtype).view(torch.uint8))
+            )
+
     def test_draft_kv_ring_charge_matches_the_ring_pool(self):
         from sglang.srt.speculative.dflash_draft_ring import (
             draft_kv_ring_pool_rows_from_config,
@@ -974,6 +1159,20 @@ class TestDflashDraftKvBudget(CustomTestCase):
         self.assertEqual(
             charged, (rows + page_size) * config.dflash_draft_cell_size_per_token
         )
+
+    def test_draft_kv_ring_is_charged_only_on_the_stage_with_the_draft(self):
+        """Only the last PP stage builds the draft, so only it pays for the ring."""
+        with mock_cpu_env(tp_size=4):
+            config = self._ring_target_configurator(
+                page_size=64, mha=True, max_running_requests=32
+            )
+            with get_spec().override(speculative_dflash_draft_kv_ring=True):
+                charged = config._dflash_draft_kv_ring_bytes()
+                config.pp_size = 2
+                for is_last_rank, expected in ((True, charged), (False, 0)):
+                    config.pp_group = SimpleNamespace(is_last_rank=is_last_rank)
+                    self.assertEqual(config._dflash_draft_kv_ring_bytes(), expected)
+        self.assertGreater(charged, 0)
 
     def test_hybrid_swa_budget_shrinks_by_draft_pool(self):
         """The HybridSWA budget must charge the DFLASH draft pool."""
