@@ -165,7 +165,7 @@ inline void accum_int4_w4a8_C_row(
   });
 }
 
-template <typename out_t, bool has_bias>
+template <typename out_t, bool has_bias, bool has_residual = false>
 inline void finalize_int4_w4a8_C_row(
     out_t* __restrict__ C,
     const float* __restrict__ Ctmp,
@@ -184,7 +184,7 @@ inline void finalize_int4_w4a8_C_row(
     }
   });
 
-  if (Bresidual != nullptr) {
+  if constexpr (has_residual) {
     for (int64_t g = 0; g < num_groups; ++g) {
       __m512 vs = _mm512_set1_ps(act_group_sums[g]);
       const float* res_g = Bresidual + g * BLOCK_N;
@@ -206,7 +206,7 @@ inline void finalize_int4_w4a8_C_row(
   }
 }
 
-template <typename out_t, bool has_bias, bool is_sym, int ROWS>
+template <typename out_t, bool has_bias, bool is_sym, bool has_residual, int ROWS>
 inline void tinygemm_kernel_int4_w4a8_small_m(
     const uint8_t* __restrict__ A,
     const uint8_t* __restrict__ B,
@@ -335,7 +335,7 @@ inline void tinygemm_kernel_int4_w4a8_small_m(
           vf[col] = vf_acc[row * COLS + col];
         }
       });
-      if (Bresidual != nullptr) {
+      if constexpr (has_residual) {
         const float* row_sums = act_group_sums + row * num_groups;
         for (int64_t g = 0; g < num_groups; ++g) {
           __m512 vs = _mm512_set1_ps(row_sums[g]);
@@ -355,34 +355,34 @@ inline void tinygemm_kernel_int4_w4a8_small_m(
     });
   } else {
     Unroll<ROWS>{}([&](auto row) {
-      finalize_int4_w4a8_C_row<out_t, has_bias>(
+      finalize_int4_w4a8_C_row<out_t, has_bias, has_residual>(
           C + row * ldc,
           Ctmp + row * BLOCK_N,
           bias,
           Bresidual,
-          act_group_sums ? act_group_sums + row * num_groups : nullptr,
+          has_residual ? act_group_sums + row * num_groups : nullptr,
           num_groups);
     });
   }
 }
 
-#define LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(MB_SIZE)                      \
-  tinygemm_kernel_int4_w4a8_small_m<out_t, has_bias, is_sym, MB_SIZE>( \
-      A + mb_start * lda,                                              \
-      B,                                                               \
-      C + mb_start * ldc,                                              \
-      As + mb_start * KB,                                              \
-      Azp + mb_start * KB,                                             \
-      Bs,                                                              \
-      Bcomp,                                                           \
-      Bmeta,                                                           \
-      Bbias,                                                           \
-      Bresidual,                                                       \
-      act_group_sums ? act_group_sums + mb_start * num_groups : nullptr, \
-      num_groups,                                                      \
-      K,                                                               \
-      group_size,                                                      \
-      lda,                                                             \
+#define LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(MB_SIZE)                                    \
+  tinygemm_kernel_int4_w4a8_small_m<out_t, has_bias, is_sym, has_residual, MB_SIZE>( \
+      A + mb_start * lda,                                                            \
+      B,                                                                             \
+      C + mb_start * ldc,                                                            \
+      As + mb_start * KB,                                                            \
+      Azp + mb_start * KB,                                                           \
+      Bs,                                                                            \
+      Bcomp,                                                                         \
+      Bmeta,                                                                         \
+      Bbias,                                                                         \
+      Bresidual,                                                                     \
+      has_residual ? act_group_sums + mb_start * num_groups : nullptr,               \
+      num_groups,                                                                    \
+      K,                                                                             \
+      group_size,                                                                    \
+      lda,                                                                           \
       ldc);
 #endif
 
@@ -412,7 +412,7 @@ inline void compute_row_group_sums(
   }
 }
 
-template <typename out_dtype, bool has_bias, bool is_sym>
+template <typename out_dtype, bool has_bias, bool is_sym, bool has_residual>
 void _da8w4_linear_impl(
     const uint8_t* __restrict__ input,
     const float* __restrict__ input_scales,
@@ -451,7 +451,7 @@ void _da8w4_linear_impl(
       const bool do_unpack = use_brgemm && (mb == mb0);
       int8_t* dqB_nb = use_brgemm ? (dqB_thread + (MB > 1 ? nb_offset * BLOCK_N * K : 0)) : nullptr;
 
-      tinygemm_kernel_int4_w4a8<out_dtype, has_bias, is_sym>(
+      tinygemm_kernel_int4_w4a8<out_dtype, has_bias, is_sym, has_residual>(
           input + m_start * K,
           weight + nb * packed_nc_bytes,
           output + m_start * N + nb * BLOCK_N,
@@ -470,8 +470,8 @@ void _da8w4_linear_impl(
           N,
           use_brgemm,
           do_unpack,
-          weight_residual ? weight_residual + nb * num_groups * BLOCK_N : nullptr,
-          act_group_sums ? act_group_sums + m_start * num_groups : nullptr,
+          has_residual ? (weight_residual + nb * num_groups * BLOCK_N) : nullptr,
+          has_residual ? (act_group_sums + m_start * num_groups) : nullptr,
           num_groups);
     });
 
@@ -483,7 +483,7 @@ void _da8w4_linear_impl(
 
 }  // anonymous namespace
 
-template <typename out_t, bool has_bias, bool is_sym>
+template <typename out_t, bool has_bias, bool is_sym, bool has_residual>
 void tinygemm_kernel_int4_w4a8(
     const uint8_t* __restrict__ A,
     const uint8_t* __restrict__ B,
@@ -538,12 +538,12 @@ void tinygemm_kernel_int4_w4a8(
       }
     }
     for (int64_t m = 0; m < M; ++m) {
-      finalize_int4_w4a8_C_row<out_t, has_bias>(
+      finalize_int4_w4a8_C_row<out_t, has_bias, has_residual>(
           C + m * ldc,
           Ctmp + m * BLOCK_N,
           Bbias,
           Bresidual,
-          act_group_sums ? act_group_sums + m * num_groups : nullptr,
+          has_residual ? act_group_sums + m * num_groups : nullptr,
           num_groups);
     }
     return;
@@ -588,42 +588,50 @@ void tinygemm_kernel_int4_w4a8(
 #endif
 }
 
-#define INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(TYPE, HAS_BIAS, IS_SYM) \
-  template void tinygemm_kernel_int4_w4a8<TYPE, HAS_BIAS, IS_SYM>(      \
-      const uint8_t* __restrict__ A,                                    \
-      const uint8_t* __restrict__ B,                                    \
-      TYPE* __restrict__ C,                                             \
-      int8_t* __restrict__ Btmp,                                        \
-      int32_t* __restrict__ C32,                                        \
-      const float* __restrict__ As,                                     \
-      const int32_t* __restrict__ Azp,                                  \
-      const float* __restrict__ Bs,                                     \
-      const int8_t* __restrict__ Bmeta,                                 \
-      const float* __restrict__ Bbias,                                  \
-      int64_t M,                                                        \
-      int64_t N,                                                        \
-      int64_t K,                                                        \
-      int64_t group_size,                                               \
-      int64_t lda,                                                      \
-      int64_t ldc,                                                      \
-      bool brg,                                                         \
-      bool do_unpack,                                                   \
-      const float* __restrict__ Bresidual,                              \
-      const float* __restrict__ act_group_sums,                         \
+#define INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(TYPE, HAS_BIAS, IS_SYM, HAS_RESIDUAL) \
+  template void tinygemm_kernel_int4_w4a8<TYPE, HAS_BIAS, IS_SYM, HAS_RESIDUAL>(      \
+      const uint8_t* __restrict__ A,                                                  \
+      const uint8_t* __restrict__ B,                                                  \
+      TYPE* __restrict__ C,                                                           \
+      int8_t* __restrict__ Btmp,                                                      \
+      int32_t* __restrict__ C32,                                                      \
+      const float* __restrict__ As,                                                   \
+      const int32_t* __restrict__ Azp,                                                \
+      const float* __restrict__ Bs,                                                   \
+      const int8_t* __restrict__ Bmeta,                                               \
+      const float* __restrict__ Bbias,                                                \
+      int64_t M,                                                                      \
+      int64_t N,                                                                      \
+      int64_t K,                                                                      \
+      int64_t group_size,                                                             \
+      int64_t lda,                                                                    \
+      int64_t ldc,                                                                    \
+      bool brg,                                                                       \
+      bool do_unpack,                                                                 \
+      const float* __restrict__ Bresidual,                                            \
+      const float* __restrict__ act_group_sums,                                       \
       int64_t num_groups)
 
-INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::BFloat16, false, false);
-INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::BFloat16, false, true);
-INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::BFloat16, true, false);
-INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::BFloat16, true, true);
-INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::Half, false, false);
-INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::Half, false, true);
-INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::Half, true, false);
-INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::Half, true, true);
-INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(float, false, false);
-INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(float, false, true);
-INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(float, true, false);
-INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(float, true, true);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::BFloat16, false, false, false);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::BFloat16, false, false, true);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::BFloat16, false, true, false);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::BFloat16, false, true, true);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::BFloat16, true, false, false);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::BFloat16, true, false, true);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::BFloat16, true, true, false);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::BFloat16, true, true, true);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::Half, false, false, false);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::Half, false, false, true);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::Half, false, true, false);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::Half, false, true, true);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::Half, true, false, false);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::Half, true, false, true);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::Half, true, true, false);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::Half, true, true, true);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(float, false, false, false);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(float, false, true, false);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(float, true, false, false);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(float, true, true, false);
 
 /*
 return: packed_weight, packed_scales, packed_meta (64B sym multipliers or 96B asym qzeros + multipliers)
@@ -890,6 +898,12 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
   const int64_t Nc = weight.size(0);
   TORCH_CHECK(N == Nc * BLOCK_N, "DA8W4: weight and input shapes mismatch");
   const int64_t num_groups = weight_qzeros.size(1);
+  TORCH_CHECK(
+      num_groups > 0 && K_a % num_groups == 0,
+      "DA8W4: num_groups must be positive and divide K, got K=",
+      K_a,
+      ", num_groups=",
+      num_groups);
   const int64_t group_size = K_a / num_groups;
   const bool is_sym = weight_qzeros.size(2) == kInt4GroupMetaSymBytes;
   const int64_t KB = int4_w4a8_num_k_blocks(K_a);
@@ -943,22 +957,24 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
     });
     AT_DISPATCH_BOOL(bias.has_value(), has_bias, [&] {
       AT_DISPATCH_BOOL(is_sym, is_sym_val, [&] {
-        _da8w4_linear_impl<scalar_t, has_bias, is_sym_val>(
-            Aq_data,
-            As_data,
-            Azp_data,
-            b_ptr,
-            b_scales_ptr,
-            b_meta_ptr,
-            b_residual_ptr,
-            act_group_sums_ptr,
-            bias_ptr,
-            c_ptr,
-            dqB_temp_ptr,
-            M_a,
-            N,
-            K_a,
-            num_groups);
+        AT_DISPATCH_BOOL(has_residual, has_residual_val, [&] {
+          _da8w4_linear_impl<scalar_t, has_bias, is_sym_val, has_residual_val>(
+              Aq_data,
+              As_data,
+              Azp_data,
+              b_ptr,
+              b_scales_ptr,
+              b_meta_ptr,
+              b_residual_ptr,
+              act_group_sums_ptr,
+              bias_ptr,
+              c_ptr,
+              dqB_temp_ptr,
+              M_a,
+              N,
+              K_a,
+              num_groups);
+        });
       });
     });
   });

@@ -26,12 +26,16 @@ from sglang.srt.platforms.interface import SRTPlatform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_candidate_topk import candidate_topk
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+from sglang.srt.speculative.draft_worker_common import (
+    resolve_draft_worker_attention_backend,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 HOOK_MODULE = "sglang.srt.arg_groups.speculative_hook"
+DRAFT_COMMON_MODULE = "sglang.srt.speculative.draft_worker_common"
 GROUP_SIZE = 256
 
 
@@ -68,7 +72,7 @@ def _packed_parts(n: int, k: int, seed: int):
 
 
 class TestDFlashCpuArgs(CustomTestCase):
-    def _resolve(self, *, target_backend):
+    def _resolve(self, *, target_backend, has_amx: bool = True):
         args = ServerArgs(
             model_path="dummy",
             device="cpu",
@@ -87,6 +91,7 @@ class TestDFlashCpuArgs(CustomTestCase):
                     is_xpu=False, is_hip=False, is_gfx95=False, is_sm100=False
                 ),
             ),
+            mock.patch(f"{HOOK_MODULE}.cpu_has_amx_support", return_value=has_amx),
             mock.patch(
                 f"{HOOK_MODULE}.attention_backends_of",
                 return_value=(target_backend, target_backend),
@@ -98,11 +103,53 @@ class TestDFlashCpuArgs(CustomTestCase):
 
     def test_cpu_draft_runs_on_intel_amx(self):
         """The draft must not fall back to a CUDA-only backend on --device cpu."""
-        for target_backend in ("intel_amx", None):
+        for target_backend in ("intel_amx", None, "torch_native"):
             with self.subTest(target_backend=target_backend):
                 self.assertEqual(
-                    self._resolve(target_backend=target_backend), "intel_amx"
+                    self._resolve(target_backend=target_backend, has_amx=True),
+                    "intel_amx",
                 )
+
+    def test_cpu_draft_requires_amx_support(self):
+        """Without AMX support, CPU must not select intel_amx."""
+        for target_backend in ("intel_amx", None, "torch_native"):
+            with self.subTest(target_backend=target_backend):
+                with self.assertRaisesRegex(ValueError, "Intel AMX"):
+                    self._resolve(target_backend=target_backend, has_amx=False)
+
+    def test_draft_worker_common_checks_amx_support(self):
+        """resolve_draft_worker_attention_backend gates intel_amx on AMX support."""
+        for draft_backend in (None, "intel_amx", "torch_native"):
+            with (
+                self.subTest(has_amx=True, draft_backend=draft_backend),
+                published_topology(
+                    speculative_draft_attention_backend=draft_backend,
+                    attention_backend=None,
+                ),
+                mock.patch(f"{DRAFT_COMMON_MODULE}.is_cpu", return_value=True),
+                mock.patch(
+                    f"{DRAFT_COMMON_MODULE}.cpu_has_amx_support", return_value=True
+                ),
+            ):
+                self.assertEqual(
+                    resolve_draft_worker_attention_backend(algo_label="DFLASH"),
+                    "intel_amx",
+                )
+
+        for draft_backend in (None, "intel_amx", "torch_native"):
+            with (
+                self.subTest(has_amx=False, draft_backend=draft_backend),
+                published_topology(
+                    speculative_draft_attention_backend=draft_backend,
+                    attention_backend=None,
+                ),
+                mock.patch(f"{DRAFT_COMMON_MODULE}.is_cpu", return_value=True),
+                mock.patch(
+                    f"{DRAFT_COMMON_MODULE}.cpu_has_amx_support", return_value=False
+                ),
+            ):
+                with self.assertRaisesRegex(ValueError, "Intel AMX"):
+                    resolve_draft_worker_attention_backend(algo_label="DFLASH")
 
 
 class TestIntelAMXDFlashVerify(CustomTestCase):

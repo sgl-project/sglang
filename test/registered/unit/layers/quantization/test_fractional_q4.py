@@ -219,13 +219,12 @@ def _amx_kernel_available() -> bool:
 
 @unittest.skipUnless(_amx_kernel_available(), "needs sgl_kernel CPU with AMX")
 class TestFractionalQ4IntelAMX(CustomTestCase):
-    def test_matches_reference_within_int8_activation_error(self):
+    def _build_amx_layer(self, n=96, k=3 * GROUP_SIZE, seed=0):
         from sglang.srt.hardware_backend.cpu.quantization.fractional_q4_kernels import (
             FractionalQ4IntelAMXLinearKernel,
         )
 
-        torch.manual_seed(0)
-        n, k = 96, 3 * GROUP_SIZE
+        torch.manual_seed(seed)
         packed, scale, offset, _ = _quantize_like_checkpoint(
             torch.randn(n, k) * 0.05, GROUP_SIZE
         )
@@ -243,15 +242,93 @@ class TestFractionalQ4IntelAMX(CustomTestCase):
         )
         amx = FractionalQ4IntelAMXLinearKernel(GROUP_SIZE)
         amx.process_weights_after_loading(layer)
+        return layer, amx, weight, packed, scale, offset
+
+    def test_matches_reference_within_int8_activation_error(self):
+        n, k = 96, 3 * GROUP_SIZE
+        layer, amx, weight, _, _, _ = self._build_amx_layer(n=n, k=k, seed=0)
+        bias = torch.randn(n, dtype=torch.float32) * 0.1
         # bf16 takes the AVX512 quantize + group-sum row pass, fp16 the scalar one.
+        # m=(1, 5, 64) exercises small-m (<=4), small-m (>4), and BRGEMM paths.
         for dtype in (torch.bfloat16, torch.float16):
-            for m in (1, 5, 64):
-                x = torch.randn(m, k, dtype=dtype)
-                ref = x.float() @ weight.t()
-                got = amx.apply(layer, x, None).float()
-                # Per-token int8 activations bound the error to ~1% of the output scale.
-                err = (got - ref).abs().max() / ref.abs().max()
-                self.assertLess(err.item(), 2e-2, f"M={m} dtype={dtype}")
+            for use_bias in (False, True):
+                for m in (1, 5, 64):
+                    x = torch.randn(m, k, dtype=dtype)
+                    b = bias.to(dtype) if use_bias else None
+                    ref = x.float() @ weight.t() + (
+                        b.float() if b is not None else 0.0
+                    )
+                    got = amx.apply(layer, x, b).float()
+                    # Per-token int8 activations bound the error to ~1% of the output scale.
+                    err = (got - ref).abs().max() / ref.abs().max()
+                    self.assertLess(
+                        err.item(), 2e-2, f"M={m} dtype={dtype} bias={use_bias}"
+                    )
+
+    def test_residual_and_bias_template_paths(self):
+        n, k = 96, 3 * GROUP_SIZE
+        layer, _, full_weight, packed, scale, offset = self._build_amx_layer(
+            n=n, k=k, seed=1
+        )
+        fq4 = FractionalQ4Weight.from_packed(packed, scale, offset)
+        integer_weight = (
+            (fq4.codes.float().view(n, -1, GROUP_SIZE) - fq4.zero.float()[..., None])
+            * fq4.scale[..., None]
+        ).view(n, k)
+        bias = torch.randn(n, dtype=torch.float32) * 0.1
+        for dtype in (torch.bfloat16, torch.float16):
+            for use_residual in (False, True):
+                ref_weight = full_weight if use_residual else integer_weight
+                residual = layer.weight_residual if use_residual else None
+                for use_bias in (False, True):
+                    b = bias if use_bias else None
+                    for m in (1, 5, 64):
+                        x = torch.randn(m, k, dtype=dtype)
+                        ref = x.float() @ ref_weight.t() + (
+                            b if b is not None else 0.0
+                        )
+                        got = torch.ops.sgl_kernel.int4_scaled_mm_cpu(
+                            x,
+                            layer.weight_packed,
+                            layer.weight_zero_point,
+                            layer.weight_scale,
+                            b,
+                            residual,
+                        ).float()
+                        err = (got - ref).abs().max() / ref.abs().max()
+                        self.assertLess(
+                            err.item(),
+                            2e-2,
+                            f"M={m} dtype={dtype} bias={use_bias} residual={use_residual}",
+                        )
+
+    def test_invalid_num_groups_raises(self):
+        n, k = 64, 2 * GROUP_SIZE
+        layer, _, _, _, _, _ = self._build_amx_layer(n=n, k=k, seed=2)
+        x = torch.randn(2, k, dtype=torch.bfloat16)
+        nc, _, meta_bytes = layer.weight_zero_point.shape
+
+        empty_qzeros = torch.empty(nc, 0, meta_bytes, dtype=torch.int8)
+        with self.assertRaisesRegex(RuntimeError, "num_groups"):
+            torch.ops.sgl_kernel.int4_scaled_mm_cpu(
+                x,
+                layer.weight_packed,
+                empty_qzeros,
+                layer.weight_scale,
+                None,
+                None,
+            )
+
+        bad_qzeros = torch.zeros(nc, 3, meta_bytes, dtype=torch.int8)
+        with self.assertRaisesRegex(RuntimeError, "num_groups"):
+            torch.ops.sgl_kernel.int4_scaled_mm_cpu(
+                x,
+                layer.weight_packed,
+                bad_qzeros,
+                layer.weight_scale,
+                None,
+                None,
+            )
 
 
 if __name__ == "__main__":

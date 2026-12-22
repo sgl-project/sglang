@@ -692,7 +692,7 @@ void tinygemm_kernel_mxfp4_w4a8(
     bool do_unpack = true);
 
 // int4 w4a8 (K-block=512 scale folding + grouped asymmetric uint8 activation)
-template <typename out_t, bool has_bias, bool is_sym>
+template <typename out_t, bool has_bias, bool is_sym, bool has_residual = false>
 void tinygemm_kernel_int4_w4a8(
     const uint8_t* __restrict__ A,
     const uint8_t* __restrict__ B,

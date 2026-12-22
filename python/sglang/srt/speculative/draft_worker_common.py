@@ -19,7 +19,7 @@ from sglang.srt.runtime_context import attention_backends, get_platform, get_spe
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
-from sglang.srt.utils import is_cpu
+from sglang.srt.utils import cpu_has_amx_support, is_cpu
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -46,22 +46,30 @@ def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None) 
     back to the platform default, with a warning when ``algo_label`` names the
     caller.
     """
-    # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
-    if is_cpu():
-        platform_fallback = "intel_amx"
-    elif get_platform().is_xpu or torch.version.hip:
-        platform_fallback = "triton"
-    else:
-        platform_fallback = "flashinfer"
+    def _platform_fallback() -> str:
+        # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
+        if is_cpu():
+            if cpu_has_amx_support():
+                return "intel_amx"
+            raise ValueError(
+                "Draft worker on CPU requires Intel AMX support "
+                "(intel_amx attention backend)."
+            )
+        if get_platform().is_xpu or torch.version.hip:
+            return "triton"
+        return "flashinfer"
+
     draft_backend = get_spec().speculative_draft_attention_backend
     if draft_backend is None:
         draft_backend, _ = attention_backends()
     if draft_backend is None:
-        return platform_fallback
+        return _platform_fallback()
     if algo_label == "DFLASH" and draft_backend in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
         return draft_backend
-    if draft_backend not in DRAFT_ATTENTION_BACKEND_CHOICES:
-        fallback = platform_fallback
+    if draft_backend not in DRAFT_ATTENTION_BACKEND_CHOICES or (
+        draft_backend == "intel_amx" and not cpu_has_amx_support()
+    ):
+        fallback = _platform_fallback()
         if algo_label is not None:
             logger.warning(
                 "%s draft worker only supports attention_backend in %s for now, "
