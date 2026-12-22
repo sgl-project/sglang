@@ -27,10 +27,8 @@ from sglang.multimodal_gen.runtime.layers.layernorm import (
 )
 from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
-    LinearBase,
     ReplicatedLinear,
     RowParallelLinear,
-    UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
@@ -413,27 +411,26 @@ def initialize_mova_transformer_layers(model, config, quant_config):
         act_type="gelu_pytorch_tanh",
         quant_config=quant_config,
     )
+    # These layers are temporarily upcast to FP32 during denoising; casting
+    # VNNI-packed weights on CPU does not restore the ordinary linear layout.
     model.time_embedding = MLP(
         config.freq_dim,
         config.dim,
         output_dim=config.dim,
         act_type="silu",
         quant_config=quant_config,
+        use_cpu_amx_weight_packing=False,
     )
     # Preserve state_dict keys (time_projection.1.weight/bias).
     model.time_projection = nn.Sequential(
         nn.SiLU(),
-        ReplicatedLinear(config.dim, config.dim * 6, quant_config=quant_config),
+        ReplicatedLinear(
+            config.dim,
+            config.dim * 6,
+            quant_config=quant_config,
+            use_cpu_amx_weight_packing=False,
+        ),
     )
-    if current_platform.is_cpu():
-        # These layers are temporarily upcast to FP32 during denoising; casting
-        # VNNI-packed weights does not restore the ordinary linear layout.
-        for module in (model.time_embedding, model.time_projection):
-            for layer in module.modules():
-                if isinstance(layer, LinearBase) and isinstance(
-                    layer.quant_method, UnquantizedLinearMethod
-                ):
-                    layer.quant_method.use_cpu_amx = False
     model.blocks = nn.ModuleList(
         [
             DiTBlock(

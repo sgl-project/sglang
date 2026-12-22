@@ -6,6 +6,7 @@ import sgl_kernel  # noqa: F401
 import torch
 import torch.nn.functional as F
 
+from sglang.multimodal_gen.runtime.layers import linear
 from sglang.multimodal_gen.runtime.layers.attention.backends.amx_attn import (
     AMXATTNImpl,
 )
@@ -13,16 +14,26 @@ from sglang.multimodal_gen.runtime.layers.attention.selector import (
     _cached_get_attn_backend,
     get_attn_backend,
 )
+from sglang.multimodal_gen.runtime.layers.mlp import MLP
+from sglang.multimodal_gen.runtime.models.dits.mova_video_dit import (
+    initialize_mova_transformer_layers,
+    sinusoidal_embedding_1d,
+)
 from sglang.multimodal_gen.runtime.models.dits.qwen_image import (
     _split_unquantized_merged_linear,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.platforms.cpu import CpuPlatform
+from sglang.multimodal_gen.runtime.utils.precision import temporary_modules_fp32_dtype
+from sglang.multimodal_gen.runtime.utils.quantization_utils import (
+    process_model_weights_after_loading,
+)
+from sglang.srt.utils import use_intel_amx_backend
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.cpu_test_utils import precision
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="extra-test-cpu-intel")
+register_cpu_ci(est_time=25, suite="extra-test-cpu-intel")
 
 _SELECTOR = "sglang.multimodal_gen.runtime.layers.attention.selector"
 
@@ -146,6 +157,151 @@ class TestQwenImagePackedAddedQKV(CustomTestCase):
             torch.testing.assert_close(
                 shard.float(), expected_shard, atol=tolerance, rtol=tolerance
             )
+
+
+class TestMovaCpuTimeEmbedding(CustomTestCase):
+    def test_use_cpu_amx_weight_packing_option(self):
+        with patch.object(
+            linear,
+            "get_tp_group",
+            return_value=SimpleNamespace(world_size=1, rank_in_group=0),
+        ):
+            torch.manual_seed(0)
+            packed_linear = linear.ReplicatedLinear(
+                64, 64, params_dtype=torch.bfloat16
+            )
+            unpacked_linear = linear.ReplicatedLinear(
+                64,
+                64,
+                params_dtype=torch.bfloat16,
+                use_cpu_amx_weight_packing=False,
+            )
+            with torch.no_grad():
+                packed_linear.weight.normal_(std=0.02)
+                packed_linear.bias.normal_(std=0.02)
+                unpacked_linear.weight.copy_(packed_linear.weight)
+                unpacked_linear.bias.copy_(packed_linear.bias)
+            unpacked_ptr = unpacked_linear.weight.data_ptr()
+
+            packed_mlp = MLP(64, 64, output_dim=64)
+            unpacked_mlp = MLP(
+                64, 64, output_dim=64, use_cpu_amx_weight_packing=False
+            )
+            packed_mlp.to(torch.bfloat16)
+            unpacked_mlp.to(torch.bfloat16)
+            with torch.no_grad():
+                for param in packed_mlp.parameters():
+                    param.normal_(std=0.02)
+                unpacked_mlp.load_state_dict(packed_mlp.state_dict())
+
+            process_model_weights_after_loading(packed_linear)
+            process_model_weights_after_loading(unpacked_linear)
+            process_model_weights_after_loading(packed_mlp)
+            process_model_weights_after_loading(unpacked_mlp)
+
+            self.assertTrue(use_intel_amx_backend(packed_linear))
+            self.assertFalse(use_intel_amx_backend(unpacked_linear))
+            self.assertEqual(unpacked_linear.weight.data_ptr(), unpacked_ptr)
+            self.assertTrue(use_intel_amx_backend(packed_mlp.fc_in))
+            self.assertTrue(use_intel_amx_backend(packed_mlp.fc_out))
+            self.assertFalse(use_intel_amx_backend(unpacked_mlp.fc_in))
+            self.assertFalse(use_intel_amx_backend(unpacked_mlp.fc_out))
+
+            x = torch.randn(2, 64, dtype=torch.bfloat16)
+            tolerance = precision[torch.bfloat16]
+            torch.testing.assert_close(
+                packed_linear(x)[0],
+                unpacked_linear(x)[0],
+                atol=tolerance,
+                rtol=tolerance,
+            )
+            torch.testing.assert_close(
+                packed_mlp(x), unpacked_mlp(x), atol=tolerance, rtol=tolerance
+            )
+
+    def test_mova_time_embedding_preserves_fp32_reference_and_storage(self):
+        with patch.object(
+            linear,
+            "get_tp_group",
+            return_value=SimpleNamespace(world_size=1, rank_in_group=0),
+        ):
+            for dim in (1536, 5120):
+                for dtype in (torch.bfloat16, torch.float16):
+                    with self.subTest(dim=dim, dtype=dtype):
+                        model = torch.nn.Module()
+                        config = SimpleNamespace(
+                            text_dim=32, freq_dim=256, dim=dim, num_layers=0
+                        )
+                        with torch.device("meta"):
+                            initialize_mova_transformer_layers(model, config, None)
+                        model.to_empty(device="cpu").to(dtype)
+                        torch.manual_seed(67)
+                        with torch.no_grad():
+                            for param in model.parameters():
+                                param.normal_(std=0.01)
+                        modules = [model.time_embedding, model.time_projection]
+                        originals = {
+                            name: param.data for name, param in model.named_parameters()
+                        }
+                        process_model_weights_after_loading(model)
+                        self.assertTrue(
+                            use_intel_amx_backend(model.text_embedding.fc_in)
+                        )
+                        self.assertTrue(
+                            use_intel_amx_backend(model.text_embedding.fc_out)
+                        )
+                        for _ in range(2):
+                            with temporary_modules_fp32_dtype(modules):
+                                x = sinusoidal_embedding_1d(
+                                    256, torch.tensor([500.0, 1000.0])
+                                )
+                                embedding = model.time_embedding(x)
+                                reference = F.linear(
+                                    F.silu(
+                                        F.linear(
+                                            x,
+                                            originals[
+                                                "time_embedding.fc_in.weight"
+                                            ].float(),
+                                            originals[
+                                                "time_embedding.fc_in.bias"
+                                            ].float(),
+                                        )
+                                    ),
+                                    originals["time_embedding.fc_out.weight"].float(),
+                                    originals["time_embedding.fc_out.bias"].float(),
+                                )
+                                torch.testing.assert_close(
+                                    embedding, reference, rtol=0, atol=0
+                                )
+                                projection, _ = model.time_projection(embedding)
+                                expected = F.linear(
+                                    F.silu(reference),
+                                    originals["time_projection.1.weight"].float(),
+                                    originals["time_projection.1.bias"].float(),
+                                )
+                                torch.testing.assert_close(
+                                    projection, expected, rtol=0, atol=0
+                                )
+                                self.assertEqual(
+                                    projection.unflatten(1, (6, dim)).shape,
+                                    (2, 6, dim),
+                                )
+                                for module in modules:
+                                    for layer in module.modules():
+                                        if isinstance(layer, linear.LinearBase):
+                                            self.assertFalse(
+                                                use_intel_amx_backend(layer)
+                                            )
+                            for module_name in ("time_embedding", "time_projection"):
+                                for name, param in getattr(
+                                    model, module_name
+                                ).named_parameters():
+                                    original = originals[f"{module_name}.{name}"]
+                                    self.assertEqual(param.dtype, dtype)
+                                    self.assertEqual(
+                                        param.data_ptr(), original.data_ptr()
+                                    )
 
 
 if __name__ == "__main__":

@@ -449,9 +449,7 @@ def apply_amx_packed_linear(
 
 
 class UnquantizedLinearMethod(LinearMethodBase):
-    """Linear method without quantization; FP32 scopes can opt out of CPU packing."""
-
-    use_cpu_amx: bool = True
+    """Linear method without quantization."""
 
     def create_weights(
         self,
@@ -476,7 +474,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
         set_weight_attrs(weight, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if USE_CPU_AMX and self.use_cpu_amx:
+        if USE_CPU_AMX and getattr(layer, "use_cpu_amx_weight_packing", True):
             _amx_process_weight_after_loading(layer, ["weight"])
 
     def apply(
@@ -496,6 +494,8 @@ class LinearBase(torch.nn.Module):
         skip_bias_add: If true, skip adding bias but instead return it.
         params_dtype: Data type for the parameters.
         quant_config: Quantization configure.
+        use_cpu_amx_weight_packing: If true, allow AMX weight packing on CPU
+            for unquantized weights.
     """
 
     def __init__(
@@ -506,6 +506,7 @@ class LinearBase(torch.nn.Module):
         params_dtype: torch.dtype | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        use_cpu_amx_weight_packing: bool = True,
     ):
         super().__init__()
 
@@ -518,6 +519,7 @@ class LinearBase(torch.nn.Module):
         self.params_dtype = params_dtype
         self.quant_config = quant_config
         self.prefix = prefix
+        self.use_cpu_amx_weight_packing = use_cpu_amx_weight_packing
         if quant_config is None:
             self.quant_method: QuantizeMethodBase | None = UnquantizedLinearMethod()
         else:
@@ -543,9 +545,16 @@ class ParallelLinear(LinearBase):
         params_dtype: torch.dtype | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        use_cpu_amx_weight_packing: bool = True,
     ):
         super().__init__(
-            input_size, output_size, skip_bias_add, params_dtype, quant_config, prefix
+            input_size,
+            output_size,
+            skip_bias_add,
+            params_dtype,
+            quant_config,
+            prefix,
+            use_cpu_amx_weight_packing=use_cpu_amx_weight_packing,
         )
 
     def parallel_input(self, input: torch.Tensor) -> torch.Tensor:
@@ -597,6 +606,7 @@ class ReplicatedLinear(ParallelLinear):
         quant_config: QuantizationConfig | None = None,
         output_sizes: list[int] | None = None,
         prefix: str = "",
+        use_cpu_amx_weight_packing: bool = True,
     ):
         super().__init__(
             input_size,
@@ -605,6 +615,7 @@ class ReplicatedLinear(ParallelLinear):
             params_dtype,
             quant_config,
             prefix=prefix,
+            use_cpu_amx_weight_packing=use_cpu_amx_weight_packing,
         )
 
         # All the linear layer supports quant method.
@@ -673,6 +684,7 @@ class MergedReplicatedLinear(ReplicatedLinear):
         params_dtype: torch.dtype | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        use_cpu_amx_weight_packing: bool = True,
     ):
         self.output_sizes = output_sizes
         super().__init__(
@@ -684,6 +696,7 @@ class MergedReplicatedLinear(ReplicatedLinear):
             quant_config=quant_config,
             output_sizes=output_sizes,
             prefix=prefix,
+            use_cpu_amx_weight_packing=use_cpu_amx_weight_packing,
         )
 
     def weight_loader(
@@ -759,6 +772,7 @@ class ColumnParallelLinear(ParallelLinear):
         output_sizes: list[int] | None = None,
         prefix: str = "",
         tp_group: dist.ProcessGroup = None,
+        use_cpu_amx_weight_packing: bool = True,
     ):
         # Divide the weight matrix along the last dimension.
         self.tp_group = tp_group or get_tp_group()
@@ -774,7 +788,13 @@ class ColumnParallelLinear(ParallelLinear):
             ]
 
         super().__init__(
-            input_size, output_size, skip_bias_add, params_dtype, quant_config, prefix
+            input_size,
+            output_size,
+            skip_bias_add,
+            params_dtype,
+            quant_config,
+            prefix,
+            use_cpu_amx_weight_packing=use_cpu_amx_weight_packing,
         )
 
         self.gather_output = gather_output
@@ -876,6 +896,7 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         tp_group: dist.ProcessGroup = None,
+        use_cpu_amx_weight_packing: bool = True,
     ):
         tp_group = tp_group or get_tp_group()
         # Set output_sizes BEFORE super().__init__() so ColumnParallelLinear derives
@@ -891,6 +912,7 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
             quant_config=quant_config,
             prefix=prefix,
             tp_group=tp_group,
+            use_cpu_amx_weight_packing=use_cpu_amx_weight_packing,
         )
         assert all(output_size % self.tp_size == 0 for output_size in output_sizes)
 
@@ -1136,6 +1158,7 @@ class QKVParallelLinear(ColumnParallelLinear):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         tp_group: dist.ProcessGroup = None,
+        use_cpu_amx_weight_packing: bool = True,
     ):
         self.hidden_size = hidden_size
         self.head_size = head_size
@@ -1173,6 +1196,7 @@ class QKVParallelLinear(ColumnParallelLinear):
             quant_config=quant_config,
             prefix=prefix,
             tp_group=tp_group,
+            use_cpu_amx_weight_packing=use_cpu_amx_weight_packing,
         )
 
     def _get_shard_offset_mapping(self, loaded_shard_id: str) -> int | None:
@@ -1415,6 +1439,7 @@ class RowParallelLinear(ParallelLinear):
         prefix: str = "",
         tp_group: dist.ProcessGroup = None,
         input_sizes: list[int] | None = None,
+        use_cpu_amx_weight_packing: bool = True,
     ):
         # Divide the weight matrix along the first dimension.
         self.tp_group = tp_group or get_tp_group()
@@ -1433,7 +1458,13 @@ class RowParallelLinear(ParallelLinear):
         self.output_partition_sizes = [output_size]
 
         super().__init__(
-            input_size, output_size, skip_bias_add, params_dtype, quant_config, prefix
+            input_size,
+            output_size,
+            skip_bias_add,
+            params_dtype,
+            quant_config,
+            prefix,
+            use_cpu_amx_weight_packing=use_cpu_amx_weight_packing,
         )
 
         self.input_is_parallel = input_is_parallel
