@@ -15,21 +15,23 @@ from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime import (
     ipc_array,
 )
-from sglang.multimodal_gen.runtime import scheduler_client as scheduler_client_module
 from sglang.multimodal_gen.runtime.distributed.ipc_cuda import CudaIpcRef
+from sglang.multimodal_gen.runtime.entrypoints import (
+    scheduler_client as scheduler_client_module,
+)
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     ReleaseRealtimeSessionReq,
     ShutdownReq,
 )
-from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
-from sglang.multimodal_gen.runtime.realtime.session import RealtimeSessionCache
-from sglang.multimodal_gen.runtime.scheduler_client import (
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
     AsyncSchedulerClient,
     SchedulerClient,
     async_scheduler_client,
     run_zeromq_broker,
 )
+from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
+from sglang.multimodal_gen.runtime.realtime.session import RealtimeSessionCache
 from sglang.multimodal_gen.runtime.server_args import MAX_SCHEDULER_RPC_TIMEOUT_S
 from sglang.multimodal_gen.runtime.warmup.server import (
     run_async_client_warmup,

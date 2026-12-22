@@ -26,12 +26,10 @@ from filelock import FileLock, Timeout
 from openai import OpenAI
 from PIL import ImageOps
 
+from sglang.multimodal_gen.runtime.observability.logging import failure_locations
 from sglang.multimodal_gen.runtime.observability.perf_logger import RequestPerfRecord
 from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    failure_locations,
-    init_logger,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.vision import load_image
 from sglang.multimodal_gen.test.server.realtime_consistency import (
     RealtimeChunkStats,
