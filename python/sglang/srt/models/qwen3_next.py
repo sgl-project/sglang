@@ -17,6 +17,7 @@ from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.configs.qwen3_next import Qwen3NextConfig
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.attention.mamba.mamba import mamba_v2_sharded_weight_loader
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
@@ -760,12 +761,8 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim**-0.5
-        self.rope_theta = getattr(config, "rope_theta", 10000)
+        self.rope_theta, self.rope_scaling = get_rope_config(config)
         self.max_position_embeddings = getattr(config, "max_position_embeddings", 8192)
-        if "rope_parameters" in config:
-            self.rope_scaling = getattr(config, "rope_parameters", None)
-        else:
-            self.rope_scaling = getattr(config, "rope_scaling", None)
         self.partial_rotary_factor = config.partial_rotary_factor
         self.layer_id = layer_id
 
@@ -1349,6 +1346,17 @@ class Qwen3NextForCausalLM(nn.Module):
                     name = name.replace("mtp.", "")
                 else:
                     name = name.replace("mtp", "model")
+
+            # A tied checkpoint has no lm_head.weight; fill the separate head too.
+            if (
+                name == "model.embed_tokens.weight"
+                and self.config.tie_word_embeddings
+                and "lm_head.weight" in params_dict
+            ):
+                param = params_dict["lm_head.weight"]
+                weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                weight_loader(param, loaded_weight)
+                loaded_params.add("lm_head.weight")
 
             if ".self_attn." in name:
                 name = name.replace(".self_attn", "")

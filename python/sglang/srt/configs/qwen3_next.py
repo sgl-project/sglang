@@ -37,6 +37,17 @@ class HybridLayerType(enum.Enum):
     linear_attention = "linear_attention"
 
 
+def _full_attention_interval(layer_types: list[str]) -> int:
+    """The n for which exactly every n-th layer of ``layer_types`` is full attention."""
+    full = [i + 1 for i, kind in enumerate(layer_types) if kind == "full_attention"]
+    if not full or full != list(range(full[0], len(layer_types) + 1, full[0])):
+        raise ValueError(
+            "layer_types must place full_attention at a fixed interval, got "
+            f"full_attention at layers {[n - 1 for n in full]} of {len(layer_types)}."
+        )
+    return full[0]
+
+
 class Qwen3NextConfig(PretrainedConfig):
     r"""
     This is the configuration class to store the configuration of a [`Qwen3NextModel`]. It is used to instantiate a
@@ -216,6 +227,7 @@ class Qwen3NextConfig(PretrainedConfig):
         router_aux_loss_coef=0.001,
         mlp_only_layers=[],
         layer_types=None,
+        rope_parameters=None,
         **kwargs,
     ):
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
@@ -231,6 +243,14 @@ class Qwen3NextConfig(PretrainedConfig):
         self.initializer_range = initializer_range
         self.rms_norm_eps = rms_norm_eps
         self.use_cache = use_cache
+        # Transformers 5 saves the base and the rotary fraction in rope_parameters only.
+        # Its rope_scaling setter writes rope_parameters, so None here would drop them.
+        if rope_parameters:
+            rope_theta = rope_parameters.get("rope_theta", rope_theta)
+            partial_rotary_factor = rope_parameters.get(
+                "partial_rotary_factor", partial_rotary_factor
+            )
+            rope_scaling = rope_scaling or rope_parameters
         self.rope_theta = rope_theta
         self.rope_scaling = rope_scaling
         self.partial_rotary_factor = partial_rotary_factor
@@ -255,6 +275,10 @@ class Qwen3NextConfig(PretrainedConfig):
         self.output_router_logits = output_router_logits
         self.router_aux_loss_coef = router_aux_loss_coef
         self.mlp_only_layers = mlp_only_layers
+
+        # Transformers 5 saves layer_types without the interval it came from.
+        if layer_types and getattr(self, "full_attention_interval", None) is None:
+            self.full_attention_interval = _full_attention_interval(layer_types)
 
     @property
     def layers_block_type(self):
