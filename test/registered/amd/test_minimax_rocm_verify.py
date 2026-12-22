@@ -118,7 +118,11 @@ class TestMiniMaxROCmVerify(unittest.TestCase):
             MiniMaxROCmSparseAttnBackend,
         )
 
-        backend = MiniMaxROCmSparseAttnBackend.__new__(MiniMaxROCmSparseAttnBackend)
+        class _Backend(MiniMaxROCmSparseAttnBackend):
+            def __init__(self):  # no model runner, see the attributes below
+                pass
+
+        backend = _Backend()
         backend._linear_verify = True
         backend.speculative_num_draft_tokens = 8
         backend.index_cache_enabled = False
