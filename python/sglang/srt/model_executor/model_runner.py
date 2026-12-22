@@ -962,7 +962,7 @@ class ModelRunner:
                 self.server_args, "_nvidia_megakernel_provider", None
             ),
         )
-        allocate_mega_moe_buffers(self.model)
+        allocate_mega_moe_buffers(self.model, forward_stream=self.forward_stream)
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(

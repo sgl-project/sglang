@@ -118,6 +118,12 @@ class W8A8Int8Config(QuantizationConfig):
         if isinstance(layer, LinearBase):
             return W8A8Int8LinearMethod(self)
         elif isinstance(layer, FusedMoE):
+            if _is_sail:
+                from sglang.srt.hardware_backend.sail.quantization.moe import (
+                    make_int8_moe_method,
+                )
+
+                return make_int8_moe_method(self)
             return W8A8Int8MoEMethod(self)
         return None
 

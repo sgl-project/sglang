@@ -408,6 +408,16 @@ class MiniMaxM3MLP(nn.Module):
 _SHARED_OVERLAP_RESERVED_SMS = 16
 
 
+def _get_minimax_m3_moe_cls():
+    if _is_gfx95_supported:
+        return _hip.moe_cls()
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.moe.minimax_m3 import SailMiniMaxM3MoE
+
+        return SailMiniMaxM3MoE
+    return MiniMaxM3MoE
+
+
 class MiniMaxM3MoE(nn.Module):
     """MiniMax MoE implementation using DeepEP for Expert Parallel support."""
 
@@ -2044,7 +2054,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.is_layer_sparse = self._is_layer_sparse(config, layer_id)
 
         if self.is_layer_sparse:
-            self.mlp = (_hip.moe_cls() if _is_gfx95_supported else MiniMaxM3MoE)(
+            self.mlp = _get_minimax_m3_moe_cls()(
                 config=config,
                 layer_id=layer_id,
                 quant_config=quant_config,

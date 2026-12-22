@@ -322,6 +322,12 @@ class CompressedTensorsConfig(QuantizationConfig):
                 logger.info_once(
                     "Using Mxfp4MoEMethod for MXFP4 compressed-tensors MoE"
                 )
+                if _is_sail:
+                    from sglang.srt.hardware_backend.sail.quantization.moe import (
+                        make_mxfp4_moe_method,
+                    )
+
+                    return make_mxfp4_moe_method(prefix)
                 return Mxfp4MoEMethod(prefix=prefix)
 
             layer.scheme = self._get_moe_scheme_from_dict(
@@ -1041,7 +1047,11 @@ class CompressedTensorsConfig(QuantizationConfig):
         )
 
     def _get_moe_scheme_dict(
-        self, layer: torch.nn.Module, layer_name: str | None
+        self,
+        layer: torch.nn.Module | type[torch.nn.Module],
+        layer_name: str | None,
+        *,
+        num_experts_to_check: int | None = None,
     ) -> dict[str, QuantizationArgs | str | None] | None:
         """
         compressed-tensors supports non uniform in the following way:
@@ -1061,11 +1071,15 @@ class CompressedTensorsConfig(QuantizationConfig):
         self._add_fused_moe_to_target_scheme_map()
         # One scheme serves the whole bank: under unmatched-layer fallback, or
         # when a model opts in, every routed expert must resolve to it.
-        expert_ids = (
-            range(layer.num_global_routed_experts)
-            if self.ignore_unmatched_layers or self.check_all_experts
-            else (0,)
-        )
+        if num_experts_to_check is not None:
+            # Before construction, resolve the same projections from model metadata.
+            expert_ids = range(num_experts_to_check)
+        else:
+            expert_ids = (
+                range(layer.num_global_routed_experts)
+                if self.ignore_unmatched_layers or self.check_all_experts
+                else (0,)
+            )
         unfused_names = [
             f"{layer_name or ''}.{expert_id}.{proj_name}"
             for expert_id in expert_ids
@@ -1225,6 +1239,12 @@ class CompressedTensorsConfig(QuantizationConfig):
             if _is_cpu:
                 logger.info_once("Using CompressedTensorsW8A16Fp8MoE (CPU fallback)")
                 return CompressedTensorsW8A16Fp8MoE(weight_quant, input_quant)
+            if _is_sail:
+                from sglang.srt.hardware_backend.sail.quantization.moe import (
+                    make_compressed_fp8_moe_scheme,
+                )
+
+                return make_compressed_fp8_moe_scheme(weight_quant, input_quant)
             logger.info_once("Using CompressedTensorsW8A8Fp8MoE")
             return CompressedTensorsW8A8Fp8MoE(weight_quant, input_quant)
         elif self._is_dynamic_token_w8a8(weight_quant, input_quant):
@@ -1426,7 +1446,7 @@ class CompressedTensorsConfig(QuantizationConfig):
 
     def get_scheme_dict(
         self,
-        layer: torch.nn.Module,
+        layer: torch.nn.Module | type[torch.nn.Module],
         layer_name: str | None = None,
         matched_target: str | None = None,
     ) -> dict[str, QuantizationArgs | str | None] | None:

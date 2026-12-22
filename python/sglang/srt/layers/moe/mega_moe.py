@@ -39,7 +39,7 @@ from sglang.srt.layers.moe.utils import MoeA2ABackend, get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import get_device_sm, is_hip, is_sm100_supported
+from sglang.srt.utils import get_device_sm, is_hip, is_sail, is_sm100_supported
 
 if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
@@ -53,6 +53,18 @@ logger = logging.getLogger(__name__)
 _MEGA_MOE_SYMM_BUFFER: dict = {}
 _is_hip = is_hip()
 _device_sm = get_device_sm()
+
+if is_sail():
+    from sglang.srt.hardware_backend.sail.moe import mega_moe as _sail_backend
+else:
+    _sail_backend = None
+
+
+def _backend_op(default):
+    """Bind a complete operation once at import, leaving other devices untouched."""
+    if _sail_backend is None:
+        return default
+    return getattr(_sail_backend, default.__name__)
 
 
 def _use_amd_flydsl_mega_moe(a2a_backend: MoeA2ABackend) -> bool:
@@ -117,6 +129,7 @@ def _mega_moe_ep_rank(layer=None) -> Optional[int]:
         return None
 
 
+@_backend_op
 def _mega_moe_mma_type(experts) -> str:
     if experts._mega_moe_nvfp4:
         return "nvfp4xnvfp4"
@@ -156,6 +169,7 @@ def _mega_moe_target_num_sms(
     return target_num_sms - (target_num_sms % 2)
 
 
+@_backend_op
 @contextmanager
 def _configure_mega_moe_deep_gemm_num_sms(deep_gemm, min_reserved_num_sms: int = 0):
     if _mega_moe_max_num_sms(min_reserved_num_sms) is None:
@@ -226,6 +240,7 @@ def check_mega_moe_num_experts(num_experts: int, ep_size: int) -> None:
     )
 
 
+@_backend_op
 def _get_mega_moe_symm_buffer(
     group,
     num_experts: int,
@@ -311,6 +326,7 @@ def _destroy_mega_moe_localizer() -> None:
         )
 
 
+@_backend_op
 def is_mega_moe_experts_ready(experts) -> bool:
     if not experts._mega_moe_weights_built:
         return False
@@ -320,6 +336,7 @@ def is_mega_moe_experts_ready(experts) -> bool:
     return _device_sm // 10 == 10
 
 
+@_backend_op
 def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool:
     if _use_amd_flydsl_mega_moe(moe.moe_a2a_backend):
         from sglang.srt.layers.moe.mega_moe_flydsl import (
@@ -383,6 +400,11 @@ def forward_mega_moe(
             moe, hidden_states, forward_batch, input_ids_global
         )
 
+    valid_rows = None
+    if _sail_backend is not None:
+        hidden_states, valid_rows = _sail_backend.prepare_mega_moe_input(
+            moe.experts, hidden_states, forward_batch
+        )
     num_tokens = hidden_states.shape[0]
     fused_shared = moe.mega_shared_l1_weights is not None
     fork_mega_moe = (
@@ -419,6 +441,7 @@ def forward_mega_moe(
             input_ids_global,
             num_tokens,
             eplb_load_row=eplb_load_row,
+            valid_rows=valid_rows,
         )
 
     if fork_mega_moe:
@@ -426,6 +449,8 @@ def forward_mega_moe(
 
     if shared_output is not None:
         y.add_(shared_output)
+    if valid_rows is not None:
+        _sail_backend.mask_output_(y, valid_rows)
     return y
 
 
@@ -448,12 +473,7 @@ def _mega_moe_buffer(moe: DeepseekV2MoE):
     )
 
 
-def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
-    """Allocate the MegaMoE symmetric buffers before the KV cache is sized, so the
-    KV budget charges them like the weights rather than the runtime slack."""
-    a2a_backend = get_moe_a2a_backend()
-    if not a2a_backend.is_megamoe() or _use_amd_flydsl_mega_moe(a2a_backend):
-        return
+def _collect_mega_moe_buffers(model):
     buffers = {}
     for module in model.modules():
         # Each MoE block that can run MegaMoE sizes its own buffer.
@@ -466,6 +486,21 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
             buf = module.allocate_mega_moe_buffer()
             if buf is not None:
                 buffers[id(buf)] = buf
+    return buffers
+
+
+def allocate_mega_moe_buffers(model: torch.nn.Module, *, forward_stream=None) -> None:
+    """Allocate the MegaMoE symmetric buffers before the KV cache is sized, so the
+    KV budget charges them like the weights rather than the runtime slack."""
+    a2a_backend = get_moe_a2a_backend()
+    if not a2a_backend.is_megamoe() or _use_amd_flydsl_mega_moe(a2a_backend):
+        return
+    with (
+        _sail_backend.mega_moe_allocation_stream(forward_stream)
+        if _sail_backend is not None
+        else nullcontext()
+    ):
+        buffers = _collect_mega_moe_buffers(model)
     if buffers:
         logger.info(
             "MegaMoE symmetric buffers resident before KV cache sizing: "
@@ -553,6 +588,8 @@ def _run_mega_routed(
     input_ids_global: Optional[torch.Tensor],
     num_tokens: int,
     eplb_load_row: Optional[torch.Tensor] = None,
+    *,
+    valid_rows: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
     buf = _mega_moe_buffer(moe)
@@ -598,6 +635,10 @@ def _run_mega_routed(
     else:
         topk_ids = None
         topk_weights = None
+    if valid_rows is not None:
+        topk_ids, topk_weights = _sail_backend.mask_routes(
+            topk_ids, topk_weights, valid_rows
+        )
     if routing is None:
         routed_scaling_factor = (
             1.0
@@ -681,6 +722,7 @@ def mega_moe_symm_buffer(
     )
 
 
+@_backend_op
 def run_mega_routed_experts(
     experts,
     hidden_states: torch.Tensor,
