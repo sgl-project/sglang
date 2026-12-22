@@ -21,9 +21,9 @@ ARG SG_LANG_KERNEL_SOURCE=wheel
 USER root
 
 # Versioned Intel GPU stack instead of the base image's rolling PPA (see sgl-kernel-xpu#296).
-# OMIX 0.6.0 (IGC 2.44.5) matches DLE 2026.2.0 and torch 2.16 (oneAPI 2026.2); its IGC comes with intel-gpu-compute.
-# 0.5.0 (IGC 2.41.16) miscompiles the sgl-kernel-xpu MLA dsv4 sparse decode and MXFP4 quant kernels.
-ARG INTEL_OMIX_VERSION=0.6.0
+# OMIX 0.5.0 (compute runtime 26.35) with IGC 2.43.9 swapped in for its own IGC 2.41.16: IGC 2.41.5-2.42.6
+# miscompile the sgl-kernel-xpu MLA dsv4 sparse decode and MXFP4 quant kernels. Same stack as sgl-kernel-xpu.
+ARG INTEL_OMIX_VERSION=0.5.0
 
 RUN rm -f /etc/apt/sources.list.d/kobuk-team-ubuntu-intel-graphics-*.sources && \
     apt-get update && apt-get install -y curl gpg && \
@@ -38,6 +38,25 @@ RUN rm -f /etc/apt/sources.list.d/kobuk-team-ubuntu-intel-graphics-*.sources && 
         intel-media-va-driver-non-free libmfx-gen1 libvpl2 libvpl-tools libva-glx2 va-driver-all vainfo \
         ffmpeg && \
     rm -rf /var/lib/apt/lists/*
+
+# Upstream IGC release debs in place of OMIX's libigc2/libigdfcl2. Empty libigc2/libigdfcl2 packages that depend on
+# them keep the compute runtime's apt dependencies (libigc2 >= 2.41.5) satisfied for the apt-get installs below.
+ARG IGC_VERSION=2.43.9
+ARG IGC_BUILD=23453
+RUN set -eux; mkdir /tmp/igc; cd /tmp/igc; \
+    for p in intel-igc-core-2 intel-igc-opencl-2 intel-igc-core-devel intel-igc-opencl-devel; do \
+        curl -fsSLO "https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION}/${p}_${IGC_VERSION}+${IGC_BUILD}_amd64.deb"; done; \
+    dpkg -r --force-depends libigc2 libigdfcl2; \
+    dpkg -i ./*.deb; \
+    for pair in libigc2:intel-igc-core-2 libigdfcl2:intel-igc-opencl-2; do \
+        n=${pair%%:*}; d=${pair#*:}; mkdir -p "shim_$n/DEBIAN"; \
+        printf 'Package: %s\nVersion: %s-igcshim\nArchitecture: amd64\nMaintainer: none\nDepends: %s (= %s)\nDescription: empty, %s is provided by %s\n' \
+            "$n" "${IGC_VERSION}" "$d" "${IGC_VERSION}" "$n" "$d" > "shim_$n/DEBIAN/control"; \
+        dpkg-deb --build "shim_$n" "$n.deb"; dpkg -i "$n.deb"; done; \
+    apt-mark hold libigc2 libigdfcl2 intel-igc-core-2 intel-igc-opencl-2; \
+    apt-get check; \
+    ldconfig; ldconfig -p | grep -E 'libigc\.so\.2 ' | grep -q /usr/local/lib; \
+    cd /; rm -rf /tmp/igc
 
 
 RUN apt-get update && apt-get install -y \
