@@ -5934,22 +5934,17 @@ class TestRemovedToolCallParser(unittest.TestCase):
 
 class TestBaseFormatDetectorPartialToken(unittest.TestCase):
     def test_ends_with_partial_token_returns_longest_prefix(self):
-        detector = MistralDetector()
-        bot_token = "<|action_start|> <|plugin|>"
-        self.assertEqual(
-            detector._ends_with_partial_token("hi <|action_start|> <|", bot_token),
-            len("<|action_start|> <|"),
-        )
-        self.assertEqual(
-            detector._ends_with_partial_token(
-                "text <|start|>assistant<|",
-                "<|start|>assistant<|channel|>commentary",
-            ),
-            len("<|start|>assistant<|"),
-        )
-        self.assertEqual(detector._ends_with_partial_token("", bot_token), 0)
-        self.assertEqual(detector._ends_with_partial_token("hello", ""), 0)
-        self.assertEqual(detector._ends_with_partial_token(bot_token, bot_token), 0)
+        from sglang.srt.function_call.base_format_detector import BaseFormatDetector
+
+        def partial_len(buffer: str, marker: str) -> int:
+            return BaseFormatDetector._ends_with_partial_token(None, buffer, marker)
+
+        marker = "<|action_start|> <|plugin|>"
+        self.assertEqual(partial_len("hi <|action_start|> <|", marker), len("<|action_start|> <|"))
+        self.assertEqual(partial_len("text <|a|><|b|><|", "<|a|><|b|><|c|>"), len("<|a|><|b|><|"))
+        self.assertEqual(partial_len("", marker), 0)
+        self.assertEqual(partial_len("hello", ""), 0)
+        self.assertEqual(partial_len(marker, marker), 0)
 
 
 if __name__ == "__main__":
