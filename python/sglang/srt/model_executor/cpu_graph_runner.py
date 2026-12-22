@@ -1892,7 +1892,7 @@ class CPUGraphRunner:
                             forward_batch, skip
                         )
                         self._mark_dynamic_decode_inputs(dynamic_forward_batch)
-                        self.model_runner.attn_backend.init_forward_metadata(
+                        self.model_runner.attn_backend.init_forward_metadata_replay_cpu_graph(
                             dynamic_forward_batch
                         )
                         with forward_context(

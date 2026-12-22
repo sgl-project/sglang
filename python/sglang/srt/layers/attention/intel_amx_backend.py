@@ -175,11 +175,6 @@ class IntelAMXAttnBackend(AttentionBackend):
             self._ensure_cpu_graph_swa_out_cache_loc(translated.numel())
             buffer = self._cpu_graph_swa_out_cache_loc
             assert buffer is not None
-            if translated.numel() > buffer.numel():
-                raise RuntimeError(
-                    "SWA CPU graph write-location buffer is too small: "
-                    f"required={translated.numel()}, capacity={buffer.numel()}"
-                )
             buffer[: translated.numel()].copy_(translated)
             self.swa_out_cache_loc = buffer[: translated.numel()]
         else:
