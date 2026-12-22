@@ -284,22 +284,14 @@ class PrefillDelayer:
                 >= self._max_delay_ms
             )
 
+        # A pass with no prefillable rank can clear the delay state. Queue
+        # order can change, so stop at the first expired or invalid timestamp.
         now = time.perf_counter()
-        oldest_entry_time = None
+        cutoff = max(0.0, now - self._max_delay_ms / 1000.0)
         for req in waiting_queue:
-            entry_time = req.time_stats.wait_queue_entry_time
-            if not 0.0 < entry_time <= now:
-                # A missing or invalid timestamp must not hold up prefill.
+            if not cutoff < req.time_stats.wait_queue_entry_time <= now:
                 return True
-            if oldest_entry_time is None or entry_time < oldest_entry_time:
-                oldest_entry_time = entry_time
-
-        # Admission state can be cleared while no rank is prefillable. Anchor
-        # the budget to queue arrival so such a pass cannot refresh an old request.
-        return (
-            oldest_entry_time is not None
-            and (now - oldest_entry_time) * 1000.0 >= self._max_delay_ms
-        )
+        return False
 
     def _negotiate_should_allow_prefill(
         self,

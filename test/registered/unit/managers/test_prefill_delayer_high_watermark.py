@@ -187,10 +187,9 @@ class TestPrefillDelayerQueueArrivalTimeout(CustomTestCase):
             )
 
         self.delayer._gather_info = MagicMock(side_effect=gather)
-        executor = PrefillDelayerSinglePassExecutor(self.delayer, token_usage=0.8)
-        # Direct assignment keeps this regression executable on the old code,
-        # which ignores the queue and restarts its budget from _State.start_time.
-        executor._waiting_queue = queue
+        executor = PrefillDelayerSinglePassExecutor(
+            self.delayer, token_usage=0.8, waiting_queue=queue
+        )
         executor.negotiate_should_allow_prefill(
             local_prefillable=prefillable,
             running_batch=running_batch,
@@ -222,6 +221,13 @@ class TestPrefillDelayerQueueArrivalTimeout(CustomTestCase):
         out = self._run_pass([fresh, expired])
         self.assertTrue(out.output_allow)
         self.assertEqual(out.output_reason, "no_wait")
+
+    def test_first_expired_request_ends_the_scan(self):
+        def queue():
+            yield self._req(entry_time=99.5)  # Exactly at the 500 ms limit.
+            self.fail("scanned past an expired request")
+
+        self.assertTrue(self.delayer._queue_timeout_expired(None, queue()))
 
     def test_invalid_queue_entry_fails_open(self):
         for entry_time in (0.0, -1.0, float("nan"), float("inf"), 101.0):
