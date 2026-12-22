@@ -13,6 +13,7 @@ from sglang.srt.layers.attention.dsa.dsa_indexer import (
     DUAL_STREAM_TOKEN_THRESHOLD,
     rotate_activation,
 )
+from sglang.srt.layers.attention.dsa import indexer_head_gate as _indexer_head_gate
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
@@ -251,8 +252,23 @@ class IndexerKPool(MultiPlatformOp):
         weights = weights.unsqueeze(-1) * q_scale * self.softmax_scale
         return weights
 
-    @torch.compile(dynamic=True)
     def _project_and_scale_head_gates(self, x: torch.Tensor) -> torch.Tensor:
+        # SGLANG_OPT_INDEXER_HEAD_GATE_FUSED=1: one Triton launch instead of the compiled
+        # cast + FP32 split-K sgemm + reduce + scale (4 kernels) at decode/verify sizes.
+        if (
+            x.dim() == 2
+            and x.shape[0] <= _indexer_head_gate.MAX_M
+            and _indexer_head_gate.enabled()
+            and x.is_cuda
+            and self.weights_proj.weight.dtype == torch.float32
+        ):
+            return _indexer_head_gate.fused_head_gate(
+                x, self.weights_proj.weight, self.n_heads**-0.5
+            )
+        return self._project_and_scale_head_gates_compiled(x)
+
+    @torch.compile(dynamic=True)
+    def _project_and_scale_head_gates_compiled(self, x: torch.Tensor) -> torch.Tensor:
         weights, _ = self.weights_proj(x.float())
         return weights * self.n_heads**-0.5
 
@@ -263,6 +279,13 @@ class IndexerKPool(MultiPlatformOp):
         return weights.unsqueeze(-1) * q_scale * self.softmax_scale
 
     def _resolve_head_gate_weights(self, x, q_scale, head_weights):
+        if (
+            head_weights is None
+            and x.dim() == 2
+            and x.shape[0] <= _indexer_head_gate.MAX_M
+            and _indexer_head_gate.enabled()
+        ):
+            head_weights = self._project_and_scale_head_gates(x)
         if head_weights is not None:
             return self._apply_q_scale_and_softmax_scale(head_weights, q_scale)
         return self._get_logits_head_gate(x, q_scale)
