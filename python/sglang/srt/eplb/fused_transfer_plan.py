@@ -52,6 +52,9 @@ def plan(old, new, rank, capacity, ppn):
                 requests[r // ppn].append(r)
             else:
                 requests[-1].append(r)
+        # TODO(yz-wqf): Make cross-node source selection topology-aware for
+        # hierarchical fabrics (e.g., RoCEv2 / InfiniBand ToR switches and
+        # scalable units (SU)) to prefer closer replicas and reduce network hops.
         for node, to in requests.items():
             sources = list(owners[expert]) if node == -1 else by_node[node]
             for src, dst in partition(sources, to):
