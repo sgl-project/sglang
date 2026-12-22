@@ -55,9 +55,10 @@ from typing import (
 
 from sglang.srt.beam_search.batch_tail import beam_decode_budget
 from sglang.srt.dllm.config import DllmConfig
-from sglang.srt.managers.req import Req
+from sglang.srt.managers.req import Req, RetractionAction
 from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
+    retract_victim,
     split_cached_prefix_by_tier,
 )
 from sglang.srt.mem_cache.allocation import retire_window
@@ -670,30 +671,31 @@ class PrefillAdder:
             raw_extend_input_len, prefix_tokens=prefix_len
         )
 
-        self.memory_budget.reserve(
-            0 if reuses_kv else extend_input_len,
-            max_new_tokens,
-            # reserve() already charges one page; add the remaining shard pages.
-            extra_tokens=(
-                request_slot_reserve
-                + self.per_req_token_overhead
-                - self.logical_page_size
-            ),
-            # Debit only working/tracking state that still awaits allocation.
-            state_slots=state_slots,
-            request_rows=request_rows,
-            chunk_limit=self.rem_chunk_tokens,
-            is_chunked_continuation=is_chunked_continuation,
-            unfinished_input_len=unfinished_input_len,
-            deferred_max_new_tokens=deferred_max_new_tokens,
-            # Committed as admission priced it: at its chosen limit, with the
-            # prefix before the chunk cached (``prefix_len`` by default).
-            admitted_chunk_limit=admitted_chunk_limit,
-            cached_tokens=prefix_len if cached_tokens is None else cached_tokens,
-            credited_window_tokens=credited_window_tokens,
-            commit_unfinished=commit_unfinished,
-            raw_extend_input_len=0 if reuses_kv else raw_extend_input_len,
-        )
+        if not reuses_kv or self.memory_budget.prices_by_demand:
+            self.memory_budget.reserve(
+                0 if reuses_kv else extend_input_len,
+                max_new_tokens,
+                # reserve() already charges one page, add the remaining shard pages.
+                extra_tokens=(
+                    request_slot_reserve
+                    + self.per_req_token_overhead
+                    - self.logical_page_size
+                ),
+                # Debit only working/tracking state that still awaits allocation.
+                state_slots=state_slots,
+                request_rows=request_rows,
+                chunk_limit=self.rem_chunk_tokens,
+                is_chunked_continuation=is_chunked_continuation,
+                unfinished_input_len=unfinished_input_len,
+                deferred_max_new_tokens=deferred_max_new_tokens,
+                # Committed as admission priced it: at its chosen limit, with the
+                # prefix before the chunk cached (``prefix_len`` by default).
+                admitted_chunk_limit=admitted_chunk_limit,
+                cached_tokens=prefix_len if cached_tokens is None else cached_tokens,
+                credited_window_tokens=credited_window_tokens,
+                commit_unfinished=commit_unfinished,
+                raw_extend_input_len=0 if reuses_kv else raw_extend_input_len,
+            )
         self.rem_input_tokens -= compute_charge
 
         if self.dllm_config is not None:
@@ -780,23 +782,33 @@ class PrefillAdder:
     ) -> int:
         if self.memory_budget.prices_by_demand:
             return self._get_dllm_remain_tokens_by_demand(req, reuses_kv=reuses_kv)
+        if reuses_kv or not self.dllm_config.requires_separate_context_encoding:
+            # A fixed-width denoise row cannot be truncated. A revisit only
+            # consumes compute, even when no fresh KV pages are available.
+            if self.rem_dllm_tokens < self.dllm_block_size:
+                return 0
+            if not reuses_kv:
+                need = self.ceil_paged_tokens(self.dllm_block_size)
+                if int(self.cur_rem_tokens) < need:
+                    return 0
+                if (
+                    self.is_hybrid_swa
+                    and int(self.memory_budget.remaining_window_tokens) < need
+                ):
+                    return 0
+            return self.dllm_block_size
         _rem_tokens = min(self.rem_dllm_tokens, int(self.rem_total_tokens))
-        if not (
-            self.dllm_config.requires_separate_context_encoding
-            and req is not None
-            and req.is_dllm_prefill()
-        ):
+        if req is None or not req.is_dllm_prefill():
             _rem_tokens = min(_rem_tokens, self.dllm_block_size)
         if _rem_tokens <= 0:
             _rem_tokens = self.rem_dllm_tokens
 
-        if self.dllm_config.requires_separate_context_encoding:
-            _rem_tokens = min(_rem_tokens, int(self.cur_rem_tokens) - self.page_size)
-            if self.is_hybrid_swa:
-                _rem_tokens = min(
-                    _rem_tokens,
-                    int(self.memory_budget.remaining_window_tokens) - self.page_size,
-                )
+        _rem_tokens = min(_rem_tokens, int(self.cur_rem_tokens) - self.page_size)
+        if self.is_hybrid_swa:
+            _rem_tokens = min(
+                _rem_tokens,
+                int(self.memory_budget.remaining_window_tokens) - self.page_size,
+            )
         return _rem_tokens
 
     def _get_dllm_remain_tokens_by_demand(
@@ -847,9 +859,9 @@ class PrefillAdder:
             trunc_len = min(limit, remaining)
         else:
             trunc_len = (
-                min(self.rem_dllm_tokens, self.dllm_block_size)
-                // self.page_size
-                * self.page_size
+                self.dllm_block_size
+                if self.rem_dllm_tokens >= self.dllm_block_size
+                else 0
             )
 
         return trunc_len
@@ -891,19 +903,15 @@ class PrefillAdder:
         assert self.dllm_config is not None
         # A retained incomplete block runs on the rows it holds (the extend
         # allocation reuses them), so it is priced and charged no new rows.
-        reuses_kv = (
-            bool(req.dllm_incomplete_ids)
-            and req.kv.holds_kv
-            and self.memory_budget.prices_by_demand
-        )
+        reuses_kv = bool(req.dllm_incomplete_ids) and req.kv.holds_kv
         if (
             self.memory_budget.prices_by_demand
             and self.tree_cache.supports_swa()
             and not self.tree_cache.supports_prefix_sharing()
         ):
             # The extend retires the window rows behind its prefix before it
-            # allocates (`ScheduleBatch.maybe_evict_swa`, dLLM runs without
-            # overlap); retire them first, so the block is priced on what it holds.
+            # allocates (`ScheduleBatch.maybe_evict_swa`). Retire them first,
+            # so the block is priced on what it holds.
             retire_window(req, req.prefix_len, self.tree_cache)
         _rem_tokens = self._get_dllm_remain_tokens(req, reuses_kv=reuses_kv)
 
@@ -912,7 +920,11 @@ class PrefillAdder:
 
         # Truncate input length to available tokens and update request metadata
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
-        if (
+        if req.dllm_incomplete_ids:
+            # An overlapped mixed block may still have trailing synthetic
+            # masks in fill_ids. Its retained KV covers just the current row.
+            cand_extend_input_len = len(req.dllm_incomplete_ids)
+        elif (
             self.dllm_config.requires_separate_context_encoding
             and req.is_dllm_prefill()
         ):
@@ -962,7 +974,10 @@ class PrefillAdder:
             reuses_kv=reuses_kv,
         )
 
-        if self.memory_budget.prices_by_demand:
+        if (
+            self.memory_budget.prices_by_demand
+            or not self.dllm_config.requires_separate_context_encoding
+        ):
             # Only compute stops the pass: each next request prices its own
             # demand, and a retained block takes no fresh rows.
             exhausted = self.rem_dllm_tokens <= 0
@@ -1300,6 +1315,11 @@ class PrefillAdder:
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
     ):
         if (x := self.prefill_max_requests) is not None and len(self.can_run_list) >= x:
+            req.time_stats.record_admission_wait(
+                "prefill_max_requests",
+                selected_requests=len(self.can_run_list),
+                max_requests=x,
+            )
             return AddReqResult.OTHER
 
         if self.chunked_req_waits:
@@ -1602,6 +1622,12 @@ class PrefillAdder:
             and self.can_run_list
             and input_tokens >= self.rem_input_tokens
         ):
+            req.time_stats.record_admission_wait(
+                "prefill_input_budget",
+                input_tokens=input_tokens,
+                remaining_input_tokens=self.rem_input_tokens,
+                selected_requests=len(self.can_run_list),
+            )
             return AddReqResult.OTHER
 
         is_chunked = False
@@ -1728,10 +1754,7 @@ class PrefillAdder:
         self._account_prefill_cache_admission(req, admission.prefix_len)
 
     def preempt_to_schedule(self, req: Req, request_retirer: RequestRetirer) -> bool:
-        """
-        Preempt running requests to serve the new request if the priority threshold is met and token count sum is verified.
-        Returns True if preemption was committed, and the new request can be scheduled.
-        """
+        """Commit preemption only if eligible requests can free enough space."""
         if self.chunked_req_waits:
             # The pass admits no one while the unfinished chunked request
             # waits, so a preempted request would gain the new one nothing.
@@ -1739,16 +1762,14 @@ class PrefillAdder:
         # Iterate running requests to find preemptible requests
         priority_sign = 1 if get_schedule().schedule_low_priority_values_first else -1
 
-        # NOTE: A request finishes in two phases:
-        #   1) update_finish_state + release_kv_cache  (in process_batch_result)
-        #   2) filter out of batch                (in get_next_batch_to_run / update_running_batch)
-        # Preemption runs between these two phases (inside get_new_batch_prefill),
-        # so running_batch may still contain requests whose KV cache is already freed.
-        # We must skip them here to avoid a double-free on retract.
+        # Finished requests can still be in the batch after their KV was freed.
         valid_running_reqs = (
             r
             for r in self.running_batch.reqs
-            if r not in self.preempt_list and not r.finished() and r.beam_group is None
+            if r not in self.preempt_list
+            and not r.finished()
+            and r.beam_group is None
+            and r.reprefill_action() is not RetractionAction.ABORT
         )
 
         sorted_valid_running_reqs = sorted(
@@ -1788,6 +1809,7 @@ class PrefillAdder:
         # Preempt running requests. Release allocated resources for immediate usage.
         preemptible_reqs = set(preemptible_reqs)
         keep_indices = []
+        refused = []
         release_counter = 0
         for i, running_req in enumerate(self.running_batch.reqs):
             if running_req in preemptible_reqs:
@@ -1795,14 +1817,18 @@ class PrefillAdder:
                     self._get_running_request_total_token_offset(running_req)
                 )
                 release_counter += 1
-                request_retirer.retract(
+                if retract_victim(
                     running_req,
+                    request_retirer=request_retirer,
                     evict_for_req_count=len(self.running_batch.reqs) - release_counter,
-                    offload_kv=True,
-                )
+                ):
+                    self.preempt_list.append(running_req)
+                else:
+                    refused.append(running_req)
             else:
                 keep_indices.append(i)
         self.running_batch.filter_batch(keep_indices=keep_indices)
         self._running_decode_tokens = None
-        self.preempt_list.extend(preemptible_reqs)
+        for victim in refused:
+            request_retirer.abort_retracted(victim, reason=victim.to_finish)
         return True

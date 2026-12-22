@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 import torch
 
@@ -47,8 +47,13 @@ from sglang.srt.runtime_context import get_exec
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.pool_host.mamba_state_codec import MambaStateCodec
+    from sglang.srt.mem_cache.state_vmm_backing import SlotStateVmmOwner
 
 logger = logging.getLogger(__name__)
+
+
+def _empty(shape, dtype, device):
+    return torch.empty(shape, dtype=dtype, device=device)
 
 
 class Int8CheckpointStore:
@@ -71,6 +76,7 @@ class Int8CheckpointStore:
         head_k_dim: int,
         device: str,
         scale_dtype: torch.dtype = torch.bfloat16,
+        alloc: Callable[..., torch.Tensor] = _empty,
     ):
         self.num_layers = num_layers
         self.num_slots = num_slots
@@ -78,23 +84,13 @@ class Int8CheckpointStore:
         self.d_v = head_v_dim
         self.d_k = head_k_dim
         self.device = device
-        self.qdata = torch.empty(
-            num_layers,
-            num_slots,
-            num_heads,
-            head_v_dim,
-            head_k_dim,
-            dtype=torch.int8,
-            device=device,
+        self.qdata = alloc(
+            (num_layers, num_slots, num_heads, head_v_dim, head_k_dim),
+            torch.int8,
+            device,
         )
-        self.scale = torch.empty(
-            num_layers,
-            num_slots,
-            num_heads,
-            1,
-            head_k_dim,
-            dtype=scale_dtype,
-            device=device,
+        self.scale = alloc(
+            (num_layers, num_slots, num_heads, 1, head_k_dim), scale_dtype, device
         )
 
     @classmethod
@@ -161,15 +157,14 @@ class Nvfp4CheckpointStore:
         num_slots: int,
         codec: MambaStateCodec,
         device: str,
+        alloc: Callable[..., torch.Tensor] = _empty,
     ):
         self.num_layers = num_layers
         self.num_slots = num_slots
         self.codec = codec
         self.device = device
-        self.packed = torch.empty(
-            (num_layers, num_slots, codec.row_bytes),
-            dtype=torch.uint8,
-            device=device,
+        self.packed = alloc(
+            (num_layers, num_slots, codec.row_bytes), torch.uint8, device
         )
         self._masked_amax_bufs: dict[int, torch.Tensor] = {}
         self._all_true_masks: dict[int, torch.Tensor] = {}
@@ -332,16 +327,28 @@ class MambaCheckpointPool:
         device: str,
         temporal_dtype: Optional[torch.dtype] = None,
         codec: Optional[MambaStateCodec] = None,
+        slot_backing: Optional[SlotStateVmmOwner] = None,
     ):
         self.num_slots = num_slots
         self.device = device
+        # With a backing owner, ``num_slots`` is the reservation: two checkpoint
+        # slots per state slot, backed after capture (finalize_slots).
         self.codec = codec
+        self._slot_backing = slot_backing
+        alloc = (
+            _empty
+            if slot_backing is None
+            else lambda shape, dtype, _device: slot_backing.alloc(
+                shape, dtype, slot_dim=1, slot_scale=2, fill=None
+            )
+        )
         if codec is not None:
             self.temporal = Nvfp4CheckpointStore(
                 num_layers=num_layers,
                 num_slots=num_slots + 1,  # slot 0 reserved (matches MambaSlotAllocator)
                 codec=codec,
                 device=device,
+                alloc=alloc,
             )
         else:
             self.temporal = Int8CheckpointStore(
@@ -351,6 +358,7 @@ class MambaCheckpointPool:
                 head_v_dim=head_v_dim,
                 head_k_dim=head_k_dim,
                 device=device,
+                alloc=alloc,
                 scale_dtype=(
                     temporal_dtype if temporal_dtype is not None else torch.bfloat16
                 ),
@@ -358,14 +366,25 @@ class MambaCheckpointPool:
         # conv windows stay at their native dtype (small); one buffer per conv
         # tensor in the State
         self.conv = [
-            torch.empty(
-                (num_layers, num_slots + 1) + tuple(shape),
-                dtype=conv_dtype,
-                device=device,
-            )
+            alloc((num_layers, num_slots + 1) + tuple(shape), conv_dtype, device)
             for shape in conv_shapes
         ]
         self.allocator = MambaSlotAllocator(size=num_slots, device=device)
+
+    def finalize_slots(self, num_slots: int) -> None:
+        """Serve ``num_slots`` checkpoint slots once the backing owner backed them."""
+        backing = self._slot_backing
+        if isinstance(self.temporal, Nvfp4CheckpointStore):
+            self.temporal.packed = backing.live_view(self.temporal.packed)
+        else:
+            self.temporal.qdata = backing.live_view(self.temporal.qdata)
+            self.temporal.scale = backing.live_view(self.temporal.scale)
+        self.temporal.num_slots = num_slots + 1
+        self.conv = [backing.live_view(c) for c in self.conv]
+        self.num_slots = num_slots
+        self.allocator.resize(num_slots)
+
+    # ---- lifecycle (delegates to the embedded allocator) ----
 
     def alloc(self, n: int = 1):
         return self.allocator.alloc(n)
@@ -515,6 +534,7 @@ def maybe_init_int8_mamba_checkpoint_pool(
     cache_params,
     mamba_layer_ids: List[int],
     device: str,
+    slot_backing: Optional[SlotStateVmmOwner] = None,
 ) -> Optional[MambaCheckpointPool]:
     """Build the optional compressed ``MambaCheckpointPool`` (int8 or nvfp4)
     when ``--mamba-checkpoint-format`` (or legacy ``--enable-int8-mamba-checkpoint``)
@@ -531,6 +551,9 @@ def maybe_init_int8_mamba_checkpoint_pool(
     H, d_v, d_k = cache_params.shape.temporal
     ckpt_size = resolve_mamba_checkpoint_size(mamba, mamba_size)
     assert ckpt_size is not None
+    # Explicit sizes are fixed even when the active pool is sized after capture.
+    if resolve_mamba_checkpoint_size(mamba, None) is not None:
+        slot_backing = None
     kwargs = dict(
         num_layers=len(mamba_layer_ids),
         num_slots=ckpt_size,
@@ -572,14 +595,16 @@ def maybe_init_int8_mamba_checkpoint_pool(
         f"pool {mamba_size} slots"
         + (f"; free HBM {free_bytes / GB:.2f}GB" if free_bytes is not None else "")
     )
-    if free_bytes is not None and est["total"] >= free_bytes:
+    if slot_backing is None and free_bytes is not None and est["total"] >= free_bytes:
         raise RuntimeError(
             f"{checkpoint_format} mamba checkpoint pool needs ~{est['total'] / GB:.2f}GB "
             f"but only {free_bytes / GB:.2f}GB HBM is free. Lower --mamba-checkpoint-size "
             f"(currently {ckpt_size}) or --mem-fraction-static."
         )
 
-    pool = MambaCheckpointPool(device=device, codec=codec, **kwargs)
+    pool = MambaCheckpointPool(
+        device=device, codec=codec, slot_backing=slot_backing, **kwargs
+    )
     if checkpoint_format == "nvfp4":
         _warmup_nvfp4_checkpoint_kernels(pool, cache_params)
     return pool

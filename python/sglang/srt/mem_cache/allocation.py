@@ -8,7 +8,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.memory.allocator import batch_scan_width
+from sglang.kernels.ops.memory.allocator import append_in_page, batch_scan_width
 from sglang.kernels.ops.memory.common import (
     get_last_loc_triton,
     get_last_loc_triton_safe,
@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.common import (
     evict_from_tree_cache,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+from sglang.srt.mem_cache.kv.requests import RequestTable
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import attention_backends, get_parallel, get_schedule
@@ -791,10 +792,26 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
     seq_lens_gpu = batch.seq_lens
     bs = seq_lens_gpu.shape[0]
 
+    page_size = _alloc_page_size(batch)
     fused_write = False
-    if _alloc_page_size(batch) == 1:
+    if page_size == 1:
         # Non-paged allocation
         out_cache_loc = alloc_token_slots(batch.tree_cache, bs * token_per_req)
+    elif (
+        _is_cuda
+        and token_per_req == 1
+        and not batch.model_config.is_encoder_decoder
+        and type(batch.req_to_token_pool) is RequestTable
+        and batch.tree_cache.token_to_kv_pool_allocator.stage_capacity is None
+        and not get_parallel().dcp_enabled
+        and not (batch.seq_lens_cpu % page_size == 0).any().item()
+    ):
+        # No new virtual page or window binding. Auxiliary slots and logical
+        # ownership still advance in the common tail below.
+        out_cache_loc = append_in_page(
+            batch.req_to_token_pool.req_to_token, batch.req_pool_indices, seq_lens_gpu
+        )
+        fused_write = True
     else:
         # Paged allocation
         fused_write = (

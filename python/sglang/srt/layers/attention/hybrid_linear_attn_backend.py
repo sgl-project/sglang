@@ -82,6 +82,7 @@ _FULL_CG_PREFILL_MODES = (ForwardMode.EXTEND, ForwardMode.MIXED)
 
 class MambaAttnBackendBase(AttentionBackend):
     supports_mis: bool = False
+    supports_retained_recurrent_state: bool = False
 
     @classmethod
     def validate_mis_support(cls, server_args) -> None:
@@ -570,6 +571,11 @@ class MambaAttnBackendBase(AttentionBackend):
                     (req_slots,), dtype=torch.int64, device=self.device
                 )
                 m.mamba_track_mask_indices = torch.arange(req_slots, device=self.device)
+                # Set eagerly: graphs share this metadata, so a value that
+                # track_conv_states_extend caches lazily is computed only in the
+                # first captured graph. With arange mask indices it equals
+                # mamba_track_indices, which every replay refills.
+                m.conv_states_mask_indices = m.mamba_track_indices
                 m.track_conv_indices = torch.zeros(
                     (req_slots, self.conv_states_shape[-1]),
                     dtype=torch.int64,
@@ -1414,7 +1420,12 @@ class MambaAttnBackendBase(AttentionBackend):
                 if direct_ckpt and layer_id is not None
                 else None
             )
-            if forward_metadata.track_ssm_h_src.numel() > 0:
+            # Triton always returns h; FlashInfer returns it only when checkpoints
+            # were requested. Aligned-only tracking reads the final state below.
+            if (
+                forward_metadata.track_ssm_h_src is not None
+                and forward_metadata.track_ssm_h_src.numel() > 0
+            ):
                 if h_track_buf is not None:
                     src = h_track_buf[forward_metadata.track_ssm_h_batch_src]
                 else:
@@ -1801,6 +1812,9 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.full_attn_layers = full_attn_layers
         self.full_attn_backend = full_attn_backend
         self.linear_attn_backend = linear_attn_backend
+        self.supports_retained_recurrent_state = getattr(
+            linear_attn_backend, "supports_retained_recurrent_state", False
+        )
         # uncast conv-window scatter indices are verified on ROCm only
         self.conv_scatter_raw_indices = (
             is_hip() and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
@@ -1964,6 +1978,8 @@ class HybridLinearAttnBackend(AttentionBackend):
             # linear/mamba metadata (it requires query_start_loc).
             self.full_attn_backend.init_forward_metadata(forward_batch)
             return
+        # Indexers such as DSA KPool read full-attention metadata before forward,
+        # even on an IDLE rank padded to TARGET_VERIFY.
         for attn_backend in self.attn_backend_list:
             attn_backend.init_forward_metadata(forward_batch)
 
@@ -2101,10 +2117,18 @@ class HybridLinearAttnBackend(AttentionBackend):
 
         if forward_batch.forward_mode.is_idle():
             if is_linear_attn:
-                return mixed_qkv.new_empty(
+                return mixed_qkv.new_zeros(
                     mixed_qkv.shape[0], layer.num_v_heads, layer.head_v_dim
                 )
-            return q.new_empty(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
+            return q.new_zeros(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
+        elif (
+            not is_linear_attn
+            and forward_batch._original_forward_mode == ForwardMode.IDLE
+        ):
+            # Rewritten idle batches can carry physical DP-padding rows. Their
+            # attention contribution must be zero; uninitialized rows would flow
+            # through o_proj/residual and poison the rank-synchronous MLP result.
+            return q.new_zeros(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
         elif dispatch_mode.is_decode():
             return self.forward_decode(
                 layer,
@@ -2209,17 +2233,13 @@ class HybridLinearAttnBackend(AttentionBackend):
         # only hit by the direct callers. Chain layout only (topk <= 1), so
         # accept_lens == last_correct_step_indices + 1.
         if mamba_pool.replayssm_is_kda:
-            from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
-                commit_kda_replayssm_after_verify,
-            )
-
             ring_indices = None
             if mamba_pool.replayssm_request_ring:
                 assert state_slots.request_units is not None, (
                     "request-scoped ring without rows"
                 )
                 ring_indices = state_slots.request_units[:request_number]
-            commit_kda_replayssm_after_verify(
+            self.linear_attn_backend.commit_replayssm_after_verify(
                 spec_state=mamba_caches,
                 state_batch_indices=state_indices_tensor,
                 accept_lens=last_correct_step_indices + 1,
@@ -2244,11 +2264,7 @@ class HybridLinearAttnBackend(AttentionBackend):
             assert state_slots.request_units is not None, (
                 "the GDN ReplaySSM commit needs the ring rows its verify resolved"
             )
-            from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
-                commit_gdn_replayssm_after_verify,
-            )
-
-            commit_gdn_replayssm_after_verify(
+            self.linear_attn_backend.replayssm_dispatcher.commit_after_verify(
                 spec_state=mamba_caches,
                 write_pos=mamba_pool.replayssm_spec_write_pos,
                 cache_base=mamba_pool.replayssm_cache_base,

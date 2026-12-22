@@ -510,7 +510,13 @@ class TestPPMambaPoolSizing(CustomTestCase):
 
     @classmethod
     def _pool_size(
-        cls, pp_rank, pp_size, fused_state_entry=None, dp_size=1, **overrides
+        cls,
+        pp_rank,
+        pp_size,
+        fused_state_entry=None,
+        dp_size=1,
+        post_capture=False,
+        **overrides,
     ):
         from sglang.srt import runtime_context as rc
         from sglang.srt.distributed.utils import get_pp_indices
@@ -538,12 +544,15 @@ class TestPPMambaPoolSizing(CustomTestCase):
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(), num_hidden_layers=cls.TOTAL_LAYERS
             ),
+            post_capture_mamba_active=post_capture,
         )
-        for name in ("_replayssm_spec_model", "_mamba2_replayssm_spec"):
+        for name in (
+            "_replayssm_spec_model",
+            "_mamba2_replayssm_spec",
+            "_uses_nvfp4_direct_tracking",
+            "_cap_nvfp4_direct_slots",
+        ):
             setattr(fake, name, MethodType(getattr(KVCacheConfigurator, name), fake))
-        fake._uses_nvfp4_direct_tracking = MethodType(
-            KVCacheConfigurator._uses_nvfp4_direct_tracking, fake
-        )
         args = dict(
             disable_radix_cache=False,
             max_mamba_cache_size=None,
@@ -593,6 +602,10 @@ class TestPPMambaPoolSizing(CustomTestCase):
         self.assertGreater(budget, 4)
         self.assertEqual(size(max_running_requests=4), 4)
         self.assertEqual(size(max_running_requests=8, dp_size=2), 4)
+        self.assertEqual(size(max_running_requests=8, dp_size=2, post_capture=True), 4)
+        self.assertGreater(
+            size(max_running_requests=4, post_capture=True, mamba_checkpoint_size=1), 4
+        )
         self.assertEqual(size(max_running_requests=128), budget)
         self.assertEqual(size(max_running_requests=4, max_mamba_cache_size=6), 6)
         self.assertEqual(size(max_running_requests=4, mamba_checkpoint_size=1), budget)
@@ -648,6 +661,7 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         pp_spec=False,
         gdn=False,
         total_mib=120,
+        post_capture=False,
         **schedule,
     ):
         from sglang.srt import runtime_context as rc
@@ -676,6 +690,7 @@ class TestExtraMambaCacheSizing(CustomTestCase):
             _linear_lossless_verify_enabled=lambda: tuple_bytes_per_req is not None,
             hybrid_gdn_config=object() if gdn else None,
             hybrid_kda_config=None,
+            post_capture_mamba_active=post_capture,
         )
         fake._spec_intermediate_bytes = MethodType(
             KVCacheConfigurator._spec_intermediate_bytes, fake
@@ -740,6 +755,23 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                             remaining,
                             (120 << 20) - (slots + 1) * (12 << 20) // pp_size,
                         )
+
+    def test_post_capture_reserves_slots_and_charges_only_fixed_state(self):
+        """Sized after capture: the pool reserves VA for every slot the budget
+        could hold and charges nothing for it now; fixed request-row state and
+        the speculative scratch for the running requests are still allocated."""
+        mib = 1 << 20
+        self.assertEqual(self._size(0, post_capture=True), (29, 120 * mib))
+        self.assertEqual(self._size(4 * mib, post_capture=True), (14, 120 * mib))
+        self.assertEqual(
+            self._size(0, row_bytes=mib, max_running_requests=8, post_capture=True),
+            (26, 108 * mib),
+        )
+        # 4 running requests + the padding row, 2 draft snapshots of 4 MiB each.
+        self.assertEqual(
+            self._size(0, draft_tokens=2, max_running_requests=4, post_capture=True),
+            (29, 80 * mib),
+        )
 
     def test_speculative_auto_capacity_keeps_scratch_separate(self):
         # The mock's 3 pre-allocation scratch rows are guarded (upstream

@@ -244,6 +244,46 @@ class TestNvfp4CheckpointServerArgs(unittest.TestCase):
 
 @unittest.skipUnless(_cuda_supports_fp8(), "needs CUDA SM89+ GPU")
 class TestNvfp4CheckpointTritonGPU(unittest.TestCase):
+    def test_checkpoint_pool_after_capture(self):
+        from sglang.srt.mem_cache.state_vmm_backing import SlotStateVmmOwner
+
+        owner = SlotStateVmmOwner(device="cuda", reserved_slots=128)
+        try:
+            codec = MambaStateCodec("nvfp4", (4, 64, 128), torch.bfloat16)
+            pool = MambaCheckpointPool(
+                num_layers=2,
+                num_slots=256,
+                num_heads=4,
+                head_v_dim=64,
+                head_k_dim=128,
+                conv_shapes=[(4, 128)],
+                conv_dtype=torch.bfloat16,
+                device="cuda",
+                codec=codec,
+                slot_backing=owner,
+            )
+            ptr = pool.temporal.packed[1].data_ptr()
+            owner.finalize(8)
+            pool.finalize_slots(16)
+            self.assertEqual(pool.temporal.packed.shape[1], 17)
+            self.assertEqual(pool.temporal.packed[1].data_ptr(), ptr)
+            self.assertEqual(pool.conv[0].shape[1], 17)
+            self.assertEqual(pool.allocator.available_size(), 16)
+            state = torch.randn(2, 2, 4, 64, 128, device="cuda").bfloat16()
+            conv = torch.randn(2, 2, 4, 128, device="cuda").bfloat16()
+            active = SimpleNamespace(
+                mamba_cache=SimpleNamespace(temporal=state, conv=[conv])
+            )
+            src, dst, slot = torch.tensor([[0], [1], [16]], device="cuda")
+            pool.store_from_active_masked(active, src == 0, src, slot)
+            pool.load_to_active(active, slot, dst)
+            self.assertTrue(torch.equal(conv[:, 1], conv[:, 0]))
+            ref = codec.decode(codec.encode(state[:, 0]))
+            self.assertTrue(torch.equal(state[:, 1], ref))
+        finally:
+            torch.cuda.synchronize()
+            owner.close()
+
     def test_triton_matches_pytorch_reference_bit_exact(self):
         torch.manual_seed(123)
         dev = "cuda"
