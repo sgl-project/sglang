@@ -12,12 +12,12 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
 from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
 )
-from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
-from sglang.multimodal_gen.runtime.utils.quantization_utils import (
+from sglang.multimodal_gen.runtime.loader.quantization import (
     build_nvfp4_config_from_safetensors_list,
     inspect_comfy_quant_markers,
     resolve_comfy_checkpoint_quantization,
 )
+from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
 
 
 def comfy_quant_key_filter(name: str) -> bool:
