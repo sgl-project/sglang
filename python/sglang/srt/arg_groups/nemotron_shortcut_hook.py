@@ -3,10 +3,15 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
+from sglang.srt.arg_groups.model_override_base import (
+    is_attention_backend_not_set,
+    model_config_of,
+    resolving_view,
+)
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.nemotron_shortcut import TEXT_MODEL_TYPE
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -31,28 +36,41 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
             defaults["quantization"] = quantization
     moe_runner_backend = cfg.moe_runner_backend
     if moe_runner_backend == "auto":
-        # The experts' soft-clamped squared ReLU runs on CuTe-DSL (quantized) or
-        # Triton (BF16); auto would pick flashinfer_trtllm, which lacks it.
-        moe_runner_backend = (
-            "flashinfer_cutedsl" if quantization in _CUTEDSL_QUANTIZATIONS else "triton"
-        )
+        moe_runner_backend = _experts_backend(quantization)
         defaults["moe_runner_backend"] = moe_runner_backend
+    if get_platform().is_sm90 and is_attention_backend_not_set(cfg):
+        # SDSA subclasses the TRT-LLM MHA backend; its sparse core runs on FA4 here.
+        defaults["attention_backend"] = "trtllm_mha"
     if cfg.speculative_algorithm is not None:
-        defaults.update(_mtp_defaults(cfg, model_config.hf_text_config))
+        defaults.update(_mtp_defaults(cfg, model_config.hf_text_config, quantization))
     if defaults:
         declare_resolution(server_args, "nemotron_shortcut_launch_defaults", **defaults)
         logger.info("Nemotron Shortcut launch defaults: %s", defaults)
     _default_per_token_activation(moe_runner_backend, quantization)
 
 
-def _mtp_defaults(cfg: Any, text_config: Any) -> dict:
-    """The MTP head ships in the target checkpoint, unquantized, with one
-    repeated layer trained for num_nextn_predict_layers chain steps."""
+def _experts_backend(quantization) -> str:
+    """The experts' soft-clamped squared ReLU runs on CuTe-DSL (quantized, Blackwell),
+    Marlin (NVFP4 as W4A16, Hopper) or Triton (BF16); auto would pick
+    flashinfer_trtllm, which lacks it."""
+    if get_platform().is_sm90 and quantization in _NVFP4_QUANTIZATIONS:
+        return "marlin"
+    return "flashinfer_cutedsl" if quantization in _CUTEDSL_QUANTIZATIONS else "triton"
+
+
+def _mtp_defaults(cfg: Any, text_config: Any, quantization) -> dict:
+    """The MTP head ships in the target checkpoint with one repeated layer
+    trained for num_nextn_predict_layers chain steps."""
     defaults = {}
     if cfg.speculative_draft_model_path is None:
         defaults["speculative_draft_model_path"] = cfg.model_path
     if cfg.speculative_moe_runner_backend is None:
-        defaults["speculative_moe_runner_backend"] = "triton"
+        # Hopper: the MTP head's NVFP4 experts run on Marlin like the target's.
+        defaults["speculative_moe_runner_backend"] = (
+            "marlin"
+            if get_platform().is_sm90 and quantization in _NVFP4_QUANTIZATIONS
+            else "triton"
+        )
     if (
         cfg.speculative_num_steps is None
         and cfg.speculative_eagle_topk is None

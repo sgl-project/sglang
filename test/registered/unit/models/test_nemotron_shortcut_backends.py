@@ -251,6 +251,9 @@ def _launch_view(**overrides):
         quantization=None,
         _quantization_explicitly_unset=False,
         moe_runner_backend="auto",
+        attention_backend=None,
+        prefill_attention_backend=None,
+        decode_attention_backend=None,
         speculative_algorithm=None,
         speculative_draft_model_path=None,
         speculative_moe_runner_backend=None,
@@ -272,6 +275,7 @@ class TestLaunchDefaults(CustomTestCase):
         ckpt_quant="modelopt_mixed",
         model_type="nemotron4_text",
         env=None,
+        sm90=False,
         **flags,
     ):
         model_config = SimpleNamespace(
@@ -297,6 +301,7 @@ class TestLaunchDefaults(CustomTestCase):
                 "declare_resolution",
                 side_effect=lambda _args, _source, **fields: declared.update(fields),
             ),
+            override_platform(is_sm90=sm90),
         ):
             if env is None:
                 os.environ.pop(_PER_TOKEN, None)
@@ -319,7 +324,6 @@ class TestLaunchDefaults(CustomTestCase):
     def test_mtp_defaults_to_the_checkpoints_head(self):
         declared, _ = self._apply(speculative_algorithm="EAGLE")
         self.assertEqual(declared["speculative_draft_model_path"], _MODEL_PATH)
-        # The MTP head is unquantized in every checkpoint.
         self.assertEqual(declared["speculative_moe_runner_backend"], "triton")
         self.assertEqual(
             (
@@ -329,6 +333,19 @@ class TestLaunchDefaults(CustomTestCase):
             ),
             (2, 1, 3),
         )
+
+    def test_hopper_runs_nvfp4_experts_on_marlin(self):
+        declared, per_token = self._apply(sm90=True, speculative_algorithm="EAGLE")
+        self.assertEqual(declared["moe_runner_backend"], "marlin")
+        self.assertEqual(declared["speculative_moe_runner_backend"], "marlin")
+        self.assertEqual(declared["attention_backend"], "trtllm_mha")
+        self.assertIsNone(per_token)
+        # CuTe-DSL MXFP8 and Triton BF16 experts have no Hopper-specific runner.
+        self.assertEqual(
+            self._apply(sm90=True, ckpt_quant=None)[0]["moe_runner_backend"], "triton"
+        )
+        declared, _ = self._apply(sm90=True, attention_backend="fa3")
+        self.assertNotIn("attention_backend", declared)
 
     def test_explicit_flags_and_other_models_are_left_alone(self):
         declared, _ = self._apply(
