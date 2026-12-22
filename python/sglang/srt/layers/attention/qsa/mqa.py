@@ -702,6 +702,12 @@ def _decode_ctas_per_row(rows: int, device: torch.device) -> int:
     return _DECODE_CTAS_PER_ROW_LEVELS[-1]
 
 
+def _use_grouped_cuda_verify(capability, dtype: torch.dtype, rows: int) -> bool:
+    if capability == (9, 0):
+        return dtype == torch.float8_e4m3fn and 32 <= rows <= 768
+    return capability == (10, 7) and 64 <= rows <= 380
+
+
 def tilelang_qsa_mqa_decode(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -761,19 +767,19 @@ def tilelang_qsa_mqa_decode(
     query_heads, head_dim = q.shape[1:]
     use_grouped = (
         rows_per_request == 4
-        and q.shape[0] <= 380
         and q.shape[0] % 4 == 0
         and (query_heads if num_query_heads is None else num_query_heads) == 4
         and head_dim == 128
         and page_size == 16
         and q.is_cuda
         and (
-            (is_gfx95 and query_heads <= 16)
+            (is_gfx95 and query_heads <= 16 and q.shape[0] <= 380)
             or (
                 not is_hip()
                 and query_heads <= 8
-                and q.shape[0] >= 64
-                and torch.cuda.get_device_capability(q.device) == (10, 7)
+                and _use_grouped_cuda_verify(
+                    torch.cuda.get_device_capability(q.device), q.dtype, q.shape[0]
+                )
             )
         )
     )
@@ -796,7 +802,7 @@ def tilelang_qsa_mqa_decode(
             dim=1,
         )
     if use_grouped:
-        # MI355X: four wavefronts and one key group per CTA. SM107 keeps
+        # MI355X: four wavefronts and one key group per CTA. CUDA keeps
         # its fixed grid of 32 CTAs per request.
         kernel = _tilelang_qsa_mqa_decode_grouped_kernel(
             heads=kernel_heads,
