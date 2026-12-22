@@ -231,7 +231,7 @@ def test_top_k_renorm_probs_is_deterministic(batch_size, vocab_size, k):
 
 
 @pytest.mark.parametrize(
-    "batch_size,vocab_size", [(1, 111), (97, 32000), (480, 248320)]
+    "batch_size,vocab_size", [(1, 111), (2, 32000), (97, 32000), (480, 248320)]
 )
 @pytest.mark.parametrize("bound_slack", [0, 7])
 @pytest.mark.parametrize("ties", [False, True])

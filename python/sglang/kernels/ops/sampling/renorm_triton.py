@@ -317,8 +317,13 @@ def top_k_renorm_probs_triton(
     # probabilities, and retain all ties at the pivot.
     # A caller that knows an upper bound on every row's top_k (max_top_k) gets the
     # same pivots from torch.topk(max_top_k), which on a 100K+ vocabulary costs a
-    # fraction of the full sort.
-    if max_top_k is not None and 1 <= max_top_k <= min(_TOPK_PIVOT_LIMIT, vocab_size):
+    # fraction of the full sort. A single row keeps the sort: there topk is no
+    # faster (about 0.94x on MI355X with a 248K vocabulary).
+    if (
+        max_top_k is not None
+        and batch_size >= 2
+        and 1 <= max_top_k <= min(_TOPK_PIVOT_LIMIT, vocab_size)
+    ):
         sorted_probs = torch.topk(probs_fp32, max_top_k, dim=-1, sorted=True).values
         cutoff = (top_ks - 1).clamp_(min=0, max=max_top_k - 1)
     else:
