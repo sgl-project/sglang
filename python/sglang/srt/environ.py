@@ -2408,6 +2408,8 @@ class Envs:
     # GPU), "v41" (the SM100 FlashMLA V4.1 formats: 528 B fp8 SWA cache, fp8 or
     # fp4 compressed caches), "v41_new" (the same bytes interleaved per token, for
     # FlashMLA's 2026.09.30 kernels) or "auto" (v41 on SM100, v4 elsewhere).
+    # On SM90, explicit "v41_new" requires the optional flash_mla_sm90 reader
+    # on both prefill and decode workers. "auto" keeps the V4 layout.
     SGLANG_DSV4_KV_LAYOUT = EnvStr("v4")
     # Compressed-cache layout under "v41": "auto" (fp4 for the fp4-rounded
     # ratio-1 / ratio-2 latents, fp8 for ratios 4 / 128), "fp8" or "fp4" for all.
