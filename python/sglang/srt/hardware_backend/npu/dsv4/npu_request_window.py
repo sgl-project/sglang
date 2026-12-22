@@ -2,14 +2,17 @@
 
 from typing import Optional
 
+import msgspec
 import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import InvariantCheckLevel
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
 from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
     identity_page_table,
     ring_page_table,
 )
+from sglang.srt.mem_cache import dsv41_request_window as _rw
 from sglang.srt.mem_cache.dsv41_request_window import (
     _SWA_HISTORY_PRESENT,
     RequestWindow,
@@ -25,18 +28,47 @@ from sglang.srt.utils.invariants import expect, resolve_level
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 
+def npu_request_window_spec(
+    *,
+    num_slots: int,
+    layers: int,
+    page_size: int,
+    sliding_window: int,
+    draft_tokens: int,
+    qk_nope_head_dim: int,
+    qk_rope_head_dim: int,
+    kv_layout: Optional[NPUDSV4KVLayout] = None,
+) -> RequestWindowSpec:
+    """Build one RequestWindowSpec shared by NPU sizing and pool allocation."""
+    layout = NPUDSV4KVLayout.V41_SWA_FP8 if kv_layout is None else kv_layout
+    return RequestWindowSpec.create(
+        num_slots=num_slots,
+        layers=layers,
+        page_size=page_size,
+        capacity=sliding_window + draft_tokens,
+        workspace_rows=_rw.request_window_workspace_rows(
+            num_slots, sliding_window, draft_tokens
+        ),
+        kv_layout=layout.row_layout(qk_nope_head_dim, qk_rope_head_dim),
+    )
+
+
 class NPUWindowLayout(WindowLayout, frozen=True, kw_only=True):
     """A5 window metadata for staged prefill rows or direct ring access."""
 
     num_reqs: int
     group_pages_max: int
     ring_page_table: Optional[torch.Tensor] = None
+    commit_src: Optional[torch.Tensor] = None
+    commit_dst: Optional[torch.Tensor] = None
+    commit_pos: Optional[torch.Tensor] = None
 
     def copy_(self, other: "NPUWindowLayout") -> None:
         if (
             self.size != other.size
             or self.direct != other.direct
             or (self.ring_page_table is None) != (other.ring_page_table is None)
+            or (self.commit_src is None) != (other.commit_src is None)
             or self.num_reqs != other.num_reqs
             or self.group_pages_max != other.group_pages_max
             or self.indices.shape != other.indices.shape
@@ -45,6 +77,12 @@ class NPUWindowLayout(WindowLayout, frozen=True, kw_only=True):
         super().copy_(other)
         if self.ring_page_table is not None:
             self.ring_page_table.copy_(other.ring_page_table)
+        if self.commit_src is not None:
+            if self.commit_src.shape != other.commit_src.shape:
+                raise ValueError("request-window commit geometry must stay fixed")
+            self.commit_src.copy_(other.commit_src)
+            self.commit_dst.copy_(other.commit_dst)
+            self.commit_pos.copy_(other.commit_pos)
 
 
 def _row_view(t: torch.Tensor) -> torch.Tensor:
@@ -175,13 +213,14 @@ class NPURequestWindow(RequestWindow):
         device = pos.device
         slots = req.reshape(-1).to(device=device, dtype=torch.int64)
         bs = int(slots.numel())
-        if isinstance(counts, (list, tuple)):
-            if sum(counts) != rows:
+        counts_cpu = list(counts) if isinstance(counts, (list, tuple)) else None
+        if counts_cpu is not None:
+            if sum(counts_cpu) != rows:
                 raise ValueError(
-                    f"request-window lengths describe {sum(counts)} rows "
+                    f"request-window lengths describe {sum(counts_cpu)} rows "
                     f"for {rows} positions"
                 )
-            counts_t = async_h2d(list(counts), dtype=torch.int64, device=device)
+            counts_t = async_h2d(counts_cpu, dtype=torch.int64, device=device)
         else:
             counts_t = torch.as_tensor(
                 counts, dtype=torch.int64, device=device
@@ -201,22 +240,41 @@ class NPURequestWindow(RequestWindow):
             floor=floor,
             num_groups=bs,
         )
+        # Precompute valid commit rows once for all layers; CPU counts avoid D2H sync.
+        commit_idx = None
+        if counts_cpu is not None:
+            commit_rows = []
+            offset = 0
+            for c in counts_cpu:
+                c_int = int(c)
+                if c_int > 0:
+                    keep_n = min(c_int, self.capacity)
+                    commit_rows.extend(range(offset + c_int - keep_n, offset + c_int))
+                    offset += c_int
+            if len(commit_rows) < rows:
+                commit_idx = async_h2d(commit_rows, dtype=torch.int64, device=device)
+        else:
+            commit_idx = torch.nonzero(shared.commit_mask, as_tuple=False).reshape(-1)
+        if commit_idx is None:
+            commit_src = shared.write_loc.to(torch.int64)
+            commit_pos = shared.pos
+            commit_req = shared.req
+        else:
+            commit_src = shared.write_loc.index_select(0, commit_idx).to(torch.int64)
+            commit_pos = shared.pos.index_select(0, commit_idx)
+            commit_req = shared.req.index_select(0, commit_idx)
+        commit_dst = self.row_loc(
+            commit_req.to(torch.int64).clamp(0, self.num_slots - 1),
+            commit_pos.to(torch.int64),
+        )
         group_pages_max = ceil_align(shared.size, self.page_size) // self.page_size
         return NPUWindowLayout(
-            req=shared.req,
-            pos=shared.pos,
-            write_loc=shared.write_loc,
-            indices=shared.indices,
-            lengths=shared.lengths,
-            history_req=shared.history_req,
-            history_pos=shared.history_pos,
-            history_loc=shared.history_loc,
-            history_valid=shared.history_valid,
-            history_src=shared.history_src,
-            commit_mask=shared.commit_mask,
-            size=shared.size,
+            **msgspec.structs.asdict(shared),
             num_reqs=bs,
             group_pages_max=group_pages_max,
+            commit_src=commit_src,
+            commit_dst=commit_dst,
+            commit_pos=commit_pos.to(self.tags.dtype),
         )
 
     def build_direct_layout(
@@ -402,17 +460,26 @@ class NPURequestWindow(RequestWindow):
                 self._tags_layout = layout
             self._tags_layer = layer
             return
-        # Route non-committed rows to sink_row so commit stays free of D2H syncs.
-        pos_i64 = layout.pos.to(torch.int64)
-        keep = layout.commit_mask.to(torch.bool)
-        req_safe = layout.req.to(torch.int64).clamp(0, self.num_slots - 1)
-        dst = torch.where(keep, self.row_loc(req_safe, pos_i64), self.sink_row)
+        if layout.commit_src is not None:
+            if layout.commit_src.numel() == 0:
+                self.prepared = None
+                return
+            src = layout.commit_src
+            dst = layout.commit_dst
+            pos = layout.commit_pos
+        else:
+            # Fallback if a layout was built without precomputed commit tables.
+            pos = layout.pos.to(torch.int64)
+            keep = layout.commit_mask.to(torch.bool)
+            req_safe = layout.req.to(torch.int64).clamp(0, self.num_slots - 1)
+            dst = torch.where(keep, self.row_loc(req_safe, pos), self.sink_row)
+            src = layout.write_loc.to(torch.int64)
         _row_view(self.state[layer]).index_copy_(
             0,
             dst,
-            _row_view(self.workspace).index_select(0, layout.write_loc.to(torch.int64)),
+            _row_view(self.workspace).index_select(0, src),
         )
-        self.tags[layer].index_copy_(0, dst, pos_i64.to(self.tags.dtype))
+        self.tags[layer].index_copy_(0, dst, pos.to(self.tags.dtype))
         self.prepared = None
 
 
@@ -443,15 +510,17 @@ class NPURequestWindowController:
 
     def _extend_inputs(self, forward_batch):
         bs = int(forward_batch.batch_size)
-        counts = getattr(forward_batch, "extend_seq_lens", None)
         lens_cpu = getattr(forward_batch, "extend_seq_lens_cpu", None)
         counts_cpu = None
         if lens_cpu is not None:
             counts_cpu = (
                 lens_cpu.tolist() if torch.is_tensor(lens_cpu) else list(lens_cpu)
             )
-        if counts is None:
-            counts = counts_cpu
+        counts = (
+            counts_cpu
+            if counts_cpu is not None
+            else getattr(forward_batch, "extend_seq_lens", None)
+        )
         num_rows = (
             sum(counts_cpu)
             if counts_cpu is not None

@@ -521,22 +521,18 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         """Use shared window metadata with NPU row storage."""
         from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
             NPURequestWindowMemory,
-        )
-        from sglang.srt.mem_cache.dsv41_request_window import (
-            RequestWindowSpec,
-            request_window_workspace_rows,
+            npu_request_window_spec,
         )
 
-        layout = self._window_kv_layout()
-        spec = RequestWindowSpec.create(
+        spec = npu_request_window_spec(
             num_slots=self.num_req_slots,
             layers=layers,
             page_size=page_size,
-            capacity=self.sliding_window + draft_tokens,
-            workspace_rows=request_window_workspace_rows(
-                self.num_req_slots, self.sliding_window, draft_tokens
-            ),
-            kv_layout=layout.row_layout(self.qk_nope_head_dim, self.qk_rope_head_dim),
+            sliding_window=self.sliding_window,
+            draft_tokens=draft_tokens,
+            qk_nope_head_dim=self.qk_nope_head_dim,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            kv_layout=self._window_kv_layout(),
         )
         memory = NPURequestWindowMemory(
             spec,

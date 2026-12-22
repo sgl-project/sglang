@@ -65,30 +65,26 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
         super().__init__(kvc, row_bytes=(swa_kv_bytes, c4_indexer_bytes))
 
         if self.encoder_replay:
+            from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
+                npu_request_window_spec,
+            )
             from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
                 get_draft_swa_ring_size,
                 uses_draft_swa_ring,
-            )
-            from sglang.srt.mem_cache.dsv41_request_window import (
-                RequestWindowSpec,
-                request_window_workspace_rows,
             )
 
             slots = self._get_num_req_slots(
                 self.requested_max_running_requests_per_worker
             )
             draft_tokens = max_speculative_num_draft_tokens() or 0
-            spec = RequestWindowSpec.create(
+            spec = npu_request_window_spec(
                 num_slots=slots,
                 layers=self.num_layers_total,
                 page_size=self.page_size,
-                capacity=self.sliding_window_size + draft_tokens,
-                workspace_rows=request_window_workspace_rows(
-                    slots, self.sliding_window_size, draft_tokens
-                ),
-                kv_layout=NPUDSV4KVLayout.V41_SWA_FP8.row_layout(
-                    self.qk_nope_head_dim, self.qk_rope_head_dim
-                ),
+                sliding_window=self.sliding_window_size,
+                draft_tokens=draft_tokens,
+                qk_nope_head_dim=self.qk_nope_head_dim,
+                qk_rope_head_dim=self.qk_rope_head_dim,
             )
             draft_bytes = 0
             if kvc.spec_algorithm.is_dspark() and uses_draft_swa_ring():

@@ -2715,8 +2715,18 @@ class LowRatioCompressAscendBackendMixin:
                 ).to(loc_dst.dtype)
             )
             return
-        self._stable_compact_1d(pos_dst, pos_values, keep, fill=0)
-        self._stable_compact_1d(loc_dst, slot_values, keep, fill=self._DSV41_SLOT_SKIP)
+        keep_1d = keep.reshape(-1)
+        in_bounds, safe_ranks = self._stable_compact_plan(keep_1d, pos_dst.numel())
+        self._stable_compact_scatter(
+            pos_dst, pos_values.reshape(-1), in_bounds, safe_ranks, fill=0
+        )
+        self._stable_compact_scatter(
+            loc_dst,
+            slot_values.reshape(-1),
+            in_bounds,
+            safe_ranks,
+            fill=self._DSV41_SLOT_SKIP,
+        )
 
     def _build_dsv41_ratio_metadata(
         self, forward_batch: ForwardBatch, ratio: int
@@ -2740,11 +2750,7 @@ class LowRatioCompressAscendBackendMixin:
         new_extend_rows = getattr(forward_batch, "encoder_swa_compress_rows", None)
         write_rows = None
         if new_extend_rows is not None:
-            if new_extend_rows.dtype == torch.bool:
-                write_rows = new_extend_rows[:n].to(device=device)
-                if ratio == 1:
-                    out_loc = torch.where(write_rows, out_loc, 0)
-            elif ratio == 1:
+            if ratio == 1:
                 # Ratio 1 is per-row: zeroing replay rows keeps order and skips writes.
                 out_loc = torch.zeros_like(out_loc).index_copy_(
                     0, new_extend_rows, out_loc[new_extend_rows]
@@ -4191,41 +4197,23 @@ class DeepseekV4AscendAttnBackend(
             dst[n:].fill_(_loc_pad_value())
 
     @staticmethod
-    def _stable_compact_1d(
+    def _stable_compact_plan(
+        keep: torch.Tensor, dst_numel: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ranks = torch.cumsum(keep.to(torch.int64), dim=0) - 1
+        in_bounds = keep & (ranks < dst_numel)
+        safe_ranks = ranks.clamp(min=0, max=dst_numel - 1)
+        return in_bounds, safe_ranks
+
+    @staticmethod
+    def _stable_compact_scatter(
         dst: torch.Tensor,
         values: torch.Tensor,
-        keep: torch.Tensor,
+        in_bounds: torch.Tensor,
+        safe_ranks: torch.Tensor,
         fill: int = 0,
     ) -> None:
-        """Compact selected values into a fixed graph buffer without NonZero.
-
-        For every selected element, ``cumsum(keep) - 1`` is exactly its ordinal
-        in ``nonzero(keep)``.  Selected elements therefore have unique scatter
-        destinations, while rejected elements contribute integer zero only.
-        This preserves the stable boolean-index order without a dynamic output
-        shape or a device-to-host size read.
-
-        The scatter *adds* into ``dst``, so it must start at zero: filling it
-        with ``fill`` first would corrupt every written slot.  The tail rows
-        beyond the written count are masked in with ``fill`` afterwards (V4.1
-        passes its ``_DSV41_SLOT_SKIP``); device-only, aclgraph-safe.
-        """
-        values = values.reshape(-1)
-        keep = keep.reshape(-1)
-        if values.numel() != keep.numel():
-            raise ValueError(
-                "stable compact requires value/mask size equality, got "
-                f"{values.numel()} and {keep.numel()}"
-            )
         dst.zero_()
-        if dst.numel() == 0 or values.numel() == 0:
-            if fill != 0:
-                dst.fill_(fill)
-            return
-
-        ranks = torch.cumsum(keep.to(torch.int64), dim=0) - 1
-        in_bounds = keep & (ranks < dst.numel())
-        safe_ranks = ranks.clamp(min=0, max=dst.numel() - 1)
         compact_values = torch.where(
             in_bounds,
             values.to(dst.dtype),
@@ -4233,11 +4221,35 @@ class DeepseekV4AscendAttnBackend(
         )
         dst.scatter_add_(0, safe_ranks, compact_values)
         if fill != 0:
-            # Written slots are exactly [0, kept); summing keeps the count
-            # on device.
+            # Written slots are [0, kept); summing keeps the count on device.
             kept = in_bounds.to(torch.int64).sum()
             tail = torch.arange(dst.numel(), device=dst.device) >= kept
             dst.masked_fill_(tail, fill)
+
+    @staticmethod
+    def _stable_compact_1d(
+        dst: torch.Tensor,
+        values: torch.Tensor,
+        keep: torch.Tensor,
+        fill: int = 0,
+    ) -> None:
+        """Compact selected values into a fixed graph buffer without NonZero."""
+        values = values.reshape(-1)
+        keep = keep.reshape(-1)
+        if values.numel() != keep.numel():
+            raise ValueError(
+                "stable compact requires value/mask size equality, got "
+                f"{values.numel()} and {keep.numel()}"
+            )
+        if dst.numel() == 0 or values.numel() == 0:
+            dst.fill_(fill)
+            return
+        in_bounds, safe_ranks = DeepseekV4AscendAttnBackend._stable_compact_plan(
+            keep, dst.numel()
+        )
+        DeepseekV4AscendAttnBackend._stable_compact_scatter(
+            dst, values, in_bounds, safe_ranks, fill=fill
+        )
 
     def _build_dsv4_graph_replay_ctx(self, forward_batch: ForwardBatch):
         graph_mode = forward_batch.forward_mode
@@ -5013,9 +5025,6 @@ class DeepseekV4AscendAttnBackend(
 
         positions = tail_rows(forward_batch.positions)
         out_cache_loc = tail_rows(forward_batch.out_cache_loc)
-        tail_start_lens = [
-            seq_len - tail_len for seq_len, tail_len in zip(seq_lens_cpu, tail_lens_cpu)
-        ]
         tail_view = copy(forward_batch)
         tail_view.positions = positions
         tail_view.out_cache_loc = out_cache_loc
@@ -5024,27 +5033,56 @@ class DeepseekV4AscendAttnBackend(
         tail_view.extend_seq_lens = async_h2d(
             tail_lens_cpu, dtype=torch.int32, device=device
         )
-        tail_view.extend_prefix_lens_cpu = tail_start_lens
-        tail_view.extend_prefix_lens = async_h2d(
-            tail_start_lens, dtype=torch.int64, device=device
-        )
         # Tail rows may read only from swa_replay_start (decoder + fold floor);
         # without this floor the layout stages never-written ring rows.
         tail_view.encoder_swa_row_floor = swa_replay_start
-        # Compress-row indices address the full folded extend; remap them onto
-        # the tail rows, or the ratio metadata gathers out of bounds.
-        tail_view.encoder_swa_compress_rows = self._tail_compress_rows(
-            forward_batch.encoder_swa_compress_rows,
-            token_indices,
-            num_rows=int(forward_batch.input_ids.shape[0]),
-        )
-        saved = self.forward_metadata
-        try:
-            tail_metadata = self._build_npu_forward_metadata(
-                tail_view, win_floor=swa_replay_start
+
+        # Late layers only read compressed KV/index K written by the full pass.
+        main_fm = self.forward_metadata
+        tail_metadata = self._create_forward_metadata()
+        tail_metadata.block_tables = main_fm.block_tables
+        tail_metadata.block_tables_swa = getattr(main_fm, "block_tables_swa", None)
+        tail_metadata.actual_seq_lengths_kv = main_fm.actual_seq_lengths_kv
+        tail_metadata.seq_lens_cpu_int = getattr(main_fm, "seq_lens_cpu_int", None)
+        tail_metadata.seq_lens_cpu_list = getattr(main_fm, "seq_lens_cpu_list", None)
+        for ratio in self._dsv4_unique_compress_ratios:
+            setattr(
+                tail_metadata,
+                f"c{ratio}_page_table",
+                getattr(main_fm, f"c{ratio}_page_table", None),
             )
+            setattr(
+                tail_metadata,
+                f"c{ratio}_index_page_table",
+                getattr(main_fm, f"c{ratio}_index_page_table", None),
+            )
+
+        actual_q_cpu = torch.cumsum(
+            torch.tensor(tail_lens_cpu, dtype=torch.int32), dim=0
+        ).int()
+        actual_q = async_h2d(actual_q_cpu.tolist(), dtype=torch.int32, device=device)
+        tail_metadata.actual_seq_lengths_q = actual_q
+        tail_metadata.actual_seq_lengths_q_pa = torch.cat(
+            [torch.zeros(1, dtype=torch.int32, device=device), actual_q], dim=0
+        )
+        tail_metadata.actual_seq_lengths_q_pa_cpu = torch.cat(
+            [torch.zeros(1, dtype=torch.int32), actual_q_cpu], dim=0
+        )
+        if self.enable_encoder_swa_bounded_replay:
+            self.request_window_controller.init_forward(tail_metadata, tail_view)
+        else:
+            tail_metadata.swa_page_table = (
+                tail_metadata.block_tables_swa
+                if tail_metadata.block_tables_swa is not None
+                else tail_metadata.block_tables
+            )
+        tail_metadata.dsv41_win_floor = swa_replay_start
+        try:
+            self.forward_metadata = tail_metadata
+            self._init_dspark_sparse_metadata(tail_view)
+            tail_metadata.kernel_metadata = self._compute_kernel_metadata(tail_view)
         finally:
-            self.forward_metadata = saved
+            self.forward_metadata = main_fm
 
         # With encoder replay the target keeps SWA in the request window (the
         # tail metadata carries its layout), so there is no paged mapping.
@@ -5065,20 +5103,6 @@ class DeepseekV4AscendAttnBackend(
         )
         tail_metadata.full_out_cache_loc = out_cache_loc
         return tail_metadata
-
-    @staticmethod
-    def _tail_compress_rows(compress_rows, token_indices, *, num_rows: int):
-        """Remap the extend's keep rows onto a bool mask over tail rows without D2H sync."""
-        if compress_rows is None:
-            return None
-        rows = token_indices.to(torch.int64)
-        if rows.numel() == 0:
-            return torch.zeros(0, dtype=torch.bool, device=rows.device)
-        keep = compress_rows.to(torch.int64)
-        non_replay = torch.zeros(int(num_rows), dtype=torch.bool, device=rows.device)
-        if keep.numel():
-            non_replay[keep] = True
-        return non_replay[rows]
 
     def late_layer_num_tokens(self, forward_batch: ForwardBatch) -> Optional[int]:
         if not self.enable_decoder_swa_bounded_replay:
@@ -5118,9 +5142,7 @@ class DeepseekV4AscendAttnBackend(
         # The restored full metadata carries its own window layout.
         self._activate_request_window()
 
-    def _build_npu_forward_metadata(
-        self, forward_batch: ForwardBatch, *, win_floor=None
-    ):
+    def _build_npu_forward_metadata(self, forward_batch: ForwardBatch):
         super().init_forward_metadata(forward_batch)
         fm = self.forward_metadata
 
@@ -5264,8 +5286,6 @@ class DeepseekV4AscendAttnBackend(
                 else fm.block_tables
             )
         self._init_dspark_sparse_metadata(forward_batch)
-        if win_floor is not None:
-            fm.dsv41_win_floor = win_floor
         fm.kernel_metadata = self._compute_kernel_metadata(forward_batch)
 
         if self._dsv4_compress_ratios:
