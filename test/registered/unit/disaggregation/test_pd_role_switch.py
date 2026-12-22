@@ -60,6 +60,12 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         s.teardown_disaggregation = teardown_patcher.start()
         self.addCleanup(teardown_patcher.stop)
         s.init_disaggregation = MagicMock()
+        s.tree_cache = MagicMock()
+        s.disable_radix_cache = s.tree_cache.disable = False
+        s.tree_cache.supports_prefix_sharing.side_effect = lambda: (
+            not s.tree_cache.disable
+        )
+        s.enable_hierarchical_cache = s.enable_hisparse = s.is_hybrid_swa = False
         s.gc_controller = MagicMock()
         s._event_loop_should_restart = False
         s._pd_role_switch_in_progress = False
@@ -68,6 +74,32 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         s.tp_worker.needs_decode_cuda_graph_capture.return_value = False
         s.tp_worker.compute_decode_cuda_graph_capture_bs.return_value = [1, 2]
         return s
+
+    def test_decode_admission_uses_the_live_tree_at_queue_creation(self):
+        """Decode must see the tree's prefix policy before allocating any KV."""
+        for disabled, compressed in ((False, False), (True, False), (False, True)):
+            with self.subTest(disabled=disabled, compressed=compressed):
+                s = self._scheduler(DisaggregationMode.PREFILL)
+                s.disable_radix_cache = s.tree_cache.disable = disabled
+                s.is_hybrid_swa = compressed
+                s.model_config = SimpleNamespace(is_compressed_kv_arch=compressed)
+                s.tp_worker.model_runner.token_to_kv_pool._unified_kv = False
+                observed = []
+                s.init_disaggregation.side_effect = lambda: observed.append(
+                    rc.get_disagg().disaggregation_decode_enable_radix_cache
+                )
+                for role in ("decode", "prefill", "decode"):
+                    out = Scheduler.handle_pd_role_switch(
+                        s, PdRoleSwitchReqInput(new_role=role)
+                    )
+                    self.assertTrue(out.success, out.message)
+                    self.assertEqual(
+                        s.tree_cache.disable, rc.get_memory().disable_radix_cache
+                    )
+                    if role == "prefill":
+                        self.assertEqual(s.tree_cache.disable, disabled)
+                enabled = not disabled and not compressed
+                self.assertEqual(observed, [enabled, False, enabled])
 
     def test_decode_graph_is_captured_once_unless_disabled(self):
         from sglang.srt.arg_groups.cuda_graph_hook import (

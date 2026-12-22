@@ -562,18 +562,17 @@ class TestDecodeLockRefScenarios(CustomTestCase):
     def test_resumed_retracted_req_keeps_other_holders_lock(self):
         """A retracted request resumed through the prebuilt batch must not release
         a prefix lock it never took, and must hand its own prefix copy back."""
-        self._check_prebuilt_releases_private_prefix(decode_radix_enabled=True)
+        self._check_prebuilt_releases_private_prefix(retracted=True)
 
     def test_switched_decode_releases_private_prefix(self):
-        # P→D retains a live tree, but preallocation with decode radix off
-        # receives the entire prompt into private KV slots.
-        self._check_prebuilt_releases_private_prefix(decode_radix_enabled=False)
+        # A full transfer can overlap a prefix published after preallocation.
+        self._check_prebuilt_releases_private_prefix(retracted=False)
 
-    def _check_prebuilt_releases_private_prefix(self, *, decode_radix_enabled):
+    def _check_prebuilt_releases_private_prefix(self, *, retracted):
         enter_override(
             self,
             get_context().override_server_args(
-                disaggregation_decode_enable_radix_cache=decode_radix_enabled
+                disaggregation_decode_enable_radix_cache=True
             ),
         )
         cache, req_to_token = _make_cache_with_pools()
@@ -596,7 +595,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
             sampling_params=SamplingParams(max_new_tokens=8),
         )
         req.output_ids = array("q", [5])
-        if decode_radix_enabled:
+        if retracted:
             req.reset_for_retract()
         req.kv.req_pool_idx = 0
         req.kv.set_row_len(4)

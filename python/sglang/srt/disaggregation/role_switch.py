@@ -114,7 +114,20 @@ def handle_pd_role_switch(
 
         teardown_disaggregation(scheduler)
         scheduler.gc_controller.on_cache_reset()
-        get_context().override("role_switch.flip", disaggregation_mode=new_role)
+        # Decode admission and checkpointing must agree on the live tree.
+        if not scheduler.disable_radix_cache and not _supports_decode_radix(scheduler):
+            scheduler.tree_cache.disable = new_role == "decode"
+        sharing = scheduler.tree_cache.supports_prefix_sharing()
+        decode_radix = new_role == "decode" and sharing
+        scheduler.enable_decode_hicache = (
+            decode_radix and scheduler.enable_hierarchical_cache
+        )
+        get_context().override(
+            "role_switch.flip",
+            disaggregation_mode=new_role,
+            disaggregation_decode_enable_radix_cache=decode_radix,
+            disable_radix_cache=not sharing,
+        )
         scheduler.init_disaggregation()
 
         if capture_bs is not None:
@@ -141,6 +154,22 @@ def handle_pd_role_switch(
         return _fail(f"role switch failed; instance unhealthy, restart required: {e}")
     finally:
         scheduler._pd_role_switch_in_progress = False
+
+
+def _supports_decode_radix(scheduler: Scheduler) -> bool:
+    if scheduler.is_hybrid_swa:
+        from sglang.srt.mem_cache.kv_cache_builder import validate_decode_radix_cache
+
+        try:
+            validate_decode_radix_cache(
+                model_config=scheduler.model_config,
+                token_to_kv_pool=scheduler.tp_worker.model_runner.token_to_kv_pool,
+                is_hybrid_swa=scheduler.is_hybrid_swa,
+                enable_hierarchical_cache=scheduler.enable_hierarchical_cache,
+            )
+        except ValueError:
+            return False
+    return not scheduler.enable_hisparse
 
 
 def _check_before_role_switch(

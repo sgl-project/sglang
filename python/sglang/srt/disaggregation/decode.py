@@ -4586,10 +4586,7 @@ class SchedulerDisaggregationDecodeMixin:
                     finish_restore_kv_cache(req, self.tree_cache)
                 # Preserve the prefix bound during preallocation. Matching again
                 # would replace its lock reference without acquiring a new lock.
-                if (
-                    get_disagg().disaggregation_decode_enable_radix_cache
-                    or self.tree_cache.supports_prefix_sharing()
-                ):
+                if get_disagg().disaggregation_decode_enable_radix_cache:
                     if req.last_node is None:
                         _bind_root_prefix(req, self.tree_cache)
                     tree_cache = None
