@@ -248,12 +248,12 @@ def run_mega_routed_experts(
         f"--cuda-graph-max-bs-decode / --chunked-prefill-size accordingly"
     )
     fp8_channelwise = mma_type == "fp8xfp8"
-    if fp8_channelwise and (
+    if mma_type in ("fp8xfp8", "int8xint8") and (
         num_shared_experts
         or shared_l1_weights is not None
         or shared_l2_weights is not None
     ):
-        raise ValueError("PPU FP8 MegaMoE requires separate shared experts.")
+        raise ValueError(f"PPU {mma_type} MegaMoE requires separate shared experts.")
     if activation == "swigluoai":
         activation = "swiglu_oai"
     if buf is None:
@@ -268,11 +268,13 @@ def run_mega_routed_experts(
             mma_type=mma_type,
             activation=activation,
         )
+    # The SITU pre-dispatch accepts the router's native int32 ids.
+    id_dtype = torch.int32 if activation == "situ" else torch.int64
     if num_tokens > 0:
-        topk_ids_in = topk_ids.to(torch.int64)
+        topk_ids_in = topk_ids.to(id_dtype)
         topk_weights_in = topk_weights.to(torch.float32)
     else:
-        topk_ids_in = hidden_states.new_empty((0, top_k), dtype=torch.int64)
+        topk_ids_in = hidden_states.new_empty((0, top_k), dtype=id_dtype)
         topk_weights_in = hidden_states.new_empty((0, top_k), dtype=torch.float32)
     if routed_scaling_factor != 1.0 and not fp8_channelwise:
         topk_weights_in = topk_weights_in * routed_scaling_factor
@@ -384,16 +386,10 @@ def mask_input(hidden_states, bound):
     return hidden_states.masked_fill(~valid_rows[:, None], 0), valid_rows
 
 
-def mask_fp8_input(experts, hidden_states, bound):
-    if getattr(experts, "_mega_moe_mma_type", None) != "fp8xfp8":
-        return hidden_states, None
-    return mask_input(hidden_states, bound)
-
-
 def prepare_mega_moe_input(experts, hidden_states, forward_batch):
-    if (
-        forward_batch is None
-        or getattr(experts, "_mega_moe_mma_type", None) != "fp8xfp8"
+    if forward_batch is None or getattr(experts, "_mega_moe_mma_type", None) not in (
+        "fp8xfp8",
+        "int8xint8",
     ):
         return hidden_states, None
     return mask_input(hidden_states, forward_batch.moe_num_token_non_padded())
@@ -463,6 +459,12 @@ def should_use_mega_moe(moe, hidden_states: torch.Tensor) -> bool:
     global_num_tokens = get_dp_global_num_tokens()
     if global_num_tokens and not is_dsa_enable_prefill_cp():
         max_tokens_per_rank = max(global_num_tokens)
+        if len(global_num_tokens) > 1:
+            from sglang.srt.runtime_context import get_parallel
+
+            parallel = get_parallel()
+            if parallel.attn_dp_size > 1 and parallel.attn_cp_size == 1:
+                max_tokens_per_rank = -(-max_tokens_per_rank // parallel.attn_tp_size)
     else:
         max_tokens_per_rank = hidden_states.shape[0]
     cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()

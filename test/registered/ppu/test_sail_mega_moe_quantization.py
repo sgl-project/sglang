@@ -179,6 +179,9 @@ class TestSailMegaMoEQuantization(CustomTestCase):
                 "sglang.srt.runtime_context.get_parallel",
                 return_value=NS(
                     moe_ep_group=NS(device_group=object()),
+                    attn_dp_size=1,
+                    attn_tp_size=1,
+                    attn_cp_size=1,
                 ),
             )
         )
@@ -920,6 +923,32 @@ class TestSailMegaMoEQuantization(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, "largest prefill forward"):
                     hook.validate_mega_moe_token_budget_for_model(None)
 
+    def test_dp_selector_counts_local_sp_rows_only_without_cp(self):
+        from sglang.srt.runtime_context import get_parallel
+
+        moe = NS(
+            moe_a2a_backend=MoeA2ABackend.MEGAMOE,
+            experts=self.experts("int8xint8"),
+        )
+        parallel = get_parallel()
+        parallel.attn_dp_size = parallel.attn_tp_size = 2
+        x = torch.empty(64, 32)
+        with (
+            patch.object(sail, "_device_sm", 80),
+            patch.object(sail, "get_is_capture_mode", return_value=False),
+            patch.object(sail, "_log_mega_moe_hit"),
+            patch.object(sail, "is_dsa_enable_prefill_cp", return_value=False),
+            patch.object(
+                sail, "get_dp_global_num_tokens", return_value=[0, 128]
+            ) as rows,
+        ):
+            self.assertTrue(sail.should_use_mega_moe(moe, x))
+            for counts, cp in (([0, 129], 1), ([65], 1), ([0, 65], 2)):
+                rows.return_value = counts
+                parallel.attn_cp_size = cp
+                with self.assertRaisesRegex(RuntimeError, "65 tokens"):
+                    sail.should_use_mega_moe(moe, x)
+
     def test_int8_sm_budget_and_dispatch_are_isolated(self):
         experts = self.experts("int8xint8")
         self.dg.int8_int8_mega_moe = Mock(side_effect=lambda y, *a, **kw: y.zero_())
@@ -948,6 +977,40 @@ class TestSailMegaMoEQuantization(CustomTestCase):
         self.dg.set_num_sms.assert_not_called()
         with self.assertRaisesRegex(RuntimeError, "supported SM"):
             self.run_experts(experts)
+
+    def test_int8_minimax_graph_masks_and_activation(self):
+        experts = self.experts("int8xint8")
+        batch = NS(moe_num_token_non_padded=lambda: torch.tensor(1))
+        x = torch.ones(2, 256, dtype=torch.bfloat16)
+        x[1].fill_(float("nan"))
+        x, live = sail.prepare_mega_moe_input(experts, x, batch)
+        ids, weights = sail.mask_routes(
+            torch.zeros(2, 2, dtype=torch.int32), torch.ones(2, 2), live
+        )
+        self.assertTrue(torch.isfinite(x).all())
+        self.assertTrue(torch.all(ids[1] == -1))
+        self.assertEqual(weights[1].count_nonzero().item(), 0)
+        self.dg.int8_int8_mega_moe = Mock(side_effect=lambda y, *a, **kw: y.fill_(1))
+        with patch.object(sail, "_device_sm", 80):
+            y = sail.run_mega_routed_experts(
+                experts,
+                x,
+                ids,
+                weights,
+                hidden_size=256,
+                intermediate_size=128,
+                top_k=2,
+                num_tokens=2,
+                activation="swigluoai",
+                activation_alpha=1.702,
+                activation_clamp=7.0,
+            )
+        sail.mask_output_(y, live)
+        self.assertEqual(y[1].count_nonzero().item(), 0)
+        call = self.dg.int8_int8_mega_moe.call_args
+        self.assertEqual(call.kwargs["activation"], "swiglu_oai")
+        self.assertEqual(call.kwargs["activation_alpha"], 1.702)
+        self.assertEqual(call.kwargs["activation_clamp"], 7.0)
 
     def test_int8_pack_owning_parameters_and_loading_guards(self):
         layer = torch.nn.Module()
@@ -991,52 +1054,291 @@ class TestSailMegaMoEQuantization(CustomTestCase):
                 method.apply(layer, None)
 
     def test_int8_checkpoint_shard_validation_and_completeness(self):
-        prefix = "model.layers.0.mlp.experts"
-        params = {
-            f"{prefix}.{suffix}": torch.nn.Parameter(
-                torch.empty(1), requires_grad=False
-            )
-            for suffix in (
-                "w13_weight",
-                "w2_weight",
-                "w13_weight_scale",
-                "w2_weight_scale",
-            )
-        }
-        stub = NS(
-            config=NS(moe_intermediate_size=4, hidden_size=8, n_routed_experts=2),
-            num_fused_shared_experts=0,
+        from sglang.srt.hardware_backend.sail.quantization.int8_mega_moe import (
+            SailInt8MegaMoEMethod,
         )
-        tracker = int8.ExpertCheckpointValidator(stub, params)
+
+        # The loader for logical expert 1 populates both local replicas.
+        # Expert 0 lives on a peer. A missing source for it is legal here.
+        layer = torch.nn.Module()
+        layer.layer_id, layer.num_global_routed_experts = 0, 3
+        layer.moe_tp_size, layer.num_fused_shared_experts = 1, 0
+        layer.uses_expert_location, layer.is_draft = True, False
+        layer._weight_loader_expert_ids = lambda param, i: iter(
+            (0, 1) if i == 1 else ()
+        )
+        load = Mock()
+        method = SailInt8MegaMoEMethod(W8A8Int8Config({}))
+        for hidden, width in ((1024, 256), (2049, 256), (2048, 128)):
+            with self.assertRaisesRegex(ValueError, "hidden_size"):
+                method.create_weights(
+                    layer, 2, hidden, width, torch.bfloat16, weight_loader=load
+                )
+        method.create_weights(layer, 2, 2048, 256, torch.bfloat16, weight_loader=load)
+        self.assertEqual(layer._mega_moe_mma_type, "int8xint8")
+        tracker = layer.w13_weight.weight_loader
         with self.assertRaisesRegex(ValueError, "INT8 weight"):
-            tracker.validate(f"{prefix}.w13_weight", "gate", torch.ones(4, 8), 0, "w1")
+            tracker(layer.w13_weight, torch.ones(256, 2048), "gate", "w1", 1)
         with self.assertRaisesRegex(ValueError, "channel scale"):
-            tracker.validate(
-                f"{prefix}.w13_weight_scale", "scale", torch.ones(1), 0, "w1"
+            tracker(layer.w13_weight_scale, torch.ones(1), "scale", "w1", 1)
+        load.assert_not_called()
+        for shard in ("w1", "w3", "w2"):
+            shape = (2048, 256) if shard == "w2" else (256, 2048)
+            name = "w2_weight" if shard == "w2" else "w13_weight"
+            weight = getattr(layer, name)
+            weight.weight_loader(
+                weight, torch.ones(shape, dtype=torch.int8), name, shard, 1
             )
-        with self.assertRaisesRegex(ValueError, "missing expert shards"):
-            tracker.finish()
-        for expert in range(2):
-            for shard in ("w1", "w3", "w2"):
-                shape = (8, 4) if shard == "w2" else (4, 8)
-                suffix = "w2" if shard == "w2" else "w13"
-                tracker.validate(
-                    f"{prefix}.{suffix}_weight",
-                    "weight",
-                    torch.ones(shape, dtype=torch.int8),
-                    expert,
-                    shard,
+            scale = getattr(layer, name + "_scale")
+            if shard == "w2":
+                load.side_effect = RuntimeError("copy failed")
+                with self.assertRaisesRegex(RuntimeError, "copy failed"):
+                    tracker(scale, torch.ones(shape[0]), name + "_scale", shard, 1)
+                load.side_effect = None
+                with self.assertRaisesRegex(ValueError, "missing expert shards"):
+                    tracker.finish()
+            scale.weight_loader(scale, torch.ones(shape[0]), name + "_scale", shard, 1)
+            self.assertEqual(load.call_args.args[1].shape, (shape[0], 1))
+        self.dg.transform_weights_for_mega_moe = Mock(side_effect=lambda a, b: (a, b))
+        with patch(
+            "sglang.srt.runtime_context.get_model", return_value=NS(load_format="auto")
+        ):
+            method.process_weights_after_loading(layer)
+        self.assertTrue(layer.w13_weight._sm80_int8_checkpoint_validated)
+        self.dg.transform_weights_for_mega_moe.assert_called_once()
+        with self.assertRaisesRegex(RuntimeError, "reload"):
+            tracker(
+                layer.w2_weight,
+                torch.ones(2048, 256, dtype=torch.int8),
+                "w2_weight",
+                "w2",
+                1,
+            )
+
+    def test_int8_draft_shards_with_target_redundancy(self):
+        layer = NS(
+            layer_id=0,
+            is_draft=True,
+            num_global_routed_experts=2,
+            w13_weight=NS(),
+            _weight_loader_expert_ids=lambda param, i: iter((i,)),
+        )
+        tracker = int8.ExpertCheckpointValidator(layer, Mock(), 8, 4)
+        layer.w13_weight.weight_loader = tracker
+        checkpoint = NS(config=NS(n_routed_experts=2), quant_config=W8A8Int8Config({}))
+        shards = {
+            (expert, shard, scale)
+            for expert in range(2)
+            for shard in ("w1", "w3", "w2")
+            for scale in (False, True)
+        }
+        with (
+            override_platform(device_sm=80),
+            patch(
+                "sglang.srt.runtime_context.get_exec",
+                return_value=NS(moe=NS(ep_num_redundant_experts=1)),
+            ),
+        ):
+            # DeepSeek NextN has exactly two slots, both real.
+            verify = int8.checkpoint_validator(
+                checkpoint, {"mlp.experts.w13_weight": layer.w13_weight}
+            )
+            tracker.loaded.update(shards - {(1, "w2", True)})
+            with self.assertRaisesRegex(ValueError, "expert 1, w2 channel scale"):
+                verify()
+            tracker.loaded.add((1, "w2", True))
+            verify()
+            # DSpark has its own loader and stage size, also with no replicas.
+            spec = NS(speculative_algorithm="DSPARK")
+            with patch("sglang.srt.runtime_context.get_spec", return_value=spec):
+                tracker.loaded.update(shards - {(1, "w2", True)})
+                with self.assertRaisesRegex(ValueError, "expert 1, w2 channel scale"):
+                    tracker.finish()
+                tracker.loaded.add((1, "w2", True))
+                tracker.finish()
+                # GLM NextN allocates an additional slot with no checkpoint source.
+                spec.speculative_algorithm = "EAGLE"
+                layer.num_global_routed_experts = 3
+                tracker.loaded.update(shards)
+                tracker.finish()
+
+    def test_int8_nextn_mappings_and_forced_shared_experts(self):
+        from sglang.srt.layers.moe.utils import resolve_shared_experts_config
+        from sglang.srt.models.glm4_moe import GlmMoeDsaForCausalLMNextN
+
+        model_cls = GlmMoeDsaForCausalLMNextN
+        owner = model_cls.__new__(model_cls)
+        for depth, index in ((1, 0), (78, 78)):
+            prefix = f"model.layers.{index}"
+            ignored = [
+                f"{prefix}.eh_proj",
+                f"{prefix}.mlp.gate",
+                "model.layers.61.mlp.gate",
+            ]
+            quant = W8A8Int8Config({"ignore": ignored.copy()})
+            cfg = NS(num_hidden_layers=depth)
+            with override_platform(device_sm=80):
+                draft = owner._resolve_nextn_quant_config(cfg, quant)
+                self.assertEqual(quant.ignore, ignored)
+                self.assertEqual(
+                    draft.ignore,
+                    ["model.eh_proj", "model.decoder.mlp.gate", ignored[-1]],
                 )
-                scale = tracker.validate(
-                    f"{prefix}.{suffix}_weight_scale",
-                    "scale",
-                    torch.ones(shape[0]),
-                    expert,
-                    shard,
-                )
-                self.assertEqual(scale.shape, (shape[0], 1))
-        tracker.finish()
-        self.assertTrue(params[f"{prefix}.w13_weight"]._sm80_int8_checkpoint_validated)
+                with patch(
+                    "sglang.srt.layers.moe.utils.get_exec",
+                    return_value=NS(
+                        moe=NS(
+                            disable_shared_experts_fusion=False,
+                            enforce_shared_experts_fusion=True,
+                        )
+                    ),
+                ):
+                    layout = resolve_shared_experts_config(model_cls, cfg, quant)
+                self.assertTrue(layout.fusion_disabled)
+                self.assertEqual(layout.num_fused_shared_experts, 0)
+            self.assertIs(owner._resolve_nextn_quant_config(cfg, quant), quant)
+
+    def test_int8_draft_uses_resolved_backend_and_own_checkpoint(self):
+        from sglang.srt.configs import model_execution
+
+        self.dg.int8_int8_mega_moe = Mock()
+        self.dg.transform_weights_for_mega_moe = Mock()
+        cfg = args(
+            moe_a2a_backend="deepep",
+            speculative_moe_a2a_backend="megamoe",
+            enable_single_batch_overlap=True,
+            enable_two_batch_overlap=False,
+            load_format="sharded_state",
+            quantization="fp8",
+            disaggregation_mode="prefill",
+        )
+        checkpoint = model("GlmMoeDsaForCausalLMNextN", method="w8a8_int8")
+        checkpoint.hf_config.model_type = "other"
+        checkpoint.model_path = "/draft"
+        runner = NS(
+            model_role=model_execution.ModelRole.DRAFT,
+            server_args=cfg,
+            model_config=checkpoint,
+            draft_load_format="safetensors",
+        )
+        backends = NS(a2a_backend=MoeA2ABackend.NONE)
+        with (
+            override_platform(device_sm=80),
+            patch.object(
+                model_execution,
+                "model_execution_config",
+                return_value=NS(moe_backends=backends),
+            ) as entry,
+        ):
+            # A stray speculative flag must not affect a target, or a multi-layer
+            # draft whose resolved backend is inherited from that target.
+            hook.check_mega_moe_compat(cfg)
+            hook.validate_mega_moe_token_budget_for_model(cfg)
+            entry.assert_not_called()
+            cfg.speculative_algorithm = "EAGLE"
+            config.validate_draft_mega_moe(runner)
+            entry.assert_called_once_with(model_execution.ModelRole.DRAFT)
+            backends.a2a_backend = MoeA2ABackend.MEGAMOE
+            with self.assertRaisesRegex(ValueError, "overlap"):
+                config.validate_draft_mega_moe(runner)
+            cfg.enable_single_batch_overlap = False
+            config.validate_draft_mega_moe(runner)
+            runner.draft_load_format = None
+            with self.assertRaisesRegex(ValueError, "postprocessed sharded"):
+                config.validate_draft_mega_moe(runner)
+            cfg.load_format = "auto"
+            for fmt in ("presharded", "sharded_state"):
+                runner.draft_load_format = fmt
+                with self.assertRaisesRegex(ValueError, "postprocessed sharded"):
+                    config.validate_draft_mega_moe(runner)
+            runner.draft_load_format = "auto"
+            checkpoint.model_path = "instance://draft"
+            with self.assertRaisesRegex(ValueError, "remote instance"):
+                config.validate_draft_mega_moe(runner)
+            checkpoint.model_path = "/draft"
+            cfg.max_prefill_tokens = 65
+            with self.assertRaisesRegex(ValueError, "required_per_rank=65"):
+                config.validate_draft_mega_moe(runner)
+            checkpoint.quantization = "fp8"
+            with self.assertRaisesRegex(ValueError, "w8a8_int8"):
+                config.validate_draft_mega_moe(runner)
+            checkpoint.quantization = "w8a8_int8"
+            checkpoint.hf_config.architectures = ["DeepseekV3ForCausalLMNextN"]
+            with self.assertRaisesRegex(ValueError, "PPU SM80 requires"):
+                config.validate_draft_mega_moe(runner)
+            checkpoint.hf_config.architectures = ["Step5MTP"]
+            config.validate_draft_mega_moe(runner)
+            checkpoint.hf_config.architectures = ["LlamaForCausalLM"]
+            checkpoint.hf_text_config = NS()
+            config.validate_draft_mega_moe(runner)
+
+    def test_int8_admission_for_draft_models_and_loading_modes(self):
+        self.dg.int8_int8_mega_moe = Mock()
+        self.dg.transform_weights_for_mega_moe = Mock()
+        cfg = args(disaggregation_mode="prefill")
+        with (
+            override_platform(device_sm=80),
+            patch.object(hook, "resolving_view", return_value=cfg),
+        ):
+            for arch in (
+                "GlmMoeDsaForCausalLM",
+                "GlmMoeDsaForCausalLMNextN",
+                "Glm5NextForConditionalGeneration",
+                "Glm5NextForConditionalGenerationNextN",
+                "MiniMaxM3SparseForCausalLM",
+                "MiniMaxM3SparseForConditionalGeneration",
+            ):
+                checkpoint = model(arch, method="w8a8_int8")
+                checkpoint.hf_config.model_type = "other"
+                with (
+                    self.subTest(arch=arch),
+                    patch.object(hook, "model_config_of", return_value=checkpoint),
+                ):
+                    cfg.max_prefill_tokens = 64
+                    hook.validate_mega_moe_token_budget_for_model(None)
+                    cfg.max_prefill_tokens = 65
+                    with self.assertRaisesRegex(ValueError, "required_per_rank=65"):
+                        hook.validate_mega_moe_token_budget_for_model(None)
+            cfg.pp_size, cfg.enable_dynamic_chunking = 2, True
+            with self.assertRaisesRegex(ValueError, "dynamic chunking"):
+                config.resolve_token_budget(cfg, checkpoint, None)
+            cfg.moe_a2a_backend = cfg.speculative_moe_a2a_backend = "none"
+            hook.validate_mega_moe_token_budget_for_model(None)
+
+    def test_int8_interleave_and_dp_row_bounds(self):
+        self.dg.int8_int8_mega_moe = Mock()
+        self.dg.transform_weights_for_mega_moe = Mock()
+        cfg = args(
+            disaggregation_mode="prefill",
+            tp_size=8,
+            enable_prefill_cp=True,
+            attn_cp_size=8,
+            cp_strategy="interleave",
+            max_prefill_tokens=513,
+        )
+        checkpoint = model("GlmMoeDsaForCausalLM", method="w8a8_int8")
+        with (
+            override_platform(device_sm=80),
+            patch.object(hook, "resolving_view", return_value=cfg),
+            patch.object(hook, "model_config_of", return_value=checkpoint),
+        ):
+            with self.assertRaisesRegex(ValueError, "required_per_rank=72"):
+                hook.validate_mega_moe_token_budget_for_model(None)
+            cfg.enable_prefill_cp, cfg.attn_cp_size, cfg.attn_dp_size = False, 1, 4
+            cfg.max_prefill_tokens = 128
+            hook.validate_mega_moe_token_budget_for_model(None)
+            cfg.cuda_graph_config.prefill = NS(backend="full", max_bs=129, bs=[129])
+            with self.assertRaisesRegex(ValueError, "required_per_rank=65"):
+                hook.validate_mega_moe_token_budget_for_model(None)
+            cfg.disaggregation_mode = "decode"
+            cfg.max_running_requests = 64
+            cfg.speculative_algorithm, cfg.speculative_adaptive = "EAGLE", True
+            with patch(
+                "sglang.srt.arg_groups.overrides.max_speculative_num_draft_tokens",
+                return_value=5,
+            ):
+                with self.assertRaisesRegex(ValueError, "rows on one rank = 80"):
+                    hook.validate_mega_moe_token_budget_for_model(None)
 
     def test_int8_shared_fusion_respects_projection_ignore_and_nextn(self):
         prefix = "model.layers.1.mlp.shared_experts"
@@ -1324,8 +1626,10 @@ class TestSailMegaMoEQuantization(CustomTestCase):
                 cfg.attn_dp_size, cfg.tp_size = 2, 4
                 cfg.max_prefill_tokens = 64
                 hook.validate_mega_moe_token_budget_for_model(None)
-                cfg.max_prefill_tokens = 65
-                with self.assertRaisesRegex(ValueError, "required_per_rank=66"):
+                cfg.max_prefill_tokens = 128
+                hook.validate_mega_moe_token_budget_for_model(None)
+                cfg.max_prefill_tokens = 129
+                with self.assertRaisesRegex(ValueError, "required_per_rank=65"):
                     hook.validate_mega_moe_token_budget_for_model(None)
 
     def test_minimax_and_glm_mask_inputs_routes_shared_output_and_idle(self):
@@ -1421,6 +1725,15 @@ class TestSailMegaMoEQuantization(CustomTestCase):
 
         prefix = "model.layers.0.mlp.experts"
         params = {}
+        load = Mock()
+        layer = NS(
+            layer_id=0,
+            num_global_routed_experts=1,
+            is_draft=False,
+            uses_expert_location=False,
+            _weight_loader_expert_ids=lambda param, expert: iter((0,)),
+        )
+        tracker = int8.ExpertCheckpointValidator(layer, load, 8, 4)
         for suffix in (
             "w13_weight",
             "w2_weight",
@@ -1428,7 +1741,8 @@ class TestSailMegaMoEQuantization(CustomTestCase):
             "w2_weight_scale",
         ):
             parameter = torch.nn.Parameter(torch.empty(1), requires_grad=False)
-            parameter.weight_loader = Mock()
+            parameter.weight_loader = tracker
+            setattr(layer, suffix, parameter)
             params[f"{prefix}.{suffix}"] = parameter
         stub = NS(
             model=NS(start_layer=0, end_layer=1, layers=[]),
@@ -1470,7 +1784,11 @@ class TestSailMegaMoEQuantization(CustomTestCase):
                 deepseek_v4.DeepseekV4ForCausalLM.load_weights(
                     stub, [(weights[0][0], weights[0][1].bfloat16()), *weights[1:]]
                 )
-            params[f"{prefix}.w13_weight"].weight_loader.assert_not_called()
+            self.assertFalse(
+                any(
+                    call.args[1].dtype == torch.bfloat16 for call in load.call_args_list
+                )
+            )
             with self.assertRaisesRegex(ValueError, "missing expert shards"):
                 deepseek_v4.DeepseekV4ForCausalLM.load_weights(stub, weights[:-1])
             stub.post_load_weights.assert_not_called()
@@ -1478,7 +1796,11 @@ class TestSailMegaMoEQuantization(CustomTestCase):
         stub.post_load_weights.assert_called_once()
         self.assertTrue(params[f"{prefix}.w13_weight"]._sm80_int8_checkpoint_validated)
         self.assertEqual(
-            params[f"{prefix}.w2_weight_scale"].weight_loader.call_args.args[1].shape,
+            next(
+                call.args[1].shape
+                for call in load.call_args_list
+                if call.args[0] is layer.w2_weight_scale
+            ),
             (8, 1),
         )
 
@@ -1639,6 +1961,171 @@ def _probe_spawned_reservation(writer):
     with writer:
         field = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS
         writer.send((sail.reserved_num_sms(), field.get(), field.is_set()))
+
+
+class TestSailInt8ModelLoading(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        from sglang.srt.layers.moe.fused_moe_triton import layer as layer_module
+        from sglang.srt.runtime_context import get_context, get_parallel
+
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(get_context().override_server_args(model_path="dummy"))
+        stack.enter_context(override_platform(is_sail=True, device_sm=80))
+        stack.enter_context(
+            get_flags().moe.override(
+                runner_backend=MoeRunnerBackend.AUTO,
+                a2a_backend=MoeA2ABackend.MEGAMOE,
+            )
+        )
+        stack.enter_context(
+            get_parallel().override(
+                moe_ep_size=1,
+                moe_ep_rank=0,
+                moe_tp_size=1,
+                moe_tp_rank=0,
+                tp_size=1,
+                tp_rank=0,
+            )
+        )
+        stack.enter_context(
+            patch("sglang.srt.layers.quantization.w8a8_int8._is_sail", True)
+        )
+        stack.enter_context(
+            patch.object(
+                layer_module,
+                "create_moe_dispatcher",
+                return_value=NS(quant_config={}, set_quant_config=Mock()),
+            )
+        )
+        self.quant = W8A8Int8Config({})
+        self.dg = ModuleType("deep_gemm")
+        self.dg.transform_weights_for_mega_moe = Mock(side_effect=lambda a, b: (a, b))
+        stack.enter_context(patch.dict(sys.modules, {"deep_gemm": self.dg}))
+
+    def _model(self, nextn=False):
+        from sglang.srt.models import glm4_moe
+
+        cls = (
+            glm4_moe.GlmMoeDsaForCausalLMNextN
+            if nextn
+            else glm4_moe.GlmMoeDsaForCausalLM
+        )
+        owner = cls.__new__(cls)
+        torch.nn.Module.__init__(owner)
+        owner.config = NS(
+            n_routed_experts=2,
+            hidden_size=2048,
+            moe_intermediate_size=256,
+            num_hidden_layers=2,
+            num_nextn_predict_layers=1,
+        )
+        owner.quant_config = self.quant
+        owner.num_fused_shared_experts = 0
+        owner.pp_group = NS(is_last_rank=True)
+        owner.model = torch.nn.Module()
+        block = torch.nn.Module()
+        block.mlp = torch.nn.Module()
+        block.mlp.experts = FusedMoE(
+            num_experts=2,
+            hidden_size=2048,
+            intermediate_size=256,
+            layer_id=0,
+            top_k=2,
+            quant_config=self.quant,
+            params_dtype=torch.bfloat16,
+        )
+        if nextn:
+            owner.model.decoder = block
+        else:
+            owner.model.layers = torch.nn.ModuleList([block])
+        return owner, block.mlp.experts
+
+    def _checkpoint(self, nextn=False):
+        prefix = "model.layers.2" if nextn else "model.layers.0"
+        for expert in range(2):
+            for projection, channels, width in (
+                ("gate_proj", 256, 2048),
+                ("up_proj", 256, 2048),
+                ("down_proj", 2048, 256),
+            ):
+                name = f"{prefix}.mlp.experts.{expert}.{projection}"
+                yield (
+                    name + ".weight",
+                    torch.full((channels, width), expert + 1, dtype=torch.int8),
+                )
+                yield (
+                    name + ".weight_scale",
+                    torch.full((channels,), (expert + 1) / 128, dtype=torch.float16),
+                )
+
+    def _load(self, owner, weights):
+        from sglang.srt.models.deepseek_common import deepseek_weight_loader
+
+        with (
+            patch.object(
+                deepseek_weight_loader, "should_async_load", return_value=True
+            ),
+            patch.object(owner, "post_load_weights"),
+        ):
+            owner.load_weights(weights)
+
+    def test_glm_target_and_draft_validate_before_packing(self):
+        for draft in (False, True):
+            with self.subTest(draft=draft):
+                owner, experts = self._model(draft)
+                self._load(owner, self._checkpoint(draft))
+                self.assertIsNone(experts.runner_backend)
+                self.assertTrue(torch.all(experts.w13_weight[1] == 2))
+                self.assertTrue(torch.all(experts.w2_weight_scale[1] == 2 / 128))
+                experts.quant_method.process_weights_after_loading(experts)
+                self.assertTrue(experts.w13_weight._sm80_int8_checkpoint_validated)
+
+    def test_glm_next_and_minimax_loading(self):
+        from sglang.srt.models import glm5_next, minimax_m3
+
+        for cls in (
+            glm5_next.Glm5NextForConditionalGeneration,
+            minimax_m3.MiniMaxM3SparseForCausalLM,
+        ):
+            with self.subTest(arch=cls.__name__):
+                owner, experts = self._model()
+                owner.model.start_layer, owner.model.end_layer = 0, 1
+                owner.config.num_local_experts = 2
+                weights = self._checkpoint()
+                if cls is minimax_m3.MiniMaxM3SparseForCausalLM:
+                    weights = [
+                        (
+                            name.replace("gate_proj", "w1")
+                            .replace("up_proj", "w3")
+                            .replace("down_proj", "w2"),
+                            tensor,
+                        )
+                        for name, tensor in weights
+                    ]
+                with (
+                    patch.object(minimax_m3, "build_minimax_fused_qkv_index"),
+                    patch.object(
+                        glm5_next.DeepseekV2WeightLoaderMixin, "post_load_weights"
+                    ),
+                ):
+                    cls.load_weights(owner, weights)
+                self.assertTrue(torch.all(experts.w13_weight[1] == 2))
+                self.assertTrue(torch.all(experts.w2_weight_scale[1] == 2 / 128))
+                experts.quant_method.process_weights_after_loading(experts)
+                self.assertTrue(experts._mega_moe_weights_built)
+
+    def test_async_shard_failure_cannot_authorize_packing(self):
+        owner, experts = self._model()
+        weights = list(self._checkpoint())
+        name, value = weights[-1]
+        weights[-1] = (name, value[:1])
+        with self.assertRaisesRegex(ValueError, "channel scale"):
+            self._load(owner, weights)
+        with self.assertRaisesRegex(ValueError, "missing expert shards"):
+            experts.quant_method.process_weights_after_loading(experts)
+        self.dg.transform_weights_for_mega_moe.assert_not_called()
 
 
 class TestSailMoeA2aBackend(CustomTestCase):

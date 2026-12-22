@@ -324,6 +324,14 @@ class MigrationProjection(CudaProjection):
         node = super().visit_Call(node)
         if not isinstance(node, ast.Call):
             return node
+        if (
+            ast.unparse(node.func) == "allocate_mega_moe_buffers"
+            and ast.unparse(node)
+            == "allocate_mega_moe_buffers(self.model, forward_stream=self.forward_stream)"
+        ):
+            # ModelRunner already owns this stream. The non-SAIL allocator
+            # projects to nullcontext(), checked independently in visit_With.
+            node.keywords.clear()
         allowed = self.optional.get(ast.unparse(node.func), {})
         keywords = []
         for keyword in node.keywords:
@@ -429,6 +437,20 @@ class MigrationProjection(CudaProjection):
                     if not statement.names:
                         continue
             body.append(statement)
+        if node.name == "_step5_overrides":
+            for i, stmt in enumerate(body):
+                if (
+                    ast.unparse(stmt)
+                    == "overrides['moe_runner_backend'] = _moe_runner_backend(cfg)"
+                ):
+                    previous = body[i - 1]
+                    assert i > 0 and isinstance(previous, ast.Assign)
+                    assert [ast.unparse(t) for t in previous.targets] == ["overrides"]
+                    assert isinstance(previous.value, ast.Dict)
+                    previous.value.keys.append(stmt.targets[0].slice)
+                    previous.value.values.append(stmt.value)
+                    body.pop(i)
+                    break
         if node.name == "validate_mega_moe_token_budget":
             merged = []
             for statement in body:
@@ -639,11 +661,127 @@ def check_backend_binding(source):
     assert bindings == ["_sail_backend = None"], bindings
 
 
+def project_model_wiring(relative, source):
+    """Fold only the checked Step5/Qwen defaults. Keep all other module statements."""
+    tree = ast.parse(source)
+
+    def definition(scope, name):
+        (node,) = [s for s in scope.body if getattr(s, "name", None) == name]
+        return node
+
+    def select(scope, condition, taken):
+        # Only a single occurrence of the exact guard can be projected.
+        (guard,) = [
+            s
+            for s in scope.body
+            if isinstance(s, ast.If) and ast.unparse(s.test) == condition
+        ]
+        index = scope.body.index(guard)
+        scope.body[index : index + 1] = guard.body if taken else guard.orelse
+
+    def inline(scope, assignment, value):
+        (stmt,) = [
+            s
+            for s in scope.body
+            if isinstance(s, ast.Assign) and ast.unparse(s) == assignment
+        ]
+        (target,) = stmt.targets
+        index = scope.body.index(stmt)
+        scope.body.pop(index)
+
+        class Inline(ast.NodeTransformer):
+            def visit_Name(self, node):
+                if isinstance(node.ctx, ast.Load) and node.id == target.id:
+                    return ast.parse(value, mode="eval").body
+                return node
+
+        for following in scope.body[index:]:
+            Inline().visit(following)
+
+    if relative == "models/step5.py":
+        imports = {
+            ("sglang.srt.layers.moe.utils", "get_moe_a2a_backend"),
+            ("sglang.srt.runtime_context", "get_platform"),
+        }
+        guard = "(local := _local_mega_moe())"
+        for name, result in (
+            ("_local_mega_moe", "None"),
+            ("_expert_params_mapping", "_EXPERT_PARAMS_MAPPING"),
+        ):
+            helper = definition(tree, name)
+            tree.body.remove(helper)
+            if name == "_local_mega_moe":
+                helper = CudaProjection().visit(helper)
+            else:
+                select(helper, guard, False)
+            assert dump(helper) == dump(
+                ast.parse(f"def {name}(): return {result}").body[0]
+            ), name
+        init = definition(definition(tree, "Step5MoE"), "__init__")
+        select(init, guard, False)
+        inline(init, "experts_cls = FusedMoE", "FusedMoE")
+        inline(
+            definition(tree, "_step5_stage_facts"),
+            "sparse_layers = () if _local_mega_moe() else config.moe_layer_list",
+            "config.moe_layer_list",
+        )
+
+        class Mapping(ast.NodeTransformer):
+            def visit_Call(self, node):
+                if ast.unparse(node.func) == "_expert_params_mapping":
+                    assert not node.args and not node.keywords
+                    return ast.Name(id="_EXPERT_PARAMS_MAPPING", ctx=ast.Load())
+                return self.generic_visit(node)
+
+        Mapping().visit(tree)
+    else:
+        assert relative == "models/qwen2_moe.py"
+        imports = {("sglang.srt.utils", "is_sail")}
+        block = definition(tree, "Qwen2MoeSparseMoeBlock")
+        assert ast.unparse(block.body.pop(0)) == "_mega_moe_front = None"
+        select(definition(block, "__init__"), "self._use_mega_moe and is_sail()", False)
+        forward = definition(block, "_forward_mega_moe")
+        (init,) = [
+            s
+            for s in forward.body
+            if isinstance(s, ast.Assign)
+            and ast.unparse(s) == "shared_output = finalize_shared = None"
+        ]
+        init.targets.pop()
+        for stmt in forward.body:
+            if isinstance(stmt, ast.If) and ast.unparse(stmt.test) == "num_tokens > 0":
+                select(stmt, "self._mega_moe_front is None", True)
+            if (
+                isinstance(stmt, ast.If)
+                and ast.unparse(stmt.test) == "shared_output is not None"
+            ):
+                (tail,) = stmt.orelse
+                assert (
+                    isinstance(tail, ast.If)
+                    and ast.unparse(tail.test) == "finalize_shared is not None"
+                )
+                stmt.orelse = tail.orelse
+
+    for stmt in tree.body.copy():
+        if isinstance(stmt, ast.ImportFrom) and not stmt.level:
+            for alias in stmt.names.copy():
+                key = (stmt.module, alias.name)
+                if key in imports and alias.asname is None:
+                    imports.remove(key)
+                    stmt.names.remove(alias)
+            if not stmt.names:
+                tree.body.remove(stmt)
+    assert not imports, imports
+    return tree
+
+
 def check_migration(base):
     """Compare pre-existing shared definitions, not vendor kernel numerics or performance."""
     total = 0
     for relative in (
+        "arg_groups/cp_tp_group_sharing_hook.py",
         "arg_groups/mega_moe_hook.py",
+        "arg_groups/model_overrides/step5.py",
         "configs/model_config.py",
         "layers/moe/mega_moe.py",
         "layers/moe/mega_gate.py",
@@ -653,9 +791,15 @@ def check_migration(base):
         "layers/quantization/compressed_tensors/schemes/compressed_tensors_w8a8_fp8_moe.py",
         "layers/quantization/w8a8_int8.py",
         "lora/layers.py",
+        "layers/moe/utils.py",
+        "model_executor/forward_batch_info.py",
+        "model_executor/model_runner.py",
         "models/deepseek_v4.py",
+        "models/glm4_moe.py",
         "models/kimi_k3.py",
         "models/minimax_m3.py",
+        "models/qwen2_moe.py",
+        "models/step5.py",
     ):
         path = SRT + relative
         before_source = git_source(base, path)
@@ -663,6 +807,13 @@ def check_migration(base):
         if "_sail_backend" in after_source:
             check_backend_binding(after_source)
         before = definitions(before_source)
+        if relative in ("models/qwen2_moe.py", "models/step5.py"):
+            actual = project_model_wiring(relative, after_source)
+            assert dump(ast.parse(before_source)) == dump(actual), (
+                f"Non-SAIL AST residual: {path}"
+            )
+            total += len(before)
+            continue
         after = definitions(after_source)
         for name, original in before.items():
             assert name in after, f"Removed definition: {path}:{name}"

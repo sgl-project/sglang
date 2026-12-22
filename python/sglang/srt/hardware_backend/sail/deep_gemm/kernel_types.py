@@ -35,6 +35,7 @@ class SailDeepGemmKernelType(Enum):
     GROUPED_GEMM_NT_I8I8BF16_NOPAD = auto()
     GEMM_NT_I8I8BF16 = auto()
 
+    GEMM_NT_BF16_ROUTER = auto()
     GROUPED_GEMM_NT_BF16_NOPAD = auto()
 
     GROUPED_GEMM_NT_F4F4BF16_MASKED = auto()

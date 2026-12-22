@@ -51,13 +51,18 @@ def build_sm80_mega_moe_experts_weights(experts) -> None:
 def process_weights_after_loading(layer) -> None:
     from sglang.srt.runtime_context import get_model
 
+    if getattr(layer, "_mega_moe_weights_built", False):
+        return
     if get_model().load_format != "dummy" and not getattr(
         layer.w13_weight, "_sm80_int8_checkpoint_validated", False
     ):
-        raise ValueError(
-            "PPU SM80 INT8 MegaMoE requires a loader that validates checkpoint "
-            "expert weights and channel scales before packing."
-        )
+        validator = getattr(layer.w13_weight, "weight_loader", None)
+        if not isinstance(validator, ExpertCheckpointValidator):
+            raise ValueError(
+                "PPU SM80 INT8 MegaMoE requires a loader that validates checkpoint "
+                "expert weights and channel scales before packing."
+            )
+        validator.finish()
     build_sm80_mega_moe_experts_weights(layer)
 
 
@@ -115,57 +120,141 @@ def shared_experts_fusion_disable_reason(hf_config, quant_config):
     return None
 
 
-class ExpertCheckpointValidator:
-    """Track raw expert weight/scale shards and check completeness after async loading."""
+def requires_separate_shared_experts(quant_config) -> bool:
+    return (
+        quant_config is not None
+        and selected()
+        and quant_config.get_name() == "w8a8_int8"
+    )
 
-    def __init__(self, model, params_dict):
-        self.model = model
-        self.params_dict = params_dict
-        self.shards = {
-            name: set()
-            for name in params_dict
-            if name.endswith(
-                (
-                    ".experts.w13_weight",
-                    ".experts.w2_weight",
-                    ".experts.w13_weight_scale",
-                    ".experts.w2_weight_scale",
-                )
-            )
-        }
 
-    def validate(self, resolved_name, name, tensor, expert_id, shard_id):
-        if resolved_name not in self.shards:
-            return tensor
-        shape = (self.model.config.moe_intermediate_size, self.model.config.hidden_size)
-        if shard_id == "w2":
-            shape = shape[::-1]
-        tensor = validate_sm80_int8_expert_tensor(
-            name, tensor, shape, is_scale=resolved_name.endswith("_scale")
+def remap_exclusions(quant_config, mapper):
+    if quant_config.ignore and selected():
+        quant_config.ignore = list(
+            dict.fromkeys(mapper.apply_list(quant_config.ignore))
         )
-        self.shards[resolved_name].add((expert_id, shard_id))
-        return tensor
 
-    def finish(self):
-        count = self.model.config.n_routed_experts + self.model.num_fused_shared_experts
-        for name, shards in self.shards.items():
-            expected = count * (2 if ".experts.w13_" in name else 1)
-            if len(shards) != expected:
-                raise ValueError(
-                    f"PPU SM80 INT8 MegaMoE checkpoint is missing expert shards "
-                    f"for {name}: loaded {len(shards)} of {expected}."
-                )
-        for name in self.shards:
-            if name.endswith(".experts.w13_weight"):
-                self.params_dict[name]._sm80_int8_checkpoint_validated = True
+
+def remap_nextn_exclusions(model, config, quant_config):
+    """GLM NextN renames only the draft block. Keep the target's ignore list intact."""
+    import copy
+
+    if not requires_separate_shared_experts(quant_config):
+        return quant_config
+    n = config.num_hidden_layers
+    prefix = f"model.layers.{0 if n == 1 else n}"
+    draft = copy.copy(quant_config)
+    draft.ignore = [
+        model._map_mtp_ckpt_name(name, prefix)
+        if name.startswith(prefix + ".")
+        else name
+        for name in quant_config.ignore
+    ]
+    return draft
+
+
+class ExpertCheckpointValidator:
+    """Validate raw shards at the quantization boundary, before slicing or casting.
+
+    The existing FusedMoE loader fans a logical expert out to all its local
+    destinations, including EPLB replicas. Record a shard only after it returns.
+    """
+
+    def __init__(self, layer, loader, hidden, intermediate):
+        self.layer = layer
+        self.loader = loader
+        self.gate_shape = (intermediate, hidden)
+        self.loaded = set()
+
+    def __call__(self, param, loaded_weight, weight_name, shard_id, expert_id):
+        layer = self.layer
+        restore_weights_before_loading(layer)
+        if expert_id is None:
+            # Reuse the same validation for stacked, unsharded checkpoints.
+            for idx, tensor in enumerate(loaded_weight):
+                self(param, tensor, weight_name, shard_id, idx)
+            return
+        down = shard_id == "w2"
+        is_scale = param is layer.w2_weight_scale or param is layer.w13_weight_scale
+        if shard_id not in ("w1", "w2", "w3") or down != (
+            param is layer.w2_weight or param is layer.w2_weight_scale
+        ):
+            raise ValueError(
+                f"Invalid INT8 MegaMoE shard {shard_id} for {weight_name}."
+            )
+        tensor = validate_sm80_int8_expert_tensor(
+            weight_name,
+            loaded_weight,
+            self.gate_shape[::-1] if down else self.gate_shape,
+            is_scale=is_scale,
+        )
+        result = self.loader(
+            param, tensor, weight_name, shard_id=shard_id, expert_id=expert_id
+        )
+        self.loaded.add((expert_id, shard_id, is_scale))
+        return result
+
+    def finish(self, logical_count: int | None = None):
+        """Called by post-load processing after all loader futures have succeeded."""
+        from sglang.srt.runtime_context import get_exec, get_spec
+
+        layer = self.layer
+        count = layer.num_global_routed_experts
+        if logical_count is not None:
+            count = logical_count
+        elif layer.is_draft:
+            # GLM allocates unused replica slots. V4 DSpark uses its own stage
+            # expert count, with the same replica-free layout as V4 NextN.
+            if get_spec().speculative_algorithm != "DSPARK":
+                count -= get_exec().moe.ep_num_redundant_experts
+        elif layer.uses_expert_location:
+            from sglang.srt.eplb.expert_location import (
+                get_global_expert_location_metadata,
+            )
+
+            metadata = get_global_expert_location_metadata()
+            if metadata is not None:
+                count = metadata.num_logical_experts
+        for expert in range(count):
+            # All four W8A8 parameters use the same local EP layout.
+            if (
+                next(layer._weight_loader_expert_ids(layer.w13_weight, expert), None)
+                is None
+            ):
+                continue
+            for shard in ("w1", "w3", "w2"):
+                for scale in (False, True):
+                    if (expert, shard, scale) not in self.loaded:
+                        kind = "channel scale" if scale else "weight"
+                        raise ValueError(
+                            f"PPU SM80 INT8 MegaMoE checkpoint is missing expert shards "
+                            f"for layer {layer.layer_id}, expert {expert}, {shard} {kind}."
+                        )
+        self.loaded.clear()
+        layer.w13_weight._sm80_int8_checkpoint_validated = True
 
 
 def checkpoint_validator(model, params_dict):
-    from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
+    """Scope async shard accounting to one DeepSeek load, including retries."""
+    if not requires_separate_shared_experts(model.quant_config):
+        return None
+    loaders = []
+    for name, param in params_dict.items():
+        if name.endswith(".experts.w13_weight"):
+            loader = getattr(param, "weight_loader", None)
+            if isinstance(loader, ExpertCheckpointValidator):
+                restore_weights_before_loading(loader.layer)
+                loader.loaded.clear()
+                param._sm80_int8_checkpoint_validated = False
+                loaders.append(loader)
 
-    if selected() and isinstance(model.quant_config, W8A8Int8Config):
-        return ExpertCheckpointValidator(model, params_dict)
-    return None
+    def finish():
+        for loader in loaders:
+            # DeepSeek NextN allocates no redundant slots, even when the
+            # target uses EPLB. Count logical experts from this checkpoint.
+            loader.finish(model.config.n_routed_experts)
+
+    return finish
 
 
 def defer_expert_layout() -> bool:

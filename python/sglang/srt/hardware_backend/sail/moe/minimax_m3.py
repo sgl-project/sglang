@@ -44,8 +44,8 @@ class SailMiniMaxM3MoE(MiniMaxM3MoE):
         mega_moe.require_packed_experts(self.experts)
         num_tokens = hidden_states.shape[0]
         mega_moe.validate_execution(self.experts)
-        hidden_states, valid_rows = mega_moe.mask_fp8_input(
-            self.experts, hidden_states, forward_batch.num_token_non_padded
+        hidden_states, valid_rows = mega_moe.prepare_mega_moe_input(
+            self.experts, hidden_states, forward_batch
         )
         # Overlap with the router and MegaMoE in any capture. Breakable capture
         # joins forked streams before each segment ends, so a break stays correct.

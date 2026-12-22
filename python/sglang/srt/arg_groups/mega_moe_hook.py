@@ -100,7 +100,11 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
         return
     model_config = model_config_of(server_args)
     model_arch = model_config.hf_config.architectures[0]
-    limits = sail.resolve_token_budget(cfg, model_config) if platform.is_sail else None
+    limits = (
+        sail.resolve_token_budget(cfg, model_config, server_args)
+        if platform.is_sail
+        else None
+    )
     sm90_mxfp4 = (
         not platform.is_sail
         and platform.is_sm90
@@ -272,7 +276,7 @@ def validate_mega_moe_token_budget(
     server_args: ServerArgs, model_label: str, *, sm90_mxfp4: bool = False, limits=None
 ) -> None:
     cfg = resolving_view(server_args)
-    if cfg.moe_a2a_backend != "megamoe":
+    if cfg.moe_a2a_backend != "megamoe" and limits is None:
         return
     if get_platform().is_hip:
         return
@@ -303,7 +307,7 @@ def validate_mega_moe_token_budget(
                 else 1
             )
             if limits is not None:
-                tokens_per_request = max(tokens_per_request, limits.draft_topk)
+                tokens_per_request = max(tokens_per_request, limits.draft_width)
             decode_tokens = max(decode_tokens, eager_requests * tokens_per_request)
         if model_label == ERNIE5_5_MOE_ARCH:
             decode_tokens = _ernie_moe_decode_rows_per_rank(cfg, decode_tokens)
@@ -367,7 +371,11 @@ def validate_mega_moe_token_budget(
     if cfg.enable_prefill_cp:
         token_partition_size = cfg.attn_cp_size
         token_partition_name = "attn_cp_size"
-        token_alignment = token_partition_size if kimi else 1
+        token_alignment = (
+            token_partition_size
+            if kimi or (limits is not None and limits.align_cp)
+            else 1
+        )
         local_chunked_prefill_size = (
             prefill_tokens + token_partition_size - 1
         ) // token_partition_size
@@ -381,6 +389,12 @@ def validate_mega_moe_token_budget(
         local_chunked_prefill_size = cfg.chunked_prefill_size
         if limits is not None and limits.cover_prefill:
             local_chunked_prefill_size = prefill_tokens
+        if limits is not None and limits.sp_width > 1:
+            token_partition_size, token_alignment = limits.sp_width, 1
+            token_partition_name = "attn_tp_size (after attention DP)"
+            local_chunked_prefill_size = limits.sp_prefill_rows(
+                cfg, local_chunked_prefill_size
+            )
     elif kimi and cfg.tp_size // cfg.attn_cp_size > 1:
         token_partition_size = cfg.tp_size // cfg.attn_cp_size
         token_partition_name = "attn_tp_size (SP-MoE rows)"

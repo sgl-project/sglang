@@ -271,6 +271,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_model,
     get_parallel,
+    get_platform,
     get_schedule,
     get_spec,
     max_speculative_num_draft_tokens,
@@ -511,6 +512,12 @@ class ModelRunner:
         # the remote-instance transfer engine is initialized at the top of
         # initialize(), long before the weights are loaded.
         self.draft_load_format = self._resolve_draft_load_format()
+        if get_platform().is_sail and self.is_draft_worker:
+            from sglang.srt.hardware_backend.sail.moe.mega_moe_config import (
+                validate_draft_mega_moe,
+            )
+
+            validate_draft_mega_moe(self)
         self.is_generation = model_config.is_generation
         self.device_timer = None
         self.is_multimodal = model_config.is_multimodal

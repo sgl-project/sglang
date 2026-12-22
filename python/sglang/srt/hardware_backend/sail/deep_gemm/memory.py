@@ -118,6 +118,12 @@ def _fp8_nopad_requirement(
     )
 
 
+def _bf16_router_requirement(
+    _name: str, max_m: int, n: int, k: int, num_groups: int
+) -> int:
+    return 2 * (min(max_m, 32) * (k + n) + n * k)
+
+
 def _bf16_nopad_requirement(
     _name: str, max_m: int, n: int, k: int, num_groups: int
 ) -> int:
@@ -170,6 +176,7 @@ _SAIL_MEMORY_REQUIREMENTS: Dict[Enum, Callable[..., int]] = {
     SailDeepGemmKernelType.GROUPED_GEMM_NT_I8I8BF16_NOPAD: _channel_like_requirement,
     SailDeepGemmKernelType.GEMM_NT_I8I8BF16: _channel_like_requirement,
     # bf16.
+    SailDeepGemmKernelType.GEMM_NT_BF16_ROUTER: _bf16_router_requirement,
     SailDeepGemmKernelType.GROUPED_GEMM_NT_BF16_NOPAD: _bf16_nopad_requirement,
     # fp4, including the bias variants.
     SailDeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_MASKED: _channel_like_requirement,

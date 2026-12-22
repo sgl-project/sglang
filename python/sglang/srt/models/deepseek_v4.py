@@ -5921,14 +5921,6 @@ class DeepseekV4ForCausalLM(
                                 continue
                             param = params_dict[resolved_name]
                             weight_loader = param.weight_loader
-                            if int8_validator is not None:
-                                loaded_weight = int8_validator.validate(
-                                    resolved_name,
-                                    name,
-                                    loaded_weight,
-                                    expert_id,
-                                    shard_id,
-                                )
                             maybe_executor_submit(
                                 executor=executor,
                                 futures=futures,
@@ -6086,7 +6078,7 @@ class DeepseekV4ForCausalLM(
                 future.result()
 
         if int8_validator is not None:
-            int8_validator.finish()
+            int8_validator()
         assert len(cache_compressor_weight) == 0
         assert len(cache_wqkv_a_weight) == 0, cache_wqkv_a_weight.keys()
         if skipped_by_group:

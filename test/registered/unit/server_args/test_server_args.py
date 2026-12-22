@@ -2808,6 +2808,53 @@ class TestContextParallelServerArgs(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "DeepSeek V3.2.*interleave"):
             handle_context_parallelism(server_args)
 
+    def test_glm_interleave_pd_prefill_megamoe_ep(self):
+        from sglang.srt.arg_groups.cp_tp_group_sharing_hook import (
+            resolve_cp_tp_group_sharing,
+        )
+        from sglang.srt.configs.glm5_next import Glm5NextConfig
+
+        model = SimpleNamespace(
+            hf_config=Glm5NextConfig(
+                architectures=["Glm5NextForConditionalGeneration"]
+            ),
+            is_draft_model=False,
+        )
+
+        def resolve(*, sail=True, npu=False, **overrides):
+            args = self._new_cp_args(
+                model_path="dummy",
+                enable_prefill_cp=True,
+                cp_strategy="interleave",
+                tp_size=8,
+                attn_cp_size=8,
+                ep_size=8,
+                moe_a2a_backend="megamoe",
+                disaggregation_mode="prefill",
+                disaggregation_transfer_backend="mooncake",
+            )
+            declare_resolution(args, "test_pd_prefill", **overrides)
+            with (
+                override_platform(is_sail=sail, is_npu=npu),
+                envs.SGLANG_DISAGG_STAGING_BUFFER.override(False),
+            ):
+                resolve_cp_tp_group_sharing(args, model)
+            return resolution_result(args, "enable_cp_tp_group_sharing")
+
+        self.assertTrue(resolve())
+        self.assertTrue(resolve(sail=False, npu=True, moe_a2a_backend="none"))
+        for overrides, error in (
+            (dict(sail=False), "ep-size"),
+            (dict(moe_a2a_backend="deepep"), "ep-size"),
+            (dict(disaggregation_mode="decode"), "disaggregation-mode decode"),
+            (dict(disaggregation_transfer_backend="nixl"), "transfer-backend"),
+            (dict(cp_strategy="zigzag"), "cp-strategy interleave"),
+            (dict(pp_size=2), "pp-size"),
+            (dict(dp_size=2), "dp-size"),
+        ):
+            with self.subTest(**overrides), self.assertRaisesRegex(ValueError, error):
+                resolve(**overrides)
+
     def test_sharded_padded_cp_kv_layout_refuses_unified_memory(self):
         for unified in (False, True):
             with (

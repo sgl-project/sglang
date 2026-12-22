@@ -2247,6 +2247,78 @@ return self.runner.run(dispatch_output, quant_info)
                     not sail,
                 )
 
+    def test_kimi_sail_shared_tp_overlaps_front_and_latent_tail(self):
+        """Shared collectives must be outside MegaMoE and independent of local GEMMs."""
+        from sglang.srt.hardware_backend.sail.moe.kimi_k3 import SailKimiK3MoE
+
+        # A wait makes a snapshot of the producer's queued work visible.
+        class Stream(set):
+            def wait_stream(self, other):
+                self.update(other)
+
+        main, side, comm = Stream(), Stream(), Stream()
+        active = main
+        dependencies = {}
+
+        @contextmanager
+        def stream_scope(stream):
+            nonlocal active
+            previous, active = active, stream
+            try:
+                yield
+            finally:
+                active = previous
+
+        def stage(name, output):
+            dependencies[name] = active.copy()
+            active.add(name)
+            return output
+
+        def topk(x, logits, *, num_token_non_padded):
+            return stage("topk", torch.arange(len(x)) < num_token_non_padded)
+
+        block = SimpleNamespace(
+            _use_mega_moe=True,
+            _sbo_shared_overlap=True,
+            _shared_serial=False,
+            _shared_experts_tp_comm=True,
+            _shared_experts_tp1=False,
+            _shared_comm_stream=comm,
+            alt_stream=side,
+            _gather_shared_expert_inputs=lambda x: stage("gather", x * 2),
+            gate=lambda x: stage("gate", x),
+            topk=topk,
+            routed_expert_down_proj=lambda x: stage("down", (x, None)),
+            _shared_mlp=lambda x: stage("shared", x + 1),
+            _forward_mega_experts=lambda x, mask: stage("routed", x * mask[:, None]),
+            _reduce_scatter_shared_experts=lambda x, _: stage("scatter", x * 3),
+            _reduce_latent=lambda x: stage("norm", x + 2),
+            routed_expert_up_proj=lambda x: stage("up", (x * 4, None)),
+        )
+        with (
+            patch.object(torch.cuda, "current_stream", return_value=main),
+            patch.object(torch.cuda, "stream", stream_scope),
+        ):
+            output = SailKimiK3MoE._forward_unfused(
+                block,
+                torch.ones(2, 1),
+                prefix_sum=None,
+                valid_token_count=torch.tensor(1),
+            )
+
+        torch.testing.assert_close(output, torch.tensor([[21.0], [17.0]]))
+        self.assertTrue(dependencies["down"].isdisjoint({"gate", "topk", "gather"}))
+        self.assertNotIn("gather", dependencies["gate"])
+        self.assertTrue({"down", "topk", "gather"} <= dependencies["routed"])
+        self.assertIn("gather", dependencies["shared"])
+        self.assertNotIn("shared", dependencies["routed"])
+        self.assertTrue({"routed", "shared"} <= dependencies["scatter"])
+        self.assertNotIn("scatter", dependencies["up"])
+        self.assertNotIn("norm", dependencies["scatter"])
+        self.assertIn("scatter", main)
+        self.assertIn("shared", comm)
+        self.assertIn("up", side)
+
     def test_kimi_k3_situ_selects_ppu_mma_api_without_changing_cuda_path(self):
         from sglang.srt.models.kimi_k3 import _get_kimi_k3_moe_cls
 
@@ -2339,7 +2411,7 @@ return self.runner.run(dispatch_output, quant_info)
                     self.assertNotIn("activation", get_buffer.call_args.kwargs)
                 if ppu:
                     dispatch_args = deep_gemm.mega_moe_pre_dispatch.call_args.args
-                    self.assertEqual(dispatch_args[1].dtype, torch.int64)
+                    self.assertEqual(dispatch_args[1].dtype, torch.int32)
                     for tensor in dispatch_args[:3]:
                         self.assertTrue(tensor.is_contiguous())
                     for actual, expected in zip(
@@ -2426,20 +2498,26 @@ return self.runner.run(dispatch_output, quant_info)
             self.assertEqual(num_tokens, 3)
             self.assertEqual(group_size, 32)
             self.assertEqual(mma_type, expected_mma_type)
-            self.assertEqual(ids.dtype, torch.int64)
-            self.assertTrue(torch.isfinite(x).all())
+            self.assertEqual(ids.dtype, torch.int32)
+            self.assertIs(x, routed_input)
+            self.assertIs(ids, topk.topk_ids)
+            self.assertIs(weights, topk.topk_weights)
             valid = int(valid_token_count)
-            self.assertTrue(torch.all(ids[valid:] == -1))
-            self.assertTrue(torch.all(weights[valid:] == 0))
-            staged.update(x=x, weights=weights)
+            self.assertTrue((ids[valid:] == -1).all())
+            self.assertTrue(torch.isnan(weights[valid:]).all())
+            staged.update(x=x, ids=ids, weights=weights)
 
         def kernel(y, l1, l2, buf, **kwargs):
             self.assertEqual(kwargs["activation"], "situ")
             self.assertEqual(kwargs["situ_beta"], 4.0)
             self.assertEqual(kwargs["situ_linear_beta"], 25.0)
             self.assertNotIn("activation_clamp", kwargs)
-            y.copy_(staged["x"] * staged["weights"].sum(-1, keepdim=True))
-            y[int(valid_token_count) :].fill_(float("nan"))
+            # DeepGEMM only dispatches valid routes and zeroes unrouted rows.
+            y.zero_()
+            live = (staged["ids"] >= 0).any(dim=-1)
+            y[live] = (
+                staged["x"][live] * staged["weights"][live].sum(-1, keepdim=True)
+            ).to(y.dtype)
 
         for mma_type in ("mxf4xmxf4", "fp8xmxfp4", "bf16xmxfp4"):
             expected_mma_type = {
@@ -2465,11 +2543,6 @@ return self.runner.run(dispatch_output, quant_info)
                         _mega_moe_buffer=lambda: buffer,
                         routed_scaling_factor=2.0,
                     )
-                    topk = SimpleNamespace(
-                        topk_ids=torch.tensor([[0, 1]] * 3, dtype=torch.int32),
-                        topk_weights=torch.tensor([[0.25, 0.75]] * 3)
-                        * (2.0 if scale_in_topk else 1.0),
-                    )
                     deep_gemm = ModuleType("deep_gemm")
                     deep_gemm.mega_moe_pre_dispatch = pre_dispatch
                     deep_gemm.fp4_fp4_mega_moe = kernel
@@ -2489,6 +2562,13 @@ return self.runner.run(dispatch_output, quant_info)
                     ):
                         for valid in (1, 0, 2):
                             valid_token_count.fill_(valid)
+                            ids = torch.tensor([[0, 1]] * 3, dtype=torch.int32)
+                            ids[valid:] = -1
+                            weights = torch.tensor(
+                                [[0.25, 0.75]] * 3, dtype=torch.float32
+                            ) * (2.0 if scale_in_topk else 1.0)
+                            weights[valid:] = float("nan")
+                            topk = SimpleNamespace(topk_ids=ids, topk_weights=weights)
                             actual = _get_kimi_k3_moe_cls()._forward_mega_experts(
                                 owner,
                                 routed_input,

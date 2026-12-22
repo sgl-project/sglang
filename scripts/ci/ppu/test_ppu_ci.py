@@ -146,8 +146,11 @@ class TestPPUCISuite(unittest.TestCase):
                 "core/test_basic_sanity_eagle3.py",
                 "core/test_basic_sanity_dflash.py",
                 "kernels/ops/moe/test_fp8_mega_moe_ppu.py",
+                "kernels/ops/moe/test_int8_mega_moe_ppu.py",
                 "ppu/test_sail_attention_backends.py",
                 "ppu/test_sail_mega_moe_quantization.py",
+                "ppu/test_sail_qwen_megamoe.py",
+                "ppu/test_step5_mxfp4_moe.py",
             },
             paths,
         )
