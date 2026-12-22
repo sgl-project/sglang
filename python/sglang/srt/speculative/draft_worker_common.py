@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import logging
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Optional, Protocol
 
 import msgspec
@@ -12,10 +13,16 @@ from sglang.srt.arg_groups.choices import (
     DRAFT_ATTENTION_BACKEND_CHOICES,
 )
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
+from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
-from sglang.srt.runtime_context import attention_backends, get_platform, get_spec
+from sglang.srt.runtime_context import (
+    attention_backends,
+    get_exec,
+    get_platform,
+    get_spec,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -200,3 +207,65 @@ def make_draft_sampler_capture_hook(draft_sampler: DraftSampler):
 
 def build_block_pos_offsets(*, length: int, device: torch.device) -> torch.Tensor:
     return torch.arange(int(length), device=device, dtype=torch.int64)
+
+
+def _draft_model_skips_mxfp8_lm_head(model: Optional[torch.nn.Module]) -> bool:
+    if model is None:
+        return True
+    lp = getattr(model, "logits_processor", None)
+    if lp is None:
+        lm = getattr(model, "language_model", None)
+        lp = getattr(lm, "logits_processor", None) if lm is not None else None
+    if lp is not None:
+        return bool(
+            getattr(lp, "use_fp32_lm_head", False)
+            or getattr(lp, "rl_on_policy_target", None) is not None
+        )
+    cfg = getattr(model, "config", None)
+    return bool(getattr(cfg, "enable_lm_head_fp32", False))
+
+
+def prewarm_draft_model_lm_head(
+    draft_model: Optional[torch.nn.Module],
+    *,
+    memory_saver_adapter=None,
+    force: bool = False,
+) -> None:
+    """Pre-warm a draft model's attached/shared LM head unless LogitsProcessor bypasses MXFP8."""
+    if _draft_model_skips_mxfp8_lm_head(draft_model):
+        return
+    draft_lm_head = getattr(draft_model, "lm_head", None)
+    if draft_lm_head is None:
+        lm = getattr(draft_model, "language_model", None)
+        draft_lm_head = getattr(lm, "lm_head", None) if lm is not None else None
+    prewarm_draft_lm_head(
+        draft_lm_head,
+        memory_saver_adapter=memory_saver_adapter,
+        force=force,
+    )
+
+
+def prewarm_draft_lm_head(
+    lm_head: Optional[torch.nn.Module],
+    *,
+    memory_saver_adapter=None,
+    force: bool = False,
+) -> None:
+    """Pre-warm an attached/shared draft LM head before KV-cache profiling."""
+    if lm_head is None:
+        return
+    from sglang.srt import platforms
+
+    if memory_saver_adapter is not None and getattr(
+        memory_saver_adapter, "enabled", True
+    ):
+        features = get_exec().features
+        region_ctx = memory_saver_adapter.region(
+            GPU_MEMORY_TYPE_WEIGHTS,
+            enable_cpu_backup=features.enable_weights_cpu_backup
+            or features.enable_draft_weights_cpu_backup,
+        )
+    else:
+        region_ctx = nullcontext()
+    with region_ctx:
+        platforms.current_platform.post_attach_draft_lm_head(lm_head, force=force)

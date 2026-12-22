@@ -55,6 +55,7 @@ from sglang.srt.speculative.draft_worker_common import (
     build_draft_tp_worker,
     make_draft_block_spec_info,
     make_draft_sampler_capture_hook,
+    prewarm_draft_lm_head,
 )
 from sglang.srt.speculative.dspark_components.dspark_config import (
     DSV4_DRAFT_ATTENTION_BACKEND,
@@ -420,6 +421,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     ),
                     lm_head=lm_head,
                 )
+        self._prewarm_draft_lm_head()
         self._target_hidden_projection_enabled = False
 
         self._acceptance_estimator = self._build_acceptance_estimator()
@@ -644,6 +646,28 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._publish_draft_weight_update_restriction()
         self._bind_runtime()
 
+    def _prewarm_draft_lm_head(self) -> None:
+        """Pre-warm an attached draft LM head before KV-cache sizing."""
+        if getattr(self, "_is_pd_prefill", False):
+            return
+        lm_head = getattr(self.draft_model, "lm_head", None)
+        if lm_head is None:
+            return
+        dspark_lm_head_dtype = get_spec().speculative_dspark_lm_head_dtype
+        if dspark_lm_head_dtype not in (None, "mxfp8") or getattr(
+            self.draft_model, "_use_fp32_lm_head", False
+        ):
+            return
+        prewarm_draft_lm_head(
+            lm_head,
+            memory_saver_adapter=getattr(
+                getattr(self, "draft_model_runner", None),
+                "memory_saver_adapter",
+                None,
+            ),
+            force=(dspark_lm_head_dtype == "mxfp8"),
+        )
+
     def _publish_draft_weight_update_restriction(self):
         from sglang.srt.model_executor.model_runner_components.weight_updater import (
             _unsupported_derived_weight_cache_error,
@@ -661,7 +685,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._draft_weight_update_error = error
         if error is not None:
             self.model_runner.model._derived_weight_cache_error = error
-
     def _bind_runtime(self) -> None:
         """Before either graph captures: a megakernel runtime's graph runners replace
         SGLang's, and its target runner records its own epilogue."""

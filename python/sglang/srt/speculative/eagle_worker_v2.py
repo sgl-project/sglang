@@ -459,6 +459,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             maybe_share_target_lm_head()
             self._maybe_quantize_draft_lm_head()
 
+        from sglang.srt.speculative.draft_worker_common import (
+            prewarm_draft_model_lm_head,
+        )
+
+        prewarm_draft_model_lm_head(
+            self.draft_runner.model,
+            memory_saver_adapter=getattr(
+                self.draft_runner, "memory_saver_adapter", None
+            ),
+        )
+
     def _maybe_quantize_draft_lm_head(self):
         """Give the draft a private NVFP4 lm_head on SM120 Qwen; the target verifies in BF16."""
         from sglang.srt.speculative.draft_lm_head_nvfp4 import (
@@ -1050,9 +1061,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                             i + 1,
                         )
                     else:
-                        topk_index = torch.argmax(
-                            logits_output.next_token_logits, dim=-1, keepdim=True
-                        )
+                        topk_index = sampling_argmax(
+                            logits_output.next_token_logits
+                        ).unsqueeze(-1)
                         topk_p = torch.ones_like(topk_index, dtype=torch.float32)
                         forward_batch.positions.add_(1)
                 else:
@@ -1585,7 +1596,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 # Gated to CUDA: see #26358 — ROCm's argmax tie-break corrupts
                 # MTP draft selection on FP8 logits.
                 logits = draft_logits_output.next_token_logits
-                if _is_cuda and logits.numel() >= _DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS:
+                if _is_npu or (
+                    _is_cuda and logits.numel() >= _DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS
+                ):
                     # Same token as torch.argmax for finite logits (ties: lowest index);
                     # a row with NaN differs (torch.argmax returns the NaN).
                     ret_topk_index = sampling_argmax(logits).unsqueeze(-1)

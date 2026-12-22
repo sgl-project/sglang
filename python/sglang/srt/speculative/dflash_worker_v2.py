@@ -130,6 +130,7 @@ from sglang.srt.speculative.draft_worker_common import (
     make_draft_block_spec_info,
     make_draft_input_v2,
     make_draft_sampler_capture_hook,
+    prewarm_draft_lm_head,
 )
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     ForceGreedy,
@@ -1012,6 +1013,30 @@ class DFlashWorkerV2(BaseSpecWorker):
             logger.info("DFLASH aux graph runs on a side stream beside the draft prep")
         self._init_verify_planner()
         self._fused_select = self._maybe_build_fused_select()
+        self._prewarm_shared_lm_head()
+
+    def _prewarm_shared_lm_head(self) -> None:
+        # Only selector (without fused_select) and LiLiCorr project the borrowed
+        # target lm_head through candidate_topk -> maybe_project_mxfp8_lm_head.
+        # Ordinary greedy / Domino / corrector DFLASH paths matmul lm_head.weight
+        # directly, so prewarming would waste KV-cache capacity.
+        uses_selector_candidate_topk = (
+            getattr(self, "selector", None) is not None and self._fused_select is None
+        )
+        uses_lilicorr_candidate_topk = getattr(self, "lilicorr", None) is not None
+        if not (uses_selector_candidate_topk or uses_lilicorr_candidate_topk):
+            return
+        target_lm_head = unwrap_lora_layer(
+            getattr(self.target_worker.model_runner.model, "lm_head", None)
+        )
+        prewarm_draft_lm_head(
+            target_lm_head,
+            memory_saver_adapter=getattr(
+                getattr(self, "draft_model_runner", None),
+                "memory_saver_adapter",
+                None,
+            ),
+        )
 
     def _init_verify_planner(self) -> None:
         """Confidence-scheduled verify (SGLANG_RAGGED_VERIFY_MODE cap-accept or
