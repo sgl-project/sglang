@@ -11,7 +11,9 @@ from sglang.kernels.jit.utils.hipcc import check_hip, hip_lib
 from sglang.srt.environ import envs
 
 _DIR = os.path.dirname(__file__)
-SHAPES = {(512, 4096): ((range(1, 2), "glm_shexp_gu_qp1"), (range(2, 65), "glm_shexp_gu_p8"))}
+SHAPES = {
+    (512, 4096): ((range(1, 2), "glm_shexp_gu_qp1"), (range(2, 65), "glm_shexp_gu_p8"))
+}
 SHAPES_Q = {(4096, 256): ((range(1, 65), "glm_shexp_dn_q"),)}
 MAX_M = 64
 _GEO = {
