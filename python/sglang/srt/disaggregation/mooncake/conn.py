@@ -156,6 +156,8 @@ _REPLICATED_STATE_TYPES = frozenset(
         StateType.DRAFT_RING,
         StateType.CORRECTOR_RING,
         StateType.REQUEST_ROW,
+        StateType.DSA,
+        StateType.DSA_TAIL,
     }
 )
 
@@ -2903,6 +2905,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         or rc
                     )
             elif st == StateType.DSA_TAIL:
+                if (
+                    target_rank_registration_info is not None
+                    and self.attn_tp_size
+                    != target_rank_registration_info.dst_attn_tp_size
+                    and not should_send_replicated_state(
+                        src_attn_tp_size=self.attn_tp_size,
+                        dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
+                        local_tp_rank_in_group=(
+                            self.kv_args.engine_rank % self.attn_tp_size
+                        ),
+                    )
+                ):
+                    continue
                 rc = (
                     self._send_slot_state(
                         req,
@@ -2931,7 +2946,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 # Identical on every prefill rank that writes one decode rank: one
                 # region per entry, no head slicing, one elected sender.
-                is_replicated_state = st in _REPLICATED_STATE_TYPES
+                # Page-sharded DSA KV still owns disjoint pages per rank, so never skip it.
+                is_replicated_state = st in _REPLICATED_STATE_TYPES and not (
+                    st == StateType.DSA and get_parallel().enable_kv_cache_sharding
+                )
                 has_heterogeneous_attn_tp = (
                     target_rank_registration_info is not None
                     and self.attn_tp_size
@@ -4382,6 +4400,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         wait_event: Optional[object] = None,
         indices_event: Optional[object] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
+        speculative_zero_prefix: bool = False,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         # Only a non-last PP stage can leave the last chunk's aux to another stage.
@@ -4414,6 +4433,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             trace_ctx=trace_ctx,
             wait_event=wait_event,
             indices_event=indices_event,
+            speculative_zero_prefix=speculative_zero_prefix,
         )
         if self._hold_until_transfer_info(kv_chunk):
             return

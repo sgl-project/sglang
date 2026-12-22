@@ -31,10 +31,6 @@ class TransferKVChunk:
     # Set when the staging worker first counts this chunk toward the per-room
     # outstanding count; stays set across re-enqueue on a watermark defer.
     staging_counted: bool = False
-    # Built while the room was still Bootstrapping, so its indices start at
-    # token 0: the builder could not know the prefix decode already holds.
-    # _rebase_held_chunk drops that prefix before the chunk is queued.
-    built_before_transfer_info: bool = False
     # GPU event to synchronize before reading KV a forward may still write (optional).
     wait_event: Optional[object] = None
     # Must complete before reading asynchronously copied host indices.
@@ -42,6 +38,9 @@ class TransferKVChunk:
     # The room's send record this chunk was counted in when queued (a
     # `SendRecord`); the worker reports the chunk finished to it only.
     send_record: Optional[object] = None
+    # Built before transfer info arrived assuming decode_prefix_len == 0;
+    # dropped if decode later reports a non-zero cached prefix.
+    speculative_zero_prefix: bool = False
 
 
 def bind_thread_to_device(gpu_id: int) -> None:

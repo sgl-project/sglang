@@ -28,18 +28,25 @@ To delay this reservation, set the following flag on **both prefill and decode**
 
 ```bash
 --disaggregation-decode-allocation-policy prefill_complete
+# or signal decode readiness as soon as prefill starts executing the request:
+--disaggregation-decode-allocation-policy prefill_start
 ```
 
 With `prefill_complete`, prefill computes without waiting for destination slots,
-then signals readiness after accepting its final prefill result. Decode reserves
-slots and starts the existing KV transfer handshake only after that signal.
-This changes per-request KV reservation, not the size or creation of the global
-KV pool. The default `early` policy preserves the existing behavior.
+then signals readiness after accepting its final prefill result. With
+`prefill_start`, decode withholds per-request KV while the request waits in the
+prefill queue and prefill signals readiness when it first schedules the request
+into a prefill batch, overlapping decode handshake, KV reservation, and chunked
+KV transfer with prefill compute. Decode reserves slots and starts the existing
+KV transfer handshake only after that signal. This changes per-request KV
+reservation, not the size or creation of the global KV pool. The default `early`
+policy preserves the existing behavior.
 
 Deferring allocation can help when long prefills compete with active decode
-requests for destination KV capacity. It also retains KV on prefill longer and
-removes overlap between chunked prefill and KV transfer. Compare both policies
-for your workload; this option is not a general throughput improvement.
+requests for destination KV capacity. With `prefill_complete`, prefill retains
+KV until decode admits the completed request, so chunked prefill and KV transfer
+do not overlap. With `prefill_start`, KV transfer can overlap with the remaining
+prefill chunks once decode admits the request. Compare the policies on your workload.
 
 This initial implementation requires Mooncake (RDMA or `mooncake_tcp`) or NIXL, the
 Python bootstrap registry, an attention CP size of one, and a decode pipeline size of one;
@@ -63,16 +70,19 @@ With a pipeline-parallel prefill, a chunked request whose bootstrap fails
 computes its remaining chunks before prefill drops it.
 
 On prefill, `SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT` starts after the final
-prefill result, giving decode admission its own budget. On decode,
-`SGLANG_DISAGGREGATION_WAITING_TIMEOUT` bounds the wait for prefill completion,
+prefill result with `prefill_complete`. With `prefill_start`, it starts when
+prefill first schedules the request and signals readiness, so decode admission
+and any concurrent prefill compute share that elapsed time. On decode,
+`SGLANG_DISAGGREGATION_WAITING_TIMEOUT` bounds the wait for the readiness signal,
 then starts afresh for admission and again when destination indices are sent
 for transfer.
 
 The option does not support staging buffers, runtime PD role switching,
 encoder disaggregation, decoupled speculation, HiSparse, decode HiCache storage
-backends, or non-DSA auxiliary state pools. Decode HiCache is limited to L2, and
-prefill HiCache to L2 with `write_back`; neither may set a storage backend.
-Unsupported configurations fail validation.
+backends, or NPU-only (`dsv4_c128`) state pools. With pipeline-parallel prefill,
+every stage of a MiniMax sparse model must hold a sparse layer. Decode HiCache is
+limited to L2, and prefill HiCache to L2 with `write_back`; neither may set a
+storage backend. Unsupported configurations fail validation.
 
 All communicating workers must use the same revision and enable the same policy. This
 version of the decode worker rejects policy or peer-layout mismatches before

@@ -243,7 +243,9 @@ class MiniCPMV4_6ImageProcessor:
 
     def _normalize(self, t: torch.Tensor) -> torch.Tensor:
         t = t * self.rescale_factor
-        return (t - self.image_mean.to(t.dtype)) / self.image_std.to(t.dtype)
+        mean = self.image_mean.to(device=t.device, dtype=t.dtype)
+        std = self.image_std.to(device=t.device, dtype=t.dtype)
+        return (t - mean) / std
 
     def __call__(self, images: List) -> dict:
         return self.preprocess(images)
@@ -315,6 +317,7 @@ class MiniCPMV4_6MultimodalProcessor(BaseMultimodalProcessor):
     models = [MiniCPMV4_6ForConditionalGeneration]
     support_dynamic_frame_expansion = False
     gpu_image_decode = False
+    gpu_video_decode = False
     video_image_id = True
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
