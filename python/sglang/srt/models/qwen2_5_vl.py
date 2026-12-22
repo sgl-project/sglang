@@ -64,6 +64,7 @@ from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -82,7 +83,11 @@ from sglang.srt.multimodal.vision_geometry_cache import (
 )
 from sglang.srt.multimodal.vision_warmup import qwen_vl_warmup_items
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
-from sglang.srt.runtime_context import get_mm, get_parallel
+from sglang.srt.runtime_context import (
+    get_mm,
+    get_parallel,
+    should_skip_vision_tower,
+)
 from sglang.srt.utils import is_cpu, is_cuda, is_npu
 
 _is_cuda = is_cuda()
@@ -643,6 +648,7 @@ class Qwen2_5_VisionTransformer(nn.Module):
 
 
 class Qwen2_5_VLForConditionalGeneration(nn.Module):
+    vision_weight_prefixes = ("visual.",)
     # BitandBytes specific attributes
     default_bitsandbytes_target_modules = [
         ".gate_up_proj.",
@@ -722,16 +728,19 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
             # encoder_only mode: no language model, so no lm_head needed
             self.lm_head = None
 
-        self.visual = Qwen2_5_VisionTransformer(
-            config.vision_config,
-            norm_eps=getattr(config, "rms_norm_eps", 1e-6),
-            # NOTE: Qwen2_5-VL vision encoder currently supports BitsAndBytes 4-bit quantization.
-            # Other quantization methods (e.g., GPTQ, AWQ) are untested and may not be supported.
-            quant_config=quant_config,
-            prefix=add_prefix("visual", prefix),
-            use_data_parallel=self.use_data_parallel,
-            max_position_embeddings=self.config.max_position_embeddings,
-        )
+        if should_skip_vision_tower(config):
+            self.visual = None
+        else:
+            self.visual = Qwen2_5_VisionTransformer(
+                config.vision_config,
+                norm_eps=getattr(config, "rms_norm_eps", 1e-6),
+                # NOTE: Qwen2_5-VL vision encoder currently supports BitsAndBytes 4-bit quantization.
+                # Other quantization methods (e.g., GPTQ, AWQ) are untested and may not be supported.
+                quant_config=quant_config,
+                prefix=add_prefix("visual", prefix),
+                use_data_parallel=self.use_data_parallel,
+                max_position_embeddings=self.config.max_position_embeddings,
+            )
 
         self.is_mrope_enabled = "mrope_section" in self.config.rope_scaling
 
@@ -745,7 +754,7 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
         return pad_mm_tokens(input_ids, mm_inputs)
 
     def vision_warmup_items(self, *, num_images: int) -> List[MultimodalDataItem]:
-        if not self.pp_group.is_first_rank:
+        if self.visual is None or not self.pp_group.is_first_rank:
             return []
         return qwen_vl_warmup_items(
             vision_config=self.config.vision_config,
@@ -754,6 +763,7 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
         )
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        require_vision_tower(self.visual, type(self).__name__)
         # in qwen-vl, last dim is the same
         pixel_values = torch.cat([item.feature for item in items], dim=0).type(
             self.visual.dtype
@@ -795,6 +805,7 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
         return bool(self._lora_pattern.match(module_name))
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        require_vision_tower(self.visual, type(self).__name__)
         # in qwen-vl, last dim is the same
         pixel_values = torch.cat([item.feature for item in items], dim=0).type(
             self.visual.dtype
@@ -880,6 +891,8 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
         params_dict = dict(self.named_parameters(remove_duplicate=False))
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
+                continue
+            if "visual" in name and self.visual is None:
                 continue
 
             if (
