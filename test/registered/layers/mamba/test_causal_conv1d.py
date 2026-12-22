@@ -790,6 +790,37 @@ def test_causal_conv1d_flydsl_dispatch(monkeypatch):
     assert _CAUSAL_CONV1D_OP._forward_method == _CAUSAL_CONV1D_OP.forward_triton
 
 
+def test_causal_conv1d_flydsl_off_in_batch_invariant_mode(monkeypatch):
+    """The FlyDSL switch depends on the batch's total size, so in batch-invariant mode
+    a prefill that would take FlyDSL stays on Triton."""
+    from sglang.kernels import fused_op
+
+    flydsl_out, triton_out = torch.empty(1), torch.empty(2)
+    monkeypatch.setattr(fused_op, "_oot_dispatch_key", lambda: None)
+    monkeypatch.setattr(fused_op, "_platform", lambda: PlatformInfo(device_type="hip"))
+    monkeypatch.setattr(fused_op, "_forced_backend", None)
+    monkeypatch.setattr(
+        causal_conv1d_triton,
+        "_flydsl_causal_conv1d",
+        lambda: Mock(return_value=flydsl_out),
+    )
+    monkeypatch.setattr(
+        causal_conv1d_triton, "_causal_conv1d_fn_triton", Mock(return_value=triton_out)
+    )
+    monkeypatch.setattr(_CAUSAL_CONV1D_OP, "_forward_method", None)
+    state = torch.zeros(1, 4, 3)
+    x = torch.empty(1024, 4096, dtype=torch.bfloat16).T
+
+    def conv():
+        return causal_conv1d_fn(x, state, None, state, state, [1])
+
+    assert conv() is flydsl_out
+    monkeypatch.setattr(
+        causal_conv1d_triton, "is_batch_invariant_mode_enabled", lambda: True
+    )
+    assert conv() is triton_out
+
+
 @pytest.mark.parametrize("seq_lens", [[1024], [5, 300, 1, 64, 2048]])
 def test_causal_conv1d_flydsl_matches_triton(seq_lens, monkeypatch):
     """FlyDSL keeps the Triton contract on the GDN prefill layout:

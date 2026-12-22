@@ -14,17 +14,12 @@ from ..attention_methods.dense_attention import (
     DENSE_RTOL,
     DenseAttentionCase,
     _dense_attention_reference,
-    build_dense_attention_fixture,
 )
 from .speculative_draft_extend_runner import (
-    EagleDraftExtendCudaGraphRunnerAdapter,
     _build_eagle_draft_extend_fixture,
     _capture_eagle_draft_extend_graph_runner,
+    _dense_draft_extend_adapter,
     _draft_extend_select_index,
-    _make_dense_draft_extend_inputs,
-    _make_dense_draft_extend_model_forward,
-    _make_dense_eagle_draft_extend_v2_forward_batch,
-    _prepare_dense_draft_extend_replay_state,
     _run_eagle_draft_extend_eager,
 )
 from .speculative_draft_runner import (
@@ -46,33 +41,6 @@ class _AttentionRecorder:
             return out
 
         module.forward = recording_forward
-
-
-def _settings(
-    *,
-    topk,
-    speculative_num_steps,
-    speculative_num_draft_tokens,
-    cuda_graph_capture_batch_size,
-    hidden_size,
-    vocab_size,
-    max_context_len,
-    dtype,
-    device,
-) -> EagleDraftRunnerSettings:
-    return EagleDraftRunnerSettings(
-        topk=topk,
-        speculative_num_steps=speculative_num_steps,
-        speculative_num_draft_tokens=speculative_num_draft_tokens,
-        capture_batch_size=cuda_graph_capture_batch_size,
-        hidden_size=hidden_size,
-        vocab_size=vocab_size,
-        max_context_len=max_context_len,
-        dtype=dtype,
-        device=device,
-        atol=DENSE_ATOL,
-        rtol=DENSE_RTOL,
-    )
 
 
 def run_dense_eagle_draft_extend_window_case(
@@ -102,24 +70,26 @@ def run_dense_eagle_draft_extend_window_case(
         n < 1 or n > num_tokens_per_req for n in num_accept_tokens
     ):
         raise ValueError("Acceptance counts must fit each request's fixed-width block.")
-    settings = _settings(
+    settings = EagleDraftRunnerSettings(
         topk=1,
         speculative_num_steps=num_tokens_per_req - 1,
         speculative_num_draft_tokens=num_tokens_per_req,
-        cuda_graph_capture_batch_size=cuda_graph_capture_batch_size,
+        capture_batch_size=cuda_graph_capture_batch_size,
         hidden_size=hidden_size,
         vocab_size=vocab_size,
         max_context_len=max_context_len,
         dtype=dtype,
         device=device,
+        atol=DENSE_ATOL,
+        rtol=DENSE_RTOL,
     )
     if case.batch_size > settings.capture_batch_size:
         raise ValueError("Capture batch size must cover the replay batch size.")
 
-    def make_forward_batch(fixture, case, draft_inputs, settings):
-        batch = _make_dense_eagle_draft_extend_v2_forward_batch(
-            fixture, case, draft_inputs, settings
-        )
+    adapter = _dense_draft_extend_adapter()
+
+    def make_forward_batch(fixture, draft_inputs):
+        batch = adapter.make_forward_batch(fixture, case, draft_inputs, settings)
         # The forward still queries the whole block when verification accepted
         # fewer tokens. Full acceptance would hide the replay's short-window bug.
         accepted = torch.tensor(num_accept_tokens, dtype=torch.int32, device=device)
@@ -128,13 +98,6 @@ def run_dense_eagle_draft_extend_window_case(
         batch.spec_info.num_correct_drafts = accepted - 1
         return batch
 
-    adapter = EagleDraftExtendCudaGraphRunnerAdapter(
-        build_fixture=build_dense_attention_fixture,
-        make_model_forward=_make_dense_draft_extend_model_forward,
-        make_draft_inputs=_make_dense_draft_extend_inputs,
-        prepare_replay_state=_prepare_dense_draft_extend_replay_state,
-        make_forward_batch=make_forward_batch,
-    )
     # The replay state writes the prefix's K/V at contiguous slots; a shuffled
     # prefix would read over the slots those writes land in.
     build_kwargs = dict(
@@ -157,7 +120,7 @@ def run_dense_eagle_draft_extend_window_case(
         )
         recorder = _AttentionRecorder(fixture.actual_module)
         adapter.prepare_replay_state(fixture, case, draft_inputs, settings)
-        batch = adapter.make_forward_batch(fixture, case, draft_inputs, settings)
+        batch = make_forward_batch(fixture, draft_inputs)
         eager = _run_eagle_draft_extend_eager(worker, batch, settings)
         ((hidden, out),) = recorder.calls
         torch.testing.assert_close(
@@ -182,9 +145,7 @@ def run_dense_eagle_draft_extend_window_case(
             settings=settings,
         )
         adapter.prepare_replay_state(graph_fixture, case, draft_inputs, settings)
-        graph_batch = adapter.make_forward_batch(
-            graph_fixture, case, draft_inputs, settings
-        )
+        graph_batch = make_forward_batch(graph_fixture, draft_inputs)
         graph_runner = _capture_eagle_draft_extend_graph_runner(
             graph_worker, graph_backend, settings
         )

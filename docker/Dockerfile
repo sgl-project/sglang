@@ -28,9 +28,9 @@ ARG PIP_DEFAULT_INDEX
 ARG UBUNTU_MIRROR
 ARG GITHUB_ARTIFACTORY=github.com
 ARG INSTALL_FLASHINFER_JIT_CACHE=0
-ARG FLASHINFER_VERSION=0.7.6.post1
+ARG FLASHINFER_VERSION=0.7.8
 ARG MOONCAKE_VERSION=0.3.14
-ARG MSCCLPP_VERSION=sglang-v0.10.1
+ARG MSCCLPP_VERSION=sglang-v0.10.4
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CUDA_HOME=/usr/local/cuda \
@@ -810,8 +810,8 @@ RUN --mount=type=cache,target=/var/cache/apt,id=runtime-apt \
     curl \
     ffmpeg \
     git \
-    # Runtime libraries
-    libopenmpi3 \
+    # Keep Ubuntu libfabric1 and its dependent libopenmpi3 out of this stage.
+    # On arm64 the loader cache can prefer Ubuntu libfabric over AWS EFA.
     libnuma1 \
     numactl \
     libibverbs1 \
@@ -830,7 +830,6 @@ RUN --mount=type=cache,target=/var/cache/apt,id=runtime-apt \
     libhiredis1.1.0 \
     libcurl4 \
     libczmq4 \
-    libfabric1 \
     libssl-dev \
     # RDMA runtime
     rdma-core \

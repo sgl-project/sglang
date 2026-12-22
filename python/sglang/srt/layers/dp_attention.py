@@ -29,6 +29,7 @@ from sglang.srt.layers.attn_tp_push_comm import (
     push_all_gather_into_tensor,
     push_reduce_scatter_tensor,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     derive_attention_ranks,
     derive_attn_tp_size,
@@ -41,7 +42,13 @@ from sglang.srt.runtime_context import (
     get_spec,
     get_stream,
 )
-from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_xpu
+from sglang.srt.utils import (
+    get_bool_env_var,
+    is_cpu,
+    is_gfx1250_supported,
+    is_hip,
+    is_xpu,
+)
 from sglang.srt.utils.common import ceil_align
 
 if is_xpu():
@@ -160,6 +167,7 @@ def update_dp_attention_post_scale(new_dp_size: int, new_dp_rank: int):
 
 
 _is_hip = is_hip()
+_is_gfx1250 = is_gfx1250_supported()
 _USE_ROCM700A_WA = _is_hip and get_bool_env_var("SGLANG_USE_ROCM700A")
 _is_cpu = is_cpu()
 
@@ -451,7 +459,14 @@ def ascend_allgather_row_sizes_for_batch(
             return getattr(metadata, "per_rank_actual_token", None)
         return None
 
-    if parallel.attn_cp_size != 1 or parallel.attn_dp_size == 1:
+    if parallel.attn_cp_size != 1:
+        return None
+    if parallel.attn_dp_size == 1 and (
+        # Without a TP split, each rank may hold the full MoE input.
+        not use_tp_attn_a2a_scatter
+        # EXTEND is regular prefill. We know the padded row count before the TP split.
+        or forward_batch.forward_mode != ForwardMode.EXTEND
+    ):
         return None
     dp_rows = forward_batch.global_num_tokens_padded_cpu
     if dp_rows is None or len(dp_rows) != parallel.attn_dp_size:
@@ -580,7 +595,7 @@ def multimodal_encoder_runs_here() -> bool:
     Adaptive dispatch is the exception on the first of those: it keeps the
     requests it does not send to the encoder, and forwards the tower for them.
     """
-    from sglang.srt.runtime_context import get_disagg
+    from sglang.srt.runtime_context import get_disagg, is_pure_pd_decode
 
     disagg = get_disagg()
     offloaded_to_an_encoder_instance = (
@@ -589,7 +604,7 @@ def multimodal_encoder_runs_here() -> bool:
     return not (
         offloaded_to_an_encoder_instance
         or disagg.language_model_only
-        or disagg.disaggregation_mode == "decode"
+        or is_pure_pd_decode()
     )
 
 
@@ -1559,6 +1574,12 @@ def attn_tp_all_gather(output_list: List[torch.Tensor], input: torch.Tensor):
     )
 
 
+def aiter_megamoe_routes_by_dp_rows(moe_a2a_backend) -> bool:
+    """Whether MegaMoE is aiter MegaMoEv2 (ROCm, not gfx1250), whose ranks pick the
+    route of a call from the widest DP rank's rows. MegaMoEGfx1250 plans no route."""
+    return _is_hip and not _is_gfx1250 and moe_a2a_backend.is_megamoe()
+
+
 def lm_head_vp_spans_replicas() -> bool:
     """Whether a --lm-head-vp-size group holds ranks of more than one attention replica."""
     parallel = get_parallel()
@@ -1591,46 +1612,32 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
                 return True
         if (
             get_parallel().moe_dense_tp_size is None
-        ):  # TODO(ch-wan): some MoE models do not have dense layers
+            or not get_parallel().enable_dp_lm_head
+            or moe_a2a_backend.is_none()
+        ):
             return True
-        elif not get_parallel().enable_dp_lm_head:
+
+        # These paths use DP token counts for a uniform decode graph bucket,
+        # even when expert inputs stay local (#30242, #30432). FlashInfer,
+        # MORI EPv2 and MSCCL++ require fixed buffer geometry, MegaMoE shares
+        # capacity profiles, and bounded MORI sizes its receive buffer for peer
+        # fan-in. The LM head's captured row exchange also needs matching buckets.
+        # Aiter MegaMoEv2 ranks pick their route from the widest rank's rows, so
+        # each needs every DP count; MegaMoEGfx1250 plans no route.
+        if (
+            moe_a2a_backend.is_flashinfer()
+            or moe_a2a_backend.is_mori_epv2()
+            or moe_a2a_backend.is_mscclpp()
+            or moe_a2a_backend.is_flashinfer_megamoe()
+            or (moe_a2a_backend.is_mori() and envs.SGLANG_MORI_RECV_BOUND.get())
+            or aiter_megamoe_routes_by_dp_rows(moe_a2a_backend)
+            or lm_head_vp_spans_replicas()
+        ):
             return True
-        elif moe_a2a_backend.is_none():
-            return True
-        elif moe_a2a_backend.is_flashinfer() or moe_a2a_backend.is_mori_epv2():
-            # FlashInfer/MORI EPv2 A2A need a rank-invariant, DP-synchronized per-rank
-            # token count: MoeAlltoAll uses fixed-geometry buffers and the decode
-            # cuda-graph bucket must be identical across EP ranks, otherwise ranks
-            # replay different-sized graphs -> geometry mismatch -> illegal memory
-            # access (issue #30242). No literal MLP TP-gather happens here -- the
-            # MoE stays SCATTERED and the a2a op owns dispatch/combine -- but we
-            # reuse this flag's DP-sync bookkeeping (uniform global_num_tokens +
-            # max-based graph bucket). See #30432 re: the misleading flag name.
-            return True
-        elif moe_a2a_backend.is_flashinfer_megamoe():
-            # MegaMoE's capacity profiles require the same decode graph
-            # bucket on every EP rank. As for FlashInfer A2A above, this only
-            # enables DP-count bookkeeping; expert inputs remain local.
-            return True
-        elif moe_a2a_backend.is_mori() and envs.SGLANG_MORI_RECV_BOUND.get():
-            # Same bookkeeping, for the same reason. Bounding mori's receive
-            # buffer means baking a fan-in size into a captured graph, and the
-            # fan-in depends on what the *peers* send. Without a DP-synchronized
-            # bucket every rank buckets its own batch, so a rank on a narrow tier
-            # can be handed rows by a peer on a wider one; the only bound valid
-            # under that is the widest tier's, which is 4-16x looser than the
-            # batch actually being run and costs more in expert-GEMM tiles than
-            # the trim saves. With uniform buckets the per-tier fan-in is exact.
-            # Scoped to the opt-in gate so the default path is untouched.
-            return True
-        elif lm_head_vp_spans_replicas():
-            # The LM head's captured row exchange needs the same bucket on every replica.
-            return True
-        else:
-            return (
-                get_parallel().moe_dense_tp_size
-                > get_parallel().tp_size // get_parallel().num_dp_ranks
-            )
+        return (
+            get_parallel().moe_dense_tp_size
+            > get_parallel().tp_size // get_parallel().num_dp_ranks
+        )
     else:
         return False
 

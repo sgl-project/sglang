@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import weakref
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import Any, ClassVar
 
@@ -209,6 +210,11 @@ class _CaptureEntry:
     output: Any
     num_segments: int
     offload_keepalive: list[Any] = field(default_factory=list)
+    # Static buffer id -> last request tensor (weak), version and data address.
+    # The model must own the source and never write to the captured buffer.
+    readonly: dict[int, tuple[weakref.ReferenceType, int, int] | None] = field(
+        default_factory=dict
+    )
 
 
 class _CaptureRejected(RuntimeError):
@@ -300,6 +306,10 @@ class BaseBreakableCudaGraphRunner:
                 e,
             )
             self._blocked.add(key)
+            if not self.entries:
+                # Reusing a pool handle whose owning graphs were all dropped
+                # trips NPU allocator use_count > 0 assertions on next capture.
+                self._pool = None
             return False
         self.entries[key] = entry
         self._evict_entries_if_needed()
@@ -430,8 +440,36 @@ class BaseBreakableCudaGraphRunner:
             # Structure changed under a matching shape key — should not happen;
             # fall back to eager rather than copy mismatched buffers.
             return self.transformer(**kwargs)
-        for buf, live in zip(entry.static_leaves, live_leaves):
-            buf.copy_(live, non_blocking=True)
+        if not entry.readonly:
+            for buf, live in zip(entry.static_leaves, live_leaves):
+                buf.copy_(live, non_blocking=True)
+        else:
+            for buf, live in zip(entry.static_leaves, live_leaves):
+                if id(buf) not in entry.readonly:
+                    # A host scalar is consumed immediately by an eager break.
+                    buf.copy_(live, non_blocking=buf.device.type != "cpu")
+                    continue
+                owned = not live.is_inference() and self.transformer._bcg_owns_input(
+                    live
+                )
+                previous = entry.readonly[id(buf)]
+                if (
+                    owned
+                    and previous is not None
+                    and previous[0]() is live
+                    and previous[1] == live._version
+                    and previous[2] == live.data_ptr()
+                ):
+                    continue
+                # A failed refresh must not leave the previous owner valid.
+                entry.readonly[id(buf)] = None
+                buf.copy_(live, non_blocking=True)
+                if owned:
+                    entry.readonly[id(buf)] = (
+                        weakref.ref(live),
+                        live._version,
+                        live.data_ptr(),
+                    )
         with replay_token_scope():
             entry.graph.replay()
         # Clone so the caller can hold the result across the next replay / the
@@ -485,6 +523,7 @@ class BaseBreakableCudaGraphRunner:
         entry.graph._segments.clear()
         entry.static_kwargs.clear()
         entry.static_leaves.clear()
+        entry.readonly.clear()
         entry.output = None
         entry.offload_keepalive.clear()
 
@@ -519,7 +558,25 @@ class BaseBreakableCudaGraphRunner:
                 _signature_summary(evicted_key),
                 self.max_entries,
             )
+        if not self.entries:
+            self._pool = None
         self._empty_cache()
+
+    def _input_policy(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        # Only opt in on the declaring class. Hooks may change or consume inputs.
+        model = self.transformer
+        declared = vars(type(model))
+        host = declared.get("_bcg_host_inputs", ())
+        readonly = declared.get("_bcg_readonly_inputs", ())
+        if (
+            not readonly
+            or "_bcg_owns_input" not in declared
+            or nn.modules.module._global_forward_hooks
+            or nn.modules.module._global_forward_pre_hooks
+            or any(m._forward_hooks or m._forward_pre_hooks for m in model.modules())
+        ):
+            return (), ()
+        return host, readonly
 
     def _capture(self, kwargs: dict[str, Any], key: tuple) -> _CaptureEntry:
         if self._pool is None:
@@ -540,8 +597,18 @@ class BaseBreakableCudaGraphRunner:
             buf.copy_(t)
             return buf
 
+        host, readonly = self._input_policy()
+        if not any(torch.is_tensor(kwargs.get(name)) for name in readonly):
+            host = ()
         static_kwargs = {
-            name: _map_tensors(v, _to_static) for name, v in kwargs.items()
+            name: (
+                value.clone()
+                if name in host
+                and torch.is_tensor(value)
+                and value.device.type == "cpu"
+                else _map_tensors(value, _to_static)
+            )
+            for name, value in kwargs.items()
         }
         static_leaves = _flatten_kwargs(static_kwargs)
 
@@ -589,6 +656,11 @@ class BaseBreakableCudaGraphRunner:
             output=output,
             num_segments=len(graph._segments),
             offload_keepalive=offload_keepalive,
+            readonly={
+                id(static_kwargs[name]): None
+                for name in readonly
+                if torch.is_tensor(static_kwargs.get(name))
+            },
         )
         limit_reason = self._capture_limit_reason(entry)
         if limit_reason is not None:
