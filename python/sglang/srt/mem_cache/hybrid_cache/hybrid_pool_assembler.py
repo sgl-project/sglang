@@ -178,6 +178,7 @@ def build_kv_host_pool(
         use_mla=use_mla,
         draft_layer_num=len(mtp_draft_device_pools),
         override_kv_cache_dim=override_kv_cache_dim,
+        buffer_info=host_input,
     )
     kwargs = {}
     if geometry.page_unified_layout is not None:
@@ -2068,7 +2069,7 @@ def _build_mha_mla_host_pool(
         device_capacity_tokens=_device_capacity_tokens(pool),
         start_layer=pool.start_layer,
         end_layer=pool.end_layer,
-        target_layer_num=pool.layer_num,
+        target_layer_num=len(buffer_info.layer_indices),
         override_kv_cache_dim=pool.kv_cache_dim,
         dcp_size=dcp_size,
         dcp_rank=dcp_rank,
@@ -2590,6 +2591,13 @@ class _SwaStrategy(StackStrategy):
             IdSpaceKind.SLIDING_WINDOW
         ) is not None and components == {ComponentType.FULL, ComponentType.SWA}
 
+    def build_direct_linker_pool_group(self, *, kvcache, params, page_size):
+        from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+            _build_swa_device_pool_group,
+        )
+
+        return _build_swa_device_pool_group(kvcache, params, page_size)
+
     def build(
         self,
         *,
@@ -3049,6 +3057,7 @@ def build_minimax_sparse_hicache_stack(
         MiniMaxM3Nvfp4IndexKPoolHost,
         MiniMaxM3Nvfp4MainKVPoolHost,
     )
+    from sglang.srt.utils import is_hip
 
     # PP>1 stays gated pending end-to-end validation of the sparse host path.
     if params.pp_size > 1:
@@ -3071,6 +3080,12 @@ def build_minimax_sparse_hicache_stack(
     transfer_layer_id_max = main_pool.layer_num
 
     if isinstance(main_info.buffer_info, PageRowBufferInfo):
+        # The page-row pools' direct copies are CUDA-only; page_first_direct implies direct.
+        if is_hip() and memory.hicache_io_backend == "direct":
+            raise ValueError(
+                "MiniMax NVFP4 HiCache on ROCm requires --hicache-io-backend kernel "
+                "and a layer_first or page_first --hicache-mem-layout."
+            )
         kv_host_pool = MiniMaxM3Nvfp4MainKVPoolHost(
             main_info.buffer_info,
             memory.hicache_ratio,
