@@ -10,7 +10,7 @@ from sglang.kernels.ops.kvcache.dsv4_request_window_copy import (
 )
 from sglang.srt.environ import InvariantCheckLevel
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.srt.utils.invariants import Bucket, Invariant, IsTrue, expect, resolve_level
 
 _is_hip = is_hip()
@@ -231,20 +231,20 @@ def direct_window_layout(
     n = pos.numel()
     if n == 0:
         raise ValueError("request-window layout needs at least one query")
-    req = req.to(torch.int64)
-    pos = pos.to(torch.int64)
-    device = pos.device
-    seen_pos = pos[:, None] - torch.arange(window, device=device)
-    valid = seen_pos >= 0
-    if floor is not None:
-        valid &= seen_pos >= floor.to(torch.int64)[:, None]
-    indices = torch.where(valid, req[:, None] * capacity + seen_pos % capacity, -1).to(
-        torch.int32
-    )
-    lengths = valid.sum(-1).to(torch.int32)
-    write_loc = (req * capacity + pos % capacity).to(torch.int32)
-    empty = torch.empty(0, dtype=torch.int64, device=device)
-    no_rows = torch.empty(0, dtype=torch.bool, device=device)
+    if pos.is_cuda and window & (window - 1) == 0 and is_gfx95_supported():
+        from sglang.kernels.ops.kvcache.dsv41_window_layout_hip import (
+            direct_window_layout_hip,
+        )
+
+        req, pos, write_loc, indices, lengths = direct_window_layout_hip(
+            req, pos, capacity=capacity, window=window, floor=floor
+        )
+    else:
+        req, pos, write_loc, indices, lengths = _direct_window_layout_torch(
+            req, pos, capacity=capacity, window=window, floor=floor
+        )
+    empty = torch.empty(0, dtype=torch.int64, device=pos.device)
+    no_rows = torch.empty(0, dtype=torch.bool, device=pos.device)
     return WindowLayout(
         req,
         pos,
@@ -260,6 +260,22 @@ def direct_window_layout(
         0,
         direct=True,
     )
+
+
+def _direct_window_layout_torch(req, pos, *, capacity, window, floor):
+    req = req.to(torch.int64)
+    pos = pos.to(torch.int64)
+    device = pos.device
+    seen_pos = pos[:, None] - torch.arange(window, device=device)
+    valid = seen_pos >= 0
+    if floor is not None:
+        valid &= seen_pos >= floor.to(torch.int64)[:, None]
+    indices = torch.where(valid, req[:, None] * capacity + seen_pos % capacity, -1).to(
+        torch.int32
+    )
+    lengths = valid.sum(-1).to(torch.int32)
+    write_loc = (req * capacity + pos % capacity).to(torch.int32)
+    return req, pos, write_loc, indices, lengths
 
 
 def copy_packed_tokens(src, dst, src_loc, dst_loc, *, page_size, layout=KVLayout.V4):
