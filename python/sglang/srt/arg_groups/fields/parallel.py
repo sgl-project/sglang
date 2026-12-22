@@ -12,6 +12,7 @@ from sglang.srt.arg_groups.arg_utils import (
     Arg,
     Derived,
 )
+from sglang.srt.arg_groups.argparse_actions import DeprecatedStoreTrueAction
 from sglang.srt.arg_groups.choices import (
     CP_KV_LAYOUT_CHOICES,
     CP_STRATEGY_CHOICES,
@@ -136,7 +137,7 @@ class Parallel(msgspec.Struct):
             "(one All-to-All exchange of output+LSE, then a local LSE combine), "
             "or 'fi_a2a' (FlashInfer MNNVL All-to-All kernel; requires "
             "Blackwell and a DCP group within one MNNVL domain). Unset resolves "
-            "to 'fi_a2a' where supported, else 'a2a' on CUDA/ROCm/XPU, else 'ag_rs'.",
+            "to 'fi_a2a' where supported, else 'a2a' on CUDA/ROCm/XPU/NPU, else 'ag_rs'.",
             choices=["ag_rs", "a2a", "fi_a2a"],
             resolvable=True,
         ),
@@ -188,10 +189,16 @@ class Parallel(msgspec.Struct):
         bool,
         "Split DSA (DeepSeek Sparse Attention) GPU KV/indexer cache layers across context-parallel ranks to reduce per-rank KV memory. Currently only supported with the mooncake transfer backend (mooncake / mooncake_tcp); mori/nixl support will be added later by the community.",
     ] = False
-    enable_cp_decode_attn_tp: A[
-        bool,
-        "Enable attention tensor-parallel weight slicing during decode under context parallel (cp_size>1). Slices the replicated attention linears to the local CP partition, eliminating redundant decode GEMMs.",
-    ] = False
+    cp_decode_attn_mode: A[
+        Optional[str],
+        Arg(
+            help="Decode and verify attention under prefill CP. Omit to keep "
+            "the default CP behavior. 'tp' shards attention weights. 'dp' "
+            "shards query rows and replicates KV on SM90 DeepSeek-V4.1. "
+            "DSpark draft attention still uses TP in 'dp' mode.",
+            choices=("tp", "dp"),
+        ),
+    ] = None
     enable_kv_cache_sharding: A[
         bool,
         "Shard at-rest KV cache storage at page granularity across the group "
@@ -244,14 +251,29 @@ class Parallel(msgspec.Struct):
     ] = False
     enable_shared_experts_attn_tp: A[
         bool,
-        "Shard shared expert weights across the attention TP group when using an expert-parallel all-to-all backend.",
+        Arg(
+            help="Deprecated. Use --shared-experts-tp-size instead.",
+            action=DeprecatedStoreTrueAction,
+            action_kwargs={"new_flag": "--shared-experts-tp-size <attention TP size>"},
+        ),
     ] = False
     shared_experts_tp_size: A[
         Optional[int],
-        "Shared-expert TP size for Kimi-K3 with an expert-parallel all-to-all "
-        "backend. Must divide attention TP size, or attention TP x CP size "
-        "with interleave prefill CP; never crosses attention DP replicas. Overrides "
-        "--enable-shared-experts-attn-tp when set; 1 replicates the weights.",
+        Arg(
+            help="Shared-expert TP size for Kimi-K3 with an expert-parallel "
+            "all-to-all backend, and for Ergo. Must divide attention TP size, or "
+            "attention TP x CP size with interleave prefill CP; never crosses "
+            "attention DP replicas. Ergo accepts 1 or the attention TP size. "
+            "1 replicates the weights.",
+            resolvable=True,
+        ),
+    ] = None
+    shared_experts_dwdp_size: A[
+        Optional[int],
+        "DWDP group size for the Kimi-K3 shared experts without attention DP: each "
+        "rank keeps 1/N and gathers a layer over NVLink before it runs. PD prefill "
+        "only, with an expert-parallel all-to-all backend and replicated shared "
+        "experts (--shared-experts-tp-size 1); N consecutive TP ranks form a group.",
     ] = None
     enable_dense_mlp_attn_tp: A[
         bool,

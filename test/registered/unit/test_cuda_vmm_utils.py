@@ -32,6 +32,7 @@ from sglang.srt.utils.cuda_vmm_utils import (
     get_allocation_granularity,
     get_device_allocation_handle_type,
     import_and_map_alloc,
+    make_access_desc,
     make_device_allocation_prop,
     make_rw_access_desc,
     map_chunk_into_span,
@@ -198,6 +199,15 @@ def test_allocation_prop_assigns_handle_type_enum(
     prop = make_device_allocation_prop(0, handle_types=handle_types)
 
     assert prop.requestedHandleTypes is expected
+
+
+def test_access_descriptor_permissions() -> None:
+    flags = drv.CUmemAccess_flags
+    assert make_access_desc(0).flags == flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+    assert make_rw_access_desc(0).flags == flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+    assert (
+        make_access_desc(0, read_only=True).flags == flags.CU_MEM_ACCESS_FLAGS_PROT_READ
+    )
 
 
 def test_granularity_defaults_to_recommended(monkeypatch) -> None:

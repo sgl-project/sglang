@@ -80,7 +80,7 @@ class TokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         # page_size == 1: page ids are token ids.
         self.free(page_ids)
 
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None, kv=None):
         return self._kvcache.get_cpu_copy(
             indices,
             mamba_indices=mamba_indices,

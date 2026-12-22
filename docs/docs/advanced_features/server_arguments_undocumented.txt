@@ -21,7 +21,6 @@
 --elastic-ep-join-mode
 --elastic-ep-join-rank-offset
 --elastic-ep-scale-timeout
---enable-cp-decode-attn-tp
 --enable-decoder-swa-bounded-replay
 --enable-dense-mlp-attn-tp
 --enable-dsa-cache-layer-split
@@ -36,7 +35,6 @@
 --enable-response-store
 --enable-scattered-sconv
 --enable-session-radix-cache
---enable-shared-experts-attn-tp
 --enable-tp-lm-head-all-to-all
 --enable-w4a4-mxfp4-megamoe
 --flexkv-config-file
@@ -65,7 +63,6 @@
 --return-input-ids
 --return-output-ids
 --sampling-mask-max-tokens
---shared-experts-tp-size
 --sidecar
 --sidecar-args
 --spec-trace-dir
