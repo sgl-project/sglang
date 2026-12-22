@@ -40,6 +40,8 @@ import triton.language as tl
 
 # Bound of float8_e4m3fn, the static input quantization's clamp.
 _FP8_MAX: tl.constexpr = tl.constexpr(448.0)
+# The kernels hold each stream of a row in its own registers (x0, x1, x2).
+FUSED_NUM_STREAMS = 3
 
 
 class WideResidualRead(msgspec.Struct, frozen=True):
@@ -443,7 +445,7 @@ def wide_residual_boundary(
     ``streams`` [T, H] copied to every stream when ``broadcast``; return the new
     streams (None unless ``store``) and each read's norm output: [T, H] in its
     out_dtype, or one FP8 [T, H] per FP8 linear."""
-    assert num_streams == 3 and len(writes) <= 2 and len(reads) <= 2
+    assert num_streams == FUSED_NUM_STREAMS and len(writes) <= 2 and len(reads) <= 2
     assert not any(r.fp8_linears for r in reads[:1])
     rows = streams.shape[0]
     hidden = streams.shape[1] if broadcast else streams.shape[1] // num_streams

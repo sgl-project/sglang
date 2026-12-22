@@ -69,7 +69,7 @@ from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8LinearMethod
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
-from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.common import add_prefix, bind_or_assign
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -88,6 +88,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.nemotron_shortcut_residual import (
+    FUSED_NUM_STREAMS,
     ReadOutput,
     WideResidualRead,
     WideResidualWrite,
@@ -133,7 +134,9 @@ class NemotronShortcutWideResidualRead(nn.Module):
         self._factors: Optional[torch.Tensor] = None
 
     def finalize(self) -> None:
-        self._factors = torch.sigmoid(self.logit.detach()).float().contiguous()
+        self._factors = bind_or_assign(
+            self._factors, torch.sigmoid(self.logit.detach()).float().contiguous()
+        )
 
     def fused_read(self, norm: RMSNorm) -> WideResidualRead:
         return WideResidualRead(
@@ -166,14 +169,18 @@ class NemotronShortcutWideResidualConnection(nn.Module):
         self._retention: Optional[torch.Tensor] = None
 
     def finalize(self) -> None:
-        self._read = torch.sigmoid(self.read_logit.detach()).float().contiguous()
-        self._write = (
-            (2.0 * torch.sigmoid(self.write_logit.detach())).float().contiguous()
+        self._read = bind_or_assign(
+            self._read, torch.sigmoid(self.read_logit.detach()).float().contiguous()
         )
-        self._retention = (
+        self._write = bind_or_assign(
+            self._write,
+            (2.0 * torch.sigmoid(self.write_logit.detach())).float().contiguous(),
+        )
+        self._retention = bind_or_assign(
+            self._retention,
             (1.0 - self.max_forget * torch.sigmoid(-self.retention_logit.detach()))
             .float()
-            .contiguous()
+            .contiguous(),
         )
 
     def fused_read(
@@ -210,7 +217,8 @@ class NemotronShortcutWideResidualConnection(nn.Module):
 
 def finalize_wide_residual(model: nn.Module) -> None:
     """Precompute the parameter-only coefficients of every wide-residual read/write
-    and GDP decay bound, once the weights are in place."""
+    and GDP decay bound, once the weights are in place. A rerun after an online
+    weight update writes them in place, where captured CUDA graphs read them."""
     for module in model.modules():
         if isinstance(
             module,
@@ -360,14 +368,15 @@ class NemotronShortcutGDPMixer(nn.Module):
 
     def finalize(self) -> None:
         with torch.no_grad():
-            self._a_upper_cached = (
+            self._a_upper_cached = bind_or_assign(
+                self._a_upper_cached,
                 _decay_input_upper(
                     g_clamp_value=self.g_clamp_value,
                     A_log=self.A_log,
                     dt_bias=self.dt_bias,
                 )
                 .float()
-                .contiguous()
+                .contiguous(),
             )
 
     def _clamp_decay_input(self, a: torch.Tensor) -> torch.Tensor:
@@ -975,6 +984,12 @@ class NemotronShortcutMoEAttentionLayer(nn.Module):
 
 
 class NemotronShortcutTextModel(nn.Module):
+    _direct_weight_update_error = (
+        "Nemotron Shortcut caches the wide-residual and GDP decay coefficients, "
+        "which load_format='direct' does not refresh; update weights with the "
+        "default load format."
+    )
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -1014,6 +1029,9 @@ class NemotronShortcutTextModel(nn.Module):
         self._boundary_reads: Optional[tuple[tuple[WideResidualRead, ...], ...]] = None
 
     def finalize_reads(self) -> None:
+        # Other stream counts keep the eager path.
+        if self.num_streams != FUSED_NUM_STREAMS:
+            return
         self._boundary_reads = tuple(layer.fused_reads() for layer in self.layers) + (
             (self.residual_readout.fused_read(self.norm),),
         )
@@ -1253,6 +1271,10 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
                 name for name in params_dict if name.startswith("model.vision_tower.")
             )
         warn_unloaded_params(params_dict, loaded)
+        self.post_load_weights()
+
+    def post_load_weights(self) -> None:
+        # Loaders that skip load_weights (dummy, sharded state, remote) call this.
         finalize_wide_residual(self)
 
 

@@ -1,5 +1,6 @@
 """The fused wide-residual block boundary vs the same steps run one at a time:
-stream writes, the BF16 read, its RMSNorm and the static FP8 input quantization."""
+stream writes, the BF16 read, its RMSNorm and the static FP8 input quantization;
+and the fused logit-space MoE routing vs its torch path."""
 
 import unittest
 
@@ -10,6 +11,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=30, stage="extra-b", runner_config="4-gpu-b200")
 
+from sglang.srt.models.nemotron_shortcut import route_logit_space  # noqa: E402
 from sglang.srt.models.nemotron_shortcut_residual import (  # noqa: E402
     WideResidualRead,
     WideResidualWrite,
@@ -130,6 +132,39 @@ class TestWideResidualBoundary(CustomTestCase):
         self.assertEqual(new.shape, (0, S * H))
         self.assertEqual(a.shape, (0, H))
         self.assertEqual([t.dtype for t in b], [torch.float8_e4m3fn] * 3)
+
+
+def _route_sorted(logits, bias, topk, renormalize):
+    weights, ids = route_logit_space(
+        hidden_states=torch.empty(logits.shape[0], 0, device=logits.device),
+        gating_output=logits,
+        topk=topk,
+        renormalize=renormalize,
+        bias=bias,
+    )
+    assert ids.dtype == torch.int32
+    # The kernel and torch.topk(sorted=False) order the picks differently.
+    ids, order = ids.cpu().sort(dim=1)
+    return weights.cpu().gather(1, order), ids
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "Triton kernels need a GPU")
+class TestLogitSpaceRoutingKernel(CustomTestCase):
+    def test_matches_torch_path(self):
+        # Non-power-of-two experts and top-k leave masked lanes and padded slots;
+        # the row-sliced logits have a row stride wider than the expert count.
+        gen = torch.Generator(device="cuda").manual_seed(3)
+        rows, num_experts, topk = 300, 72, 6
+        logits = 4 * torch.randn(rows, 80, device="cuda", generator=gen)
+        logits = logits[:, :num_experts]
+        bias = torch.randn(num_experts, device="cuda", generator=gen)
+        for renormalize in (False, True):
+            weights, ids = _route_sorted(logits, bias, topk, renormalize)
+            ref_weights, ref_ids = _route_sorted(
+                logits.cpu(), bias.cpu(), topk, renormalize
+            )
+            torch.testing.assert_close(ids, ref_ids)
+            torch.testing.assert_close(weights, ref_weights)
 
 
 if __name__ == "__main__":
