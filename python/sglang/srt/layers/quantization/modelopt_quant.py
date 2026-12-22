@@ -61,6 +61,7 @@ from sglang.srt.layers.quantization.marlin_utils_fp4 import (
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     prepare_fp8_layer_for_marlin,
 )
+from sglang.srt.layers.quantization.row_fp8_weights import is_row_fp8_checkpoint
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.quantization.utils import (
     convert_to_channelwise,
@@ -1680,6 +1681,8 @@ class ModelOptFp4Config(ModelOptQuantConfig):
     - BF16/FP16/FP8 MoE + per-token FP32 activation scales: use `nvfp4_online`.
     """
 
+    needs_hf_config_for_sidecar = True
+
     def __init__(
         self,
         is_checkpoint_nvfp4_serialized: bool = False,
@@ -1689,6 +1692,7 @@ class ModelOptFp4Config(ModelOptQuantConfig):
         packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
         use_per_token_activation: Optional[bool] = None,
         is_awq: bool = False,
+        excluded_linear_fp8_config: Optional[Fp8Config] = None,
     ) -> None:
         super().__init__(kv_cache_quant_algo, exclude_modules, packed_modules_mapping)
         self.is_checkpoint_nvfp4_serialized = is_checkpoint_nvfp4_serialized
@@ -1696,6 +1700,7 @@ class ModelOptFp4Config(ModelOptQuantConfig):
             logger.info("Detected nvfp4 checkpoint.")
         self.is_awq = is_awq
         self.group_size = group_size
+        self.excluded_linear_fp8_config = excluded_linear_fp8_config
         if not is_checkpoint_nvfp4_serialized:
             if use_per_token_activation:
                 raise ValueError(
@@ -1880,6 +1885,12 @@ class ModelOptFp4Config(ModelOptQuantConfig):
                 "NVFP4 quantization requires group_size and exclude_modules "
                 "specified in the quantization config"
             )
+        excluded_linear_fp8_config = (
+            Fp8Config(is_checkpoint_fp8_serialized=False, activation_scheme="dynamic")
+            if is_checkpoint_nvfp4_serialized
+            and is_row_fp8_checkpoint(config.get("hf_config"))
+            else None
+        )
         quant_config = cls(
             is_checkpoint_nvfp4_serialized,
             kv_cache_quant_algo,
@@ -1888,6 +1899,7 @@ class ModelOptFp4Config(ModelOptQuantConfig):
             config.get("packed_modules_mapping"),
             is_awq="AWQ" in quant_method,
             use_per_token_activation=(False if quant_method == "W4A16_NVFP4" else None),
+            excluded_linear_fp8_config=excluded_linear_fp8_config,
         )
         quant_config.is_w4a16 = quant_method == "W4A16_NVFP4"
         return quant_config
@@ -1906,6 +1918,24 @@ class ModelOptFp4Config(ModelOptQuantConfig):
                     return None
                 return ModelOptNvFp4FusedMoEMethod(self)
             return None
+
+        # Hybrid NVFP4-MLP + per-row FP8 attention/GDN checkpoints store
+        # excluded decoder projections as per-row FP8 and run them via native
+        # dynamic per-channel FP8 while keeping lm_head and vision BF16.
+        if (
+            self.excluded_linear_fp8_config is not None
+            and isinstance(layer, LinearBase)
+            and (
+                is_layer_skipped(
+                    prefix,
+                    self.exclude_modules,
+                    self.packed_modules_mapping or {},
+                )
+                or self.is_layer_excluded(prefix)
+            )
+            and (".self_attn." in prefix or ".linear_attn." in prefix)
+        ):
+            return Fp8LinearMethod(self.excluded_linear_fp8_config)
 
         return self._get_quant_method(
             layer,

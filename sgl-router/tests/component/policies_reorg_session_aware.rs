@@ -211,6 +211,7 @@ async fn balanced_sessions_count_every_prompt_in_a_batch() {
         let store = AffinityStore::new(Duration::from_secs(60));
         let mut policy = SessionAwarePolicy::new(store, table.clone());
         policy.config.mode = AffinityMode::Balanced;
+        policy.config.load_factor = 2.0;
         let engines = [engine("a", 0), engine("b", 1)];
         let model = ModelId("m".into());
         let request = PickRequest {

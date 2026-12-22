@@ -31,7 +31,6 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.npu.attention.dcp import get_mla_dcp_backend
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend.base_graph_backend import (
     BaseGraphBackend,
@@ -68,15 +67,6 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         self._device_module = cuda_graph_runner.device_module
         self._device_id = self._device_module.current_device()
         self._tp_group = get_parallel().tp_group
-        if (
-            self._tp_group.world_size > 1
-            and is_deepseek_v4(cuda_graph_runner.model_runner.model_config.hf_config)
-            and not is_npu_arch35()
-        ):
-            # On A3, initialize HCCP before the graph's first AICPU metadata op.
-            warmup = torch.zeros(1, device=f"npu:{self._device_id}")
-            torch.distributed.all_reduce(warmup, group=self._tp_group.device_group)
-            self._device_module.synchronize()
         self._capture_stream = None
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver
@@ -170,14 +160,17 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             forward_batch.forward_mode.is_idle()
             and runner.model_runner.spec_algorithm.is_dflash()
         ):
-            # Only DFlash refreshes forward_metadata.seq_lens_cpu_list at
+            # DFlash and NGRAM refresh forward_metadata.seq_lens_cpu_list at
             # replay; other algorithms keep the capture-time list, so
             # recompute from the live batch as before — reading the
             # backend list there would replay stale capture-time lengths.
             # The IDLE arm covers a dflash idle rank replaying the verify
             # graph with an empty live batch; graph.update must carry the
             # planned (non-zero) lengths.
-            if runner.model_runner.spec_algorithm.is_dflash():
+            if (
+                runner.model_runner.spec_algorithm.is_dflash()
+                or runner.model_runner.spec_algorithm.is_ngram()
+            ):
                 _attn = runner.attn_backend
                 _meta = getattr(_attn, "forward_metadata", None)
                 _meta_list = getattr(_meta, "seq_lens_cpu_list", None)
@@ -186,7 +179,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             if _meta_list is not None:
                 # graph.update must carry the exact KV length already
                 # computed in forward_metadata.seq_lens_cpu_list (it
-                # already includes the draft block for DFlash); do not
+                # already includes the draft block); do not
                 # recompute and double-add here.
                 seq_lens = list(_meta_list)
             else:
@@ -469,12 +462,22 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             graph,
             pool=self._pool,
             stream=self._capture_stream,
-            auto_dispatch_capture=True,
+            auto_dispatch_capture=(
+                # [NPU QSA block path] QSA updates lengths in place before replay,
+                # so capture can skip the setup for CPU calls to graph.update().
+                not self._uses_npu_qsa_block_path()
+            ),
         ):
             out = forward_fn()
 
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = out
+
+    def _uses_npu_qsa_block_path(self) -> bool:
+        """Check whether the full-attention backend uses the NPU QSA block path."""
+        backend = getattr(self._decode_runner, "attn_backend", None)
+        full_attention = getattr(backend, "full_attn_backend", backend)
+        return getattr(full_attention, "use_npu_qsa_block_path", False)
 
     def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
         return shape_key in self._graphs
@@ -490,7 +493,11 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         **kwargs,
     ) -> Any:
         runner = self._decode_runner
-        if runner is not None:
+        if runner is not None and (
+            # [NPU QSA block path] The Triton fast path writes this batch's lengths
+            # in place. The fallback fills the same buffers. Skip the CPU update.
+            not self._uses_npu_qsa_block_path()
+        ):
             from sglang.srt.speculative import (
                 multi_layer_eagle_draft_extend_cuda_graph_runner as multi_layer,
             )
