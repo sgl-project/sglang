@@ -67,14 +67,37 @@ def _back_used_slots(
         new_pages = len(batch.reqs) * -(-ahead // page_size)
     rows = batch.req_to_token_pool.req_to_token[batch.req_pool_indices]
     num_tokens = int(rows.max()) + 1 + (new_pages + 1) * page_size
-    pools = [scheduler.tp_worker.model_runner.token_to_kv_pool]
+    runners = [scheduler.tp_worker.model_runner]
     if scheduler.draft_worker is not None:
-        pools += [
-            r.token_to_kv_pool for r in scheduler.draft_worker._draft_model_runners()
-        ]
-    for pool in pools:
-        if pool.post_capture_active:
-            pool.ensure_backed_tokens(num_tokens)
+        runners += list(scheduler.draft_worker._draft_model_runners())
+    for runner in runners:
+        if runner.token_to_kv_pool.post_capture_active:
+            runner.token_to_kv_pool.ensure_backed_tokens(num_tokens)
+    seen_backings = set()
+    for runner in runners:
+        req_pool = getattr(runner, "req_to_token_pool", None)
+        backing = getattr(req_pool, "mamba_backing", None)
+        if backing is None or id(backing) in seen_backings:
+            continue
+        seen_backings.add(id(backing))
+        max_slot = 0
+        mapping = getattr(req_pool, "req_index_to_mamba_index_mapping", None)
+        if mapping is not None and len(batch.req_pool_indices) > 0:
+            max_slot = max(max_slot, int(mapping[batch.req_pool_indices].max()))
+        track = getattr(
+            req_pool, "req_index_to_mamba_ping_pong_track_buffer_mapping", None
+        )
+        if track is not None and len(batch.req_pool_indices) > 0:
+            max_slot = max(max_slot, int(track[batch.req_pool_indices].max()))
+        allocator = getattr(req_pool, "mamba_allocator", None)
+        if allocator is not None:
+            # After clear() slots are allocated sequentially from 1; leave room
+            # for any extra tracking slots allocated inside the decode step.
+            used = allocator.size - allocator.available_size()
+            extra = len(batch.reqs) if decode_step else 0
+            max_slot = max(max_slot, used + extra)
+        if max_slot > 0:
+            backing.ensure_backed_slots(max_slot)
 
 
 def _prepare_launch(batch: ScheduleBatch, model_runner) -> None:
@@ -116,18 +139,28 @@ def _speculative_step(scheduler: Scheduler) -> int:
     batch, through the speculative worker's own forward.
 
     N short requests are prefilled first, so the step starts from the draft input
-    the worker produced itself; their rows are freed by clearing the pools."""
+    the worker produced itself; their rows are freed by clearing the pools. That
+    prefill is one batch the scheduler could form: its tokens stay within the
+    per-rank chunked prefill size, so N page-sized prompts are shortened when they
+    would exceed it. Only the decode step is measured; the largest prefill bucket
+    is measured on its own."""
     model_runner = scheduler.tp_worker.model_runner
     decode_runner = model_runner.decode_cuda_graph_runner
     assert isinstance(decode_runner, DecodeCudaGraphRunner)
     page_size = get_schedule().page_size
+    prompt_len = page_size
+    chunked_prefill_size = get_schedule().chunked_prefill_size
+    if chunked_prefill_size is not None and chunked_prefill_size > 0:
+        prompt_len = max(
+            1, min(page_size, chunked_prefill_size // decode_runner.max_bs)
+        )
     sampling_params = SamplingParams(temperature=0.7, top_p=0.9, max_new_tokens=1 << 20)
     reqs = []
     for i in range(decode_runner.max_bs):
         req = Req(
             rid=f"spec-step-probe-{i}",
             origin_input_text="",
-            origin_input_ids=array("q", [1 + i % 1000] * page_size),
+            origin_input_ids=array("q", [1 + i % 1000] * prompt_len),
             sampling_params=sampling_params,
         )
         req.full_untruncated_fill_ids = req.origin_input_ids

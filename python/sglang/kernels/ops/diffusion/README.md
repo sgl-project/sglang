@@ -230,6 +230,7 @@ tensor copy at each residual site.
 | `fused_rope_rotate_half_fp32` | Triton | paired split-half Q/K RoPE with separately rounded FP32 products and sum before the FP16/BF16 cast; Anima verifies each new signature against eager |
 | `prepare_rmsnorm_rope_rotate_half_fp32` | Triton | Anima SM103 self-attention, BF16 per-head RMSNorm rounded before split-half FP32 RoPE, verified per signature |
 | `flux3_video_qknorm_rope` | Triton | bit-exact vs affine-free ``nn.RMSNorm`` (head dim 64) plus eager rotate-half RoPE; FLUX 3 video VAE, ``eps=1e-5`` |
+| `cosmos3_lidar_qknorm_rope_pad` | Triton | bit-exact vs FP32 L2 unit-QK norm (ATen ``NormTwoOps`` reduction tree, head dims 16/32/64) × learned scale + split-half AxialRoPE + circular azimuth pad on packed QKV; Cosmos3-LiDAR VAE, verified per signature behind ``BitExactFusionGate`` |
 | `fused_complex_rope` | Triton | preserves CUDA complex64 multiply rounding for contiguous BSHD inputs; Qwen-Image 2.1 verifies its first call against eager |
 | `qknorm_complex_rope_cuda` / `qknorm_complex_rope_pack_` | JIT CUDA | bit-exact vs `RMSNorm(cast_x_before_out_mul=True)` + complex64 RoPE for head_dim 128; both accept token-strided views of a packed QKV buffer; the pack variant normalizes Q and K in place behind a prefix and copies prefix K/V (and optionally V) in the same launch; Qwen-Image 2.1 verifies its first call |
 | `fused_interleaved_rope_fp64` | JIT CUDA | bit-exact vs paired SANA-Video fp64 RoPE |
@@ -253,7 +254,7 @@ tensor copy at each residual site.
 |---|---|---|
 | `minimax_h3_vae_temporal_blend_write` | JIT CUDA | bit-exact vs `blend(overlap, part, frame_overlap, dim=-3)` followed by the slice copy, written straight into the destination frames |
 | `minimax_h3_vae_denorm_clamp` | JIT CUDA | bit-exact vs torchvision `Normalize` + `clamp_(0, 1)`, NaN preserved |
-| `h3_vae_assemble_tiles` | Triton | bit-exact vs `AutoencoderKL._assemble_tiles_eager`: each canvas pixel blends with the tile above, then with the tile to the left (both as decoded), as separate FP32 products and sums (`enable_fp_fusion=False`); CUDA and HIP, mounted by the VAE on ROCm only |
+| `h3_vae_assemble_tiles` | Triton | bit-exact vs `AutoencoderKL._assemble_tiles_eager`: each canvas pixel blends with the tile above, then with the tile to the left (both as decoded), as separate FP32 products and sums (`enable_fp_fusion=False`); CUDA and HIP, mounted by the VAE behind `BitExactFusionGate` on CUDA (when tiles share contiguous storage) and ROCm |
 
 The blend write spells klvae's `a * (1 - w) + b * w` with one fp32 rounding
 per op and `w = k * (1 / n)` rounded the way aten evaluates a tensor divided
