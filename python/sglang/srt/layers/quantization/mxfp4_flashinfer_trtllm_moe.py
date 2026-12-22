@@ -11,6 +11,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.communication import ar_fusion
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe.utils import MoeRunnerBackend, RoutingMethodType
 from sglang.srt.layers.utils.common import set_weight_attrs
@@ -239,6 +240,7 @@ class Mxfp4FlashinferTrtllmMoEMethod:
 
         self._fp8.process_weights_after_loading(layer)
         layer.use_cuda_mxfp4_decode_moe = False
+        layer.use_cuda_mxfp4_prefill_moe = False
 
         if getattr(layer, "_mega_moe_weights_built", False):
             return
@@ -341,7 +343,7 @@ class Mxfp4FlashinferTrtllmMoEMethod:
         self._register_static_scale_ones(layer)
         torch.cuda.empty_cache()
 
-        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+        from sglang.srt.layers.moe.moe_runner.cuda_moe_sm100 import (
             cuda_mxfp4_decode_moe_supported,
         )
 
@@ -373,6 +375,9 @@ class Mxfp4FlashinferTrtllmMoEMethod:
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """MXFP8 quant of the routed input, with the scale in the linear
         [tokens, hidden // 32] layout the routed MoE op requires."""
+        from sglang.srt.layers.quantization.batch_invariant_quant import (
+            use_flashinfer_bi_quantizers,
+        )
         from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
 
         x_quant, x_scale = flashinfer_mxfp8_quantize(
@@ -380,6 +385,7 @@ class Mxfp4FlashinferTrtllmMoEMethod:
             False,
             alignment=hidden_size,
             backend=_MXFP8_QUANTIZE_BACKEND,
+            batch_invariant=use_flashinfer_bi_quantizers(hidden_states.device),
         )
         x_scale = x_scale.view(torch.float8_e4m3fn).reshape(
             *hidden_states.shape[:-1], -1
@@ -476,7 +482,6 @@ class Mxfp4FlashinferTrtllmMoEMethod:
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             _make_deferred_finalize_output,
             is_deferred_finalize_enabled,
-            run_cuda_mxfp4_decode_moe,
             trtllm_moe_enable_pdl,
         )
 
@@ -490,13 +495,13 @@ class Mxfp4FlashinferTrtllmMoEMethod:
             deferred_output_shape = num_tokens > 32
         else:
             deferred_output_shape = 96 < num_tokens <= 384
-        use_cuda_decode_moe = (
+        use_cuda_moe = (
             layer.use_cuda_mxfp4_decode_moe
             and not bypassed
             and num_tokens <= mxfp4_decode_moe.MAX_TOKENS
         )
         symm_output = None
-        if not defer_finalize or (deferred_output_shape and not use_cuda_decode_moe):
+        if not defer_finalize or (deferred_output_shape and not use_cuda_moe):
             with use_symmetric_memory(
                 get_parallel().tp_group, disabled=not is_allocation_symmetric()
             ):
@@ -516,8 +521,12 @@ class Mxfp4FlashinferTrtllmMoEMethod:
             # The op launches the routing kernel, so the join must precede it.
             torch.cuda.current_stream().wait_event(input_ready)
 
-        if use_cuda_decode_moe:
-            output = run_cuda_mxfp4_decode_moe(
+        if use_cuda_moe:
+            from sglang.srt.layers.moe.moe_runner.cuda_moe_sm100 import (
+                run_cuda_mxfp4_moe,
+            )
+
+            output = run_cuda_mxfp4_moe(
                 x_quant,
                 x_scale,
                 topk_output.topk_ids,
@@ -598,7 +607,10 @@ def maybe_fuse_routed_scale_and_shared_add(
         ),
     )
     if fused:
-        already_scaled = experts.should_fuse_routed_scaling_factor_in_topk
+        backend = experts.moe_runner_config.runner_backend
+        already_scaled = experts.should_fuse_routed_scaling_factor_in_topk or (
+            backend is not None and backend.is_lora()
+        )
         if shared is not None:
             alpha = 1.0 if already_scaled else routed_scaling_factor
             return shared.add_(routed, alpha=alpha)
@@ -654,16 +666,12 @@ def can_fuse_all_reduce(num_tokens: int, hidden_dim: int) -> bool:
     The deferred-finalize handle type carries its own numeric contract (every
     producer folds the routed scaling; no consumer rescales)."""
     global _fused_all_reduce_registered
-    from sglang.kernels.ops.communication import all_reduce_fusion
-
     lease = _fused_all_reduce_lease
     if lease is None or lease.world_size != get_parallel().tp_size:
         return False
     if not _fused_all_reduce_registered:
-        all_reduce_fusion.register_comm(
-            lease.get_communicator, world_size=lease.world_size
-        )
+        ar_fusion.register_comm(lease.get_communicator, world_size=lease.world_size)
         _fused_all_reduce_registered = True
-    return num_tokens <= 384 and all_reduce_fusion.fits_push_slot(
+    return num_tokens <= 384 and ar_fusion.fits_push_slot(
         lease.request.push_slot_bytes, num_tokens, hidden_dim
     )

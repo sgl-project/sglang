@@ -129,8 +129,9 @@ def make_mxfp4_weights(e, out_dim, in_dim, dtype, with_bias=False):
     weight_s = weight_s.reshape(e, out_dim, in_dim // 32)
     weight_dq = MXFP4QuantizeUtil.dequantize(weight_q, dtype, weight_s)
 
-    weight_packed = kernel.convert_weight_packed(weight_q)
-    weight_s_packed = kernel.convert_scale_packed(weight_s)
+    weight_packed, weight_s_packed, _ = kernel.convert_mxfp4_weight_packed(
+        weight_q, weight_s, CPUQuantMethod.MXFP4_W4A16
+    )
 
     if not with_bias:
         return weight_dq, weight_packed, weight_s_packed
@@ -425,7 +426,7 @@ class TestFusedExperts:
             w2_packed,
             topk_weight,
             topk_ids,
-            quant=CPUQuantMethod.MXFP4,
+            quant=CPUQuantMethod.MXFP4_W4A16,
             w1_scale=w1s_packed,
             w2_scale=w2s_packed,
             is_vnni=True,
@@ -435,6 +436,29 @@ class TestFusedExperts:
 
         atol = rtol = precision[dtype]
         torch.testing.assert_close(ref_out.bfloat16(), out, atol=atol, rtol=rtol)
+
+    def test_mxfp4_moe_rejects_wrong_scale_shape(self):
+        """A packed MXFP4 scale that lacks a group per 32 weights must be rejected."""
+        M, N, K, E, topk = 2, 352, 256, 8, 4
+        a = torch.randn(M, K, dtype=dtype) / 10
+        _, w1_packed, w1s_packed = make_mxfp4_weights(E, 2 * N, K, dtype=dtype)
+        _, w2_packed, w2s_packed = make_mxfp4_weights(E, K, N, dtype=dtype)
+        topk_weight, topk_ids = make_routing(M, E, topk, dtype=dtype)
+
+        with pytest.raises(RuntimeError, match="one scale per 32 weights"):
+            run_fused_experts(
+                a,
+                w1_packed,
+                w2_packed,
+                topk_weight,
+                topk_ids,
+                quant=CPUQuantMethod.MXFP4_W4A16,
+                w1_scale=w1s_packed[..., :-1].contiguous(),
+                w2_scale=w2s_packed,
+                is_vnni=True,
+                activation="silu",
+                inplace=False,
+            )
 
     @pytest.mark.parametrize("m", [1, 32])
     @pytest.mark.parametrize("n", [128, 64])
@@ -473,7 +497,7 @@ class TestFusedExperts:
             w2_packed,
             topk_weight,
             topk_ids,
-            quant=CPUQuantMethod.MXFP4,
+            quant=CPUQuantMethod.MXFP4_W4A16,
             w1_scale=w1s_packed,
             w2_scale=w2s_packed,
             w1_bias=w1_b,
@@ -486,12 +510,141 @@ class TestFusedExperts:
         atol = rtol = precision[torch_output.dtype]
         torch.testing.assert_close(torch_output, fused_output, atol=atol, rtol=rtol)
 
-    @pytest.mark.parametrize("M", [1, 6])
+    @pytest.mark.parametrize("m", [1, 4, 32])
+    @pytest.mark.parametrize("activation", ["silu", "gelu", "swiglu"])
+    def test_mxfp4_w4a8_int8_moe(self, m, activation):
+        e, n, k, topk = 4, 640, 640, 2
+        with_bias = activation == "swiglu"
+        a = torch.randn((m, k), dtype=dtype) / 10
+        w1_u8 = torch.randint(0, 256, (e, 2 * n, k // 2), dtype=torch.uint8)
+        w1_s = torch.randint(123, 127, (e, 2 * n, k // 32), dtype=torch.uint8)
+        w2_u8 = torch.randint(0, 256, (e, k, n // 2), dtype=torch.uint8)
+        w2_s = torch.randint(123, 127, (e, k, n // 32), dtype=torch.uint8)
+        w1_b = torch.randn(e, 2 * n, dtype=torch.float32) * 0.05 if with_bias else None
+        w2_b = torch.randn(e, k, dtype=torch.float32) * 0.05 if with_bias else None
+        topk_weight, topk_ids = make_routing(m, e, topk, dtype=dtype)
+
+        w1_p16, w1_s16, _ = kernel.convert_mxfp4_weight_packed(
+            w1_u8, w1_s, CPUQuantMethod.MXFP4_W4A16
+        )
+        w2_p16, w2_s16, _ = kernel.convert_mxfp4_weight_packed(
+            w2_u8, w2_s, CPUQuantMethod.MXFP4_W4A16
+        )
+        ref_out = run_fused_experts(
+            a,
+            w1_p16,
+            w2_p16,
+            topk_weight,
+            topk_ids,
+            quant=CPUQuantMethod.MXFP4_W4A16,
+            w1_scale=w1_s16,
+            w2_scale=w2_s16,
+            w1_bias=w1_b,
+            w2_bias=w2_b,
+            alpha=alpha if with_bias else None,
+            limit=limit if with_bias else None,
+            is_vnni=True,
+            activation=activation,
+            inplace=False,
+        )
+
+        w1_p8, w1_cs, w1_sh = kernel.convert_mxfp4_weight_packed(
+            w1_u8, w1_s, CPUQuantMethod.MXFP4_W4A8_INT8
+        )
+        w2_p8, w2_cs, w2_sh = kernel.convert_mxfp4_weight_packed(
+            w2_u8, w2_s, CPUQuantMethod.MXFP4_W4A8_INT8
+        )
+        out = run_fused_experts(
+            a,
+            w1_p8,
+            w2_p8,
+            topk_weight,
+            topk_ids,
+            quant=CPUQuantMethod.MXFP4_W4A8_INT8,
+            w1_scale=w1_cs,
+            w2_scale=w2_cs,
+            w1_zp=w1_sh,
+            w2_zp=w2_sh,
+            w1_bias=w1_b,
+            w2_bias=w2_b,
+            alpha=alpha if with_bias else None,
+            limit=limit if with_bias else None,
+            is_vnni=True,
+            activation=activation,
+            inplace=False,
+        )
+        rel_l2 = (out.float() - ref_out.float()).norm() / ref_out.float().norm()
+        assert rel_l2 < 0.03, f"MXFP4_W4A8_INT8 rel_l2={rel_l2:.5f} exceeds 0.03"
+
+    def test_mxfp4_w4a8_int8_zero_group_high_scale(self):
+        e, m, n, k, topk = 2, 4, 64, 128, 2
+        a = torch.randn((m, k), dtype=dtype) / 10
+        w1_u8 = torch.randint(0, 256, (e, 2 * n, k // 2), dtype=torch.uint8)
+        w1_s = torch.randint(113, 116, (e, 2 * n, k // 32), dtype=torch.uint8)
+        w2_u8 = torch.randint(0, 256, (e, k, n // 2), dtype=torch.uint8)
+        w2_s = torch.randint(113, 116, (e, k, n // 32), dtype=torch.uint8)
+
+        # Put all-zero groups (+/-0 nibbles) with scale 127 (>> e_max ~115).
+        w1_u8[:, :, :16] = 0x80
+        w1_s[:, :, 0] = 127
+        w2_u8[:, :, :16] = 0x08
+        w2_s[:, :, 0] = 127
+
+        topk_weight, topk_ids = make_routing(m, e, topk, dtype=dtype)
+
+        w1_p16, w1_s16, _ = kernel.convert_mxfp4_weight_packed(
+            w1_u8, w1_s, CPUQuantMethod.MXFP4_W4A16
+        )
+        w2_p16, w2_s16, _ = kernel.convert_mxfp4_weight_packed(
+            w2_u8, w2_s, CPUQuantMethod.MXFP4_W4A16
+        )
+        ref_out = run_fused_experts(
+            a,
+            w1_p16,
+            w2_p16,
+            topk_weight,
+            topk_ids,
+            quant=CPUQuantMethod.MXFP4_W4A16,
+            w1_scale=w1_s16,
+            w2_scale=w2_s16,
+            is_vnni=True,
+            activation="silu",
+            inplace=False,
+        )
+
+        w1_p8, w1_cs, w1_sh = kernel.convert_mxfp4_weight_packed(
+            w1_u8, w1_s, CPUQuantMethod.MXFP4_W4A8_INT8
+        )
+        w2_p8, w2_cs, w2_sh = kernel.convert_mxfp4_weight_packed(
+            w2_u8, w2_s, CPUQuantMethod.MXFP4_W4A8_INT8
+        )
+        assert int(w1_sh.max()) <= 48 and int(w2_sh.max()) <= 48
+        out = run_fused_experts(
+            a,
+            w1_p8,
+            w2_p8,
+            topk_weight,
+            topk_ids,
+            quant=CPUQuantMethod.MXFP4_W4A8_INT8,
+            w1_scale=w1_cs,
+            w2_scale=w2_cs,
+            w1_zp=w1_sh,
+            w2_zp=w2_sh,
+            is_vnni=True,
+            activation="silu",
+            inplace=False,
+        )
+        rel_l2 = (out.float() - ref_out.float()).norm() / ref_out.float().norm()
+        assert rel_l2 < 0.03, f"MXFP4_W4A8_INT8 rel_l2={rel_l2:.5f} exceeds 0.03"
+
+    @pytest.mark.parametrize("M", [1, 6, 1024])
     @pytest.mark.parametrize("N", [512])
     @pytest.mark.parametrize("K", [256])
     @pytest.mark.parametrize("E", [8])
     @pytest.mark.parametrize("topk", [4])
-    def test_int4_moe(self, M, N, K, E, topk, group_size=128):
+    @pytest.mark.parametrize("activation", ["silu", "gelu"])
+    @pytest.mark.parametrize("group_size", [32, 64, 128])
+    def test_int4_moe(self, M, N, K, E, topk, activation, group_size):
         a = torch.rand(M, K, dtype=dtype) / math.sqrt(K)
 
         awq_w13_weight = torch.randint(-127, 128, (E, K, 2 * N // 8)).to(torch.int)
@@ -511,10 +664,10 @@ class TestFusedExperts:
         bf16_w2_weight = []
         for i in range(E):
             bf16_w13_weight_i, _ = unpack_and_dequant_awq(
-                awq_w13_weight[i], awq_w13_zero[i], awq_w13_scales[i], 4, 128
+                awq_w13_weight[i], awq_w13_zero[i], awq_w13_scales[i], 4, group_size
             )
             bf16_w2_weight_i, _ = unpack_and_dequant_awq(
-                awq_w2_weight[i], awq_w2_zero[i], awq_w2_scales[i], 4, 128
+                awq_w2_weight[i], awq_w2_zero[i], awq_w2_scales[i], 4, group_size
             )
             bf16_w13_weight.append(bf16_w13_weight_i)
             bf16_w2_weight.append(bf16_w2_weight_i)
@@ -522,9 +675,18 @@ class TestFusedExperts:
         bf16_w2_weight = torch.stack(bf16_w2_weight).detach()
 
         score = torch.rand((M, E), dtype=dtype)
+        if M > 128:
+            score.fill_(-1)
+            score[:, :topk] = torch.arange(topk, 0, -1, dtype=dtype)
 
         ref_out = torch_naive_fused_moe(
-            a, bf16_w13_weight, bf16_w2_weight, score, topk, False
+            a,
+            bf16_w13_weight,
+            bf16_w2_weight,
+            score,
+            topk,
+            False,
+            activation=activation,
         )
         topk_weight, topk_ids = make_routing(M, E, topk, dtype=dtype, score=score)
         awq_w13_weight_pack, awq_w13_zero_pack, awq_w13_scales_pack = (
@@ -550,11 +712,33 @@ class TestFusedExperts:
             w1_zp=awq_w13_zero_pack,
             w2_zp=awq_w2_zero_pack,
             is_vnni=True,
+            activation=activation,
             inplace=False,
         )
 
         atol = rtol = precision[dtype]
         torch.testing.assert_close(ref_out.bfloat16(), out, atol=atol, rtol=rtol)
+
+        # bf16 routing weights are converted to float like in the other quant methods.
+        topk_weight_bf16 = topk_weight.to(torch.bfloat16)
+        outs = [
+            run_fused_experts(
+                a,
+                awq_w13_weight_pack,
+                awq_w2_weight_pack,
+                weights,
+                topk_ids,
+                quant=CPUQuantMethod.INT4_W4A8,
+                w1_scale=awq_w13_scales_pack,
+                w2_scale=awq_w2_scales_pack,
+                w1_zp=awq_w13_zero_pack,
+                w2_zp=awq_w2_zero_pack,
+                is_vnni=True,
+                inplace=False,
+            )
+            for weights in (topk_weight_bf16, topk_weight_bf16.float())
+        ]
+        torch.testing.assert_close(outs[0], outs[1], rtol=0, atol=0)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=20, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=12, stage="base-b", runner_config="4-gpu-b200")
 
 
 class TestCpDecodeAttnTpScales(CustomTestCase):
@@ -41,7 +41,7 @@ class TestCpDecodeAttnTpScales(CustomTestCase):
             for rank in [0, 3, 7]:
                 with self.subTest(dim=dim, rank=rank):
                     with get_parallel().override(
-                        enable_cp_decode_attn_tp=True,
+                        cp_decode_attn_mode="tp",
                         attn_cp_size=8,
                         attn_cp_rank=rank,
                     ):

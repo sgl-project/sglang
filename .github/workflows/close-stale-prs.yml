@@ -116,7 +116,7 @@ jobs:
                 'Some directories moved recently, so an older branch may need retargeting:',
                 '`sgl-kernel/` -> `python/sglang/kernels/aot/`, `python/sglang/jit_kernel/`',
                 '-> `python/sglang/kernels/jit/`, `docs/` -> `docs/docs/` (`.mdx`),',
-                '`bench_serving.py` -> `benchmark/serving.py`, `test/srt/` -> `test/registered/`.',
+                '`bench_serving.py` -> `benchmark/server_traffic.py`, `test/srt/` -> `test/registered/`.',
               ].join('\n');
             }
 

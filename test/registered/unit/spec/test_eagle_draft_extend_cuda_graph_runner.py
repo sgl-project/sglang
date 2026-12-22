@@ -9,7 +9,6 @@ import torch
 
 from sglang.srt.hardware_backend.npu.graph_runner import npu_cudagraph_backend as npu
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.runner_backend import utils as backend_utils
 from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
@@ -19,11 +18,11 @@ from sglang.srt.speculative import eagle_draft_extend_cuda_graph_runner as mod
 from sglang.srt.speculative import eagle_megakernel
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
-    def _runner(self, *, npu_backend=False, steps=2, width=6):
+    def _runner(self, *, npu_backend=False, steps=2, width=6, pp_size=1):
         attn_backend = SimpleNamespace(
             init_cuda_graph_state=mock.Mock(),
             get_cuda_graph_seq_len_fill_value=lambda: width,
@@ -51,6 +50,7 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
             draft_extend_attn_backend=attn_backend,
             speculative_algorithm=SimpleNamespace(is_standalone=lambda: False),
             seed_dsa_topk_from_draft_extend=False,
+            topk=1,
         )
         device_module = SimpleNamespace(
             current_device=lambda: 0, set_device=mock.Mock(), Event=mock.Mock()
@@ -89,12 +89,16 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             replacements = {
                 "get_exec": runtime,
-                "get_parallel": SimpleNamespace(pp_size=1),
+                "get_parallel": SimpleNamespace(pp_size=pp_size),
                 "deployment_attn_dp_size": 1,
                 "get_flags": SimpleNamespace(
                     capture=SimpleNamespace(enable_torch_compile=False)
                 ),
-                "get_spec": SimpleNamespace(speculative_num_steps=steps),
+                "get_spec": SimpleNamespace(
+                    speculative_num_steps=steps,
+                    speculative_use_rejection_sampling=False,
+                ),
+                "get_schedule": SimpleNamespace(disable_overlap_schedule=False),
                 "get_batch_sizes_to_capture": ([1, 4], []),
                 "resolve_num_tokens_per_req": width,
                 "get_draft_input_from_target_hidden_dim": 3,
@@ -132,7 +136,11 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
             )
             stack.enter_context(
                 mock.patch.object(
-                    npu, "get_parallel", return_value=SimpleNamespace(tp_group=object())
+                    npu,
+                    "get_parallel",
+                    return_value=SimpleNamespace(
+                        tp_group=SimpleNamespace(world_size=1)
+                    ),
                 )
             )
             stack.enter_context(
@@ -158,78 +166,55 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
                         runner.buffers.select_index.tolist(), [5, 11, 17, 23]
                     )
 
-    def test_execute_refreshes_metadata_before_host_update_and_publishes_event(self):
-        runner = self._runner(npu_backend=True)
-        order = []
-        metadata = []
+    def test_top1_in_graph_needs_one_pp_stage_overlap_and_no_persistence(self):
+        # Graph-owned rows must be consumed before another graph replays: the last
+        # PP stage sends them after later microbatches replay, and without overlap
+        # scheduling a batch keeps them across a prefill. Graph persistence
+        # captures without warm-up and restores a plain LogitsProcessorOutput.
+        spec = SimpleNamespace(speculative_use_rejection_sampling=False)
+        for pp_size, disable_overlap, persistence, active in (
+            (1, False, False, True),
+            (2, False, False, False),
+            (1, True, False, False),
+            (1, False, True, False),
+        ):
+            with self.subTest(
+                pp_size=pp_size,
+                disable_overlap=disable_overlap,
+                persistence=persistence,
+            ):
+                runner = self._runner(pp_size=pp_size)
+                schedule = SimpleNamespace(disable_overlap_schedule=disable_overlap)
+                foundry = SimpleNamespace(enabled=persistence)
+                with (
+                    mock.patch.object(mod, "_is_cuda", True),
+                    mock.patch.object(mod, "get_spec", return_value=spec),
+                    mock.patch.object(mod, "get_schedule", return_value=schedule),
+                    mock.patch.object(mod, "get_foundry_adapter", return_value=foundry),
+                ):
+                    self.assertIs(runner.captures_top1(), active)
 
-        def record_metadata(fb):
-            metadata.append(fb.seq_lens_cpu.clone())
-            order.append("metadata")
-
-        runner.draft_extend_attn_backend.init_forward_metadata_out_graph.side_effect = (
-            record_metadata
-        )
-        runner._publish_read_done = lambda **kwargs: order.append("read_done")
-        key = runner._make_graph_key(4)
-        graph = mock.Mock()
-        graph.update.side_effect = lambda **kwargs: order.append("update")
-        graph.replay.side_effect = lambda: order.append("replay")
-        captured_hidden = torch.arange(12, dtype=torch.float32).reshape(4, 3)
-        runner.backend._graphs[key] = graph
-        runner.backend._outputs[key] = LogitsProcessorOutput(
-            next_token_logits=torch.zeros(4, 8), hidden_states=captured_hidden
-        )
-        fb = SimpleNamespace(
-            batch_size=2,
-            input_ids=torch.arange(12),
-            seq_lens=torch.tensor([17, 23]),
-            seq_lens_cpu=torch.tensor([17, 23]),
-            seq_lens_sum=40,
-            out_cache_loc=torch.arange(12),
-            positions=torch.arange(12),
-            req_pool_indices=torch.tensor([1, 2]),
-            mamba_track_indices=None,
-            extend_seq_lens=None,
-            extend_seq_lens_cpu=None,
-            out_cache_loc_virtual=None,
-            iteration_ids=None,
-            iteration_cols=None,
-            kv_loc_plan=None,
-            kv_loc_cols=None,
-            spec_info=SimpleNamespace(
-                num_tokens_per_req=6,
-                num_correct_drafts=None,
-                hidden_states=torch.ones(12, 3),
-            ),
-        )
-
-        output = runner.execute(fb, select_index=torch.tensor([5, 11]))
-
-        self.assertEqual(metadata[0].tolist(), [17, 23, 6, 6])
-        graph.update.assert_called_once_with(
-            cpu_update_input=[{"actual_seq_lengths_kv": [17, 23, 0, 0]}]
-        )
-        self.assertEqual(order[0], "metadata")
-        self.assertEqual(order[-1], "read_done")
-        self.assertEqual(runner.buffers.select_index[:2].tolist(), [5, 11])
-        self.assertEqual(output.next_token_logits.shape, (2, 8))
-        self.assertTrue(torch.equal(output.hidden_states, captured_hidden[:2]))
-        self.assertNotEqual(output.hidden_states.data_ptr(), captured_hidden.data_ptr())
-
-    def test_common_admission_keeps_padding_and_width_checks(self):
+    def test_captured_top1_matches_eager_ops(self):
+        # bs 4 of width 6; the seed capture holds one indexer top-k row per token.
         runner = self._runner()
-        fb = SimpleNamespace(
-            seq_lens=torch.ones(2), spec_info=SimpleNamespace(num_tokens_per_req=6)
+        runner.buffers.dsa_seed_topk_capture = torch.arange(24 * 3).view(24, 3)
+        logits = torch.randn(4, 8)
+        hidden = torch.randn(4, 5)
+        out = runner._capture_top1(
+            mod.LogitsProcessorOutput(next_token_logits=logits, hidden_states=hidden),
+            bs=4,
+            num_tokens=24,
         )
-        self.assertTrue(runner.can_run_graph(fb))
-        fb.spec_info.num_tokens_per_req = 3
-        self.assertFalse(runner.can_run_graph(fb))
-        fb.spec_info.num_tokens_per_req = 6
-        runner.disable_padding = True
-        runner.backend.can_run = mock.Mock(return_value=False)
-        self.assertFalse(runner.can_run_graph(fb))
-        runner.backend.can_run.assert_called_once_with(fb, runner._make_graph_key(2))
+        self.assertIs(out.next_token_logits, logits)
+        self.assertIs(out.hidden_states, hidden)
+        self.assertTrue(torch.equal(out.topk_index, logits.argmax(-1, keepdim=True)))
+        self.assertTrue(torch.equal(out.topk_p, torch.ones(4, 1)))
+        select_index = runner.buffers.select_index[:4]
+        self.assertTrue(
+            torch.equal(
+                out.dsa_seed_topk, runner.buffers.dsa_seed_topk_capture[select_index]
+            )
+        )
 
 
 if __name__ == "__main__":

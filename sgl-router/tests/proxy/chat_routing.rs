@@ -7,7 +7,7 @@ use sgl_router::config::{
 };
 use sgl_router::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
 use sgl_router::policies::factory::build_registry_with_defaults as build_policy_registry;
-use sgl_router::proxy::Proxy;
+use sgl_router::proxy::{ClosedConnection, Proxy};
 use sgl_router::server::app::{build_router, build_router_with_body_limit};
 use sgl_router::server::app_context::AppContext;
 use sgl_router::server::routes::chat::max_chat_body_bytes;
@@ -47,6 +47,7 @@ fn config_for(_worker_url: &str) -> Config {
             decode_policy: Default::default(),
             dp_aware: false,
             dp_rank_policy: Default::default(),
+            decode_dp_rank_policy: None,
             bucket_config: None,
             reorg_buckets: None,
             reorg_admission: Default::default(),
@@ -1179,6 +1180,7 @@ async fn forward_json_to_records_failure_on_body_drop() {
         .forward_json_to(
             &worker.url,
             WireProtocol::Http1,
+            ClosedConnection::Resend,
             &breaker,
             "/v1/chat/completions",
             &headers,
@@ -1237,6 +1239,7 @@ async fn forward_json_to_records_success_only_after_body_completes() {
         .forward_json_to(
             &ok_worker.url,
             WireProtocol::Http1,
+            ClosedConnection::Resend,
             &breaker,
             "/v1/chat/completions",
             &headers,
@@ -1289,6 +1292,7 @@ async fn forward_streaming_to_records_failure_on_mid_stream_drop() {
         .forward_streaming_to(
             &worker.url,
             WireProtocol::Http1,
+            ClosedConnection::Resend,
             &breaker,
             "/v1/chat/completions",
             &headers,
@@ -1399,6 +1403,7 @@ async fn forward_json_to_records_failure_on_5xx() {
         .forward_json_to(
             &worker.url,
             WireProtocol::Http1,
+            ClosedConnection::Resend,
             &breaker,
             "/v1/chat/completions",
             &headers,
@@ -1434,6 +1439,7 @@ async fn forward_json_to_rejects_when_breaker_open() {
         .forward_json_to(
             &worker.url,
             WireProtocol::Http1,
+            ClosedConnection::Resend,
             &breaker,
             "/v1/chat/completions",
             &headers,
@@ -1473,6 +1479,7 @@ async fn forward_json_to_malformed_url_returns_worker_misconfigured_and_trips_br
         .forward_json_to(
             "not-a-url",
             WireProtocol::Http1,
+            ClosedConnection::Resend,
             &breaker,
             "/v1/chat/completions",
             &headers,

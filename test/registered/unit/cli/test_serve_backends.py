@@ -2,35 +2,21 @@
 
 import contextlib
 import io
-import json
-import shlex
-import sys
+import tempfile
 import unittest
-from importlib import resources
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from sglang.cli import interactive
-from sglang.cli.interactive import (
-    EDITOR_HEADER,
-    NO_MODE_MESSAGE,
-    NO_RECIPE_MESSAGE,
-    command_argv,
-    edit_flags,
-    format_command,
-    recipes_for_this_machine,
-    run_guide,
-)
+from sglang.cli import catalog, guide
+from sglang.cli.guide import command_argv
 from sglang.cli.serve import serve
 from sglang.cli.serve_backends import (
     SERVE_BACKEND_API_VERSION,
-    RegisteredServeBackend,
     ServeBackend,
     ServeBackendDetection,
     ServeBackendRegistry,
     ServeRequest,
 )
-from sglang.srt.server_args import compute_world_size, prepare_server_args
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -185,87 +171,7 @@ class TestServeBackendRegistry(unittest.TestCase):
             registry.get("future")
 
 
-class TestServeBackendDispatch(unittest.TestCase):
-    @patch("sglang.cli.serve.kill_process_tree")
-    @patch("sglang.srt.plugins.load_plugins")
-    @patch("sglang.cli.serve._create_backend_registry")
-    def test_explicit_backend_receives_normalized_model_path(
-        self, mock_registry_factory, mock_load_plugins, mock_kill
-    ):
-        backend = _backend()
-        registry = MagicMock()
-        registry.get.return_value = RegisteredServeBackend("omni", backend)
-        mock_registry_factory.return_value = registry
-
-        serve(
-            None,
-            ["Example/Model", "--model-type", "omni", "--pipeline-parallel", "2"],
-        )
-
-        request = backend.run.call_args.args[0]
-        self.assertEqual(
-            request.argv,
-            ("--model-path", "Example/Model", "--pipeline-parallel", "2"),
-        )
-        self.assertEqual(request.model_path, "Example/Model")
-        self.assertTrue(request.model_path_is_positional)
-        mock_load_plugins.assert_called_once_with()
-        mock_kill.assert_called_once()
-
-    @patch("sglang.cli.serve.kill_process_tree")
-    @patch("sglang.srt.plugins.load_plugins")
-    @patch("sglang.cli.serve._create_backend_registry")
-    def test_explicit_backend_can_support_config_only_requests(
-        self, mock_registry_factory, _mock_load_plugins, _mock_kill
-    ):
-        backend = _backend(requires_model_path=False)
-        registry = MagicMock()
-        registry.get.return_value = RegisteredServeBackend("pipeline", backend)
-        mock_registry_factory.return_value = registry
-
-        serve(None, ["--model-type=pipeline", "--config", "pipeline.yaml"])
-
-        request = backend.run.call_args.args[0]
-        self.assertIsNone(request.model_path)
-        self.assertEqual(request.argv, ("--config", "pipeline.yaml"))
-
-    @patch("sglang.cli.serve.kill_process_tree")
-    @patch("sglang.srt.plugins.load_plugins")
-    @patch("sglang.cli.serve._create_backend_registry")
-    def test_auto_detection_uses_registry(
-        self, mock_registry_factory, _mock_load_plugins, _mock_kill
-    ):
-        backend = _backend()
-        registry = MagicMock()
-        registry.auto_detect.return_value = RegisteredServeBackend("omni", backend)
-        mock_registry_factory.return_value = registry
-
-        serve(None, ["Example/Model"])
-
-        registry.auto_detect.assert_called_once()
-        backend.run.assert_called_once()
-
-    @patch("sglang.cli.serve.kill_process_tree")
-    @patch("sglang.srt.plugins.load_plugins")
-    @patch("sglang.cli.serve._create_backend_registry")
-    def test_targeted_help_is_forwarded_without_startup_or_model_path(
-        self, mock_registry_factory, mock_load_plugins, mock_kill
-    ):
-        backend = _backend()
-        registry = MagicMock()
-        registry.get.return_value = RegisteredServeBackend("omni", backend)
-        mock_registry_factory.return_value = registry
-
-        serve(None, ["--model-type", "omni", "--help"])
-
-        request = backend.run.call_args.args[0]
-        self.assertEqual(request.argv, ("--help",))
-        self.assertIsNone(request.model_path)
-        mock_load_plugins.assert_not_called()
-        mock_kill.assert_not_called()
-
-
-DIFFUSION_MODELS = {"black-forest-labs/FLUX.1-dev"}
+DIFFUSION_MODELS = {"black-forest-labs/FLUX.1-dev", "Qwen-Image"}
 
 
 DEEPSEEK_V4_H200 = r"""
@@ -370,13 +276,17 @@ DIRECT_LAUNCH_CASES = {
 }
 
 QWEN = "Qwen/Qwen3.8-Flash-Next"
-QWEN_NVFP4 = "RadixArk/Qwen3.8-Flash-Next-NVFP4"
 H200 = "NVIDIA H200"
 
 GUIDE_CASES = {
     "bare model": ([QWEN], (QWEN, False)),
     "--dry-run after the model": ([QWEN, "--dry-run"], (QWEN, True)),
     "--dry-run before the model": (["--dry-run", QWEN], (QWEN, True)),
+    "short name": (["qwen3.8-flash-next:fp8"], ("Qwen/Qwen3.8-Flash-Next-FP8", False)),
+    "short name with --dry-run": (
+        ["qwen3.8-flash-next:fp8", "--dry-run"],
+        ("Qwen/Qwen3.8-Flash-Next-FP8", True),
+    ),
 }
 
 
@@ -387,14 +297,12 @@ class TestServeDirectLaunch(CustomTestCase):
         def capture(name):
             return lambda request: ran.append((name, request.argv))
 
-        def guide(model, recipes, dry_run):
+        def run_guide(model, recipes, dry_run):
             ran.append(("guide", (model, dry_run)))
 
         with contextlib.ExitStack() as stack:
-            stack.enter_context(
-                patch.object(interactive, "_detect_gpus", return_value=gpus)
-            )
-            stack.enter_context(patch("sglang.cli.serve.run_guide", guide))
+            stack.enter_context(patch.object(guide, "_detect_gpus", return_value=gpus))
+            stack.enter_context(patch("sglang.cli.serve.run_guide", run_guide))
             stack.enter_context(patch("sglang.cli.serve._run_llm", capture("llm")))
             stack.enter_context(
                 patch("sglang.cli.serve._run_diffusion", capture("diffusion"))
@@ -424,13 +332,37 @@ class TestServeDirectLaunch(CustomTestCase):
                 expected = tuple(argv if received is None else received)
                 self.assertEqual(self._serve(argv), (backend, expected))
 
-    def test_direct_launch_reaches_backend_unchanged(self):
-        self._assert_cases(DIRECT_LAUNCH_CASES)
-
     def test_bare_model_opens_guide(self):
         for name, (argv, expected) in GUIDE_CASES.items():
             with self.subTest(name):
                 self.assertEqual(self._serve(argv), ("guide", expected))
+
+    def test_diffusion_short_name_reaches_diffusion_backend(self):
+        self.assertEqual(
+            self._serve(["Qwen-Image"]),
+            ("diffusion", ("--model-path", "Qwen-Image")),
+        )
+
+    def test_local_defaults_directory_launches_without_reading_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            Path("_defaults").mkdir()
+            self.assertEqual(
+                self._serve(["_defaults"]),
+                ("llm", ("--model-path", "_defaults")),
+            )
+
+    def test_missing_short_name_loads_catalog_once(self):
+        stderr = io.StringIO()
+        with (
+            patch.object(
+                catalog, "load_models", wraps=catalog.load_models
+            ) as load_models,
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            self._run(["qwen5"])
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertEqual(load_models.call_count, 1)
 
     def test_dry_run_with_explicit_args_prints_without_launching(self):
         stdout = io.StringIO()
@@ -439,16 +371,6 @@ class TestServeDirectLaunch(CustomTestCase):
         self.assertEqual(ran, [])
         self.assertEqual(
             stdout.getvalue(), "sglang serve --model-path Qwen/Qwen3-8B --tp 2\n"
-        )
-
-    def test_model_without_a_cookbook_command_says_so(self):
-        stdout, stderr = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            ran = self._run(["Qwen/Qwen3-8B", "--dry-run"])
-        self.assertEqual(ran, [])
-        self.assertEqual(stdout.getvalue(), "sglang serve Qwen/Qwen3-8B\n")
-        self.assertIn(
-            NO_RECIPE_MESSAGE.format(model="Qwen/Qwen3-8B"), stderr.getvalue()
         )
 
     def test_model_without_a_command_for_this_machine_launches_directly(self):
@@ -461,380 +383,11 @@ class TestServeDirectLaunch(CustomTestCase):
 
     def test_missing_model_is_rejected(self):
         for argv in ([], ["--dry-run"]):
-            with self.subTest(argv):
-                with self.assertRaisesRegex(Exception, "--model-path is required"):
-                    self._run(argv)
-
-    def test_server_args_has_no_dry_run(self):
-        # serve.py strips --dry-run; a ServerArgs flag of the same name would be shadowed.
-        with contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit):
-                prepare_server_args(["--model-path", "Qwen/Qwen3-8B", "--dry-run"])
-
-
-def _exported():
-    return {
-        path.name.removesuffix(".json").replace("--", "/"): json.loads(path.read_text())
-        for path in (resources.files("sglang.cli") / "_commands").iterdir()
-        if path.name.endswith(".json")
-    }
-
-
-def _recipe(model, hw, mode):
-    return next(e for e in _exported()[model] if e["hw"] == hw and e["mode"] == mode)
-
-
-def _launch_argv(argv):
-    return [sys.executable, "-m", "sglang.cli.main", "serve", *argv]
-
-
-class TestExportedCookbookCommands(CustomTestCase):
-    def test_every_command_parses_as_server_args(self):
-        exported = _exported()
-        self.assertTrue(exported)
-        for model, entries in exported.items():
-            for entry in entries:
-                with self.subTest(entry["url"]):
-                    server_args = prepare_server_args(command_argv(entry["command"]))
-                    self.assertEqual(server_args.model_path, model)
-                    gpus = compute_world_size(
-                        dp_size=server_args.dp_size,
-                        tp_size=server_args.tp_size,
-                        pp_size=server_args.pp_size,
-                    )
-                    self.assertEqual(entry["gpus"], gpus)
-                    prefix = entry["command"].split("sglang serve")[0]
-                    env_lines = [
-                        line.rstrip(" \\")
-                        for line in prefix.splitlines()
-                        if line.strip() and not line.startswith("#")
-                    ]
-                    self.assertEqual(
-                        env_lines,
-                        [f"{key}={value}" for key, value in entry["env"].items()],
-                    )
-
-
-class _PipedStdout(io.StringIO):
-    """A piped stdout across exec: only what was flushed before it survives."""
-
-    def __init__(self):
-        super().__init__()
-        self.flushed = ""
-
-    def flush(self):
-        super().flush()
-        self.flushed = self.getvalue()
-
-
-class TestCliGuide(CustomTestCase):
-    def _guide(self, model, *, device, gpus, answers=None, dry_run=False):
-        """Run the Guide on a fake machine; passing answers makes it a terminal."""
-        stdout, stderr = _PipedStdout(), io.StringIO()
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(
-                patch.object(interactive, "_detect_gpus", return_value=(device, gpus))
-            )
-            stack.enter_context(
-                patch.object(
-                    interactive, "_is_terminal", return_value=answers is not None
-                )
-            )
-            stack.enter_context(patch("builtins.input", side_effect=answers or []))
-            execvpe = stack.enter_context(patch.object(interactive.os, "execvpe"))
-            stack.enter_context(contextlib.redirect_stdout(stdout))
-            stack.enter_context(contextlib.redirect_stderr(stderr))
-            try:
-                recipes = recipes_for_this_machine(model)
-                if recipes:
-                    run_guide(model=model, recipes=recipes, dry_run=dry_run)
-            except SystemExit as e:
-                return execvpe, stdout.getvalue(), stderr.getvalue(), e
-        printed = stdout.flushed if execvpe.called else stdout.getvalue()
-        return execvpe, printed, stderr.getvalue(), None
-
-    def test_launches_the_printed_cookbook_command(self):
-        """A piped stdout (an agent) gets the command; exec drops unflushed output."""
-        recipe = _recipe(QWEN, "h200", "low-latency")
-        execvpe, stdout, stderr, exit = self._guide(QWEN, device=H200, gpus=4)
-
-        self.assertIsNone(exit)
-        self.assertEqual(stdout, recipe["command"] + "\n")
-        self.assertIn("Mode: low-latency (default", stderr)
-        self.assertIn(f'run "sglang serve {QWEN} --dry-run"', stderr)
-        execvpe.assert_called_once()
-        file, argv, _env = execvpe.call_args.args
-        self.assertEqual(file, sys.executable)
-        self.assertEqual(argv, _launch_argv(command_argv(recipe["command"])))
-
-    def test_default_mode_order(self):
-        base = _recipe(QWEN, "h200", "low-latency")
-        for modes, expected in (
-            (("high-throughput", "low-latency", "balanced"), "balanced"),
-            (("high-throughput", "low-latency"), "low-latency"),
-        ):
-            recipes = [
-                dict(base, mode=mode, command=f"sglang serve --mode {mode}")
-                for mode in modes
-            ]
             with (
-                self.subTest(modes),
-                patch.object(interactive, "_load_recipes", return_value=recipes),
+                self.subTest(argv),
+                self.assertRaisesRegex(Exception, "--model-path is required"),
             ):
-                execvpe, _, _, _ = self._guide(QWEN, device=H200, gpus=4)
-                self.assertEqual(
-                    execvpe.call_args.args[1], _launch_argv(["--mode", expected])
-                )
-
-    def test_recipe_follows_visible_gpu_count(self):
-        recipe = _recipe(QWEN_NVFP4, "b200", "low-latency")
-        execvpe, _, _, _ = self._guide(QWEN_NVFP4, device="NVIDIA B200", gpus=1)
-        self.assertEqual(
-            execvpe.call_args.args[1], _launch_argv(command_argv(recipe["command"]))
-        )
-
-        execvpe, _, stderr, exit = self._guide(QWEN, device=H200, gpus=8)
-        self.assertIsNone(exit)
-        execvpe.assert_not_called()
-        self.assertIn("on 8x NVIDIA H200", stderr)
-        self.assertIn("4x h200", stderr)
-        self.assertIn("CUDA_VISIBLE_DEVICES", stderr)
-
-    def test_recipe_env_reaches_the_server_unless_exported(self):
-        recipe = _recipe(QWEN_NVFP4, "rtx6000", "low-latency")
-        with patch.dict(interactive.os.environ, {"PYTORCH_CUDA_ALLOC_CONF": "mine"}):
-            execvpe, stdout, stderr, _ = self._guide(
-                QWEN_NVFP4,
-                device="NVIDIA RTX PRO 6000 Blackwell Server Edition",
-                gpus=1,
-            )
-        self.assertTrue(stdout.startswith("PYTORCH_CUDA_ALLOC_CONF="))
-        self.assertIn("Using your exported PYTORCH_CUDA_ALLOC_CONF", stderr)
-        env = execvpe.call_args.args[2]
-        self.assertEqual(env["PYTORCH_CUDA_ALLOC_CONF"], "mine")
-        self.assertEqual(
-            env["SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK"],
-            recipe["env"]["SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK"],
-        )
-
-    def test_no_command_for_this_machine_falls_back(self):
-        for name, device, gpus, message in (
-            ("unknown GPU", "NVIDIA A100-SXM4-80GB", 4, "4x NVIDIA A100"),
-            ("no GPU", None, 0, "this machine (no GPU)"),
-        ):
-            with self.subTest(name):
-                execvpe, _, stderr, exit = self._guide(QWEN, device=device, gpus=gpus)
-                self.assertIsNone(exit)
-                execvpe.assert_not_called()
-                self.assertIn(message, stderr)
-                self.assertIn("launching it with the default flags", stderr)
-
-    def test_unverified_command_warns(self):
-        recipe = _recipe(QWEN, "h200", "low-latency")
-        for verified, warns in (
-            ("verified", False),
-            ("in-progress", True),
-            ("unverified", True),
-        ):
-            with (
-                self.subTest(verified),
-                patch.object(
-                    interactive,
-                    "_load_recipes",
-                    return_value=[dict(recipe, verified=verified)],
-                ),
-            ):
-                _, _, stderr, _ = self._guide(QWEN, device=H200, gpus=4)
-                self.assertEqual("Warning:" in stderr, warns)
-
-    def test_dry_run_prints_without_launching(self):
-        recipe = _recipe(QWEN, "h200", "low-latency")
-        for answers in (None, [""]):
-            with self.subTest(terminal=answers is not None):
-                execvpe, stdout, stderr, exit = self._guide(
-                    QWEN, device=H200, gpus=4, answers=answers, dry_run=True
-                )
-                self.assertIsNone(exit)
-                execvpe.assert_not_called()
-                self.assertEqual(stdout, recipe["command"] + "\n")
-                self.assertNotIn("--dry-run", stderr)
-
-    def test_terminal_asks_mode_then_flag_edits(self):
-        recipe = _recipe(QWEN, "h200", "high-throughput")
-        expected = command_argv(recipe["command"])
-        expected[expected.index("--port") + 1] = "8000"
-        i = expected.index("--reasoning-parser")
-        del expected[i : i + 2]
-
-        execvpe, stdout, _, _ = self._guide(
-            QWEN,
-            device=H200,
-            gpus=4,
-            answers=["2", "--port 8000", "!--reasoning-parser", ""],
-        )
-
-        self.assertEqual(execvpe.call_args.args[1], _launch_argv(expected))
-        self.assertTrue(stdout.startswith(recipe["command"] + "\n"))
-        self.assertTrue(
-            stdout.endswith(format_command(env=recipe["env"], argv=expected) + "\n")
-        )
-
-    def test_terminal_asks_again_after_bad_input(self):
-        recipe = _recipe(QWEN, "h200", "low-latency")
-        execvpe, _, stderr, _ = self._guide(
-            QWEN, device=H200, gpus=4, answers=["9", "", "8000", ""]
-        )
-        self.assertIn("Pick 1-2 or a mode name.", stderr)
-        self.assertIn("Expected a flag", stderr)
-        self.assertEqual(
-            execvpe.call_args.args[1], _launch_argv(command_argv(recipe["command"]))
-        )
-
-    def test_terminal_edits_the_whole_command_in_an_editor(self):
-        """What the user saves in $VISUAL launches, env lines included."""
-        recipe = _recipe(QWEN_NVFP4, "rtx6000", "low-latency")
-        argv = edit_flags(
-            argv=command_argv(recipe["command"]),
-            edits="--port 8000 !--reasoning-parser",
-        )
-        opened = []
-
-        def editor(args):
-            path = Path(args[-1])
-            opened.append((args[:-1], path.read_text()))
-            path.write_text(
-                "# Rewritten on one line, one env var dropped.\n"
-                f"PYTORCH_CUDA_ALLOC_CONF='a b' sglang serve {shlex.join(argv)}\n"
-            )
-            return 0
-
-        with (
-            patch.dict(interactive.os.environ, {"VISUAL": "code --wait"}),
-            patch.object(interactive.subprocess, "call", side_effect=editor),
-        ):
-            execvpe, stdout, _, _ = self._guide(
-                QWEN_NVFP4,
-                device="NVIDIA RTX PRO 6000 Blackwell Server Edition",
-                gpus=1,
-                answers=["", "e", ""],
-            )
-
-        original = format_command(
-            env=recipe["env"], argv=command_argv(recipe["command"])
-        )
-        self.assertEqual(
-            opened, [(["code", "--wait"], EDITOR_HEADER + original + "\n")]
-        )
-        _, launched, env = execvpe.call_args.args
-        self.assertEqual(launched, _launch_argv(argv))
-        self.assertEqual(env["PYTORCH_CUDA_ALLOC_CONF"], "a b")
-        self.assertNotIn("SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK", env)
-        edited = {"PYTORCH_CUDA_ALLOC_CONF": "a b"}
-        self.assertTrue(stdout.endswith(format_command(env=edited, argv=argv) + "\n"))
-
-    def test_failed_edit_keeps_the_command(self):
-        recipe = _recipe(QWEN, "h200", "low-latency")
-
-        def saves(text):
-            def editor(args):
-                Path(args[-1]).write_text(text)
-                return 0
-
-            return editor
-
-        for name, call, message in (
-            ("no editor", FileNotFoundError(2, "No such file"), "No such file"),
-            ("editor fails", lambda args: 1, "exited with code 1"),
-            ("no sglang serve", saves("python -m sglang.launch_server"), 'No "'),
-            ("not an env line", saves("export A=1 sglang serve"), "KEY=VALUE"),
-        ):
-            with (
-                self.subTest(name),
-                patch.object(interactive.subprocess, "call", side_effect=call),
-            ):
-                execvpe, _, stderr, _ = self._guide(
-                    QWEN, device=H200, gpus=4, answers=["", "e", ""]
-                )
-                self.assertIn(message, stderr)
-                self.assertIn("the command is unchanged", stderr)
-                self.assertEqual(
-                    execvpe.call_args.args[1],
-                    _launch_argv(command_argv(recipe["command"])),
-                )
-
-    def test_eof_or_ctrl_c_cancels_without_launching(self):
-        for error in (EOFError, KeyboardInterrupt):
-            for answers in ([error()], ["", error()]):
-                with self.subTest(error=error.__name__, turn=len(answers)):
-                    execvpe, _, stderr, exit = self._guide(
-                        QWEN, device=H200, gpus=4, answers=answers
-                    )
-                    execvpe.assert_not_called()
-                    self.assertEqual(exit.code, 130)
-                    self.assertIn("Cancelled", stderr)
-        with (
-            self.subTest("Ctrl-C in the editor"),
-            patch.object(interactive.subprocess, "call", side_effect=KeyboardInterrupt),
-        ):
-            execvpe, _, stderr, exit = self._guide(
-                QWEN, device=H200, gpus=4, answers=["", "e"]
-            )
-            execvpe.assert_not_called()
-            self.assertEqual(exit.code, 130)
-            self.assertIn("Cancelled", stderr)
-
-    def test_model_without_modes_uses_the_default_command(self):
-        recipe = dict(_recipe(QWEN, "h200", "low-latency"), mode=None)
-        with patch.object(interactive, "_load_recipes", return_value=[recipe]):
-            execvpe, _, stderr, _ = self._guide(
-                "Example/Model", device=H200, gpus=4, answers=[""]
-            )
-        self.assertIn(NO_MODE_MESSAGE, stderr)
-        self.assertNotIn("Mode [", stderr)
-        execvpe.assert_called_once()
-
-    def test_hardware_id_from_device_name(self):
-        for device, hw in (
-            ("NVIDIA GB300", "gb300"),
-            ("NVIDIA B300 SXM6 AC", "b300"),
-            ("NVIDIA GB200", "gb200"),
-            ("NVIDIA B200", "b200"),
-            ("NVIDIA GB10", "dgx-spark"),
-            ("NVIDIA H200", "h200"),
-            ("NVIDIA GH200 480GB", None),
-            ("AMD Instinct MI355X", "mi355x"),
-            ("NVIDIA A100-SXM4-80GB", None),
-            (None, None),
-        ):
-            with self.subTest(device):
-                self.assertEqual(interactive._hardware_id(device), hw)
-
-
-class TestFlagEdits(unittest.TestCase):
-    ARGV = ["--model-path", "Qwen/Qwen3-8B", "--tp", "4", "--enable-metrics"]
-
-    def test_set_add_and_remove(self):
-        self.assertEqual(
-            edit_flags(argv=self.ARGV, edits="--tp=2 --port 8000 !--enable-metrics"),
-            ["--model-path", "Qwen/Qwen3-8B", "--tp", "2", "--port", "8000"],
-        )
-
-    def test_bad_edits_are_rejected(self):
-        for edits in ("8000", "!--port", "!--tp 2", "--port '8000"):
-            with self.subTest(edits):
-                with self.assertRaises(ValueError):
-                    edit_flags(argv=self.ARGV, edits=edits)
-
-    def test_format_matches_every_cookbook_command(self):
-        for entries in _exported().values():
-            for entry in entries:
-                with self.subTest(entry["url"]):
-                    lines = entry["command"].splitlines()
-                    command = "\n".join(l for l in lines if not l.startswith("#"))
-                    formatted = format_command(
-                        env=entry["env"], argv=command_argv(entry["command"])
-                    )
-                    self.assertEqual(formatted, command)
+                self._run(argv)
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ from __future__ import annotations
 import functools
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import msgspec
 import torch
@@ -37,7 +37,10 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
     AttentionMetadataBuilder,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn import VDNH3Layout
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
 
 _DIT_BLOCK_PREFIX = re.compile(r"^blocks\.(\d+)\.")
 
@@ -56,10 +59,6 @@ class HybridWindowAttentionH3Backend(AttentionBackend):
         return HybridWindowAttentionH3Impl
 
     @staticmethod
-    def get_metadata_cls() -> type[HybridWindowAttentionH3Metadata]:
-        return HybridWindowAttentionH3Metadata
-
-    @staticmethod
     def get_builder_cls() -> type[HybridWindowAttentionH3MetadataBuilder]:
         return HybridWindowAttentionH3MetadataBuilder
 
@@ -76,30 +75,6 @@ def window_mask_frames(
     dense_rows = anchors if hybrid.anchor_frames in ("rows", "both") else set()
     dense_cols = anchors if hybrid.anchor_frames in ("columns", "both") else set()
     return bounds, dense_rows, dense_cols
-
-
-def window_mask_reference(
-    hybrid: VDNHybridAttentionArchConfig, layout: VDNH3Layout, device: torch.device
-) -> torch.Tensor:
-    """Dense boolean [used, used] mask of the softmax branch, for tests."""
-    used = layout.used
-    keep = torch.ones(used, used, dtype=torch.bool, device=device)
-    vs, ve = layout.video_start, layout.video_end
-    bounds, dense_rows, dense_cols = window_mask_frames(hybrid, layout.num_frames)
-    tpf = layout.tokens_per_frame
-    rows = torch.arange(vs, ve, device=device)
-    frame_of = (rows - vs) // tpf
-    qf = frame_of[:, None]
-    kf = frame_of[None, :]
-    lo = torch.tensor([b[0] for b in bounds], device=device)[qf]
-    hi = torch.tensor([b[1] for b in bounds], device=device)[qf]
-    inside = (kf >= lo) & (kf <= hi)
-    for f in dense_rows:
-        inside |= qf == f
-    for f in dense_cols:
-        inside |= kf == f
-    keep[vs:ve, vs:ve] = inside
-    return keep
 
 
 def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -292,6 +267,22 @@ class HybridWindowAttentionH3MetadataBuilder(AttentionMetadataBuilder):
         )
 
 
+def _rocm_window_kernel() -> Callable[..., Any]:
+    """Bind AITER directly so contiguous windows can write into an out slice.
+
+    AITerImpl.forward_varlen supports asymmetric Q/K lengths but not out=.
+    """
+    import aiter
+
+    from sglang.multimodal_gen.runtime.layers.attention.backends.aiter import (
+        AITER_BF16_CVT_MODE,
+    )
+
+    return functools.partial(
+        aiter.flash_attn_varlen_func, how_v3_bf16_cvt=AITER_BF16_CVT_MODE
+    )
+
+
 def _fa_varlen(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -303,20 +294,35 @@ def _fa_varlen(
     max_k: int,
     scale: float,
     out: torch.Tensor | None = None,
+    rocm_kernel: Callable[..., Any] | None = None,
 ) -> torch.Tensor:
-    attn_out = flash_attn_varlen_func(
-        q,
-        k,
-        v,
-        cu_seqlens_q=cu_q,
-        cu_seqlens_k=cu_k,
-        max_seqlen_q=max_q,
-        max_seqlen_k=max_k,
-        softmax_scale=scale,
-        causal=False,
-        ver=_flash_attn_backend.fa_ver,
-        out=out,
-    )
+    if rocm_kernel is not None:
+        attn_out = rocm_kernel(
+            q=q.contiguous(),
+            k=k.contiguous(),
+            v=v.contiguous(),
+            cu_seqlens_q=cu_q.to(device=q.device, dtype=torch.int32).contiguous(),
+            cu_seqlens_k=cu_k.to(device=k.device, dtype=torch.int32).contiguous(),
+            max_seqlen_q=max_q,
+            max_seqlen_k=max_k,
+            softmax_scale=scale,
+            causal=False,
+            out=out,
+        )
+    else:
+        attn_out = flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=max_q,
+            max_seqlen_k=max_k,
+            softmax_scale=scale,
+            causal=False,
+            ver=_flash_attn_backend.fa_ver,
+            out=out,
+        )
     attn_out = attn_out[0] if isinstance(attn_out, tuple) else attn_out
     if out is not None and attn_out.data_ptr() != out.data_ptr():
         out.copy_(attn_out)
@@ -341,15 +347,30 @@ class HybridWindowAttentionH3Impl(AttentionImpl):
         self.prefix = prefix
         match = _DIT_BLOCK_PREFIX.match(prefix)
         self.layer_idx = int(match.group(1)) if match else None
-        # non-DiT callers (the token refiner) resolve this backend too: dense FA
-        self._dense_fallback = _flash_attn_backend.FlashAttentionImpl(
+        # non-DiT callers (the token refiner) resolve this backend too
+        self._dense_fallback = self._build_dense_impl(
             num_heads=num_heads,
             head_size=head_size,
             causal=causal,
             softmax_scale=softmax_scale,
             num_kv_heads=num_kv_heads,
             prefix=prefix,
+            extra_impl_args=extra_impl_args,
         )
+        self._rocm_window_kernel = (
+            _rocm_window_kernel() if current_platform.is_rocm() else None
+        )
+
+    @staticmethod
+    def _build_dense_impl(*, extra_impl_args, **kwargs) -> AttentionImpl:
+        if current_platform.is_rocm():
+            from sglang.multimodal_gen.runtime.layers.attention.backends.aiter import (
+                AITerImpl,
+            )
+
+            # carries packed_trailing_padding, so full-cover takes the gfx950 batch path
+            return AITerImpl(**kwargs, **extra_impl_args)
+        return _flash_attn_backend.FlashAttentionImpl(**kwargs)
 
     def forward(
         self,
@@ -358,7 +379,7 @@ class HybridWindowAttentionH3Impl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata,
     ) -> torch.Tensor:
-        """Dense FlashAttention for the non-DiT layers this backend reaches."""
+        """Dense attention for the non-DiT layers this backend reaches."""
         return self._dense_fallback.forward(query, key, value, attn_metadata)
 
     def dense_varlen(
@@ -408,14 +429,14 @@ class HybridWindowAttentionH3Impl(AttentionImpl):
                 value,
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
-                cu_seqlens_host=cu_seqlens_host,
+                cu_seqlens_host=cu_seqlens_host or None,
             )
 
         meta = attn_metadata
         layout = meta.layout
         bounds = (
             cu_seqlens_host
-            if cu_seqlens_host is not None
+            if cu_seqlens_host
             else tuple(int(item) for item in cu_seqlens.tolist())
         )
         used = int(bounds[1])
@@ -434,7 +455,7 @@ class HybridWindowAttentionH3Impl(AttentionImpl):
                 value,
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
-                cu_seqlens_host=cu_seqlens_host,
+                cu_seqlens_host=bounds,
             )
         else:
             out = self._decomposed(query, key, value, meta.decomposed, used)
@@ -470,6 +491,7 @@ class HybridWindowAttentionH3Impl(AttentionImpl):
                 max_q=int(plan.dense_q.numel()),
                 max_k=used,
                 scale=self.softmax_scale,
+                rocm_kernel=self._rocm_window_kernel,
             )
         for window in plan.passes:
             # index_select on contiguous copies takes the vectorized gather kernel
@@ -487,6 +509,7 @@ class HybridWindowAttentionH3Impl(AttentionImpl):
                     max_k=window.max_k,
                     scale=self.softmax_scale,
                     out=out[start:stop],
+                    rocm_kernel=self._rocm_window_kernel,
                 )
             else:
                 out[window.query_rows] = _fa_varlen(
@@ -498,6 +521,7 @@ class HybridWindowAttentionH3Impl(AttentionImpl):
                     max_q=window.max_q,
                     max_k=window.max_k,
                     scale=self.softmax_scale,
+                    rocm_kernel=self._rocm_window_kernel,
                 )
             del keys, values
         return out
@@ -509,5 +533,4 @@ __all__ = [
     "HybridWindowAttentionH3Metadata",
     "HybridWindowAttentionH3MetadataBuilder",
     "window_mask_frames",
-    "window_mask_reference",
 ]

@@ -13,6 +13,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.srt.utils import is_gfx95_supported
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -92,6 +93,14 @@ TMA_STORE_WARPS = 4
 # Each CTA is capped by its SM's write port, so the host link needs four of
 # them; the register kernel keeps DEFAULT_BLOCK_QUOTA.
 TMA_BLOCK_QUOTA = 4
+
+
+def hicache_block_quota_from_env(env) -> int | None:
+    """An env field's CTA quota; None keeps the stock one."""
+    quota = env.get()
+    if quota is not None and quota <= 0:
+        raise ValueError(f"{env.name} must be a positive CTA count, got {quota}")
+    return quota
 
 
 @cache_once
@@ -221,13 +230,23 @@ def _tiles_across_lanes(element_size: int, unroll: int) -> bool:
 
 def _default_unroll(element_size: int) -> int:
     if element_size <= 512:
-        return 4
-
-    if element_size <= 1024:
-        return 2
-
-    # fallback: no unroll
-    return 1
+        unroll = 4
+    elif element_size <= 1024:
+        unroll = 2
+    else:
+        unroll = 1  # fallback: no unroll
+    # gfx950's 16-64 B rounds tile rows such as the 656 B MLA row only with more
+    # items per copy group.
+    if is_gfx95_supported() and not _tiles_across_lanes(element_size, unroll):
+        unroll = next(
+            (
+                u
+                for u in (8, 16, 32)
+                if u > unroll and _tiles_across_lanes(element_size, u)
+            ),
+            unroll,
+        )
+    return unroll
 
 
 @debug_kernel_api
@@ -872,3 +891,103 @@ def _transfer_hicache_all_layer_staged_page_unified(
             num_groups,
             page_size,
         )
+
+
+@cache_once
+def _jit_page_unified_relayout(group_bytes: int, *, is_mla: bool = False) -> Module:
+    args = make_cpp_args(group_bytes, is_mla)
+    return load_jit(
+        "hicache_page_unified_relayout",
+        *args,
+        cuda_files=["kvcacheio/staged_write_back.cuh"],
+        cuda_wrappers=[("launch", f"&HiCachePageUnifiedRelayoutKernel<{args}>::run")],
+    )
+
+
+@debug_kernel_api
+def relayout_page_unified_lf(
+    k_ptr_src: torch.Tensor,
+    v_ptr_src: torch.Tensor,
+    src_pages: torch.Tensor,
+    staging: torch.Tensor,
+) -> None:
+    """Gather full GPU KV pages into GPU ``staging`` in page_unified order.
+
+    ``staging`` is a contiguous CUDA tensor with layout
+    (page, head_group, layer, 2, page_size, head_in_group, dim); K=0, V=1.
+    Staging page ``i`` receives physical page ``src_pages[i]``, a CUDA
+    int32/int64 page ID, so ``src_pages`` may be shorter than the staging.
+    Pointer tables and source requirements match
+    ``transfer_hicache_all_layer_staged_lf_page_unified``.
+
+    Runs on the current CUDA stream. Keep the inputs alive and staging
+    exclusive until that stream completes.
+    """
+    if staging.ndim != 7 or staging.shape[3] != 2 or any(d <= 0 for d in staging.shape):
+        raise ValueError(
+            "Expected (page, head_group, layer, 2, page_size, head_in_group, dim)"
+        )
+    _relayout_page_unified(
+        k_ptr_src,
+        v_ptr_src,
+        src_pages,
+        staging,
+        group_bytes=staging.shape[5] * staging.shape[6] * staging.element_size(),
+        num_groups=staging.shape[1],
+        page_size=staging.shape[4],
+        is_mla=False,
+    )
+
+
+@debug_kernel_api
+def relayout_page_unified_mla_lf(
+    ptr_src: torch.Tensor,
+    src_pages: torch.Tensor,
+    staging: torch.Tensor,
+) -> None:
+    """Gather full GPU MLA pages into GPU ``staging`` in (page, layer, page_size, dim) order.
+
+    Source pointers address contiguous (token, dim) tensors, as for
+    ``transfer_hicache_all_layer_mla_staged_lf_page_unified``. Page IDs,
+    capacity and stream requirements match ``relayout_page_unified_lf``.
+    """
+    if staging.ndim != 4 or any(d <= 0 for d in staging.shape):
+        raise ValueError("Expected MLA (page, layer, page_size, dim)")
+    _relayout_page_unified(
+        ptr_src,
+        ptr_src,
+        src_pages,
+        staging,
+        group_bytes=staging.shape[3] * staging.element_size(),
+        num_groups=1,
+        page_size=staging.shape[2],
+        is_mla=True,
+    )
+
+
+def _relayout_page_unified(
+    k_ptr_src: torch.Tensor,
+    v_ptr_src: torch.Tensor,
+    src_pages: torch.Tensor,
+    staging: torch.Tensor,
+    *,
+    group_bytes: int,
+    num_groups: int,
+    page_size: int,
+    is_mla: bool,
+) -> None:
+    if not staging.is_cuda or not staging.is_contiguous():
+        raise ValueError("Staging must be a contiguous CUDA tensor")
+    if src_pages.ndim != 1 or src_pages.numel() > staging.shape[0]:
+        raise ValueError("Source page IDs must be a vector that fits the staging")
+    if group_bytes % 16:
+        raise ValueError("Each copied token row must be 16-byte aligned")
+    pages = src_pages.numel()
+    _jit_page_unified_relayout(group_bytes, is_mla=is_mla).launch(
+        staging.view(staging.shape[0], -1)[:pages],
+        k_ptr_src,
+        v_ptr_src,
+        src_pages,
+        num_groups,
+        page_size,
+    )

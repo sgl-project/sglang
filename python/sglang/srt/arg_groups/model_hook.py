@@ -19,6 +19,7 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.arg_groups.model_overrides.gemma4 import gemma4_attention_backends
 from sglang.srt.arg_groups.overrides import (
+    _DEEPSEEK_FAMILY_ARCHS,
     _deepseek_moe_quant_resolution,
     _deepseek_spec_moe_resolution,
     _dsa_kv_cache_dtype_default,
@@ -27,7 +28,6 @@ from sglang.srt.arg_groups.overrides import (
     _flashinfer_allreduce_fusion_auto_enable,
     _hrm_text_attention_force,
     _mamba_radix_cache_resolution,
-    _sparse_head_overlap_disable,
     collect_model_override_declarations,
     declare_resolution,
     mamba_cache_chunk_size,
@@ -36,7 +36,7 @@ from sglang.srt.arg_groups.overrides import (
 )
 from sglang.srt.arg_groups.resolution_hooks import run_hook
 from sglang.srt.configs.embedding_model_spec import BCGPrefillPolicy
-from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_spec
+from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
@@ -47,15 +47,19 @@ from sglang.srt.runtime_context import (
     get_platform,
 )
 from sglang.srt.utils.common import parse_connector_type
-from sglang.srt.utils.device import is_mps
+from sglang.srt.utils.device import is_mps, is_npu
 
 logger = logging.getLogger(__name__)
 
 
 def _validate_dsa_tbo_index_sharing(server_args: Any, hf_config: Any) -> None:
+    from sglang.srt.configs.model_config import get_dsa_config
+
     cfg = resolving_view(server_args)
     if not cfg.enable_two_batch_overlap:
         return
+
+    hf_config = get_dsa_config(hf_config)
 
     index_topk_freq = getattr(hf_config, "index_topk_freq", 1) or 1
     index_topk_pattern = getattr(hf_config, "index_topk_pattern", None)
@@ -142,8 +146,11 @@ def handle_model_specific_adjustments(server_args: Any):
     cfg = resolving_view(server_args)
     from sglang.srt.configs.model_config import (
         NONCAUSAL_FULL_ATTENTION,
+        _hf_arch,
+        get_dsa_config,
         get_mimo_v2_fused_qkv_expected_tp_size,
         is_deepseek_dsa,
+        is_deepseek_v4,
         is_kimi_k3,
     )
 
@@ -166,7 +173,10 @@ def handle_model_specific_adjustments(server_args: Any):
 
     model_config = model_config_of(server_args)
     hf_config = model_config.hf_config
-    model_arch = hf_config.architectures[0]
+    nemotron_decision = is_nemotron_decision(hf_config)
+    model_arch = (
+        "NemotronForDecision" if nemotron_decision else hf_config.architectures[0]
+    )
 
     if (
         get_platform().is_npu
@@ -190,30 +200,64 @@ def handle_model_specific_adjustments(server_args: Any):
                 "Intern-S2-Mobius does not support: " + "; ".join(unsupported) + "."
             )
 
-    if cfg.enable_dsa_cache_layer_split and not is_deepseek_dsa(hf_config):
-        raise ValueError(
-            "--enable-dsa-cache-layer-split is only supported for DSA "
-            "(DeepSeek Sparse Attention) models."
-        )
+    if cfg.enable_dsa_cache_layer_split:
+        if not (is_deepseek_dsa(hf_config) or is_deepseek_v4(hf_config)):
+            raise ValueError(
+                "--enable-dsa-cache-layer-split is only supported for DSA "
+                "(DeepSeek Sparse Attention) models and the DeepSeek-V4 "
+                "compressed-KV family."
+            )
+        # DSA models run layer split on GPU and NPU alike; the DeepSeek-V4
+        # compressed-KV split pool is currently only supported on NPU.
+        if is_deepseek_v4(hf_config) and not is_npu():
+            raise ValueError(
+                "--enable-dsa-cache-layer-split for the DeepSeek-V4 "
+                "compressed-KV family is only implemented on NPU."
+            )
 
-    if cfg.enable_cp_decode_attn_tp:
+    if cfg.cp_decode_attn_mode is not None:
+        if not cfg.enable_prefill_cp:
+            raise ValueError("--cp-decode-attn-mode requires --enable-prefill-cp")
+        if cfg.cp_decode_attn_mode == "dp":
+            if not (
+                hf_config.model_type == "deepseek_v41"
+                and get_platform().is_sm90
+                and cfg.cp_strategy in (None, "interleave")
+                and cfg.tp_size > 1
+                and cfg.nnodes == 1
+                and cfg.dp_size == cfg.attn_dp_size == 1
+                and cfg.cp_kv_layout is None
+                and not cfg.enable_dsa_cache_layer_split
+                and not cfg.enable_kv_cache_sharding
+            ):
+                raise ValueError(
+                    "CP decode attention DP requires single-node SM90 DeepSeek-V4.1 "
+                    "with interleave CP, tp_size>1, dp_size=attn_dp_size=1, "
+                    "and replicated KV/index-K caches"
+                )
         from sglang.srt.layers.cp.cp_decode_attn_tp import (
             CP_DECODE_ATTN_TP_SUPPORTED_ARCHS,
         )
 
         if model_arch not in CP_DECODE_ATTN_TP_SUPPORTED_ARCHS:
             raise ValueError(
-                "--enable-cp-decode-attn-tp is only supported for models "
+                "--cp-decode-attn-mode is only supported for models "
                 "whose attention linears are replicated across CP ranks "
                 f"(attn_tp_size=1). Got {model_arch}; supported: "
                 f"{sorted(CP_DECODE_ATTN_TP_SUPPORTED_ARCHS)}."
             )
 
     decision_config = model_config.decision_config
+    if nemotron_decision:
+        from sglang.srt.arg_groups.model_overrides.nemotron_decision import (
+            apply_nemotron_decision_prefill_defaults,
+        )
+
+        apply_nemotron_decision_prefill_defaults(server_args, model_config)
     if (
         decision_config is not None
         and decision_config.get("attention_mode") == NONCAUSAL_FULL_ATTENTION
-    ):
+    ) or nemotron_decision:
         # A cached prefix or a prefill chunk would attend to only part of its prompt.
         logger.info(
             "Radix cache and chunked prefill are disabled for a decision "
@@ -226,9 +270,15 @@ def handle_model_specific_adjustments(server_args: Any):
             chunked_prefill_size=-1,
         )
 
-    _hybrid_spec = get_linear_attn_spec(hf_config)
-    if _hybrid_spec is not None and _hybrid_spec.uses_mamba_radix_cache:
-        handle_mamba_radix_cache(server_args, hf_config)
+    if nemotron_decision:
+        # Decision requests finish in prefill and never enter decode.
+        declare_resolution(
+            server_args,
+            "_handle_model_specific_adjustments",
+            cuda_graph_config=with_phase(
+                cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
+            ),
+        )
 
     # Collect the declarative model overrides (registry) on the
     # pristine config and stash them for publish-time flags resolution;
@@ -254,6 +304,17 @@ def handle_model_specific_adjustments(server_args: Any):
 
         apply_kimi_k3_linear_attn_defaults(server_args)
         apply_kimi_k3_spec_backend_defaults(server_args)
+        if model_arch == "KimiK31ForConditionalGeneration" and get_platform().is_gfx95:
+            from sglang.srt.models.kimi_k3_amd import env_defaults
+
+            env_defaults.apply_kimi_k31_rocm_env_defaults()
+
+    if model_arch == "UnlimitedOCRV2ForCausalLM":
+        from sglang.srt.arg_groups.model_overrides.unlimited_ocr_v2 import (
+            apply_unlimited_ocr_v2_mps_kv_pool_default,
+        )
+
+        apply_unlimited_ocr_v2_mps_kv_pool_default(server_args)
 
     if model_arch == "Glm5NextForConditionalGeneration":
         from sglang.srt.arg_groups.glm5_next_hook import (
@@ -271,20 +332,37 @@ def handle_model_specific_adjustments(server_args: Any):
 
         apply_deepseek_v4_defaults(server_args, model_arch)
 
+    dsa_config = get_dsa_config(hf_config)
+    if (
+        dsa_config is not hf_config
+        and is_deepseek_dsa(hf_config)
+        and model_arch not in _DEEPSEEK_FAMILY_ARCHS
+    ):
+        raise ValueError(
+            f"{model_arch} hosts the DeepSeek sparse-attention text model "
+            f"{_hf_arch(dsa_config)} but is not registered for the "
+            "DeepSeek-family argument overrides that configure its DSA backends."
+        )
+
     if model_arch in [
         "DeepseekV3ForCausalLM",
         "DeepseekV32ForCausalLM",
         "KimiK25ForConditionalGeneration",
         "MistralLarge3ForCausalLM",
+        "MistralLarge4ForCausalLM",
         "PixtralForConditionalGeneration",
         "GlmMoeDsaForCausalLM",
         "Glm5NextForConditionalGeneration",
         "HYV4ForCausalLM",
         "HYV4ForCausalLMNextN",
+        "HYV4VLForConditionalGeneration",
+        "HYV4FlashForConditionalGeneration",
         "LongcatFlashForCausalLM",
         "Dots3NoteForCausalLM",
         "Xing4_0ForCausalLM",
         "KimiK31ForConditionalGeneration",
+        "GigaChat4ForCausalLM",
+        "GigaChat4ForCausalLMNextN",
     ]:
         # Set attention backend for DeepSeek
         if is_deepseek_dsa(hf_config):  # DeepSeek 3.2/GLM 5
@@ -302,18 +380,12 @@ def handle_model_specific_adjustments(server_args: Any):
                 logger.warning(
                     f"Set dense attention kv len threshold to model index_topk={envs.SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD.get()} for DeepSeek with DSA."
                 )
-            # The "dsa" attention fill moved to the override registry
-            # (arg_groups/overrides.py: _deepseek_family_overrides).
-
             _validate_dsa_tbo_index_sharing(server_args, hf_config)
 
             if (
                 not get_platform().is_npu and not get_platform().is_xpu
             ):  # CUDA or ROCm GPU
                 if cfg.enable_prefill_cp:
-                    # The DSA CP field declarations moved to the override
-                    # registry (arg_groups/overrides.py:
-                    # _deepseek_family_overrides).
                     from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
 
                     if not (
@@ -341,13 +413,6 @@ def handle_model_specific_adjustments(server_args: Any):
                             f"DSA with TP mode is active, attn_dp_size={cfg.attn_dp_size}, tp_size={cfg.tp_size}, "
                             f"attn_tp_size={attn_tp_size}, attention weights will be sharded across {attn_tp_size} ranks."
                         )
-
-                # The DSA page-size selection moved to the override registry
-                # (arg_groups/overrides.py: _deepseek_family_overrides).
-
-                import torch
-
-                major, _ = torch.cuda.get_device_capability()
 
                 run_post_process_pass(server_args, _dsa_kv_cache_dtype_default)
                 run_post_process_pass(server_args, _dsa_split_backend_resolution)
@@ -394,39 +459,36 @@ def handle_model_specific_adjustments(server_args: Any):
                     "--enable-dsa-cache-layer-split requires "
                     "--enable-prefill-cp and --cp-strategy interleave."
                 )
-            # Layer split relies on the mooncake all-CP-rank KV/indexer
-            # transfer path. mori/nixl support is a temporary limitation
-            # and will be added later by the community.
+            # Layer split relies on an all-CP-rank KV/indexer transfer path:
+            # mooncake on GPU/NPU, nixl on GPU.
+            allowed_transfer_backends = (
+                ("mooncake",) if get_platform().is_npu else ("mooncake", "nixl")
+            )
             if (
                 cfg.enable_dsa_cache_layer_split
-                and cfg.disaggregation_transfer_backend != "mooncake"
+                and cfg.disaggregation_transfer_backend not in allowed_transfer_backends
             ):
                 raise ValueError(
                     "--enable-dsa-cache-layer-split currently only supports "
-                    "the mooncake transfer backend (mooncake / mooncake_tcp). "
-                    f"Got --disaggregation-transfer-backend "
-                    f"{cfg.disaggregation_transfer_backend!r}. mori/nixl "
+                    "the mooncake transfer backend, or nixl on GPU. Got "
+                    f"--disaggregation-transfer-backend "
+                    f"{cfg.disaggregation_transfer_backend!r}. mori "
                     "support will be added later by the community."
                 )
             if cfg.enable_dsa_cache_layer_split and cfg.pp_size > 1:
-                raise ValueError(
-                    "--enable-dsa-cache-layer-split is not supported with "
-                    "pipeline parallelism (pp_size > 1) yet. It requires "
-                    "prefill context parallelism, and CP + PP has not been "
-                    "validated for this feature."
-                )
+                if not get_platform().is_npu:
+                    raise ValueError(
+                        "--enable-dsa-cache-layer-split is not supported with "
+                        "pipeline parallelism (pp_size > 1) yet. It requires "
+                        "prefill context parallelism, and CP + PP has not been "
+                        "validated for this feature."
+                    )
 
         else:
             # DeepSeek V3/R1/V3.1
             if cfg.cuda_graph_config.prefill.backend != Backend.DISABLED:
                 logger.info("Piecewise CUDA graph is enabled, use MLA for prefill.")
 
-            # The sm100 trtllm_mla fill moved to the override registry
-            # (arg_groups/overrides.py: _deepseek_family_overrides).
-
-            # MLA prefill CP auto-config: the field declarations moved to
-            # the override registry (arg_groups/overrides.py:
-            # _deepseek_family_overrides).
             if cfg.enable_prefill_cp and use_mla_backend(server_args):
                 declare_resolution(
                     server_args,
@@ -448,8 +510,13 @@ def handle_model_specific_adjustments(server_args: Any):
         run_post_process_pass(server_args, _deepseek_moe_quant_resolution)
         if get_platform().is_hip:
             if is_deepseek_dsa(hf_config) and not envs.SGLANG_OPT_USE_TOPK_V2.is_set():
-                # Prefer HIP top-k by default while honoring an explicit selection.
-                envs.SGLANG_OPT_USE_TOPK_V2.set(False)
+                # Prefer HIP top-k by default while honoring an explicit selection;
+                # gfx950 k-pool indexers take the top-k v2 kernel.
+                from sglang.srt.configs.model_config import get_dsa_index_kpool
+
+                envs.SGLANG_OPT_USE_TOPK_V2.set(
+                    get_platform().is_gfx95 and get_dsa_index_kpool(hf_config) > 1
+                )
             if not attn_dp_enabled_of(resolved_view(server_args)) and cfg.nnodes == 1:
                 # TODO (Hubert): Put this back later
                 # server_args.enable_aiter_allreduce_fusion = True
@@ -532,8 +599,6 @@ def handle_model_specific_adjustments(server_args: Any):
         envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.set(False)
 
     elif model_arch in ["GptOssForCausalLM"]:
-        # Attention backend selection + XPU dtype validation moved to the
-        # override registry (arg_groups/overrides.py: _gpt_oss_overrides).
         # Exempt MLX only: none of these backends exist on MPS, and MLX runs
         # attention inside its own runner, so attention_backend is still
         # unset here.  Plain macOS stays on the list -- torch_native has
@@ -587,28 +652,15 @@ def handle_model_specific_adjustments(server_args: Any):
                     f"attention TP size is {expected_attn_tp_size}."
                 )
 
-        # enable_multi_layer_eagle for EAGLE moved to the override registry
-        # (arg_groups/overrides.py: _mimo_v2_overrides).
-
         # MiMoV2 hierarchical cache runs on the unified radix tree, which
         # is the default tree cache now. MiMoV2 has head_dim != v_head_dim,
         # so the host KV pool uses asymmetric K/V allocation. Both
         # kernel/page_first and direct/page_first_direct have split K/V
         # transfer paths.
     elif (
-        "Step3p5ForCausalLM" in model_arch
-        or "Step3p7ForConditionalGeneration" in model_arch
-    ):
-        # Attention backend selection + EAGLE multi-layer +
-        # hierarchical-cache SWA writes moved to the override registry
-        # (arg_groups/overrides.py: _step3p_overrides).
-        pass
-    elif (
         model_arch in ("Llama4ForConditionalGeneration", "Llama4ForCausalLM")
         and cfg.device != "cpu"
     ):
-        # Attention backend auto-select moved to the override registry
-        # (arg_groups/overrides.py: _llama4_overrides).
         attention_backend = resolved_view(server_args).attention_backend
         assert attention_backend in {
             "fa3",
@@ -620,17 +672,11 @@ def handle_model_specific_adjustments(server_args: Any):
         }, (
             f"fa3, aiter, triton, ascend, trtllm_mha or intel_xpu is required for Llama4 model but got {attention_backend}"
         )
-        # The moe_runner_backend selection moved to the override registry
-        # (arg_groups/overrides.py: _llama4_overrides).
-    # Gemma2/Gemma3 (disable_hybrid_swa_memory) moved to the override registry
-    # (arg_groups/overrides.py: _gemma2_gemma3_overrides).
     elif model_arch in (
         "Gemma4ForConditionalGeneration",
         "Gemma4ForCausalLM",
         "Gemma4UnifiedForConditionalGeneration",
     ):
-        # Default attention backend selection moved to the override registry
-        # (arg_groups/overrides.py: _gemma4_overrides).
         prefill_backend, decode_backend = attention_backends_of(
             resolved_view(server_args)
         )
@@ -641,13 +687,6 @@ def handle_model_specific_adjustments(server_args: Any):
             f"Gemma4 only supports attention backends in {accepted_backends}, "
             f"got prefill={prefill_backend}, decode={decode_backend}"
         )
-
-        # The quantization/moe_runner_backend resolution moved to the override
-        # registry (arg_groups/overrides.py: _gemma4_overrides).
-    elif model_arch == "MossVLForConditionalGeneration":
-        # The prefill attention backend default + validation moved to the
-        # override registry (arg_groups/overrides.py: _moss_vl_overrides).
-        pass
     elif model_arch in [
         "Exaone4ForCausalLM",
         "ExaoneMoEForCausalLM",
@@ -657,7 +696,7 @@ def handle_model_specific_adjustments(server_args: Any):
             # disable_hybrid_swa_memory moved to the override registry
             # (arg_groups/model_overrides/exaone.py).
             # https://docs.sglang.ai/advanced_features/attention_backend.html
-            accepted_backends = ["fa3", "triton", "trtllm_mha"]
+            accepted_backends = ["fa3", "triton", "trtllm_mha", "intel_xpu"]
             attention_backend = resolved_view(server_args).attention_backend
             assert attention_backend in accepted_backends, (
                 f"One of the attention backends in {accepted_backends} is required for {model_arch}, but got {attention_backend}"
@@ -675,51 +714,15 @@ def handle_model_specific_adjustments(server_args: Any):
         )
 
         logger.info(f"Using {attention_backend} as attention backend for {model_arch}.")
-    elif model_arch in [
-        "Qwen3MoeForCausalLM",
-        "Qwen3VLMoeForConditionalGeneration",
-        "Qwen3NextForCausalLM",
-        "Qwen3_5MoeForConditionalGeneration",
-        "InternS2PreviewForConditionalGeneration",
-        "Qwen3_5ForConditionalGeneration",
-        "Qwen4ExpForConditionalGeneration",
-    ]:
-        # The quantization/moe_runner_backend resolution moved to the
-        # override registry (arg_groups/overrides.py:
-        # _qwen3_moe_family_overrides); the hybrid sub-family's attention
-        # backend + page size defaults to _qwen3_5_hybrid_overrides.
-        pass
-
-    elif model_arch in ["Glm4MoeForCausalLM"]:
-        # The quantization/moe_runner_backend/enable_tf32_matmul resolution
-        # moved to the override registry (arg_groups/overrides.py:
-        # _glm4_moe_overrides).
-        pass
-
     elif model_arch in ["Lfm2ForCausalLM", "Lfm2MoeForCausalLM"]:
-        # Attention backend selection moved to the override registry
-        # (arg_groups/overrides.py: _lfm2_overrides).
         assert resolved_view(server_args).attention_backend != "triton", (
             f"{model_arch} does not support triton attention backend, "
             "as the first layer might not be an attention layer"
         )
 
-    # MiniMaxM2ForCausalLM (enable_tf32_matmul) moved to the override registry
-    # (arg_groups/overrides.py: _minimax_m2_overrides).
-
-    # Qwen3VL aiter unified-attention page_size moved to the override registry
-    # (arg_groups/overrides.py: _qwen3vl_overrides).
-
     # Hybrid-mamba radix cache handling for the per-arch branch call sites
-    # dissolved above: the resolution pass self-guards on the arch union
-    # (and the Granite layer_types probe), so one call covers them all.
-    # Hybrid-spec archs already resolved at the pre-dispatch call above;
-    # for them this re-invocation is an idempotent no-op plus validation.
-    # Kept ahead of the sparse-head pass: the legacy per-branch calls
-    # resolved before that tail write of disable_overlap_schedule.
-    handle_mamba_radix_cache(server_args, hf_config)
-
-    run_post_process_pass(server_args, _sparse_head_overlap_disable)
+    # Mamba cache and sparse-head overlap resolve in the pipeline after the
+    # platform has finalized the attention backends.
 
     # The FlashInfer AllReduce Fusion auto-enable and the enforce-disable
     # terminal moved to the resolution pipeline (arg_groups/overrides.py:
@@ -791,7 +794,7 @@ def handle_model_capability_adjustments(server_args: Any):
         logger.warning(
             "HRM-Text (prefix_lm) detected: forcing --attention-backend "
             "triton, --chunked-prefill-size -1, --disable-radix-cache, and "
-            "--disable-cuda-graph for correctness of the bidirectional "
+            "--disable-decode-cuda-graph --disable-prefill-cuda-graph for correctness of the bidirectional "
             "prompt attention."
         )
 
@@ -1043,9 +1046,8 @@ def handle_model_capability_adjustments(server_args: Any):
 
 
 def handle_mamba_radix_cache(server_args: Any, hf_config: Any):
-    # Resolution moved to the resolution pipeline (arg_groups/overrides.py:
-    # _mamba_radix_cache_resolution), invoked here at each legacy call
-    # slot; this handler keeps the validation.
+    # Called once after platform attention compatibility; resolve from the
+    # final backends before validating the selected cache strategy.
     from sglang.srt.arg_groups.mamba_hook import (
         validate_mamba_extra_buffer,
         validate_mamba_no_buffer,

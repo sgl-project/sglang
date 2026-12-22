@@ -24,8 +24,8 @@ sglang/kernels/
                  # HIP or a base DeviceArch), shared by kernels and srt
   ops/
     <group>/     # one subpackage per operator group (see list below)
-  jit/           # shared JIT build/runtime infra: utils/ (incl. the Helion
-                 # runtime helper), csrc/, include/, __main__ (KERNEL_PATH)
+  jit/           # shared JIT build/runtime infra: utils/ (incl. the Helion and
+                 # TLX runtime helpers), csrc/, include/, __main__ (KERNEL_PATH)
   aot/           # source tree of the AOT `sgl_kernel` wheel (own API and
                  # packaging; not shipped in the sglang wheel)
   kda_kernels/   # agent-generated kernel backend (Kernel Design Agents)
@@ -99,7 +99,7 @@ tests belong in `test/registered/unit/kernels/`.
 When moving an operator, update its callers, lazy `KernelSpec` targets and op
 ids, tests, benchmark imports, and tuning-data paths together. Preserve CI
 stage/runner registrations and test cases when splitting files. See the
-[kernel organization skill](../../../.claude/skills/kernel-organization/SKILL.md)
+[kernel organization skill](../../../.agents/skills/kernel-organization/SKILL.md)
 for the review checklist.
 
 ## Agent-generated kernel backends: `kda_kernels/` and `cake_kernels/`
@@ -164,6 +164,36 @@ An operator exposed from here registers into its logical group with
 `KernelSpec(op="<group>.<name>", backend=KernelBackend.PLUGIN, target="sglang.kernels.plugin_kernels.<hardware>.<model>.<mod>:<fn>")`;
 `test_kernels_namespace.py` enforces the pairing. See `plugin_kernels/README.md`.
 
+## TLX kernel backend
+
+`KernelBackend.TLX` records kernels written in TLX (Triton Low-Level
+Extensions), which extends Triton with explicit control over GPU execution
+(warp groups, asynchronous memory movement, barriers) while keeping Triton's
+Python programming model. TLX ships in
+[facebookexperimental/triton](https://github.com/facebookexperimental/triton);
+on stock Triton, the uTLX plugin
+([triton-ext](https://github.com/triton-lang/triton-ext)) provides it, and
+`jit/utils/tlx_runtime.py` fills the remaining gaps. Register a TLX kernel,
+and an SGLang wrapper whose work runs in TLX kernels, with
+`backend=KernelBackend.TLX`, not `TRITON`: a TLX implementation of a contract
+then sits beside the Triton one under the same op (as
+`gemm.unpool_gemm_norm_residual` does) instead of taking the op's `TRITON`
+slot. The TLX backend is not in `DEFAULT_PRIORITY`, because whether TLX is
+installed is not a capability; callers opt in.
+`test_kernels_namespace.py` checks that every spec whose target is a TLX
+kernel is registered as `TLX`.
+
+TLX code lives in the operator groups as `ops/<group>/tlx_<op>.py` (kernels) and
+`ops/<group>/tlx.py` (SGLang wrappers). The kernel files target gfx950
+(MI350X/MI355X) and are copied from the `tlx.ops` kernel library
+(`third_party/tlx/ops/` in facebookexperimental/triton, MIT license); each
+starts with a line naming its upstream path and commit, and the pre-commit
+config excludes them so their formatting stays upstream's. To re-sync one, diff it against that commit to find its
+local edits (mostly imports of sibling files), copy the new upstream file, and re-apply the header and those edits.
+
+The runtime requirements (uTLX version, fbtriton-only primitives) are in `jit/utils/tlx_runtime.py` and the
+docstrings of the `tlx.py` wrappers.
+
 ## How it works
 
 Each `ops.<group>` function is a thin wrapper that forwards to a chosen
@@ -171,9 +201,18 @@ backend, and every backend is described by a `KernelSpec` in the registry so
 alternatives can be inventoried and compared:
 
 - `register_kernel(KernelSpec(...))` records metadata only — an operator id
-  (`"<group>.<name>"`), a backend, and an import path (`"module:attr"`). No
-  `torch` or kernel backend is imported, and no JIT compilation is triggered,
-  until a kernel is actually called.
+  (`"<group>.<name>"`), a backend, and an import path (`"module:attr"`). Registration
+  does not resolve the target or trigger a JIT build.
+- Import `register_op` from `sglang.kernels.registry` for group-local
+  functions. Calling `register_op("group.name", backend)`
+  constructs the target `sglang.kernels.ops.group.name:name`. Pass
+  `module="submodule"` when the file and function names differ. Pass
+  `target="package.module:attr"` for aliases, bound methods and external targets.
+  Import `spec` from `sglang.kernels` for shared capability sets, e.g.
+  `register_op("group.name", KernelBackend.JIT, spec.CUDA_ONLY)`.
+- For a fused class or instance with a native reference and CUDA variants,
+  `register_cuda_fused_op` in `sglang.kernels.fused_op` takes the op id, the
+  class or instance target, and the CUDA backends in registration order.
 - `select_kernel(op, backend=None)` resolves an op to its fixed call path.
   There is **no** priority ranking or heuristic auto-selection: an op with a
   single backend resolves to it; an op with several backends must be resolved
@@ -205,8 +244,8 @@ with interchangeable implementations along **two independent dimensions**:
   - `forward_torch_compile` — inherited for free as
     `torch.compile(forward_native)`.
   - `forward_triton` / `forward_jit` / `forward_aot` / `forward_cute_dsl` /
-    `forward_helion` / `forward_kda` / `forward_cake` / `forward_plugin` /
-    `forward_flashinfer` / `forward_deepgemm` / `forward_aiter` /
+    `forward_helion` / `forward_tlx` / `forward_kda` / `forward_cake` / `forward_plugin` /
+    `forward_flashinfer` / `forward_deepgemm` / `forward_aiter` / `forward_halops` /
     `forward_torch_npu` — opt-in overrides. A backend is *available* iff its
     method is overridden; it joins **auto-selection** only when also declared
     in `capabilities` (device support is metadata, not guesswork).

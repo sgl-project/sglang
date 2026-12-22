@@ -54,7 +54,7 @@ you started from a best-practice script, diff the list against it and add only w
 <Step title="Verify the batch in three checks, in order">
 
 1. The server starts.
-2. The [accuracy evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation) passes — mandatory
+2. The [Accuracy Evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation) passes — mandatory
    after speculative decoding.
 3. The benchmark improves or holds.
 
@@ -162,7 +162,7 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
   </thead>
   <tbody>
     <tr>
-      <td>`--tp-size` (`--tp` in published scripts)</td>
+      <td>`--tp-size`</td>
       <td>Shards the model's weights across devices, which communicate via HCCL all-reduce. The primary way to fit
       models larger than a single device.</td>
       <td><strong>Discrete.</strong> Up: less weight per device, at more all-reduce per step. Down: less
@@ -181,8 +181,7 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
       <td>`--attn-dp-size` / `--attention-data-parallel-size`</td>
       <td>Runs attention data-parallel inside the TP group, the axes combining as
       `tp_size = attn_tp_size × attn_dp_size × attn_cp_size`. Each DP group serves its own requests with its own KV
-      cache and attention weights, TP-sharded over the remaining `tp/attn_dp` ranks; FFN/MoE stay TP/EP-sharded. The
-      published scripts write the deprecated equivalent `--enable-dp-attention --dp-size 8`.</td>
+      cache and attention weights, TP-sharded over the remaining `tp/attn_dp` ranks; FFN/MoE stay TP/EP-sharded.</td>
       <td><strong>Discrete.</strong> Up: more independent decode instances, so higher throughput and lower TPOT under
       concurrency. Down: each group's attention TP widens and per-request attention runs faster — raise the value only
       while attention is not the bottleneck. Must divide the TP size; sweep the divisors (`2`, `4`, `8` on TP `8`).</td>
@@ -309,8 +308,9 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
       Useful when a single admission is disproportionately expensive, as with speculative decoding plus a separate
       draft prefill pass.</td>
       <td><strong>Range.</strong> Up: fewer, larger admissions and fewer prefill/decode interleaves, at later TTFT for
-      the held requests. Down to `1`, which disables it. Capped by `--max-running-requests`,
-      and unsupported with pipeline parallelism. Unset, DFLASH speculative deployments auto-enable a formula — so
+      the held requests. Down to `1`, which disables it; so does a value at or above a DP rank's
+      running-request limit: its share of `--max-running-requests`, lowered by
+      `--max-running-requests-cap` (adjustable at runtime). It is unsupported with pipeline parallelism. Unset, DFLASH speculative deployments auto-enable a formula — so
       admission changes with no flag at all, and setting the flag is how you take control of it.</td>
       <td>— (DFLASH auto-enables it; not set in the published configurations)</td>
     </tr>
@@ -319,13 +319,12 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
       <td>Delays admitting a prefill batch for a bounded number of forward passes so decode keeps making progress
       under attention DP, where prefill bursts otherwise stall decode. Sized by
       `--prefill-delayer-max-delay-passes` (`30`), `--prefill-delayer-queue-min-ratio`,
-      `--prefill-delayer-max-delay-ms`, and `--prefill-delayer-token-usage-low-watermark`; the env spellings
-      `SGLANG_SCHEDULER_DECREASE_PREFILL_IDLE` and `SGLANG_PREFILL_DELAYER_MAX_DELAY_PASSES` are deprecated aliases of
-      the first two flags.</td>
+      `--prefill-delayer-max-delay-ms`, and `--prefill-delayer-token-usage-low-watermark`; the published scripts pass
+      `--enable-prefill-delayer` with `--prefill-delayer-max-delay-passes`.</td>
       <td><strong>Range.</strong> Up (more passes, a higher `--prefill-delayer-max-delay-ms`, a lower
       `--prefill-delayer-queue-min-ratio`): buys decode TPOT and pays TTFT. Down: shorter TTFT, at more decode stalls
       behind prefill bursts. Not for dedicated prefill or pure-decode roles.</td>
-      <td>off in V3.2 · `--prefill-delayer-max-delay-passes` `50`–`500` on Kimi K2.6, MiniMax M2.5, Qwen3.6</td>
+      <td>off in V3.2</td>
     </tr>
     <tr>
       <td>`--disable-radix-cache`</td>
@@ -355,7 +354,7 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
     </tr>
     <tr>
       <td>`TASK_QUEUE_ENABLE`</td>
-      <td>torch_npu host-side task-submission pipelining.</td>
+      <td>TorchNPU host-side task-submission pipelining.</td>
       <td><strong>Discrete.</strong> `0` off · `1` submissions are queued to a dedicated thread (default) · `2`
       additionally spin-polls empty queues for lower launch latency. `ASCEND_LAUNCH_BLOCKING=1` silently forces the
       value to `0`. Level `2` always fails during NPU Graph capture
@@ -546,7 +545,7 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
       <td><strong>Range.</strong> Up: a longer acceptance length and more verified tokens per target forward, at more
       draft latency and compute per step. Down: cheaper steps, at less acceptance. The payoff depends on the
       acceptance rate, so re-run the
-      [accuracy evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation) and the benchmark.</td>
+      [Accuracy Evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation) and the benchmark.</td>
       <td>Prefill `1` · Decode `3` (prefill stays shallow: draft steps add latency and prefill gains little
       acceptance length)</td>
     </tr>
@@ -585,7 +584,7 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
       <td>Loads ModelSlim W4A4/W8A8/W4A8 (and MXFP8/MXFP4) pre-quantized weights, auto-detecting the method from the
       model's `quant_model_description.json`. Weight memory drops by approximately 50% (W8) or 75% (W4) versus BF16.</td>
       <td><strong>Switch.</strong> On: you have a pre-quantized checkpoint and the accuracy budget allows a small loss
-      — re-run the [accuracy evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation). The flag
+      — re-run the [Accuracy Evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation). The flag
       loads pre-quantized checkpoints only; to quantize your own with msModelSlim, see
       [Quantization on Ascend](/docs/hardware-platforms/ascend-npus/optimization/quantization). Community formats
       (AWQ, GPTQ, Auto-round, Compressed-tensors) depend on the availability of Ascend custom kernels.</td>
@@ -693,10 +692,10 @@ In practice, set [`--cuda-graph-max-bs-decode`](#batching-graphs-and-memory) to 
 multiple of it whenever attention DP, an all-to-all backend, or `--moe-dense-tp-size` is in play. A dense model with
 plain TP has no such constraint.
 
-Two defaults follow from this area. NPU prefill graphs are off by default, so no prefill graph flag is needed. And do
-not use the deprecated `--disable-cuda-graph` on a mixed node: it also disables decode graphs there — use
-`--cuda-graph-backend-decode=disabled` to disable only decode graphs. A dedicated prefill role that captures no graphs
-may still carry it, as the published prefill scripts do; there it is redundant and harmless.
+Two defaults follow from this area. NPU prefill graphs are off by default, so no prefill graph flag is needed. And to
+disable only decode graphs on a mixed node, use `--disable-decode-cuda-graph`. The published prefill scripts pass
+`--disable-decode-cuda-graph --disable-prefill-cuda-graph`; on a dedicated prefill role that captures no graphs this is
+redundant and harmless.
 
 ### Sizing the DeepEP dispatch buffer
 
@@ -894,7 +893,7 @@ For per-flag support status, see [Supported Features](/docs/hardware-platforms/a
 ## See Also
 
 - [Performance Testing](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing) — Benchmark commands
-  (bench_serving, Evalscope, AISBench) and how to read TTFT/TPOT
+  (server_traffic, EvalScope, AISBench) and how to read TTFT/TPOT
 - [Accuracy Evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation) — Validate output quality
   after quantization or speculative decoding
 - [Profiling](/docs/hardware-platforms/ascend-npus/optimization/profiling) — Find kernel-level bottlenecks
