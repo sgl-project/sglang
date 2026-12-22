@@ -28,7 +28,10 @@ from sglang.srt.batch_invariant_ops import (
     rms_norm_batch_invariant,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.utils.int_exact_mode import is_int_exact
+from sglang.srt.layers.utils.int_exact_mode import (
+    is_int_exact,
+    refuse_without_exact_form,
+)
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -1196,6 +1199,7 @@ class LayerNorm(BaseFusedOp):
         dtype: torch.dtype = torch.float32,
     ) -> None:
         super().__init__()
+        refuse_without_exact_form(self)
         self.hidden_size = hidden_size
         self.variance_epsilon = eps
         self.elementwise_affine = elementwise_affine
@@ -1303,6 +1307,7 @@ class GemmaRMSNorm(BaseFusedOp):
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
+        refuse_without_exact_form(self)
         self.weight = nn.Parameter(torch.zeros(hidden_size))
         self.variance_epsilon = eps
         self.register_buffer(
@@ -1575,6 +1580,7 @@ class GemmaRMSNorm(BaseFusedOp):
 class Gemma3RMSNorm(BaseFusedOp):
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
+        refuse_without_exact_form(self)
         self.eps = eps
         self.weight = nn.Parameter(torch.zeros(dim))
         # Re-dispatch
@@ -1703,6 +1709,7 @@ class Gemma4RMSNorm(BaseFusedOp):
         with_scale: bool = True,
     ):
         super().__init__()
+        refuse_without_exact_form(self)
         self.with_scale = with_scale
 
         if self.with_scale:

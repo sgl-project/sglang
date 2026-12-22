@@ -28,7 +28,10 @@ from sglang.srt.distributed import divide
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.layers.utils.int_exact_mode import is_int_exact
+from sglang.srt.layers.utils.int_exact_mode import (
+    is_int_exact,
+    refuse_without_exact_form,
+)
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -216,6 +219,7 @@ class SituAndMul(BaseFusedOp):
 
     def __init__(self, beta: float = 1.0, linear_beta: float | None = None):
         super().__init__()
+        refuse_without_exact_form(self)
         self.beta = float(beta)
         self.linear_beta = None if linear_beta is None else float(linear_beta)
 
@@ -262,6 +266,7 @@ class SituAndMul(BaseFusedOp):
 class GeluAndMul(BaseFusedOp):
     def __init__(self, approximate="tanh"):
         super().__init__()
+        refuse_without_exact_form(self)
         self.approximate = approximate
 
     def _forward_impl(self, x: torch.Tensor) -> torch.Tensor:
@@ -325,6 +330,10 @@ class GeluAndMul(BaseFusedOp):
 
 
 class NewGELU(BaseFusedOp):
+    def __init__(self):
+        super().__init__()
+        refuse_without_exact_form(self)
+
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
         c = math.sqrt(2.0 / math.pi)
         return 0.5 * x * (1.0 + torch.tanh(c * (x + 0.044715 * torch.pow(x, 3.0))))
@@ -355,6 +364,10 @@ class ReLU2(BaseFusedOp):
     y = max(0, x)^2
     """
 
+    def __init__(self):
+        super().__init__()
+        refuse_without_exact_form(self)
+
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
         x = F.relu(x)
         return x * x
@@ -368,6 +381,10 @@ class ReLU2(BaseFusedOp):
 
 
 class QuickGELU(BaseFusedOp):
+    def __init__(self):
+        super().__init__()
+        refuse_without_exact_form(self)
+
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
         return x * torch.sigmoid(1.702 * x)
 
@@ -410,6 +427,7 @@ class XIELU(BaseFusedOp):
         with_vector_loads: bool = False,
     ):
         super().__init__()
+        refuse_without_exact_form(self)
         self.alpha_p = nn.Parameter(
             torch.log(torch.exp(torch.tensor(alpha_p_init, dtype=dtype)) - 1).unsqueeze(
                 0
