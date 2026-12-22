@@ -321,7 +321,7 @@ To utilize Intra-Node NVLink for KV cache transfers with the Mooncake backend (r
 export SGLANG_CUSTOM_MEM_POOL=INTRA_NODE_NVLINK
 export MC_INTRANODE_NVLINK=true
 ```
-The `SGLANG_CUSTOM_MEM_POOL` environment variable enables the custom memory pool. Supported values are `NVLINK` (or `True`), `BAREX`, and `INTRA_NODE_NVLINK`. These pools use Mooncake's CUDA allocators and are CUDA-only; do not set them on Intel XPU. The former name `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` is still accepted with a deprecation warning.
+The `SGLANG_CUSTOM_MEM_POOL` environment variable enables the custom memory pool. Supported values are `NVLINK` (or `True`), `BAREX`, and `INTRA_NODE_NVLINK`. These pools use Mooncake's CUDA allocators and are CUDA-only; do not set them on Intel XPU. The former name `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` is still accepted with a deprecation warning. Releases older than this rename only understand the former name, so during a rolling upgrade keep setting it (or set both names to the same value) until every node runs a release with `SGLANG_CUSTOM_MEM_POOL`.
 
 #### Prefill Server Configuration
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
