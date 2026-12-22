@@ -263,17 +263,23 @@ def test_fused_append_stores_each_layer_in_order(monkeypatch, prefix):
 
 @pytest.mark.parametrize("scale", [1.0, 2.0])
 @pytest.mark.parametrize("borrowed", [False, True])
-def test_embed_draft_block_matches_the_noise_embedding(scale, borrowed):
+@pytest.mark.parametrize("learned_mask", [False, True])
+def test_embed_draft_block_matches_the_noise_embedding(scale, borrowed, learned_mask):
     table = torch.randn(10, 4)
     block_ids = torch.tensor([[1, 2, 3], [4, 5, 6]])
     embed = nn.Embedding.from_pretrained(table * 3)
+    mask = torch.randn(4) if learned_mask else None
     worker = _bare_worker(
-        _full_embed_gpu=table if borrowed else None, _noise_embed_scale=scale
+        _full_embed_gpu=table if borrowed else None,
+        _noise_embed_scale=scale,
+        draft_model=SimpleNamespace(mask_embedding=mask),
     )
     out = w2.DFlashWorkerV2.embed_draft_block(
         worker, block_ids=block_ids, embed_module=embed
     )
     expected = (table if borrowed else table * 3)[block_ids] * scale
+    if learned_mask:
+        expected[:, 1:] = mask
     torch.testing.assert_close(out, expected.view(-1, 4))
 
 
@@ -301,6 +307,7 @@ def test_build_lattice_projects_unless_given_the_projection(monkeypatch):
     monkeypatch.setattr(dm, "_score_edges", lambda **kwargs: kwargs["hidden"])
     selector = SimpleNamespace(
         hidden_projection=lambda h: h + 1,
+        _quantized_hidden_projection=False,
         predecessor_codebook=None,
         successor_codebook=None,
         top_k=1,

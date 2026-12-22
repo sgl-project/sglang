@@ -8,8 +8,9 @@ capabilities: [moe, reasoning, tool-calling]
 
 <div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
-import { DeepSeekR1BasicDeployment } from '/src/snippets/autoregressive/deepseek-r1-basic-deployment.jsx';
-import { DeepSeekR1AdvancedDeployment } from '/src/snippets/autoregressive/deepseek-r1-advanced-deployment.jsx';
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config as deepseekR1BasicConfig } from "/src/snippets/configs/deepseek-ai/deepseek-r1-basic.jsx";
+import { config as deepseekR1AdvancedConfig } from "/src/snippets/configs/deepseek-ai/deepseek-r1-advanced.jsx";
 
 ## 1. Model Introduction
 
@@ -50,13 +51,13 @@ This section provides deployment configurations optimized for different hardware
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate a basic deployment command for your hardware platform, quantization method, and deployment strategy.
 
-<DeepSeekR1BasicDeployment />
+<Deployment config={deepseekR1BasicConfig} />
 
 ### 3.2 Optimal Configurations
 
 Pareto-optimal configurations for B200, H200, MI300X, MI325X, and MI355X hardware.
 
-<DeepSeekR1AdvancedDeployment />
+<Deployment config={deepseekR1AdvancedConfig} />
 
 ### 3.3 Configuration Tips
 
