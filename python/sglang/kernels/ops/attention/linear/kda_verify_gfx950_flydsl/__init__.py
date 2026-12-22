@@ -17,7 +17,11 @@ try:
 
     _import_error = None
 except ImportError as e:
-    _import_error = e
+    # Keep only the message: the exception's traceback would pin the frames that
+    # first imported this module, and every local they hold, for the process
+    # lifetime (e.g. a model's load_weights params dict when the first import runs
+    # during weight loading).
+    _import_error = f"{type(e).__name__}: {e}"
 
 _disabled = False
 
