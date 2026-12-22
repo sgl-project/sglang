@@ -12,7 +12,11 @@ import pytest
 import torch
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.ops.moe.w4a16_experts_gfx942 import prepare, w4a16_experts_gfx942
+from sglang.kernels.ops.moe.w4a16_experts_gfx942 import (
+    GATE_ROWS_FIRST,
+    prepare,
+    w4a16_experts_gfx942,
+)
 from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=90, stage="base-a-jit-kernel-unit", runner_config="amd")
@@ -48,6 +52,7 @@ def _prepare(packed, **changes):
         s13=s13.transpose(1, 2),
         w2=w2.transpose(1, 2),
         s2=s2.transpose(1, 2),
+        w13_rows=GATE_ROWS_FIRST,
         num_experts=w13.shape[0],
         hidden_size=HIDDEN,
         intermediate_size=INTER,
@@ -450,6 +455,7 @@ def test_cuda_graph_replays_are_bit_identical_to_eager(experts, rows):
         "layout",
         "strides",
         "offset",
+        "w13 rows",
         "s13 scale 1",
         "s13 scale 253",
         "s2 scale 1",
@@ -476,6 +482,8 @@ def test_prepare_rejects_what_the_kernel_does_not_cover(experts, change):
         changes["w13"] = w13.transpose(1, 2).contiguous()
     elif change == "offset":  # the same view, not at the start of its storage
         changes["w13"] = torch.cat([w13[:1], w13])[1:].transpose(1, 2)
+    elif change == "w13 rows":  # the same bytes, said to hold gate and up rows in turn
+        changes["w13_rows"] = "gate and up rows interleaved"
     elif "scale" in change:  # the BF16 decode is exact for 2 .. 252 alone
         which, _, code = change.split()
         scales = {"s13": s13, "s2": s2}[which].clone()

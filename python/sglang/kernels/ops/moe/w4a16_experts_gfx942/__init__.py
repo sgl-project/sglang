@@ -9,8 +9,9 @@ One rank's ``out[token] = sum over its top-k experts of weight * W2[e] @ swiglu(
 
 Coverage. gfx942 only; one shape, the one it was measured on: up to 128 experts,
 hidden 6144, 768 intermediate columns a rank (MiniMax-M3.1 at TP4), top-4, clamped
-SwiGLU-OAI. ``prepare`` returns None for anything else and the caller keeps the
-triton_kernels path, which also serves every batch of more than ``MAX_ROWS`` rows.
+SwiGLU-OAI, an expert's gate rows before its up rows in ``w13``. ``prepare`` returns
+None for anything else and the caller keeps the triton_kernels path, which also
+serves every batch of more than ``MAX_ROWS`` rows.
 
 Numerics against the triton_kernels path. The two matrix products add the same exact
 products in another order, so they differ by f32 reassociation only: an output is the
@@ -41,6 +42,8 @@ MAX_EXPERTS = 128
 SCALE_CODES = range(2, 253)
 # The rows of one call: the slot table is built from a 64-bit row mask an expert.
 MAX_ROWS = 64
+# An expert's w13 rows as gate_up.py reads them: its gate rows, then its up rows.
+GATE_ROWS_FIRST = "gate rows first"
 
 
 class _Kernels(msgspec.Struct, frozen=True):
@@ -139,8 +142,21 @@ def _row_major_bytes(t: torch.Tensor, *, experts: int, n: int, k_bytes: int) -> 
 
 # Why this layer is not covered, or None. Imports nothing of FlyDSL or AITER.
 def _rejection(
-    *, w13, s13, w2, s2, num_experts, hidden_size, intermediate_size, top_k, limit
+    *,
+    w13,
+    s13,
+    w2,
+    s2,
+    w13_rows,
+    num_experts,
+    hidden_size,
+    intermediate_size,
+    top_k,
+    limit,
 ):
+    # The bytes of another row order look the same: the caller has to name its order.
+    if w13_rows != GATE_ROWS_FIRST:
+        return f"w13 rows are {w13_rows!r}: only {GATE_ROWS_FIRST!r} is covered"
     from sglang.kernels.arch import current_arch
 
     hip = current_arch().hip
@@ -178,6 +194,7 @@ def prepare(
     s13: torch.Tensor,
     w2: torch.Tensor,
     s2: torch.Tensor,
+    w13_rows: str,
     num_experts: int,
     hidden_size: int,
     intermediate_size: int,
@@ -189,13 +206,15 @@ def prepare(
 
     ``w13`` / ``w2`` and ``s13`` / ``s2`` are the u8 tensors under the layer's
     triton_kernels weights and scales (``.storage.data``): ``[E, K / 2, N]`` and
-    ``[E, K / 32, N]`` views of row-major memory. Returns None, and logs why, when
-    the layer is not covered or the kernels cannot be built here."""
+    ``[E, K / 32, N]`` views of row-major memory. ``w13_rows`` names the order of an
+    expert's rows in ``w13``; only ``GATE_ROWS_FIRST`` is covered. Returns None, and
+    logs why, when the layer is not covered or the kernels cannot be built here."""
     reason = _rejection(
         w13=w13,
         s13=s13,
         w2=w2,
         s2=s2,
+        w13_rows=w13_rows,
         num_experts=num_experts,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,

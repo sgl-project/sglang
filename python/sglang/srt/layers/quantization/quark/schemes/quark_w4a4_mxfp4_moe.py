@@ -128,6 +128,9 @@ _TRITON_W4A16_NUM_WARPS = 8
 # The most rows gfx942 runs in moe.w4a16_experts_gfx942, which takes no more a call;
 # it measured faster than triton_kernels on MI300X at 1, 2, 4 ... 64 rows.
 _W4A16_EXPERTS_GFX942_MAX_ROWS = 64
+# An expert's w13 rows as _process_weights_triton_w4a16 swizzles them: as loaded,
+# its gate rows, then its up rows. moe.w4a16_experts_gfx942 takes this order alone.
+_W4A16_W13_ROWS = "gate rows first"
 
 
 def _clamped_swiglu_oai(
@@ -1263,6 +1266,9 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         )
         self.num_experts = layer.w13_weight.shape[0]
         self.intermediate_size = layer.w13_weight.shape[1] // 2
+        # A change of the w13 row order below names its order here: the kernel reads
+        # the rows in place and cannot tell one order from another.
+        w13_rows = _W4A16_W13_ROWS
         precision_configs = []
         for name in ("w13", "w2"):
             weight, flex, scale = _swizzle_mxfp4(
@@ -1282,15 +1288,16 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 )
             )
         self.w13_precision_config, self.w2_precision_config = precision_configs
-        # Holds the swizzled tensors' addresses: build it again if one is replaced;
-        # gate_up.py reads w13 as left here, gate rows first; reorder both or neither.
-        self._w4a16_experts = self._prepare_w4a16_experts_gfx942(layer)
+        # Holds the swizzled tensors' addresses: build it again if one is replaced.
+        self._w4a16_experts = self._prepare_w4a16_experts_gfx942(
+            layer, w13_rows=w13_rows
+        )
         # The swizzled copies above own the data now; drop the loaded tensors.
         for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
             delattr(layer, name)
         torch.cuda.empty_cache()
 
-    def _prepare_w4a16_experts_gfx942(self, layer: torch.nn.Module):
+    def _prepare_w4a16_experts_gfx942(self, layer: torch.nn.Module, *, w13_rows: str):
         cfg = self.moe_runner_config
         # The kernel has no unclamped SwiGLU and takes top_k routed columns alone;
         # its sums follow the batch's routing, so deterministic inference skips it.
@@ -1309,6 +1316,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             s13=self.w13_precision_config.b_mx_scale.storage.data,
             w2=self.w2_triton_weight.storage.data,
             s2=self.w2_precision_config.b_mx_scale.storage.data,
+            w13_rows=w13_rows,
             num_experts=self.num_experts,
             # fp4x2: two K a byte
             hidden_size=2 * layer.w13_weight.shape[2],

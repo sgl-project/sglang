@@ -122,6 +122,54 @@ class TestQuarkMxfp4MoeW4A16Gate(unittest.TestCase):
                 self.assertTrue(_w4a16_enabled_on(arch))
 
 
+class TestQuarkMxfp4MoeW4A16RowOrder(CustomTestCase):
+    # (the handle, what the kernel logged) for a layer whose weight processing names
+    # w13_rows; stand-in weights, so neither a GPU nor triton_kernels is needed.
+    def _prepared(self, w13_rows: str):
+        kernel_module = importlib.import_module(
+            "sglang.kernels.ops.moe.w4a16_experts_gfx942"
+        )
+        scheme = QuarkW4A4MXFp4MoE(
+            weight_config={"qscheme": "per_group"},
+            input_config={"qscheme": "per_group", "is_dynamic": True},
+        )
+        scheme.moe_runner_config = MoeRunnerConfig(
+            activation="silu", gemm1_alpha=1.702, gemm1_clamp_limit=7.0, top_k=4
+        )
+        scheme._w4a16_alpha, scheme._w4a16_clamp_limit = 1.702, 7.0
+        scheme.num_experts, scheme.intermediate_size = NUM_EXPERTS, 768
+        held = SimpleNamespace(storage=SimpleNamespace(data=torch.empty(0)))
+        scheme.w13_triton_weight = scheme.w2_triton_weight = held
+        precision = SimpleNamespace(b_mx_scale=held)
+        scheme.w13_precision_config = scheme.w2_precision_config = precision
+        layer = SimpleNamespace(
+            w13_weight=SimpleNamespace(shape=(NUM_EXPERTS, 2 * 768, 6144 // 2))
+        )
+        with (
+            mock.patch.object(quark_w4a4_mxfp4_moe, "_arch", "gfx942"),
+            mock.patch.object(
+                quark_w4a4_mxfp4_moe,
+                "batch_invariant_or_deterministic",
+                return_value=False,
+            ),
+            mock.patch.object(kernel_module, "_logged", set()),
+            self.assertLogs(kernel_module.logger, level="INFO") as logs,
+        ):
+            experts = scheme._prepare_w4a16_experts_gfx942(layer, w13_rows=w13_rows)
+        return experts, logs.output
+
+    def test_w13_rows_in_another_order_stay_on_the_existing_path(self):
+        # The kernel reads an expert's gate rows first and cannot tell another order
+        # from the bytes: a weight processing that reorders w13 must not reach it.
+        experts, logged = self._prepared("gate and up rows interleaved")
+        self.assertIsNone(experts)
+        self.assertEqual(len(logged), 1)
+        self.assertIn("interleaved", logged[0])
+        # The order the weight processing names today is not what declines a layer.
+        _, logged = self._prepared(quark_w4a4_mxfp4_moe._W4A16_W13_ROWS)
+        self.assertNotIn("w13 rows", " ".join(logged))
+
+
 @unittest.skipUnless(
     is_hip() and _has_triton_kernels, "needs a ROCm GPU and triton_kernels"
 )
