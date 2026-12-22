@@ -18,23 +18,23 @@ from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 
-try:
+_RUNNABLE = is_gfx95_supported()
+if _RUNNABLE:
     from aiter import paged_attention_ragged
 
     from sglang.srt.layers.attention.aiter_backend import (
         _AITER_PARTITION_SIZE_ROCM,
         AiterAttnBackend,
     )
-except ImportError:
-    paged_attention_ragged = None
 
 NUM_HEADS, NUM_KV_HEADS, HEAD_DIM = 32, 8, 128
 # Long enough for every partition-count bucket the backend has (16, 128, all).
 MAX_CONTEXT = 131072
 # Target lengths cover one partial partition, partition edges and many partitions.
 TARGET_LENS = (1, 255, 256, 257, 4000, 12000, 40000)
-# Batchmate lengths per batch size: past 4,096 and 32,768 tokens, so the batch takes
-# a larger partition count than the target alone; the 33-row batch draws at random.
+# Batchmate lengths per batch size. The 5,000-token mate raises targets up to 4,000
+# tokens from 16 partitions to 128; the batch of 8 raises every target up to 12,000
+# to the full count (40,000 takes it alone); the 33-row batch draws at random.
 MATE_LENS = {2: (5000,), 8: (17, 300, 4097, 9000, 32769, 40000, 70000), 33: None}
 
 
@@ -56,10 +56,7 @@ def _production_partitions(max_seq_len):
     return AiterAttnBackend._partitions_for_max_seq_len(backend, max_seq_len)
 
 
-@unittest.skipIf(
-    paged_attention_ragged is None or not is_gfx95_supported(),
-    "needs AITER on gfx950",
-)
+@unittest.skipUnless(_RUNNABLE, "needs gfx950")
 class TestAiterDecodeBatchInvariance(CustomTestCase):
     def _decode(self, q, k_cache, v_cache, seq_lens, kv_cache_dtype, scale):
         """Decode one token per request; request i's KV is a contiguous slot range."""
