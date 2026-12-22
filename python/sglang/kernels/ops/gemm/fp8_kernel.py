@@ -13,12 +13,14 @@ from sglang.srt.runtime_context import get_context, get_exec, get_platform
 from sglang.srt.utils import (
     get_device_name,
     is_cuda,
+    is_gfx95_supported,
     is_gfx1250_supported,
     log_info_on_rank0,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_cuda = is_cuda()
+_is_gfx95 = is_gfx95_supported()
 _is_gfx1250 = is_gfx1250_supported()
 logger = logging.getLogger(__name__)
 
@@ -671,6 +673,9 @@ def w8a8_block_fp8_matmul_triton(
         config = {**config, "num_stages": 1}
         kernel = _w8a8_block_fp8_matmul_gfx1250
     else:
+        if _is_gfx95 and M == 1 and (block_n, block_k) == (128, 128):
+            # Avoid ROCm Triton pointer canonicalization failures at M=1.
+            config = {**config, "num_stages": min(config.get("num_stages", 2), 2)}
         kernel = _w8a8_block_fp8_matmul
 
     split_k = config.get("SPLIT_K", 1) if hopper_tuned else 1
