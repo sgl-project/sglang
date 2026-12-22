@@ -19,6 +19,9 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.scheduler_components.memory_usage import build_memory_usage
 from sglang.srt.runtime_context import get_context, get_exec, get_lora, get_parallel
 from sglang.srt.server_args import compute_world_size, redact_server_args_secrets
+from sglang.srt.speculative.spec_sampling_mask import (
+    supports_ascend_eagle_sampling_mask,
+)
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 
 if TYPE_CHECKING:
@@ -284,9 +287,12 @@ class SchedulerInternalStateController:
                 f"Updating {key} is rejected because {algorithm.name} watermarking requires "
                 "acceptance thresholds of 1."
             )
-        if algorithm.is_dflash() and self._has_active_sampling_mask_request():
+        if (
+            algorithm.is_dflash() or supports_ascend_eagle_sampling_mask(algorithm)
+        ) and self._has_active_sampling_mask_request():
+            verifier = "DFlash" if algorithm.is_dflash() else "Ascend EAGLE"
             raise UpdateRejected(
-                f"Updating {key} is rejected while DFlash sampling-mask "
+                f"Updating {key} is rejected while {verifier} sampling-mask "
                 "requests are active."
             )
 

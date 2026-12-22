@@ -15,8 +15,9 @@ import torch
 
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import eagle_utils
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 register_cuda_ci(est_time=45, stage="extra-a", runner_config="1-gpu-small")
 from sglang.test.verify_probs_utils import (
     _random_logits,
@@ -66,6 +67,7 @@ def test_eagle_dense_verify_applies_min_p():
 
     with (
         patch.object(eagle_utils, "_is_cpu", False),
+        patch.object(eagle_utils, "SUPPORTS_EXACT_NPU_TREE_ACCEPTANCE", True),
         patch.object(
             eagle_utils,
             "get_spec",

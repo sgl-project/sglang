@@ -9,9 +9,17 @@ import unittest
 from array import array
 from types import SimpleNamespace
 
+import torch
+
+from sglang.srt.layers.logits_processor import (
+    LogitsProcessorOutput,
+    SamplingMaskOutput,
+    SamplingMaskStatus,
+)
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import InitialReasoningState
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
+    SchedulerBatchResultProcessor,
     update_req_reasoning_tokens,
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -225,6 +233,48 @@ class TestStopStrSpeculative(unittest.TestCase):
         self.assertTrue(req.finished())
         self.assertEqual(req.finished_len, 5)
         self.assertEqual(req.reasoning_tokens, 3)
+
+    def test_sampling_mask_overflow_at_reasoning_boundary(self):
+        cfg = _make_model_config(
+            think_end_ids=[THINK_END_ID], think_implicit_end_ids=[10, 11]
+        )
+        for pos, expected in (
+            (2, SamplingMaskStatus.OVERFLOW),
+            (3, SamplingMaskStatus.OK),
+        ):
+            with self.subTest(overflow_position=pos):
+                req = _make_req(
+                    [10],
+                    stop=["STOP"],
+                    ignore_stop_in_reasoning=True,
+                    initial_reasoning_state=InitialReasoningState.OPEN,
+                )
+                req.return_sampling_mask = True
+                update_req_reasoning_tokens(req, 10, cfg)
+                # Complete an implicit reasoning terminator started in the previous step.
+                tokens = [11, 12, STOP_ID, 13]
+                statuses = torch.full((1, 4), int(SamplingMaskStatus.OK))
+                statuses[0, pos] = int(SamplingMaskStatus.OVERFLOW)
+                output = LogitsProcessorOutput(
+                    next_token_logits=None,
+                    sampling_mask_output=SamplingMaskOutput(
+                        token_ids=torch.tensor([tokens]).unsqueeze(-1),
+                        lengths=torch.ones((1, 4), dtype=torch.int32),
+                        selected_logprobs=torch.zeros((1, 4)),
+                        support_logprobs=None,
+                        statuses=statuses,
+                        num_accept_tokens=torch.tensor([4]),
+                    ),
+                )
+                SchedulerBatchResultProcessor.materialize_sampling_mask_output(
+                    [req], output, [tokens], model_config=cfg
+                )
+                self.assertEqual(output.next_token_sampling_mask_status, [expected])
+                # Preview must leave the live prefix intact for the actual commit.
+                req.output_ids.extend(tokens)
+                update_req_reasoning_tokens(req, tokens, cfg)
+                req.update_finish_state(len(tokens))
+                self.assertEqual(req.finished_len, 4)
 
     def test_prefilled_open_state_not_misclassified_as_skipped_on_self_opened_model(
         self,

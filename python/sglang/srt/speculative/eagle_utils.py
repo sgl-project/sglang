@@ -18,6 +18,7 @@ from sglang.kernels.ops.speculative.spec_tree import (
     verify_tree_greedy_func,
 )
 from sglang.kernels.ops.speculative.verify_sampling import (
+    SUPPORTS_EXACT_NPU_TREE_ACCEPTANCE,
     chain_speculative_sampling_triton,
     tree_speculative_sampling_target_only,
 )
@@ -34,7 +35,7 @@ from sglang.srt.layers.sampling_renorm import (
 )
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_exec, get_spec
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
     key_splits,
@@ -44,6 +45,7 @@ from sglang.srt.speculative.sharded_verify import (
     spec_allows_vocab_shards,
 )
 from sglang.srt.speculative.spec_info import SpecInputType
+from sglang.srt.speculative.spec_sampling_mask import build_ascend_tree_sampling_mask
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
@@ -864,6 +866,25 @@ def eagle_sample(
     )
 
 
+def sync_tree_sampling_mask_status(statuses: torch.Tensor) -> None:
+    """Make the same abort decision on every replica of a request."""
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    if is_dp_attention_enabled():
+        groups = [parallel.attn_tp_group]
+        if parallel.attn_cp_size > 1:
+            groups.append(parallel.attn_cp_group)
+    else:
+        groups = [parallel.tp_group]
+    for group in groups:
+        if group.world_size > 1:
+            torch.distributed.all_reduce(
+                statuses, op=torch.distributed.ReduceOp.MAX, group=group.device_group
+            )
+
+
 def _tree_accept(
     *,
     verify_input: EagleVerifyInput,
@@ -948,6 +969,12 @@ def _tree_accept(
         init=not fused_verify,
     )
 
+    capture_mask = (
+        SUPPORTS_EXACT_NPU_TREE_ACCEPTANCE
+        and getattr(sampling_info, "sampling_mask_batch_indices", None) is not None
+        and verify_input.spec_input_type is SpecInputType.EAGLE_VERIFY
+    )
+    mask_target_probs = None
     # Sample tokens
     target_predict = None
     accept_lens = None
@@ -1152,6 +1179,8 @@ def _tree_accept(
             threshold_acc=get_spec().speculative_accept_threshold_acc,
             deterministic=True,
         )
+        if capture_mask:
+            mask_target_probs = target_probs
         del (
             target_probs,
             draft_probs,
@@ -1253,6 +1282,21 @@ def _tree_accept(
     # name no longer flips semantics mid-function (naming doc C2).
     if accept_lens is None:
         accept_lens = num_correct_drafts + 1
+    if capture_mask:
+        if not greedy and mask_target_probs is None:
+            raise RuntimeError(
+                "Missing target probabilities for the Ascend EAGLE sampling mask."
+            )
+        output = build_ascend_tree_sampling_mask(
+            sampling_info,
+            mask_target_probs,
+            predict,
+            accept_index,
+            accept_lens,
+            get_exec().features.sampling_mask_max_tokens,
+        )
+        sync_tree_sampling_mask_status(output.statuses)
+        logits_output.sampling_mask_output = output
     return predict, accept_lens, accept_index
 
 
