@@ -216,11 +216,15 @@ class ForwardSites:
             self.record(prepare_op(key, member), value)
 
 
+# The combined capture observer uses the same roots before entering Python.
+FORWARD_ROOTS = ("srt/models/", "srt/layers/")
+
+
 def return_candidate(key):
     path, _, name = key.partition("::")
     cls, _, method = name.partition(".")
     return (
-        path.startswith(("srt/models/", "srt/layers/"))
+        path.startswith(FORWARD_ROOTS)
         and path.endswith(".py")
         and cls.isidentifier()
         and method in ("forward", "forward_cuda", "forward_native")

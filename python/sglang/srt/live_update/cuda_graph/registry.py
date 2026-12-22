@@ -16,6 +16,7 @@ import collections
 import contextlib
 import functools
 import logging
+import sys
 import weakref
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Optional
@@ -126,6 +127,8 @@ class GraphEntry:
     # A missing tool ID or an older graph generation must not silently
     # contribute zero sites to an automatic operator transaction.
     observed_operators: dict = field(default_factory=dict, repr=False)
+    # Only clone-owned handles. Finalize once, before exposing this entry.
+    _operator_calls: tuple = field(default=(), repr=False)
 
     def exec(self) -> int:
         """The executable a replay of this graph launches."""
@@ -175,7 +178,7 @@ class GraphRegistry:
         self._observing_returns = False
         self._record_depth = 0
         self._observed_operators = {}
-        self._open_operators = {}
+        self._operator_calls = {}
 
     def arm(self) -> None:
         """Start copying templates; graphs captured before this have no copy and cannot be patched."""
@@ -191,13 +194,14 @@ class GraphRegistry:
     @contextlib.contextmanager
     def scope(self, tag: str, *, operators=None):
         from sglang.srt.live_update.cuda_graph.forward import (
+            FORWARD_ROOTS,
             STAGE_PREPARE,
             ForwardSites,
             return_op,
         )
         from sglang.srt.live_update.cuda_graph.forward_region import region_calls
         from sglang.srt.live_update.cuda_graph.observer import observe_returns
-        from sglang.srt.live_update.cuda_graph.operators import observe_operators
+        from sglang.srt.live_update.cuda_graph.operators import operator_hooks
 
         self.arm()
         outer = not self._tags
@@ -214,9 +218,9 @@ class GraphRegistry:
             with contextlib.ExitStack() as stack:
                 if outer:
                     stack.enter_context(observe_launches(self._record_triton))
-                    self._observed_operators = stack.enter_context(
-                        observe_operators(self, tuple(operators))
-                    )
+                    hooks = None
+                    if operators and hasattr(sys, "monitoring"):
+                        hooks = operator_hooks(self, tuple(operators))
                     sites = ForwardSites(self._record_boundary)
                     self._observing_returns = stack.enter_context(
                         observe_returns(
@@ -225,6 +229,8 @@ class GraphRegistry:
                                 return_op(key), value
                             ),
                             producers={STAGE_PREPARE: sites.prepared},
+                            operators=hooks,
+                            roots=FORWARD_ROOTS,
                             calls=functools.partial(
                                 region_calls,
                                 begin=self._begin_unary,
@@ -233,12 +239,14 @@ class GraphRegistry:
                             ),
                         )
                     )
+                    if self._observing_returns and hooks:
+                        self._observed_operators = hooks.keys
                 yield self
         finally:
             self._tags.pop()
             if outer:
                 self._observed_operators = {}
-                self._open_operators.clear()
+                self._operator_calls.clear()
                 self._observing_returns = False
                 self._pending_returns.clear()
                 self._unary_starts.clear()
@@ -247,21 +255,10 @@ class GraphRegistry:
                 self._pending_triton.clear()
 
     def observing_operators(self):
-        return (
-            not self._suspended
-            and not _GLOBAL_SUSPENDED
-            and torch.cuda.is_current_stream_capturing()
-        )
-
-    def begin_operator(self, raw, key):
-        self._open_operators.setdefault(int(raw), collections.Counter())[key] += 1
+        return not self._suspended and not _GLOBAL_SUSPENDED
 
     def reject_operator(self, raw, key, reason):
         self._pending_errors.setdefault(int(raw), {})[key] = reason
-
-    def add_operator(self, raw, site):
-        self._pending_sites.setdefault(int(raw), []).append(site)
-        self._open_operators[int(raw)][site.op] -= 1
 
     def _begin_unary(self, key, method, count, fn, arg):
         """Observe the original call without wrapping it or retaining its input."""
@@ -608,27 +605,51 @@ class GraphRegistry:
             logging.getLogger(__name__).warning("live_update.cuda_graph %s", msg)
 
     def _register_capture(self, g) -> None:
-        raw = driver.as_graph(g.raw_cuda_graph())
-        triton = self._pending_triton.pop(int(raw), None)
-        returns = self._pending_returns.pop(int(raw), {})
-        pending = self._pending_sites.pop(int(raw), ())
-        errors = self._pending_errors.pop(int(raw), {})
-        for key, count in self._open_operators.pop(int(raw), {}).items():
-            if count:
-                errors.setdefault(key, "incomplete operator observation")
+        handle = int(g.raw_cuda_graph())
+        triton = self._pending_triton.pop(handle, None)
+        returns = self._pending_returns.pop(handle, {})
+        pending = self._pending_sites.pop(handle, ())
+        errors = self._pending_errors.pop(handle, {})
+        calls = self._operator_calls.pop(handle, ())
         # Even a rejected site is still part of the original torch graph. Its
         # replay (including after undo) must never read recycled pinned storage.
-        tables = self._pending_tables.pop(int(raw), ())
+        tables = self._pending_tables.pop(handle, ())
         if tables:
             g._live_update_tables = tables
-        buffers = self._pending_host_buffers.pop(int(raw), ())
+        buffers = self._pending_host_buffers.pop(handle, ())
         if buffers:
             g._live_update_host_buffers = buffers
         if self._suspended or _GLOBAL_SUSPENDED:
             return
-        template = driver.clone(raw)
+        probe = calls[0].probe if calls and not pending else None
+        if probe:
+            template = probe.clone_graph(handle, driver.cu.CUgraph)
+        else:
+            raw = driver.as_graph(handle)
+            template = driver.clone(raw)
         try:
-            sites = self._resolve_sites(raw, template, pending, errors)
+            if calls and not pending:
+                clone = probe.clone_node if probe else driver.find_in_clone
+                target = int(template) if probe else template
+            deferred = []
+            for call in calls:
+                if call.last is None:
+                    errors.setdefault(call.op.key, "incomplete operator observation")
+                    continue
+                if not pending:
+                    call.last = clone(call.last, target)
+                    call.prior = (
+                        tuple(clone(n, target) for n in call.prior)
+                        if call.count > 1 and call.prior
+                        else ()
+                    )
+                deferred.append(call)
+            # Mixed captures must check ownership together while raw is live.
+            if pending:
+                sites = self._resolve_sites(raw, template, pending, errors, deferred)
+                deferred = []
+            else:
+                sites = []
             self._entries.append(
                 GraphEntry(
                     weakref.ref(g),
@@ -639,6 +660,7 @@ class GraphRegistry:
                     triton=triton or TritonCapture(),
                     forward_returns=dict(returns) if self._observing_returns else None,
                     observed_operators=self._observed_operators,
+                    _operator_calls=tuple(deferred),
                 )
             )
         except Exception:
@@ -646,7 +668,13 @@ class GraphRegistry:
             raise
 
     @staticmethod
-    def _resolve_sites(raw, template, pending, errors):
+    def _resolve_sites(raw, template, pending, errors, calls=()):
+        incident = None
+        if calls:
+            from sglang.srt.live_update.cuda_graph.operators import resolve_calls
+
+            extra, incident = resolve_calls(raw, calls, errors)
+            pending = [*pending, *extra]
         sites = []
         owners = collections.Counter(int(n) for s in pending for n in s.nodes)
         for site in pending:
@@ -677,12 +705,28 @@ class GraphRegistry:
                     else:
                         # Keep the original sync nodes and callbacks on the graph.
                         # Only the body is ever claimed, relaunched or spliced.
+                        links = None
+                        if incident is not None and len(nodes) > 1:
+                            # Each internal edge is indexed at both endpoints.
+                            links = {
+                                id(e): e
+                                for n in nodes
+                                for e in incident.get(int(n), ())
+                            }.values()
                         nodes = region_nodes(
-                            raw, nodes, site=site, preserve_boundaries=True
+                            raw,
+                            nodes,
+                            site=site,
+                            preserve_boundaries=True,
+                            incident=links,
                         )
                 except ValueError as exc:
                     errors[site.op] = str(exc)
                     continue
+            if raw is template:
+                site.nodes = nodes
+                sites.append(site)
+                continue
             sites.append(
                 replace(
                     site,
@@ -712,6 +756,12 @@ class GraphRegistry:
                 driver.destroy_graph(e.dormant)
             driver.destroy_graph(e.template)
         self._entries = alive
+        for e in alive:
+            if e._operator_calls:
+                e.sites = self._resolve_sites(
+                    e.template, e.template, (), e.record_errors, e._operator_calls
+                )
+                e._operator_calls = ()
         return alive
 
     def unpatchable(self) -> tuple[str, ...]:

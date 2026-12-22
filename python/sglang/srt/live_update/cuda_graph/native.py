@@ -4,12 +4,48 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import importlib.util
+import logging
 import os
 import subprocess
+import sysconfig
 import tempfile
 from pathlib import Path
 
 from sglang.srt.live_update.cuda_graph import driver
+
+
+@functools.lru_cache(maxsize=1)
+def load_boundary():
+    """Optional fast path for local monitoring; no PyTorch headers or nvcc."""
+    cuda = Path(os.getenv("CUDA_HOME") or os.getenv("CUDA_PATH") or "/usr/local/cuda")
+    try:
+        with tempfile.TemporaryDirectory(prefix="sglang-boundary-") as tmp:
+            lib = Path(tmp) / "_sgl_boundary.so"
+            subprocess.run(
+                [
+                    os.getenv("CXX") or "c++",
+                    "-std=c++17",
+                    "-O2",
+                    "-fPIC",
+                    "-shared",
+                    f"-I{cuda / 'include'}",
+                    f"-I{sysconfig.get_path('include')}",
+                    str(Path(__file__).with_name("boundary.cpp")),
+                    "-l:libcuda.so.1",
+                    "-o",
+                    str(lib),
+                ],
+                check=True,
+                timeout=30,
+            )
+            spec = importlib.util.spec_from_file_location("_sgl_boundary", lib)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+    except (OSError, subprocess.SubprocessError, ImportError) as exc:
+        logging.getLogger(__name__).warning("Using Python CUDA capture probes: %s", exc)
+        return None
 
 
 @functools.lru_cache(maxsize=1)

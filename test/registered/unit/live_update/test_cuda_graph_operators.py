@@ -1,5 +1,7 @@
 """Fail closed on missing observation, unsafe layouts or unrelated edits."""
 
+import sys
+import unittest
 from dataclasses import replace
 from pathlib import Path
 from types import CodeType, FunctionType, ModuleType, SimpleNamespace
@@ -7,14 +9,21 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.live_update.cuda_graph import driver, observer
 from sglang.srt.live_update.cuda_graph import operator_update as update
+from sglang.srt.live_update.cuda_graph import operators
 from sglang.srt.live_update.cuda_graph.operator_replay import (
     _run_stage,
     _unique_sites,
 )
 from sglang.srt.live_update.cuda_graph.operator_source import changed_operators
-from sglang.srt.live_update.cuda_graph.operators import Operator, dense_layout
-from sglang.srt.live_update.cuda_graph.recording import TensorMeta
+from sglang.srt.live_update.cuda_graph.operators import (
+    Operator,
+    OperatorCall,
+    dense_layout,
+)
+from sglang.srt.live_update.cuda_graph.recording import OpSite, TensorMeta
+from sglang.srt.live_update.cuda_graph.registry import GraphRegistry
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphAction,
     GraphPlan,
@@ -29,6 +38,117 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 def stage(x, out):
     out.copy_(x)
+
+
+class TestCaptureBoundaries(CustomTestCase):
+    def call(self, prior, last, count=2):
+        def meta(ptr):
+            return (ptr, (4,), (1,), torch.float16, 0)
+
+        return OperatorCall(
+            Operator("region", torch_region),
+            prior,
+            (meta(256),),
+            last,
+            count,
+            meta(512),
+        )
+
+    def setUp(self):
+        super().setUp()
+        for name, result in [
+            ("node_kind", "kernel"),
+            ("kernel_node_at", SimpleNamespace(name="pointwise")),
+            ("as_graph", 7),
+            ("clone", 8),
+        ]:
+            self.enterContext(patch.object(driver, name, return_value=result))
+        self.enterContext(
+            patch.object(driver, "find_in_clone", side_effect=lambda n, g: n + 10)
+        )
+        self.edges = self.enterContext(patch.object(driver, "edges"))
+
+    def test_resolve_once_on_clone(self):
+        class Graph:
+            def raw_cuda_graph(self):
+                return 7
+
+            def raw_cuda_graph_exec(self):
+                return 9
+
+        g = Graph()
+        registry = GraphRegistry()
+        registry._operator_calls[7] = [
+            self.call((), 2),
+            self.call((2,), 4),
+            self.call((4,), 5, 1),
+            self.call((), None, 0),
+        ]
+        registry._register_capture(g)
+        self.edges.assert_not_called()
+        self.edges.return_value = [
+            (13, 14, None),
+            (12, 13, None),
+            (11, 12, None),
+            (14, 15, None),
+        ]
+        (entry,) = registry.entries()
+        self.assertEqual([s.nodes for s in entry.sites], [(11, 12), (13, 14), (15,)])
+        self.assertIn("incomplete", entry.record_errors["region"])
+        self.assertIs(registry.entries()[0], entry)
+        self.edges.assert_called_once_with(8)
+
+    def test_reject_ambiguous_or_interior_edges(self):
+        for extra in ([(4, 2, None)], [(1, 4, None)], [(3, 1, None)]):
+            with self.subTest(extra=extra):
+                self.edges.return_value = [(1, 2, None), *extra]
+                errors = {}
+                sites = GraphRegistry._resolve_sites(
+                    7, 8, (), errors, [self.call((), 2)]
+                )
+                self.assertFalse(sites)
+                self.assertIn("region", errors)
+
+    def test_mixed_overlap(self):
+        self.edges.return_value = [(1, 2, None)]
+        errors = {}
+        GraphRegistry._resolve_sites(
+            7, 8, [OpSite("manual", (1,), (), {})], errors, [self.call((), 2)]
+        )
+        self.assertEqual(set(errors), {"manual", "region"})
+
+    @unittest.skipUnless(hasattr(sys, "monitoring"), "requires Python 3.12")
+    def test_shared_forward_and_operator_observer(self):
+        code = torch_region.__code__.replace(co_filename=observer._ROOT + "dual.py")
+        alias = FunctionType(code, globals())
+        op = Operator("region", alias)
+        registry = GraphRegistry()
+        returns = []
+        with (
+            patch.object(operators.native, "load_boundary", return_value=None),
+            patch.object(operators, "_stream", return_value=123),
+            patch.object(
+                operators, "_snapshot", return_value=(256, (4,), (1,), torch.float16, 0)
+            ),
+            patch.object(
+                operators, "_boundary", side_effect=[(7, 0, ()), (7, 2, (2,))]
+            ),
+            observer.observe_returns(
+                lambda key, fn: fn is code,
+                lambda key, value: returns.append(value),
+                operators=operators.operator_hooks(registry, (op,)),
+            ) as active,
+        ):
+            self.assertTrue(active)
+            result = alias(torch.ones(4))
+        self.assertEqual(len(returns), 1)
+        self.assertIs(returns[0], result)
+        (call,) = registry._operator_calls[7]
+        self.assertEqual((call.last, call.count), (2, 2))
+
+
+def torch_region(x):
+    return x.neg().abs()
 
 
 class TestOperators(CustomTestCase):

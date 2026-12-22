@@ -8,22 +8,15 @@ from __future__ import annotations
 
 import inspect
 import math
-import sys
-import threading
-from contextlib import contextmanager
 from dataclasses import dataclass
 from types import FunctionType
+from typing import Callable
 
 import torch
 
-from sglang.srt.live_update.cuda_graph import driver
-from sglang.srt.live_update.cuda_graph.recording import (
-    OpSite,
-    TensorMeta,
-    _freeze_value,
-    _Unfreezable,
-)
-from sglang.srt.live_update.cuda_graph.region_record import region_site
+from sglang.srt.live_update.cuda_graph import driver, native
+from sglang.srt.live_update.cuda_graph.recording import OpSite, TensorMeta
+from sglang.srt.live_update.cuda_graph.region_record import _frozen_region_site
 from sglang.srt.live_update.cuda_graph.spec import GraphUpdateRefused
 
 
@@ -106,68 +99,144 @@ def dense_layout(values, output):
     return tuple(layout)
 
 
-def _site(op, nodes, args, frozen, result):
-    if not nodes or any(driver.node_kind(n) != "kernel" for n in nodes):
-        raise GraphUpdateRefused("not a local kernel chain")
-    if op.output is None:
-        if not isinstance(result, torch.Tensor):
-            raise GraphUpdateRefused("expected a single tensor result")
-        site = region_site(op.key, nodes, args, result)
-        dense_layout((*site.args, *site.kwargs["out"]), None)
-        return site
-    if result is not None or len(nodes) != 1:
-        raise GraphUpdateRefused("expected a single output-buffer launch")
-    dense_layout(frozen, op.output)
-    return OpSite(op.key, nodes, frozen, {})
+def _snapshot(value):
+    """Flat positional ABI only. Never retain a tensor, storage or frame."""
+    if not isinstance(value, torch.Tensor):
+        if value is None or type(value) in (int, bool, float, str):
+            return value
+        raise ValueError("unsupported operator parameter")
+    # dense_layout checks the exact strides (stricter than is_contiguous)
+    # on the immutable snapshot before a site can be used.
+    if (
+        not value.is_cuda
+        or value.layout != torch.strided
+        or value.is_conj()
+        or value.is_neg()
+        or value.storage_offset()
+    ):
+        raise ValueError("unsupported tensor view")
+    return (
+        value.data_ptr(),
+        value.shape,
+        value.stride(),
+        value.dtype,
+        value.get_device(),
+    )
 
 
-def _frontier(stream):
+def _meta(value):
+    ptr, shape, stride, dtype, device = value
+    return TensorMeta(ptr, tuple(shape), stride, dtype, device)
+
+
+@dataclass(slots=True)
+class OperatorCall:
+    """Non-owning capture record. Only the two stream frontiers need cloning."""
+
+    op: Operator
+    prior: tuple
+    args: tuple
+    last: object = None
+    count: int = 0
+    result: tuple | None = None
+    probe: object = None
+
+    def chain(self, incoming):
+        # Node enumeration order isn't a CUDA guarantee. Walk back exactly
+        # the observed count, and prove we reached the original frontier.
+        nodes = [driver.cu.CUgraphNode(self.last) if self.probe else self.last]
+        for _ in range(self.count - 1):
+            parents = incoming.get(int(nodes[-1]), ())
+            if len(parents) != 1:
+                raise ValueError("ambiguous operator chain")
+            nodes.append(parents[0])
+        if self.count > 1 and sorted(
+            map(int, incoming.get(int(nodes[-1]), ()))
+        ) != sorted(map(int, self.prior)):
+            raise ValueError("operator frontier changed")
+        return tuple(reversed(nodes))
+
+    def site(self, nodes):
+        if any(driver.node_kind(n) != "kernel" for n in nodes):
+            raise ValueError("not a local kernel chain")
+        args = tuple(_meta(a) if type(a) is tuple else a for a in self.args)
+        if self.op.output is None:
+            out = _meta(self.result)
+            dense_layout((*args, out), None)
+            return _frozen_region_site(self.op.key, nodes, args, (out,))
+        dense_layout(args, self.op.output)
+        return OpSite(self.op.key, nodes, args, {})
+
+
+def resolve_calls(graph, calls, errors):
+    """One edge snapshot for all multi-launch regions, including side edges."""
+    incoming, incident = {}, None
+    if any(c.count > 1 for c in calls):
+        incident = {}
+        for edge in driver.edges(graph):
+            src, dst, _ = edge
+            incoming.setdefault(int(dst), []).append(src)
+            incident.setdefault(int(src), []).append(edge)
+            incident.setdefault(int(dst), []).append(edge)
+    sites = []
+    for call in calls:
+        try:
+            sites.append(call.site(call.chain(incoming)))
+        except (GraphUpdateRefused, ValueError) as exc:
+            errors[call.op.key] = str(exc)
+    return sites, incident
+
+
+def _boundary(stream):
     """The immediate predecessor(s) of the next launch on this stream."""
     cu = driver.cu
     status, _, graph, deps, _, count = driver.ok(
         cu.cuStreamGetCaptureInfo(cu.CUstream(stream)), "cuStreamGetCaptureInfo"
     )
     if int(status) != int(cu.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE):
-        raise GraphUpdateRefused("lost operator capture")
-    return graph, tuple(deps or ())[:count]
+        return None
+    return int(graph), driver.node_count(graph), tuple(deps[:count]) if count else ()
 
 
-@contextmanager
-def observe_operators(registry, operators):
-    """Observe actual calls, including imported aliases, without monkey-patching.
+_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+_device = getattr(torch._C, "_cuda_getDevice", None)
 
-    Local monitoring events exist only during capture. Entries without an
-    observer are not evidence of absence. Never steal a debugger's tool ID.
-    """
+
+def _stream():
+    return torch.cuda.current_stream().cuda_stream
+
+
+@dataclass(slots=True)
+class OperatorHooks:
+    codes: dict
+    keys: dict
+    begin: Callable
+    finish: Callable
+    clear: Callable
+    probe: object
+
+
+def operator_hooks(registry, operators):
+    """Callbacks for the capture's existing PY_START/PY_RETURN observer."""
     selected = {op.fn.__code__: op for op in operators}
     keys = {op.key: (op.fn, op.fn.__code__, op.output) for op in operators}
     if len(selected) != len(operators) or len(keys) != len(operators):
         raise ValueError("ambiguous operator registration")
-    mon = getattr(sys, "monitoring", None)
-    if not selected or mon is None:
-        yield {}
-        return
-    for tid in (3, 4):
-        try:
-            mon.use_tool_id(tid, "sglang.graph.operators")
-            break
-        except ValueError:
-            continue
-    else:
-        yield {}
-        return
-
-    owner = threading.get_ident()
+    probe = native.load_boundary()
+    boundary = probe.boundary if probe else _boundary
+    get_stream = _raw_stream if _device and probe else None
     pending = {}
 
-    def start(code, offset):
-        if threading.get_ident() != owner or not registry.observing_operators():
+    def start(code, frame):
+        if not registry.observing_operators():
             return
-        stream = torch.cuda.current_stream().cuda_stream
-        raw, frontier = _frontier(stream)
+        stream = get_stream(_device()) if get_stream else _stream()
+        info = boundary(stream)
+        if info is None:
+            return
+        raw, count, frontier = info
         op = selected[code]
-        registry.begin_operator(raw, op.key)
-        frame = sys._getframe(1)
+        calls = registry._operator_calls.setdefault(raw, [])
         try:
             if (
                 code is not op.fn.__code__
@@ -176,68 +245,53 @@ def observe_operators(registry, operators):
             ):
                 raise GraphUpdateRefused("unbound operator globals or closure")
             local = frame.f_locals
-            args = tuple(local[k] for k in code.co_varnames[: code.co_argcount])
-            for v in args:
-                if isinstance(v, torch.Tensor) and (
-                    v.layout != torch.strided
-                    or v.is_conj()
-                    or v.is_neg()
-                    or v.storage_offset() != 0
-                    or not v.is_contiguous()
-                ):
-                    raise GraphUpdateRefused("unsupported tensor view")
-            frozen = _freeze_value(args)
-            # Avoid two full graph walks per layer for single-launch stages.
-            before = (
-                {int(n) for n in driver.nodes(raw)}
-                if op.output is None
-                else (driver.node_count(raw), {int(n) for n in frontier})
-            )
-            pending[id(frame)] = raw, stream, before, args, frozen
-        except (GraphUpdateRefused, _Unfreezable, ValueError, KeyError) as exc:
+            if code.co_argcount == 1:
+                value = local[code.co_varnames[0]]
+                args = (value,)
+                frozen = (_snapshot(value),)
+            else:
+                args = tuple([local[k] for k in code.co_varnames[: code.co_argcount]])
+                frozen = tuple(map(_snapshot, args))
+            call = OperatorCall(op, frontier, frozen, probe=probe)
+            calls.append(call)
+            pending[id(frame)] = raw, stream, count, args, call
+        except (GraphUpdateRefused, ValueError, KeyError) as exc:
             registry.reject_operator(raw, op.key, str(exc) or "unsupported operator")
 
-    def finish(code, offset, result):
-        if threading.get_ident() != owner:
-            return
-        record = pending.pop(id(sys._getframe(1)), None)
+    def finish(frame, result):
+        record = pending.pop(id(frame), None)
         if record is None:
             return
-        raw, stream, before, args, frozen = record
-        op = selected[code]
+        raw, stream, before, args, call = record
+        op = call.op
         try:
-            graph, frontier = _frontier(stream)
+            info = boundary(stream)
             if (
-                torch.cuda.current_stream().cuda_stream != stream
-                or int(graph) != int(raw)
-                or _freeze_value(args) != frozen
+                (get_stream(_device()) if get_stream else _stream()) != stream
+                or info is None
+                or info[0] != raw
             ):
                 raise GraphUpdateRefused("capture or operator layout changed")
+            for index, arg in enumerate(args):
+                if _snapshot(arg) != call.args[index]:
+                    raise GraphUpdateRefused("capture or operator layout changed")
+            count = info[1] - before
+            frontier = info[2]
+            if (
+                count < 1
+                or len(frontier) != 1
+                or (call.prior and int(frontier[0]) in map(int, call.prior))
+            ):
+                raise GraphUpdateRefused("expected a new stream-local launch")
             if op.output is None:
-                nodes = tuple(n for n in driver.nodes(raw) if int(n) not in before)
-            else:
-                count, prior = before
-                if (
-                    driver.node_count(raw) != count + 1
-                    or len(frontier) != 1
-                    or int(frontier[0]) in prior
-                ):
-                    raise GraphUpdateRefused("expected one new stream-local launch")
-                nodes = frontier
-            registry.add_operator(raw, _site(op, nodes, args, frozen, result))
-        except (GraphUpdateRefused, _Unfreezable, ValueError) as exc:
+                if not isinstance(result, torch.Tensor):
+                    raise ValueError("expected a single tensor result")
+                call.result = _snapshot(result)
+            elif result is not None or count != 1:
+                raise ValueError("expected a single output-buffer launch")
+            call.count = count
+            call.last = frontier[0]
+        except (GraphUpdateRefused, ValueError) as exc:
             registry.reject_operator(raw, op.key, str(exc) or "unsupported result")
 
-    try:
-        mon.register_callback(tid, mon.events.PY_START, start)
-        mon.register_callback(tid, mon.events.PY_RETURN, finish)
-        for code in selected:
-            mon.set_local_events(tid, code, mon.events.PY_START | mon.events.PY_RETURN)
-        yield keys
-    finally:
-        for code in selected:
-            mon.set_local_events(tid, code, 0)
-        mon.register_callback(tid, mon.events.PY_START, None)
-        mon.register_callback(tid, mon.events.PY_RETURN, None)
-        mon.free_tool_id(tid)
-        pending.clear()
+    return OperatorHooks(selected, keys, start, finish, pending.clear, probe)
