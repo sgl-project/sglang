@@ -1,8 +1,10 @@
-"""Cancellation contracts for the shared multimodal worker harness."""
+"""Cancellation and resource lifetimes for the shared multimodal worker harness."""
 
 import asyncio
+import gc
 import threading
 import unittest
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 
 from sglang.srt.multimodal.processors.executor import run_media_batch
@@ -27,6 +29,88 @@ class _TrackingExecutor(ThreadPoolExecutor):
         future = super().submit(*args, **kwargs)
         self.submitted.set()
         return future
+
+
+class _Media:
+    def __init__(self, refs):
+        refs.append(weakref.ref(self))
+
+
+class TestRunMediaBatchCleanup(unittest.IsolatedAsyncioTestCase, CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        # Automatic collection could hide a traceback cycle.
+        if gc.isenabled():
+            gc.disable()
+            self.addCleanup(gc.enable)
+
+    async def test_failure_releases_readers_and_sibling_frames(self):
+        """A failed batch must not keep either reader or a successful result alive."""
+        for path in ("direct", "admitted", "selection"):
+            with self.subTest(path=path):
+                await self._check_failed_batch(path)
+
+    async def _check_failed_batch(self, path):
+        refs = []
+
+        def decode(reader, fail):
+            if fail:
+                raise ValueError("bad video")
+            return _Media(refs)
+
+        def select_admission(reader, fail):
+            # A selection error reaches gather without a worker raising it.
+            if path == "selection" and fail:
+                raise ValueError("selection failed")
+            return admission if path == "admitted" else None
+
+        # One worker guarantees the first decode succeeds before the second runs.
+        with ThreadPoolExecutor(1) as pool, ThreadPoolExecutor(1) as admission:
+            # assertRaises clears traceback frames and can mask retention.
+            try:
+                await run_media_batch(
+                    pool,
+                    decode,
+                    [(_Media(refs), False), (_Media(refs), True)],
+                    select_admission_executor=select_admission,
+                )
+            except ValueError as exc:
+                expected = "selection failed" if path == "selection" else "bad video"
+                self.assertEqual(str(exc), expected)
+            else:
+                self.fail("batch failure did not propagate")
+
+        await asyncio.sleep(0)  # Release the event loop's last callback.
+        self.assertEqual([ref() for ref in refs], [None, None, None])
+
+    async def test_cancellation_releases_reader_and_frames(self):
+        """Frames produced while draining a cancelled request must be freed."""
+        refs = []
+        started = threading.Event()
+        release = threading.Event()
+
+        def decode(reader):
+            started.set()
+            if not release.wait(3):
+                raise TimeoutError("test did not release decode worker")
+            return _Media(refs)
+
+        with ThreadPoolExecutor(1) as pool:
+            task = asyncio.create_task(run_media_batch(pool, decode, [(_Media(refs),)]))
+            await _wait_thread_event(started)
+            task.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            else:
+                self.fail("cancellation did not propagate")
+            del task
+
+        await asyncio.sleep(0)
+        self.assertEqual([ref() for ref in refs], [None, None])
 
 
 class TestRunMediaBatchCancellation(unittest.IsolatedAsyncioTestCase, CustomTestCase):

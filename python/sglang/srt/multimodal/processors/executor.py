@@ -55,7 +55,12 @@ async def run_media_batch(
     def run_admitted(executor, args):
         future = executor.submit(run_if_pending, args)
         loop.call_soon_threadsafe(register_submitted, future)
-        return future.result()
+        try:
+            return future.result()
+        finally:
+            # Here and in run_one, the future owns the exception whose
+            # traceback points back to this frame.
+            future = None
 
     async def run_one(args):
         if stop.is_set():
@@ -73,7 +78,10 @@ async def run_media_batch(
         else:
             future = admission_executor.submit(run_admitted, executor, args)
         register_submitted(future)
-        return await asyncio.wrap_future(future)
+        try:
+            return await asyncio.wrap_future(future)
+        finally:
+            future = None
 
     batch = asyncio.gather(
         *(run_one(args) for args in arguments), return_exceptions=True
@@ -87,14 +95,22 @@ async def run_media_batch(
             if cancelled is None:
                 cancel_pending()
             cancelled = exc
-    if cancelled is not None:
-        raise cancelled
-    if first_failure is not None:
-        raise first_failure
-    for result in results:
-        if isinstance(result, BaseException):
-            raise result
-    return results
+
+    try:
+        if cancelled is not None:
+            raise cancelled
+        if first_failure is not None:
+            raise first_failure
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        return results
+    finally:
+        # Workers have drained. A traceback through this frame must not keep
+        # the exception and the other videos' decoded frames alive until GC.
+        submitted.clear()
+        batch = results = result = None
+        first_failure = cancelled = None
 
 
 class _WorkerState(threading.local):
