@@ -18,7 +18,7 @@ from sglang.srt.observability.metrics_collector import (
 from sglang.srt.observability.scheduler_stage_metrics import (
     FORWARD_OVERLAP_CATEGORIES,
 )
-from sglang.srt.utils import kill_process_tree
+from sglang.srt.utils import is_cpu, kill_process_tree
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cpu_ci,
@@ -34,7 +34,7 @@ from sglang.test.test_utils import (
 
 register_cuda_ci(est_time=146, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=32, suite="base-b-test-1-gpu-small-amd")
-register_cpu_ci(est_time=8, stage="nightly", runner_config="cpu-intel-ut")
+register_cpu_ci(est_time=240, stage="nightly", runner_config="cpu-intel-ut")
 
 _MODEL_NAME = "Qwen/Qwen3-0.6B"
 _GRAPH_PHASES = {
@@ -115,7 +115,8 @@ class TestEnableMetrics(CustomTestCase):
     ):
         with (
             envs.SGLANG_ENABLE_METRICS_DP_ATTENTION.override(True),
-            envs.SGLANG_ENABLE_METRICS_DEVICE_TIMER.override(True),
+            # torch.cpu.Event does not support enable_timing.
+            envs.SGLANG_ENABLE_METRICS_DEVICE_TIMER.override(not is_cpu()),
             envs.SGLANG_TEST_RETRACT.override(True),
         ):
             launch_args = [
@@ -245,8 +246,6 @@ class TestEnableMetrics(CustomTestCase):
         metrics_to_check = [
             ("sglang:realtime_tokens_total", {"mode": "prefill_compute"}),
             ("sglang:realtime_tokens_total", {"mode": "decode"}),
-            ("sglang:forward_execution_seconds_total", {"category": "extend"}),
-            ("sglang:forward_execution_seconds_total", {"category": "decode"}),
             ("sglang:scheduler_process_cpu_seconds_total", {}),
             ("sglang:process_cpu_seconds_total", {"component": "tokenizer"}),
             ("sglang:weight_memory_usage_gb", {"model_name": _MODEL_NAME}),
@@ -259,12 +258,19 @@ class TestEnableMetrics(CustomTestCase):
             ("sglang:startup_time_seconds", {"phase": "kv_cache_allocation"}),
             ("sglang:startup_time_seconds", {"phase": "scheduler_e2e"}),
             ("sglang:startup_time_seconds", {"phase": "tokenizer_e2e"}),
-            ("sglang:startup_cuda_graph_time_seconds", {"phase": "decode"}),
             (
                 "sglang:request_time_per_output_token_seconds_count",
                 {"is_streaming": "true"},
             ),
         ]
+        if not is_cpu():
+            metrics_to_check.extend(
+                [
+                    ("sglang:forward_execution_seconds_total", {"category": "extend"}),
+                    ("sglang:forward_execution_seconds_total", {"category": "decode"}),
+                    ("sglang:startup_cuda_graph_time_seconds", {"phase": "decode"}),
+                ]
+            )
         _check_metrics_positive(self, metrics, metrics_to_check)
 
         # Reuse this serving fixture; the overlap mix depends on the workload.

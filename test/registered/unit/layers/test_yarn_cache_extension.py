@@ -12,6 +12,17 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cpu_ci(est_time=8, stage="nightly", runner_config="cpu-intel-ut")
 
 
+@pytest.fixture(scope="module", autouse=True)
+def single_threaded_cpu():
+    # Keep CPU trig evaluation consistent for bitwise comparisons across cache sizes.
+    previous = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(previous)
+
+
 @pytest.mark.parametrize("kind", ("yarn", "deepseek_yarn", "mrope"))
 @pytest.mark.parametrize("factor", (1.0, 2.0))
 @pytest.mark.parametrize("dtype", (torch.float32, torch.float16, torch.bfloat16))
