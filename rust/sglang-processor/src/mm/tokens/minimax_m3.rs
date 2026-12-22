@@ -109,12 +109,18 @@ fn parse_effective_max_pixels(mm_process_config: Option<&Value>) -> EffectiveMax
     let Some(cfg) = mm_process_config else {
         return EffectiveMaxPixels::Unknown;
     };
-    let max_pixels = cfg
-        .get("image")
-        .and_then(|img| img.get("max_pixels"))
-        .and_then(Value::as_u64)
-        .filter(|&v| v > 0);
-    EffectiveMaxPixels::Known(max_pixels)
+    let Some(val) = cfg.get("image").and_then(|img| img.get("max_pixels")) else {
+        return EffectiveMaxPixels::Known(None);
+    };
+    if val.is_null() {
+        return EffectiveMaxPixels::Known(None);
+    }
+    // Python's full image processor requires an integer `max_pixels` (floats
+    // like `156800.0` and strings like `"156800"` are rejected).
+    match val.as_u64() {
+        Some(v) if v > 0 => EffectiveMaxPixels::Known(Some(v)),
+        _ => EffectiveMaxPixels::Unknown,
+    }
 }
 
 /// Exact MiniMax-M3 visual token count (grid tokens + 2 boundary tokens), or
@@ -468,6 +474,43 @@ mod tests {
                 compute(size, Some(&opts), &cfg),
                 TokenComputation::Heuristic {
                     reason: FallbackReason::UnknownPreprocessingRules,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn server_max_pixels_normalizes_exact_floats_and_degrades_invalid_values() {
+        let size = Some(ImageSize {
+            width: 2240,
+            height: 1120,
+        });
+        let mm_cfg = json!({"image": {"max_pixels": 156800}});
+        let cfg = MiniMaxM3VisionConfig {
+            patch_size: 14,
+            merge_size: 2,
+            max_pixels: parse_effective_max_pixels(Some(&mm_cfg)),
+        };
+        assert_eq!(compute(size, None, &cfg), TokenComputation::Exact(202));
+        for invalid in [
+            json!(156800.0),
+            json!("156800"),
+            json!(156800.5),
+            json!("bad"),
+            json!(0),
+            json!(-1),
+        ] {
+            let mm_cfg = json!({"image": {"max_pixels": invalid}});
+            let cfg = MiniMaxM3VisionConfig {
+                patch_size: 14,
+                merge_size: 2,
+                max_pixels: parse_effective_max_pixels(Some(&mm_cfg)),
+            };
+            assert!(matches!(
+                compute(size, None, &cfg),
+                TokenComputation::Heuristic {
+                    reason: FallbackReason::MissingProcessorConfig,
                     ..
                 }
             ));

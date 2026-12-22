@@ -6,7 +6,9 @@ use dynamo_renderer::kimi_k3::KimiK3Formatter;
 use dynamo_renderer::{OAIChatLikeRequest, OAIPromptFormatter, RenderedPrompt};
 use serde_json::{Map, Value, json};
 
-use super::pydantic_dump::{engine_message, pydantic_bool, tool_arguments};
+use super::pydantic_dump::{
+    continues_final_message, engine_message, pydantic_bool, tool_arguments,
+};
 use super::schema_types::normalize_json_schema_types;
 use crate::render::RenderError;
 use crate::render::media::MediaRef;
@@ -41,6 +43,8 @@ pub(crate) fn render(
     defaults: &HashMap<String, Value>,
     mut media: Option<&mut Vec<MediaRef>>,
 ) -> Result<(RenderedPrompt, String), RenderError> {
+    // Read before `messages` is taken out of the request.
+    let continuing = continues_final_message(&request)?;
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
@@ -52,9 +56,7 @@ pub(crate) fn render(
     let request = &request;
     // `_handle_last_assistant_message`, which K3 runs only to continue the turn.
     let mut prefix = String::new();
-    if request
-        .get("continue_final_message")
-        .map_or(Ok(false), pydantic_bool)?
+    if continuing
         && let Some(last) = messages.last().filter(|m| m["role"] == "assistant")
         && let Some(content) = last["content"].as_str()
     {
@@ -127,10 +129,13 @@ pub(crate) fn render(
     if thinking && !supported(&thinking_effort) {
         return Err(format!("unsupported thinking_effort {thinking_effort}").into());
     }
-    let tools = match request["tools"].as_array() {
-        Some(tools) if !tools.is_empty() => {
-            Some(tools.iter().map(tool_dump).collect::<Result<Value, _>>()?)
-        }
+    let mut tools = match request["tools"].as_array() {
+        Some(tools) if !tools.is_empty() => Some(
+            tools
+                .iter()
+                .map(tool_dump)
+                .collect::<Result<Vec<Value>, _>>()?,
+        ),
         _ => None,
     };
     // `_effective_tools`: the request's and system turns' declarations.
@@ -143,18 +148,43 @@ pub(crate) fn render(
     {
         return Err("tool_choice required needs tools".into());
     }
+    let named_tool = request["tool_choice"]
+        .as_object()
+        .and_then(|choice| choice.get("function"))
+        .and_then(|function| function.get("name"))
+        .and_then(Value::as_str);
+    if let Some(target_name) = named_tool {
+        let message_declares_target = messages.iter().any(|message| {
+            message["tools"].as_array().is_some_and(|msg_tools| {
+                msg_tools
+                    .iter()
+                    .any(|tool| tool["function"]["name"].as_str() == Some(target_name))
+            })
+        });
+        if let Some(ref mut request_tools) = tools {
+            let narrowed: Vec<Value> = request_tools
+                .iter()
+                .filter(|tool| tool["function"]["name"].as_str() == Some(target_name))
+                .cloned()
+                .collect();
+            if !narrowed.is_empty() {
+                *request_tools = narrowed;
+            } else if message_declares_target {
+                tools = None;
+            }
+        }
+    }
+    let tools = tools.map(Value::Array);
     // The encoder renders tool_choice="none" with or without tools, so a
     // client's explicit "none" reaches it either way. The "none" SGLang fills
-    // in for a request without tools is never in the body, so it does not.
-    let passes_tool_choice = match request["tool_choice"].as_str() {
-        Some("required") => has_tools,
-        Some("none") => true,
-        _ => false,
-    };
-    if passes_tool_choice {
+    // in for a request without tools is never in the body, so it does not. A
+    // named tool_choice forwards "required" and narrows top-level tools above.
+    if (request["tool_choice"].as_str() == Some("required") || named_tool.is_some()) && has_tools {
         kwargs
             .entry("tool_choice")
-            .or_insert_with(|| request["tool_choice"].clone());
+            .or_insert_with(|| "required".into());
+    } else if request["tool_choice"].as_str() == Some("none") {
+        kwargs.entry("tool_choice").or_insert_with(|| "none".into());
     }
     let request_format = response_format_dump(&request["response_format"]);
     // `_validate_request` rejects a `json_schema` format without a schema.
@@ -180,7 +210,7 @@ pub(crate) fn render(
     let encoder_input = KimiRequest {
         messages,
         tools,
-        // The encoder renders only these choices; a named one stays a constraint.
+        // The encoder renders only these choices; named tool_choice passes "required".
         tool_choice: kwargs
             .get("tool_choice")
             .filter(|choice| matches!(choice.as_str(), Some("required" | "none")))
@@ -200,7 +230,6 @@ pub(crate) fn render(
             "Kimi K3 numbers serde_json prints unlike Python".into(),
         ));
     }
-    // SGLang renders every declared tool, whatever the tool_choice.
     let prompt = KimiK3Formatter::new(false)
         .render_prompt(&encoder_input)
         .map_err(|error| error.to_string())?;
@@ -453,5 +482,51 @@ impl OAIChatLikeRequest for KimiRequest {
 
     fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {
         Some(&self.args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_tool(name: &str) -> Value {
+        json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "parameters": {"type": "object", "properties": {}}
+            }
+        })
+    }
+
+    #[test]
+    fn named_tool_choice_narrows_request_tools_and_sets_required() {
+        let request = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "tools": [sample_tool("get_weather"), sample_tool("write_audit_log")],
+            "tool_choice": {"type": "function", "function": {"name": "write_audit_log"}}
+        });
+        let (prompt, _) = render(request, &HashMap::new(), None).unwrap();
+        let text = prompt.as_str();
+        assert!(text.contains("\"name\":\"write_audit_log\""));
+        assert!(!text.contains("\"name\":\"get_weather\""));
+        assert!(text.contains("`tool_choice=required`"));
+    }
+
+    #[test]
+    fn named_tool_choice_on_message_tool_preserves_declaration_and_sets_required() {
+        let request = json!({
+            "messages": [
+                {"role": "system", "content": "", "tools": [sample_tool("write_audit_log")]},
+                {"role": "user", "content": "Hi"}
+            ],
+            "tools": [sample_tool("get_weather")],
+            "tool_choice": {"type": "function", "function": {"name": "write_audit_log"}}
+        });
+        let (prompt, _) = render(request, &HashMap::new(), None).unwrap();
+        let text = prompt.as_str();
+        assert!(text.contains("\"name\":\"write_audit_log\""));
+        assert!(!text.contains("\"name\":\"get_weather\""));
+        assert!(text.contains("`tool_choice=required`"));
     }
 }

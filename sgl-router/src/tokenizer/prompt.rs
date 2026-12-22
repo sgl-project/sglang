@@ -8,8 +8,7 @@ use crate::discovery::ModelId;
 /// full chat-template renders, and raw-text fallback extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenSource {
-    /// Caller supplied `input_ids` directly; the engine skips chat rendering
-    /// and does not extract images from `messages`.
+    /// Caller supplied `input_ids` directly.
     CallerInputIds,
     /// Router rendered the full chat template (with `image_placeholders` media
     /// placeholder tokens; 0 for text-only chats).
@@ -32,6 +31,9 @@ pub struct RequestTokens {
     pub rendered_from_chat: bool,
     /// Origin of `ids` for request-level token accounting.
     pub source: TokenSource,
+    /// For `TokenSource::CallerInputIds`, the length of each contiguous run of
+    /// image placeholder tokens in `ids` (empty for other sources).
+    pub caller_placeholder_runs: Vec<usize>,
 }
 
 /// Whether the caller pre-tokenized the prompt (`input_ids` present and not
@@ -64,11 +66,13 @@ pub(crate) fn request_tokens_for_worker(
         // else yields none, leaving validation to the engine.
         let ids: Vec<u32> = serde::Deserialize::deserialize(&value["input_ids"]).ok()?;
         let prompt_token_count = ids.len();
+        let caller_placeholder_runs = count_placeholder_runs(&ids, tokenizers.media_token_ids());
         return Some(RequestTokens {
             ids,
             prompt_token_count,
             rendered_from_chat: false,
             source: TokenSource::CallerInputIds,
+            caller_placeholder_runs,
         });
     }
     if tokenizers.has_chat_formatter(&model_id.0)
@@ -84,6 +88,7 @@ pub(crate) fn request_tokens_for_worker(
                 source: TokenSource::RenderedChat {
                     image_placeholders: encoded.image_placeholders,
                 },
+                caller_placeholder_runs: Vec::new(),
             });
         }
     }
@@ -95,6 +100,7 @@ pub(crate) fn request_tokens_for_worker(
         prompt_token_count,
         rendered_from_chat: false,
         source: TokenSource::ExtractedTextFallback,
+        caller_placeholder_runs: Vec::new(),
     })
 }
 
@@ -172,4 +178,25 @@ pub(crate) fn extract_prompt_text_from_value(v: &serde_json::Value) -> Option<St
         return Some(s.to_string());
     }
     None
+}
+
+/// Return the length of each contiguous run of image placeholder tokens in `ids`.
+pub(crate) fn count_placeholder_runs(ids: &[u32], media_token_ids: &[u32]) -> Vec<usize> {
+    if media_token_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut runs = Vec::new();
+    let mut current = 0usize;
+    for &id in ids {
+        if media_token_ids.contains(&id) {
+            current += 1;
+        } else if current > 0 {
+            runs.push(current);
+            current = 0;
+        }
+    }
+    if current > 0 {
+        runs.push(current);
+    }
+    runs
 }
