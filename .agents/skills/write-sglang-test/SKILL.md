@@ -87,7 +87,7 @@ When unsure, follow where similar tests are registered and raise the choice in t
 
 Use the lightest runner that meets the test's needs; the suite for each need is in [test/README.md, Choosing a Suite](../../../test/README.md#choosing-a-suite). Beyond that table:
 
-- **JIT kernel correctness for B200 / SM100 paths**: `stage="base-b-kernel-unit", runner_config="4-gpu-b200"`.
+- **JIT kernel correctness**: `stage="base-b-kernel-unit", runner_config="1-gpu-small"` (SM120). Add `1-gpu-large` (H100) only when the kernel under test has an SM90-specific path (wgmma, warp-specialized TMA, FA3, DeepGEMM or FlashMLA SM90 kernels, a Hopper-only branch) or needs more than 32 GB, and `4-gpu-b200` for SM100 paths.
 - **Multi-GPU** only when the test needs several GPUs.
 
 ## All CI Suites
@@ -227,8 +227,9 @@ register_cuda_ci(
     est_time=80, stage="base-b", runner_config="1-gpu-small", disabled="flaky - see #12345 until YYYY-MM-DD"
 )
 
-# Kernel correctness (test/registered/kernels/ops/<group>/) and benchmarks
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+# Kernel correctness (test/registered/kernels/ops/<group>/) and benchmarks;
+# 1-gpu-large only for SM90-specific paths (see Choosing a Runner)
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_cuda_ci(est_time=6, stage="base-b-kernel-benchmark", runner_config="1-gpu-large")
 
 # Diffusion: the kind is part of the stage

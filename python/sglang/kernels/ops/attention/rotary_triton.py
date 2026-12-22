@@ -10,6 +10,117 @@ import triton.language as tl
 
 
 @triton.jit
+def _native_bf16_rope_tensor(
+    x_ptr,
+    out_ptr,
+    row,
+    stride: tl.constexpr,
+    heads: tl.constexpr,
+    cos,
+    sin,
+    HD: tl.constexpr,
+    RD: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.arange(0, BLOCK)
+    dim = offsets % HD
+    mask = offsets < heads * HD
+    x = tl.load(x_ptr + row * stride + offsets, mask=mask, other=0).to(tl.float32)
+    partner_dim = tl.where(dim < RD // 2, dim + RD // 2, dim - RD // 2)
+    partner = tl.load(
+        x_ptr + row * stride + offsets - dim + partner_dim,
+        mask=mask & (dim < RD),
+        other=0,
+    ).to(tl.float32)
+    # utils.apply_rotary_emb is eager BF16: EACH product rounds before add/sub.
+    # A fp32 FMA (or rounding only the output) is a different contract.
+    a = (x * cos).to(tl.bfloat16).to(tl.float32)
+    b = (partner * sin).to(tl.bfloat16).to(tl.float32)
+    rotated = tl.where(dim < RD // 2, a - b, a + b)
+    tl.store(
+        out_ptr + row * heads * HD + offsets, tl.where(dim < RD, rotated, x), mask=mask
+    )
+
+
+@triton.jit
+def _native_bf16_rope(
+    Q,
+    K,
+    QOut,
+    KOut,
+    Cache,
+    Positions,
+    QS: tl.constexpr,
+    KS: tl.constexpr,
+    PS: tl.constexpr,
+    QH: tl.constexpr,
+    KH: tl.constexpr,
+    HD: tl.constexpr,
+    RD: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    pos = tl.load(Positions + row * PS)
+    lane = tl.arange(0, BLOCK) % HD % (RD // 2)
+    cos = tl.load(Cache + pos * RD + lane).to(tl.bfloat16).to(tl.float32)
+    sin = tl.load(Cache + pos * RD + RD // 2 + lane).to(tl.bfloat16).to(tl.float32)
+    if QH:
+        _native_bf16_rope_tensor(Q, QOut, row, QS, QH, cos, sin, HD, RD, BLOCK)
+    _native_bf16_rope_tensor(K, KOut, row, KS, KH, cos, sin, HD, RD, BLOCK)
+
+
+def native_bf16_rope(
+    positions: torch.Tensor,
+    query: torch.Tensor | None,
+    key: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    head_size: int = 256,
+    rotary_dim: int = 64,
+) -> tuple[torch.Tensor | None, torch.Tensor]:
+    """Text-only neox RoPE with eager BF16 product rounding, optionally K-only.
+
+    CUDA BF16 [tokens, heads * 256], rotary_dim=64; rows may be strided.
+    Inputs are not modified. Outputs are contiguous, as in MRoPE.forward_native.
+    No attention-backend or block/verify-width assumption is made.
+    """
+    assert head_size == 256 and rotary_dim == 64
+    assert positions.ndim == 1 and positions.dtype in (torch.int32, torch.int64)
+    assert cos_sin_cache.is_contiguous() and cos_sin_cache.shape[1] == rotary_dim
+    assert cos_sin_cache.device == key.device == positions.device
+    for x in (key,) if query is None else (query, key):
+        assert x.is_cuda and x.dtype == torch.bfloat16 and x.ndim == 2
+        assert x.shape[0] == positions.numel() and x.shape[1] % head_size == 0
+        assert x.stride(1) == 1 and x.device == key.device
+    qh = 0 if query is None else query.shape[1] // head_size
+    kh = key.shape[1] // head_size
+    q_out = (
+        None
+        if query is None
+        else torch.empty_like(query, memory_format=torch.contiguous_format)
+    )
+    k_out = torch.empty_like(key, memory_format=torch.contiguous_format)
+    if key.shape[0]:
+        _native_bf16_rope[(key.shape[0],)](
+            query,
+            key,
+            q_out,
+            k_out,
+            cos_sin_cache,
+            positions,
+            0 if query is None else query.stride(0),
+            key.stride(0),
+            positions.stride(0),
+            qh,
+            kh,
+            head_size,
+            rotary_dim,
+            triton.next_power_of_2(max(qh, kh) * head_size),
+            enable_fp_fusion=False,
+        )
+    return q_out, k_out
+
+
+@triton.jit
 def _triton_mrope_forward_fused(
     q_ptr,
     k_ptr,
