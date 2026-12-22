@@ -978,6 +978,12 @@ class LogitsProcessor(nn.Module):
             beam_normalizer = None
             if self.beam_trie_output_head is None:
                 logits = self._get_logits(pruned_states, lm_head, logits_metadata)
+                if envs.SGLANG_LIVE_UPDATE_CUDA_GRAPH.get():
+                    from sglang.srt.live_update.cuda_graph.forward import (
+                        record_post_logits,
+                    )
+
+                    record_post_logits(logits)
             else:
                 from sglang.srt.beam_search.trie_output_head import beam_trie_logits
 

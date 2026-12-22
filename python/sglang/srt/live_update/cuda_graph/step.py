@@ -175,16 +175,29 @@ def _check_limit(name: str, value: int) -> None:
 class GraphStep:
     """Own the local plan and rollback history. No method initiates a rank vote."""
 
-    def __init__(self, updater: Optional[CudaGraphUpdater] = None):
+    def __init__(
+        self,
+        updater: Optional[CudaGraphUpdater] = None,
+        *,
+        global_refs_fn: Optional[Callable[[], collections.Counter]] = None,
+        global_unpatchable_fn: Optional[Callable[[], tuple[str, ...]]] = None,
+    ):
         if updater is None:
             # The updater's probes use rank coordination. Keep the import out of module initialization.
             from sglang.srt.live_update.cuda_graph.updater import CudaGraphUpdater
 
             updater = CudaGraphUpdater()
         self.updater = updater
+        self._global_refs_fn = global_refs_fn
+        self._global_unpatchable_fn = global_unpatchable_fn
         self.graph_plan: Optional[GraphPlan] = None
         self.rollback_error: Optional[str] = None
         self._receipts: list[GraphReceipt] = []
+
+    @property
+    def receipts(self) -> tuple[GraphReceipt, ...]:
+        """Read-only view of unretired receipts on this step."""
+        return tuple(self._receipts)
 
     def decide(
         self,
@@ -192,9 +205,15 @@ class GraphStep:
         plan: Plan,
         swaps: Optional[Sequence[GraphSwap]] = None,
         edits: Sequence[TopologyEdit] = (),
+        verified_unused_modules: Sequence[int] = (),
     ) -> GraphPlan:
         """This rank's graph action for ``plan``, before anything changes."""
-        self.graph_plan = self.updater.plan(plan=plan, swaps=swaps, edits=edits)
+        self.graph_plan = self.updater.plan(
+            plan=plan,
+            swaps=swaps,
+            edits=edits,
+            verified_unused_modules=verified_unused_modules,
+        )
         return self.graph_plan
 
     def agree(self, plans: Sequence[GraphPlan]) -> GraphPlan:
@@ -325,12 +344,21 @@ class GraphStep:
 
     def _module_refs(self) -> dict[int, collections.Counter]:
         """One snapshot for the entire release pass, valid only on this idle rank."""
-        reasons = self.updater.registry.unpatchable()
+        reasons = (
+            self._global_unpatchable_fn()
+            if self._global_unpatchable_fn is not None
+            else self.updater.registry.unpatchable()
+        )
         if reasons:
             raise GraphUpdateRefused("; ".join(reasons))
         gc.collect()  # discard graphs held only by garbage before scanning templates
         modules = collections.defaultdict(collections.Counter)
-        for func, n in self.references().items():
+        refs = (
+            self._global_refs_fn()
+            if self._global_refs_fn is not None
+            else self.references()
+        )
+        for func, n in refs.items():
             modules[driver.func_module(func)][func] += n
         return modules
 

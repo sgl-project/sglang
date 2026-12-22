@@ -1,23 +1,24 @@
 """No GPU required: lifetime, source boundaries and specialization coverage."""
 
 import gc
+import hashlib
 import json
+import linecache
 import sys
 import unittest
 import weakref
-from types import SimpleNamespace
+from contextlib import nullcontext
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
-import msgspec
 import torch
-
-from sglang.srt.live_update.cuda_graph import driver, local_mapping
+from sglang.srt.live_update.cuda_graph import driver, local_mapping, triton_moe
 from sglang.srt.live_update.cuda_graph.probe import (
     build_route_warp_swaps,
     build_triton_moe_swaps,
     is_local_route_warp,
 )
-from sglang.srt.live_update.cuda_graph.registry import GraphRegistry
+from sglang.srt.live_update.cuda_graph.registry import GraphRegistry, OpSite
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphUpdateRefused,
     KernelCommunication,
@@ -65,6 +66,66 @@ def _manifest(**changes):
 
 
 class TestGraphLocalJit(CustomTestCase):
+    def test_probe_source_identity_is_independent_of_staging_directory(self):
+        src = SOURCE.replace(b"def ", b"@triton.jit\ndef ")
+        live = ModuleType(MOE_MODULE)
+        live.triton = SimpleNamespace(jit=lambda fn: fn)
+
+        def probe(path, data):
+            digest = hashlib.sha256(data).hexdigest()
+            with triton_moe.staged_moe_kernels(src, data, path, digest) as candidate:
+                fn = candidate.fused_moe_kernel
+                filename = fn.__code__.co_filename
+                self.assertEqual("".join(linecache.getlines(filename)), data.decode())
+            self.assertNotIn(filename, linecache.cache)
+            return filename, fn
+
+        with patch.dict(sys.modules, {MOE_MODULE: live}):
+            one, old = probe("stage1/moe.py", src)
+            two, fresh = probe("stage2/moe.py", src)
+            three, _ = probe("stage2/moe.py", src.replace(b"return a", b"return a+1"))
+        self.assertEqual(one, two)
+        self.assertNotEqual(two, three)
+        self.assertIsNot(old, fresh)
+
+    def test_prepare_uses_dtypes_and_never_runs_candidate(self):
+        name = "_moe_sum_reduce_kernel"
+        src = SOURCE.replace(b"def ", b"@triton.jit\ndef ")
+        live = ModuleType(MOE_MODULE)
+        jit = Mock(side_effect=AssertionError("kernel launched"))
+        live.triton = SimpleNamespace(jit=lambda fn: jit)
+        meta = triton_moe.TensorMeta(1234, (2, 4), (4, 1), torch.bfloat16, 0)
+        cap = TritonCapture()
+        cap.launches[1, GRID, (), (("num_warps", 4),)] = (
+            name,
+            (meta, 4, 2, 1, meta, 8, 1.0),
+        )
+        entry = SimpleNamespace(triton=cap)
+        with (
+            patch.dict(sys.modules, {MOE_MODULE: live}),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(torch.cuda, "device", return_value=nullcontext()),
+            patch.object(triton_moe, "scratch_value", side_effect=AssertionError),
+        ):
+            future = triton_moe.start_moe_warmup(
+                src, src, "staged.py", "abc", [entry, entry]
+            )
+            self.assertIs(getattr(future.result(timeout=5), name), jit)
+            jit.warmup.assert_called_once_with(
+                torch.bfloat16, 4, 2, 1, torch.bfloat16, 8, 1.0, grid=GRID, num_warps=4
+            )
+            jit.assert_not_called()
+            self.assertNotIn("_sglang_moe_probe_abc", sys.modules)
+            self.assertNotIn("staged.py", linecache.cache)
+            with (
+                patch.object(torch.cuda, "current_device", return_value=1),
+                self.assertRaisesRegex(GraphUpdateRefused, "unsupported Triton warmup"),
+            ):
+                triton_moe.start_moe_warmup(src, src, "staged.py", "abc", [entry])
+            cap.incomplete.add(MOE_MODULE)
+            with self.assertRaisesRegex(GraphUpdateRefused, "unrecordable"):
+                triton_moe.start_moe_warmup(src, src, "staged.py", "abc", [entry])
+
     def test_capture_owns_compiled_kernel_until_template_destroyed(self):
         class Graph:
             def raw_cuda_graph(self):
@@ -182,21 +243,79 @@ class TestGraphLocalJit(CustomTestCase):
                     (None,) * 33, {"A_OUTPUT_SLICES": 1, flag: True}, "fused_moe_kernel"
                 )
 
+    def test_scratch_capture_restores_stream_and_registry_after_errors(self):
+        reg = GraphRegistry()
+        graph = Mock()
+        out = torch.ones(1)
+
+        def fail():
+            self.assertTrue(reg._suspended)
+            raise ValueError("bad launcher")
+
+        with (
+            patch.object(local_mapping, "get_registry", return_value=reg),
+            patch.object(torch.cuda, "synchronize"),
+            patch.object(torch.cuda, "CUDAGraph", return_value=graph),
+            patch.object(torch.cuda, "Stream"),
+            patch.object(torch.cuda, "stream", return_value=nullcontext()),
+            patch.object(driver, "as_graph"),
+            patch.object(driver, "kernel_nodes", return_value=[Mock()]),
+            patch.object(driver, "node_count", return_value=2),
+        ):
+            with self.assertRaisesRegex(ValueError, "bad launcher"):
+                local_mapping._capture_scratch(fail, out)
+            graph.capture_end.assert_called_once()
+            self.assertFalse(reg._suspended)
+            with self.assertRaisesRegex(GraphUpdateRefused, "replaced"):
+                local_mapping._capture_scratch(lambda: out.clone(), out)
+            with self.assertRaisesRegex(GraphUpdateRefused, "single"):
+                local_mapping._capture_scratch(lambda: out, out)
+            self.assertEqual(graph.capture_begin.call_count, 3)
+            self.assertEqual(graph.capture_end.call_count, 3)
+            self.assertFalse(reg._suspended)
+
+    def test_same_launch_replays_again_on_a_new_sample(self):
+        mapping = local_mapping.LocalMapping([(1, LAUNCH)])
+        nodes = [
+            SimpleNamespace(name="same_symbol", func=f, launch=LAUNCH) for f in (1, 3)
+        ]
+        graphs = [Mock(), Mock()]
+        probes = list(zip(graphs, nodes))
+        out = torch.ones(1)
+        with (
+            patch.object(
+                local_mapping, "_capture_scratch", side_effect=probes * 2
+            ) as capture,
+            patch.object(driver, "as_graph", side_effect=lambda raw: raw),
+            patch.object(
+                local_mapping, "_replay_matches", side_effect=[True, False]
+            ) as replay,
+        ):
+            mapping.check(lambda: out, lambda: out.clone())
+            self.assertEqual(capture.call_count, 2)
+            template, node, ref, got, want = replay.call_args.args
+            self.assertIs(template, graphs[0].raw_cuda_graph.return_value)
+            self.assertIs(node, nodes[0])
+            self.assertEqual(ref, KernelRef(name="same_symbol", func=3))
+            self.assertIs(got, out)
+            self.assertTrue(torch.equal(want, out))
+            with self.assertRaisesRegex(GraphUpdateRefused, "differs"):
+                mapping.check(lambda: out, lambda: out.clone())
+            self.assertEqual(capture.call_count, 4)
+            self.assertEqual(replay.call_count, 2)
+
     def test_require_all_handles_and_unique_target(self):
         mapping = local_mapping.LocalMapping([(1, LAUNCH), (2, LAUNCH)])
 
         def check(old, new, bad=()):
-            def verified(swap, *args):
-                return msgspec.structs.replace(
-                    swap, canary_verified=True, mismatches=bad
-                )
-
             probes = [
-                [(KernelRef(name="same_symbol", func=f), LAUNCH)] for f in (old, new)
+                (Mock(), SimpleNamespace(name="same_symbol", func=f, launch=LAUNCH))
+                for f in (old, new)
             ]
             with (
-                patch.object(local_mapping, "probe", side_effect=probes),
-                patch.object(local_mapping, "verify_swap", side_effect=verified),
+                patch.object(local_mapping, "_capture_scratch", side_effect=probes),
+                patch.object(driver, "as_graph"),
+                patch.object(local_mapping, "_replay_matches", return_value=not bad),
             ):
                 mapping.check(lambda: torch.ones(1), lambda: torch.ones(1))
 
@@ -208,7 +327,38 @@ class TestGraphLocalJit(CustomTestCase):
         with self.assertRaisesRegex(GraphUpdateRefused, "differs"):
             check(2, 5, ("0",))
         check(2, 5)
-        self.assertEqual([s.new.func for s in mapping.finish()], [3, 5])
+        swaps = mapping.finish(paths=(MOE_PATH, MOE_PATH))
+        self.assertEqual([s.new.func for s in swaps], [3, 5])
+        self.assertTrue(all(s.covered_kernel_paths == (MOE_PATH,) for s in swaps))
+
+    def test_mixed_inventory_scopes_node_handles_to_each_template(self):
+        reg = GraphRegistry()
+        site = OpSite(op="gate", nodes=(1,), args=(), kwargs={}, region_signature="sig")
+        entries = [
+            SimpleNamespace(template=1, sites=[site], record_errors={}),
+            SimpleNamespace(template=2, sites=[], record_errors={}),
+        ]
+
+        # The same numeric handle in another template is not part of gate.
+        def kernels(template):
+            name, func = ("neg", 7) if template == 1 else ("moe", 8)
+            return [SimpleNamespace(node=1, name=name, func=func, launch=LAUNCH)]
+
+        with (
+            patch.object(reg, "entries", return_value=entries),
+            patch.object(reg, "unpatchable", return_value=()),
+            patch.object(driver, "kernel_nodes", side_effect=kernels),
+            patch.object(driver, "edges", return_value=[]),
+        ):
+            inv = reg.inventory(checked_kernels=["moe"], regions=["gate"])
+            self.assertEqual(inv.region_kernel_funcs, {"gate": (7,)})
+            self.assertEqual(inv.kernel_launches, {"moe": ((8, LAUNCH),)})
+            entries[1].sites.append(site)
+            inv = reg.inventory(checked_kernels=["moe"], regions=["gate"])
+            self.assertEqual(inv.region_kernel_funcs, {"gate": (7, 8)})
+            entries[1].sites.append(site)
+            inv = reg.inventory(checked_kernels=["moe"], regions=["gate"])
+            self.assertIn("overlapping", inv.region_errors["gate"])
 
     def test_reject_mixed_or_unresolved_route_builds(self):
         self.assertTrue(is_local_route_warp(_manifest()))

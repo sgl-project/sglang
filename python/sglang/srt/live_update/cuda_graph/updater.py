@@ -30,6 +30,7 @@ from sglang.srt.live_update.cuda_graph.kernel_swap import activation_site
 from sglang.srt.live_update.cuda_graph.op_swap import stage_launch
 from sglang.srt.live_update.cuda_graph.planner import (
     launch_coverage_error,
+    mixed_region_error,
     plan_graph_update,
 )
 from sglang.srt.live_update.cuda_graph.recording import OpSite
@@ -113,9 +114,13 @@ class _Installed:
     new_exec: int
     old_sites: list[OpSite]
     old_scratch: dict[str, torch.Tensor] = field(repr=False)
+    _released: bool = False
 
     def release_previous(self):
         """Release only displaced resources, not the registry's current generation."""
+        if self._released:
+            return
+        self._released = True
         if self.old_exec:
             driver.destroy_exec(self.old_exec)
         elif self.entry.graph() is not None and self.entry.dormant is None:
@@ -338,6 +343,7 @@ class CudaGraphUpdater:
         plan: Plan,
         swaps: Optional[Sequence[GraphSwap]] = None,
         edits: Sequence[TopologyEdit] = (),
+        verified_unused_modules: Sequence[int] = (),
     ) -> GraphPlan:
         try:
             inventory = self.inventory(swaps or (), edits=edits)
@@ -347,9 +353,23 @@ class CudaGraphUpdater:
                 swaps=swaps,
                 edits=edits,
             )
+        except GraphUpdateRefused as exc:
+            return GraphPlan(action=GraphAction.RECAPTURE, reasons=(str(exc),))
+        if verified_unused_modules and gp.action is not GraphAction.RECAPTURE:
+            if inventory.unpatchable:
+                return GraphPlan(
+                    action=GraphAction.RECAPTURE, reasons=inventory.unpatchable
+                )
+            import msgspec
+
+            merged = tuple(
+                sorted(set(gp.source_modules) | set(verified_unused_modules))
+            )
+            gp = msgspec.structs.replace(gp, source_modules=merged)
+        try:
             if gp.op_swaps:
                 _check_op_communication(self.registry.entries(), gp.op_swaps)
-            if gp.source_modules or (gp.swaps and gp.op_swaps):
+            if gp.source_modules or (gp.swaps and (gp.op_swaps or gp.region_swaps)):
                 _check_source_coverage(self.registry.entries(), gp)
         except GraphUpdateRefused as exc:
             gp = GraphPlan(action=GraphAction.RECAPTURE, reasons=(str(exc),))
@@ -421,14 +441,15 @@ class CudaGraphUpdater:
                     raise GraphUpdateRefused("stale op PATCH: unverified PDL input")
         if gp.region_swaps and (
             gp.action is not GraphAction.REINSTANTIATE
-            or gp.swaps
-            or gp.edits
             or gp.op_swaps
             or len({s.region for s in gp.region_swaps}) != len(gp.region_swaps)
         ):
             raise GraphUpdateRefused(
                 "region swaps require a disjoint REINSTANTIATE plan"
             )
+        if gp.region_swaps:
+            if reason := mixed_region_error(gp.swaps, gp.region_swaps, gp.edits):
+                raise GraphUpdateRefused(reason)
         if any(s.private_modules is not None for s in gp.region_swaps):
             _check_private_coverage(entries, gp.region_swaps)
         impls = op_impls or {}
@@ -445,6 +466,12 @@ class CudaGraphUpdater:
                 for s in e.sites
                 if s.op == name and bool(s.region_signature) == region
             ]
+            if (
+                not region
+                and swap.expected_sites is not None
+                and len(pairs) != swap.expected_sites
+            ):
+                raise GraphUpdateRefused(f"op {name}: stale forward site count")
             if region and swap.schedule_only:
                 if name in impls or any(name in e.record_errors for e in entries):
                     raise GraphUpdateRefused(
@@ -607,7 +634,7 @@ class CudaGraphUpdater:
         entries = self.registry.entries()
         if gp.op_swaps:
             _check_op_communication(entries, gp.op_swaps)
-        if gp.source_modules or (gp.swaps and gp.op_swaps):
+        if gp.source_modules or (gp.swaps and (gp.op_swaps or gp.region_swaps)):
             _check_source_coverage(entries, gp)
         tmp_graphs, relaunch, workspaces = self._relaunch_ops(gp, entries, op_impls)
         receipt.scratch_bytes = sum(
@@ -852,7 +879,7 @@ class CudaGraphUpdater:
         receipt._installs.clear()
         receipt._patched.clear()
         if failed:
-            raise RuntimeError(
+            raise GraphRollbackError(
                 f"undo left {len(failed)} graphs stale ({', '.join(sorted(set(failed)))}); they need a recapture"
             )
 
@@ -958,9 +985,7 @@ class CudaGraphUpdater:
             reason = launch_coverage_error(gp.swaps, name, launches)
             if reason:
                 raise GraphUpdateRefused(reason)
-        serialized = {
-            e.kernel.name for e in gp.edits if e.kind is EditKind.SERIALIZE_INPUTS
-        }
+        serialized = [e.kernel for e in gp.edits if e.kind is EditKind.SERIALIZE_INPUTS]
         for swap in gp.swaps:
             nodes = [k for _, ks in hits for k in ks if _matches(k, swap.old)]
             if not nodes:
@@ -984,7 +1009,10 @@ class CudaGraphUpdater:
             reasons += arguments.swap_incompatibilities(
                 old, new, name=swap.new.name, smem=smem, block=block
             )
-            if not swap.pdl_safe and swap.new.name not in serialized:
+            if not swap.pdl_safe and not any(
+                ref == swap.new or (not ref.func and ref.name == swap.new.name)
+                for ref in serialized
+            ):
                 targets = {int(k.node) for k in nodes}
                 prog = sum(
                     1
@@ -1004,6 +1032,7 @@ class CudaGraphUpdater:
     ) -> int:
         """Apply the swaps, then the topology edits, to ``template``; returns the nodes changed."""
         n = 0
+        serialize = set()
         if targets is None:
             targets = driver.kernel_nodes(template) if gp.swaps else ()
         for k in targets:
@@ -1018,7 +1047,13 @@ class CudaGraphUpdater:
                 k.node,
                 arguments.node_params(k, args, func=swap.new.func, launch=swap.launch),
             )
+            if gp.region_swaps and any(e.kernel == swap.new for e in gp.edits):
+                serialize.add(int(k.node))
             n += 1
+        if gp.region_swaps and gp.edits:
+            # Only derived SERIALIZE_INPUTS edits are allowed. The target
+            # function may already be in use elsewhere, including in a region.
+            return n + topology.serialize_inputs(template, serialize)
         if gp.edits:
             ks = driver.kernel_nodes(template)
             for edit in gp.edits:

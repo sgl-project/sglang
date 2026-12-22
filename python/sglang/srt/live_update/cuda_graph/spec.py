@@ -261,6 +261,8 @@ class KernelSwap(msgspec.Struct, frozen=True, kw_only=True):
     verified_pdl: Optional[tuple[int, int, int]] = None
     # Rank-local old CUmodules for an adapter switching entire builds, not just one op.
     source_modules: tuple[int, ...] = ()
+    # Only verified, retained mappings can cover a source in a mixed transaction.
+    covered_kernel_paths: tuple[str, ...] = ()
 
 
 class OpSwap(msgspec.Struct, frozen=True, kw_only=True):
@@ -291,6 +293,9 @@ class OpSwap(msgspec.Struct, frozen=True, kw_only=True):
     covered_kernel_paths: tuple[str, ...] = ()
     # For a build switch, every recorded kernel must belong to this adapter.
     source_modules: tuple[int, ...] = ()
+    # A verified forward slot cannot be dropped as unused: another slot may
+    # claim the same function, but covers a different part of its edit.
+    expected_sites: Optional[int] = None
 
     def stage_refusal(self, signatures: Sequence[str]) -> Optional[str]:
         if self.stage_launches is None:
@@ -351,6 +356,8 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
     verified_variants: dict[str, tuple[str, ...]] = {}
     # Opt into the reviewed ATen 2.15 scratch reduction ABI only.
     canonicalize_aten: bool = False
+    # A matching layout does not prove all automatic forward calls survived.
+    expected_sites: Optional[int] = None
 
     def accepts_launch(self, signature: str, launch: str) -> bool:
         return signature in self.verified and (
@@ -389,6 +396,8 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
             return "canary failed: " + ", ".join(self.mismatches)
         if not signatures:
             return "no recorded region"
+        if self.expected_sites is not None and len(signatures) != self.expected_sites:
+            return "stale region site count"
         if self.schedule_only and (
             self.covered_kernel_paths or self.preserve_internal_pdl
         ):
@@ -536,6 +545,8 @@ class GraphInventory(msgspec.Struct, frozen=True, kw_only=True):
     # One per recorded call. A single invalid call disqualifies the whole region.
     region_signatures: dict[str, tuple[str, ...]] = {}
     region_errors: dict[str, str] = {}
+    # Missing means not inspected, not an empty region. Used only for mixed plans.
+    region_kernel_funcs: dict[str, tuple[int, ...]] = {}
     # Why the template copies cannot stand for the executables; any reason forces RECAPTURE.
     unpatchable: tuple[str, ...] = ()
 

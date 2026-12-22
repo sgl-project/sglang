@@ -26,6 +26,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     KernelSwap,
     Launch,
     OpSwap,
+    RegionSwap,
     TopologyEdit,
     communication_error,
     split_swaps,
@@ -56,6 +57,46 @@ def launch_coverage_error(
         launch not in checked[func] for func, launch in launches
     ):
         return f"{name}: missing canary or stale kernel specialization"
+    return None
+
+
+def mixed_region_error(
+    kernels: Sequence[KernelSwap],
+    regions: Sequence[RegionSwap],
+    edits: Sequence[TopologyEdit],
+) -> Optional[str]:
+    """Only exact local repoints may share a clone with region splices."""
+    if not kernels:
+        return "topology edits with regions" if edits else None
+    if any(r.schedule_only or r.private_modules is not None for r in regions):
+        return "schedule or private regions require isolation"
+    sources = {s.old.func for s in kernels}
+    if len(sources) != len(kernels) or any(
+        s.communication is not KernelCommunication.LOCAL
+        or not s.old.func
+        or not s.new.func
+        or (s.old.func != s.new.func and s.new.func in sources)
+        or not s.canary_verified
+        or s.mismatches
+        or not s.verified_launches
+        or not s.covered_kernel_paths
+        or not s.launcher_unchanged
+        or s.launch is not None
+        for s in kernels
+    ):
+        return "mixed regions require verified local kernel specializations"
+    paths = {p for s in kernels for p in s.covered_kernel_paths}
+    if any(paths.intersection(r.covered_kernel_paths) for r in regions):
+        return "overlapping region and kernel sources"
+    # The planner may need to serialize inputs to the freshly repointed
+    # kernels. No independent topology change may target a spliced node.
+    if any(
+        e.kind is not EditKind.SERIALIZE_INPUTS
+        or e.communication is not KernelCommunication.LOCAL
+        or not any(not s.pdl_safe and e.kernel == s.new for s in kernels)
+        for e in edits
+    ):
+        return "unrelated topology edit with regions"
     return None
 
 
@@ -187,6 +228,13 @@ def plan_graph_update(
             votes.append((GraphAction.RECAPTURE, f"op {op_swap.op}: {reason}"))
             continue
         n = inventory.op_sites.get(op_swap.op, 0)
+        if op_swap.expected_sites is not None and (
+            not op_swap.canary_verified or not n or n != op_swap.expected_sites
+        ):
+            votes.append(
+                (GraphAction.RECAPTURE, f"op {op_swap.op}: incomplete verified sites")
+            )
+            continue
         if op_swap.stage_launches is not None:
             signatures = inventory.stage_signatures.get(op_swap.op, ())
             reason = inventory.stage_errors.get(op_swap.op) or op_swap.stage_refusal(
@@ -227,19 +275,32 @@ def plan_graph_update(
         else:
             votes.append((GraphAction.PATCH, f"{n} recorded sites of op {op_swap.op}"))
     if region_swaps:
-        # A second edit could refer to a node that the splice deletes. Keep v1 transactions disjoint.
         if (
-            kernels
-            or edits
+            edits
             or op_swaps
             or len({s.region for s in region_swaps}) != len(region_swaps)
         ):
             votes.append((GraphAction.RECAPTURE, "mixed or duplicate region edits"))
+        if kernels:
+            reason = mixed_region_error(kernels, region_swaps, kept_edits)
+            if reason or len(kept_swaps) != len(kernels):
+                votes.append(
+                    (GraphAction.RECAPTURE, reason or "missing mixed kernel launch")
+                )
+            targets = {s.old.func for s in kernels}
+            for region in region_swaps:
+                funcs = inventory.region_kernel_funcs.get(region.region)
+                if funcs is None or targets.intersection(funcs):
+                    votes.append(
+                        (
+                            GraphAction.RECAPTURE,
+                            f"region {region.region}: kernel disjointness not proven",
+                        )
+                    )
         covered_paths = {p for s in region_swaps for p in s.covered_kernel_paths}
+        covered_paths.update(p for s in kept_swaps for p in s.covered_kernel_paths)
         if set(plan.kernel_paths) - covered_paths:
-            votes.append(
-                (GraphAction.RECAPTURE, "kernel edit outside verified regions")
-            )
+            votes.append((GraphAction.RECAPTURE, "kernel edit outside verified swaps"))
         for swap in region_swaps:
             name = swap.region
             signatures = inventory.region_signatures.get(name, ())

@@ -145,17 +145,25 @@ def _commit(
     if gp.release_graphs:
         return out  # the prototype stops here; RankUpdater would release and recapture
 
+    binding = None
+
     def apply():
+        nonlocal binding
         if _rank() == p.get("fail_apply_on_rank", -1):
             raise GraphUpdateRefused("forced apply failure (fail_apply_on_rank)")
+        # Resolve under the same failure vote as the graph install. An invalid
+        # symbol on one rank must not leave the other ranks with extra receipts.
+        if site and site[0]:
+            module, attr = _resolve(site[0])
+            target, name = _resolve(site[1])
+            binding = module, attr, getattr(module, attr), getattr(target, name)
         return step.rebuild()
 
     receipt = rank.agree_apply_results(step, apply, gather=_gather)
-    if site and site[0]:
-        module, attr = _resolve(site[0])
-        new_module, new_attr = _resolve(site[1])
-        _SITES.append((module, attr, getattr(module, attr)))
-        setattr(module, attr, getattr(new_module, new_attr))
+    if binding is not None:
+        module, attr, previous, replacement = binding
+        setattr(module, attr, replacement)
+        _SITES.append((module, attr, previous))
     else:
         _SITES.append(None)
     return dict(out, applied=True, receipt=receipt.summary())

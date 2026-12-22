@@ -10,13 +10,15 @@ os.environ.setdefault("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
 
 import msgspec  # noqa: E402
 import torch  # noqa: E402
-
 from sglang.kernels.ops.activation.activation import (  # noqa: E402
     gelu_tanh_and_mul,
     silu_and_mul,
 )
 from sglang.srt.live_update.cuda_graph import driver, rank, rpc  # noqa: E402
-from sglang.srt.live_update.cuda_graph.capture import CapturedNode, _warmup_key  # noqa: E402
+from sglang.srt.live_update.cuda_graph.capture import (  # noqa: E402
+    CapturedNode,
+    _warmup_key,
+)
 from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     ReplayCheck,
     probe,
@@ -377,6 +379,22 @@ class TestGraphCoordination(CustomTestCase):
         self.assertEqual(step.pending, 1)
         self.assertIs(step.undo(), previous)
 
+    def test_missing_binding_participates_in_apply_and_cleanup_votes(self):
+        step = GraphStep(Mock())
+        step.graph_plan = GraphPlan(action=GraphAction.PATCH)
+        bindings = SimpleNamespace(active="original")
+        with (
+            patch.object(rpc, "_SITES", []),
+            patch.object(rpc, "_resolve", side_effect=lambda key: (bindings, key)),
+            patch.object(rpc, "_gather", side_effect=lambda x: [x, None]) as vote,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "commit undone.*missing"):
+                rpc._commit(step, step.graph_plan, {}, site=("active", "missing"))
+            self.assertEqual(vote.call_count, 2)
+            self.assertEqual((step.pending, len(rpc._SITES)), (0, 0))
+            self.assertEqual(bindings.active, "original")
+            step.updater.apply.assert_not_called()
+
     def test_removed_rpc_options_cannot_publish_a_swap(self):
         step = GraphStep(Mock())
         with (
@@ -470,6 +488,182 @@ class TestGraphSafety(CustomTestCase):
             communication=KernelCommunication.LOCAL,
         )
 
+    def test_automatic_forward_return_replay_and_undo(self):
+        self._exercise_forward_boundary(interior=False)
+
+    def test_automatic_ffn_input_replay_and_undo(self):
+        import sys
+
+        if sys.version_info[:2] != (3, 12):
+            self.skipTest("requires the reviewed CPython 3.12 CALL layout")
+        self._exercise_forward_boundary(interior=True)
+
+    def test_automatic_unary_region_replay_and_undo(self):
+        import sys
+
+        if sys.version_info[:2] != (3, 12):
+            self.skipTest("requires the reviewed CPython 3.12 CALL layout")
+        self._exercise_forward_boundary(interior=False, region=True)
+
+    def test_automatic_gate_region_replay_and_undo(self):
+        import sys
+
+        if sys.version_info[:2] != (3, 12):
+            self.skipTest("requires the reviewed CPython 3.12 CALL layout")
+        self._exercise_forward_boundary(interior=False, region=True, gate=True)
+
+    def test_automatic_paired_region_replay_and_undo(self):
+        import sys
+
+        if sys.version_info[:2] != (3, 12):
+            self.skipTest("requires the reviewed CPython 3.12 CALL layout")
+        self._exercise_forward_boundary(
+            interior=False, region=True, gate=True, paired=True
+        )
+
+    def _exercise_forward_boundary(
+        self, *, interior, region=False, gate=False, paired=False
+    ):
+        import sys
+
+        from sglang.srt.live_update import recorder
+        from sglang.srt.live_update.cuda_graph import observer
+        from sglang.srt.live_update.cuda_graph.forward import (
+            STAGE_PREPARE,
+            forward_swaps,
+            prepare_op,
+            return_op,
+        )
+        from sglang.srt.live_update.plan import FunctionPlan, Level, Plan
+
+        if not hasattr(sys, "monitoring"):
+            self.skipTest("live update requires Python 3.12")
+        root = observer._ROOT
+        path = "srt/layers/example.py"
+        key = path + "::Layer.forward"
+        old = """class Layer:
+    def forward(self, x):
+        y = x.neg()
+        return y
+"""
+        new = old.replace("return y", "y.add_(3)\n        return y")
+        if region:
+            new = old.replace("x.neg()", "x.tanh()\n        y.neg_()")
+        if gate:
+            old = old.replace(
+                "y = x.neg()",
+                "g = x.sigmoid()\n        t = g.mul(x)\n        y = t.neg()",
+            )
+            new = old.replace("g.mul(x)", "g.sub(x)\n        t.tanh_()")
+            if paired:
+                new = new.replace("y = t.neg()", "y = t.abs()\n        y.neg_()")
+        ns = {}
+        if interior:
+            producer = """class StageBoundary:
+    def prepare(self, x, batch):
+        return x + 1
+"""
+            exec(compile(producer, root + STAGE_PREPARE.split("::")[0], "exec"), ns)
+            old = """class Layer:
+    def forward(self, hidden_states, forward_batch=None):
+        hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
+        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        y = hidden_states.neg()
+        return y
+"""
+            new = old.replace(
+                "y = hidden_states.neg()",
+                "hidden_states.mul_(2)\n        y = hidden_states.neg()",
+            ).replace(
+                "hidden_states = self.ffn_boundary",
+                "hidden_states.mul_(3)\n        hidden_states = self.ffn_boundary",
+            )
+        exec(compile(old, root + path, "exec"), ns)  # noqa: S102 - fixed fixture
+        layer = ns["Layer"]()
+        if interior:
+            layer.attn_boundary = layer.ffn_boundary = ns["StageBoundary"]()
+        x = torch.arange(32, device="cuda", dtype=torch.float32).view(2, 16)
+        layer.forward(x)
+        g = torch.cuda.CUDAGraph()
+        self.addCleanup(g.reset)
+        with (
+            get_registry().scope("decode"),
+            torch.cuda.graph(g),
+        ):
+            a = layer.forward(x)
+            b = layer.forward(x)
+            y = a + b
+
+        entries = get_registry().entries()
+        entry = next(e for e in entries if e.graph() is g)
+        self.assertEqual(entry.forward_returns[return_op(key)], 2)
+        mappings = forward_swaps(key, old, new, entries)
+        if interior:
+            expected = [prepare_op(key, n) for n in ("attn_boundary", "ffn_boundary")]
+            self.assertEqual([swap.op for swap, _ in mappings], expected)
+            for name in expected:
+                self.assertEqual(entry.forward_returns[name], 2)
+        fn = FunctionPlan(
+            function=key, level=Level.MODEL_FORWARD, stages={recorder.Stage.GRAPHS: ()}
+        )
+        plan = Plan(
+            level=Level.MODEL_FORWARD, functions=(fn,), rerun=(recorder.Stage.GRAPHS,)
+        )
+        gp = self.step.decide(plan=plan, swaps=[swap for swap, _ in mappings])
+        if region:
+            self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
+            self.assertEqual(len(mappings), 2 if paired else 1)
+            impls = {swap.region: launch for swap, launch in mappings}
+            for name in impls:
+                self.assertEqual(sum(s.op == name for s in entry.sites), 2)
+            if paired:
+                stale = list(entry.sites)
+                stale.remove(next(s for s in stale if s.op == mappings[0][0].region))
+                with patch.object(entry, "sites", stale):
+                    with self.assertRaisesRegex(
+                        GraphUpdateRefused, "stale region site count"
+                    ):
+                        self.step.updater.apply(gp, op_impls=impls)
+            self.step.rebuild(op_impls=impls)
+            expected = -2 * (x.sigmoid() - x).tanh() if gate else -2 * x.tanh()
+            if paired:
+                expected = -expected.abs()
+        else:
+            self.assertIs(gp.action, GraphAction.PATCH, gp.reasons)
+            self.step.rebuild(op_impls={swap.op: launch for swap, launch in mappings})
+            expected = -4 * (3 * (x + 1) + 1) if interior else 2 * (3 - x)
+        g.replay()
+        self.assertTrue(torch.equal(y, expected))
+        self.step.undo()
+        g.replay()
+        initial = -2 * (x + 2) if interior else -2 * x
+        if gate:
+            initial = -2 * (x.sigmoid() * x)
+        self.assertTrue(torch.equal(y, initial))
+
+    def test_local_jit_replay_rejects_equal_eager_with_different_arguments(self):
+        from sglang.srt.live_update.cuda_graph.local_mapping import LocalMapping
+
+        x = torch.full((128,), 2.0, device="cuda")
+        y, z = x + 2, x + 1
+        a, b = torch.empty_like(x), torch.empty_like(x)
+
+        def old():
+            return torch.add(x, y, out=a)
+
+        def new():
+            return torch.mul(x, z, out=b)
+
+        # 2 + 4 == 2 * 3, but repointing the captured operands yields 2 * 4.
+        self.assertTrue(torch.equal(old(), new()))
+        ((ref, launch),) = probe(old, communication=KernelCommunication.LOCAL)
+        mapping = LocalMapping([(ref.func, launch)])
+        with self.assertRaisesRegex(GraphUpdateRefused, "repointed JIT launch"):
+            mapping.check(old, new, original=ref)
+        self.assertFalse(mapping.swaps)
+        mapping.check(old, lambda: torch.add(x, y, out=b), original=ref)
+        self.assertTrue(mapping.finish()[0].canary_verified)
+
     def test_triton_reprobe_after_cache_eviction_uses_captured_function(self):
         import gc
         from pathlib import Path
@@ -510,6 +704,7 @@ class TestGraphSafety(CustomTestCase):
             )
             (swap,) = swaps
             self.assertEqual(swap.old.func, original)
+            self.assertEqual(swap.covered_kernel_paths, (MOE_PATH,))
             self.assertIn(swap.new.func, targets)
             self.assertTrue(swap.canary_verified)
             self.assertFalse(swap.mismatches)
@@ -872,6 +1067,69 @@ class TestGraphSafety(CustomTestCase):
         with self.assertRaisesRegex(GraphUpdateRefused, "source coverage"):
             self.step.rebuild(op_impls=impls)
         self.assertTrue(self.step.decide(plan=PLAN, swaps=swaps).release_graphs)
+
+    def test_mixed_region_kernel_replay_and_undo(self):
+        def launch(x, *, out):
+            torch.tanh(x, out=out[0])
+            out[0].neg_()
+
+        x = torch.randn(1, 128, device="cuda", dtype=torch.bfloat16)
+        original = silu_and_mul(x).neg()
+        expected = gelu_tanh_and_mul(x).tanh().neg()
+        sample = silu_and_mul(x)
+        launch(sample, out=(torch.empty_like(sample),))
+        region = verify_region_swap(
+            RegionSwap(region="neg", communication=KernelCommunication.LOCAL),
+            lambda t: t.tanh().neg(),
+            launch,
+            [(sample,)],
+        )
+        self.assertFalse(region.mismatches, region.mismatches)
+        reg = get_registry()
+        g = torch.cuda.CUDAGraph()
+        self.addCleanup(g.reset)
+        with reg.scope("decode"), torch.cuda.graph(g):
+            y = reg.record_region("neg", torch.neg, silu_and_mul(x))
+        entry = next(e for e in reg.entries() if e.graph() is g)
+        checked = rpc._verify_activations(self.step, self.swap, PARAMS)
+        kernel = msgspec.structs.replace(
+            checked,
+            verified_launches=tuple(s[2] for s in checked.verified_activations),
+            covered_kernel_paths=PLAN.kernel_paths,
+            # Direct mappings must be checked even without module metadata.
+            source_modules=(),
+        )
+        swaps = [region, kernel]
+        gp = self.step.decide(plan=PLAN, swaps=swaps)
+        self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
+        (node,) = (
+            k.node
+            for k in driver.kernel_nodes(entry.template)
+            if k.func == kernel.old.func
+        )
+        (site,) = (s for s in entry.sites if s.op == "neg")
+        with patch.object(entry, "sites", [replace(site, nodes=(node,))]):
+            self.assertTrue(
+                self.step.updater.plan(plan=PLAN, swaps=swaps).release_graphs
+            )
+            with self.assertRaisesRegex(GraphUpdateRefused, "overlapping source"):
+                self.step.updater.apply(gp, op_impls={"neg": self.fail})
+        stale = msgspec.structs.replace(kernel, verified_launches=())
+        with self.assertRaises(GraphUpdateRefused):
+            self.step.updater.apply(
+                msgspec.structs.replace(gp, swaps=(stale,)), op_impls={"neg": self.fail}
+            )
+        g.replay()
+        self.assertTrue(torch.equal(y, original))
+        self.step.rebuild(op_impls={"neg": launch})
+        try:
+            g.replay()
+            self.assertTrue(torch.equal(y, expected))
+            self.assertFalse(torch.equal(y, sample.tanh().neg()))
+        finally:
+            self.step.undo()
+        g.replay()
+        self.assertTrue(torch.equal(y, original))
 
     def test_build_region_uses_only_its_own_module(self):
         def launch(x, *, out):

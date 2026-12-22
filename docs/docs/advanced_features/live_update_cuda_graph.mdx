@@ -312,6 +312,41 @@ on graphs containing allocation, free or conditional nodes; these cannot use
 the clone-and-undo path. Template-based and private operator launchers require
 kernels only.
 
+## Match forward edits to captured sites
+
+With graph reuse enabled, `get_registry().scope("decode")` observes selected
+returns and tensor calls during capture. The standalone observer requires
+Python 3.12 or later and a free monitoring tool ID; it does not replace an
+existing profiler. Call-site matching depends on the Python bytecode layout.
+Missing observations are not evidence that the edit is safe.
+
+For example, given a single-exit `Layer.forward` in `srt/layers/example.py`
+ending in `y = self.proj(x); return y`, insert `y.mul_(0.5)` before the
+return. Pass the complete old and new file contents to the adapter:
+
+```python
+from sglang.srt.live_update.cuda_graph.forward import forward_swaps
+from sglang.srt.live_update.cuda_graph.registry import get_registry
+
+mappings = forward_swaps(
+    "srt/layers/example.py::Layer.forward", old_source, new_source,
+    get_registry().entries(),
+)
+```
+
+Each pair contains a verified swap and its launcher. The caller still owns
+the source plan, eager bindings, rank agreement and rollback. Do not catch
+a refusal and continue with only some of the edits. This API does not start
+an HTTP server or execute a recapture.
+
+Use only mutable, contiguous 2-D FP16, BF16 or FP32 activations. Recognized
+sites include post-logits, direct `StageBoundary.prepare` results and short
+unary or two-input gate chains. A covered local JIT kernel and a region can
+share one `REINSTANTIATE` only with disjoint nodes and sources, full launch
+coverage and unchanged launch settings. Triton MoE warmup compiles recorded
+specializations without running the candidate; it never replaces the
+per-sample eager and replay checks.
+
 ## Verify a complete graph
 
 For a deterministic single-rank test, supply a `ReplayCheck` for **each affected

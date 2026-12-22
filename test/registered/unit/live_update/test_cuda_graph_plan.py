@@ -1042,6 +1042,106 @@ class TestCudaGraphPlan(CustomTestCase):
             GraphAction.RECAPTURE,
         )
 
+    def test_mixed_region_kernel_requires_disjoint_verified_launches(self):
+        replace = msgspec.structs.replace
+        launch = Launch(grid=(3, 1, 1), block=(128, 1, 1))
+        kernel = _swap(
+            canary_verified=True,
+            verified_launches=(launch,),
+            covered_kernel_paths=_kernel_plan().kernel_paths,
+        )
+        region = RegionSwap(
+            region="gate",
+            communication=KernelCommunication.LOCAL,
+            verified={"sig": "target"},
+            covered_functions=("f.py::f",),
+        )
+        inv = GraphInventory(
+            graphs=1,
+            kernel_nodes={SILU.name: 1},
+            kernel_launches={SILU.name: ((SILU.func, launch),)},
+            region_signatures={"gate": ("sig",)},
+            region_kernel_funcs={"gate": (3,)},
+        )
+        plan = replace(
+            _function_plan(Stage.GRAPHS), kernel_paths=kernel.covered_kernel_paths
+        )
+        valid = dict(plan=plan, inventory=inv, swaps=[kernel, region])
+        gp = plan_graph_update(**valid)
+        self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
+        self.assertEqual(gp.swaps, (kernel,))
+        self.assertEqual(gp.region_swaps, (region,))
+        self.assertEqual(
+            msgspec.json.decode(msgspec.json.encode(gp), type=GraphPlan), gp
+        )
+        pdl = plan_graph_update(
+            plan=plan,
+            swaps=[replace(kernel, pdl_safe=False), region],
+            inventory=replace(inv, pdl_in_edges={SILU.name: 1}),
+        )
+        self.assertIs(pdl.action, GraphAction.REINSTANTIATE)
+        self.assertEqual(
+            [(e.kind, e.kernel) for e in pdl.edits], [(EditKind.SERIALIZE_INPUTS, GELU)]
+        )
+        for change in (
+            dict(inventory=replace(inv, region_kernel_funcs={})),
+            dict(inventory=replace(inv, region_kernel_funcs={"gate": (3, SILU.func)})),
+            dict(inventory=replace(inv, kernel_launches={})),
+            dict(inventory=replace(inv, kernel_nodes={}, kernel_launches={})),
+            dict(inventory=replace(inv, kernel_launches={SILU.name: ((7, launch),)})),
+            dict(swaps=[kernel, kernel, region]),
+            dict(swaps=[kernel, replace(region, covered_functions=())]),
+            dict(
+                swaps=[kernel, replace(region, covered_kernel_paths=plan.kernel_paths)]
+            ),
+            dict(swaps=[replace(kernel, canary_verified=False), region]),
+            dict(swaps=[replace(kernel, verified_launches=None), region]),
+            dict(swaps=[replace(kernel, covered_kernel_paths=()), region]),
+            dict(
+                swaps=[
+                    replace(kernel, launch=LaunchOverride(block=(512, 1, 1))),
+                    region,
+                ]
+            ),
+            dict(plan=replace(plan, kernel_paths=(*plan.kernel_paths, "another.cuh"))),
+            dict(edits=pdl.edits),
+        ):
+            with self.subTest(change=change):
+                refused = plan_graph_update(**(valid | change))
+                self.assertTrue(refused.release_graphs, refused)
+                self.assertFalse(refused.swaps or refused.region_swaps or refused.edits)
+
+    def test_mixed_pdl_serializes_only_repointed_nodes(self):
+        from sglang.srt.live_update.cuda_graph.updater import CudaGraphUpdater
+
+        gp = GraphPlan(
+            action=GraphAction.REINSTANTIATE,
+            swaps=(_swap(pdl_safe=False),),
+            region_swaps=(RegionSwap(region="gate"),),
+            edits=(
+                TopologyEdit(
+                    kind=EditKind.SERIALIZE_INPUTS,
+                    kernel=GELU,
+                    communication=KernelCommunication.LOCAL,
+                ),
+            ),
+        )
+        nodes = [
+            SimpleNamespace(node=11, func=SILU.func),
+            SimpleNamespace(node=12, func=GELU.func),
+        ]
+        with (
+            patch.object(driver, "kernel_nodes", return_value=nodes),
+            patch.object(arguments, "OwnedArgs"),
+            patch.object(arguments, "node_params"),
+            patch.object(driver, "set_params") as repoint,
+            patch.object(topology, "serialize_inputs", return_value=1) as serialize,
+        ):
+            self.assertEqual(CudaGraphUpdater()._edit(7, gp, None, []), 2)
+            self.assertEqual(repoint.call_count, 1)
+            self.assertEqual(repoint.call_args.args[0], 11)
+            serialize.assert_called_once_with(7, {11})
+
     def test_regions_fail_closed(self):
         inv = GraphInventory(region_signatures={"rk": ("a", "b")})
         swap = RegionSwap(

@@ -140,4 +140,7 @@ def build_route_warp_swaps(
                 _route_call(old_module, args, index),
                 _route_call(new_module, fresh, index),
             )
-    return mapping.finish()
+    old_deps = dict(previous.deps)
+    return mapping.finish(
+        paths=(path for path, digest in candidate.deps if old_deps.get(path) != digest)
+    )
