@@ -161,7 +161,7 @@ from sglang.srt.utils import (
     is_npu,
 )
 from sglang.srt.utils.aiter import (
-    aiter_block_fp8_moe_applies_swiglu_limit,
+    aiter_moe_advertises_block_fp8_clamp,
     use_aiter_gfx95,
 )
 from sglang.srt.utils.common import BumpAllocator, LazyValue
@@ -1918,7 +1918,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     )
             # The separate shared expert clamps at swiglu_limit; fused into expert
             # 288 it is clamped only by an AITER that applies the limit.
-            if parallel.tp_size == 2 and not aiter_block_fp8_moe_applies_swiglu_limit():
+            if parallel.tp_size == 2 and not aiter_moe_advertises_block_fp8_clamp():
                 return (
                     "HIP shared experts fusion of block-FP8 experts at TP2 requires "
                     "an AITER build that advertises a block-FP8 clamp at swiglu_limit."

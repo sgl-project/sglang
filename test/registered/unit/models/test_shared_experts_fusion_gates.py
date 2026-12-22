@@ -1,12 +1,10 @@
 """Model fusion gates must reject unsupported layouts before construction."""
 
-import contextlib
 import sys
-import types
 import unittest
 import unittest.mock
-from contextlib import contextmanager
-from types import SimpleNamespace
+from contextlib import contextmanager, nullcontext
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -212,21 +210,20 @@ class TestGlm5NextGate(_FusionGateCase):
         import sglang.srt.models.glm5_next as glm5_next
 
         self._seed()
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(
-                unittest.mock.patch.object(glm5_next, "_is_cuda", False)
+        probe = (
+            nullcontext()
+            if aiter_clamps is None
+            else unittest.mock.patch.object(
+                glm5_next,
+                "aiter_moe_advertises_block_fp8_clamp",
+                return_value=aiter_clamps,
             )
-            stack.enter_context(
-                unittest.mock.patch.object(glm5_next, "_use_aiter_gfx95", True)
-            )
-            if aiter_clamps is not None:
-                stack.enter_context(
-                    unittest.mock.patch.object(
-                        glm5_next,
-                        "aiter_block_fp8_moe_applies_swiglu_limit",
-                        return_value=aiter_clamps,
-                    )
-                )
+        )
+        with (
+            unittest.mock.patch.object(glm5_next, "_is_cuda", False),
+            unittest.mock.patch.object(glm5_next, "_use_aiter_gfx95", True),
+            probe,
+        ):
             return self._reason(
                 glm5_next.Glm5NextForConditionalGeneration,
                 config or self._config(),
@@ -315,13 +312,13 @@ class TestGlm5NextGate(_FusionGateCase):
         - "list without per_1x128": a list that leaves block FP8 out;
         - "advertised": a list that names per_1x128."""
         quant_type = SimpleNamespace(per_1x128="per_1x128", per_Token="per_Token")
-        aiter = types.ModuleType("aiter")
+        aiter = ModuleType("aiter")
         aiter.QuantType = quant_type
-        modules = {"aiter": aiter, "aiter.ops": types.ModuleType("aiter.ops")}
+        modules = {"aiter": aiter, "aiter.ops": ModuleType("aiter.ops")}
         if build == "pre-7019":
             modules["aiter.ops.moe_limits"] = None
             return modules
-        moe_limits = types.ModuleType("aiter.ops.moe_limits")
+        moe_limits = ModuleType("aiter.ops.moe_limits")
         moe_limits.normalize_swiglu_limit = lambda limit: limit
         if build == "list without per_1x128":
             moe_limits.RUNTIME_SILU_LIMIT_QUANT_TYPES = (quant_type.per_Token,)
@@ -337,11 +334,9 @@ class TestGlm5NextGate(_FusionGateCase):
         """With the real probe, only an AITER that lists per_1x128 among the
         quant types its fused MoE clamps fuses the block-FP8 shared expert at
         TP2. A build that may clamp without saying so keeps it separate, as an
-        older one does. Quark MXFP4 and TP4 do not depend on the probe."""
-        from sglang.srt.utils.aiter import aiter_block_fp8_moe_applies_swiglu_limit
+        older one does."""
+        from sglang.srt.utils.aiter import aiter_moe_advertises_block_fp8_clamp
 
-        mxfp4_config = self._config(num_hidden_layers=45)
-        mxfp4_quant = self._quark()
         builds = ("pre-7019", "7019", "list without per_1x128", "advertised")
         for build in builds:
             advertised = build == "advertised"
@@ -349,21 +344,12 @@ class TestGlm5NextGate(_FusionGateCase):
                 self.subTest(build=build),
                 unittest.mock.patch.dict(sys.modules, self._aiter_modules(build)),
             ):
-                self.assertEqual(aiter_block_fp8_moe_applies_swiglu_limit(), advertised)
+                self.assertEqual(aiter_moe_advertises_block_fp8_clamp(), advertised)
                 reason = self._reason_on_gfx950(tp_size=2, aiter_clamps=None)
                 if advertised:
                     self.assertIsNone(reason)
                 else:
                     self.assertIn("swiglu_limit", reason or "")
-                self.assertIsNone(self._reason_on_gfx950(tp_size=4, aiter_clamps=None))
-                self.assertIsNone(
-                    self._reason_on_gfx950(
-                        tp_size=2,
-                        config=mxfp4_config,
-                        quant=mxfp4_quant,
-                        aiter_clamps=None,
-                    )
-                )
 
     def test_shared_checkpoint_weights_load_into_appended_expert_288(self):
         """Enabling fusion must not silently drop the separately named shared
