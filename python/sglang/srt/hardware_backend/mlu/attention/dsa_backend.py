@@ -150,13 +150,18 @@ class MLUDSAIndexerMetadata(
         return self.attn_metadata.seq_lens_cpu
 
     def prepare_ragged_groups(
-        self, pool: KVCache, get_budget_bytes: Callable[[int], int]
+        self,
+        pool: KVCache,
+        get_budget_bytes: Callable[[int], int],
+        prefix_lens_cpu: list[int],
     ) -> list[tuple[slice, MLUDSAIndexerMetadata]] | None:
         """Bound packed K before logits chunking, keeping each request intact."""
         meta = self.attn_metadata
         if meta.index_k_gather is not None:
             return meta.index_k_groups
 
+        # Each request's first query sees its cached prefix and itself.
+        meta.min_prefill_context_len = min(prefix_lens_cpu, default=-1) + 1
         pool = pool.layer_router.view(IdSpaceKind.FULL)
         lengths = self.get_indexer_seq_len().tolist()
         meta.index_k_gather = pool.index_key_cache.prepare_gather(
@@ -385,10 +390,6 @@ class MLUDSABackend(MLUMLABackend):
         seq_lens = metadata.seq_lens
         if mode.is_extend_without_speculative():
             metadata.query_len_sum = sum(forward_batch.extend_seq_lens_cpu)
-            # Each request's first query sees its cached prefix and itself.
-            metadata.min_prefill_context_len = (
-                min(forward_batch.extend_prefix_lens_cpu, default=-1) + 1
-            )
             lengths = forward_batch.extend_seq_lens
             request_rows = torch.repeat_interleave(
                 torch.arange(

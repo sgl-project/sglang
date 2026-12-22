@@ -3679,6 +3679,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             groups = metadata.prepare_ragged_groups(
                 pool=get_token_to_kv_pool(),
                 get_budget_bytes=self._get_mqa_logits_budget_bytes,
+                prefix_lens_cpu=forward_batch.extend_prefix_lens_cpu,
             )
             if topk_result is None:
                 topk_result = torch.empty(
