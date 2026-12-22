@@ -65,15 +65,17 @@ def build_payload(args: argparse.Namespace) -> dict:
     }
 
 
-def validate_response(data: object, documents: int, input_len: int) -> None:
+def validate_response(
+    data: object, *, documents: int, input_len: int, pretokenized: bool
+) -> None:
     if not isinstance(data, list) or len(data) != documents:
         raise ValueError(f"Expected {documents} rerank results, got {str(data)[:500]}")
     indices = set()
-    for item in data:
+    for position, item in enumerate(data):
         if not isinstance(item, dict):
             raise TypeError(f"Invalid rerank result: {item}")
-        index = item.get("index")
-        score = item.get("score")
+        index = position if pretokenized else item.get("index")
+        score = item.get("embedding" if pretokenized else "score")
         if (
             type(index) is not int
             or not 0 <= index < documents
@@ -106,6 +108,8 @@ async def run_requests(
     requests = iter(range(count))
     latencies: list[float] = []
     errors: list[str] = []
+    pretokenized = "input_ids" in payload
+    documents = len(payload["input_ids" if pretokenized else "documents"])
 
     async def worker() -> None:
         for index in requests:
@@ -116,7 +120,10 @@ async def run_requests(
                     if response.status != 200:
                         raise ValueError(f"HTTP {response.status}: {body[:500]}")
                     validate_response(
-                        json.loads(body), len(payload["documents"]), input_len
+                        json.loads(body),
+                        documents=documents,
+                        input_len=input_len,
+                        pretokenized=pretokenized,
                     )
                 latencies.append(time.perf_counter() - start)
             except (
