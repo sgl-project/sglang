@@ -37,6 +37,7 @@ from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import (
     MultiModalityDataPaddingPatternMultimodalTokens,
     prepare_mm_inputs,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -47,7 +48,7 @@ from sglang.srt.models.hunyuan_v4 import (
     HYV4ForCausalLM,
     hyv4_mrope_rows_are_equal,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, should_skip_vision_tower
 
 
 def _vision_reduces_over_attn_tp() -> bool:
@@ -428,15 +429,17 @@ class HYV4VisionMixin:
     def _get_visual_feature(
         self, items: List[MultimodalDataItem], grid_key: str
     ) -> torch.Tensor:
+        visual = require_vision_tower(self.visual, type(self).__name__)
         pixel_values = torch.cat([item.feature for item in items], dim=0)
         grid_thw = torch.cat(
             [getattr(item, grid_key) for item in items], dim=0
         ).tolist()
-        embeddings = self.visual(pixel_values, grid_thw)
+        embeddings = visual(pixel_values, grid_thw)
         return torch.cat(embeddings, dim=0)
 
 
 class HYV4VLForConditionalGeneration(HYV4VisionMixin, nn.Module):
+    vision_weight_prefixes = ("visual.", "vit.")
     packed_modules_mapping = HYV4_PACKED_MODULES_MAPPING
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -468,7 +471,7 @@ class HYV4VLForConditionalGeneration(HYV4VisionMixin, nn.Module):
         self.pp_group = get_parallel().pp_group
         self.language_model_only = getattr(config, "language_model_only", False)
         # Only the first pipeline stage embeds the prompt.
-        if self.language_model_only or not self.pp_group.is_first_rank:
+        if should_skip_vision_tower(config) or not self.pp_group.is_first_rank:
             self.visual = None
         else:
             # The vision tower stays unquantized, including under FP8/MXFP8
@@ -507,14 +510,6 @@ class HYV4VLForConditionalGeneration(HYV4VisionMixin, nn.Module):
                 "not supported."
             )
         return super().pad_input_ids(input_ids, mm_inputs)
-
-    def _get_visual_feature(self, items, grid_key):
-        if self.visual is None:
-            raise RuntimeError(
-                "HYV4 VL was loaded language_model_only; multimodal inputs are "
-                "not supported."
-            )
-        return super()._get_visual_feature(items, grid_key)
 
     def prepare_cp_inputs(self, forward_batch: ForwardBatch, **kwargs):
         """Embed text and media over the full sequence before the CP runner shards tokens."""

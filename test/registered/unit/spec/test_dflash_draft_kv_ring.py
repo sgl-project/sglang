@@ -4,13 +4,19 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from transformers import PretrainedConfig
 
 from sglang.srt.arg_groups.overrides import resolution_result
-from sglang.srt.arg_groups.speculative_hook import _resolve_dflash_draft_kv_ring
+from sglang.srt.arg_groups.speculative_hook import (
+    _resolve_dflash_draft_kv_ring,
+    _resolve_dspark_draft_kv_ring,
+)
 from sglang.srt.disaggregation.utils import draft_kv_ring_row_pairs
 from sglang.srt.environ import envs
+from sglang.srt.hf_transformers.mistral_utils import _remap_mistral_dspark_args
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.platforms import current_platform
+from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
@@ -213,6 +219,95 @@ class TestResolveMHADraftKVRing(CustomTestCase):
         for name, draft_cfg in cases.items():
             with self.subTest(name), _switch():
                 self._assert_rejected(_mha_args(), draft_cfg=draft_cfg)
+
+
+# The mtp block of Mistral-Large-4-1T-A52B-NVFP4's params.json.
+ML4_MTP = {
+    "n_layers": 3,
+    "depth": 3,
+    "ragged_attention": "2048,2048,2048",
+    "target_activation_layers": "1,18,36,54,71",
+    "norm_strategy": "eagle",
+    "dspark": {
+        "markov_rank": 512,
+        "head_type": "rnn",
+        "draft_input": "position_specific",
+    },
+}
+
+
+def _ml4_config() -> PretrainedConfig:
+    """The Mistral Large 4 config as far as its bundled DSpark draft reads it."""
+    return PretrainedConfig(
+        **_remap_mistral_dspark_args(
+            {"model_type": "mistral_large_4", "num_hidden_layers": 72, "mtp": ML4_MTP}
+        )
+    )
+
+
+class TestResolveDSparkDraftKVRing(CustomTestCase):
+    def _resolve(self, target, *, sm100=True, load_draft=False, **overrides):
+        args = ServerArgs(
+            model_path="dummy",
+            speculative_algorithm="DSPARK",
+            speculative_draft_model_path="dummy",
+            speculative_num_draft_tokens=4,
+            **overrides,
+        )
+        args._model_config = SimpleNamespace(hf_config=target)
+        with (
+            patch(
+                f"{HOOK_MODULE}._load_draft_hf_config",
+                return_value=target,
+                side_effect=None
+                if load_draft
+                else AssertionError("draft config loaded"),
+            ),
+            override_platform(is_sm100=sm100),
+            patch.object(current_platform, "is_cuda", return_value=True),
+        ):
+            _resolve_dspark_draft_kv_ring(args)
+        return (
+            resolution_result(args, "speculative_dflash_draft_kv_ring"),
+            resolution_result(args, "speculative_draft_attention_backend"),
+        )
+
+    def test_on_by_default_for_the_mistral_large_4_draft(self):
+        ml4 = _ml4_config()
+        for switch, overrides in (
+            (None, {}),
+            (True, {"disaggregation_mode": "decode"}),
+        ):
+            with self.subTest(switch=switch), _switch(switch):
+                self.assertEqual(
+                    self._resolve(ml4, load_draft=True, **overrides),
+                    (True, "trtllm_mha"),
+                )
+
+    def test_off_where_it_does_not_fit_with_the_draft_backend_kept(self):
+        ml4 = _ml4_config()
+        with _switch(False):
+            self.assertEqual(self._resolve(ml4), (False, None))
+        for overrides, error in (
+            ({"dcp_size": 2}, "context-parallel"),
+            ({"page_size": 256}, "splits 256-token pages"),
+            ({"sm100": False}, "SM100"),
+            ({"attn_dp_size": 2}, None),
+            ({"speculative_draft_attention_backend": "flashinfer"}, None),
+            ({"disaggregation_mode": "prefill"}, None),
+        ):
+            with self.subTest(**overrides), _switch(None):
+                backend = overrides.get("speculative_draft_attention_backend")
+                self.assertEqual(self._resolve(ml4, **overrides), (False, backend))
+                if error:
+                    with _switch(True), self.assertRaisesRegex(ValueError, error):
+                        self._resolve(ml4, **overrides)
+
+    def test_other_dspark_drafts_keep_a_full_pool(self):
+        other = PretrainedConfig(architectures=["Qwen3ForCausalLM"])
+        for switch in (None, True):
+            with self.subTest(switch=switch), _switch(switch):
+                self.assertEqual(self._resolve(other), (False, None))
 
 
 WINDOW_LEFT = 1023
