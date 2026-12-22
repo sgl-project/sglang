@@ -6,7 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.disaggregation.common.dcp_pack import (
+from sglang.srt.disaggregation.common.dcp.pack import (
     allocate_registered_pack_buffers,
     dcp_pack_buffer_bytes,
 )

@@ -16,15 +16,13 @@ from PIL import Image
 
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.observability.logging import log_saved_output
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.postprocess.png_encoder import encode_png
 from sglang.multimodal_gen.runtime.postprocess.video import encoder as video_encoder
 from sglang.multimodal_gen.runtime.postprocess.video import ffmpeg as x264
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    init_logger,
-    log_saved_output,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.observability.trace import TraceReqContext
 
 logger = init_logger(__name__)
