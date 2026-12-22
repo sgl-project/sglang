@@ -12,6 +12,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
 )
 from sglang.srt.mem_cache.common import drop_inflight_sampled_tail
+from sglang.srt.mem_cache.kv.state_storage import ResumePoint, StateStorage
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
@@ -59,6 +61,10 @@ class _FakeInnerCache:
     """Stands in for UnifiedRadixCache: owns the session and tries it first."""
 
     free_kv_row = BasePrefixCache.free_kv_row
+    session_windows_cover = UnifiedRadixCache.session_windows_cover
+
+    def window_slots(self):
+        return ()
 
     def __init__(
         self,
@@ -447,29 +453,95 @@ def test_session_only_reuses_complete_denoising_blocks(committed, key_len, reusa
         assert slot.kv.kv_allocated_len == reusable
 
 
-@pytest.mark.parametrize("eviction", [False, True])
-def test_npu_checks_turn_history_before_page_rewind(monkeypatch, eviction):
+def _recurrent_slot():
     cache = _FakeInnerCache(
-        _FakeReqToTokenPool(torch.arange(8).reshape(1, 8)),
+        _FakeReqToTokenPool(torch.arange(32).reshape(1, 32)),
         _FakeAllocator(page_size=4),
         page_size=4,
+        mamba=True,
     )
-    slot = _finished_turn(cache, _FakeReq("session-a", 0, 7, 8))
+    cache.token_to_kv_pool_allocator.state = StateStorage.empty("mamba")
+    cache.req_to_token_pool.get_mamba_ping_pong_other_idx = lambda pos: 1 - pos
     turn = _FakeReq("session-a", None, 0, 0)
-    monkeypatch.setattr("sglang.srt.session.streaming_session.is_npu", lambda: True)
-    if eviction:
-        turn.eviction_request = object()
-    else:
-        slot.kv.mamba_last_track_seqlen = 7
-        monkeypatch.setattr(
-            StreamingSession, "_resumes_from_checkpoint", lambda self, kv: True
-        )
-    result = cache.session.try_match_prefix(
-        SimpleNamespace(req=turn, key=list(range(7)), cow_mamba=False)
+    kv = ReqKvInfo(
+        req_pool_idx=0,
+        kv_committed_len=15,
+        kv_allocated_len=15,
+        mamba_pool_idx=torch.tensor(1),
+        mamba_ping_pong_track_buffer=torch.tensor([2, 3]),
+        mamba_ping_pong_empty=[False, False],
+        mamba_last_track_idx=1,
+        mamba_next_track_idx=0,
+        mamba_last_track_seqlen=12,
+        mamba_prev_track_seqlen=8,
     )
-    assert result.device_prefix_len == 4
-    assert turn.kv is slot.kv
-    assert turn.kv.kv_committed_len == turn.kv.kv_allocated_len == 4
+    slot = SessionSlot(kv=kv, working_depth=15)
+    cache.session.slots["session-a"] = slot
+    return cache, slot, turn
+
+
+def test_only_exact_recurrent_sources_are_usable():
+    cache, slot, turn = _recurrent_slot()
+    select = cache.session.resume_point
+    assert select(slot, turn, 15) == ResumePoint(15)
+    slot.working_depth = 12
+    assert select(slot, turn, 12) == ResumePoint(12)
+    slot.working_depth = 16  # a trim cannot rewind a state past the stop
+    assert select(slot, turn, 15) == ResumePoint(12, 1)
+    assert select(slot, turn, 11) == ResumePoint(8, 0)
+    slot.kv.mamba_ping_pong_empty[0] = True
+    assert select(slot, turn, 11) is None
+    slot.kv.mamba_ping_pong_empty[0] = False
+    slot.kv.mamba_prev_track_seqlen = None  # another writer claimed it
+    assert select(slot, turn, 11) is None
+    slot.kv.restore_done_event = object()
+    assert select(slot, turn, 15) is None
+    slot.kv.restore_done_event = None
+    cache.token_to_kv_pool_allocator.state.ckpt_pool = object()
+    assert select(slot, turn, 15) is None
+
+
+def test_page_rewind_never_relabels_consumed_state(monkeypatch):
+    cache, slot, turn = _recurrent_slot()
+    monkeypatch.setattr("sglang.srt.session.streaming_session.is_npu", lambda: True)
+    params = SimpleNamespace(req=turn, key=list(range(15)), cow_mamba=True)
+    turn.eviction_request = SimpleNamespace(previous_committed_len=15)
+    turn.origin_input_ids = list(range(16))
+    with pytest.raises(ValueError, match="cannot rewind"):
+        cache.session.validate_eviction_resume(turn)
+    with pytest.raises(ValueError, match="cannot rewind"):
+        cache.session.try_match_prefix(params)
+    assert slot.kv.kv_committed_len == 15
+    turn.eviction_request = None
+    slot.kv.mamba_last_track_seqlen = 14
+    result = cache.session.try_match_prefix(params)
+    assert result.device_prefix_len == 8
+    assert turn.kv.mamba_cow_src_index.tolist() == [2]
+    assert turn.kv.mamba_last_track_seqlen == 8
+
+
+def test_window_holes_and_released_locks_exclude_a_checkpoint():
+    cache, slot, turn = _recurrent_slot()
+    cache.window_slots = lambda: ("short", "long")
+    cache.window_sub_pool_of_slot = lambda window: window
+    cache.components = {
+        "short": SimpleNamespace(sliding_window_size=2),
+        "long": SimpleNamespace(sliding_window_size=6),
+    }
+    slot.kv.protect_prefix(4)
+    receipt = SimpleNamespace(
+        component_lock_uuids={"short": 1, "long": None}, skipped_lock_components=()
+    )
+    slot.lock = SimpleNamespace(receipt=receipt, swa_released=False)
+    select = cache.session.resume_point
+    assert select(slot, turn, 8) == ResumePoint(8, 0)
+    receipt.skipped_lock_components = ("long",)
+    assert select(slot, turn, 8) is None
+    assert select(slot, turn, 12) == ResumePoint(12, 1)
+    slot.kv.set_evicted_seqlen("long", 8)
+    assert select(slot, turn, 12) is None
+    assert select(slot, turn, 15) == ResumePoint(15)
+    assert slot.kv.max_evicted_seqlen == 8
 
 
 def test_preabort_preserves_the_slot_until_retirement():

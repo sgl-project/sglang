@@ -9,8 +9,9 @@ back) take the table whose columns they write.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, Iterator, List, Optional
 
+import msgspec
 import torch
 
 from sglang.srt.mem_cache.kv.decl import STATE_PART
@@ -19,6 +20,13 @@ from sglang.srt.utils.device import async_h2d
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.kv.router import KVLayerRouter
+
+
+class ResumePoint(msgspec.Struct, frozen=True):
+    """An exact prefix. A tracking position requires a copy before extending."""
+
+    depth: int
+    position: int | None = None
 
 
 class StateSlotsExhausted(RuntimeError):
@@ -99,6 +107,36 @@ class StateStorage:
             )
 
     # -- slot lifecycle --
+
+    def resume_points(
+        self, table, kv, working_depth: int | None
+    ) -> Iterator[ResumePoint]:
+        """Enumerate owned state using host metadata only, working state first."""
+        if (
+            not kv.holds_mamba
+            or kv.mamba_needs_clear
+            or kv.mamba_cow_src_index is not None
+        ):
+            return
+        if working_depth is not None:
+            yield ResumePoint(working_depth)
+        # The staged copy reads the quantized pool when it exists. Tracking
+        # slots are in the working pool and cannot be addressed by that copy.
+        last = kv.mamba_last_track_idx
+        if (
+            self.ckpt_pool is not None
+            or kv.mamba_ping_pong_track_buffer is None
+            or last is None
+        ):
+            return
+        depth = kv.mamba_last_track_seqlen
+        if depth is not None and not kv.mamba_ping_pong_empty[last]:
+            yield ResumePoint(depth, last)
+        previous = kv.mamba_prev_track_seqlen
+        if previous is not None:
+            other = table.get_mamba_ping_pong_other_idx(last)
+            if other != last and not kv.mamba_ping_pong_empty[other]:
+                yield ResumePoint(previous, other)
 
     def fresh_request_slots(self, table) -> int:
         """Slots acquire allocates for a request that holds no state yet: its

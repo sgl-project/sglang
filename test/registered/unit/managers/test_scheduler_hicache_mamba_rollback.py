@@ -25,6 +25,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
 )
 from sglang.srt.mem_cache.base_prefix_cache import MatchResult
 from sglang.srt.mem_cache.common import match_kv_cache
+from sglang.srt.mem_cache.kv.state_storage import StateStorage
 from sglang.srt.mem_cache.prefill_match import PendingStateInit, take_pending_state_init
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
@@ -78,6 +79,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         token_to_kv_pool_allocator = SimpleNamespace(
             available_size=lambda: 10000,
             state_slots=mamba_alloc,
+            state=StateStorage.empty("mamba"),
             storage=None,
             pools_share_memory=False,
         )
@@ -194,6 +196,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         tree_cache.check_prefetch_progress = Mock(return_value=True)
         tree_cache.pop_prefetch_loaded_span = Mock(return_value=(0, 0))
         tree_cache.free_kv_row = Mock()
+        tree_cache.session_windows_cover = lambda *args: True
         streaming_session = StreamingSession(tree_cache)
         if session is not None and active_session_slot is not None:
             streaming_session.slots[session.session_id] = active_session_slot
@@ -388,7 +391,13 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             capacity_of_str_len=1024, session_id="dllm-turn", streaming=True
         )
         slot = SessionSlot(
-            kv=ReqKvInfo(req_pool_idx=1, kv_allocated_len=128, kv_committed_len=128)
+            kv=ReqKvInfo(
+                req_pool_idx=1,
+                kv_allocated_len=128,
+                kv_committed_len=128,
+                mamba_pool_idx=torch.tensor(99),
+            ),
+            working_depth=128,
         )
         sched, req, _, _ = self._build_fixture(
             trigger="no_token", session=session, active_session_slot=slot
@@ -559,9 +568,9 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
                 req_pool_idx=1,
                 kv_allocated_len=128,
                 kv_committed_len=128,
-                cache_protected_len=128,
                 mamba_pool_idx=borrowed_slot_idx,
-            )
+            ),
+            working_depth=128,
         )
         sched, req, free_mamba_slots, _ = self._build_fixture(
             trigger="no_token",
@@ -579,11 +588,11 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         self.assertEqual(sorted(free_mamba_slots), [10, 11, 12])
 
         # Second attempt (retry): req.kv is already active_slot.kv before match.
-        active_slot.kv.mamba_needs_clear = True
+        active_slot.kv.mamba_next_track_idx = 1
         plan2 = sched.get_new_batch_prefill(sched.running_batch)
 
         self.assertIsNone(plan2.batch_to_run)
-        self.assertTrue(active_slot.kv.mamba_needs_clear)
+        self.assertEqual(active_slot.kv.mamba_next_track_idx, 1)
         self.assertIs(req.kv, active_slot.kv)
         self.assertEqual(int(active_slot.kv.mamba_pool_idx.item()), 99)
         self.assertEqual(sorted(free_mamba_slots), [10, 11, 12])

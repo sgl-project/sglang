@@ -294,10 +294,6 @@ class ReqKvInfo:
         capped at what the row holds."""
         self.kv_committed_len = min(end, self.kv_allocated_len)
 
-    def truncate_committed(self, end: int) -> None:
-        """Committed drops to end if it is past it; nothing else changes."""
-        self.kv_committed_len = min(self.kv_committed_len, end)
-
     def truncate(self, end: int) -> None:
         """The row keeps at most [0, end): every length past end drops to it."""
         self.kv_allocated_len = min(self.kv_allocated_len, end)

@@ -58,6 +58,8 @@ def test_a_cut_record_keeps_its_latest_checkpoint_up_to_the_cut(
 def test_a_cut_record_takes_no_checkpoint_from_a_slot_that_holds_none():
     kv = _kv(256, 128, empty=(True, False))
     assert _cut(_table(slots=2), kv, 255)[0] is None
+    kv = _kv(256, 128, empty=(False, True))
+    assert _cut(_table(slots=2), kv, 256)[0] == 128
     kv = _kv(256, 128, last_idx=0)
     assert _cut(_table(slots=1), kv, 255)[0] is None
 
