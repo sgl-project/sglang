@@ -68,12 +68,15 @@ class TestTritonDenseAttentionBackendCorrectness(CustomTestCase):
     def test_dcp_decode_weights_shards_by_local_lse(self):
         """DCP decode must not return zeros where Lean attention is eligible."""
 
-        # Each shard owns 1024 keys. The peer has triple the softmax mass and V=0.
+        # This rank owns 1024 keys of row 0 and none of row 1.
+        # The peer has triple the softmax mass and V=0.
         class Group:
             world_size = 2
-            rank_in_group = 0
+            rank_in_group = 1
 
             def all_gather(self, x, dim):
+                if dim == 0:
+                    self.local_lse = x
                 peer = torch.full_like(x, math.log(3 * 1024)) if dim == 0 else x
                 return torch.cat((x, peer), dim=dim)
 
@@ -87,10 +90,11 @@ class TestTritonDenseAttentionBackendCorrectness(CustomTestCase):
             num_heads=8,
             num_kv_heads=2,
             page_size=1,
-            prefix_lens=(2047,),
+            prefix_lens=(2047, 0),
         )
+        group = Group()
         with get_parallel().override(
-            attn_tp_size=2, attn_dcp_size=2, attn_dcp_rank=0, dcp_group=Group()
+            attn_tp_size=2, attn_dcp_size=2, attn_dcp_rank=1, dcp_group=group
         ):
             fixture = build_dense_attention_fixture(
                 self, case, head_dim=64, max_context_len=2048
@@ -98,17 +102,23 @@ class TestTritonDenseAttentionBackendCorrectness(CustomTestCase):
             backend = fixture.backend
             backend.enable_lean_attention = True
             backend.init_forward_metadata(fixture.forward_batch)
+            # Stale split results must not reach the merge.
+            backend.forward_metadata.attn_logits.fill_(100)
+            backend.forward_metadata.attn_lse.fill_(100)
             kv = backend.kv_layers.read(0)
             kv.key().zero_()
             kv.value().fill_(2)
             layer = RadixAttention(
                 num_heads=4, head_dim=64, scaling=0.125, num_kv_heads=2, layer_id=0
             )
-            q = kv.key().new_zeros(1, 4 * 64)
+            q = kv.key().new_zeros(2, 4 * 64)
             out = backend.forward_decode(
                 q, None, None, layer, fixture.forward_batch, save_kv_cache=False
             )
-        torch.testing.assert_close(out, torch.full_like(q, 0.5))
+        expected = torch.zeros_like(q)
+        expected[0] = 0.5
+        torch.testing.assert_close(out, expected)
+        self.assertTrue(torch.isneginf(group.local_lse[1]).all())
 
     def test_projected_dense_attention_cases(self):
         for case in self.CASES:
