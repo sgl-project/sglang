@@ -3,10 +3,41 @@
 
 use crate::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
 use crate::health::circuit_breaker::CircuitBreakerConfig;
-use crate::workers::worker::{EngineProfile, WireProtocol, Worker};
+use crate::workers::worker::{normalize_transfer_backend, EngineProfile, WireProtocol, Worker};
 use dashmap::DashMap;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
+
+/// Details of a PD transfer-backend conflict between an incoming worker and an
+/// already-registered PD peer in the same `(model, version_group)` pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdTransferBackendConflict {
+    pub worker: WorkerId,
+    pub model: ModelId,
+    pub incoming_mode: &'static str,
+    pub incoming_backend: String,
+    pub existing_worker: WorkerId,
+    pub existing_mode: &'static str,
+    pub existing_backend: String,
+}
+
+impl std::fmt::Display for PdTransferBackendConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "worker {} ({}, transfer backend {:?}) for model {} is incompatible with existing \
+             {} worker {} (transfer backend {:?}) — all PD workers in the same pool must use \
+             the same --disaggregation-transfer-backend",
+            self.worker,
+            self.incoming_mode,
+            self.incoming_backend,
+            self.model,
+            self.existing_mode,
+            self.existing_worker,
+            self.existing_backend,
+        )
+    }
+}
 
 /// Reason a [`WorkerRegistry::add`] call refused the spec.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -30,6 +61,12 @@ pub enum AddWorkerError {
         /// (the *existing* worker has the opposite role).
         pd_mode: &'static str,
     },
+    /// The incoming PD worker reports a `disaggregation_transfer_backend`
+    /// that disagrees with an already-registered PD peer in the same
+    /// `(model, version_group)` pool. All PD peers that may pair must share
+    /// the same `--disaggregation-transfer-backend`.
+    #[error("{0}")]
+    IncompatiblePdTransferBackend(Box<PdTransferBackendConflict>),
 }
 
 #[derive(Debug, Default)]
@@ -37,11 +74,12 @@ pub struct WorkerRegistry {
     by_id: DashMap<WorkerId, Arc<Worker>>,
     by_model: DashMap<ModelId, HashSet<WorkerId>>,
     /// Serializes the validate→insert section of `add_with_cb` so the
-    /// `MixedPdAndPlain` check is atomic with the subsequent write. Two
-    /// concurrent registrations from `manager::register_one` for the
-    /// same model with conflicting modes could otherwise both observe
-    /// an empty pool and both insert, leaving the registry in a mixed
-    /// state — the exact corruption the check is meant to prevent.
+    /// `MixedPdAndPlain` and `IncompatiblePdTransferBackend` checks are atomic
+    /// with the subsequent write. Two concurrent registrations from
+    /// `manager::register_one` for the same model with conflicting modes or
+    /// transfer backends could otherwise both observe an empty pool and both
+    /// insert, leaving the registry in a mixed state — the exact corruption
+    /// these checks are meant to prevent.
     /// Reads (`workers_for`, `get`, `len`, …) stay lock-free against
     /// the underlying DashMaps; only writes through `add_with_cb` /
     /// `remove` take this lock so contention is bounded by registry
@@ -67,11 +105,14 @@ impl WorkerRegistry {
     ///
     /// Returns [`AddWorkerError::MixedPdAndPlain`] when adding the spec
     /// would mix PD (prefill/decode) workers with plain workers on the
-    /// same model. The conflict is detected against the *existing*
-    /// registry state — re-adding the same worker id is fine (the prior
-    /// entry is removed first), and adding a worker whose own
-    /// `model_ids` are all unmixed is fine even if other models in the
-    /// process have a mix of modes.
+    /// same model, or [`AddWorkerError::IncompatiblePdTransferBackend`] when
+    /// a PD worker reports a `disaggregation_transfer_backend` that differs
+    /// from an already-registered PD peer in the same `(model, version_group)`
+    /// pool (workers with an unknown/`None` backend stay compatible with any
+    /// peer). Conflicts are detected against the *existing* registry state —
+    /// re-adding the same worker id is fine (the prior entry is ignored for
+    /// validation), and adding a worker whose own `model_ids` are unmixed is
+    /// fine even if other models or version groups use different shapes.
     ///
     /// On rejection the registry is **not** mutated. If the rejected
     /// spec carries an id that already has an entry, the prior entry
@@ -87,11 +128,14 @@ impl WorkerRegistry {
         profile: impl Into<EngineProfile>,
     ) -> Result<(), AddWorkerError> {
         let incoming_mode = spec.mode;
+        let mut profile = profile.into();
+        profile.disaggregation_transfer_backend =
+            normalize_transfer_backend(profile.disaggregation_transfer_backend);
+        let incoming_backend = profile.disaggregation_transfer_backend.as_deref();
         // Hold the write lock for the entire validate→insert sequence.
-        // Without it, two concurrent callers for conflicting modes on
-        // the same model can both see an empty pool and both proceed
-        // to insert, producing the mixed PD+plain state the check
-        // exists to prevent.
+        // Without it, two concurrent callers for conflicting modes or
+        // incompatible PD transfer backends on the same model can both see an
+        // empty pool and both proceed to insert, producing a mixed pool state.
         //
         // Mutex poisoning here means a previous writer panicked while
         // holding the lock — and since the critical section spans
@@ -110,6 +154,7 @@ impl WorkerRegistry {
         // worker would self-conflict if its current entry already
         // serves the model).
         for model in &spec.model_ids {
+            let mut incompatible_peer: Option<(bool, WorkerId, &'static str, String)> = None;
             for existing in self.workers_for(model) {
                 if existing.id == spec.id {
                     continue;
@@ -121,6 +166,53 @@ impl WorkerRegistry {
                         pd_mode: mode_name(incoming_mode),
                     });
                 }
+                // Enforce a single PD transfer backend across all PD peers
+                // (both cross-role and same-role) within the same
+                // `(model, version_group)` pairing scope. Checking same-role
+                // peers too prevents an order-dependent poisoned pool where
+                // two prefills disagree and no decode can pair with both.
+                if incoming_mode != WorkerMode::Plain
+                    && existing.mode() != WorkerMode::Plain
+                    && existing.version_group() == spec.version_group.as_deref()
+                {
+                    if let (Some(incoming), Some(existing_backend)) =
+                        (incoming_backend, existing.disaggregation_transfer_backend())
+                    {
+                        if incoming != existing_backend {
+                            let same_role = existing.mode() == incoming_mode;
+                            let replace = match &incompatible_peer {
+                                None => true,
+                                Some((prev_same_role, prev_id, _, _)) => {
+                                    (same_role, existing.id.0.as_str())
+                                        < (*prev_same_role, prev_id.0.as_str())
+                                }
+                            };
+                            if replace {
+                                incompatible_peer = Some((
+                                    same_role,
+                                    existing.id.clone(),
+                                    mode_name(existing.mode()),
+                                    existing_backend.to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if let (Some(incoming), Some((_, existing_worker, existing_mode, existing_backend))) =
+                (incoming_backend, incompatible_peer)
+            {
+                return Err(AddWorkerError::IncompatiblePdTransferBackend(Box::new(
+                    PdTransferBackendConflict {
+                        worker: spec.id,
+                        model: model.clone(),
+                        incoming_mode: mode_name(incoming_mode),
+                        incoming_backend: incoming.to_owned(),
+                        existing_worker,
+                        existing_mode,
+                        existing_backend,
+                    },
+                )));
             }
         }
         let mut w = Worker::with_cb_config(spec, cb, profile);
@@ -703,6 +795,398 @@ mod tests {
                 plain + pd >= 1,
                 "iter {iter}: no workers were registered — \
                  the lock or mixed-mode check is starving every caller.",
+            );
+        }
+    }
+
+    fn profile_with_backend(backend: Option<&str>) -> EngineProfile {
+        EngineProfile {
+            disaggregation_transfer_backend: backend.map(str::to_owned),
+            ..WireProtocol::default().into()
+        }
+    }
+
+    #[test]
+    fn pd_incompatible_transfer_backend_rejected_both_directions() {
+        // Prefill (nixl) first, then incompatible Decode (mooncake).
+        let r = WorkerRegistry::default();
+        r.add_with_cb(
+            spec("p1", WorkerMode::Prefill, &["m"]),
+            None,
+            profile_with_backend(Some("nixl")),
+        )
+        .unwrap();
+        let err = r
+            .add_with_cb(
+                spec("d1", WorkerMode::Decode, &["m"]),
+                None,
+                profile_with_backend(Some("mooncake")),
+            )
+            .expect_err("decode with mooncake must be rejected against prefill with nixl");
+        match &err {
+            AddWorkerError::IncompatiblePdTransferBackend(conflict) => {
+                assert_eq!(conflict.worker.0, "d1");
+                assert_eq!(conflict.model.0, "m");
+                assert_eq!(conflict.incoming_mode, "decode");
+                assert_eq!(conflict.incoming_backend, "mooncake");
+                assert_eq!(conflict.existing_worker.0, "p1");
+                assert_eq!(conflict.existing_mode, "prefill");
+                assert_eq!(conflict.existing_backend, "nixl");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let msg = err.to_string();
+        assert!(
+            msg.contains("mooncake")
+                && msg.contains("nixl")
+                && msg.contains("decode")
+                && msg.contains("prefill")
+                && msg.contains("--disaggregation-transfer-backend"),
+            "error must be actionable; got: {msg}"
+        );
+        assert_eq!(r.len(), 1);
+        assert!(r.get(&WorkerId("p1".into())).is_some());
+        assert!(r.get(&WorkerId("d1".into())).is_none());
+
+        // Decode (mooncake) first, then incompatible Prefill (nixl).
+        let r = WorkerRegistry::default();
+        r.add_with_cb(
+            spec("d1", WorkerMode::Decode, &["m"]),
+            None,
+            profile_with_backend(Some("mooncake")),
+        )
+        .unwrap();
+        let err = r
+            .add_with_cb(
+                spec("p1", WorkerMode::Prefill, &["m"]),
+                None,
+                profile_with_backend(Some("nixl")),
+            )
+            .expect_err("prefill with nixl must be rejected against decode with mooncake");
+        match &err {
+            AddWorkerError::IncompatiblePdTransferBackend(conflict) => {
+                assert_eq!(conflict.worker.0, "p1");
+                assert_eq!(conflict.incoming_mode, "prefill");
+                assert_eq!(conflict.incoming_backend, "nixl");
+                assert_eq!(conflict.existing_worker.0, "d1");
+                assert_eq!(conflict.existing_mode, "decode");
+                assert_eq!(conflict.existing_backend, "mooncake");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(r.len(), 1);
+        assert!(r.get(&WorkerId("d1".into())).is_some());
+        assert!(r.get(&WorkerId("p1".into())).is_none());
+    }
+
+    #[test]
+    fn pd_incompatible_same_role_transfer_backend_rejected() {
+        // Two prefills with differing backends would poison the pool so no
+        // decode could pair with both.
+        let r = WorkerRegistry::default();
+        r.add_with_cb(
+            spec("p1", WorkerMode::Prefill, &["m"]),
+            None,
+            profile_with_backend(Some("nixl")),
+        )
+        .unwrap();
+        let err = r
+            .add_with_cb(
+                spec("p2", WorkerMode::Prefill, &["m"]),
+                None,
+                profile_with_backend(Some("mooncake")),
+            )
+            .expect_err("second prefill with different backend must be rejected");
+        match &err {
+            AddWorkerError::IncompatiblePdTransferBackend(conflict) => {
+                assert_eq!(conflict.incoming_mode, "prefill");
+                assert_eq!(conflict.existing_mode, "prefill");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(r.len(), 1);
+        assert!(r.get(&WorkerId("p2".into())).is_none());
+
+        // Same check for two decodes with differing backends.
+        let r = WorkerRegistry::default();
+        r.add_with_cb(
+            spec("d1", WorkerMode::Decode, &["m"]),
+            None,
+            profile_with_backend(Some("mooncake")),
+        )
+        .unwrap();
+        let err = r
+            .add_with_cb(
+                spec("d2", WorkerMode::Decode, &["m"]),
+                None,
+                profile_with_backend(Some("nixl")),
+            )
+            .expect_err("second decode with different backend must be rejected");
+        match &err {
+            AddWorkerError::IncompatiblePdTransferBackend(conflict) => {
+                assert_eq!(conflict.incoming_mode, "decode");
+                assert_eq!(conflict.existing_mode, "decode");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(r.len(), 1);
+        assert!(r.get(&WorkerId("d2".into())).is_none());
+    }
+
+    #[test]
+    fn pd_transfer_backend_error_prefers_opposite_role_peer() {
+        let r = WorkerRegistry::default();
+        r.add_with_cb(
+            spec("a-decode", WorkerMode::Decode, &["m"]),
+            None,
+            profile_with_backend(Some("nixl")),
+        )
+        .unwrap();
+        r.add_with_cb(
+            spec("z-prefill", WorkerMode::Prefill, &["m"]),
+            None,
+            profile_with_backend(Some("nixl")),
+        )
+        .unwrap();
+        let err = r
+            .add_with_cb(
+                spec("d2", WorkerMode::Decode, &["m"]),
+                None,
+                profile_with_backend(Some("mooncake")),
+            )
+            .expect_err("decode mismatch must be rejected");
+        match &err {
+            AddWorkerError::IncompatiblePdTransferBackend(conflict) => {
+                assert_eq!(
+                    conflict.existing_worker.0, "z-prefill",
+                    "opposite-role peer must be reported first even when same-role id sorts earlier"
+                );
+                assert_eq!(conflict.existing_mode, "prefill");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pd_compatible_and_unknown_transfer_backends_admitted() {
+        let r = WorkerRegistry::default();
+        // Trimmed whitespace matches exact backend.
+        r.add_with_cb(
+            spec("p1", WorkerMode::Prefill, &["m"]),
+            None,
+            profile_with_backend(Some("nixl")),
+        )
+        .unwrap();
+        r.add_with_cb(
+            spec("d1", WorkerMode::Decode, &["m"]),
+            None,
+            profile_with_backend(Some("  nixl  ")),
+        )
+        .unwrap();
+        // Unknown / empty / whitespace-only backends remain backward-compatible.
+        r.add_with_cb(
+            spec("d-none", WorkerMode::Decode, &["m"]),
+            None,
+            profile_with_backend(None),
+        )
+        .unwrap();
+        r.add_with_cb(
+            spec("p-empty", WorkerMode::Prefill, &["m"]),
+            None,
+            profile_with_backend(Some("")),
+        )
+        .unwrap();
+        r.add_with_cb(
+            spec("d-blank", WorkerMode::Decode, &["m"]),
+            None,
+            profile_with_backend(Some("   ")),
+        )
+        .unwrap();
+        assert_eq!(r.workers_for(&ModelId("m".into())).len(), 5);
+
+        // Plain workers are unaffected by disaggregation_transfer_backend.
+        let r_plain = WorkerRegistry::default();
+        r_plain
+            .add_with_cb(
+                spec("w1", WorkerMode::Plain, &["m"]),
+                None,
+                profile_with_backend(Some("nixl")),
+            )
+            .unwrap();
+        r_plain
+            .add_with_cb(
+                spec("w2", WorkerMode::Plain, &["m"]),
+                None,
+                profile_with_backend(Some("mooncake")),
+            )
+            .unwrap();
+        assert_eq!(r_plain.workers_for(&ModelId("m".into())).len(), 2);
+    }
+
+    #[test]
+    fn pd_unknown_peer_does_not_mask_explicit_backend_conflict() {
+        let r = WorkerRegistry::default();
+        // Legacy prefill (backend unknown) registers first, followed by a nixl decode.
+        r.add_with_cb(
+            spec("p-legacy", WorkerMode::Prefill, &["m"]),
+            None,
+            profile_with_backend(None),
+        )
+        .unwrap();
+        r.add_with_cb(
+            spec("d-nixl", WorkerMode::Decode, &["m"]),
+            None,
+            profile_with_backend(Some("nixl")),
+        )
+        .unwrap();
+        // A later mooncake prefill must still be rejected against d-nixl.
+        let err = r
+            .add_with_cb(
+                spec("p-mooncake", WorkerMode::Prefill, &["m"]),
+                None,
+                profile_with_backend(Some("mooncake")),
+            )
+            .expect_err("explicit backend conflict must still be caught alongside legacy peers");
+        assert!(matches!(
+            err,
+            AddWorkerError::IncompatiblePdTransferBackend(_)
+        ));
+        assert!(r.get(&WorkerId("p-mooncake".into())).is_none());
+        assert_eq!(r.workers_for(&ModelId("m".into())).len(), 2);
+    }
+
+    #[test]
+    fn pd_transfer_backend_scoped_to_model_and_version_group() {
+        let r = WorkerRegistry::default();
+        let mut p_v1 = spec("p-v1", WorkerMode::Prefill, &["m"]);
+        p_v1.version_group = Some("v1".into());
+        let mut d_v2 = spec("d-v2", WorkerMode::Decode, &["m"]);
+        d_v2.version_group = Some("v2".into());
+        let mut d_v1_bad = spec("d-v1-bad", WorkerMode::Decode, &["m"]);
+        d_v1_bad.version_group = Some("v1".into());
+
+        r.add_with_cb(p_v1, None, profile_with_backend(Some("mooncake")))
+            .unwrap();
+        // Different version_group never pairs with v1 -> admitted.
+        r.add_with_cb(d_v2, None, profile_with_backend(Some("nixl")))
+            .unwrap();
+        // Different model -> admitted.
+        r.add_with_cb(
+            spec("d-other-model", WorkerMode::Decode, &["m2"]),
+            None,
+            profile_with_backend(Some("ascend")),
+        )
+        .unwrap();
+        // Same model and same version_group with mismatched backend -> rejected.
+        let err = r
+            .add_with_cb(d_v1_bad, None, profile_with_backend(Some("nixl")))
+            .expect_err("mismatch within same (model, version_group) must be rejected");
+        assert!(matches!(
+            err,
+            AddWorkerError::IncompatiblePdTransferBackend(_)
+        ));
+        assert!(r.get(&WorkerId("d-v1-bad".into())).is_none());
+        assert_eq!(r.len(), 3);
+    }
+
+    #[test]
+    fn rejected_upsert_with_incompatible_transfer_backend_leaves_registry_unchanged() {
+        let r = WorkerRegistry::default();
+        r.add_with_cb(
+            spec("p1", WorkerMode::Prefill, &["m"]),
+            None,
+            profile_with_backend(Some("nixl")),
+        )
+        .unwrap();
+        r.add_with_cb(
+            spec("d1", WorkerMode::Decode, &["m"]),
+            None,
+            profile_with_backend(Some("nixl")),
+        )
+        .unwrap();
+
+        // Upserting p1 with mooncake conflicts with peer d1(nixl); prior p1 stays intact.
+        let err = r
+            .add_with_cb(
+                spec("p1", WorkerMode::Prefill, &["m"]),
+                None,
+                profile_with_backend(Some("mooncake")),
+            )
+            .expect_err("conflicting upsert must be rejected");
+        assert!(matches!(
+            err,
+            AddWorkerError::IncompatiblePdTransferBackend(_)
+        ));
+        assert_eq!(
+            r.get(&WorkerId("p1".into()))
+                .unwrap()
+                .disaggregation_transfer_backend(),
+            Some("nixl")
+        );
+
+        // Once peer d1 is removed, sole worker p1 can change backend via upsert.
+        r.remove(&WorkerId("d1".into()));
+        r.add_with_cb(
+            spec("p1", WorkerMode::Prefill, &["m"]),
+            None,
+            profile_with_backend(Some("mooncake")),
+        )
+        .unwrap();
+        assert_eq!(
+            r.get(&WorkerId("p1".into()))
+                .unwrap()
+                .disaggregation_transfer_backend(),
+            Some("mooncake")
+        );
+    }
+
+    #[test]
+    fn concurrent_incompatible_pd_transfer_backends_never_mix_in_pool() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        const N_THREADS: usize = 16;
+        const ITER: usize = 200;
+
+        for iter in 0..ITER {
+            let r = Arc::new(WorkerRegistry::default());
+            let barrier = Arc::new(Barrier::new(N_THREADS));
+            let mut handles = Vec::with_capacity(N_THREADS);
+            for t in 0..N_THREADS {
+                let r = Arc::clone(&r);
+                let barrier = Arc::clone(&barrier);
+                let (mode, backend) = if t % 2 == 0 {
+                    (WorkerMode::Prefill, "nixl")
+                } else {
+                    (WorkerMode::Decode, "mooncake")
+                };
+                let id = format!("iter{iter}-t{t}");
+                handles.push(thread::spawn(move || {
+                    barrier.wait();
+                    let _ = r.add_with_cb(
+                        spec(&id, mode, &["m"]),
+                        None,
+                        profile_with_backend(Some(backend)),
+                    );
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+
+            let workers = r.workers_for(&ModelId("m".into()));
+            assert!(
+                !workers.is_empty(),
+                "iter {iter}: at least one worker must succeed"
+            );
+            let backends: HashSet<_> = workers
+                .iter()
+                .filter_map(|w| w.disaggregation_transfer_backend())
+                .collect();
+            assert_eq!(
+                backends.len(),
+                1,
+                "iter {iter}: pool mixed incompatible PD transfer backends: {backends:?}"
             );
         }
     }
