@@ -8,7 +8,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_parallel, get_serving
+from sglang.srt.runtime_context import get_parallel, get_serving, is_pure_pd_decode
 from sglang.srt.utils import log_info_on_rank0
 
 logger = logging.getLogger(__name__)
@@ -70,8 +70,10 @@ def warmup_vision_encoder(model: torch.nn.Module) -> None:
     """Encode one synthetic image per encoder shard through the serving path."""
     # Decided by the model class and config, alike on every rank: the
     # data-parallel encoder all-gathers, so a rank that skipped would hang the others.
-    if not isinstance(model, VisionWarmupModel) or not _should_warm(
-        use_data_parallel=model.use_data_parallel
+    if (
+        is_pure_pd_decode()
+        or not isinstance(model, VisionWarmupModel)
+        or not _should_warm(use_data_parallel=model.use_data_parallel)
     ):
         return
     num_images = get_parallel().attn_tp_size if model.use_data_parallel else 1

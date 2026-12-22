@@ -121,6 +121,17 @@ class BaseGrammarObject:
     def copy(self) -> "BaseGrammarObject":
         return self
 
+    # A custom copy() may wrap the same mutable matcher. Retry must then roll back.
+    copy_is_independent = False
+
+    def restore_after_rollback(
+        self, snapshot: "BaseGrammarObject"
+    ) -> "BaseGrammarObject":
+        # Rollback can replace matcher state that a shallow snapshot still references.
+        self.current_token = None
+        self.finished = False
+        return self
+
     def memory_size_bytes(self) -> Optional[int]:
         """Approximate host memory held by the compiled artifact behind this
         grammar, or None when the backend cannot report it (the cache then

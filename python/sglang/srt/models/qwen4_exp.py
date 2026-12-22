@@ -172,6 +172,12 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
     allocates a new bridge when ``output`` is None."""
     # Read the live batch on every replay of this eager break.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
+    if forward_batch.global_num_token_non_padded_cpu == 0:
+        # Idle DP ranks replay a dummy EXTEND graph for collective participation.
+        # Their skipped metadata init can leave the preceding request mapping.
+        assert output is not None, "qsa top-k bridge not allocated before replay"
+        output.zero_()
+        return
     topk = layer._compute_qsa_topk_indices_eager(
         hidden_states=hidden_states,
         positions=positions,
@@ -553,6 +559,39 @@ def _ple_track_targets(
         return None
 
     return dst, aligned[:rows].clamp(min=0).minimum(batch.lengths)
+
+
+# The PLE short conv is depthwise and dilated. PyTorch does not send dilated grouped
+# convs to MIOpen, so ROCm runs PyTorch's native depthwise kernel, which rejects
+# inputs and outputs with 2**31 - 1 or more elements.
+_SHORT_CONV_MAX_NUMEL = torch.iinfo(torch.int32).max
+
+
+def _short_conv1d(conv_input: torch.Tensor, weight: torch.Tensor, dilation: int):
+    """Depthwise conv of [rows, channels, halo + width] into [rows, channels, width].
+
+    A prefill batch pads every request to the longest one, so the input can exceed
+    the element limit; rows and output columns are independent, so it is split.
+    """
+    rows, channels, in_width = conv_input.shape
+
+    def conv(x: torch.Tensor) -> torch.Tensor:
+        return F.conv1d(x, weight, bias=None, dilation=dilation, groups=channels)
+
+    if conv_input.numel() < _SHORT_CONV_MAX_NUMEL:
+        return conv(conv_input)
+    halo = (weight.shape[-1] - 1) * dilation
+    width = in_width - halo
+    limit = _SHORT_CONV_MAX_NUMEL - 1
+    cols = min(width, limit // channels - halo)
+    rows_per_call = limit // (channels * (cols + halo))
+    output = conv_input.new_empty((rows, channels, width))
+    for row in range(0, rows, rows_per_call):
+        for col in range(0, width, cols):
+            output[row : row + rows_per_call, :, col : col + cols] = conv(
+                conv_input[row : row + rows_per_call, :, col : col + cols + halo]
+            )
+    return output
 
 
 def _pad_token_rows(
@@ -1396,8 +1435,10 @@ class Qwen4ExpPLELayer(nn.Module):
         )
         padded_seq[batch.req_indices, batch.token_offsets] = x
         conv_input = torch.cat([state, padded_seq.transpose(1, 2)], dim=-1)
+        # conv_input holds a copy; free the padded batch before the conv runs.
+        del padded_seq
         # Decode/verify use the graph-capturable NPU kernel. Its output is
-        # already [B, W, C]; ordinary prefill retains native convolution.
+        # already [B, W, C]; ordinary prefill uses the chunked native convolution.
         if _is_npu and (batch.mode.is_target_verify() or batch.mode.is_decode()):
             conv_output = ple_short_conv(
                 conv_input,
@@ -1405,12 +1446,10 @@ class Qwen4ExpPLELayer(nn.Module):
                 self.short_conv_dilation,
             )
         else:
-            conv_output = F.conv1d(
+            conv_output = _short_conv1d(
                 conv_input,
                 self.conv1d.weight.to(dtype=x.dtype),
-                bias=None,
-                dilation=self.short_conv_dilation,
-                groups=self.conv_channels,
+                self.short_conv_dilation,
             ).transpose(1, 2)
 
         if batch.mode.is_target_verify():
@@ -2249,8 +2288,10 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        idle_qsa = self.is_qsa and _get_ple_forward_mode(forward_batch).is_idle()
         overlap_indexer = (
             self.is_qsa
+            and not idle_qsa
             and self.alt_stream is not None
             and get_is_capture_mode()
             # Graph breaks must stay off the decode overlap stream.
@@ -2269,6 +2310,11 @@ class Qwen4ExpAttentionDecoderLayer(
             hidden_states=hidden_states,
             forward_batch=forward_batch,
         )
+        if idle_qsa:
+            # Padded draft ranks still participate in the projections, but have
+            # no live sparse indices or output gate to apply.
+            output, _ = self.o_proj(q.new_zeros(q.shape[0], self.q_size))
+            return output
         if self.kv_fp4_quant:
             k = _kv_fp4_round_trip(k, self.head_dim)
             v = _kv_fp4_round_trip(v, self.head_dim)
@@ -2941,7 +2987,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         for name, loaded_weight in weights:
             if self.is_unused_checkpoint_weight(name):
                 continue
-            if "visual" in name and self.language_model_only:
+            if "visual" in name and self.visual is None:
                 skipped_visual_count += 1
                 continue
             if "language_model" in name:
@@ -3110,8 +3156,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
         if skipped_visual_count > 0:
             logger.info(
-                f"[language_model_only] Qwen4 load_weights: skipped "
-                f"{skipped_visual_count} visual weights"
+                f"Qwen4 load_weights: skipped {skipped_visual_count} visual weights"
             )
 
         for module in self.modules():
