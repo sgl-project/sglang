@@ -1,24 +1,26 @@
-"""cast_store_kv_kernel (fp8 MHA pool fed bf16/fp16 K/V) vs the eager div + cast + scatter."""
+"""An fp8 MHA pool fed bf16/fp16 K/V stores what the eager div + cast + scatter does.
 
+Every case goes through ``MHATokenToKVPool.set_kv_buffer``, so the pool's gate and
+launch arguments are covered with the kernel.
+"""
+
+import subprocess
 import sys
+from unittest import mock
 
 import pytest
 import torch
 
-from sglang.srt.mem_cache.memory_pool import (
-    _cast_store_scale_arg,
-    _cast_store_scale_mode,
-    cast_store_kv_kernel,
-)
+from sglang.srt.mem_cache import memory_pool
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 DEVICE = "cuda"
-# the pool takes the kernel for e4m3 only: an e5m2 eager cast overflows to inf,
-# Triton's saturates
-FP8_DTYPES = [torch.float8_e4m3fn]
+E4M3, E5M2 = torch.float8_e4m3fn, torch.float8_e5m2
 SRC_DTYPES = [torch.bfloat16, torch.float16]
+LAYERS, LAYER = 2, 1
 
 
 def _scale(kind, value, src_dtype):
@@ -31,105 +33,108 @@ def _scale(kind, value, src_dtype):
         return torch.tensor(value)
     if kind == "cuda0d":  # what a checkpoint's KV scale is
         return torch.tensor(value, device=DEVICE)
+    if kind == "cuda1d":
+        return torch.tensor([value], device=DEVICE)
     assert kind == "cuda0d_src"
     return torch.tensor(value, device=DEVICE, dtype=src_dtype)
 
 
-def _eager(k, v, k_scale, v_scale, loc, cache_dtype, slots):
-    width_k, width_v = k[0].numel(), v[0].numel()
-    k_ref = torch.full((slots, width_k), 0x55, dtype=torch.uint8, device=DEVICE)
-    v_ref = torch.full((slots, width_v), 0x55, dtype=torch.uint8, device=DEVICE)
-    ks, vs = k.clone(), v.clone()
-    if k_scale is not None:
-        ks.div_(k_scale)
-    if v_scale is not None:
-        vs.div_(v_scale)
+def _eager_rows(x, scale, loc, cache_dtype, slots):
+    rows = torch.full((slots, *x.shape[1:]), 0x55, dtype=torch.uint8, device=DEVICE)
+    x = x.clone()
+    if scale is not None:
+        x.div_(scale)
     keep = loc != 0
-    k_ref.view(cache_dtype)[loc[keep].long()] = ks[keep].to(cache_dtype).flatten(1)
-    v_ref.view(cache_dtype)[loc[keep].long()] = vs[keep].to(cache_dtype).flatten(1)
-    return k_ref, v_ref
-
-
-def _fused(k, v, k_scale, v_scale, loc, cache_dtype, slots):
-    n, heads, dk = k.shape
-    dv = v.shape[-1]
-    k_new = torch.full((slots, heads * dk), 0x55, dtype=torch.uint8, device=DEVICE)
-    v_new = torch.full((slots, heads * dv), 0x55, dtype=torch.uint8, device=DEVICE)
-    k_mode, v_mode = _cast_store_scale_mode(k_scale), _cast_store_scale_mode(v_scale)
-    assert k_mode is not None and v_mode is not None
-    cast_store_kv_kernel[(n, heads)](
-        k,
-        v,
-        k_new.view(cache_dtype),
-        v_new.view(cache_dtype),
-        loc,
-        _cast_store_scale_arg(k_scale, k_mode),
-        _cast_store_scale_arg(v_scale, v_mode),
-        k.stride(0),
-        k.stride(1),
-        v.stride(0),
-        v.stride(1),
-        k_new.stride(0),
-        v_new.stride(0),
-        slots,
-        H=heads,
-        DK=dk,
-        DV=dv,
-        K_SCALE_MODE=k_mode,
-        V_SCALE_MODE=v_mode,
-        num_warps=4,
-    )
-    torch.cuda.synchronize()
-    return k_new, v_new
+    rows[loc[keep].long()] = x[keep].to(cache_dtype).view(torch.uint8)
+    return rows
 
 
 def _assert_same(got, ref, what):
     diff = (got != ref).nonzero()
     assert diff.numel() == 0, (
         f"{what}: {diff.shape[0]} bytes differ, first at {diff[0].tolist()}: "
-        f"fused {got[tuple(diff[0])].item():#x} eager {ref[tuple(diff[0])].item():#x}"
+        f"pool {got[tuple(diff[0])].item():#x} eager {ref[tuple(diff[0])].item():#x}"
     )
 
 
-@pytest.mark.parametrize("cache_dtype", FP8_DTYPES)
+def _check_store(k, v, k_scale, v_scale, loc, *, fused, cache_dtype=E4M3, size=256):
+    """Store through a pool, check every byte of the layer (and that the other
+    layer is untouched) against the eager reference, and which path ran."""
+    pool = MHATokenToKVPool(
+        size=size,
+        page_size=1,
+        head_num=k.shape[1],
+        head_dim=k.shape[2],
+        v_head_dim=v.shape[2],
+        dtype=cache_dtype,
+        layer_num=LAYERS,
+        device=DEVICE,
+        enable_memory_saver=False,
+    )
+    for buf in (*pool.k_buffer, *pool.v_buffer):
+        buf.fill_(0x55)
+    slots = pool.k_buffer[LAYER].shape[0]
+    k_ref = _eager_rows(k, k_scale, loc, cache_dtype, slots)
+    v_ref = _eager_rows(v, v_scale, loc, cache_dtype, slots)
+    with mock.patch.object(
+        memory_pool, "store_cache_fp8", wraps=memory_pool.store_cache_fp8
+    ) as store:
+        pool.set_kv_buffer(None, loc, k, v, k_scale, v_scale, layer_id_override=LAYER)
+    assert store.called == fused
+    _assert_same(pool.k_buffer[LAYER], k_ref, "k")
+    _assert_same(pool.v_buffer[LAYER], v_ref, "v")
+    assert torch.all(pool.k_buffer[0] == 0x55) and torch.all(pool.v_buffer[0] == 0x55)
+    return pool
+
+
+def _randn(n, heads, head_dim, dtype):
+    # strided source rows, as when K/V are views into a fused qkv projection
+    x = torch.randn(n, heads, head_dim, device=DEVICE, dtype=dtype) * 3
+    return torch.cat([x, x], dim=-1)[..., :head_dim]
+
+
 @pytest.mark.parametrize("src_dtype", SRC_DTYPES)
 @pytest.mark.parametrize("heads,head_dim", [(4, 256), (1, 512), (8, 128)])
 @pytest.mark.parametrize(
     "scale_kind", ["none", "float", "cpu0d", "cuda0d", "cuda0d_src"]
 )
 @pytest.mark.parametrize("loc_dtype", [torch.int32, torch.int64])
-def test_cast_store_matches_eager(
-    cache_dtype, src_dtype, heads, head_dim, scale_kind, loc_dtype
-):
+def test_cast_store_matches_eager(src_dtype, heads, head_dim, scale_kind, loc_dtype):
     torch.manual_seed(0)
-    n, slots = 777, 64 * 20
-    k = torch.randn(n, heads, head_dim, device=DEVICE, dtype=src_dtype) * 3
-    v = torch.randn(n, heads, head_dim, device=DEVICE, dtype=src_dtype) * 3
-    # strided source rows, as when K/V are views into a fused qkv projection
-    k = torch.cat([k, k], dim=-1)[..., :head_dim]
-    k_scale = _scale(scale_kind, 0.37, src_dtype)
-    v_scale = _scale(scale_kind, 0.21, src_dtype)
-    loc = (torch.randperm(slots - 1, device=DEVICE)[:n] + 1).to(loc_dtype)
+    n, size = 777, 64 * 20
+    k, v = (_randn(n, heads, head_dim, src_dtype) for _ in range(2))
+    # up to the last valid slot, `size` (page_size padding slots come first)
+    loc = (torch.randperm(size, device=DEVICE)[:n] + 1).to(loc_dtype)
     loc[0] = 0  # reserved padding slot: must stay untouched
-
-    k_ref, v_ref = _eager(k, v, k_scale, v_scale, loc, cache_dtype, slots)
-    k_new, v_new = _fused(k, v, k_scale, v_scale, loc, cache_dtype, slots)
-    _assert_same(k_new, k_ref, "k")
-    _assert_same(v_new, v_ref, "v")
+    loc[1] = size
+    loc[2:][loc[2:] == size] = 0
+    _check_store(
+        k,
+        v,
+        _scale(scale_kind, 0.37, src_dtype),
+        _scale(scale_kind, 0.21, src_dtype),
+        loc,
+        fused=True,
+        size=size,
+    )
 
 
 @pytest.mark.parametrize("src_dtype", SRC_DTYPES)
 @pytest.mark.parametrize("k_kind,v_kind", [("cuda0d", "none"), ("float", "cuda0d")])
 def test_cast_store_mixed_scale_kinds(src_dtype, k_kind, v_kind):
     torch.manual_seed(1)
-    n, slots = 65, 256
-    k = torch.randn(n, 2, 128, device=DEVICE, dtype=src_dtype) * 3
-    v = torch.randn(n, 2, 128, device=DEVICE, dtype=src_dtype) * 3
+    k, v = (_randn(65, 2, 128, src_dtype) for _ in range(2))
+    loc = torch.arange(1, 66, device=DEVICE)
     k_scale, v_scale = _scale(k_kind, 0.37, src_dtype), _scale(v_kind, 0.21, src_dtype)
-    loc = torch.arange(1, n + 1, device=DEVICE)
-    args = (k, v, k_scale, v_scale, loc, torch.float8_e4m3fn, slots)
-    for got, ref, what in zip(_fused(*args), _eager(*args), "kv"):
-        _assert_same(got, ref, what)
+    _check_store(k, v, k_scale, v_scale, loc, fused=True)
+
+
+def test_cast_store_asymmetric_head_dims():
+    torch.manual_seed(2)
+    k, v = _randn(65, 2, 128, torch.bfloat16), _randn(65, 2, 64, torch.bfloat16)
+    loc = torch.arange(1, 66, device=DEVICE)
+    scale = _scale("cuda0d", 0.37, torch.bfloat16)
+    _check_store(k, v, scale, scale, loc, fused=True)
 
 
 def test_cast_store_rounds_a_0d_tensor_scale_like_eager():
@@ -139,15 +144,17 @@ def test_cast_store_rounds_a_0d_tensor_scale_like_eager():
     k = torch.full((1, 1, 128), 1.34375, device=DEVICE, dtype=torch.bfloat16)
     scale = torch.tensor(0.37, device=DEVICE)
     loc = torch.tensor([1], device=DEVICE)
-    k_new, _ = _fused(k, k.clone(), scale, scale, loc, torch.float8_e4m3fn, 4)
-    stored = k_new.view(torch.float8_e4m3fn)[1].float()
-    assert torch.all(stored == 3.75), stored[:4]
+    pool = _check_store(k, k.clone(), scale, scale, loc, fused=True)
+    stored = pool.k_buffer[LAYER][1].view(E4M3).float()
+    assert torch.all(stored == 3.75), stored.flatten()[:4]
 
 
-@pytest.mark.parametrize("cache_dtype", FP8_DTYPES)
+@pytest.mark.parametrize("cache_dtype", [E4M3, E5M2])
 @pytest.mark.parametrize("src_dtype", SRC_DTYPES)
-def test_cast_store_out_of_range_and_special_values(cache_dtype, src_dtype):
-    """Overflow, infinities, NaN and subnormals convert as the eager cast does."""
+def test_out_of_range_and_special_values(cache_dtype, src_dtype):
+    """Overflow, infinities, NaN and subnormals convert as the eager cast does.
+    An e5m2 cache must not take the fused store: eager overflows to inf there,
+    the kernel saturates."""
     limit = torch.finfo(cache_dtype).max
     edge = [0.0, -0.0, 1e-3, 2e-3, 0.0137, 0.0195, limit, limit * 1.03, limit * 1.07]
     edge += [limit * 1.1, limit * 2, 6e4, float("inf"), float("nan")]
@@ -155,14 +162,53 @@ def test_cast_store_out_of_range_and_special_values(cache_dtype, src_dtype):
     n = values.numel()
     k = values[:, None, None].expand(n, 1, 128).contiguous()
     loc = torch.arange(1, n + 1, device=DEVICE)
-    args = (k, k.clone(), None, None, loc, cache_dtype, n + 1)
-    for got, ref, what in zip(_fused(*args), _eager(*args), "kv"):
-        _assert_same(got, ref, what)
+    _check_store(
+        k,
+        k.clone(),
+        None,
+        None,
+        loc,
+        fused=cache_dtype == E4M3,
+        cache_dtype=cache_dtype,
+    )
+
+
+def test_an_out_of_range_slot_fails_fast():
+    """The pool holds slots 0..size; a write past them must trap, not land in
+    another allocation. In a child process: the trap poisons the CUDA context."""
+    code = """
+import torch
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+pool = MHATokenToKVPool(size=64, page_size=1, head_num=1, head_dim=64,
+    dtype=torch.float8_e4m3fn, layer_num=1, device="cuda", enable_memory_saver=False)
+k = torch.ones(1, 1, 64, device="cuda", dtype=torch.bfloat16)
+pool.set_kv_buffer(None, torch.tensor([65], device="cuda"), k, k.clone(), layer_id_override=0)
+torch.cuda.synchronize()
+print("stored")
+"""
+    child = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert "stored" not in child.stdout and "ASSERT" in child.stderr, child.stderr[
+        -2000:
+    ]
 
 
 def test_a_1d_scale_keeps_the_eager_path():
-    # a 1-D scale promotes the eager division to fp32: neither kernel mode
-    assert _cast_store_scale_mode(torch.tensor([0.37], device=DEVICE)) is None
+    # a 1-D scale promotes the eager division to fp32, which the kernel does not do
+    torch.manual_seed(3)
+    k, v = (_randn(65, 2, 128, torch.bfloat16) for _ in range(2))
+    scale = _scale("cuda1d", 0.37, torch.bfloat16)
+    loc = torch.arange(1, 66, device=DEVICE)
+    _check_store(k, v, scale, scale, loc, fused=False)
+
+
+def test_pre_sm89_keeps_the_eager_path():
+    torch.manual_seed(4)
+    k, v = (_randn(65, 2, 128, torch.bfloat16) for _ in range(2))
+    loc = torch.arange(1, 66, device=DEVICE)
+    with mock.patch.object(
+        memory_pool, "_fp8_fused_prefix_valid_supported", return_value=False
+    ):
+        _check_store(k, v, None, None, loc, fused=False)
 
 
 if __name__ == "__main__":
