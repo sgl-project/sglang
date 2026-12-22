@@ -165,18 +165,26 @@ def gated_causal_conv1d_decode(proj, conv_state, weight, bias, slot_idx, block=1
     slots = conv_state.shape[0]
     out = proj.new_empty(B, dim)
     bias_t = bias if bias is not None else _zero_bias(dim, proj.device, proj.dtype)
-    key = ("decode", dim, K, slots, block, proj.dtype, conv_state.dtype, slot_idx.dtype)
+    key = (
+        "decode",
+        block,
+        proj.dtype,
+        slot_idx.dtype,
+        _layout_key(weight),
+        _layout_key(bias_t),
+        _layout_key(conv_state),
+    )
     kernel = _compiled_kernels.get(key)
     if kernel is None:
         kernel = _compiled(
             key,
             _decode_host,
-            _token_dynamic(proj, 16),
+            _token_dynamic(proj, _PROJ_ALIGN),
             from_dlpack(weight.detach(), enable_tvm_ffi=True),
             from_dlpack(bias_t.detach(), enable_tvm_ffi=True),
-            _token_dynamic(out, 16),
+            _token_dynamic(out, _PROJ_ALIGN),
             from_dlpack(conv_state.detach(), enable_tvm_ffi=True),
-            _token_dynamic(slot_idx, 4),
+            _token_dynamic(slot_idx, slot_idx.element_size()),
             dim,
             B,
             slots,
@@ -398,9 +406,19 @@ def _vec_width(dim, dtype):
     return vec
 
 
+# Base-pointer alignment the proj / out descriptors promise to the vector loads.
+_PROJ_ALIGN = 16
+
+
+def _layout_key(t):
+    # A static descriptor compiles in its tensor's dtype, shape and strides.
+    return (t.dtype, tuple(t.shape), tuple(t.stride()))
+
+
 def _token_dynamic(t, align):
     # Descriptor for compiling: only the leading (token / request) mode is dynamic, so
-    # the row stride of a (T, n) tensor stays a compile-time constant.
+    # the row stride of a (T, n) tensor stays a compile-time constant. The TVM-FFI call
+    # rejects a non-compact or misaligned argument at every launch.
     return from_dlpack(
         t.detach(), assumed_align=align, enable_tvm_ffi=True
     ).mark_compact_shape_dynamic(mode=0, stride_order=tuple(range(t.dim())))
@@ -431,8 +449,8 @@ def gated_causal_conv1d_prefill(
         slot_idx: (B,) state-slot index per request.
         has_initial_state: (B,) nonzero if conv_state holds a real prefix (chunked
             prefill).
-        chunk: tokens streamed per block along the token axis; None picks it from
-            the token count (`_pick_chunk`).
+        chunk: tokens streamed per block along the token axis, at least K-1; None
+            picks it from the token count (`_pick_chunk`).
         block_d: channels per block (d-tile); each thread owns an 8-byte vector of them.
         max_seq_len: longest request length; defaults to the total token count.
         unroll: tokens whose loads are issued together before their stores.
@@ -449,8 +467,11 @@ def gated_causal_conv1d_prefill(
     out = proj.new_empty(T, dim)
     if unroll < 1:
         raise ValueError(f"unroll must be positive, got {unroll}")
-    if chunk is not None and chunk < 1:
-        raise ValueError(f"chunk must be positive, got {chunk}")
+    # Chunk 0 must be the only reader of the initial state and the window of a
+    # multi-chunk request must lie inside it, so chunks span at least K-1 tokens.
+    min_chunk = max(K - 1, 1)
+    if chunk is not None and chunk < min_chunk:
+        raise ValueError(f"chunk must be at least {min_chunk} for K={K}, got {chunk}")
     if T == 0:
         return out
     vec = _vec_width(dim, proj.dtype)
@@ -458,8 +479,9 @@ def gated_causal_conv1d_prefill(
         raise ValueError(f"block_d={block_d} is not a multiple of {vec} channels")
     max_len = T if max_seq_len is None else max_seq_len
     if chunk is None:
-        chunk = _pick_chunk(
-            total_tokens=T, dim=dim, block_d=block_d, device=proj.device
+        chunk = max(
+            _pick_chunk(total_tokens=T, dim=dim, block_d=block_d, device=proj.device),
+            min_chunk,
         )
         while (max_len + chunk - 1) // chunk > _MAX_GRID_Y:
             chunk *= 2
@@ -469,31 +491,30 @@ def gated_causal_conv1d_prefill(
     bias_t = bias if bias is not None else _zero_bias(dim, proj.device, proj.dtype)
     key = (
         "prefill",
-        dim,
-        K,
-        slots,
         chunk,
         block_d,
         unroll,
         proj.dtype,
-        conv_state.dtype,
         query_start_loc.dtype,
         slot_idx.dtype,
         has_initial_state.dtype,
+        _layout_key(weight),
+        _layout_key(bias_t),
+        _layout_key(conv_state),
     )
     kernel = _compiled_kernels.get(key)
     if kernel is None:
         kernel = _compiled(
             key,
             _prefill_host,
-            _token_dynamic(proj, 16),
+            _token_dynamic(proj, _PROJ_ALIGN),
             from_dlpack(weight.detach(), enable_tvm_ffi=True),
             from_dlpack(bias_t.detach(), enable_tvm_ffi=True),
-            _token_dynamic(out, 16),
+            _token_dynamic(out, _PROJ_ALIGN),
             from_dlpack(conv_state.detach(), enable_tvm_ffi=True),
-            _token_dynamic(query_start_loc, 4),
-            _token_dynamic(slot_idx, 4),
-            _token_dynamic(has_initial_state, 1),
+            _token_dynamic(query_start_loc, query_start_loc.element_size()),
+            _token_dynamic(slot_idx, slot_idx.element_size()),
+            _token_dynamic(has_initial_state, has_initial_state.element_size()),
             n_chunks,
             B,
             dim,

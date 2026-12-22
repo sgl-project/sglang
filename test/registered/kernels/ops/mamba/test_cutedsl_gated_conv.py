@@ -18,11 +18,11 @@ DIM, K, SLOTS = 256, 7, 16
 CHUNKS = (None, 16, 32, 64, 128, 256)
 
 
-def _make(lens, dtype, seed, bias):
+def _make(lens, dtype, seed, bias, k=K):
     g = torch.Generator(device="cuda").manual_seed(seed)
     proj = torch.randn(sum(lens), 3 * DIM, device="cuda", dtype=dtype, generator=g)
-    weight = torch.randn(DIM, K, device="cuda", dtype=dtype, generator=g) * 0.3
-    state = torch.randn(SLOTS, DIM, K - 1, device="cuda", dtype=dtype, generator=g)
+    weight = torch.randn(DIM, k, device="cuda", dtype=dtype, generator=g) * 0.3
+    state = torch.randn(SLOTS, DIM, k - 1, device="cuda", dtype=dtype, generator=g)
     b = torch.randn(DIM, device="cuda", dtype=dtype, generator=g) if bias else None
     qsl = torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], device="cuda")
     slots = torch.randperm(SLOTS, device="cuda", generator=g)[: len(lens)]
@@ -33,6 +33,7 @@ def _ref_prefill(proj, state, weight, bias, qsl, slots, has_init):
     """fp32 conv over [initial window | B*x] per request; state keeps the last K-1."""
     out = torch.empty(proj.shape[0], DIM, device=proj.device, dtype=proj.dtype)
     w = weight.float()
+    k = weight.shape[-1]
     starts = qsl.tolist()
     for i, slot in enumerate(slots.tolist()):
         s, e = starts[i], starts[i + 1]
@@ -40,13 +41,13 @@ def _ref_prefill(proj, state, weight, bias, qsl, slots, has_init):
             continue
         seg = proj[s:e].float()
         bx = seg[:, :DIM] * seg[:, 2 * DIM :]
-        init = state[slot].float().t() if has_init[i] else bx.new_zeros(K - 1, DIM)
+        init = state[slot].float().t() if has_init[i] else bx.new_zeros(k - 1, DIM)
         win = torch.cat([init, bx])  # (K-1+T, DIM)
-        y = sum(win[k : k + e - s] * w[:, k] for k in range(K))
+        y = sum(win[j : j + e - s] * w[:, j] for j in range(k))
         if bias is not None:
             y = y + bias.float()
         out[s:e] = (y * seg[:, DIM : 2 * DIM]).to(out.dtype)
-        state[slot] = win[-(K - 1) :].t().to(state.dtype)
+        state[slot] = win[-(k - 1) :].t().to(state.dtype)
     return out
 
 
@@ -64,7 +65,7 @@ def _ref_decode(proj, state, weight, bias, slots):
 @requires_sm90_plus
 class TestCuteDslGatedConv(CustomTestCase):
     def _prefill(
-        self, proj, state, weight, bias, qsl, slots, has_init, chunk, unroll=8
+        self, proj, state, weight, bias, qsl, slots, has_init, chunk, unroll=None
     ):
         from sglang.kernels.ops.mamba.cutedsl_gated_conv import (
             gated_causal_conv1d_prefill,
@@ -72,6 +73,8 @@ class TestCuteDslGatedConv(CustomTestCase):
 
         lens = (qsl[1:] - qsl[:-1]).tolist()
         kwargs = {} if chunk is None else {"chunk": chunk}
+        if unroll is not None:
+            kwargs["unroll"] = unroll
         return gated_causal_conv1d_prefill(
             proj,
             state,
@@ -81,7 +84,6 @@ class TestCuteDslGatedConv(CustomTestCase):
             slots,
             has_init.to(device="cuda", dtype=torch.int32),
             max_seq_len=max(lens),
-            unroll=unroll,
             **kwargs,
         )
 
@@ -120,9 +122,9 @@ class TestCuteDslGatedConv(CustomTestCase):
         lens = [1, 6, 7, 100, 0, 257, 1031]
         has_init = torch.tensor([1, 0, 1, 1, 1, 0, 1])
         proj, weight, state0, b, qsl, slots = _make(lens, torch.bfloat16, 5, True)
-        # Same chunk with unroll 1 vs 8 (separate compiled kernels), and the old
-        # 256-token per-token kernel vs the automatic chunk.
-        for base, cand in (((16, 1), (16, 8)), ((256, 1), (None, 8))):
+        # Same chunk with unroll 1 vs 8 (separate compiled kernels), and a 256-token
+        # per-token run vs the automatic chunk at the default unroll.
+        for base, cand in (((16, 1), (16, 8)), ((256, 1), (None, None))):
             with self.subTest(base=base, cand=cand):
                 state_base, state = state0.clone(), state0.clone()
                 out_base = self._prefill(
@@ -184,10 +186,12 @@ class TestCuteDslGatedConv(CustomTestCase):
         try:
             for tokens, chunk in (
                 (512, 16),
-                (2048, 16),
-                (4097, 32),
-                (8192, 64),
-                (16384, 128),
+                (3520, 16),
+                (3521, 32),
+                (7040, 32),
+                (7041, 64),
+                (14080, 64),
+                (14081, 128),
             ):
                 with self.subTest(tokens=tokens):
                     got = m._pick_chunk(
@@ -207,7 +211,8 @@ class TestCuteDslGatedConv(CustomTestCase):
 
         proj, weight, state, _, qsl, slots = _make([64], torch.bfloat16, 2, False)
         has_init = torch.ones(1, device="cuda", dtype=torch.int32)
-        for kwargs in ({"unroll": 0}, {"chunk": 0}):
+        # chunk K-2 lets chunk 1 read the initial state chunk 0 overwrites.
+        for kwargs in ({"unroll": 0}, {"chunk": 0}, {"chunk": K - 2}):
             with self.subTest(**kwargs), self.assertRaises(ValueError):
                 gated_causal_conv1d_prefill(
                     proj, state, weight, None, qsl, slots, has_init, **kwargs
@@ -221,9 +226,17 @@ class TestCuteDslGatedConv(CustomTestCase):
                 qsl,
                 slots,
                 has_init,
-                chunk=1,
-                max_seq_len=65536,
+                chunk=K - 1,
+                max_seq_len=(K - 1) * 65536,
             )
+        # The compiled descriptors take compact proj rows with a 16-byte aligned base.
+        shifted = torch.empty(proj.numel() + 1, device="cuda", dtype=proj.dtype)
+        shifted = shifted[1:].view_as(proj).copy_(proj)
+        for bad in (shifted, proj.t().contiguous().t()):
+            with self.assertRaises(ValueError):
+                gated_causal_conv1d_prefill(
+                    bad, state, weight, None, qsl, slots, has_init
+                )
         empty = (
             proj[:0],
             state,
@@ -239,6 +252,32 @@ class TestCuteDslGatedConv(CustomTestCase):
         out = gated_causal_conv1d_prefill(*empty)
         self.assertEqual(tuple(out.shape), (0, DIM))
         self.assertTrue(torch.equal(state, before))
+
+    def test_wide_window_clamps_auto_chunk(self):
+        """With K-1 above the smallest picked chunk, short multi-chunk requests stay exact."""
+        k = 24
+        lens = [100, 20, 5, 23, 24, 30]  # 20 tokens span two 16-token chunks
+        proj, weight, state, _, qsl, slots = _make(lens, torch.bfloat16, 12, False, k=k)
+        has_init = torch.tensor([0, 1, 1, 0, 1, 1])
+        state_ref = state.clone()
+        out_ref = _ref_prefill(proj, state_ref, weight, None, qsl, slots, has_init)
+        out = self._prefill(proj, state, weight, None, qsl, slots, has_init, None)
+        torch.testing.assert_close(out, out_ref, atol=2e-2, rtol=2e-2)
+        self.assertTrue(torch.equal(state, state_ref))
+
+    def test_strided_state_compiles_its_own_kernel(self):
+        """A conv state with another layout must not reuse a kernel compiled for the first."""
+        lens = [40, 7, 300]
+        has_init = torch.tensor([1, 0, 1])
+        proj, weight, state, _, qsl, slots = _make(lens, torch.bfloat16, 13, False)
+        state_ref = state.clone()
+        out_ref = _ref_prefill(proj, state_ref, weight, None, qsl, slots, has_init)
+        # Same (slots, dim, K-1) shape, tap-major storage.
+        strided = state.transpose(1, 2).contiguous().transpose(1, 2)
+        self._prefill(proj, state.clone(), weight, None, qsl, slots, has_init, None)
+        out = self._prefill(proj, strided, weight, None, qsl, slots, has_init, None)
+        torch.testing.assert_close(out, out_ref, atol=2e-2, rtol=2e-2)
+        self.assertTrue(torch.equal(strided, state_ref))
 
     def test_fresh_requests_ignore_state(self):
         for chunk in (None, 16):
@@ -348,6 +387,10 @@ class TestCuteDslGatedConv(CustomTestCase):
             out = gated_causal_conv1d_decode(tok, state, weight, b, slots)
             torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
             self.assertTrue(torch.equal(state, state_ref))
+        with self.assertRaises(ValueError):  # same compact, aligned proj contract
+            gated_causal_conv1d_decode(
+                tok.t().contiguous().t(), state, weight, b, slots
+            )
 
 
 if __name__ == "__main__":
