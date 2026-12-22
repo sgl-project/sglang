@@ -26,7 +26,10 @@ from ray.experimental.tqdm_ray import tqdm
 from sglang.kernels.ops.moe.fused_moe_triton_kernels import clear_b_tma_desc_cache
 from sglang.srt.layers.moe.fused_moe_triton import override_config
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
-from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import fused_moe
+from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
+    fused_experts,
+    fused_moe,
+)
 from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe_triton_config import (
     get_config_dtype_str,
     get_default_config,
@@ -89,6 +92,7 @@ def benchmark_config(
     is_gated: bool = True,
     down_config: Optional[Dict[str, Any]] = None,
     swiglu_limit: Optional[float] = None,
+    w2_block_shape: Optional[List[int]] = None,
 ) -> float:
     # Weights here are per-call, so a cached TMA descriptor only pins the
     # previous candidate's dead w1/w2; drop them before allocating new ones.
@@ -181,10 +185,11 @@ def benchmark_config(
             a2_scale = torch.randn(1, dtype=torch.float32)
         else:
             block_n, block_k = block_shape[0], block_shape[1]
+            w2_bn, w2_bk = w2_block_shape or block_shape
             n_tiles_w1 = (shard_intermediate_size + block_n - 1) // block_n
-            n_tiles_w2 = (hidden_size + block_n - 1) // block_n
+            n_tiles_w2 = (hidden_size + w2_bn - 1) // w2_bn
             k_tiles_w1 = (hidden_size + block_k - 1) // block_k
-            k_tiles_w2 = (down_size + block_k - 1) // block_k
+            k_tiles_w2 = (down_size + w2_bk - 1) // w2_bk
             w1_scale = torch.rand(
                 (num_experts, n_tiles_w1, k_tiles_w1), dtype=torch.float32
             )
@@ -219,23 +224,43 @@ def benchmark_config(
 
     def run():
         with override_config(config, down_config=down_config):
-            fused_moe(
-                x,
-                w1,
-                w2,
-                topk_output,
-                moe_runner_config=moe_runner_config,
-                use_fp8_w8a8=use_fp8_w8a8,
-                use_int8_w8a8=use_int8_w8a8,
-                use_int8_w8a16=use_int8_w8a16,
-                use_int4_w4a16=use_int4_w4a16,
-                w1_scale=w1_scale,
-                w2_scale=w2_scale,
-                a1_scale=a1_scale,
-                a2_scale=a2_scale,
-                per_channel_quant=per_channel_quant,
-                block_shape=block_shape,
-            )
+            if w2_block_shape is not None:
+                fused_experts(
+                    x,
+                    w1,
+                    w2,
+                    topk_output,
+                    moe_runner_config=moe_runner_config,
+                    use_fp8_w8a8=use_fp8_w8a8,
+                    use_int8_w8a8=use_int8_w8a8,
+                    use_int8_w8a16=use_int8_w8a16,
+                    use_int4_w4a16=use_int4_w4a16,
+                    w1_scale=w1_scale,
+                    w2_scale=w2_scale,
+                    a1_scale=a1_scale,
+                    a2_scale=a2_scale,
+                    per_channel_quant=per_channel_quant,
+                    block_shape=block_shape,
+                    w2_block_shape=w2_block_shape,
+                )
+            else:
+                fused_moe(
+                    x,
+                    w1,
+                    w2,
+                    topk_output,
+                    moe_runner_config=moe_runner_config,
+                    use_fp8_w8a8=use_fp8_w8a8,
+                    use_int8_w8a8=use_int8_w8a8,
+                    use_int8_w8a16=use_int8_w8a16,
+                    use_int4_w4a16=use_int4_w4a16,
+                    w1_scale=w1_scale,
+                    w2_scale=w2_scale,
+                    a1_scale=a1_scale,
+                    a2_scale=a2_scale,
+                    per_channel_quant=per_channel_quant,
+                    block_shape=block_shape,
+                )
 
     device_module = torch.get_device_module()
     graph_cls = torch.xpu.XPUGraph if _is_xpu else torch.cuda.CUDAGraph
@@ -309,6 +334,7 @@ class BenchmarkWorker:
         activation: str = "silu",
         is_gated: bool = True,
         swiglu_limit: Optional[float] = None,
+        w2_block_shape: Optional[List[int]] = None,
     ) -> Tuple[Dict[str, int], float]:
         torch.get_device_module().manual_seed_all(0)
         dtype_str = get_config_dtype_str(
@@ -372,6 +398,7 @@ class BenchmarkWorker:
                 # USE_TMA included, so time exactly that.
                 down_config=down_config if down_config is not None else config,
                 swiglu_limit=swiglu_limit,
+                w2_block_shape=w2_block_shape,
             )
         return config, kernel_time
 
@@ -393,6 +420,7 @@ class BenchmarkWorker:
         activation: str = "silu",
         is_gated: bool = True,
         swiglu_limit: Optional[float] = None,
+        w2_block_shape: Optional[List[int]] = None,
     ) -> Dict[str, int]:
         best_config = None
         best_time = float("inf")
@@ -449,6 +477,7 @@ class BenchmarkWorker:
                             down_config if down_config is not None else config
                         ),
                         swiglu_limit=swiglu_limit,
+                        w2_block_shape=w2_block_shape,
                     )
                 except (triton.runtime.autotuner.OutOfResources, RuntimeError):
                     # Some configurations may be invalid and fail to compile.
@@ -481,6 +510,7 @@ def main(args: argparse.Namespace):
     swiglu_limit = model_config["swiglu_limit"]
     dtype = model_config["dtype"]
     block_shape = model_config["block_shape"]
+    w2_block_shape = model_config.get("w2_block_shape")
 
     use_fp8_w8a8 = args.dtype == "fp8_w8a8"
     use_int8_w8a8 = args.dtype == "int8_w8a8"
@@ -569,6 +599,7 @@ def main(args: argparse.Namespace):
                     activation,
                     is_gated,
                     swiglu_limit,
+                    w2_block_shape,
                 )
                 for batch_size in batch_sizes
             ],
@@ -602,6 +633,7 @@ def main(args: argparse.Namespace):
                     activation,
                     is_gated,
                     swiglu_limit,
+                    w2_block_shape,
                 )
                 for batch_size in batch_sizes
             ],

@@ -160,8 +160,22 @@ class TestHy4FlashTunerModelConfig(CustomTestCase):
         )
         self.assertEqual(mc["swiglu_limit"], 10.0)
         self.assertEqual(mc["block_shape"], [128, 128])
+        self.assertIsNone(mc["w2_block_shape"])
         self.assertEqual(mc["num_layers"], 42)
         self.assertEqual(mc["dense_layers"], 1)
+
+    def test_hy4_flash_tp8_refines_fp8_block_shapes(self):
+        common_utils = _load_tuner_common_utils()
+        hf_cfg = self._make_config(routed_expert_hidden_size=1536)
+        with mock.patch.object(common_utils, "get_config", return_value=hf_cfg):
+            mc = common_utils.get_model_config("tencent/Hy4-flash-FP8", tp_size=8)
+
+        self.assertEqual(mc["shard_intermediate_size"], 384)
+        self.assertEqual(
+            common_utils.get_config_n(mc["shard_intermediate_size"], True, False), 192
+        )
+        self.assertEqual(mc["block_shape"], [64, 128])
+        self.assertEqual(mc["w2_block_shape"], [128, 64])
 
     def test_hy4_flash_without_latent_falls_back_to_hidden_size(self):
         common_utils = _load_tuner_common_utils()

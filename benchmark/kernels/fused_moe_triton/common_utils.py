@@ -1,4 +1,5 @@
 import json
+import math
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple, TypedDict
 
@@ -46,6 +47,35 @@ def get_moe_swiglu_limit(architecture: str, config) -> Optional[float]:
     if architecture == "HYV4FlashForConditionalGeneration":
         return config.swiglu_limit
     return None
+
+
+def _tp_refined_triton_moe_block_sizes(
+    block_shape: Optional[List[int]],
+    intermediate_size: int,
+    tp_size: int,
+    ep_size: int,
+    hidden_size: int,
+) -> Optional[Tuple[List[int], List[int]]]:
+    """Match `Fp8MoEMethod._tp_refined_moe_block_sizes` on the Triton runner
+    when a TP shard splits checkpoint FP8 weight blocks (e.g. Hy4-Flash-FP8 TP8)."""
+    if block_shape is None or block_shape[0] <= 0 or block_shape[1] <= 0:
+        return None
+    block_n, block_k = block_shape
+    moe_tp_size = tp_size // ep_size
+    shard = intermediate_size // moe_tp_size
+    if shard % block_n == 0 and (moe_tp_size == 1 or shard % block_k == 0):
+        return None
+    if any(
+        size % block
+        for size in (intermediate_size, hidden_size)
+        for block in (block_n, block_k)
+    ):
+        return None
+    w13_block_n = math.gcd(block_n, shard)
+    w2_block_k = math.gcd(block_k, shard)
+    if w2_block_k < 32:
+        return None
+    return [w13_block_n, block_k], [block_n, w2_block_k]
 
 
 def get_model_config(
@@ -232,6 +262,13 @@ def get_model_config(
     ):
         block_shape = [128, 128]
 
+    w2_block_shape = None
+    refined_blocks = _tp_refined_triton_moe_block_sizes(
+        block_shape, intermediate_size, tp_size, ep_size, hidden_size
+    )
+    if refined_blocks is not None:
+        block_shape, w2_block_shape = refined_blocks
+
     # text_config may not carry torch_dtype; fall back to bf16.
     torch_dtype = getattr(config, "torch_dtype", None) or torch.bfloat16
     num_layers = getattr(config, "num_hidden_layers", 0)
@@ -248,6 +285,7 @@ def get_model_config(
         "swiglu_limit": swiglu_limit,
         "dtype": torch_dtype,
         "block_shape": block_shape,
+        "w2_block_shape": w2_block_shape,
         "architecture": architecture,
         "num_layers": num_layers,
         "dense_layers": dense_layers,
