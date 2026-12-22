@@ -130,12 +130,16 @@ class IntExactConfig(QuantizationConfig):
         self, layer: torch.nn.Module, prefix: str
     ) -> Optional[QuantizeMethodBase]:
         from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
         from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 
         if isinstance(layer, LinearBase):
             return IntExactLinearMethod(fp32_out=False)
         if isinstance(layer, ParallelLMHead):
             return IntExactLinearMethod(fp32_out=True)  # logits stay fp32
+        if isinstance(layer, FusedMoE):
+            # Without a method it would run the bf16 fused MoE, whose tiling follows the batch.
+            raise NotImplementedError(f"int_exact: mixture-of-experts layer {prefix}")
         return None
 
     def get_scaled_act_names(self) -> List[str]:
