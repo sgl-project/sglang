@@ -126,6 +126,21 @@ class NamespaceToolTemplateTestCase(CustomTestCase):
                     (tool,) = rendered.call_args.kwargs["tools"]
                     self.assertEqual(tool["function"]["name"], "browser.search")
 
+    def test_tool_choice_without_a_callable_tool_is_refused(self):
+        member = {"namespace": "browser", "name": "search"}
+        for parser, tools, choice in (
+            ("muse", [], "required"),
+            ("muse", [BROWSER], {"type": "custom", **member}),
+            # Other parsers do not render namespace members.
+            ("qwen3_coder", [BROWSER], "required"),
+            ("qwen3_coder", [BROWSER], {"type": "function", **member}),
+        ):
+            with self.subTest(parser=parser, choice=choice):
+                serving = self._template_serving(parser)
+                request = _request(tools=tools, tool_choice=choice)
+                response = asyncio.run(serving.create_responses(request))
+                self.assertEqual(getattr(response, "status_code", 200), 400)
+
     def test_unknown_namespace_cannot_select_a_top_level_tool(self):
         request = _request(
             tool_choice={"type": "function", "namespace": "missing", "name": "lookup"}
