@@ -586,6 +586,7 @@ class FP32LayerNorm(CustomOp, nn.LayerNorm):
         return self.forward_native(inputs)
 
     def forward_npu(self, inputs: torch.Tensor) -> torch.Tensor:
+        # TODO Explicitly cast input data to fp32 type with the quality parameter set to "exact"
         if inputs.dtype != torch.bfloat16:
             return self.forward_native(inputs)
 
