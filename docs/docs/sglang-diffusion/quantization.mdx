@@ -116,7 +116,7 @@ backend.
     <tr>
       <td><code>fp8</code> / <code>mxfp4</code> (online quantization)</td>
       <td>Unquantized checkpoint (offline via AMD Quark coming soon)</td>
-      <td><code>--component-quantizations.&lt;component&gt; &#123;fp8,mxfp4&#125;</code></td>
+      <td><code>{"--component-quantizations.<component> {fp8,mxfp4}"}</code></td>
       <td>Z-Image-Turbo (validated), others likely work. More support coming soon.</td>
       <td>MXFP4: <code>aiter</code> on ROCm</td>
       <td>MXFP4 requires ROCm and MI350+ (gfx95x). Weights quantized at load time, activations quantized to <code>fp8</code> / <code>mxfp4</code> dynamically.</td>
@@ -124,7 +124,7 @@ backend.
     <tr>
       <td><code>convrot_int8</code> (online quantization)</td>
       <td>Unquantized BF16/FP16 checkpoint</td>
-      <td><code>--component-quantizations.&lt;component&gt; convrot_int8</code></td>
+      <td><code>{"--component-quantizations.<component> convrot_int8"}</code></td>
       <td>MiniMax-H3, Qwen-Image, Qwen-Image-Edit (quality-validated); other BF16 DiTs load but are not quality-validated</td>
       <td>SGLang JIT ops (bundled, need nvcc) or <code>comfy-kitchen</code></td>
       <td>Data-free INT8 ConvRot W8A8 at load time, per layer on the fused JIT-compiled ops (CC 9.0, 10.0, 12.0, 12.1) or on <code>comfy_kitchen.int8_linear</code> (Turing+); <code>SGLANG_DIFFUSION_CONVROT_INT8_BACKEND</code> forces one. Layers whose input dim is not divisible by the group size stay in BF16. TP, LoRA, FSDP and memory notes under ConvRot INT8 below.</td>
@@ -132,7 +132,7 @@ backend.
     <tr>
       <td><code>fp8</code> (offline quantization)</td>
       <td>Quantized transformer component folder, or safetensors with <code>quantization_config</code> metadata</td>
-      <td><code>--component-paths.&lt;component&gt;</code> or <code>--component-weights-paths.&lt;component&gt;</code></td>
+      <td><code>{"--component-paths.<component>"}</code> or <code>{"--component-weights-paths.<component>"}</code></td>
       <td>Native DiTs whose linear layers support the selected FP8 method; validate quality per model</td>
       <td>None</td>
       <td>Component-folder and single-file flows are both supported</td>
@@ -140,7 +140,7 @@ backend.
     <tr>
       <td><code>modelopt-fp8</code></td>
       <td>Converted ModelOpt FP8 transformer directory or repo with <code>config.json</code></td>
-      <td><code>--component-paths.&lt;component&gt;</code></td>
+      <td><code>{"--component-paths.<component>"}</code></td>
       <td>FLUX.1, FLUX.2, Wan2.2, HunyuanVideo, Qwen Image, Qwen Image Edit</td>
       <td>None</td>
       <td>Serialized config stays <code>quant_method=modelopt</code> with <code>quant_algo=FP8</code>; <code>dit_layerwise_offload</code> is supported and <code>dit_cpu_offload</code> stays disabled</td>
@@ -148,39 +148,39 @@ backend.
     <tr>
       <td><code>auto-round</code> W4A16</td>
       <td>Transformer component repo with a self-describing <code>quantization_config</code> and <code>auto_round:auto_gptq</code> packing</td>
-      <td><code>--component-paths.&lt;component&gt;</code></td>
+      <td><code>{"--component-paths.<component>"}</code></td>
       <td>Native dense DiTs with compatible component parameter mappings; MiniMax-H3 Diffusers components are supported</td>
       <td>None</td>
-      <td>Auto-detected; reuses the SRT GPTQ/Marlin backend. No <code>--quantization</code> flag is needed; use TP/sequence parallelism rather than FSDP.</td>
+      <td>Auto-detected; reuses the SRT GPTQ/Marlin backend. No <code>{"--quantization"}</code> flag is needed; use TP/sequence parallelism rather than FSDP.</td>
     </tr>
     <tr>
       <td><code>modelopt-nvfp4</code></td>
       <td>Mixed transformer directory/repo with <code>config.json</code>, raw or Comfy layer-marked NVFP4 safetensors, or full ModelOpt Diffusers repo</td>
-      <td><code>--component-paths.&lt;component&gt;</code> for component repos; <code>--component-weights-paths.&lt;component&gt;</code> for raw files; <code>--model-path</code> for full repos</td>
+      <td><code>{"--component-paths.<component>"}</code> for component repos; <code>{"--component-weights-paths.<component>"}</code> for raw files; <code>{"--model-path"}</code> for full repos</td>
       <td>FLUX.1, FLUX.2, Wan2.2, Qwen Image, Qwen Image 2512, Qwen Image Edit, Qwen Image Edit 2511, MiniMax-H3</td>
       <td>None</td>
-      <td>Mixed override repos keep the base model separate; full Qwen Image exports can be loaded directly as <code>--model-path</code>; raw exports such as <code>black-forest-labs/FLUX.2-dev-NVFP4</code> use the weights-path flow. Comfy markers select NVFP4 plus INT8 or FP8 companion linears automatically; omit <code>--quantization</code>.</td>
+      <td>Mixed override repos keep the base model separate; full Qwen Image exports can be loaded directly as <code>{"--model-path"}</code>; raw exports such as <code>black-forest-labs/FLUX.2-dev-NVFP4</code> use the weights-path flow. Comfy markers select NVFP4 plus INT8 or FP8 companion linears automatically; omit <code>{"--quantization"}</code>.</td>
     </tr>
     <tr>
       <td><code>gguf</code></td>
       <td>One selected GGUF DiT or native encoder file</td>
-      <td><code>--component-weights-paths.&lt;component&gt;</code></td>
+      <td><code>{"--component-weights-paths.<component>"}</code></td>
       <td>MiniMax-H3 original or pruned FL2VA / Ref2VA DiTs and its Qwen3-VL text encoder; community DiT files for Z-Image-Turbo, FLUX.1-dev, FLUX.2, Qwen-Image (2512, Edit 2511, 2.1), Wan2.1, Wan2.2, HunyuanVideo and LTX-2.3</td>
       <td>None</td>
       <td>CUDA only and auto-detected; supports standard and K-quant GGML types. TP requires aligned GGML blocks; component/layerwise offload is supported and FSDP is not.</td>
     </tr>
     <tr>
       <td><code>comfy-fp8</code></td>
-      <td>One selected Comfy safetensors file with per-layer <code>comfy_quant</code> metadata</td>
-      <td><code>--component-weights-paths.&lt;component&gt;</code></td>
-      <td>MiniMax-H3 pruned FL2VA / Ref2VA DiTs</td>
+      <td>One selected Comfy safetensors file with per-layer <code>comfy_quant</code> metadata, or an older ComfyUI <code>fp8_scaled</code> / <code>fp8_e4m3fn</code> file (one <code>scale_weight</code> per layer, or none)</td>
+      <td><code>{"--component-weights-paths.<component>"}</code></td>
+      <td>MiniMax-H3 pruned FL2VA / Ref2VA DiTs; Wan <code>fp8_scaled</code> / <code>fp8_e4m3fn</code> files (Comfy-Org and Kijai layouts)</td>
       <td>None</td>
       <td>CUDA; auto-detected; TP, sequence parallelism, and component/layerwise offload are supported, while FSDP is not. Checkpoint-marked <code>fc2</code> layers retain FP8 storage and use compute-dtype matmul.</td>
     </tr>
     <tr>
       <td><code>comfy-int8-convrot</code></td>
       <td>One selected safetensors file with per-layer <code>int8_tensorwise</code> and ConvRot metadata</td>
-      <td><code>--component-weights-paths.&lt;component&gt;</code></td>
+      <td><code>{"--component-weights-paths.<component>"}</code></td>
       <td>Native DiTs and encoders whose parameter mappings preserve each marked linear; MiniMax-H3 DiT and Qwen3-VL encoder checkpoints have validated tensor contracts</td>
       <td>SGLang JIT ops (bundled, need nvcc) or <code>comfy-kitchen</code></td>
       <td>CUDA; auto-detected; each layer runs on the JIT-compiled ConvRot ops where they apply (CC 9.0/10.0/12.0/12.1, group size 64 or 256) and on <code>comfy_kitchen.int8_linear</code> otherwise; weight/scale layout is validated before model construction. TP requires every row-parallel input shard to preserve the checkpoint's ConvRot group boundary. The H3 256-group DiT supports TP1/2/4, not TP8; its Qwen3-VL encoder keeps TP8 by replicating only incompatible row projections. Offload is supported; FSDP is not.</td>
@@ -188,7 +188,7 @@ backend.
     <tr>
       <td><code>mxfp8</code></td>
       <td>Self-describing serialized weights, or BF16/FP16 weights for online quantization</td>
-      <td><code>--component-weights-paths.&lt;component&gt;</code>, or <code>--component-quantizations.&lt;component&gt; mxfp8</code> online</td>
+      <td><code>{"--component-weights-paths.<component>"}</code>, or <code>{"--component-quantizations.<component> mxfp8"}</code> online</td>
       <td>Native diffusion linears; mixed MiniMax-H3 checkpoints are selected per layer</td>
       <td>SRT's platform MXFP8 backend</td>
       <td>Serialized metadata is auto-detected. NVIDIA and ROCm reuse SRT's dense MXFP8 kernels; Ascend keeps its native online path. Mixed per-layer checkpoints do not support FSDP.</td>
@@ -196,23 +196,23 @@ backend.
     <tr>
       <td><code>comfy-w4a8-convrot</code></td>
       <td>Safetensors with serialized <code>asym_w4a8_int8</code> layer metadata and packed weights</td>
-      <td><code>--component-weights-paths.&lt;component&gt;</code></td>
+      <td><code>{"--component-weights-paths.<component>"}</code></td>
       <td>MiniMax-H3 FL2VA / Ref2VA DiTs and its native Qwen3-VL encoder</td>
       <td><code>comfy-kitchen&gt;=0.2.27</code></td>
-      <td>Auto-detected; omit <code>--quantization</code>. Requires SM80+ and validates packed weights, group/channel scales, and optional codebooks before model construction. Mixed encoder files may keep their embedding tensorwise INT8. TP must preserve ConvRot group boundaries; offload is supported and FSDP is not.</td>
+      <td>Auto-detected; omit <code>{"--quantization"}</code>. Requires SM80+ and validates packed weights, group/channel scales, and optional codebooks before model construction. Mixed encoder files may keep their embedding tensorwise INT8. TP must preserve ConvRot group boundaries; offload is supported and FSDP is not.</td>
     </tr>
     <tr>
       <td><code>comfy-w4a4-convrot</code></td>
       <td>Safetensors with serialized <code>convrot_w4a4</code> metadata, optionally mixed with <code>int8_tensorwise</code> layers</td>
-      <td><code>--component-weights-paths.&lt;component&gt;</code></td>
+      <td><code>{"--component-weights-paths.<component>"}</code></td>
       <td>Native DiTs and encoders with matching parameter mappings; MiniMax-H3 FL2VA / Ref2VA DiTs and Qwen3-VL encoder layouts are recognized</td>
       <td><code>comfy-kitchen</code></td>
-      <td>Auto-detected; omit <code>--quantization</code>. Each layer dispatches to its serialized W4A4 or INT8 ConvRot kernel. CUDA requires SM75+; TP must preserve each format's quantization and ConvRot group boundaries. Offload is supported and FSDP is not.</td>
+      <td>Auto-detected; omit <code>{"--quantization"}</code>. Each layer dispatches to its serialized W4A4 or INT8 ConvRot kernel. CUDA requires SM75+; TP must preserve each format's quantization and ConvRot group boundaries. Offload is supported and FSDP is not.</td>
     </tr>
     <tr>
       <td><code>comfy-nvfp4</code></td>
       <td>Safetensors with serialized <code>nvfp4</code> and optional scalar/row-wise <code>int8_tensorwise</code> layer metadata</td>
-      <td><code>--component-weights-paths.text_encoder</code></td>
+      <td><code>{"--component-weights-paths.text_encoder"}</code></td>
       <td>MiniMax-H3 native Qwen3-VL encoder</td>
       <td><code>comfy-kitchen</code> for NVFP4 matmul</td>
       <td>Auto-detected; omit explicit quantization. Preserves high-nibble-first weights, swizzled block scales, and optional AWQ input pre-scales. Layers declaring <code>full_precision_matrix_mult</code> use BF16/FP16 compute with packed storage. Other NVFP4 layers use dynamic activation quantization and NVFP4 matmul on NVIDIA SM100+. Companion INT8 embeddings support scalar or per-row scales without expanding the full table.</td>
@@ -220,7 +220,7 @@ backend.
     <tr>
       <td><code>quanto-int8</code></td>
       <td>One native encoder safetensors file with an embedded Quanto quantization map</td>
-      <td><code>--component-weights-paths.&lt;component&gt;</code></td>
+      <td><code>{"--component-weights-paths.<component>"}</code></td>
       <td>Native encoders whose mapped linear layers consume every declared qint8 entry; MiniMax-H3's Qwen3-VL encoder is supported</td>
       <td>None</td>
       <td>Auto-detected weight-only qint8 storage. Each active matrix is dequantized to the compute dtype for the ordinary linear operation, so this reduces stored/resident weight memory rather than promising INT8 GEMM speed. TP and offload are supported; FSDP is not.</td>
@@ -228,15 +228,15 @@ backend.
     <tr>
       <td><code>qvg-kv</code></td>
       <td>Unquantized model with runtime causal KV-cache compression</td>
-      <td><code>--kv-cache-quant &#123;int4,int2&#125;</code></td>
+      <td><code>{"--kv-cache-quant {int4,int2}"}</code></td>
       <td>LingBot World realtime causal path</td>
       <td><code>quant-videogen</code></td>
       <td>CUDA only; compresses completed cache chunks rather than model weights; lossy and disabled by default</td>
     </tr>
     <tr>
       <td><code>nunchaku-svdq</code></td>
-      <td>Pre-quantized Nunchaku transformer weights, usually named <code>svdq-&#123;int4\|fp4&#125;_r&#123;rank&#125;-...</code></td>
-      <td><code>--transformer-weights-path</code></td>
+      <td>Pre-quantized Nunchaku transformer weights, usually named <code>{"svdq-{int4|fp4}_r{rank}-..."}</code></td>
+      <td><code>{"--transformer-weights-path"}</code></td>
       <td>Model-specific support such as Qwen-Image, FLUX, and Z-Image</td>
       <td><code>nunchaku</code></td>
       <td>SGLang can infer precision and rank from the filename and supports both <code>int4</code> and <code>nvfp4</code></td>
@@ -244,7 +244,7 @@ backend.
     <tr>
       <td><code>msmodelslim</code></td>
       <td>Pre-quantized msmodelslim transformer weights</td>
-      <td><code>--model-path</code></td>
+      <td><code>{"--model-path"}</code></td>
       <td>Wan2.2 family</td>
       <td>None</td>
       <td>Currently only compatible with the Ascend NPU family and supports <code>mxfp8</code>, <code>mxfp4</code>, <code>w8a8</code>, and <code>w4a4</code></td>
@@ -268,7 +268,8 @@ a supported LingBot World realtime pipeline:
 
 ```bash
 pip install "sglang[diffusion,diffusion-qvg]"
-pip install --no-deps quant-videogen==0.1.0
+# From the SGLang checkout, with uv installed in PATH:
+python scripts/install_quant_videogen.py
 
 sglang serve \
   --model-path robbyant/lingbot-world-fast-diffusers \
@@ -583,6 +584,49 @@ sglang generate \
 
 Each pattern is matched against the full layer prefix (e.g. `layers.0.attention.to_q`). A layer is skipped and left unquantized if its prefix contains any of the given patterns.
 
+### Mixing Formats Per Layer
+
+`--quantization` picks one online format for every linear in the component.
+`--quantization-overrides` routes named layers to a different online format, so
+most of a transformer can run narrow while the layers that carry the most
+quality run wide:
+
+```bash
+sglang generate \
+  --model-path Wan-AI/Wan2.1-T2V-14B-Diffusers \
+  --quantization mxfp4 \
+  --quantization-overrides blocks.0=fp8 blocks.1=fp8 '*.ffn.fc_out=fp8' \
+  --prompt "a beautiful sunset" \
+  --save-output
+```
+
+Each entry is `<layer-pattern>=<format>`. A pattern without a glob character is
+matched the way `--quantization-ignored-layers` matches, on dotted path
+boundaries, so `blocks.1` claims `blocks.1.to_q` but not `blocks.10.to_q`. A
+pattern holding `*`, `?` or `[` is matched as a glob against the whole layer
+prefix, which is how a rule names a leaf across every block
+(`'*.ffn.fc_out=fp8'`).
+
+Some models fuse projections that the checkpoint stores separately, such as
+`to_q`, `to_k` and `to_v` into one `to_qkv` layer on Qwen-Image and FLUX.2. A
+pattern claims the fused layer when it matches its own name (`attn.to_qkv` or
+`'*.attn.to_qkv'`) or every one of its shards (`'*.attn.to_[qkv]'`). A fused
+layer takes one format, so a pattern that matches only some of its shards
+(`attn.to_q` or `'*.attn.to_q'`) is rejected.
+
+Entries are tried in order and the first match wins, so a specific rule placed
+ahead of a broader one overrides it. A layer no rule claims takes the
+`--quantization` format, and `--quantization-ignored-layers` outranks every
+rule.
+
+Both sides must be formats quantized after load (`fp8`, `mxfp4`,
+`convrot_int8`), because a pre-quantized checkpoint fixes each tensor's format
+on disk. The resolved plan is logged once per component after the model is
+built. It counts the layers each rule claimed, including those the routed
+format keeps in BF16 (ignored layers, or layers too small for the format), and
+warns about any pattern no layer matched. Malformed entries are rejected when
+the arguments are parsed.
+
 ## Transformers-managed Quantized Components
 
 Model components that already have a native Transformers loading path delegate
@@ -643,15 +687,15 @@ the official `black-forest-labs/FLUX.2-dev-NVFP4` repo.
     <tr>
       <td><code>FP8</code></td>
       <td><code>black-forest-labs/FLUX.1-dev</code></td>
-      <td><code>--transformer-path</code></td>
+      <td><code>{"--transformer-path"}</code></td>
       <td><code>lmsys/flux1-dev-modelopt-fp8-sglang-transformer</code></td>
       <td>single-transformer override, deterministic latent/image comparison, H100 benchmark, torch-profiler trace</td>
-      <td>SGLang converter keeps a validated BF16 fallback set for modulation and FF projection layers; use <code>--model-id FLUX.1-dev</code> for local mirrors</td>
+      <td>SGLang converter keeps a validated BF16 fallback set for modulation and FF projection layers; use <code>{"--model-id FLUX.1-dev"}</code> for local mirrors</td>
     </tr>
     <tr>
       <td><code>FP8</code></td>
       <td><code>black-forest-labs/FLUX.2-dev</code></td>
-      <td><code>--transformer-path</code></td>
+      <td><code>{"--transformer-path"}</code></td>
       <td><code>lmsys/flux2-dev-modelopt-fp8-sglang-transformer</code></td>
       <td>single-transformer override load and generation path</td>
       <td>published SGLang-ready transformer override</td>
@@ -659,7 +703,7 @@ the official `black-forest-labs/FLUX.2-dev-NVFP4` repo.
     <tr>
       <td><code>FP8</code></td>
       <td><code>Wan-AI/Wan2.2-T2V-A14B-Diffusers</code></td>
-      <td><code>--transformer-path</code></td>
+      <td><code>{"--transformer-path"}</code></td>
       <td><code>lmsys/wan22-t2v-a14b-modelopt-fp8-sglang-transformer</code></td>
       <td>primary <code>transformer</code> quantized, <code>transformer_2</code> kept BF16</td>
       <td>primary-transformer-only path; keep <code>transformer_2</code> on the base checkpoint, and do not describe this as dual-transformer full-model FP8 unless that path is validated separately</td>
@@ -667,7 +711,7 @@ the official `black-forest-labs/FLUX.2-dev-NVFP4` repo.
     <tr>
       <td><code>FP8</code></td>
       <td><code>hunyuanvideo-community/HunyuanVideo</code></td>
-      <td><code>--transformer-path</code></td>
+      <td><code>{"--transformer-path"}</code></td>
       <td><code>lmsys/hunyuanvideo-modelopt-fp8-sglang-transformer</code></td>
       <td>single-transformer override, BF16-vs-FP8 video comparison, H100 benchmark, torch-profiler trace</td>
       <td>HunyuanVideo uses different ModelOpt/diffusers and SGLang runtime module names; the converter maps those names before writing FP8 scale tensors and BF16 fallback ignores</td>
@@ -675,7 +719,7 @@ the official `black-forest-labs/FLUX.2-dev-NVFP4` repo.
     <tr>
       <td><code>FP8</code></td>
       <td><code>Qwen/Qwen-Image</code></td>
-      <td><code>--transformer-path</code></td>
+      <td><code>{"--transformer-path"}</code></td>
       <td><code>lmsys/qwen-image-modelopt-fp8-sglang-transformer</code></td>
       <td>single-transformer override, BF16-vs-FP8 image comparison, H100 benchmark, torch-profiler trace</td>
       <td>shares the Qwen Image FP8 fallback preset; keep <code>img_in</code>, <code>txt_in</code>, timestep embedder, <code>norm_out.linear</code>, <code>proj_out</code>, <code>img_mod</code>/<code>txt_mod</code>, and <code>img_mlp.net.2</code> in BF16</td>
@@ -683,7 +727,7 @@ the official `black-forest-labs/FLUX.2-dev-NVFP4` repo.
     <tr>
       <td><code>FP8</code></td>
       <td><code>Qwen/Qwen-Image-Edit-2511</code></td>
-      <td><code>--transformer-path</code></td>
+      <td><code>{"--transformer-path"}</code></td>
       <td><code>lmsys/qwen-image-edit-modelopt-fp8-sglang-transformer</code></td>
       <td>TI2I edit path, BF16-vs-FP8 image comparison, H100 benchmark</td>
       <td>shares <code>QwenImageTransformer2DModel</code> with Qwen Image and uses the same Qwen Image FP8 fallback preset</td>
@@ -691,7 +735,7 @@ the official `black-forest-labs/FLUX.2-dev-NVFP4` repo.
     <tr>
       <td><code>NVFP4</code></td>
       <td><code>black-forest-labs/FLUX.1-dev</code></td>
-      <td><code>--transformer-path</code></td>
+      <td><code>{"--transformer-path"}</code></td>
       <td><code>lmsys/flux1-dev-modelopt-nvfp4-sglang-transformer</code></td>
       <td>mixed BF16+NVFP4 transformer override, correctness validation, 4x RTX 5090 benchmark, torch-profiler trace</td>
       <td>use <code>build_modelopt_nvfp4_transformer.py</code>; validated builder keeps selected FLUX.1 modules in BF16 and sets <code>swap_weight_nibbles=false</code></td>
@@ -699,7 +743,7 @@ the official `black-forest-labs/FLUX.2-dev-NVFP4` repo.
     <tr>
       <td><code>NVFP4</code></td>
       <td><code>black-forest-labs/FLUX.2-dev</code></td>
-      <td><code>--transformer-weights-path</code></td>
+      <td><code>{"--transformer-weights-path"}</code></td>
       <td><code>black-forest-labs/FLUX.2-dev-NVFP4</code></td>
       <td>packed-QKV load path</td>
       <td>official raw export repo; validated packed export detection and runtime layout handling</td>
@@ -707,7 +751,7 @@ the official `black-forest-labs/FLUX.2-dev-NVFP4` repo.
     <tr>
       <td><code>NVFP4</code></td>
       <td><code>Wan-AI/Wan2.2-T2V-A14B-Diffusers</code></td>
-      <td><code>--transformer-path</code></td>
+      <td><code>{"--transformer-path"}</code></td>
       <td><code>lmsys/wan22-t2v-a14b-modelopt-nvfp4-sglang-transformer</code></td>
       <td>primary <code>transformer</code> quantized with ModelOpt NVFP4, <code>transformer_2</code> kept BF16</td>
       <td>primary-transformer-only path; keep <code>transformer_2</code> on the base checkpoint; the default FP4 GEMM backend is <code>flashinfer_trtllm</code></td>
@@ -715,15 +759,15 @@ the official `black-forest-labs/FLUX.2-dev-NVFP4` repo.
     <tr>
       <td><code>NVFP4</code></td>
       <td><code>Qwen/Qwen-Image</code></td>
-      <td><code>--model-path</code></td>
+      <td><code>{"--model-path"}</code></td>
       <td><code>lmsys/qwen-image-modelopt-nvfp4-sglang</code></td>
       <td>full ModelOpt NVFP4 Diffusers repo, BF16-vs-NVFP4 B200 image comparison</td>
-      <td>full repo loaded directly; exported with ModelOpt PR #1706 SVDQuant NVFP4 (<code>--format fp4</code>, max calibration, block size 16) and BF16 fallbacks for attention-sensitive modules plus first/last transformer blocks</td>
+      <td>full repo loaded directly; exported with ModelOpt PR #1706 SVDQuant NVFP4 (<code>{"--format fp4"}</code>, max calibration, block size 16) and BF16 fallbacks for attention-sensitive modules plus first/last transformer blocks</td>
     </tr>
     <tr>
       <td><code>NVFP4</code></td>
       <td><code>Qwen/Qwen-Image-2512</code></td>
-      <td><code>--model-path</code></td>
+      <td><code>{"--model-path"}</code></td>
       <td><code>lmsys/qwen-image-2512-modelopt-nvfp4-sglang</code></td>
       <td>full ModelOpt NVFP4 Diffusers repo, BF16-vs-NVFP4 B200 image comparison, B200 CI case</td>
       <td>same full-repo loader path as Qwen Image; this is the Qwen Image NVFP4 representative in <code>multimodal-gen-test-1-b200</code></td>
@@ -731,7 +775,7 @@ the official `black-forest-labs/FLUX.2-dev-NVFP4` repo.
     <tr>
       <td><code>NVFP4</code></td>
       <td><code>Qwen/Qwen-Image-Edit</code></td>
-      <td><code>--model-path</code></td>
+      <td><code>{"--model-path"}</code></td>
       <td><code>lmsys/qwen-image-edit-modelopt-nvfp4-sglang</code></td>
       <td>TI2I edit full ModelOpt NVFP4 Diffusers repo, BF16-vs-NVFP4 B200 image comparison</td>
       <td>full repo loaded directly with normal image-edit inputs; exported with the same ModelOpt PR #1706 NVFP4 recipe</td>
@@ -739,7 +783,7 @@ the official `black-forest-labs/FLUX.2-dev-NVFP4` repo.
     <tr>
       <td><code>NVFP4</code></td>
       <td><code>Qwen/Qwen-Image-Edit-2511</code></td>
-      <td><code>--model-path</code></td>
+      <td><code>{"--model-path"}</code></td>
       <td><code>lmsys/qwen-image-edit-2511-modelopt-nvfp4-sglang</code></td>
       <td>TI2I edit full ModelOpt NVFP4 Diffusers repo, BF16-vs-NVFP4 B200 image comparison</td>
       <td>full repo loaded directly with normal image-edit inputs; exported with the same ModelOpt PR #1706 NVFP4 recipe</td>
@@ -956,6 +1000,39 @@ component-loading instructions and hardware requirements.
 - On disk, the quantization config stays `quant_method=modelopt` with
   `quant_algo=NVFP4`; the `modelopt-nvfp4` label here is again a documentation
   family name rather than a serialized config key.
+
+## ComfyUI FP8 files
+
+ComfyUI distributes many DiTs as one FP8 safetensors file. Files written with
+`comfy_quant` metadata are covered by `comfy-fp8` in the table above. Older
+files carry no metadata: `fp8_scaled` releases (Comfy-Org's
+`wan2.1_t2v_14B_fp8_scaled.safetensors`, Kijai's `*_fp8_e4m3fn_scaled_KJ`) store
+one `scale_weight` per layer, and plain `fp8_e4m3fn` files store none. SGLang
+recognizes both from the tensor dtypes and names, so no `--quantization` flag is
+needed:
+
+```bash
+sglang generate \
+  --model-path Wan-AI/Wan2.1-T2V-14B-Diffusers \
+  --transformer-weights-path \
+    Comfy-Org/Wan-2.1/split_files/diffusion_models/wan2.1_t2v_14B_fp8_scaled.safetensors \
+  --prompt "A corgi running along a sunny beach" \
+  --height 480 --width 832 --num-frames 33 \
+  --save-output
+```
+
+On 1x RTX PRO 6000 Blackwell, Comfy-Org's Wan2.1 T2V 14B `fp8_scaled` file
+(13.3 GiB, 406 FP8 layers) produced 480x832, 33-frame video at 20.1 dB PSNR /
+0.78 SSIM against BF16 with the same seed, and Kijai's
+`Wan2_1-T2V-14B_fp8_e4m3fn_scaled_KJ` (one-element scales) 17.7 dB / 0.68.
+Comfy-Org's `qwen_image_2512_fp8_e4m3fn.safetensors` keeps every tensor in FP8
+under the `model.diffusion_model.` prefix; it loads with
+`--model-path Qwen/Qwen-Image-2512` at 23.8 dB / 0.88 for a 1024x1024 image.
+
+Linears inside the DiT run the FP8 GEMM with per-tensor weight scales and
+dynamic activation scales. Embedders and the final projection, which SGLang
+builds unquantized, load as `weight * scale_weight`. `float8_e5m2` files are
+rejected; use the e4m3fn release of the same checkpoint.
 
 ## GGUF
 

@@ -40,6 +40,14 @@ pub(super) fn validate(req: &mut Request, limits: &Limits) -> Result<(), Error> 
             "skip_tokenizer_init is set: request must provide input_ids".into(),
         ));
     }
+    // A multimodal processing expands placeholders in the ids it is given;
+    // nothing tokenizes it.
+    if matches!(&req.kind, RequestKind::ProcessMultimodal { request, .. } if !request.already_tokenized())
+    {
+        return Err(Error::Validation(
+            "multimodal processing takes input_ids, not text".into(),
+        ));
+    }
     // No tokenizer pool runs under `skip_tokenizer_init` to answer it.
     if skip_tokenizer_init && matches!(&req.kind, RequestKind::Tokenize { .. }) {
         return Err(Error::Validation(
@@ -50,7 +58,7 @@ pub(super) fn validate(req: &mut Request, limits: &Limits) -> Result<(), Error> 
     // Multimodal processors may consume sentinel ids outside the vocabulary.
     // Validate their resulting ids at PreSendValidating instead. Non-MM client
     // ids can be rejected now.
-    if let RequestKind::Generate(g) = &req.kind {
+    if let Some(g) = req.kind.generate_mut() {
         if !g.has_multimodal() {
             validate_input_ids(g, vocab_size)?;
         }
@@ -63,6 +71,18 @@ pub(super) fn validate(req: &mut Request, limits: &Limits) -> Result<(), Error> 
                     )));
                 }
             }
+        }
+        if g.return_logprob {
+            // Invalid counts can corrupt the batch or fail torch.topk past the vocab size.
+            let k = g.top_logprobs_num;
+            if k < 0 || k as u64 > vocab_size {
+                return Err(Error::Validation(format!(
+                    "top_logprobs must be an integer in [0, {vocab_size}], got {k}."
+                )));
+            }
+        } else {
+            // A logprob batch gathers every request's count, including disabled ones.
+            g.top_logprobs_num = 0;
         }
     }
 
