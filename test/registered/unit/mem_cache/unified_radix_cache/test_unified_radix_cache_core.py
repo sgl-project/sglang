@@ -1003,6 +1003,15 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
             self.skipTest("insufficient pool for this config")
         return seqs
 
+    def _insert_past_freed_swa(self, cache, allocator, tokens, freed_len):
+        """Insert ``tokens`` as a request whose first ``freed_len`` tokens
+        already gave up their SWA slots."""
+        value = self._alloc(allocator, len(tokens))
+        allocator.free_swa_segment(value[:freed_len], start_pos=0)
+        params = InsertParams(key=RadixKey(array("q", tokens)), value=value)
+        params.set_evicted_seqlen(ComponentType.SWA, freed_len)
+        return cache.insert(params)
+
     @requires_swa_only
     def test_swa_evict_treats_a_window_above_a_tombstone_as_stale(self):
         """A window right above a freed node ends no branch, and the short leaf below
@@ -1020,10 +1029,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         # A request that freed the page right below chunk's window before caching;
         # that page and the live one below it span less than one window.
         tokens = chunk + rest[: 2 * page_size]
-        value = self._alloc(allocator, len(tokens))
-        params = InsertParams(key=RadixKey(array("q", tokens)), value=value)
-        params.set_evicted_seqlen(ComponentType.SWA, len(chunk) + page_size)
-        cache.insert(params)
+        self._insert_past_freed_swa(cache, allocator, tokens, len(chunk) + page_size)
 
         # No match between the evictions: a match refreshes what it reads.
         self._swa_evict(cache, len(chunk))
@@ -1087,10 +1093,9 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
             allocator, (5000, 1), (6000, 1), (1000, 1), (7000, 1), (9000, 2)
         )
         # The dropped branch keeps Full KV only, as a request that freed its SWA.
-        value = self._alloc(allocator, len(fork + dropped))
-        params = InsertParams(key=RadixKey(array("q", fork + dropped)), value=value)
-        params.set_evicted_seqlen(ComponentType.SWA, len(fork + dropped))
-        cache.insert(params)
+        self._insert_past_freed_swa(
+            cache, allocator, fork + dropped, len(fork + dropped)
+        )
         for tokens in (fork, idle, fork + kept, chat):
             self._insert(cache, allocator, req_to_token_pool, tokens)
         # Spares the fork, the kept branch and the idle tail; frees chat's stale window.
@@ -1162,10 +1167,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         branches = [self._make_seq(start, window_pages // 2) for start in (7000, 8000)]
         self._insert(cache, allocator, req_to_token_pool, idle)
         for tokens in (freed + fork, *(freed + fork + b for b in branches)):
-            value = self._alloc(allocator, len(tokens))
-            params = InsertParams(key=RadixKey(array("q", tokens)), value=value)
-            params.set_evicted_seqlen(ComponentType.SWA, len(freed))
-            cache.insert(params)
+            self._insert_past_freed_swa(cache, allocator, tokens, len(freed))
         self._insert(cache, allocator, req_to_token_pool, chat)
 
         self._swa_evict(cache, half)
@@ -1323,10 +1325,9 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         self._insert(cache, allocator, req_to_token_pool, chunk)
         # A freed page below chunk's window, then a one-page leaf with no full window.
         tokens = chunk + rest[: 2 * page_size]
-        value = self._alloc(allocator, len(tokens))
-        params = InsertParams(key=RadixKey(array("q", tokens)), value=value)
-        params.set_evicted_seqlen(ComponentType.SWA, len(chunk) + page_size)
-        short_leaf = cache.insert(params).last_device_node
+        short_leaf = self._insert_past_freed_swa(
+            cache, allocator, tokens, len(chunk) + page_size
+        ).last_device_node
         tracker = {ComponentType.FULL: 0, ComponentType.SWA: 0}
 
         cache.tree_core.evict_device_start(ComponentType.SWA, 10 * len(idle))
