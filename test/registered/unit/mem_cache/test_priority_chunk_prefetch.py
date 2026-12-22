@@ -25,6 +25,7 @@ class _FakePrefetchOp:
         self.prefix_keys = ["root"]
         self.sidecar_hash_values = None
         self.sidecar_hit_pages = 0
+        self.kv_event_metadata = None
         self.pool_transfers = [
             PoolTransfer(
                 name=PoolName.MAMBA,
@@ -209,7 +210,7 @@ class TestPriorityChunkPrefetch(unittest.TestCase):
         # Real hybrid sidecar ACK strictly follows KV chunk ACKs and precedes completed_req.
         for rid in ["short0", "long1", "long0", "med2", "cancel3", "short4"]:
             op_acks = [
-                (a.completed_tokens is not None, a.completed_req, a.pool_hits)
+                (a.completed_tokens is not None, bool(a.completed_req), a.pool_hits)
                 for a in acks0
                 if a.rid == rid
             ]
