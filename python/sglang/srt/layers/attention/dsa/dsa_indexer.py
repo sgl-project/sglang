@@ -342,6 +342,16 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
     return hadamard_transform(x, scale=hidden_size**-0.5)
 
 
+def _glm53_mxfp4_lane():
+    """The attention backend's GLM-5.3 MXFP4 lane, or None for every other backend."""
+    from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+
+    backend = get_attn_backend()
+    if isinstance(backend, DeepseekSparseAttnBackend):
+        return backend.mxfp4_lane
+    return None
+
+
 class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     _MQA_LOGITS_BYTES_PER_ELEM = MQA_LOGITS_BYTES_PER_ELEM
     # Index-K bytes per token: 128 FP8 values and one FP32 scale.
@@ -1021,10 +1031,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     def _aiter_fused_fp8_active(self, forward_batch: ForwardBatch) -> bool:
         if not self.use_aiter_fused_fp8_writer:
             return False
+        pool = get_token_to_kv_pool()
+        # The GLM-5.3 MXFP4 pool keeps its own index-K writer.
+        if pool.dsa_kv_cache_store_mxfp4:
+            return False
         if is_cp_active(forward_batch) or forward_batch.attn_cp_metadata is not None:
             return False
         # Layer-split needs a no-write fused mode for non-owners; fall back.
-        return not hasattr(get_token_to_kv_pool(), "_is_layer_owned")
+        return not hasattr(pool, "_is_layer_owned")
 
     def _aiter_fused_fp8_rope_caches(
         self, device: torch.device, dtype: torch.dtype
@@ -1133,7 +1147,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     ) -> Optional[torch.Tensor]:
         """Per-call half of the gate plus the four launches. Returns the (rows,
         index_topk) physical-slot tensor, or None to mean this call is not served
-        here -- forward_cuda then continues into the standard path unchanged."""
+        here -- forward_cuda then continues into the standard path unchanged.
+
+        The GLM-5.3 MXFP4 pool keeps the indexer state in the same page-major
+        preshuffled FP8 layout, so these kernels serve it unchanged.
+        """
         from sglang.srt.layers.attention.dsa.gfx950_fused_indexer import (
             CACHE_TOK_STRIDE,
             MAX_ROWS,
@@ -1777,6 +1795,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         q_fp8: torch.Tensor,
         weights: torch.Tensor,
         metadata: BaseIndexerMetadata,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if TYPE_CHECKING:
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)
@@ -2076,7 +2095,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         else:
             # NOTE(dark): logits should be cleaned in topk_transform
             self._mask_init_and_local_tokens(logits, seqlens_32)
-            topk_result = metadata.topk_transform(logits, self.index_topk)
+            if out is None:
+                topk_result = metadata.topk_transform(logits, self.index_topk)
+            else:
+                metadata.topk_transform(logits, self.index_topk, out=out)
+                self._fill_static_topk_suffix(out, q_offset, q_fp8.shape[0])
+                return out
         # Restore possible padding exist in the hidden states.
         if q_offset < q_fp8.shape[0]:
             pad_len = q_fp8.shape[0] - q_offset
@@ -2169,6 +2193,40 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
         dcp_all_gather_rows_(topk, per, slot)
         return topk[:rows]
+
+    @staticmethod
+    def _graph_topk_workspace_of(
+        *,
+        device: torch.device,
+        num_rows: int,
+        topk: int,
+        max_num_tokens: Optional[int] = None,
+    ) -> torch.Tensor:
+        lane = _glm53_mxfp4_lane()
+        if lane is None:
+            raise RuntimeError(
+                "GLM-5.3 MXFP4 graph decode requires the attention backend top-k workspace"
+            )
+        workspace = lane.get_topk_workspace(
+            num_rows=num_rows, topk=topk, max_num_tokens=max_num_tokens
+        )
+        if workspace.device != device:
+            raise RuntimeError(
+                "GLM-5.3 MXFP4 graph top-k workspace must match the query device"
+            )
+        return workspace
+
+    @staticmethod
+    def _fill_static_topk_suffix(
+        out: torch.Tensor, q_offset: int, padded_capacity: int
+    ) -> None:
+        """Fill the padded suffix of a caller-owned top-k output in place."""
+        if out.shape[0] != padded_capacity:
+            raise ValueError(
+                f"static topk out must cover the padded capacity {padded_capacity}, got {out.shape[0]}"
+            )
+        if q_offset < padded_capacity:
+            out[q_offset:padded_capacity].fill_(-1)
 
     def _get_mqa_logits_budget_bytes(self, device_index: int) -> int:
         cached_budget = self._mqa_logits_budget_bytes.get(device_index)
@@ -2851,6 +2909,23 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # When length <= 2048, naive_topk_cuda directly generates [0,1,...,length-1,-1,...]
         seq_lens_expanded = metadata.get_seqlens_expanded()
         # TODO(dark): replace the stupid transform with 1 kernel launch here
+        if (
+            topk_result is not None
+            and get_is_capture_mode()
+            and (lane := _glm53_mxfp4_lane()) is not None
+        ):
+            dummy_logits = lane.get_dummy_logits(
+                num_rows=seq_lens_expanded.shape[0], topk=self.index_topk
+            )
+            metadata.topk_transform(
+                dummy_logits,
+                self.index_topk,
+                out=topk_result[: seq_lens_expanded.shape[0]],
+            )
+            self._fill_static_topk_suffix(
+                topk_result, seq_lens_expanded.shape[0], topk_result.shape[0]
+            )
+            return None
         dummy_logits = torch.zeros(
             seq_lens_expanded.shape[0],
             self.index_topk,
@@ -3078,6 +3153,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         else:
             metadata = None
 
+        graph_topk_out = None
+        if (
+            get_is_capture_mode()
+            and not in_piecewise_or_breakable_cuda_graph
+            and _glm53_mxfp4_lane() is not None
+        ):
+            graph_topk_out = self._graph_topk_workspace_of(
+                device=x_meta.device, num_rows=x_meta.shape[0], topk=self.index_topk
+            )
+
         enable_dual_stream = (
             self.alt_stream is not None
             and get_is_capture_mode()
@@ -3103,7 +3188,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 act_quant,
                 metadata,
                 return_indices,
+                topk_result=graph_topk_out,
             )
+            if graph_topk_out is not None and return_indices:
+                topk_result = graph_topk_out
             topk_result = _broadcast_indexer_topk_from_rank0(topk_result)
             return maybe_capture_indexer_topk(layer_id, topk_result)
 
@@ -3121,6 +3209,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 in_piecewise_or_breakable_cuda_graph,
             )
             if fused_topk is not None:
+                if graph_topk_out is not None:
+                    # GLM-5.3 MXFP4 graphs read top-k from a pointer-stable
+                    # workspace; land the fused result there.
+                    graph_topk_out[: fused_topk.shape[0]].copy_(fused_topk)
+                    fused_topk = graph_topk_out
                 fused_topk = _broadcast_indexer_topk_from_rank0(
                     fused_topk if return_indices else None
                 )
@@ -3363,12 +3456,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     #     print(
                     #         "HACK: seq_lens empty but x not empty, hackily return all-invalid topk_result"
                     #     )
-                    topk_result = torch.full(
-                        (x_meta.shape[0], self.index_topk),
-                        -1,
-                        dtype=torch.int,
-                        device=x_meta.device,
-                    )
+                    if graph_topk_out is not None:
+                        topk_result = graph_topk_out.fill_(-1)
+                    else:
+                        topk_result = torch.full(
+                            (x_meta.shape[0], self.index_topk),
+                            -1,
+                            dtype=torch.int,
+                            device=x_meta.device,
+                        )
                     topk_result = _broadcast_indexer_topk_from_rank0(topk_result)
                     return maybe_capture_indexer_topk(layer_id, topk_result)
 
@@ -3378,7 +3474,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 or forward_batch.forward_mode.is_draft_extend_v2()
             ):
                 topk_result = self._get_topk_paged(
-                    forward_batch, layer_id, q_fp8, weights, metadata
+                    forward_batch,
+                    layer_id,
+                    q_fp8,
+                    weights,
+                    metadata,
+                    out=graph_topk_out,
                 )
             else:
                 # In-graph (PCG/BCG) non-CP prefill is handled earlier by the

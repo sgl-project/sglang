@@ -1,5 +1,5 @@
 import logging
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
@@ -122,6 +122,27 @@ def mxfp8_kv_via_bf16(*, platform) -> bool:
     return platform.is_sm90 or platform.is_sm120
 
 
+def is_glm53_mxfp4_eagle_draft(
+    *,
+    kv_cache_dtype: str,
+    is_draft_worker: bool,
+    architecture: str,
+    spec_algorithm: Any | None,
+) -> bool:
+    """Whether a runner is the GLM-5.3 NextN EAGLE draft of an MXFP4 target.
+
+    Only that draft shares the target's MXFP4 KV format.
+    """
+    return (
+        kv_cache_dtype == "mxfp4_ds_mla"
+        and is_draft_worker
+        and architecture == "GlmMoeDsaForCausalLMNextN"
+        and spec_algorithm is not None
+        and spec_algorithm.is_eagle()
+        and not spec_algorithm.is_eagle3()
+    )
+
+
 def configure_kv_cache_dtype(
     *,
     server_args_kv_cache_dtype: str,
@@ -132,6 +153,7 @@ def configure_kv_cache_dtype(
     speculative_draft_attention_backend: str,
     speculative_draft_kv_cache_dtype: Optional[str] = None,
     model_config: Optional["ModelConfig"] = None,
+    is_glm53_mxfp4_eagle_draft: bool = False,
 ) -> tuple[str, torch.dtype]:
     """(label, torch dtype) of a runner's KV cache; a pool in the compute
     dtype is labelled "auto", which backends gate FP8 casts and descales on.
@@ -170,6 +192,13 @@ def configure_kv_cache_dtype(
     elif server_args_kv_cache_dtype == "int8":
         # Startup checks and the NPU capability admit it for DSA on A2 only.
         kv_cache_dtype = torch.int8
+    elif server_args_kv_cache_dtype == "mxfp4_ds_mla":
+        if is_draft_worker and not is_glm53_mxfp4_eagle_draft:
+            raise ValueError(
+                "MXFP4 draft KV requires GLM-5.3 EAGLE NextN; no BF16/FP8 fallback"
+            )
+        kv_cache_dtype_str = "mxfp4_ds_mla"
+        kv_cache_dtype = torch.uint8
     elif server_args_kv_cache_dtype in ("nvfp4", "fp4_mx_block16", "fp4_e4m3_block16"):
         if hasattr(torch, "float4_e2m1fn_x2"):
             kv_cache_dtype = torch.float4_e2m1fn_x2

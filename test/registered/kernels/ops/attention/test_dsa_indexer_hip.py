@@ -154,7 +154,9 @@ class TestNoPEPrologueHip(CustomTestCase):
     def _forward(self, indexer, pool, mode, x, q_lora, loc, rocm_prologue):
         captured = {}
 
-        def capture_topk(forward_batch, layer_id, q_fp8, weights, metadata):
+        def capture_topk(forward_batch, layer_id, q_fp8, weights, metadata, out=None):
+            # Kimi has no GLM-5.3 MXFP4 lane, so no static top-k workspace.
+            self.assertIsNone(out)
             captured.update(q_fp8=q_fp8.clone(), weights=weights.clone())
             return torch.zeros(q_fp8.shape[0], 1, dtype=torch.int32, device="cuda")
 

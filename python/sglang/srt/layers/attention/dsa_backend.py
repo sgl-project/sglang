@@ -105,6 +105,7 @@ from sglang.srt.layers.attention.dsa.kpool_plan import (
     KPoolExtendPlan,
     KPoolWritePlan,
 )
+from sglang.srt.layers.attention.dsa.mxfp4_glm_backend import GLM53MXFP4AttentionLane
 from sglang.srt.layers.attention.dsa.prims_ts import (
     PrimsTSSparseMLA,
     check_prims_ts_sparse_mla_support,
@@ -157,9 +158,13 @@ from sglang.srt.utils import (
     is_xpu,
     print_warning_once,
 )
+from sglang.srt.utils.aiter import use_aiter_gfx95
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 _IS_GFX95 = is_gfx95_supported()
+# The ROCm MHA prepare writes split NoPE/RoPE rows (store_mla) only on this path;
+# otherwise it writes a combined row, which the mxfp4_ds_mla pool rejects.
+_USE_AITER_GFX95 = use_aiter_gfx95()
 if _IS_GFX95:
     from sglang.srt.layers.attention.dsa import dsa_backend_hip
 
@@ -562,6 +567,7 @@ _DSA_IMPL_T: TypeAlias = Literal[
     "trtllm",
     "prims_ts",
     "intel_xpu",
+    "mxfp4_ds_mla",
 ]
 
 
@@ -867,6 +873,8 @@ class DeepseekSparseAttnBackend(
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
+    # The GLM-5.3 MXFP4 lane; None on every other pool.
+    mxfp4_lane: Optional[GLM53MXFP4AttentionLane] = None
     # Only the gfx950 FP4 prefill logits read the host copy of the indexer ks
     dsa_fp4_index_k: bool = False
     _prims_ts_prefill_shard_q: bool = False
@@ -1244,6 +1252,13 @@ class DeepseekSparseAttnBackend(
             self.qk_rope_head_dim,
             self.dsa_prefill_impl,
         )
+        self.mxfp4_lane = GLM53MXFP4AttentionLane.create(
+            self, is_hip=_is_hip, is_gfx95=_IS_GFX95
+        )
+        if self.mxfp4_lane is not None:
+            # Dense MHA one-shot stays available for short prefix-free prefill
+            # (see _glm_mxfp4_use_mha_one_shot); it never reads the packed cache back.
+            self.use_mha = False
         # Unsupported flashmla_sparse_q8 configs must fail at launch, not mid-forward.
         _validate_flashmla_sparse_q8_backend(
             prefill_impl=self.dsa_prefill_impl,
@@ -2411,6 +2426,8 @@ class DeepseekSparseAttnBackend(
         # Sized by query rows, not requests: target verify captures
         # speculative_num_draft_tokens rows per request.
         self._ensure_multi_ctas_kv_counter_capacity(max(max_bs, max_num_tokens))
+        if self.mxfp4_lane is not None:
+            self.mxfp4_lane.init_graph_state(max_num_tokens)
 
     def _multi_ctas_kv_counter_for(self, num_query_rows: int) -> Optional[torch.Tensor]:
         # A prefill batch wider than TRTLLM_MLA_MAX_BATCH_SIZE takes a temporary;
@@ -3003,6 +3020,13 @@ class DeepseekSparseAttnBackend(
         attn_sink: Optional[torch.Tensor] = None,
         asm_q8: bool = False,
     ) -> torch.Tensor:
+        if self.mxfp4_lane is not None:
+            self.mxfp4_lane.require_mode(
+                forward_batch.forward_mode,
+                phase="prefill",
+                use_mha=self.use_mha,
+                q_rope=q_rope,
+            )
         causal = not layer.is_cross_attention
         metadata = self.forward_metadata
         assert causal, "DSA is causal only"
@@ -3022,12 +3046,16 @@ class DeepseekSparseAttnBackend(
             )
 
         phase = (
-            "decode"
-            if (
-                forward_batch.forward_mode.is_target_verify()
-                or forward_batch.forward_mode.is_draft_extend_v2()
+            "prefill"
+            if self.mxfp4_lane is not None
+            else (
+                "decode"
+                if (
+                    forward_batch.forward_mode.is_target_verify()
+                    or forward_batch.forward_mode.is_draft_extend_v2()
+                )
+                else "prefill"
             )
-            else "prefill"
         )
         dsa_impl = self._resolve_kpool_tail_backend(topk_indices, dsa_impl)
         self._check_kpool_tail_backend(topk_indices, dsa_impl, phase)
@@ -3055,6 +3083,10 @@ class DeepseekSparseAttnBackend(
         if k is not None:
             assert v is not None
             if save_kv_cache:
+                if self.mxfp4_lane is not None:
+                    # set_mla_kv_buffer_mxfp4 takes exactly [N, 1, 512] / [N, 1, 64].
+                    k = k.reshape(-1, 1, self.kv_lora_rank)
+                    k_rope = k_rope.reshape(-1, 1, self.qk_rope_head_dim)
                 self.kv_layers.layer(layer.layer_id).store_mla(
                     layer,
                     KVWriteLoc.for_layer(forward_batch, layer),
@@ -3089,6 +3121,8 @@ class DeepseekSparseAttnBackend(
             and not forward_batch.forward_mode.is_target_verify()
         ):
             kv_cache = self.dcp_gather_kv_cache(kv_cache, forward_batch, metadata)
+        if self.mxfp4_lane is not None:
+            kv_cache = None
 
         if q_rope is not None:
             q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
@@ -3178,6 +3212,9 @@ class DeepseekSparseAttnBackend(
                 page_table_1 = self.token_to_kv_pool.translate_loc_to_hisparse_device(
                     page_table_1
                 ).to(torch.int32)
+
+        if self.mxfp4_lane is not None:
+            return self.mxfp4_lane.forward_prefill(q_nope, q_rope, page_table_1, layer)
 
         if dsa_impl == "tilelang":
             if q_rope is not None:
@@ -3460,6 +3497,10 @@ class DeepseekSparseAttnBackend(
         attn_sink: Optional[torch.Tensor] = None,
         asm_q8: bool = False,
     ) -> torch.Tensor:
+        if self.mxfp4_lane is not None:
+            self.mxfp4_lane.require_mode(
+                forward_batch.forward_mode, phase="decode", use_mha=self.use_mha
+            )
         causal = not layer.is_cross_attention
         metadata = self.forward_metadata
         assert causal, "DSA is causal only"
@@ -3495,6 +3536,10 @@ class DeepseekSparseAttnBackend(
         if k is not None:
             assert v is not None
             if save_kv_cache:
+                if self.mxfp4_lane is not None:
+                    # set_mla_kv_buffer_mxfp4 takes exactly [N, 1, 512] / [N, 1, 64].
+                    k = k.reshape(-1, 1, self.kv_lora_rank)
+                    k_rope = k_rope.reshape(-1, 1, self.qk_rope_head_dim)
                 self.kv_layers.layer(layer.layer_id).store_mla(
                     layer,
                     KVWriteLoc.for_layer(forward_batch, layer),
@@ -3504,6 +3549,8 @@ class DeepseekSparseAttnBackend(
 
         # Do absorbed multi-latent attention
         kv_cache = self.kv_layers.read(layer.layer_id).key()
+        if self.mxfp4_lane is not None:
+            kv_cache = None
         if q_rope is not None:
             q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
             q_rope = q_rope.view(
@@ -3541,6 +3588,16 @@ class DeepseekSparseAttnBackend(
                 page_table=metadata.page_table_1,
                 topk_indices=topk_indices,
                 page_size=1,
+                result=(
+                    self.mxfp4_lane.get_page_table_result(q_nope.shape[0])
+                    if self.mxfp4_lane is not None
+                    else None
+                ),
+            )
+
+        if self.mxfp4_lane is not None:
+            return self.mxfp4_lane.forward_decode(
+                q_nope, q_rope, page_table_1, layer, attn_sink
             )
 
         if dsa_impl == "flashmla_sparse":
@@ -5806,10 +5863,51 @@ class DeepseekSparseAttnBackend(
         """Get the fill value for sequence length in CUDA graph."""
         return 1
 
+    def _glm_mxfp4_use_mha_one_shot(
+        self, forward_batch: Optional[ForwardBatch]
+    ) -> bool:
+        """Dense MHA one-shot prefill for short, prefix-free GLM-5.3 MXFP4 batches.
+
+        Same rule the FP8 baseline applies (kv_len <= the dense threshold, one
+        chunk, gfx95), restricted to batches without a cached prefix: K/V then come
+        straight from this step's projection in BF16 and are still stored to the
+        packed MXFP4 cache, so nothing is read back or dequantized from the cache.
+        With kv_len <= index_topk the sparse kernel attends to every key anyway,
+        so the dense kernel computes the same attention. Requires the AITER gfx950
+        MHA prepare, the only one that stores the split rows the MXFP4 pool takes.
+        """
+        if (
+            forward_batch is None
+            or not _USE_AITER_GFX95
+            or not forward_batch.forward_mode.is_extend_without_speculative()
+            or self._is_in_tc_piecewise_cuda_graph()
+            or self._is_in_breakable_cuda_graph()
+            or not self.supports_mha_one_shot
+            or not _IS_GFX95
+            or is_dsa_enable_prefill_cp()
+            or self.hisparse_coordinator is not None
+            or forward_batch.seq_lens_cpu is None
+        ):
+            return False
+        prefix = forward_batch.extend_prefix_lens_cpu
+        if prefix is None or any(int(x) != 0 for x in prefix):
+            return False
+        threshold = envs.SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD.get()
+        if self.dsa_index_topk is not None:
+            threshold = min(threshold, int(self.dsa_index_topk))
+        return (
+            int(forward_batch.seq_lens_cpu.max().item()) <= threshold
+            and sum(forward_batch.seq_lens_cpu)
+            <= forward_batch.get_max_chunk_capacity()
+        )
+
     def set_dsa_prefill_impl(self, forward_batch: Optional[ForwardBatch] = None):
         """
         Decide all attention prefill dispatch strategies for this batch.
         """
+        if self.mxfp4_lane is not None:
+            self.use_mha = self._glm_mxfp4_use_mha_one_shot(forward_batch)
+            return
         # Hoisted in __init__ (import cost is per-call otherwise).
         is_in_breakable_cuda_graph = self._is_in_breakable_cuda_graph
         is_in_tc_piecewise_cuda_graph = self._is_in_tc_piecewise_cuda_graph

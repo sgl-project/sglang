@@ -176,6 +176,18 @@ for _mod, _fn in (
     )
 del _mod, _fn
 
+register_op(
+    "attention.glm53_mxfp4_sparse_mla",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.dsa.mxfp4_glm53_hip:glm53_mxfp4_sparse_mla",
+)
+register_op(
+    "attention.glm53_mxfp4_fused_bmm_rope_store",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.dsa.glm53_mxfp4_fused_bmm_rope_store:glm53_mxfp4_fused_bmm_rope_store",
+)
 
 register_op(
     "attention.native_bf16_rope",

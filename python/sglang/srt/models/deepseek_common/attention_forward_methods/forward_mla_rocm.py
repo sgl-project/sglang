@@ -73,7 +73,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_gfx95_supported,
     _is_gfx1250_supported,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
 from sglang.srt.state_capturer.indexer_topk import (
     maybe_capture_indexer_topk,
 )
@@ -498,6 +498,9 @@ def _fused_rope_cat_and_cache(
     else:
         cos, sin = attn.rotary_emb.cos_cache, attn.rotary_emb.sin_cache
     kv_pool = get_token_to_kv_pool()
+    # Only an mxfp4_ds_mla pool sets the flag; other pools may not define it.
+    if getattr(kv_pool, "dsa_kv_cache_store_mxfp4", False):
+        raise RuntimeError("mxfp4_ds_mla cannot use the AITER FP8/BF16 KV writer")
     if isinstance(kv_pool, HiSparseDSATokenToKVPool):
         # The fused write bypasses set_mla_kv_buffer()'s logical-to-device mapping.
         out_cache_loc = kv_pool.translate_loc_to_hisparse_device(out_cache_loc)
@@ -602,6 +605,111 @@ def _can_fuse_bmm_rope_cat_and_cache(attn: DeepseekV2AttentionMLA) -> bool:
     )
 
 
+_GLM53_MXFP4_ABSORB_WARMED = False
+
+
+def maybe_warm_glm53_mxfp4_absorb(
+    attn: DeepseekV2AttentionMLA, ref: torch.Tensor
+) -> None:
+    """Entry point from DeepseekV2AttentionMLA.forward_prepare (every mode, first call only)."""
+    if (
+        _GLM53_MXFP4_ABSORB_WARMED
+        or attn.kv_cache_dtype != "mxfp4_ds_mla"
+        or attn.w_kc is None
+        or attn.w_kc.dtype != torch.float8_e4m3fn
+        or not _use_aiter_gfx95
+    ):
+        return
+    q = torch.zeros(
+        (1, attn.num_local_heads, attn.qk_nope_head_dim),
+        dtype=torch.bfloat16,
+        device=ref.device,
+    )
+    _warm_glm53_mxfp4_absorb(attn, q)
+
+
+def _warm_glm53_mxfp4_absorb(
+    attn: DeepseekV2AttentionMLA, q_nope: torch.Tensor
+) -> None:
+    """Compile every absorb-BMM config bucket once, outside graph capture.
+
+    The prefill absorb picks its Triton config by M bucket (aiter gemm config M_LEQ_x), so the
+    first batch in each new bucket JIT-compiles a variant while requests are in flight (about
+    0.1 s each, observed as TTFT stalls). The first eager MXFP4 forward (the server's startup
+    warm-up request) compiles all buckets up to the prefill chunk size instead, one size at a
+    time, so the scratch never exceeds one chunk's activations. Results are discarded.
+    """
+    global _GLM53_MXFP4_ABSORB_WARMED
+    if _GLM53_MXFP4_ABSORB_WARMED or torch.cuda.is_current_stream_capturing():
+        return
+    _GLM53_MXFP4_ABSORB_WARMED = True
+    heads, dim = q_nope.shape[1], q_nope.shape[2]
+    max_m = get_schedule().chunked_prefill_size
+    if max_m is None or max_m <= 0:
+        max_m = 32768
+    # m <= _ABSORB_BMM_DECODE_MAX_M picks tiles from _absorb_bmm_config(m) (exact m); every value
+    # is warmed. Larger m uses aiter's M-bucket configs: warm each bucket edge.
+    sizes = set(range(1, _ABSORB_BMM_DECODE_MAX_M + 2))
+    for m in (512, 1024, 2048, 4096, 8192, 16384, 32768):
+        # m hits the tile-aligned (EVEN_MN) variant, m - 1 / m + 1 the masked one, per bucket.
+        sizes.update(x for x in (m - 1, m, m + 1) if x >= 1)
+    for m in sorted(x for x in sizes if x <= max_m):
+        x = torch.zeros((m, heads, dim), dtype=q_nope.dtype, device=q_nope.device)
+        rocm_absorb_q_bmm(attn, x, is_capture_mode=False)
+    torch.cuda.synchronize()
+
+
+def _can_fuse_mxfp4_bmm_rope_store(attn: DeepseekV2AttentionMLA) -> bool:
+    """Whether the GLM-5.3 MXFP4 decode path can run absorb + RoPE + MXFP4 store in one launch.
+
+    Mirrors ``_can_fuse_bmm_rope_cat_and_cache`` for the MXFP4 pool, which the generic AITER
+    kernel cannot write.
+    """
+    if attn.kv_cache_dtype != "mxfp4_ds_mla" or not _use_aiter_gfx95:
+        return False
+    return (
+        attn.dcp_size == 1
+        and attn.w_kc.dtype == torch.float8_e4m3fn
+        and attn.rotary_emb is not None
+        and not attn.rotary_emb.is_neox_style
+        and attn.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
+        and not attn.use_deep_gemm_bmm
+        and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+        and not is_kv_b_lora_active(attn)
+        and get_token_to_kv_pool().dsa_kv_cache_store_mxfp4
+    )
+
+
+def _fused_mxfp4_bmm_rope_store(
+    attn: DeepseekV2AttentionMLA,
+    q_nope: torch.Tensor,
+    q_pe: torch.Tensor,
+    k_nope: torch.Tensor,
+    k_pe: torch.Tensor,
+    positions: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """GLM-5.3 MXFP4: q absorb + GPT-J RoPE + ``mxfp4_ds_mla`` row store, one kernel."""
+    from sglang.kernels.ops.attention.dsa.glm53_mxfp4_fused_bmm_rope_store import (
+        glm53_mxfp4_fused_bmm_rope_store,
+    )
+
+    kv_cache = get_token_to_kv_pool().get_key_buffer(attn.attn_mqa.layer_id)
+    return glm53_mxfp4_fused_bmm_rope_store(
+        q_nope,
+        attn.w_kc,
+        attn.w_scale,
+        q_pe,
+        k_nope,
+        k_pe,
+        positions,
+        attn.rotary_emb.cos_cache,
+        attn.rotary_emb.sin_cache,
+        kv_cache,
+        out_cache_loc.contiguous(),
+    )
+
+
 def _fused_bmm_rope_cat_and_cache(
     attn: DeepseekV2AttentionMLA,
     q_nope: torch.Tensor,
@@ -616,6 +724,8 @@ def _fused_bmm_rope_cat_and_cache(
     Takes q_nope un-absorbed: the BMM ``rocm_absorb_q_bmm`` would have done is
     the first half of this kernel's grid.
     """
+    if getattr(get_token_to_kv_pool(), "dsa_kv_cache_store_mxfp4", False):
+        raise RuntimeError("mxfp4_ds_mla cannot use the AITER fused BMM/RoPE KV writer")
     kv_cache_dtype = fp8_dtype if attn.kv_cache_dtype == "fp8_e4m3" else q_nope.dtype
     # Same weights and group size the fp8 branch of rocm_absorb_q_bmm passes to
     # batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant;
@@ -885,11 +995,16 @@ class DeepseekMLARocmForwardMixin:
         # draft extend); prefill shapes run faster as the two separate launches.
         # a monokernel plugin that ran q_nope @ w_kc hands q_nope_out in
         pre_qn = pre.get("q_nope_out") if pre is not None else None
-        fuse_bmm_rope_cache = (
+        decode_shaped = (
             pre_qn is None
             and not q_replicate_active
             and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
-            and _can_fuse_bmm_rope_cat_and_cache(self)
+        )
+        fuse_mxfp4_bmm_rope_store = decode_shaped and _can_fuse_mxfp4_bmm_rope_store(
+            self
+        )
+        fuse_bmm_rope_cache = fuse_mxfp4_bmm_rope_store or (
+            decode_shaped and _can_fuse_bmm_rope_cat_and_cache(self)
         )
 
         pack_q8_for_asm = (
@@ -977,7 +1092,9 @@ class DeepseekMLARocmForwardMixin:
             q_nope_out, q_pe = q8.split(
                 [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
             )
-        elif self._applies_rope_in_prepare(forward_batch):
+        elif not fuse_mxfp4_bmm_rope_store and self._applies_rope_in_prepare(
+            forward_batch
+        ):
             q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
 
         # all_gather q_pe, q_nope_out,take tp8 as an example， q_pe [B, H, ROPE_DIM], q_nope_out [B, H, NOPE_DIM] gathered to [B, H * dcp_world_size, ROPE_DIM] [B, H * dcp_world_size, NOPE_DIM] for decode batch, and all gather k_pe, k_nope for extend batch.
@@ -1080,7 +1197,37 @@ class DeepseekMLARocmForwardMixin:
     ):
         save_kv_cache = self.save_kv_cache
 
-        if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
+        if (
+            q_nope_unabsorbed is not None
+            and self.kv_cache_dtype == "mxfp4_ds_mla"
+            and self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
+        ):
+            # GLM-5.3 MXFP4 decode-shaped batch: prepare left the absorb and RoPE to one kernel
+            # that also writes the 400-byte MXFP4 cache rows.
+            q_cat, k_pe_fused = _fused_mxfp4_bmm_rope_store(
+                self,
+                q_nope_unabsorbed,
+                q_pe,
+                k_nope,
+                k_pe,
+                positions,
+                forward_batch.out_cache_loc,
+            )
+            q_nope_fused = q_cat[..., : self.kv_lora_rank]
+            q_pe_fused = q_cat[..., self.kv_lora_rank :]
+            if llama_4_scaling is not None:
+                q_nope_fused *= llama_4_scaling
+            attn_output = self.attn_mqa(
+                q_nope_fused,
+                None,
+                None,
+                forward_batch,
+                q_rope=q_pe_fused,
+                k_rope=k_pe_fused,
+                save_kv_cache=False,
+                **(dict(topk_indices=topk_indices) if topk_indices is not None else {}),
+            )
+        elif self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
             if self._skip_rope_for_dsa_tilelang_fused() and self.rotary_emb is not None:
                 if q_nope_unabsorbed is not None:
                     # prepare left the absorb to us: one kernel for the BMM,
@@ -1439,6 +1586,10 @@ class DeepseekMLARocmForwardMixin:
         Check if we should skip rope and use fused rope+cache path for TileLang/Triton DSA on gfx95.
         """
         # The fused write targets the unsharded loc and its core path takes no LSE.
+        if self.kv_cache_dtype == "mxfp4_ds_mla":
+            # Prepare applies RoPE in BF16; the dedicated raw DSA backend owns
+            # the E2M1/UE8M0 NoPE store and the separate BF16 RoPE scatter.
+            return False
         return (
             _use_aiter_gfx95
             and self.dcp_size == 1
