@@ -287,6 +287,18 @@ def _validate_deferred_decode_allocation(server_args: ServerArgs) -> None:
         unsupported.append("transfer backends other than Mooncake and NIXL")
     if cfg.attn_cp_size != 1:
         unsupported.append("attention context parallelism")
+    # Each prefill attention TP rank would pace readiness on its own. Compared
+    # as a product, not divided: the validators that reject non-positive or
+    # non-dividing widths run after this hook.
+    if (
+        policy == "just_in_time"
+        and cfg.disaggregation_mode == "prefill"
+        and cfg.tp_size != cfg.attn_dp_size * cfg.attn_cp_size
+    ):
+        unsupported.append(
+            "prefill attention tensor parallelism other than one "
+            "(tp_size must equal attn_dp_size * attn_cp_size)"
+        )
     if cfg.disaggregation_mode == "decode" and cfg.pp_size != 1:
         unsupported.append("decode pipeline parallelism")
     if cfg.disaggregation_transfer_backend == "nixl" and cfg.pp_size != 1:

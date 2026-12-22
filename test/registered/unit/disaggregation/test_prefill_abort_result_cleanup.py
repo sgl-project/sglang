@@ -95,7 +95,9 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.request_retirer = release_only_retirer(self.tree_cache)
         self.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
         self.send_kv = Mock()
-        self.disagg_prefill_bootstrap_queue = SimpleNamespace(init_sender=Mock())
+        self.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            init_sender=Mock(), readiness_pacer=None
+        )
         self.output_streamer = Mock()
         self.metrics_reporter = SimpleNamespace(report_prefill_stats=Mock())
         self.maybe_send_health_check_signal = Mock()
@@ -328,6 +330,25 @@ class TestPrefillCompleteResult(CustomTestCase):
         self.assertTrue(req.pending_bootstrap)
         # The parked request's last send is built here, not at a later poll.
         scheduler.send_kv.assert_called_once_with(req)
+
+    def test_final_result_feeds_pacer_lead_and_still_signals_readiness(self):
+        """The pacer learns its schedule-to-result lead only here, and a request
+        it has not signaled yet must still reach decode."""
+        override = get_context().override_server_args(
+            disaggregation_decode_allocation_policy="just_in_time"
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        scheduler = _Scheduler()
+        pacer = Mock()
+        scheduler.disagg_prefill_bootstrap_queue.readiness_pacer = pacer
+        req = _Req()
+        req.to_finish = None
+        req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
+        with patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"):
+            scheduler.process_batch_result_disagg_prefill(_batch(req), _result())
+        pacer.on_prefill_finished.assert_called_once_with(req)
+        req.disagg_kv_sender.signal_decode_readiness.assert_called_once()
 
     @patch(
         "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache",
