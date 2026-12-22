@@ -70,6 +70,10 @@ SGLang supports various environment variables that can be used to configure its 
 
 ## DeepGEMM Configuration (Advanced Optimization)
 
+For eager prefill using the DeepGEMM MoE standard layout, `SGLANG_DEEPGEMM_STANDARD_LAYOUT` defaults to `auto`. Where both layouts are supported, `auto` selects `masked` when the estimated peak memory for the batch fits the startup budget, and `compact` otherwise. Changing the memory available at startup can change the selected layout and therefore the numerical results.
+
+When comparing eager prefill outputs across deployments, set `SGLANG_DEEPGEMM_STANDARD_LAYOUT=compact` on both servers to remove this source of variation. `masked` also bypasses the automatic budget decision where the masked layout is supported.
+
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
 | `SGLANG_ENABLE_JIT_DEEPGEMM` | Enable Just-In-Time compilation of DeepGEMM kernels (enabled by default on NVIDIA Hopper (SM90) and Blackwell (SM100) GPUs when the DeepGEMM package is installed; set to `"0"` to disable) | `"true"` |
