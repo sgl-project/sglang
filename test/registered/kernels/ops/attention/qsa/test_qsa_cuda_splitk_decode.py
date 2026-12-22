@@ -1,6 +1,7 @@
 """QSA split-K decode on CUDA: kernel vs a torch sparse-GQA reference, and the backend gate."""
 
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -146,6 +147,85 @@ class TestQsaSplitkDecodeGate(CustomTestCase):
     def test_hip_follows_its_own_switch(self):
         self.assertTrue(self._gate(hip=True, capability=(9, 4), cuda_env=False))
         self.assertFalse(self._gate(hip=True, hip_env=False))
+
+
+class TestQsaSplitkDecodeDispatch(CustomTestCase):
+    """The backend's decode reaches the split-K kernel on SM8x (no GPU needed)."""
+
+    class _PackedFallback(Exception):
+        pass
+
+    def _decode(self, kv_dtype=torch.bfloat16, deterministic=False):
+        """The split-K call's arguments; raises _PackedFallback on the fallback."""
+        rows, heads, head_dim, topk = 2, 8, 256, 4
+        q = mock.Mock(
+            is_cuda=True,
+            device=torch.device("cuda", 0),
+            dtype=torch.bfloat16,
+            shape=(rows, heads, head_dim),
+        )
+        q.contiguous.return_value = q
+        pool = torch.zeros(1, 1, head_dim, dtype=kv_dtype)
+        kv_layer = SimpleNamespace(key=lambda: pool, value=lambda: pool)
+        metadata = SimpleNamespace(
+            sequence_lengths=torch.tensor([3, 4]),
+            row_req_pool_indices=torch.tensor([1, 2]),
+            is_cuda_graph=False,
+        )
+        stub = SimpleNamespace(
+            token_to_kv_pool=SimpleNamespace(
+                layer_router=SimpleNamespace(read=lambda _: kv_layer)
+            ),
+            req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros(3, 8)),
+            _fp4_kv=lambda _: None,
+            _resolve_metadata=lambda _: metadata,
+            _expand_block_indices=lambda indices, _: indices,
+        )
+        out = torch.zeros(rows, heads, head_dim)
+        with (
+            mock.patch.object(backend, "is_hip", return_value=False),
+            mock.patch.object(backend, "_cuda_capability", return_value=(8, 6)),
+            mock.patch.object(backend, "_sm120_fp4_sparse_decode", return_value=False),
+            mock.patch.object(
+                backend, "_resolve_trtllm_sparse_decode", return_value=None
+            ),
+            mock.patch.object(
+                backend, "_resolve_flydsl_sparse_decode", return_value=None
+            ),
+            mock.patch.object(backend, "_resolve_fa3_sparse_decode", return_value=None),
+            mock.patch.object(
+                backend, "is_batch_invariant_mode_enabled", return_value=deterministic
+            ),
+            mock.patch.object(backend.torch, "empty", side_effect=self._PackedFallback),
+            mock.patch.object(
+                backend, "sparse_gqa_decode_splitk_triton", return_value=out
+            ) as splitk,
+            envs.SGLANG_QSA_CUDA_SPLITK_DECODE.override(True),
+        ):
+            got = backend.QwenSparseAttnBackend._forward_paged_attention(
+                stub,
+                q,
+                SimpleNamespace(layer_id=0, scaling=head_dim**-0.5),
+                SimpleNamespace(),
+                torch.zeros(rows, topk, dtype=torch.int32),
+            )
+        self.assertEqual(got.shape, (rows, heads * head_dim))
+        splitk.assert_called_once()
+        self.assertIs(splitk.call_args.args[1], pool)
+        return splitk.call_args.kwargs
+
+    def test_decode_runs_the_splitk_kernel(self):
+        self.assertIsNone(self._decode()["num_splits"])
+
+    def test_deterministic_decode_fixes_the_split_count(self):
+        self.assertEqual(
+            self._decode(deterministic=True)["num_splits"],
+            backend._DETERMINISTIC_DECODE_SPLITS,
+        )
+
+    def test_fp8_pool_on_sm86_stays_on_the_packed_fallback(self):
+        with self.assertRaises(self._PackedFallback):
+            self._decode(kv_dtype=torch.float8_e4m3fn)
 
 
 if __name__ == "__main__":
