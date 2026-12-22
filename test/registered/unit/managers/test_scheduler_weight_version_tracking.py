@@ -52,6 +52,8 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
         enter_scope(self, published_topology())
         tree_cache = SimpleNamespace(
             lease_checkpoint_state_slots=lambda reqs: nullcontext(),
+            supports_swa=lambda: False,
+            supports_prefix_sharing=lambda: False,
         )
         processor = SchedulerBatchResultProcessor(
             is_generation=True,
