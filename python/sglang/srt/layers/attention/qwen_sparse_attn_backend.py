@@ -203,7 +203,7 @@ def _cuda_capability(device_index: Optional[int]) -> Tuple[int, int]:
     return torch.cuda.get_device_capability(device_index)
 
 
-def _use_splitk_decode(device: torch.device, kv_dtype: torch.dtype) -> bool:
+def _use_splitk_decode(device: torch.device, k_buffer: torch.Tensor, kv_scales) -> bool:
     """Decode with the split-K kernel that reads the selected K/V in place.
 
     HIP follows SGLANG_QSA_HIP_SPLITK_DECODE. On CUDA it covers SM80-SM89, where
@@ -216,8 +216,11 @@ def _use_splitk_decode(device: torch.device, kv_dtype: torch.dtype) -> bool:
     capability = _cuda_capability(device.index)
     if not (8, 0) <= capability < (9, 0):
         return False
+    # The kernel reads unscaled token-major rows, not FP4 codes or HND pages.
+    if kv_scales is not None or k_buffer.dim() != 3:
+        return False
     # Triton has no e4m3 type below SM89, so an FP8 pool stays on the fallback there.
-    return kv_dtype != torch.float8_e4m3fn or capability >= (8, 9)
+    return k_buffer.dtype != torch.float8_e4m3fn or capability >= (8, 9)
 
 
 # The default split count follows the batch size; a fixed one keeps every row's
@@ -2844,7 +2847,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             if metadata.row_req_pool_indices is not None
             else forward_batch.req_pool_indices
         )
-        if _use_splitk_decode(q.device, k_buffer.dtype):
+        if _use_splitk_decode(q.device, k_buffer, kv_scales):
             output = sparse_gqa_decode_splitk_triton(
                 q.contiguous(),
                 k_buffer,

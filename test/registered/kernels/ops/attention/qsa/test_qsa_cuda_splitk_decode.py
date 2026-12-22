@@ -105,6 +105,8 @@ class TestQsaSplitkDecodeGate(CustomTestCase):
         hip=False,
         capability=(8, 6),
         kv_dtype=torch.bfloat16,
+        kv_shape=(4, 1, 256),
+        kv_scales=None,
         cuda_env=True,
         hip_env=True,
         device="cuda",
@@ -115,7 +117,11 @@ class TestQsaSplitkDecodeGate(CustomTestCase):
             envs.SGLANG_QSA_CUDA_SPLITK_DECODE.override(cuda_env),
             envs.SGLANG_QSA_HIP_SPLITK_DECODE.override(hip_env),
         ):
-            return backend._use_splitk_decode(torch.device(device, 0), kv_dtype)
+            return backend._use_splitk_decode(
+                torch.device(device, 0),
+                torch.empty(kv_shape, dtype=kv_dtype),
+                kv_scales,
+            )
 
     def test_cuda_sm8x_uses_splitk(self):
         for capability in ((8, 0), (8, 6), (8, 7), (8, 9)):
@@ -130,6 +136,11 @@ class TestQsaSplitkDecodeGate(CustomTestCase):
         self.assertFalse(self._gate(capability=(8, 0), kv_dtype=fp8))
         self.assertFalse(self._gate(capability=(8, 6), kv_dtype=fp8))
         self.assertTrue(self._gate(capability=(8, 9), kv_dtype=fp8))
+
+    def test_scaled_and_hnd_pools_keep_their_paths(self):
+        scales = (torch.ones(1), torch.ones(1))
+        self.assertFalse(self._gate(kv_dtype=torch.uint8, kv_scales=scales))
+        self.assertFalse(self._gate(kv_shape=(2, 1, 64, 256)))
 
     def test_cuda_env_off(self):
         self.assertFalse(self._gate(cuda_env=False))
@@ -155,7 +166,9 @@ class TestQsaSplitkDecodeDispatch(CustomTestCase):
     class _PackedFallback(Exception):
         pass
 
-    def _decode(self, kv_dtype=torch.bfloat16, deterministic=False):
+    def _decode(
+        self, kv_dtype=torch.bfloat16, deterministic=False, pool_shape=(1, 1, 256)
+    ):
         """The split-K call's arguments; raises _PackedFallback on the fallback."""
         rows, heads, head_dim, topk = 2, 8, 256, 4
         q = mock.Mock(
@@ -165,7 +178,7 @@ class TestQsaSplitkDecodeDispatch(CustomTestCase):
             shape=(rows, heads, head_dim),
         )
         q.contiguous.return_value = q
-        pool = torch.zeros(1, 1, head_dim, dtype=kv_dtype)
+        pool = torch.zeros(pool_shape, dtype=kv_dtype)
         kv_layer = SimpleNamespace(key=lambda: pool, value=lambda: pool)
         metadata = SimpleNamespace(
             sequence_lengths=torch.tensor([3, 4]),
@@ -226,6 +239,11 @@ class TestQsaSplitkDecodeDispatch(CustomTestCase):
     def test_fp8_pool_on_sm86_stays_on_the_packed_fallback(self):
         with self.assertRaises(self._PackedFallback):
             self._decode(kv_dtype=torch.float8_e4m3fn)
+
+    def test_hnd_pool_does_not_reach_the_token_major_kernel(self):
+        # [pages, heads, page_size, D], from SGLANG_USE_HND_KVCACHE
+        with self.assertRaises(self._PackedFallback):
+            self._decode(pool_shape=(1, 1, 64, 256))
 
 
 if __name__ == "__main__":
