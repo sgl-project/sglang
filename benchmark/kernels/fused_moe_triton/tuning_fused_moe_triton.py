@@ -503,7 +503,7 @@ def main(args: argparse.Namespace):
         args.tp_size,
         args.ep_size,
         args.disable_shared_experts_fusion,
-        refine_hy4_fp8_blocks=use_fp8_w8a8,
+        allow_split_block_shape=use_fp8_w8a8,
     )
 
     E = model_config["num_experts"]

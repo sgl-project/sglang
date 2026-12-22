@@ -151,7 +151,7 @@ class TestHy4FlashTunerModelConfig(CustomTestCase):
         hf_cfg = self._make_config(routed_expert_hidden_size=1536)
         with mock.patch.object(common_utils, "get_config", return_value=hf_cfg):
             mc = common_utils.get_model_config(
-                "tencent/Hy4-flash-FP8", tp_size=4, refine_hy4_fp8_blocks=True
+                "tencent/Hy4-flash-FP8", tp_size=4, allow_split_block_shape=True
             )
 
         self.assertEqual(mc["num_experts"], 512)
@@ -175,7 +175,7 @@ class TestHy4FlashTunerModelConfig(CustomTestCase):
                 "tencent/Hy4-flash-FP8", tp_size=8
             )
             mc = common_utils.get_model_config(
-                "tencent/Hy4-flash-FP8", tp_size=8, refine_hy4_fp8_blocks=True
+                "tencent/Hy4-flash-FP8", tp_size=8, allow_split_block_shape=True
             )
 
         self.assertEqual(default_mc["block_shape"], [128, 128])
@@ -193,14 +193,14 @@ class TestHy4FlashTunerModelConfig(CustomTestCase):
         non_fp8_cfg.quantization_config["quant_method"] = "compressed-tensors"
         with mock.patch.object(common_utils, "get_config", return_value=non_fp8_cfg):
             mc = common_utils.get_model_config(
-                "tencent/Hy4-flash-FP8", tp_size=8, refine_hy4_fp8_blocks=True
+                "tencent/Hy4-flash-FP8", tp_size=8, allow_split_block_shape=True
             )
         self.assertEqual(mc["block_shape"], [128, 128])
         self.assertIsNone(mc["w2_block_shape"])
 
-    def test_block_refinement_skips_other_fp8_models(self):
+    def test_non_target_models_preserve_block_shape_and_swiglu_limit(self):
         common_utils = _load_tuner_common_utils()
-        other_cfg = SimpleNamespace(
+        qwen_cfg = SimpleNamespace(
             architectures=["Qwen3MoeForCausalLM"],
             hidden_size=2048,
             num_experts=128,
@@ -211,12 +211,34 @@ class TestHy4FlashTunerModelConfig(CustomTestCase):
                 "weight_block_size": [128, 128],
             },
         )
-        with mock.patch.object(common_utils, "get_config", return_value=other_cfg):
-            mc = common_utils.get_model_config(
-                "Qwen/Qwen3-30B-A3B-FP8", tp_size=8, refine_hy4_fp8_blocks=True
+        with mock.patch.object(common_utils, "get_config", return_value=qwen_cfg):
+            mc_qwen = common_utils.get_model_config(
+                "Qwen/Qwen3-30B-A3B-FP8", tp_size=8, allow_split_block_shape=True
             )
-        self.assertEqual(mc["block_shape"], [128, 128])
-        self.assertIsNone(mc["w2_block_shape"])
+        self.assertEqual(mc_qwen["block_shape"], [128, 128])
+        self.assertIsNone(mc_qwen["w2_block_shape"])
+        self.assertIsNone(mc_qwen["swiglu_limit"])
+
+        dsv4_cfg = SimpleNamespace(
+            architectures=["DeepseekV4ForCausalLM"],
+            hidden_size=4096,
+            n_routed_experts=256,
+            num_experts_per_tok=8,
+            moe_intermediate_size=512,
+            first_k_dense_replace=1,
+            num_hidden_layers=40,
+            quantization_config={
+                "quant_method": "fp8",
+                "weight_block_size": [128, 128],
+            },
+        )
+        with mock.patch.object(common_utils, "get_config", return_value=dsv4_cfg):
+            mc_dsv4 = common_utils.get_model_config(
+                "deepseek-ai/DeepSeek-V4", tp_size=8, allow_split_block_shape=True
+            )
+        self.assertEqual(mc_dsv4["block_shape"], [128, 128])
+        self.assertIsNone(mc_dsv4["w2_block_shape"])
+        self.assertEqual(mc_dsv4["swiglu_limit"], 10.0)
 
     def test_block_refinement_skips_expert_parallelism(self):
         common_utils = _load_tuner_common_utils()
@@ -226,7 +248,7 @@ class TestHy4FlashTunerModelConfig(CustomTestCase):
                 "tencent/Hy4-flash-FP8",
                 tp_size=16,
                 ep_size=2,
-                refine_hy4_fp8_blocks=True,
+                allow_split_block_shape=True,
             )
         self.assertEqual(mc["block_shape"], [128, 128])
         self.assertIsNone(mc["w2_block_shape"])

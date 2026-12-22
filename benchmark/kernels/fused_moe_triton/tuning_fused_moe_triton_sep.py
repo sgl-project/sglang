@@ -686,22 +686,15 @@ class BenchmarkWorker:
         w2_block_shape: Optional[List[int]] = None,
     ) -> Dict[str, int]:
         topk_ids_list = [load_topk_ids(topk_ids_dir, i) for i in range(100)]
-        up_space = (
-            [c for c in search_space if block_shape[1] % c["BLOCK_SIZE_K"] == 0]
-            if block_shape is not None and block_shape[1] > 0
-            else search_space
-        )
-        down_bs = w2_block_shape or block_shape
-        down_space = (
-            [c for c in search_space if down_bs[1] % c["BLOCK_SIZE_K"] == 0]
-            if down_bs is not None and down_bs[1] > 0
-            else search_space
-        )
-        both_space = (
-            [c for c in up_space if down_bs[1] % c["BLOCK_SIZE_K"] == 0]
-            if down_bs is not None and down_bs[1] > 0
-            else up_space
-        )
+        if w2_block_shape is not None:
+            up_space = [
+                c for c in search_space if block_shape[1] % c["BLOCK_SIZE_K"] == 0
+            ]
+            down_space = [
+                c for c in up_space if w2_block_shape[1] % c["BLOCK_SIZE_K"] == 0
+            ]
+        else:
+            up_space = down_space = search_space
 
         if not enable_up_tma:
             # Default path: single round, up c_sorted=False, no up TMA.
@@ -714,7 +707,7 @@ class BenchmarkWorker:
                 if _is_xpu or _is_hip
                 else nullcontext()
             ):
-                for config in tqdm(both_space):
+                for config in tqdm(down_space):
                     try:
                         kt0_no_tma, kt0_tma, kt1_no_tma, kt1_tma = benchmark_config(
                             config,
@@ -968,7 +961,7 @@ def main(args: argparse.Namespace):
         args.ep_size,
         args.disable_shared_experts_fusion,
         args.topk_ids_dir,
-        refine_hy4_fp8_blocks=use_fp8_w8a8,
+        allow_split_block_shape=use_fp8_w8a8,
     )
 
     E = model_config["num_experts"]

@@ -49,6 +49,9 @@ def get_moe_swiglu_limit(architecture: str, config) -> Optional[float]:
     return None
 
 
+_SPLIT_BLOCK_FP8_ARCHITECTURES = frozenset({"HYV4FlashForConditionalGeneration"})
+
+
 def _tp_refined_triton_moe_block_sizes(
     block_shape: Optional[List[int]],
     quant_method: Optional[str],
@@ -56,7 +59,7 @@ def _tp_refined_triton_moe_block_sizes(
     tp_size: int,
     hidden_size: int,
 ) -> Optional[Tuple[List[int], List[int]]]:
-    """Refine the Hy4-Flash Triton scale grids when TP splits a checkpoint block."""
+    """Refine `(w13, w2)` FP8 scale blocks when a TP shard splits a block."""
     if (
         quant_method != "fp8"
         or block_shape is None
@@ -89,7 +92,7 @@ def get_model_config(
     disable_shared_experts_fusion: bool = False,
     topk_ids_dir: str = None,
     *,
-    refine_hy4_fp8_blocks: bool = False,
+    allow_split_block_shape: bool = False,
 ) -> Dict:
     config = get_config(model_name, trust_remote_code=True)
     architecture = config.architectures[0]
@@ -275,10 +278,10 @@ def get_model_config(
         block_shape = [128, 128]
 
     w2_block_shape = None
-    # Shared callers with a single scale grid still need the checkpoint shape.
+    # Callers that only consume a single `block_shape` keep the checkpoint grid.
     if (
-        refine_hy4_fp8_blocks
-        and architecture == "HYV4FlashForConditionalGeneration"
+        allow_split_block_shape
+        and architecture in _SPLIT_BLOCK_FP8_ARCHITECTURES
         and ep_size == 1
     ):
         refined_blocks = _tp_refined_triton_moe_block_sizes(
