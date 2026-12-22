@@ -351,12 +351,12 @@ class NemotronShortcutMMProcessor(PixtralProcessor):
         )
         input_ids = input_ids.tolist()
         if videos:
-            if self.mm_processor_executor is None:
-                input_ids = self._splice_videos(input_ids, videos, mm_items)
-            else:
-                input_ids = await self.mm_processor_executor.run(
-                    self._splice_videos, input_ids, videos, mm_items
-                )
+            input_ids = await self._run_mm_processor(
+                self._splice_videos,
+                input_ids=input_ids,
+                videos=videos,
+                mm_items=mm_items,
+            )
         return MultimodalProcessorOutput(
             mm_items=mm_items,
             input_ids=input_ids,
@@ -367,16 +367,17 @@ class NemotronShortcutMMProcessor(PixtralProcessor):
 
     def _splice_videos(
         self,
+        *,
         input_ids: List[int],
         videos: List[Any],
         mm_items: List[MultimodalDataItem],
-        processor=None,
+        processor,
     ) -> List[int]:
         return splice_videos(
             input_ids=input_ids,
             videos=videos,
             mm_items=mm_items,
-            tokenizer=(processor or self._processor).tokenizer,
+            tokenizer=processor.tokenizer,
             layout=self._video_layout,
         )
 
