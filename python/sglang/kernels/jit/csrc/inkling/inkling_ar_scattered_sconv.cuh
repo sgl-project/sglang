@@ -1,5 +1,5 @@
 // Fused {all-reduce + scattered short-conv} for Inkling (--enable-scattered-sconv
-// with SGLANG_OPT_USE_INKLING_FUSED_AR_SCONV): the v3/v3b two-shot multimem
+// with inkling_fused_ar_sconv enabled): the v3/v3b two-shot multimem
 // all-reduce (inkling_all_reduce.cuh) with its slice partition changed from the
 // flat vec range to a per-rank HIDDEN-CHANNEL shard, and the EPILOGUE SEAM
 // filled in by the extend-style causal short-conv.
