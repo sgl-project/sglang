@@ -298,6 +298,7 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
                     bidir_prefix_len=-1,
                     kv=SimpleNamespace(kv_committed_len=64),
                     extend_is_final=True,
+                    eviction_request=None,
                 )
             ],
             device="cpu",
@@ -386,6 +387,7 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
                 origin_input_ids=[1, 2, 3],
                 kv=SimpleNamespace(kv_committed_len=3),
                 extend_is_final=True,
+                eviction_request=None,
             ),
             SimpleNamespace(
                 rid="b",
@@ -395,6 +397,7 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
                 origin_input_ids=[4, 5, 6, 7],
                 kv=SimpleNamespace(kv_committed_len=4),
                 extend_is_final=True,
+                eviction_request=None,
             ),
         ]
         runner = SimpleNamespace(

@@ -113,9 +113,10 @@ class _FakeReq:
             session_id=session_id,
             streaming=True,
             finish_req=lambda req: None,
-            abort_req=lambda: None,
+            abort_req=lambda req=None: None,
             _inflight=False,
         )
+        self.eviction_request = None
         self.kv = ReqKvInfo(
             req_pool_idx=req_pool_idx,
             kv_committed_len=committed,
@@ -446,6 +447,32 @@ def test_non_npu_session_keeps_exact_prefix(monkeypatch, page_size):
     )
     assert result.device_prefix_len == 129
     assert req.kv is slot.kv
+
+
+@pytest.mark.parametrize("retained", [0, 8])
+def test_attention_eviction_keeps_live_state_under_dflash(monkeypatch, retained):
+    from sglang.srt.session import streaming_session
+
+    monkeypatch.setattr(streaming_session, "is_npu", lambda: False)
+    monkeypatch.setattr(
+        streaming_session,
+        "get_spec",
+        lambda: SimpleNamespace(speculative_algorithm="DFLASH"),
+    )
+    cache = _single_row_cache()
+    previous = _FakeReq("session-a", 0, retained, retained)
+    previous.eviction_request = object()
+    previous.kv.mamba_pool_idx = torch.tensor(1)
+    cache.session.take(previous)
+    req = _FakeReq("session-a", None, retained + 1, 0)
+    req.eviction_request = object()
+    params = SimpleNamespace(req=req, key=req.origin_input_ids[:-1], cow_mamba=True)
+
+    result = cache.session.try_match_prefix(params)
+
+    assert result.device_prefix_len == retained
+    assert req.kv is previous.kv
+    assert req.kv.mamba_cow_src_index is None
 
 
 @pytest.mark.parametrize("already_borrowed", [False, True])
