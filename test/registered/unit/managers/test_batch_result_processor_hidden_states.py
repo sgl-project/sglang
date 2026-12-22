@@ -45,7 +45,9 @@ def _make_processor(case, server_mode: str = "full") -> SchedulerBatchResultProc
     metrics_reporter.forward_ct_decode = 0
     # A tree that leases no state slots ahead of the checkpoints.
     tree_cache = SimpleNamespace(
-        lease_checkpoint_state_slots=lambda reqs: nullcontext()
+        lease_checkpoint_state_slots=lambda reqs: nullcontext(),
+        supports_swa=lambda: False,
+        supports_prefix_sharing=lambda: False,
     )
     return SchedulerBatchResultProcessor(
         is_generation=True,

@@ -467,7 +467,7 @@ class SchedulePlanner:
         if (
             candidates is None
             or not token_ids
-            or r.prefix_len > IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
+            or r.num_matched_prefix_tokens > IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
         ):
             return
         threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD

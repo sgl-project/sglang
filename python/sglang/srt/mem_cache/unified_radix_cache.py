@@ -874,6 +874,8 @@ class UnifiedRadixCache(BasePrefixCache):
         return self._match_tree(params)
 
     def _match_tree(self, params: MatchPrefixParams) -> MatchResult:
+        if getattr(params.req, "eviction_request", None) is not None:
+            return self.tree_core.empty_match_result
         if self.disable:
             return self.tree_core.empty_match_result
         result = self.tree_core.match_prefix(params)

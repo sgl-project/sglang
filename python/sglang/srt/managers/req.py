@@ -343,6 +343,7 @@ class Req(ReqDllmMixin):
     # The scheduler list holding the request; `ReqList` keeps it.
     owner_list: Optional[ReqList] = None
     dllm_config: Optional[DllmConfig] = None
+    eviction_request: Optional[Any] = None
 
     def __init__(
         self,
@@ -471,6 +472,7 @@ class Req(ReqDllmMixin):
                 "__req__": weakref.proxy(self)
             }
         self.sampling_params = sampling_params
+        self.eviction_request = None
         # Seed this row samples with in a seeded batch when it has no sampling_seed.
         self.filler_seed = filler_seed
         # Index in the sampling params pool's PenaltyStatePool, held while the
@@ -516,6 +518,9 @@ class Req(ReqDllmMixin):
 
         # Check finish
         self.tokenizer = None
+        self._cached_stop_token_ids: Optional[frozenset[int]] = None
+        self._stop_ids_tokenizer = None
+        self._stop_ids_sampling_params = None
         self.finished_reason: Optional[BaseFinishReason] = None
         # Whether this request has finished output
         self.finished_output = None
@@ -846,7 +851,8 @@ class Req(ReqDllmMixin):
     def resumable_by_rebootstrap(self) -> bool:
         """A rebootstrap recomputes the KV from token ids alone."""
         return (
-            self.multimodal_inputs is None
+            self.eviction_request is None
+            and self.multimodal_inputs is None
             and self.input_embeds is None
             and self.positional_embed_overrides is None
             # The replayed payload has no block boundaries, so its KV would be causal.
@@ -854,6 +860,8 @@ class Req(ReqDllmMixin):
         )
 
     def reprefill_action(self) -> RetractionAction:
+        if self.eviction_request is not None:
+            return RetractionAction.ABORT
         # Only prompt tokens have embedding rows for replay.
         if self.input_embeds is None:
             return RetractionAction.KEEP_OUTPUT
@@ -1049,6 +1057,9 @@ class Req(ReqDllmMixin):
             self.multimodal_inputs = dataclasses.replace(self.multimodal_inputs)
 
         positions = image_inputs.mrope_positions
+        if self.eviction_request is not None:
+            # explicit resident position table is carried on eviction_request
+            positions = None
         if positions is not None:
             prefix_len = len(self.origin_input_ids) - positions.shape[1]
             prefix = (
@@ -1299,20 +1310,119 @@ class Req(ReqDllmMixin):
             return 0
         return None
 
-    def _stop_match_tail_len(self, new_accepted_len: int) -> int:
-        start_idx = self._stop_search_start_idx()
-        if start_idx is None:
-            return 0
-        avail = len(self.output_ids) - start_idx
-        if avail <= 0:
-            return 0
-        max_len_tail_str = max(
+    def _stop_window_max_len(self) -> int:
+        return max(
             self.sampling_params.stop_str_max_len + 1,
             self.sampling_params.stop_regex_max_len + 1,
         )
+
+    def _stop_window_tail_len(
+        self,
+        total_len: int,
+        new_accepted_len: int,
+        start_idx: Optional[int],
+    ) -> int:
+        if start_idx is None:
+            return 0
+        avail = total_len - start_idx
+        if avail <= 0:
+            return 0
         # Cover all newly accepted tokens so an early stop string is not missed
         # when speculative decoding accepts multiple tokens per step.
-        return min(max_len_tail_str + max(new_accepted_len - 1, 0), avail)
+        return min(
+            self._stop_window_max_len() + max(new_accepted_len - 1, 0),
+            avail,
+        )
+
+    def _stop_match_tail_len(self, new_accepted_len: int) -> int:
+        return self._stop_window_tail_len(
+            len(self.output_ids), new_accepted_len, self._stop_search_start_idx()
+        )
+
+    def _preview_stop_search_start_idx(
+        self, accepted_tokens: List[int], model_config: Any
+    ) -> Optional[int]:
+        """Preview ``_stop_search_start_idx`` over ``accepted_tokens`` without
+        mutating live reasoning state (so the scheduler advances it once)."""
+        if (
+            not self.sampling_params.ignore_stop_in_reasoning
+            or self._is_reasoning_over
+            or model_config is None
+        ):
+            return self._stop_search_start_idx()
+        from sglang.srt.managers.scheduler_components.batch_result_processor import (
+            update_req_reasoning_tokens,
+        )
+
+        saved = (
+            self._is_reasoning_over,
+            self._reasoning_end_idx,
+            self.reasoning_tokens,
+            self._think_end_matcher,
+            self._think_end_match_len,
+            self._think_implicit_end_matchers,
+            (
+                list(self._think_implicit_end_match_lens)
+                if self._think_implicit_end_match_lens is not None
+                else None
+            ),
+            self._think_start_match_len,
+        )
+        try:
+            update_req_reasoning_tokens(self, accepted_tokens, model_config)
+            return self._stop_search_start_idx()
+        finally:
+            (
+                self._is_reasoning_over,
+                self._reasoning_end_idx,
+                self.reasoning_tokens,
+                self._think_end_matcher,
+                self._think_end_match_len,
+                self._think_implicit_end_matchers,
+                self._think_implicit_end_match_lens,
+                self._think_start_match_len,
+            ) = saved
+
+    def find_str_stop_accepted_len(
+        self, accepted_tokens: List[int], model_config: Any = None
+    ) -> Optional[int]:
+        """Return the earliest 1-based prefix length of ``accepted_tokens`` that
+        matches a stop string or regex using the exact same tail window and
+        reasoning boundary as the scheduler, or None if no match occurs."""
+        stop_strs = self.sampling_params.stop_strs
+        stop_regex_strs = self.sampling_params.stop_regex_strs
+        if (
+            not accepted_tokens
+            or self.tokenizer is None
+            or (not stop_strs and not stop_regex_strs)
+        ):
+            return None
+        accepted_list = list(accepted_tokens)
+        start_idx = self._preview_stop_search_start_idx(accepted_list, model_config)
+        prev_len = len(self.output_ids)
+        new_len = len(accepted_list)
+        total_len = prev_len + new_len
+        tail_len = self._stop_window_tail_len(total_len, new_len, start_idx)
+        if tail_len <= 0:
+            return None
+        start = total_len - tail_len
+        if start < prev_len:
+            token_window = list(self.output_ids[start:]) + accepted_list
+        else:
+            token_window = accepted_list[start - prev_len :]
+        first_count = max(1, len(token_window) - new_len + 1)
+        for token_count in range(first_count, len(token_window) + 1):
+            text = self.tokenizer.decode(token_window[:token_count])
+            accepted_count = (start + token_count) - prev_len
+            if stop_strs and any(s in text for s in stop_strs):
+                return accepted_count
+            if stop_regex_strs:
+                try:
+                    if any(re.search(p, text) is not None for p in stop_regex_strs):
+                        return accepted_count
+                except (re.error, RecursionError):
+                    return accepted_count
+        return None
 
     def tail_str(self, new_accepted_len: int = 1) -> str:
         # Check stop strings and stop regex patterns together
@@ -1353,23 +1463,34 @@ class Req(ReqDllmMixin):
 
         return False
 
+    def get_stop_token_ids(self) -> frozenset[int]:
+        """Resolve and cache token-stop membership for finishing and min-length masking."""
+        if (
+            self._cached_stop_token_ids is not None
+            and self._stop_ids_tokenizer is self.tokenizer
+            and self._stop_ids_sampling_params is self.sampling_params
+        ):
+            return self._cached_stop_token_ids
+        stop_token_ids = set(self.sampling_params.stop_token_ids or ())
+        if not getattr(self.sampling_params, "stop_token_ids_only", False):
+            stop_token_ids.update(self.eos_token_ids or ())
+            if self.tokenizer is not None:
+                if self.tokenizer.eos_token_id is not None:
+                    stop_token_ids.add(self.tokenizer.eos_token_id)
+                stop_token_ids.update(self.tokenizer.additional_stop_token_ids or ())
+        resolved = frozenset(stop_token_ids)
+        self._cached_stop_token_ids = resolved
+        self._stop_ids_tokenizer = self.tokenizer
+        self._stop_ids_sampling_params = self.sampling_params
+        return resolved
+
     def _check_token_based_finish(self, new_accepted_tokens: List[int]) -> bool:
         if self.sampling_params.ignore_eos and self.ignored_stop_token_len is not None:
             return False
 
-        # Check stop token ids
-        matched_eos = False
-
+        stop_token_ids = self.get_stop_token_ids()
         for i, token_id in enumerate(new_accepted_tokens):
-            if self.sampling_params.stop_token_ids:
-                matched_eos |= token_id in self.sampling_params.stop_token_ids
-            if self.eos_token_ids:
-                matched_eos |= token_id in self.eos_token_ids
-            if self.tokenizer is not None:
-                matched_eos |= token_id == self.tokenizer.eos_token_id
-                if self.tokenizer.additional_stop_token_ids:
-                    matched_eos |= token_id in self.tokenizer.additional_stop_token_ids
-            if matched_eos:
+            if token_id in stop_token_ids:
                 matched_pos = len(self.output_ids) - len(new_accepted_tokens) + i
                 if self.sampling_params.ignore_eos:
                     if matched_pos + 1 <= self.sampling_params.max_new_tokens:
@@ -1874,6 +1995,10 @@ class Req(ReqDllmMixin):
         self.return_logprob = False
         self.logprob_start_len = -1
         # Positions in, and the layout of, the prompt that the one token replaced.
+        if self.eviction_request is not None:
+            if self.session is not None:
+                self.session.abort_req(self)
+            self.eviction_request = None
         self.token_indices_to_pool = None
         self.multi_item_delimiter_indices = None
         self.decision_layout = None
