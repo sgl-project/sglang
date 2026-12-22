@@ -1179,11 +1179,7 @@ def _resolve_quant_config(
             and server_args.quantization_overrides
         ):
             return _build_mixed_precision_config(server_args=server_args)
-        # Online-quant convention: for `fp8`, `mxfp4`, `mxfp6`, `mxfp8`, `a6w4`,
-        # `convrot_int8` and `nvfp4`, a no-arg QuantizationConfig() selects the
-        # post-load path -- weights load in source dtype and are quantized in
-        # process_weights_after_loading. Only those configs take
-        # --quantization-ignored-layers.
+        # Online formats also accept layer exclusions when loading float weights.
         quant_cls = get_quantization_config(server_args.quantization)
         quant_kwargs = {}
         if server_args.quantization in ONLINE_QUANTIZATIONS:
