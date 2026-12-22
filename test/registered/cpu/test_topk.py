@@ -188,6 +188,7 @@ class TestBiasedGroupedTopK(CustomTestCase):
                             (25, 160),
                             (34, 192),
                             (34, 256),
+                            (34, 288),
                             (34, 384),
                         ]:
                             self._run_single_test(
@@ -201,6 +202,49 @@ class TestBiasedGroupedTopK(CustomTestCase):
                                 bias_dtype,
                                 routed_scaling_factor,
                             )
+
+    def test_biased_grouped_topk_288_fp32_bias(self):
+        """GLM-5-Next routes E=288, G=1, topk_group=1, topk=8 with FP32 bias."""
+        for renormalize in [True, False]:
+            for gating_dtype in [torch.bfloat16, torch.float32]:
+                for routed_scaling_factor in [None, 2.5]:
+                    with self.subTest(
+                        renormalize=renormalize,
+                        gating_dtype=gating_dtype,
+                        routed_scaling_factor=routed_scaling_factor,
+                    ):
+                        self._run_single_test(
+                            34,
+                            288,
+                            1,
+                            8,
+                            1,
+                            renormalize,
+                            gating_dtype,
+                            torch.float32,
+                            routed_scaling_factor,
+                        )
+
+        # Bias spread (288 * 1e-4 = 0.0288 around 1.0) collapses under bf16
+        # truncation (ULP ~ 7.8e-3 at 1.0), so tie-breaking requires fp32 bias.
+        hidden_states = torch.zeros(4, 16, dtype=torch.bfloat16)
+        gating_output = torch.zeros(4, 288, dtype=torch.bfloat16)
+        correction_bias = 1.0 + torch.arange(288, dtype=torch.float32) * 1e-4
+        topk_weights, topk_ids = biased_grouped_topk_cpu(
+            hidden_states,
+            gating_output,
+            correction_bias,
+            topk=8,
+            renormalize=True,
+            num_expert_group=1,
+            topk_group=1,
+            routed_scaling_factor=2.5,
+            apply_routed_scaling_factor_on_output=True,
+        )
+        expected_ids = torch.arange(287, 279, -1, dtype=torch.int32).repeat(4, 1)
+        expected_weights = torch.full((4, 8), 2.5 / 8.0, dtype=torch.float32)
+        self.assertTrue(torch.equal(topk_ids, expected_ids))
+        torch.testing.assert_close(topk_weights, expected_weights)
 
 
 # GLM-4.5 folds its shared expert into the routed set as an always-selected
@@ -263,22 +307,27 @@ class TestBiasedGroupedTopKFusedSharedExpert(CustomTestCase):
                         and routed_scaling_factor is None
                     ):
                         continue
-                    for E_num in [128, 160, 192, 256, 384]:
-                        with self.subTest(
-                            num_experts=E_num,
-                            renormalize=renormalize,
-                            routed_scaling_factor=routed_scaling_factor,
-                            apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+                    for E_num in [128, 160, 192, 256, 288, 384]:
+                        for G, topk_group in (
+                            [(8, 2), (1, 1)] if E_num == 288 else [(8, 2)]
                         ):
-                            self._run_single_test(
-                                12,
-                                E_num,
-                                8,
-                                2,
-                                renormalize,
-                                routed_scaling_factor,
-                                apply_routed_scaling_factor_on_output,
-                            )
+                            with self.subTest(
+                                num_experts=E_num,
+                                num_expert_group=G,
+                                topk_group=topk_group,
+                                renormalize=renormalize,
+                                routed_scaling_factor=routed_scaling_factor,
+                                apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+                            ):
+                                self._run_single_test(
+                                    12,
+                                    E_num,
+                                    G,
+                                    topk_group,
+                                    renormalize,
+                                    routed_scaling_factor,
+                                    apply_routed_scaling_factor_on_output,
+                                )
 
     def test_topk_boundaries(self):
         """Check selected-group capacity and weights across vector boundaries."""
@@ -757,6 +806,94 @@ class TestCustomTopK(CustomTestCase):
             self.assertTrue(torch.isnan(out_weights[0, : len(nan_indices)]).all())
             self.assertFalse(torch.isnan(out_weights[0, len(nan_indices) :]).any())
             self.assertFalse(torch.isnan(out_weights[1]).any())
+
+    def test_empty_tokens_all_ops(self):
+        """Empty batch (M=0) must return empty [0, topk] outputs across all topk ops."""
+        h = torch.empty((0, 64), dtype=torch.bfloat16)
+        g = torch.empty((0, 32), dtype=torch.bfloat16)
+        w = torch.randn((32, 64), dtype=torch.float32)
+        b = torch.randn(32, dtype=torch.float32)
+        for weights, ids in [
+            torch.ops.sgl_kernel.topk_sigmoid_cpu(h, g, 4, True, b),
+            torch.ops.sgl_kernel.topk_softmax_cpu(h, g, 4, True, b),
+            torch.ops.sgl_kernel.topk_sqrtsoftplus_cpu(h, g, 4, True, b),
+            torch.ops.sgl_kernel.grouped_topk_cpu(h, g, 4, True, 4, 2, 0, None, None),
+            torch.ops.sgl_kernel.biased_grouped_topk_cpu(
+                h, g, b, 4, True, 4, 2, 0, 2.5, None, 1.0
+            ),
+            torch.ops.sgl_kernel.fused_moe_router_cpu(30.0, h, w, 4, False, b),
+        ]:
+            self.assertEqual(tuple(weights.shape), (0, 4))
+            self.assertEqual(tuple(ids.shape), (0, 4))
+            self.assertEqual(weights.dtype, torch.float32)
+            self.assertEqual(ids.dtype, torch.int32)
+
+    def test_arbitrary_experts_workspace_and_strided_rows(self):
+        """Cover non-vector-aligned E, E > 512 workspace path, and strided row views."""
+        torch.manual_seed(42)
+        for M, E, G, tg, topk in [
+            (7, 30, 3, 2, 4),
+            (16, 600, 12, 3, 8),
+            (16, 600, 1, 1, 8),
+        ]:
+            h = torch.randn((M, 16), dtype=torch.bfloat16)
+            # Strided row view (row_stride = E + 7 != E)
+            g_buf = torch.randn((M, E + 7), dtype=torch.bfloat16) * 2 * M
+            g = g_buf[:, :E]
+            b = torch.randn(E, dtype=torch.float32)
+
+            ref_w, ref_ids = native_biased_grouped_topk(
+                h.float(), g.float(), b.float(), topk, True, G, tg
+            )
+            w, ids = torch.ops.sgl_kernel.biased_grouped_topk_cpu(
+                h, g, b, topk, True, G, tg, 0, None, None, 1.0
+            )
+            res = torch.zeros(M, E, dtype=torch.float32).scatter_(1, ids.long(), w)
+            ref = torch.zeros(M, E, dtype=torch.float32).scatter_(
+                1, ref_ids.long(), ref_w
+            )
+            torch.testing.assert_close(res, ref, atol=1e-4, rtol=1e-4)
+
+            ref_gw, ref_gids = native_grouped_topk(
+                h.float(), g.float(), topk, True, G, tg
+            )
+            gw, gids = torch.ops.sgl_kernel.grouped_topk_cpu(
+                h, g, topk, True, G, tg, 0, None, None
+            )
+            gres = torch.zeros(M, E, dtype=torch.float32).scatter_(1, gids.long(), gw)
+            gref = torch.zeros(M, E, dtype=torch.float32).scatter_(
+                1, ref_gids.long(), ref_gw
+            )
+            torch.testing.assert_close(gres, gref, atol=1e-4, rtol=1e-4)
+
+        # Non-vector-aligned & workspace E for topk_sigmoid / topk_softmax
+        for E in [37, 600]:
+            M, topk = 12, 8
+            h = torch.randn((M, 16), dtype=torch.bfloat16)
+            g = torch.randn((M, E + 5), dtype=torch.bfloat16)[:, :E] * 4
+            b = torch.randn(E, dtype=torch.float32)
+
+            sw, sids = torch.ops.sgl_kernel.topk_sigmoid_cpu(h, g, topk, True, b)
+            s_ref = torch.sigmoid(g.float())
+            exp_ids = torch.topk(s_ref + b.unsqueeze(0), k=topk, dim=-1).indices
+            exp_w = s_ref.gather(1, sids.long())
+            exp_w = exp_w / exp_w.sum(dim=-1, keepdim=True)
+            self.assertEqual(
+                torch.sort(sids.long(), dim=-1).values.tolist(),
+                torch.sort(exp_ids, dim=-1).values.tolist(),
+            )
+            torch.testing.assert_close(sw, exp_w, atol=1e-4, rtol=1e-4)
+
+            mw, mids = torch.ops.sgl_kernel.topk_softmax_cpu(h, g, topk, True, b)
+            m_ref = torch.softmax(g.float(), dim=-1)
+            mexp_ids = torch.topk(m_ref + b.unsqueeze(0), k=topk, dim=-1).indices
+            mexp_w = m_ref.gather(1, mids.long())
+            mexp_w = mexp_w / mexp_w.sum(dim=-1, keepdim=True)
+            self.assertEqual(
+                torch.sort(mids.long(), dim=-1).values.tolist(),
+                torch.sort(mexp_ids, dim=-1).values.tolist(),
+            )
+            torch.testing.assert_close(mw, mexp_w, atol=1e-4, rtol=1e-4)
 
 
 if __name__ == "__main__":
