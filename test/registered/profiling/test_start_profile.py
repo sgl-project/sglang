@@ -22,6 +22,7 @@ import requests
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip, kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.eventually import eventually
 from sglang.test.test_utils import (
     ADMIN_HEADERS_FOR_TEST,
     ADMIN_LAUNCH_ARGS_FOR_TEST,
@@ -34,8 +35,8 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=115, stage="extra-a", runner_config="1-gpu-small")
-register_amd_ci(est_time=120, suite="base-b-test-1-gpu-small-amd")
+register_cuda_ci(est_time=113, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(est_time=120, suite="extra-a-test-1-gpu-small-amd")
 
 OUTPUT_DIR = "./profiler_dir"
 
@@ -250,11 +251,8 @@ class TestStartProfileWithNsys(CustomTestCase):
         except (subprocess.TimeoutExpired, FileNotFoundError):
             pass
 
-        # Give nsys a moment to finalize the report
-        time.sleep(3)
-
-        # Verify the .nsys-rep file was created
-        self._verify_nsys_profile_created()
+        # nsys finalizes the .nsys-rep file after the server exits.
+        eventually(timeout=60, interval=0.5)(self._verify_nsys_profile_created)()
 
     def _kill_existing_server(self):
         """Kill any existing server process on our port and orphaned nsys agents"""

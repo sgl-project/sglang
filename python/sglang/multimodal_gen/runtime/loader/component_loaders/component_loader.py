@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import transformers
 from diffusers import AutoModel
 from torch import nn
@@ -47,11 +48,11 @@ from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     checkpoint_weights_iterator,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     RESIDENT,
     ComponentResidencyError,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     is_fsdp_managed_module,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
@@ -626,17 +627,12 @@ class ComponentLoader(ABC):
             return
 
         package_dir = os.path.dirname(__file__)
-        package_name = (
-            __package__
-            or "sglang.multimodal_gen.runtime.loader.component_loaders.component_loaders"
-        )
-
         for _, name, _ in pkgutil.iter_modules([package_dir]):
             # skip importing self to avoid circular dependency issues
             if name == "component_loader":
                 continue
             try:
-                importlib.import_module(f".{name}", package=package_name)
+                importlib.import_module(f".{name}", package=__package__)
             except ImportError as e:
                 logger.warning(f"Failed to import loader component {name}: {e}")
 
@@ -755,6 +751,7 @@ class WeightOverrideComponentLoader(ComponentLoader):
         weight_load_plan: WeightLoadPlan | None = None,
         checkpoint_key_filter: Callable[[str], bool] | None = None,
         weights_iterator: Iterator[tuple[str, torch.Tensor]] | None = None,
+        replicated_group: dist.ProcessGroup | None = None,
     ) -> nn.Module:
         """Restore mapped model state with optional TP/FSDP materialization."""
         return maybe_load_fsdp_model(
@@ -773,6 +770,7 @@ class WeightOverrideComponentLoader(ComponentLoader):
             weight_load_plan=weight_load_plan,
             checkpoint_key_filter=checkpoint_key_filter,
             weights_iterator=weights_iterator,
+            replicated_group=replicated_group,
         )
 
     def validate_checkpoint_keys(
@@ -949,7 +947,7 @@ class PlainStateDictComponentLoader(WeightOverrideComponentLoader):
 class ImageProcessorLoader(ComponentLoader):
     """Loader for image processor."""
 
-    component_names = ["image_processor"]
+    component_names = ["image_processor", "feature_extractor"]
     expected_library = "transformers"
 
     def load_customized(

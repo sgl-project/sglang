@@ -2,9 +2,10 @@
 
 import asyncio
 import logging
+from collections.abc import Iterable
+from dataclasses import dataclass
 from functools import partial
 
-import msgspec
 import torch
 
 from sglang.srt.environ import envs
@@ -33,7 +34,8 @@ from sglang.srt.rust_extensions import load_rust_extension
 logger = logging.getLogger(__name__)
 
 
-class DeepseekV41ImagePreprocessArtifact(msgspec.Struct, frozen=True):
+@dataclass(frozen=True)
+class DeepseekV41ImagePreprocessArtifact:
     content_digest: str
     artifact_key: str
     feature_hash: int
@@ -41,6 +43,15 @@ class DeepseekV41ImagePreprocessArtifact(msgspec.Struct, frozen=True):
     n_vit_h: int
     n_vit_w: int
     token_count: int
+
+    def to_item(self) -> tuple[MultimodalDataItem, int]:
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=self.feature,
+            model_specific_data={"n_vit_h": self.n_vit_h, "n_vit_w": self.n_vit_w},
+        )
+        item.set_identity(self.feature_hash.to_bytes(32, "big"))
+        return item, self.token_count
 
     @property
     def has_feature(self) -> bool:
@@ -50,7 +61,15 @@ class DeepseekV41ImagePreprocessArtifact(msgspec.Struct, frozen=True):
         return self
 
     def cache_size_items(self) -> tuple:
-        return msgspec.structs.astuple(self)
+        return (
+            self.content_digest,
+            self.artifact_key,
+            self.feature_hash,
+            self.feature,
+            self.n_vit_h,
+            self.n_vit_w,
+            self.token_count,
+        )
 
 
 class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
@@ -99,7 +118,6 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         return payload
 
     async def _run_preprocess_and_build_artifact_batch(self, entries):
-        # patchify must not block the tokenizer event loop
         return await asyncio.to_thread(self.prepare_artifact_batch, entries)
 
     def prepare_artifact_batch(
@@ -125,71 +143,59 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             )
         return artifacts
 
+    def _patchify_images(self, images: list) -> list:
+        return [self._patchify_image(image) for image in images]
+
+    def _patchify_image(self, image):
+        plan = None
+        if self.preprocess_backend == "gpu":
+            patches, plan, lh, lw = prepare_image_gpu(image, self.hf_config)
+            h = plan["height"] // plan["patch_size"]
+            w = plan["width"] // plan["patch_size"]
+        else:
+            patches, h, w, lh, lw = self.cpu_patchify(image, self.hf_config)
+        if self.keep_mm_features_on_device:
+            # Before the next image is prepared, so one host copy is live at a time.
+            patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
+        metadata = {"n_vit_h": h, "n_vit_w": w}
+        if plan is not None:
+            metadata[GPU_PLAN_KEY] = plan
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE, feature=patches, model_specific_data=metadata
+        )
+        return item, len(image_token_types(lh, lw))
+
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, *args, **kwargs
     ):
-        if (
-            not image_data
-            # Text prompts count placeholders by spelling in load_mm_data.
-            or not isinstance(input_text, list)
-            or any(self._is_preprocessed_input(item) for item in image_data)
-            or not self.mm_preprocess_cache.enabled
-            or self.preprocess_backend == "gpu"
-        ):
-            return await self._process_mm_data_uncached(
-                image_data, input_text, request_obj, *args, **kwargs
+        is_tokenized = isinstance(input_text, list)
+        ids = input_text if is_tokenized else self._processor.encode(input_text)
+        # Count request images before the legacy loader can drop unmatched ones.
+        # For tokenized prompts, the IDs distinguish placeholders from literal text.
+        num_placeholders = ids.count(self.image_token_id)
+        num_images = len(image_data or [])
+        if num_placeholders != num_images:
+            raise ValueError(
+                f"Prompt has {num_placeholders} image placeholders "
+                f"but {num_images} image inputs were provided"
             )
-        artifacts = await self.prepare_media_artifacts(
-            image_data,
-            content_hashes=request_obj.mm_content_hashes,
-        )
-        return self.compose_request(input_text, artifacts)
-
-    def compose_request(
-        self,
-        ids: list[int],
-        artifacts: list[DeepseekV41ImagePreprocessArtifact],
-    ) -> MultimodalProcessorOutput:
-        if ids.count(self.image_token_id) != len(artifacts):
-            raise ValueError("Image placeholders and images must match")
-        artifacts = iter(artifacts)
-        tokens, items = [], []
-        for token in ids:
-            if token != self.image_token_id:
-                tokens.append(token)
-                continue
-            artifact = next(artifacts)
-            patches = artifact.feature
-            if self.keep_mm_features_on_device:
-                patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
-            start = len(tokens)
-            tokens.extend([self.image_token_id] * artifact.token_count)
-            item = MultimodalDataItem(
-                modality=Modality.IMAGE,
-                feature=patches,
-                offsets=[(start, start + artifact.token_count - 1)],
-                model_specific_data={
-                    "n_vit_h": artifact.n_vit_h,
-                    "n_vit_w": artifact.n_vit_w,
-                },
-            )
-            # adopt the artifact digest
-            item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
-            items.append(item)
-        return MultimodalProcessorOutput(
-            input_ids=tokens,
-            mm_items=self._prepare_mm_items_for_transport(items),
-            im_token_id=self.image_token_id,
-        )
-
-    async def _process_mm_data_uncached(
-        self, image_data, input_text, request_obj, *args, **kwargs
-    ):
-        if isinstance(input_text, list):
-            # Decoded text spells image-token text like a placeholder; the IDs
-            # tell them apart, so the count below is the alignment check.
-            ids = input_text
+        if is_tokenized:
             self.validate_mm_data(image_data)
+            if (
+                image_data
+                and self.mm_preprocess_cache.enabled
+                and self.preprocess_backend != "gpu"
+                # Device transport moves each image off the host as it is prepared.
+                and not self.keep_mm_features_on_device
+                and not any(self._is_preprocessed_input(item) for item in image_data)
+            ):
+                artifacts = await self.prepare_media_artifacts(
+                    image_data,
+                    content_hashes=getattr(request_obj, "mm_content_hashes", None),
+                )
+                return self._compose_request(
+                    ids, (artifact.to_item() for artifact in artifacts)
+                )
             base = await self.fast_load_mm_data(
                 input_text,
                 image_data=image_data,
@@ -197,46 +203,33 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
                 input_ids=ids,
             )
         else:
-            ids = self._processor.encode(input_text)
             base = await self.load_mm_data(
                 input_text, image_data=image_data, multimodal_tokens=self.mm_tokens
             )
-        if ids.count(self.image_token_id) != len(base.images):
+        if num_placeholders != len(base.images):
             raise ValueError("Image placeholders and images must match")
-        images = iter(base.images)
+        # One worker call per request; each await resumes after every ready request.
+        patchified = (
+            await asyncio.to_thread(self._patchify_images, base.images)
+            if base.images
+            else []
+        )
+        return self._compose_request(ids, patchified)
+
+    def _compose_request(
+        self, ids: list[int], images: Iterable[tuple[MultimodalDataItem, int]]
+    ) -> MultimodalProcessorOutput:
+        images = iter(images)
         tokens, items = [], []
         for token in ids:
             if token != self.image_token_id:
                 tokens.append(token)
                 continue
-            image = next(images)
-            plan = None
-            if self.preprocess_backend == "gpu":
-                patches, plan, lh, lw = await asyncio.to_thread(
-                    prepare_image_gpu, image, self.hf_config
-                )
-                h = plan["height"] // plan["patch_size"]
-                w = plan["width"] // plan["patch_size"]
-            else:
-                patches, h, w, lh, lw = await asyncio.to_thread(
-                    self.cpu_patchify, image, self.hf_config
-                )
-            if self.keep_mm_features_on_device:
-                patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
-            metadata = {"n_vit_h": h, "n_vit_w": w}
-            if plan is not None:
-                metadata[GPU_PLAN_KEY] = plan
-            count = len(image_token_types(lh, lw))
+            item, count = next(images)
             start = len(tokens)
             tokens.extend([self.image_token_id] * count)
-            items.append(
-                MultimodalDataItem(
-                    modality=Modality.IMAGE,
-                    feature=patches,
-                    offsets=[(start, start + count - 1)],
-                    model_specific_data=metadata,
-                )
-            )
+            item.offsets = [(start, start + count - 1)]
+            items.append(item)
         return MultimodalProcessorOutput(
             input_ids=tokens,
             mm_items=self._prepare_mm_items_for_transport(items),

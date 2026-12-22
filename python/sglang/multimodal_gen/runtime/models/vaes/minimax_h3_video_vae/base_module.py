@@ -16,6 +16,7 @@ from sglang.kernels.ops.activation.activation import (
 from sglang.kernels.ops.diffusion import try_fused_scaled_residual_add_exact
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.layers.activation import SiluAndMul
+from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
 from sglang.multimodal_gen.runtime.platforms import current_platform
 
 from .attention import Attention
@@ -190,18 +191,19 @@ class TransformerBlock(nn.Module):
         dim = embed_dim if embed_dim is not None else dim_head * heads
         self.use_scale = use_scale
 
+        norm_kwargs = {"elementwise_affine": norm_affine, "eps": eps}
         if norm_type == "layer_norm":
             norm_class = nn.LayerNorm
         elif norm_type == "rms_norm":
-            norm_class = nn.RMSNorm
+            if current_platform.is_npu() and norm_affine:
+                norm_class = RMSNorm
+                norm_kwargs = {"eps": eps}
+            else:
+                norm_class = nn.RMSNorm
         else:
             raise ValueError(f"unknown norm_type {norm_type}")
 
-        self.norm1 = norm_class(
-            dim,
-            elementwise_affine=norm_affine,
-            eps=eps,
-        )
+        self.norm1 = norm_class(dim, **norm_kwargs)
         self.attn = Attention(
             heads=heads,
             dim_head=dim_head,
@@ -215,11 +217,7 @@ class TransformerBlock(nn.Module):
         if use_scale:
             self.scale1 = nn.Parameter(torch.zeros(dim))
 
-        self.norm2 = norm_class(
-            dim,
-            elementwise_affine=norm_affine,
-            eps=eps,
-        )
+        self.norm2 = norm_class(dim, **norm_kwargs)
         self.ff = FeedForward(
             dim=dim,
             activation_fn=ffn_activation_fn,
@@ -238,11 +236,14 @@ class TransformerBlock(nn.Module):
         fused_norm: bool = False,
         pending: torch.Tensor | None = None,
         pending_scale: torch.Tensor | None = None,
+        out_dtype: torch.dtype | None = None,
     ):
         if fused_norm:
+            # out_dtype: dtype the normed rows are stored in (None = FP32 after
+            # a residual add, the input dtype otherwise)
             if pending is None:
                 normed = diffusion_ops.h3_vae_rmsnorm(
-                    hidden_states, self.norm1.weight, self.norm1.eps
+                    hidden_states, self.norm1.weight, self.norm1.eps, out_dtype
                 )
             else:
                 hidden_states, normed = diffusion_ops.h3_vae_scale_add_rmsnorm(
@@ -251,6 +252,7 @@ class TransformerBlock(nn.Module):
                     pending_scale,
                     self.norm1.weight,
                     self.norm1.eps,
+                    out_dtype=out_dtype or torch.float32,
                 )
             attn_output = self.attn(normed, rotary_pos_emb)
             hidden_states, normed = diffusion_ops.h3_vae_scale_add_rmsnorm(
@@ -259,6 +261,7 @@ class TransformerBlock(nn.Module):
                 self.scale1,
                 self.norm2.weight,
                 self.norm2.eps,
+                out_dtype=out_dtype or torch.float32,
             )
             pending = self.ff(normed)
             # the next block consumes this scale after offload post-hooks release
