@@ -18,9 +18,18 @@ MINIMAX_H3_KEYFRAME_COND_ROWS_EXTRA_KEY = "minimax_h3_keyframe_cond_rows"
 # Direct sigma schedules: {"video": [float], "audio": [float]}; image warmup
 # also carries "full" for AdaLN preparation without extra denoising steps.
 MINIMAX_H3_SIGMAS_EXTRA_KEY = "minimax_h3_sigmas"
+# Full serving sigma schedules stashed during shortened video warmup so online
+# AdaLN can prewarm the serving grid without extra denoising steps:
+# {"video": [float], "audio": [float]}.
+MINIMAX_H3_ADALN_PREWARM_SIGMAS_EXTRA_KEY = "minimax_h3_adaln_prewarm_sigmas"
 # Direct denoise state: {"initial_video_rows", "initial_audio_rows",
 #   "latent_t", "latent_h", "latent_w", "audio_t"}
 MINIMAX_H3_DENOISE_STATE_EXTRA_KEY = "minimax_h3_denoise_state"
+# DWD releases: the last step's pixel-head features of the generated video rows,
+# then the frames the pixel head decodes from them (ImageNet-normalized
+# [B, 3, F, H, W], as the video VAE's decode_base returns)
+MINIMAX_H3_DWD_FEATURES_EXTRA_KEY = "minimax_h3_dwd_features"
+MINIMAX_H3_DWD_PIXELS_EXTRA_KEY = "minimax_h3_dwd_pixels"
 # ref2va direct reference encodes.
 MINIMAX_H3_REFERENCE_IMAGE_ROWS_EXTRA_KEY = "minimax_h3_reference_image_rows"
 MINIMAX_H3_REFERENCE_AUDIO_ROWS_EXTRA_KEY = "minimax_h3_reference_audio_rows"
@@ -81,10 +90,16 @@ MINIMAX_H3_HIGH_QUALITY_CACHE_DIT_PHASES: tuple[tuple[int, int, int], ...] = (
 #   upscaling smaller inputs:
 #       scale = 2048 / reference_short_edge
 #
+# - ``canvas`` scales the reference short edge to the target canvas short edge,
+#   including by upscaling:
+#       scale = min(canvas_width, canvas_height) / reference_short_edge
+#   VDN-H3's Ref2VA-like mode encodes its references this way (768 px short
+#   edge on its default 768x1344 canvas).
+#
 # See the following references for the policy definitions and training guidance:
 # - https://docs.comfy.org/tutorials/video/minimax/minimax-h3#prompting-tips-3
 # - https://github.com/ModelTC/Minimax-H3-Turbo#note-on-reference-image-resizing
 MINIMAX_H3_REFERENCE_RESIZE_MODES: frozenset[str] = frozenset(
-    {"match", "max", "diffusers"}
+    {"match", "max", "diffusers", "canvas"}
 )
 MINIMAX_H3_DEFAULT_REFERENCE_RESIZE_MODE = "max"

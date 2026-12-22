@@ -1,13 +1,17 @@
 ---
 title: MiniMax-H3-Image
 description: "Run native six-step MiniMax-H3-Image generation and image editing with SGLang Diffusion."
+tag: NEW
+modalities: [image]
+use_cases: [image-generation]
+capabilities: [t2i, image-editing]
+highlights: ["multiple references", "6-step PDD", "BF16"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=t2i">T2I</a><a href="/cookbook/browse/by-modality?tag=i2i">I2I</a><a href="/cookbook/browse/by-modality?tag=image-editing">Image Editing</a><span>multiple references</span><span>6-step PDD</span><span>BF16</span></div>
+
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config } from "/src/snippets/configs/MiniMaxAI/minimax-h3-image.jsx";
-
-<DiffusionModelTags tags={["text to image", "image editing", "multiple references", "6-step PDD", "BF16"]} />
 
 ## 1. Quick start
 
@@ -24,7 +28,8 @@ The public checkpoints are `MiniMaxAI/MiniMax-H3-Image` and its
 Run the commands from the same checkout and Python environment. The picker
 saves the returned image as `generated.png`. These recipes use Linux CUDA and
 a source installation; DGX Spark uses the [ARM64 environment below](#dgx-spark-128-gb),
-and AMD Instinct GPUs use the [ROCm environment below](#amd-instinct-mi300x-mi325x-mi350x-mi355x).
+AMD Instinct GPUs use the [ROCm environment below](#amd-instinct-mi300x-mi325x-mi350x-mi355x),
+and Ascend NPUs use the [Ascend A3 environment below](#ascend-a3).
 
 <Deployment config={config} />
 
@@ -162,6 +167,13 @@ before choosing it. AdaLN
 precomputation and the VAE retain native precision. MXFP8 uses block scaling on
 Blackwell and the FP8 fallback on Hopper; use FP8 on older supported GPUs.
 
+**FP8 attention** separately quantizes attention inputs on SM120/SM121 GPUs.
+Select it explicitly in the picker, or pass
+`--component-attention-backends.transformer fp8_fa_sm120`. Native FlashAttention
+remains the default. The measured Spark combination uses **MXFP8 DiT + encoder**
+and **FP8 attention** together; both change numerical precision. Ring parallelism
+requires native FlashAttention.
+
 **Breakable CUDA graph** captures the picker's task, size and reference layout
 during startup. Its warmup prompt matches the generated request; editing also
 needs the reference files on the server. Matching signatures replay the graph,
@@ -173,7 +185,7 @@ streaming. Eager remains the default.
 
 ### Hardware recommendations
 
-The picker provides measured recipes for H200/B300, AMD Instinct, single-card RTX PRO 6000 and DGX Spark,
+The picker provides measured recipes for H200/B300, AMD Instinct, Ascend A3, single-card RTX PRO 6000 and DGX Spark,
 and **Derived** recipes for other listed GPUs. A derived recipe estimates placement and
 parallel layout for the selected GPU count from checkpoint sizes and measured
 H200 memory use. It has no hardware latency measurement or capacity guarantee.
@@ -184,6 +196,7 @@ AdaLN together. Start with 2048 × 2048.
 | --- | --- | --- |
 | B200, GB200, GB300 | 1 GPU | Auto resident; Ulysses as GPU count grows |
 | MI355X / MI350X, MI325X / MI300X | 1 GPU; Ulysses as GPU count grows | Measured Auto resident recipes on 1, 2, 4 and 8 GPUs; Ulysses is faster, TP uses less memory |
+| Ascend A3, 64 GB / NPU | 4 NPUs (`TP2 + Ulysses2`) | Measured resident recipe with encoder fold, online AdaLN precomputation and LaserAttention |
 | H100 / H800, 80 GB | 1 GPU, or 2 for resident serving | Component offload on one; resident Ulysses2 with encoder fold on two |
 | RTX PRO 6000 Blackwell, 96 GB | 1 GPU | Measured resident recipe with AdaLN precomputation; component offload saves memory |
 | DGX Spark, 128 GB shared | 1 GB10 | Measured Auto resident recipe with native AdaLN precomputation; requires at least 106 GiB available |
@@ -233,6 +246,26 @@ The image already provides the ROCm builds of PyTorch, AITER and the
 diffusion dependencies, so `--no-deps` keeps them in place. Then run the
 picker's serving and request commands in this environment.
 
+### Ascend A3
+
+Follow the [Ascend NPU installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation)
+before starting the server. Select **Ascend A3** in the picker for measured
+four-NPU recipes (`TP2 + Ulysses2`, `TP4`, and `Ulysses4`) with resident
+placement, encoder fold, online AdaLN precomputation (`--minimax-h3-adaln-online true`)
+and LaserAttention (`--attention-backend laser_attn`).
+
+- **`TP2 + Ulysses2` is the recommended 4-NPU layout**: it achieves the lowest
+  latency across 2K and 4K while keeping peak reserved memory around
+  `37.0–43.0 GiB / NPU` (versus `56.9 GiB / NPU` on `Ulysses4`).
+- **Triton-Ascend fused kernels** activate automatically when `triton`
+  (e.g., `triton_ascend`) is installed in the container, and fall back
+  transparently to PyTorch / `torch_npu` ops otherwise.
+- **LaserAttention** rejects `ring_degree > 1`; use TP and/or Ulysses with
+  `laser_attn`, or switch to `--attention-backend fa` when Ring parallelism is
+  needed.
+- Keep eager execution (the default; eager mode is faster on Ascend A3 because
+  denoising is compute-bound).
+
 ### DGX Spark (128 GB)
 
 Select **DGX Spark** for a verified single-node, single-GB10 recipe at 2K and the measured 4K sizes. Use an
@@ -255,7 +288,7 @@ The container limit does not cap all CUDA allocations; keep at least 106 GiB
 available in the shared pool before starting the verified Auto recipe.
 
 The tested ARM64 base is `lmsysorg/sglang@sha256:d4a56f6f9356539957974bb4008161b4c08d14a712805ff63eae526f36dbda71`,
-with driver 580.173.02, PyTorch 2.14.1+cu130, FlashInfer 0.7.2 and FA4 4.0.0b38.
+with driver 580.173.02, PyTorch 2.14.1+cu130 and FlashInfer 0.7.3.
 Mount this checkout and a task-owned cache directory, then install the source
 and matching diffusion dependencies inside the container:
 
@@ -278,9 +311,9 @@ python3 -m pip uninstall -y flashinfer-jit-cache-sm80 flashinfer-jit-cache-sm89 
   flashinfer-jit-cache-sm90a flashinfer-jit-cache-sm100a flashinfer-jit-cache-sm103a \
   flashinfer-jit-cache-sm110a flashinfer-jit-cache-sm120f flashinfer-jit-cache-sm121a
 python3 -m pip install --no-deps flash-attn-4==4.0.0b38
-python3 -m pip install --no-deps flashinfer-cubin==0.7.2 \
+python3 -m pip install --no-deps flashinfer-cubin==0.7.3 \
   --index-url https://flashinfer.ai/whl/
-python3 -m pip install --no-deps flashinfer-jit-cache==0.7.2+cu130 \
+python3 -m pip install --no-deps flashinfer-jit-cache==0.7.3+cu130 \
   --index-url https://flashinfer.ai/whl/cu130
 ```
 
@@ -309,6 +342,7 @@ Here, 2K is 2048 × 2048 and 4K is 4736 × 3552.
 | 8 × MI350X | Native | 0.490 s | 2.110 s |
 | 4 × MI325X | Native | 0.890 s | 3.680 s |
 | 1 × MI325X | Native | 2.190 s | 10.750 s |
+| 4 × Ascend A3 | Native | 1.949 s | 9.426 s |
 
 In the picker, use **Ulysses2** and encoder **Fold** for two GPUs. Choose **Auto**
 placement for native two-GPU, Spark and AMD recipes, or **Resident** for the other rows.
@@ -326,7 +360,8 @@ environments.
 ### DGX Spark at 2K and 4K
 
 One GB10 with Auto resident placement and native AdaLN precomputation, at
-`539fea720b86`, using the pinned checkpoints and ARM64 environment above:
+`539fea720b86`, using the pinned checkpoints and the same ARM64 base with
+FlashInfer 0.7.2:
 
 | Workload | Pipeline median | Observed warm range |
 | --- | --- | --- |
@@ -345,10 +380,31 @@ workflows was about 91 GiB; other runtime and host allocations also share the
 same pool. The native offline API also passed 2K generation and editing at
 exact and lossless quality with matching decoded pixels.
 
-With cached checkpoints, the two server starts took 281–282 seconds to become
-healthy in the 12-core container, including startup warmup. Weight downloads and
-installation are outside that boundary. Keep the server running to reuse this
-preparation; startup time is excluded from the warm-request table.
+Startup takes several minutes in the 12-core container, even with cached
+checkpoints. Keep the server running to reuse weight loading and warmup; both
+are excluded from the warm-request table.
+
+### DGX Spark with MXFP8 and FP8 attention
+
+Select **MXFP8 DiT + encoder** and **FP8 attention** for the accelerated Spark
+recipe. Native precision remains the default; these options can change image
+composition and details even with `quality=lossless`.
+
+| Workload | Pipeline median | Observed warm range |
+| --- | --- | --- |
+| T2I, 2048 × 2048 | 10.99 s | 10.86–11.14 s |
+| T2I, 4736 × 3552 | 56.31 s | 54.85–56.55 s |
+| Editing, 4096 × 4096 | 62.78 s | 62.75–62.82 s |
+
+Measured at `7e9078906472` and `78567c4042a0` with FlashInfer 0.7.3 and the ARM64
+environment above. 4K generation has five measured requests across two fresh
+servers (three plus two); the other rows have three each. The first request per
+task in each server is excluded as warmup. All six steps
+run with resident components, eager execution and warm conditioning. T2I uses
+seed 42; editing uses seed 1234 and one 1024 × 1024 reference. Times exclude
+HTTP, PNG encoding and client saving. Peak CUDA reserved memory is 51.32 GiB
+in the shared pool. The native baseline at `1b51a11129bb` on the same environment measured
+82.45 s for 4736 × 3552 (81.73–83.18 s, two warm requests).
 
 ### B300 at 2K
 
@@ -557,6 +613,28 @@ The guide's T2I and editing examples match the release reference images
 visually; outputs are not byte-identical to CUDA or across layouts. MI355X and
 MI300X use the same gfx950 and gfx942 recipes and were not measured separately.
 Multiple-reference, exact-quality and quantized AMD workloads remain unmeasured.
+
+### Ascend A3 at 2K and 4K
+
+Four Ascend A3 NPUs (`TP2 + Ulysses2 + laser_attn`, `--encoder-parallel fold`,
+`--component-residency all=resident`, `--minimax-h3-adaln-online true`, eager
+execution, `quality=lossless`, six steps, seed 42, CPU generator, with
+`triton_ascend 3.2.2`):
+
+| Workload | Warm pipeline median | Cold pipeline median | Peak reserved / NPU |
+| --- | --- | --- | --- |
+| T2I, 2048 × 2048 | 1.949 s | 2.082 s | 37.0 GiB |
+| Editing, 2048 × 2048 (1K ref) | 3.049 s | 3.320 s | 40.7 GiB |
+| Editing, 2048 × 2048 (2K ref) | 4.946 s | 6.035 s | 40.7 GiB |
+| Editing, 2048 × 2048 (2 refs) | — | 7.706 s | 41.2 GiB |
+| T2I, 4736 × 3552 | 9.426 s | 9.568 s | 43.0 GiB |
+
+Warm times reuse exact text and visual conditioning caches; cold times run full
+text and reference VAE encoding. All times are server pipeline medians excluding
+HTTP transport, PNG encoding and client saving. For lower memory footprints,
+`--component-residency all=layerwise-offload --minimax-h3-adaln-online true`
+was also verified at `4.35 GiB / NPU` on four NPUs (`TP4`) and `5.69 GiB / NPU`
+on two NPUs (`TP2`).
 
 ### PNG encoding at 4K
 

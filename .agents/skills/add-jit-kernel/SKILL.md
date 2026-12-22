@@ -293,7 +293,7 @@ const auto num_blocks = std::min(num_sm * max_occ, div_ceil(n, kBlockSize));
 LaunchKernel(num_blocks, kBlockSize, device.unwrap())(kernel, params);
 ```
 
-### `mbarrier.cuh` — mbarrier wrappers (`device::ptx::`)
+### `ptx/barrier.cuh` — mbarrier wrappers (`device::ptx::`)
 
 - `ptx::mbar_init(bar, count)`, `ptx::mbar_arrive(bar)`, `ptx::mbar_arrive_expect_tx(bar, bytes)` (arrive plus TMA byte count), `ptx::mbar_wait_parity(bar, parity)`, and `ptx::to_shared(ptr)` for the 32-bit shared address that inline PTX expects.
 - Only parity waits are wrapped. The caller owns the phase bit and flips it when the stage ring wraps. Start a consumer-first wait at parity 0 and a producer-first wait (waiting for a slot nobody has used yet) at parity 1; getting this wrong hangs on the second round. The header comment explains the rule.
@@ -305,6 +305,11 @@ LaunchKernel(num_blocks, kBlockSize, device.unwrap())(kernel, params);
 ### `gemm/dot_product.cuh` — Shared dot-product kernel
 
 - `device::dot_product_vec(a, b, acc)` — accumulates `sum a[i] * b[i]` over two `AlignedVector`s of `bf16x2_t` (or bf16 x fp32) into an fp32 `acc`, in element order, one rounding per product. Small-GEMM and GEMV kernels share it, so they agree bitwise where their ranges overlap. Reuse it rather than writing another dot-product loop.
+
+### `debug/trace.cuh` — In-kernel event tracing (debugging only)
+
+- Per-warp ranges and marks (`SGL_TRACE_DECLARE_*` at namespace scope, `SGL_TRACE_SCOPE` / `MARK` / ... in device code), recorded by `sglang.kernels.jit.debug.trace.capture()`. Every macro is empty unless `SGLANG_JIT_DEBUG_TRACE` is set: `iket` (NVIDIA IKET, `%globaltimer` ns, Hopper or newer) or `naive` (`%clock` cycles, any architecture; `naive-debug` checks its usage rules). Never commit instrumented kernels.
+- Usage, rules and costs of both backends: [performance-cuda.md](performance-cuda.md), "In-kernel tracing".
 
 ---
 
@@ -552,25 +557,18 @@ Add metadata in `python/sglang/kernels/ops/elementwise/__init__.py` so the
 operator appears in the registry without importing its implementation:
 
 ```python
-from sglang.kernels.registry import register_kernel
-from sglang.kernels.spec import CapabilityRequirement, KernelBackend, KernelSpec
+from sglang.kernels import spec
+from sglang.kernels.registry import register_op
+from sglang.kernels.spec import KernelBackend
 
-register_kernel(
-    KernelSpec(
-        op="elementwise.scale",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.elementwise.scale:scale",
-        capabilities=frozenset({CapabilityRequirement.CUDA}),
-    )
-)
+register_op("elementwise.scale", KernelBackend.JIT, spec.CUDA_ONLY)
 ```
 
-Record the devices the implementation actually supports; the CUDA-only scale
-example above does not imply that every JIT kernel is CUDA-only. Runtime and
-correctness tests import `scale` from `sglang.kernels.ops.elementwise.scale`.
-Do not import the implementation eagerly in the group initializer. When an
-existing `BaseFusedOp` owns the operation, add the implementation there instead
-of registering a second conflicting op/backend pair.
+This derives `sglang.kernels.ops.elementwise.scale:scale`. Runtime and tests
+import `scale` from that module. Keep the group initializer lazy. Use the
+implementation's actual capabilities and follow
+[kernel-organization](../kernel-organization/SKILL.md#register-the-public-entry-point)
+for shared modules, aliases and existing `BaseFusedOp` owners.
 
 ## Step 3 (optional): Tune JIT build flags
 
@@ -597,23 +595,44 @@ if not current_arch().is_sm_at_least(9):
 
 Query the GPU through `sglang.kernels.arch.current_arch()` (`.is_sm(...)`, `.is_sm_at_least(...)`, `.num_sms`, `.supports_pdl`, `.smem_per_block_optin`, and `.cuda` / `.hip` to narrow by platform), not `torch.cuda.get_device_*` directly. Call it at call time, not import time.
 
-Name the family the kernel was built for. `is_sm_at_least(10)` also admits SM120/SM121, which have no tcgen05/TMEM, so an SM100-only kernel gates on `is_sm(10)`; an SM120 kernel on `is_sm(12)` (SM121 included). Use `is_sm_at_least` only when every later architecture really supports the path.
+Match the runtime gate and the registered capabilities. `is_sm(12, 0)` means
+SM120 alone, while `is_sm(12)` includes SM121. Likewise `is_sm(10, 0)` restricts
+to SM100. `is_sm_at_least(10)` also admits SM120/121, which lack tcgen05/TMEM.
+Use an open lower bound only when later architectures support the path.
 
 ---
 
 ## Step 4: Write tests (required)
 
-JIT kernel correctness tests and benchmarks live under `test/registered/kernels/ops/<group>/` and `test/registered/kernels/benchmark/<group>/`, mirroring the wrapper's group under `python/sglang/kernels/ops/` (NOT inside the `sglang` package -- a `register_*_ci(...)` call anywhere under `python/sglang/` is rejected by the `check-no-registered-tests-in-package` pre-commit hook). Only their test-only helpers (e.g. `benchmark/marker.py`) stay alongside the kernel source under `python/sglang/kernels/jit/` and are imported by absolute path. **CI does not run `pytest` in those directories directly.** The unified runner `test/run_suite.py` discovers every `test_*.py` and `bench_*.py` under `test/registered/`, collects `register_*_ci(...)` calls by **statically parsing each file's AST**, and executes the selected suite. Every test file must register at least one CUDA entry or the collector fails its sanity check.
+Put correctness tests in `test/registered/kernels/ops/<group>/` and benchmarks in
+`test/registered/kernels/benchmark/<group>/`. Put shared test helpers in
+`sglang.test.kernels`. Never register tests inside the shipped package.
 
-- **PR / per-commit CUDA suites** (see `test/run_suite.py` → `PER_COMMIT_SUITES`): JIT unit tests use `base-b-kernel-unit-test-1-gpu-large` on H100 and `base-b-kernel-unit-test-4-gpu-b200` on B200/SM100 paths (see `.github/workflows/pr-test-jit-kernel.yml`).
-- **Nightly kernel suite**: register with `stage="nightly"` plus the `runner_config` of the machine it needs (e.g. `1-gpu-large`), giving the `nightly-test-1-gpu-large` suite. `.github/workflows/nightly-test-nvidia.yml` sets `SGLANG_JIT_KERNEL_RUN_FULL_TESTS=1` for the whole nightly run, so the expanded parameter grids apply automatically (see `python/sglang/kernels/jit/utils/common.py` → `should_run_full_tests` / `get_ci_test_range`). There is no separate kernel-only nightly job: every nightly test on one machine type shares that machine's suite.
+`test/run_suite.py` uses the AST collector in `sglang.test.ci.ci_register`.
+Each discovered file needs a literal registration for the backend it runs on.
+An enabled file also needs an executable `if __name__ == "__main__":` block.
+Use `register_cuda_ci` for this CUDA example.
+
+Choose a runner that exercises the implementation. Check both `PER_COMMIT_SUITES`
+in `test/run_suite.py` and the matrix in `.github/workflows/pr-test-jit-kernel.yml`.
+PR unit tests use `stage="base-b-kernel-unit"` with `1-gpu-small` (SM120) by
+default. Add `1-gpu-large` (H100) only when the kernel has an SM90-specific path
+(wgmma, warp-specialized TMA, FA3, DeepGEMM or FlashMLA SM90 kernels, a
+Hopper-only branch) or the test needs more than 32 GB, and `4-gpu-b200` (SM100)
+for Blackwell-specific paths. The H100 pool is the most contended per-PR runner.
+
+For nightly coverage use `stage="nightly"` with the appropriate runner.
+Scheduled runs set `SGLANG_JIT_KERNEL_RUN_FULL_TESTS=1` in `_pr-test-stage.yml`,
+expanding grids that use `should_run_full_tests` or `get_ci_test_range`.
 
 Registration pattern (module level, **literal** `est_time`, `stage`, and `runner_config` values — required for AST parsing):
 
 ```python
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+# Optional H100 registration for tests that cover SM90-specific code paths
+# register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 # Optional B200/SM100 registration for tests that cover Blackwell-specific code paths
 # register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 # Optional second registration: same file also runs nightly, same form,
@@ -621,15 +640,17 @@ register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-l
 # register_cuda_ci(est_time=120, stage="nightly", runner_config="1-gpu-large")
 ```
 
-CI generates the suite name as `{stage}-test-{runner_config}`, so `stage="base-b-kernel-unit", runner_config="1-gpu-large"` becomes the `base-b-kernel-unit-test-1-gpu-large` suite you pass to `run_suite.py` below — don't put the `-test-` infix in `register_cuda_ci`. Nightly uses the same shape with `stage="nightly"`; the single-string `suite=` form is left only for `stress` and non-CUDA pools.
+CI generates the suite name as `{stage}-test-{runner_config}`, so `stage="base-b-kernel-unit", runner_config="1-gpu-small"` becomes the `base-b-kernel-unit-test-1-gpu-small` suite you pass to `run_suite.py` below — don't put the `-test-` infix in `register_cuda_ci`. Nightly uses the same shape with `stage="nightly"`; the single-string `suite=` form is left only for `stress` and non-CUDA pools.
 
 Keep `est_time`, `stage`, `runner_config`, and `suite` as literal values. `run_suite.py` collects them from the file AST, so computed values and helper wrappers can break CI discovery.
 
-Use `register_cuda_ci(..., disabled="reason")` if the file must stay in-tree but should be skipped in CI (e.g. multi-GPU only).
+For a temporary `disabled=` registration include an issue and `until YYYY-MM-DD` per [test admission](../../../test/README.md#steps-for-adding-a-test).
 
 **Run like CI** (from repo root):
 
 ```bash
+(cd test && python3 run_suite.py --hw cuda --suite base-b-kernel-unit-test-1-gpu-small)
+# For H100/SM90-specific coverage:
 (cd test && python3 run_suite.py --hw cuda --suite base-b-kernel-unit-test-1-gpu-large)
 # For B200/SM100-specific coverage:
 (cd test && python3 run_suite.py --hw cuda --suite base-b-kernel-unit-test-4-gpu-b200)
@@ -663,7 +684,7 @@ import torch
 from sglang.kernels.ops.elementwise.scale import scale
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -689,7 +710,7 @@ def test_scale_out_param(dtype):
 
 def test_scale_cpu_error():
     src = torch.randn(128, dtype=torch.float16)  # CPU tensor
-    with pytest.raises(RuntimeError, match="CUDA"):
+    with pytest.raises(RuntimeError, match=r"(?i)cuda"):
         scale(src, 2.0)
 
 
@@ -708,11 +729,16 @@ if __name__ == "__main__":
 
 ## Step 5: Add a benchmark (required)
 
-Benchmarks are `bench_*.py` files under `test/registered/kernels/benchmark/<group>/`. They are picked up by the same `run_suite.py` machinery as unit tests. Register them for **`base-b-kernel-benchmark-test-1-gpu-large`** (PR JIT benchmark job: `python3 run_suite.py --hw cuda --suite base-b-kernel-benchmark-test-1-gpu-large`).
+Place `bench_*.py` under `test/registered/kernels/benchmark/<group>/` with
+`stage="base-b-kernel-benchmark"`. Use `1-gpu-large` for this example and
+`1-gpu-small` for SM120 paths. Cover SM100-specific paths and hot kernels
+served on B200 with `1-gpu-b200`. The B200 benchmark and unit runners differ.
 
-Every benchmark must account for L2 cache reuse — see [`rules/kernel-benchmark.md`](../../rules/kernel-benchmark.md).
+Marker benchmarks also feed a regression check: CI sets `SGLANG_JIT_BENCHMARK_OUTPUT` so every case writes a record, `kernel-bench-nightly.yml` runs each runner's benchmark suite with full ranges and publishes a per-GPU baseline, and the PR's `kernel-bench-compare` job reports the cases slower than the baseline beyond the benchmark's `tolerance`; its Compare step then fails, but the job does not, so it never blocks a merge. By default every line is checked (`gate=...`); when the benchmark also has reference lines such as torch or flashinfer, list only this repo's own implementations in `@marker.benchmark(..., gate=[...])` (`gate=[]` checks nothing). `tolerance=marker.Tolerance(rel=..., abs_us=...)` sets how much slowdown is allowed.
 
-Benchmarks use the project's own `marker` framework (in `python/sglang/kernels/jit/benchmark/marker.py`) — **do not** use `triton.testing.perf_report` / `triton.testing.do_bench` directly. The marker framework provides (public names: `benchmark`, `parametrize`, `do_bench`, `skip`, `BenchResult`, `BenchSkip`):
+Every benchmark must account for L2 cache reuse — see [`rules/kernel-benchmark.md`](../../../.claude/rules/kernel-benchmark.md).
+
+Use `sglang.kernels.jit.benchmark.marker` for integration with CI regression reports. The marker framework provides (public names: `benchmark`, `parametrize`, `do_bench`, `skip`, `BenchResult`, `BenchSkip`):
 
 - **`@marker.benchmark(line_arg, line_vals, *, unit="us")`** — the **innermost** decorator (bottom of the stack, directly above `def benchmark`). Declares the column axis: each value in `line_vals` becomes a result column, and `line_arg` is the parameter name passed into the benchmark function. `unit` is one of `"us" | "ms" | "s"`.
 - **`@marker.parametrize(names, vals, ci_vals=None)`** — stackable decorator that adds a row axis (pytest-style). Each `@parametrize` adds one (or more, correlated) parameter the benchmark is swept over (Cartesian product across all `parametrize` decorators). `names` may be a single name (`"size"`) or a comma-separated correlated tuple axis (`"h,d"`, with `vals` then a list of tuples like `[(1, 64), (2, 128)]`). Pass the optional third `ci_vals` for a smaller sweep that is auto-selected under `is_in_ci()` — this is the built-in CI-shrinking mechanism, so you usually don't need `get_benchmark_range` for swept axes.
@@ -754,7 +780,7 @@ FN_MAP = {
 # `parametrize(name, full_vals, ci_vals)`: the 3rd arg is the smaller sweep
 # auto-selected under CI; the full range runs locally.
 @marker.parametrize("size", [2**n for n in range(10, 20)], [4096, 65536])  # 1K .. 512K
-@marker.benchmark("impl", ["jit", "torch"])
+@marker.benchmark("impl", ["jit", "torch"], gate=["jit"])
 def benchmark(size: int, impl: str):
     src = create_random(size)
     factor = 2.0
@@ -794,6 +820,14 @@ Run the benchmark suite the way CI does:
 cd test && python3 run_suite.py --hw cuda --suite base-b-kernel-benchmark-test-1-gpu-large
 ```
 
+Record the cases and compare them with a baseline (`--inputs` / `--current` take record directories or files; the baseline can be the nightly `kernel-bench-baseline` artifact):
+
+```bash
+SGLANG_JIT_BENCHMARK_OUTPUT=/tmp/kb python test/registered/kernels/benchmark/elementwise/bench_scale.py
+python3 scripts/ci/utils/kernel_bench_baseline.py build --inputs /tmp/kb_main --out /tmp/baseline.json
+python3 scripts/ci/utils/kernel_bench_baseline.py compare --baseline /tmp/baseline.json --current /tmp/kb
+```
+
 ---
 
 ## Troubleshooting
@@ -826,7 +860,7 @@ cd test && python3 run_suite.py --hw cuda --suite base-b-kernel-benchmark-test-1
 - `python/sglang/kernels/jit/include/sgl_kernel/atomic.cuh` — `atomic::max`, `atomic::Event`, ordered `atomic::ptx::` atomics
 - `python/sglang/kernels/jit/include/sgl_kernel/runtime.cuh` — occupancy / SM count / shared-memory limits, per-device attribute setup, L1 carveout
 - `python/sglang/kernels/jit/include/sgl_kernel/once.h` — `init_once`
-- `python/sglang/kernels/jit/include/sgl_kernel/mbarrier.cuh` — mbarrier wrappers and the parity convention
+- `python/sglang/kernels/jit/include/sgl_kernel/ptx/barrier.cuh` — mbarrier wrappers and the parity convention
 - `python/sglang/kernels/jit/include/sgl_kernel/algorithm.cuh` — `merge_sort`
 - `python/sglang/kernels/jit/include/sgl_kernel/gemm/dot_product.cuh` — `dot_product_vec`
 - `python/sglang/kernels/arch/` — `current_arch()`
@@ -834,16 +868,17 @@ cd test && python3 run_suite.py --hw cuda --suite base-b-kernel-benchmark-test-1
 - `python/sglang/kernels/jit/csrc/elementwise/add_constant.cuh` — minimal runnable reference
 - `python/sglang/kernels/jit/csrc/elementwise/rmsnorm.cuh` — real example using `TensorMatcher` + `LaunchKernel` + `tile::Memory`
 - `python/sglang/kernels/jit/csrc/elementwise/qknorm.cuh` — real example using `runtime::get_blocks_per_sm` + persistent kernel pattern
-- `python/sglang/kernels/jit/benchmark/marker.py` — `benchmark`, `parametrize`, `do_bench`, `BenchResult`
+- `python/sglang/kernels/jit/benchmark/marker/` — `benchmark`, `parametrize`, `do_bench`, `BenchResult`
 - `python/sglang/kernels/jit/benchmark/utils.py` — `create_random` / `create_empty` / `get_benchmark_range` helpers and `DEFAULT_DTYPE` / `DEFAULT_DEVICE`
 - `test/registered/kernels/benchmark/layernorm/bench_qknorm.py` — real example: multi-axis `parametrize` (with `ci_vals`) + in-place `memory_output`
 - `test/registered/kernels/benchmark/kvcache/bench_store_cache.py` — real example: scoped `memory_args` / `memory_output` + selective `graph_clone_args`
 
-## Summary of Files Created
+## Summary of Files Created or Modified
 
 ```
 python/sglang/kernels/jit/csrc/elementwise/scale.cuh              # NEW: CUDA kernel
 python/sglang/kernels/ops/elementwise/scale.py                    # NEW: Python wrapper
+python/sglang/kernels/ops/elementwise/__init__.py                 # MODIFIED: Lazy registration
 test/registered/kernels/ops/elementwise/test_scale.py             # NEW: Tests
 test/registered/kernels/benchmark/elementwise/bench_scale.py      # NEW: Benchmark
 ```

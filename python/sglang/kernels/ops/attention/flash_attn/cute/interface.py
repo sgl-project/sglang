@@ -27,9 +27,10 @@ if os.environ.get("CUTE_DSL_PTXAS_PATH", None) is not None:
     cute_dsl_ptxas.patch()
 
 
+from sglang.kernels.ops.attention import fa4_sm120
 from sglang.kernels.ops.attention.fa4_sm120.dispatch import (
     get_forward_host,
-    try_cached_paged_decode,
+    try_cached_paged,
     try_cached_varlen,
 )
 from sglang.kernels.ops.attention.flash_attn.cute import fa_logging, utils
@@ -417,6 +418,7 @@ def _flash_attn_fwd(
     qk_sf_vec_size: Optional[int] = None,
     v_sf_vec_size: Optional[int] = None,
     rel_bias_prep_cache: Optional[dict] = None,
+    rel_bias_presheared: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Forward pass for FlashAttention.
 
@@ -462,7 +464,7 @@ def _flash_attn_fwd(
             )
         )
     ):
-        fast_result = try_cached_paged_decode(
+        fast_result = try_cached_paged(
             arch=arch,
             q=q,
             k=k,
@@ -518,7 +520,9 @@ def _flash_attn_fwd(
         seqlen_k = num_pages * page_size
         # Paged KV: SF is interleaved (TMA-loadable) only when page_size == 128
         # so a page maps exactly onto the SF atom's 128-row tile.
-        kv_sf_interleaved = page_size == 128
+        kv_sf_interleaved = page_size == 128 and all(
+            sf is None or sf.ndim == 5 for sf in (sfk, sfv)
+        )
     else:
         num_pages, page_size = None, None
         seqlen_k = v.shape[-3]
@@ -700,6 +704,10 @@ def _flash_attn_fwd(
         out_torch_dtype = torch.bfloat16 if v_blockscaled else v.dtype
     else:
         out_torch_dtype = torch.bfloat16 if is_fp8 else q_dtype
+    if out is not None:
+        if out.dtype not in (out_torch_dtype, torch.float32):
+            raise ValueError("Attention output must use its input dtype or float32")
+        out_torch_dtype = out.dtype
     device = v.device
     q_batch_seqlen_shape = (
         (batch_size, seqlen_q) if cu_seqlens_q is None else (total_q,)
@@ -805,6 +813,17 @@ def _flash_attn_fwd(
             head_dim_v=head_dim_v,
             tile_mn=tile_mn,
             has_bias=rel_bias is not None,
+            is_plain_packed_self_attention=(
+                cu_seqlens_q is not None
+                and cu_seqlens_q is cu_seqlens_k
+                and seqused_q is None
+                and seqused_k is None
+                and not use_block_sparsity
+                and score_mod is None
+                and mask_mod is None
+                and softcap is None
+                and learnable_sink is None
+            ),
             total_q_rows=total_q * num_head,
             num_sms=None if fake_mode else num_SMs,
             num_batch=batch_size,
@@ -965,8 +984,22 @@ def _flash_attn_fwd(
         # The qv kernel has no split-KV variant.
         num_splits = 1
 
-    is_split_kv = num_splits > 1
-    if is_split_kv:
+    # SM90 and forward-host kernels write FP32 only as split partials;
+    # a single split's partial is the output itself.
+    fp32_out_one_split = (
+        (arch // 10 == 9 or arch_forward_host is not None)
+        and out.dtype == torch.float32
+        and num_splits == 1
+    )
+    is_split_kv = num_splits > 1 or fp32_out_one_split
+    if fp32_out_one_split:
+        out_partial = out.unsqueeze(0)
+        lse_partial = (
+            lse.unsqueeze(0)
+            if lse is not None
+            else torch.empty(1, *lse_shape, dtype=torch.float32, device=device)
+        )
+    elif is_split_kv:
         out_partial = torch.empty(
             num_splits,
             *q_batch_seqlen_shape,
@@ -1128,7 +1161,7 @@ def _flash_attn_fwd(
             "forward implementation"
         )
         qhead_per_kvhead_packgqa = qhead_per_kvhead if pack_gqa else 1
-        rel_extent = rel_bias.shape[-1]
+        rel_extent = rel_bias.shape[-1] - (256 if rel_bias_presheared else 0)
         rel_extent_padded = rel_extent + 256
         assert rel_extent % 128 == 0
         assert tile_n == 128
@@ -1142,9 +1175,23 @@ def _flash_attn_fwd(
                 and window_size_left + window_size_right + 1 == rel_extent
             )
         ), "for relative bias, require causal or window length == rel_extent"
+        # SM120 loads the bias tile with ldmatrix, so it stages all tile_m rows.
         tile_bias = (
-            (seqlen_q_packgqa + 7) // 8 * 8 if seqlen_q_packgqa < tile_m else tile_m
+            (seqlen_q_packgqa + 7) // 8 * 8
+            if seqlen_q_packgqa < tile_m and arch_forward_host is None
+            else tile_m
         )
+    if rel_bias is not None and rel_bias_presheared:
+        # The caller already wrote the sheared layout this call's shear step
+        # would produce: (round_up(total_q, tile_m), num_head, rel_extent + 256).
+        assert cu_seqlens_q is not None
+        assert rel_bias.shape == (
+            _round_up_to_tile(total_q, tile_m),
+            num_head,
+            rel_extent_padded,
+        )
+        bias = rel_bias
+    elif rel_bias is not None:
         if cu_seqlens_q is None:
             bias_seqlen_q_rounded = _round_up_to_tile(seqlen_q, tile_m)
             assert rel_bias.shape == (batch_size, seqlen_q, num_head, rel_extent)
@@ -1334,9 +1381,13 @@ def _flash_attn_fwd(
             # Benchmark hook: time just the shear-prep kernels, skip the attention kernel.
             return out, lse
 
+    paged_kv_non_tma = page_size not in [None, tile_n] or (
+        (qk_blockscaled or v_blockscaled) and not kv_sf_interleaved
+    )
     batch_invariant = is_batch_invariant()
     compile_key = (
         dtype,
+        out_torch_dtype,
         head_dim,
         head_dim_v,
         qhead_per_kvhead,
@@ -1371,7 +1422,7 @@ def _flash_attn_fwd(
         arch,
         arch_forward_config.compile_key if arch_forward_config is not None else None,
         arch_forward_plan.compile_key if arch_forward_plan is not None else None,
-        page_size not in [None, tile_n],  # paged KV non-TMA
+        paged_kv_non_tma,
         use_2cta_instrs,
         q_subtile_factor,
         mma_pv_is_rs,
@@ -1607,7 +1658,7 @@ def _flash_attn_fwd(
                     score_mod=score_mod,
                     mask_mod=mask_mod,
                     has_aux_tensors=aux_tensors is not None,
-                    paged_kv_non_tma=page_size not in [None, tile_n],
+                    paged_kv_non_tma=paged_kv_non_tma,
                     is_varlen_q=cu_seqlens_q is not None or seqused_q is not None,
                     q_subtile_factor=q_subtile_factor,
                     use_2cta_instrs=use_2cta_instrs,
@@ -1879,7 +1930,7 @@ def _flash_attn_fwd(
                     pack_gqa=pack_gqa,
                 )
             compiled_fwd(*call_args)
-    if is_split_kv:
+    if is_split_kv and not fp32_out_one_split:
         _flash_attn_fwd_combine(
             out_partial,
             lse_partial.transpose(-1, -2),
@@ -1887,11 +1938,13 @@ def _flash_attn_fwd(
             lse.transpose(-1, -2) if lse is not None else None,
             cu_seqlens_q,
             seqused_q,
+            max_seqlen_q=max_seqlen_q,
         )
     if (
         not fake_mode
         and not torch.cuda.is_current_stream_capturing()
         and arch_forward_host is not None
+        and not fp32_out_one_split
         and q is not None
         and k is not None
         and qv is None
@@ -1929,7 +1982,7 @@ def _flash_attn_fwd(
                 None,
             )
             compiled_combine = _flash_attn_fwd_combine.compile_cache[combine_key]
-        arch_forward_host.register_paged_decode(
+        arch_forward_host.register_paged(
             arch=arch,
             compiled_fn=compiled_fwd,
             compile_key=compile_key,
@@ -1960,7 +2013,10 @@ def _flash_attn_fwd(
 def _get_jit_cache(name: str):
     return get_jit_cache(
         name,
-        source_paths=(os.path.dirname(os.path.abspath(__file__)),),
+        source_paths=(
+            os.path.dirname(os.path.abspath(__file__)),
+            os.path.dirname(os.path.abspath(fa4_sm120.__file__)),
+        ),
         enable_tvm_ffi=True,
     )
 
@@ -2086,6 +2142,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         rel_bias_prep_cache: Optional[dict] = None,
         return_lse: bool = False,
         out: Optional[torch.Tensor] = None,
+        rel_bias_presheared: bool = False,
     ):
         aux_scalars = tuple(aux_scalars) if aux_scalars else None
         shared_kv = k is v
@@ -2127,6 +2184,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             return_lse=return_lse,
             gather_kv_indices=gather_kv_indices,
             rel_bias=rel_bias,
+            rel_bias_presheared=rel_bias_presheared,
             sfq=sfq,
             sfk=sfk,
             sfv=sfv,
@@ -2252,6 +2310,7 @@ def flash_attn_varlen_func(
     rel_bias_prep_cache: Optional[dict] = None,
     return_lse: bool = False,
     out: Optional[torch.Tensor] = None,
+    rel_bias_presheared: bool = False,
 ):
     """
     Tensor arguments:
@@ -2387,6 +2446,7 @@ def flash_attn_varlen_func(
         rel_bias_prep_cache,
         return_lse,
         out,
+        rel_bias_presheared,
     )
     needs_autograd = False
     if forward_host is not None or out is not None:
@@ -2517,6 +2577,7 @@ def _compile_fwd_combine(
         mNumSplitsDynamic,
         mVarlenBatchIdx,
         mSemaphore,
+        Int32(1) if has_cu_seqlens else None,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
@@ -2561,6 +2622,8 @@ def _flash_attn_fwd_combine(
     num_splits_dynamic_ptr: Optional[torch.Tensor] = None,
     varlen_batch_idx: Optional[torch.Tensor] = None,
     semaphore_to_reset: Optional[torch.Tensor] = None,
+    *,
+    max_seqlen_q: Optional[int] = None,
 ) -> None:
     """Forward combine kernel for split attention computation.
 
@@ -2578,7 +2641,7 @@ def _flash_attn_fwd_combine(
         seqused: Used sequence lengths for each batch
         num_splits_dynamic_ptr: Dynamic number of splits per batch
         semaphore_to_reset: Semaphore for synchronization
-        k_block_size: Block size for head dimension
+        max_seqlen_q: Upper bound on each packed query length, including on graph replay.
 
     Returns:
         None
@@ -2592,8 +2655,6 @@ def _flash_attn_fwd_combine(
         assert (
             out_partial.is_cuda and lse_partial.is_cuda
         ), "tensors must be on CUDA device"
-    # Determine if this is variable length based on dimensions
-    is_varlen = out_partial.dim() == 4
     # Validate optional tensors
     for t, name in [
         (cu_seqlens, "cu_seqlens"),
@@ -2622,6 +2683,10 @@ def _flash_attn_fwd_combine(
             *compile_key, use_pdl=use_pdl
         )
     if not is_fake_mode():
+        grid_q = None
+        if cu_seqlens is not None:
+            total_q = out_partial.shape[1]
+            grid_q = Int32(min(max_seqlen_q or total_q, total_q))
         _flash_attn_fwd_combine.compile_cache[compile_key](
             out_partial,
             lse_partial,
@@ -2632,6 +2697,7 @@ def _flash_attn_fwd_combine(
             num_splits_dynamic_ptr,
             varlen_batch_idx,
             semaphore_to_reset,
+            grid_q,
         )
 
 
