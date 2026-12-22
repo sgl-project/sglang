@@ -2,6 +2,7 @@
 Unit tests for the Ascend attention backends.
 """
 
+import os
 import sys
 import unittest
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ register_npu_ci(est_time=5, suite="extra-a-test-npu")
 maybe_stub_npu()  # must precede any import that pulls in torch_npu
 
 from sglang.srt import runtime_context as rc
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention import ascend_dsa_backend
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
@@ -271,6 +273,29 @@ def _make_mixed_layer(**overrides):
     }
     values.update(overrides)
     return SimpleNamespace(**values)
+
+
+class TestFiaMixedSplitOptIn(unittest.TestCase):
+    @patch.dict(os.environ, ASCEND_USE_FIA="1")
+    def test_mixed_dispatch_requires_explicit_opt_in(self):
+        flag = envs.SGLANG_NPU_FIA_MIXED_SPLIT
+        layer = _make_mixed_layer(tp_q_head_num=1, tp_k_head_num=1, tp_v_head_num=1)
+        for value, enabled in ((None, False), ("0", False), ("1", True)):
+            with self.subTest(value=value), flag.override(value):
+                if value is None:
+                    flag.clear()
+                backend = _make_mixed_backend()
+                self.assertEqual(backend.enable_fia_mixed_split, enabled)
+                backend.forward_metadata = ForwardMetadata(
+                    mixed_num_prefill_reqs=1, mixed_num_prefill_tokens=2
+                )
+                with (
+                    patch.object(backend, "_run_fia_tnd") as single,
+                    patch.object(backend, "_forward_fia_mixed_split") as split,
+                ):
+                    backend._forward_fia_tnd(None, None, None, layer, ForwardMode.MIXED)
+                self.assertEqual(single.call_count, int(not enabled))
+                self.assertEqual(split.call_count, int(enabled))
 
 
 class TestFiaMixedSplitGate(unittest.TestCase):
