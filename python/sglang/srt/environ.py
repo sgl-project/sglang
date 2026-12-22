@@ -120,6 +120,8 @@ class EnvField:
         return value is not None and not (value == "" and self._empty_is_unset)
 
     def _changed(self):
+        if self.name in _legacy_set_to_none:
+            _legacy_set_to_none[self.name] = self._set_to_none
         # Callable defaults can depend on other fields.
         if _frozen_reads is not None:
             _frozen_reads.clear()
@@ -586,6 +588,9 @@ _LEGACY_SWITCH_DEFAULTS = {
 _LEGACY_SWITCH_DEFAULTS["SGLANG_MUSA_FA3_FORCE_UPDATE_METADATA"] = False
 
 
+# Keep the keys stable. Guarding on the growing descriptor cache makes
+# torch.compile recompile a layer when an unrelated legacy field is read.
+_legacy_set_to_none = dict.fromkeys(_LEGACY_SWITCH_DEFAULTS, False)
 _legacy_switches: Dict[str, EnvBool] = {}
 _kernel_overrides: Dict[str, bool] = {}
 
@@ -641,17 +646,12 @@ class Envs:
                 return frozen[kernel]
             except KeyError:
                 pass
-        if _kernel_overrides and kernel in _kernel_overrides:
+        if kernel in _kernel_overrides:
             return _kernel_overrides[kernel]
 
         name, default_on, inverted = _KERNEL_SWITCHES[kernel]
-        # Explicit None must go through the descriptor, which checks the raw
-        # value. Normal dispatch need not materialize a legacy descriptor.
-        if frozen is None and not (
-            _legacy_switches
-            and name in _legacy_switches
-            and _legacy_switches[name]._set_to_none
-        ):
+        # Only the descriptor can validate a typed None against a raw write.
+        if frozen is None and not _legacy_set_to_none[name]:
             try:
                 raw = os.environ[name]
             except KeyError:
@@ -664,7 +664,7 @@ class Envs:
 
         if (
             frozen is not None
-            and name not in _legacy_switches
+            and not _legacy_set_to_none[name]
             and name not in os.environ
         ):
             value = frozen.setdefault(name, _LEGACY_SWITCH_DEFAULTS[name])

@@ -248,6 +248,24 @@ class TestKernelSelection(unittest.TestCase):
         with envs.SGLANG_DISABLE_GFX115_KERNELS.override("yes"):
             self.assertEqual(environ_module.exportable_env_vars()[name], "yes")
 
+    def test_unrelated_legacy_reads_do_not_recompile_dispatch(self):
+        import torch
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def run(x):
+            return x + 1 if envs.kernel_enabled("tlx_gemm") else x - 1
+
+        with (
+            patch.object(environ_module, "_frozen_reads", None),
+            patch.object(environ_module, "_legacy_switches", {}),
+            envs.SGLANG_KERNEL_OVERRIDES.override(""),
+        ):
+            x = torch.ones(1)
+            expected = run(x)
+            envs.SGLANG_DISABLE_GFX115_KERNELS.get()
+            with torch.compiler.set_stance("fail_on_recompile"):
+                torch.testing.assert_close(run(x), expected)
+
     def test_raw_write_cannot_replace_a_typed_none(self):
         field = envs.SGLANG_USE_TLX_GEMM
         for frozen in (None, {}):
