@@ -39,6 +39,7 @@ from datetime import datetime
 from enum import Enum
 from http import HTTPStatus
 from typing import (
+    TYPE_CHECKING,
     Any,
     Awaitable,
     Callable,
@@ -54,15 +55,6 @@ from typing import (
     Union,
 )
 
-class _LazyFastapi:
-    def __getattr__(self, name: str):
-        import fastapi as _real_fastapi
-
-        globals()["fastapi"] = _real_fastapi
-        return getattr(_real_fastapi, name)
-
-
-fastapi = _LazyFastapi()
 import msgspec
 import numpy as np
 import pybase64
@@ -71,6 +63,9 @@ import uvloop
 import zmq
 import zmq.asyncio
 from transformers import PreTrainedTokenizerFast
+
+if TYPE_CHECKING:
+    import fastapi
 
 from sglang.srt.beam_search.output import (
     build_beam_search_out,
@@ -328,7 +323,9 @@ def _reject_missing_dispatched_encoder_embedding(request_obj, mm_inputs):
         and disagg.encoder_transfer_backend == "zmq_to_tokenizer"
         and request_obj.need_wait_for_mm_inputs
     ):
-        raise fastapi.HTTPException(
+        from fastapi import HTTPException
+
+        raise HTTPException(
             status_code=HTTPStatus.SERVICE_UNAVAILABLE,
             detail=(
                 "The encoder did not return multimodal embeddings. "
@@ -340,7 +337,9 @@ def _reject_missing_dispatched_encoder_embedding(request_obj, mm_inputs):
 def _reject_local_mm_without_encoder(*, mm_needs_remote_encoder: bool):
     """Refuse local multimodal work on a language-only server that built no encoder."""
     if mm_needs_remote_encoder:
-        raise fastapi.HTTPException(
+        from fastapi import HTTPException
+
+        raise HTTPException(
             status_code=HTTPStatus.SERVICE_UNAVAILABLE,
             detail=(
                 "No encoder is registered with this language-only server, "
@@ -1424,7 +1423,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def generate_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
-        request: Optional["fastapi.Request"] = None,
+        request: Optional[fastapi.Request] = None,
     ):
         self.auto_create_handle_loop()
         if has_health_check_rid(obj.rid):
@@ -3048,7 +3047,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self,
         send: Awaitable[None],
         obj: Union[GenerateReqInput, EmbeddingReqInput],
-        request: Optional["fastapi.Request"],
+        request: Optional[fastapi.Request],
     ):
         if request is None or obj.background:
             return await send
@@ -3785,7 +3784,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if not is_stream:
             if status_code == HTTPStatus.BAD_REQUEST:
                 raise ValueError(finish_reason["message"])
-            raise fastapi.HTTPException(
+            from fastapi import HTTPException
+
+            raise HTTPException(
                 status_code=status_code, detail=finish_reason["message"]
             )
         return out
@@ -3805,7 +3806,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _wait_one_response(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
-        request: Optional["fastapi.Request"] = None,
+        request: Optional[fastapi.Request] = None,
         *,
         state: Optional[ReqState] = None,
     ):
@@ -3827,7 +3828,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
         state: ReqState,
-        request: Optional["fastapi.Request"] = None,
+        request: Optional[fastapi.Request] = None,
     ):
         # Not all request types have `stream` (e.g., EmbeddingReqInput). Default to non-streaming.
         is_stream = getattr(obj, "stream", False)
@@ -3974,7 +3975,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def _handle_batch_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
-        request: Optional["fastapi.Request"],
+        request: Optional[fastapi.Request],
         request_states: Dict[str, ReqState],
     ):
         batch_size = obj.batch_size
@@ -4504,7 +4505,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def update_weights_from_disk(
         self,
         obj: UpdateWeightFromDiskReqInput,
-        request: Optional["fastapi.Request"] = None,
+        request: Optional[fastapi.Request] = None,
     ) -> Tuple[bool, str]:
         self.auto_create_handle_loop()
 
@@ -6358,7 +6359,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _init_req_state(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
-        request: Optional["fastapi.Request"] = None,
+        request: Optional[fastapi.Request] = None,
     ):
         created_time = obj.received_time
         received_ts = (

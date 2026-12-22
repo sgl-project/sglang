@@ -17,7 +17,13 @@ import json
 from pathlib import Path
 from typing import Optional
 
-from transformers import AutoTokenizer, PreTrainedTokenizerBase
+from transformers import (
+    AutoImageProcessor,
+    AutoProcessor,
+    AutoTokenizer,
+    PretrainedConfig,
+    PreTrainedTokenizerBase,
+)
 from transformers.utils import cached_file
 
 from sglang.srt.configs.jina_ocr import JinaOCRConfig, is_jina_ocr_config
@@ -32,6 +38,7 @@ from .common import (
     _resolve_local_or_cached_file,
     attach_additional_stop_token_ids,
     download_from_hf,
+    ensure_config_registered,
     get_tokenizer_from_processor,
     resolve_runai_obj_uri,
 )
@@ -319,9 +326,7 @@ def _get_glm5_next_processor(
         image_kwargs["backend"] = image_processor_backend
     return Glm5NextProcessor(
         tokenizer=tokenizer,
-        image_processor=__import__(
-            "transformers", fromlist=["AutoImageProcessor"]
-        ).AutoImageProcessor.from_pretrained(
+        image_processor=AutoImageProcessor.from_pretrained(
             model_name, *args, **image_kwargs
         ),
         video_processor=AutoVideoProcessor.from_pretrained(
@@ -398,16 +403,17 @@ def _get_processor(
             trust_remote_code=trust_remote_code,
             revision=revision,
         )
-    elif model_name is not None:
-        config = AutoConfig.from_pretrained(
-            model_name,
-            trust_remote_code=trust_remote_code,
-            revision=revision,
-            **kwargs,
-        )
     else:
+        config_target = model_name if model_name is not None else tokenizer_name
+        try:
+            config_dict, _ = PretrainedConfig.get_config_dict(
+                config_target, revision=revision, **kwargs
+            )
+            ensure_config_registered(config_dict)
+        except Exception:
+            pass
         config = AutoConfig.from_pretrained(
-            tokenizer_name,
+            config_target,
             trust_remote_code=trust_remote_code,
             revision=revision,
             **kwargs,
@@ -467,7 +473,6 @@ def _get_processor(
                 **kwargs,
             )
         else:
-            from transformers import AutoProcessor
             from sglang.srt.multimodal.customized_mm_processor_utils import (
                 _CUSTOMIZED_MM_PROCESSOR,
             )
@@ -481,9 +486,7 @@ def _get_processor(
                     **kwargs,
                 )
             else:
-                from transformers import AutoProcessor
-
-            processor = AutoProcessor.from_pretrained(
+                processor = AutoProcessor.from_pretrained(
                     tokenizer_name,
                     *args,
                     trust_remote_code=trust_remote_code,

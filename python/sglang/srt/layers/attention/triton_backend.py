@@ -267,9 +267,11 @@ class TritonAttnBackend(AttentionBackend):
 
         super().__init__()
 
+        from sglang.srt.runtime_context import get_flags
+
         _disable_compile = (
             torch.compiler.disable
-            if getattr(getattr(model_runner, "server_args", None), "enable_torch_compile", False)
+            if get_flags().capture.enable_torch_compile
             else (lambda fn: fn)
         )
         self.decode_attention_fwd = _disable_compile(decode_attention_fwd)
@@ -292,9 +294,7 @@ class TritonAttnBackend(AttentionBackend):
         self.align_window_kv_to_tiles = _disable_compile(align_window_kv_to_tiles)
         # Dense (non-absorbed) MLA prefill over a materialized prefix; see
         # handle_attention_triton for when the dispatcher selects it.
-        self.dense_prefill_attention_fwd = _disable_compile(
-            dense_prefill_attention_fwd
-        )
+        self.dense_prefill_attention_fwd = _disable_compile(dense_prefill_attention_fwd)
         self.can_use_dense_prefill_fp8 = can_use_dense_prefill_fp8
         # Cumulative full sequence lengths addressing the one-shot K/V; built
         # on first use per forward and reset by init_forward_metadata.

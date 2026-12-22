@@ -371,6 +371,9 @@ class Envs:
     # Model configuration, discovery, and weight loading
     # ===================================================================
     SGLANG_USE_MODELSCOPE = EnvBool(False)
+    # Run transformers v5 @auto_docstring reflection during import (disabled by
+    # default because auto_docstring eagerly pulls in modeling_auto/generation/fsdp).
+    SGLANG_ENABLE_HF_AUTO_DOCSTRING = EnvBool(False)
     # Controls weight-file ordering for load-time I/O optimization.
     #   -1 : no sorting, no staggering; preserves original file order.
     #    0 : sort files only; maximizes ordering but may reduce cross-rank I/O concurrency.

@@ -39,19 +39,15 @@ from sglang.srt.configs.ernie55 import (
     to_dspark_draft_config,
     to_nextn_draft_config,
 )
-INKLING2_ARCHS = (
-    "Inkling2ForConditionalGeneration",
-    "Inkling2LoopForConditionalGeneration",
-)
+from sglang.srt.configs.model_constants import INKLING2_ARCHS
 
 
 def _is_dots3_config(cfg) -> bool:
-    import sys
-    mod = sys.modules.get("sglang.srt.configs.dots3")
-    if mod is None:
-        return False
-    cls = getattr(mod, "Dots3Config", None)
-    return cls is not None and isinstance(cfg, cls)
+    from sglang.srt.configs.dots3 import Dots3Config
+
+    return isinstance(cfg, Dots3Config)
+
+
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.configs.nemotron_decision import (

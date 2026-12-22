@@ -16,8 +16,9 @@
 from __future__ import annotations
 
 import functools
-import inspect
 import importlib.abc
+import importlib.util
+import inspect
 import logging
 import sys
 
@@ -47,10 +48,7 @@ def next_power_of_2(n: int):
 
 
 def _patch_triton_next_power_of_2(triton_mod) -> None:
-    if hasattr(triton_mod, "constexpr_function"):
-        setattr(triton_mod, "next_power_of_2", triton_mod.constexpr_function(next_power_of_2))
-    else:
-        setattr(triton_mod, "next_power_of_2", next_power_of_2)
+    triton_mod.next_power_of_2 = triton_mod.constexpr_function(next_power_of_2)
 
 
 class _TritonPostImportFinder(importlib.abc.MetaPathFinder):
@@ -62,27 +60,21 @@ class _TritonPostImportFinder(importlib.abc.MetaPathFinder):
             return None
         self._active = True
         try:
-            for finder in list(sys.meta_path):
-                if finder is self:
-                    continue
-                find_spec = getattr(finder, 'find_spec', None)
-                if find_spec is None:
-                    continue
-                spec = find_spec(fullname, path, target)
-                if spec is not None and spec.loader is not None:
-                    orig_exec = spec.loader.exec_module
-
-                    def _wrapped_exec(mod, _orig=orig_exec, _self=self):
-                        _orig(mod)
-                        _patch_triton_next_power_of_2(mod)
-                        if _self in sys.meta_path:
-                            sys.meta_path.remove(_self)
-
-                    spec.loader.exec_module = _wrapped_exec
-                    return spec
-            return None
+            spec = importlib.util.find_spec(fullname)
         finally:
             self._active = False
+        if spec is None or spec.loader is None:
+            return None
+        orig_exec = spec.loader.exec_module
+
+        def _wrapped_exec(mod, _orig=orig_exec, _self=self):
+            _orig(mod)
+            _patch_triton_next_power_of_2(mod)
+            if _self in sys.meta_path:
+                sys.meta_path.remove(_self)
+
+        spec.loader.exec_module = _wrapped_exec
+        return spec
 
 
 if "triton" in sys.modules:

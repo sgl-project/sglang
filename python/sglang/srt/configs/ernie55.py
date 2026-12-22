@@ -35,7 +35,8 @@ from typing import Optional, Tuple
 
 from transformers import PretrainedConfig
 
-ERNIE5_5_MOE_ARCH = "Ernie5_5_MoeForCausalLM"
+from sglang.srt.configs.model_constants import ERNIE5_5_MOE_ARCH
+
 ERNIE5_5_DSPARK_ARCH = "Ernie5_5_MoeForCausalLMDSpark"
 ERNIE5_5_NEXTN_ARCH = "Ernie5_5_MoeForCausalLMNextN"
 ERNIE5_5_ARCHS = (ERNIE5_5_MOE_ARCH, ERNIE5_5_DSPARK_ARCH, ERNIE5_5_NEXTN_ARCH)

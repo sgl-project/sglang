@@ -3,12 +3,7 @@ from typing import Any, TypedDict
 from transformers import PretrainedConfig
 
 from sglang.srt.configs.inkling import InklingMMConfig, InklingModelConfig
-
-# config.json architectures of the target model; looped checkpoints use the second.
-INKLING2_ARCHS = (
-    "Inkling2ForConditionalGeneration",
-    "Inkling2LoopForConditionalGeneration",
-)
+from sglang.srt.configs.model_constants import INKLING2_ARCHS  # noqa: F401
 
 
 class Inkling2LoopConfig(TypedDict):

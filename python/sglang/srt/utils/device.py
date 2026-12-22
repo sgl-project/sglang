@@ -21,6 +21,7 @@ import os
 import platform
 import re
 import subprocess
+import sys
 from collections import defaultdict
 from contextlib import contextmanager
 from ctypes import byref
@@ -1470,7 +1471,7 @@ def lazy_torch_compile(fn=None, **compile_kwargs):
         def _wrapper(*args, **kwargs):
             nonlocal compiled
             if compiled is None:
-                compiled = torch.compile(**compile_kwargs)(func)
+                compiled = torch.compile(func, **compile_kwargs)
             return compiled(*args, **kwargs)
 
         _wrapper.__wrapped__ = func
@@ -1479,6 +1480,26 @@ def lazy_torch_compile(fn=None, **compile_kwargs):
     if fn is not None:
         return _decorate(fn)
     return _decorate
+
+
+def lazy_dynamo_disable(fn):
+    """Defer ``torch.compiler.disable(fn)`` until ``torch._dynamo`` is imported."""
+    real = None
+
+    @wraps(fn)
+    def _wrapper(*args, **kwargs):
+        nonlocal real
+        if "torch._dynamo" in sys.modules:
+            if real is None:
+                real = torch.compiler.disable(fn)
+            return real(*args, **kwargs)
+        return fn(*args, **kwargs)
+
+    _wrapper._torchdynamo_disable = True
+    _wrapper._torchdynamo_disable_recursive = True
+    _wrapper._torchdynamo_orig_callable = fn
+    _wrapper._torchdynamo_wrapper_id = id(_wrapper)
+    return _wrapper
 
 
 def set_cuda_arch():

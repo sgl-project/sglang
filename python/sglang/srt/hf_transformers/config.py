@@ -30,7 +30,9 @@ from sglang.srt.configs.model_config_parser_registry import (
     get_model_config_parser,
     register_model_config_parser,
 )
-_QWEN4_MODEL_TYPES = ("qwen4_moe", "qwen4")
+from sglang.srt.configs.model_constants import (
+    QWEN4_MODEL_TYPES as _QWEN4_MODEL_TYPES,
+)
 from sglang.srt.configs.speculators import (
     normalize_speculators_qwen3_dense_dspark_config,
 )
@@ -444,11 +446,12 @@ def get_config(
         gguf_has_sidecar_config = gguf_sidecar_dir(model, "config.json") is not None
         if not gguf_has_sidecar_config:
             from .gguf_native import build_gguf_config, has_native_gguf_support
+
             if has_native_gguf_support(model):
                 config = build_gguf_config(model)
-            if model_override_args:
-                config.update(model_override_args)
-            return config
+                if model_override_args:
+                    config.update(model_override_args)
+                return config
         if not gguf_has_sidecar_config:
             kwargs["gguf_file"] = model
         model = Path(model).parent

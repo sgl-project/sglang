@@ -9,6 +9,7 @@ import time
 from collections import OrderedDict, defaultdict
 from contextlib import nullcontext
 from typing import (
+    TYPE_CHECKING,
     Callable,
     Dict,
     Hashable,
@@ -26,15 +27,9 @@ import numpy.typing as npt
 import requests
 import torch.distributed as dist
 import zmq
-class _LazyAiohttpWeb:
-    def __getattr__(self, name: str):
-        from aiohttp import web as _real_web
 
-        globals()["web"] = _real_web
-        return getattr(_real_web, name)
-
-
-web = _LazyAiohttpWeb()
+if TYPE_CHECKING:
+    from aiohttp import web
 
 from sglang.srt.disaggregation.base.conn import (
     BaseKVBootstrapServer,
@@ -4256,6 +4251,8 @@ class CommonKVReceiver(BaseKVReceiver):
 
 class CommonKVBootstrapServer(BaseKVBootstrapServer):
     def __init__(self, host: str, port: int):
+        from aiohttp import web
+
         self.host = host
         self.port = port
         self.app = web.Application()
@@ -4337,6 +4334,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         return {PREFILL_GENERATION_HEADER: str(self._generation)}
 
     async def _handle_health_check(self, request):
+        from aiohttp import web
+
         return web.Response(text="OK", status=200, headers=self._generation_header())
 
     async def _handle_route_delete(self, request: web.Request):
@@ -4345,6 +4344,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         managers have other endpoints and none of the decode engines' registrations. Without this a decode engine
         that had fetched the rows keeps sending to the old endpoints and its requests hang (seen with two engines
         a role: a prefill engine that became a decode engine and came back)."""
+        from aiohttp import web
+
         generation = _prefill_generation_of(request.headers)
         if generation is None:
             return web.Response(
@@ -4359,6 +4360,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         return web.Response(text="OK", status=200, headers=self._generation_header())
 
     async def _handle_route(self, request: web.Request):
+        from aiohttp import web
+
         method = request.method
         if method == "PUT":
             return await self._handle_route_put(request)
@@ -4389,6 +4392,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         ]
 
     async def _handle_route_put(self, request: web.Request):
+        from aiohttp import web
+
         data = await request.json()
         attn_tp_size = data["attn_tp_size"]
         attn_tp_rank = data["attn_tp_rank"]
@@ -4553,6 +4558,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         return web.Response(text="OK", status=200, headers=self._generation_header())
 
     async def _handle_route_get(self, request: web.Request):
+        from aiohttp import web
+
         prefill_dp_rank = request.query.get("prefill_dp_rank")
         prefill_cp_rank = request.query.get("prefill_cp_rank")
         target_tp_rank = request.query.get("target_tp_rank")
@@ -4664,6 +4671,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         return web.json_response(payload, status=200, headers=headers)
 
     async def _handle_register_dp_rank(self, request: web.Request):
+        from aiohttp import web
+
         data = await request.json()
         bootstrap_room = int(data["bootstrap_room"])
         dp_rank = int(data["dp_rank"])
@@ -4676,6 +4685,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         return web.Response(text="OK", status=200)
 
     async def _handle_query_dp_ranks(self, request: web.Request):
+        from aiohttp import web
+
         data = await request.json()
         bootstrap_rooms = data["bootstrap_rooms"]
         result = {}
@@ -4717,6 +4728,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             access_log = None
             if logging.getLogger(__name__).getEffectiveLevel() <= logging.DEBUG:
                 access_log = self.app.logger
+
+            from aiohttp import web
 
             self._runner = web.AppRunner(self.app, access_log=access_log)
             self._loop.run_until_complete(self._runner.setup())

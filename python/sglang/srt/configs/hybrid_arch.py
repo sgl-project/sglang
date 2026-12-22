@@ -4,18 +4,8 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-import sys
 from sglang.srt.configs.mamba_utils import mamba2_state_dtype
 from sglang.srt.hf_transformers.common import get_hf_text_config
-
-def _is_cfg(obj: Any, *specs: tuple[str, str]) -> bool:
-    for mod_name, cls_name in specs:
-        mod = sys.modules.get(mod_name)
-        if mod is not None:
-            cls = getattr(mod, cls_name, None)
-            if cls is not None and isinstance(obj, cls):
-                return True
-    return False
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -38,36 +28,45 @@ def _bailing_has_linear_layers(model_config: ModelConfig) -> bool:
 def tracks_exact_state_depth(model_config: ModelConfig) -> bool:
     """Whether the linear-attention backend saves its state at an exact depth
     (`exact_track_seqlen`): only Inkling's short-conv backend."""
-    return _is_cfg(
-        model_config.hf_config,
-        ("sglang.srt.configs.inkling", "InklingModelConfig"),
-        ("sglang.srt.configs.inkling", "InklingMMConfig"),
-    )
+    from sglang.srt.configs.inkling import InklingMMConfig, InklingModelConfig
+
+    return isinstance(model_config.hf_config, (InklingModelConfig, InklingMMConfig))
 
 
 def hybrid_lightning_config(model_config: ModelConfig):
+    from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
+    from sglang.srt.configs.minicpm import MiniCPMHybridConfig
+
     config = model_config.hf_config
     if (
-        _is_cfg(config, ("sglang.srt.configs.bailing_hybrid", "BailingHybridConfig"))
+        isinstance(config, BailingHybridConfig)
         and not config.use_kda
         and _bailing_has_linear_layers(model_config)
     ):
         return config
-    if _is_cfg(config, ("sglang.srt.configs.minicpm", "MiniCPMHybridConfig")) and config.has_lightning_layers:
+    if isinstance(config, MiniCPMHybridConfig) and config.has_lightning_layers:
         return config
     return None
 
 
 def hybrid_gdn_config(model_config: ModelConfig):
+    from sglang.srt.configs.interns2preview import InternS2PreviewConfig
+    from sglang.srt.configs.jet_nemotron import JetNemotronConfig
+    from sglang.srt.configs.jet_vlm import JetVLMConfig
+    from sglang.srt.configs.qwen3_5 import Qwen3_5Config, Qwen3_5MoeConfig
+    from sglang.srt.configs.qwen3_next import Qwen3NextConfig
+
     config = model_config.hf_config.get_text_config()
-    if _is_cfg(
+    if isinstance(
         config,
-        ("sglang.srt.configs.qwen3_next", "Qwen3NextConfig"),
-        ("sglang.srt.configs.qwen3_5", "Qwen3_5Config"),
-        ("sglang.srt.configs.qwen3_5", "Qwen3_5MoeConfig"),
-        ("sglang.srt.configs.interns2preview", "InternS2PreviewConfig"),
-        ("sglang.srt.configs.jet_nemotron", "JetNemotronConfig"),
-        ("sglang.srt.configs.jet_vlm", "JetVLMConfig"),
+        (
+            Qwen3NextConfig,
+            Qwen3_5Config,
+            Qwen3_5MoeConfig,
+            InternS2PreviewConfig,
+            JetNemotronConfig,
+            JetVLMConfig,
+        ),
     ):
         return config
     return None
@@ -84,34 +83,48 @@ def linear_state_dtype(model_config: ModelConfig) -> torch.dtype:
 
 
 def mamba2_config(model_config: ModelConfig):
+    from sglang.srt.configs.falcon_h1 import FalconH1Config
+    from sglang.srt.configs.granitemoehybrid import GraniteMoeHybridConfig
+    from sglang.srt.configs.inkling import InklingMMConfig, InklingModelConfig
+    from sglang.srt.configs.lfm2 import Lfm2Config
+    from sglang.srt.configs.lfm2_moe import Lfm2MoeConfig
+    from sglang.srt.configs.lfm2_vl import Lfm2VlConfig
+    from sglang.srt.configs.mamba import FalconMambaConfig, MambaConfig
+    from sglang.srt.configs.mamba2 import Mamba2Config
+    from sglang.srt.configs.nano_nemotron_vl import NemotronH_Nano_VL_V2_Config
+    from sglang.srt.configs.nemotron_h import NemotronHConfig
+    from sglang.srt.configs.zaya import ZayaConfig
+
     config = model_config.hf_config
-    if _is_cfg(config, ("sglang.srt.configs.nemotron_h", "NemotronHConfig")) and model_config.is_draft_model:
+    if isinstance(config, NemotronHConfig) and model_config.is_draft_model:
         # NemotronH MTP draft models have no Mamba layers (pattern like "*E")
         # so they shouldn't use HybridLinearAttnBackend
         if "M" not in config.mtp_hybrid_override_pattern:
             return None
-    if _is_cfg(
+    if isinstance(
         config,
-        ("sglang.srt.configs.falcon_h1", "FalconH1Config"),
-        ("sglang.srt.configs.nemotron_h", "NemotronHConfig"),
-        ("sglang.srt.configs.lfm2", "Lfm2Config"),
-        ("sglang.srt.configs.lfm2_moe", "Lfm2MoeConfig"),
-        ("sglang.srt.configs.lfm2_vl", "Lfm2VlConfig"),
-        ("sglang.srt.configs.zaya", "ZayaConfig"),
-        ("sglang.srt.configs.mamba2", "Mamba2Config"),
-        ("sglang.srt.configs.mamba", "MambaConfig"),
-        ("sglang.srt.configs.mamba", "FalconMambaConfig"),
+        (
+            FalconH1Config,
+            NemotronHConfig,
+            Lfm2Config,
+            Lfm2MoeConfig,
+            Lfm2VlConfig,
+            ZayaConfig,
+            Mamba2Config,
+            MambaConfig,
+            FalconMambaConfig,
+        ),
     ):
         return config
-    if _is_cfg(config, ("sglang.srt.configs.inkling", "InklingModelConfig")):
+    if isinstance(config, InklingModelConfig):
         return config if config.mamba2_cache_params is not None else None
-    if _is_cfg(config, ("sglang.srt.configs.inkling", "InklingMMConfig")):
+    if isinstance(config, InklingMMConfig):
         text_config = config.text_config
         return text_config if text_config.mamba2_cache_params is not None else None
-    if _is_cfg(config, ("sglang.srt.configs.nano_nemotron_vl", "NemotronH_Nano_VL_V2_Config")):
+    if isinstance(config, NemotronH_Nano_VL_V2_Config):
         return config.llm_config
 
-    if _is_cfg(config, ("sglang.srt.configs.granitemoehybrid", "GraniteMoeHybridConfig")):
+    if isinstance(config, GraniteMoeHybridConfig):
         has_mamba = any(layer_type == "mamba" for layer_type in config.layer_types)
         if not has_mamba:
             return None
@@ -122,24 +135,27 @@ def mamba2_config(model_config: ModelConfig):
 
 
 def kimi_linear_config(model_config: ModelConfig):
+    from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
+    from sglang.srt.configs.kimi_linear import KimiLinearConfig
+
     config = model_config.hf_config
-    if _is_cfg(config, ("sglang.srt.configs.kimi_linear", "KimiLinearConfig")):
+    if isinstance(config, KimiLinearConfig):
         return config
     if (
-        _is_cfg(config, ("sglang.srt.configs.bailing_hybrid", "BailingHybridConfig"))
+        isinstance(config, BailingHybridConfig)
         and config.use_kda
         and _bailing_has_linear_layers(model_config)
     ):
         return config
     text_config = get_hf_text_config(config)
     if (
-        _is_cfg(text_config, ("sglang.srt.configs.bailing_hybrid", "BailingHybridConfig"))
+        isinstance(text_config, BailingHybridConfig)
         and text_config.use_kda
         and _bailing_has_linear_layers(model_config)
     ):
         return text_config
     text_config = getattr(config, "text_config", None)
-    if _is_cfg(text_config, ("sglang.srt.configs.kimi_linear", "KimiLinearConfig")):
+    if isinstance(text_config, KimiLinearConfig):
         return text_config
     return None
 

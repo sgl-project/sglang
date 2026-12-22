@@ -22,16 +22,9 @@ _LAZY_EXPORTS = {
 }
 
 
-def __getattr__(name: str):
-    target = _LAZY_EXPORTS.get(name)
-    if target is None:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    import importlib
+from sglang._lazy_import import lazy_exports
 
-    mod_name, attr_name = target
-    val = getattr(importlib.import_module(mod_name), attr_name)
-    globals()[name] = val
-    return val
+__getattr__ = lazy_exports(__name__, _LAZY_EXPORTS, globals())
 
 if TYPE_CHECKING:
     from sglang.srt.configs.device_config import DeviceConfig

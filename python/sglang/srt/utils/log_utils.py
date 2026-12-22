@@ -20,7 +20,6 @@ import torch.distributed as dist
 
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils.device import is_flashinfer_available
 
 logger = logging.getLogger(__name__)
 
@@ -262,10 +261,10 @@ def configure_logger(server_args, prefix: str = ""):
     if parent_process() is not None:
         logging.getLogger("huggingface_hub.utils._http").setLevel(logging.ERROR)
 
-    # Configure flashinfer JIT logger by name without eagerly importing
-    # flashinfer.jit.core (~3.8s / 920 modules including cutlass & cute_dsl).
-    logging.getLogger("flashinfer.jit").setLevel(logging.ERROR)
-    logging.getLogger("flashinfer.jit.core").setLevel(logging.ERROR)
+    # Silence FlashInfer's JIT logger before flashinfer.jit.core is imported.
+    # FlashInferJITLogger subclasses logging.Logger directly (not via
+    # logging.getLogger) and reads FLASHINFER_LOGGING_LEVEL when constructed.
+    os.environ.setdefault("FLASHINFER_LOGGING_LEVEL", "error")
 
 
 @functools.lru_cache(None)
@@ -279,7 +278,6 @@ def print_info_once(msg: str) -> None:
 
 
 def log_info_on_rank0(logger, msg):
-
     try:
         if torch.distributed.is_initialized() and get_parallel().tp_rank == 0:
             logger.info(msg)

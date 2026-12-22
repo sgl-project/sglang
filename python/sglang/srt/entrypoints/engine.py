@@ -37,6 +37,7 @@ import time
 import types
 from contextlib import ExitStack
 from typing import (
+    TYPE_CHECKING,
     Any,
     AsyncIterator,
     Callable,
@@ -53,6 +54,10 @@ from typing import (
 import msgspec
 import torch
 import uvloop
+
+if TYPE_CHECKING:
+    from sglang.srt.managers.template_manager import TemplateManager
+    from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
@@ -169,16 +174,19 @@ from sglang.srt.weight_cache.protocol import compute_local_gpu_id, get_ready_pat
 from sglang.srt.weight_cache.utils import cleanup_stale_daemon_files
 from sglang.version import __version__
 
-logger = logging.getLogger(__name__)
+from sglang.srt.configs.model_constants import (
+    SCHEDULER_PIDS_ARG as _SCHEDULER_PIDS_ARG,
+)
 
-_SCHEDULER_PIDS_ARG = "scheduler_pids"
+logger = logging.getLogger(__name__)
 
 
 def _is_tokenizer_manager(obj: Any) -> bool:
-    import sys
+    if obj is None:
+        return False
+    from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
-    tm_mod = sys.modules.get("sglang.srt.managers.tokenizer_manager")
-    return tm_mod is not None and isinstance(obj, tm_mod.TokenizerManager)
+    return isinstance(obj, TokenizerManager)
 
 
 def _lazy_run_scheduler_process(*args, **kwargs):
@@ -207,6 +215,8 @@ def _lazy_run_data_parallel_controller_process(*args, **kwargs):
     )
 
     return run_data_parallel_controller_process(*args, **kwargs)
+
+
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 
 _is_cuda = is_cuda()
@@ -241,8 +251,8 @@ class SchedulerInitResult:
 def init_tokenizer_manager(
     server_args: ServerArgs,
     port_args: PortArgs,
-    TokenizerManagerClass: Optional["TokenizerManager"] = None,
-) -> Tuple["TokenizerManager", "TemplateManager"]:
+    TokenizerManagerClass: Optional[TokenizerManager] = None,
+) -> Tuple[TokenizerManager, TemplateManager]:
     # Launch tokenizer process
     if TokenizerManagerClass is None:
         from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -1243,8 +1253,8 @@ class Engine(EngineScoreMixin, EngineBase):
         port_args: Optional[PortArgs] = None,
         placement_group=None,
     ) -> Tuple[
-        "TokenizerManager",
-        "TemplateManager",
+        TokenizerManager,
+        TemplateManager,
         PortArgs,
         SchedulerInitResult,
         Optional[SubprocessWatchdog],
@@ -1387,10 +1397,10 @@ class Engine(EngineScoreMixin, EngineBase):
                 and get_exec().moe.elastic_ep_backend is not None
             ):
                 from sglang.srt.elastic_ep.expert_backup_manager import (
-                run_expert_backup_manager,
-            )
+                    run_expert_backup_manager,
+                )
 
-            run_expert_backup_manager(server_args, port_args)
+                run_expert_backup_manager(server_args, port_args)
 
             if get_parallel().node_rank >= 1:
                 # Non-zero-rank nodes do not run tokenizer processes.
@@ -1467,11 +1477,12 @@ class Engine(EngineScoreMixin, EngineBase):
             if envs.SGLANG_RUST_SERVER.get():
                 # In place of the tokenizer manager, which starts the KV bootstrap
                 # server in Python mode.
+                from sglang.srt.managers.disagg_service import (
+                    start_disagg_service_for_rust_server,
+                )
+
                 scheduler_init_result.kv_bootstrap_server = (
-                    __import__(
-                    "sglang.srt.managers.disagg_service",
-                    fromlist=["start_disagg_service_for_rust_server"],
-                ).start_disagg_service_for_rust_server()
+                    start_disagg_service_for_rust_server()
                 )
                 scheduler_init_result.wait_for_ready()
                 cls._set_startup_time(
@@ -1572,7 +1583,7 @@ class Engine(EngineScoreMixin, EngineBase):
     @staticmethod
     def _init_tokenizer_worker(
         server_args: ServerArgs, port_args: PortArgs, scheduler_info: Dict[str, Any]
-    ) -> Tuple["TokenizerManager", "TemplateManager"]:
+    ) -> Tuple[TokenizerManager, TemplateManager]:
         # TokenizerManager.__init__ registers with the router over a zmq.asyncio
         # socket, which needs the loop the Engine will later run to be current.
         Engine._ensure_event_loop()
@@ -1580,13 +1591,12 @@ class Engine(EngineScoreMixin, EngineBase):
         port_args.tokenizer_ipc_name = (
             f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}"
         )
+        from sglang.srt.managers.tokenizer_manager import get_tokenizer_worker_class
+
         tokenizer_manager, template_manager = init_tokenizer_manager(
             server_args,
             port_args,
-            TokenizerManagerClass=__import__(
-                "sglang.srt.managers.tokenizer_manager",
-                fromlist=["get_tokenizer_worker_class"],
-            ).get_tokenizer_worker_class(server_args),
+            TokenizerManagerClass=get_tokenizer_worker_class(server_args),
         )
         tokenizer_manager.max_req_len = scheduler_info["max_req_len"]
         tokenizer_manager.max_req_input_len = scheduler_info["max_req_input_len"]
@@ -2393,17 +2403,19 @@ def node_hosts_rust_server() -> bool:
     return bool(node_listener_ports())
 
 
-def __getattr__(name: str):
-    if name in ("TokenizerManager", "get_tokenizer_worker_class"):
-        from sglang.srt.managers import tokenizer_manager as _tm
+from sglang._lazy_import import lazy_exports
 
-        return getattr(_tm, name)
-    if name == "TemplateManager":
-        from sglang.srt.parser.template_manager import TemplateManager
+_LAZY_ENGINE_EXPORTS = {
+    "TokenizerManager": ("sglang.srt.managers.tokenizer_manager", "TokenizerManager"),
+    "get_tokenizer_worker_class": (
+        "sglang.srt.managers.tokenizer_manager",
+        "get_tokenizer_worker_class",
+    ),
+    "TemplateManager": ("sglang.srt.parser.template_manager", "TemplateManager"),
+    "resolve_auto_parsers": (
+        "sglang.srt.parser.template_detection",
+        "resolve_auto_parsers",
+    ),
+}
 
-        return TemplateManager
-    if name == "resolve_auto_parsers":
-        from sglang.srt.parser.template_detection import resolve_auto_parsers
-
-        return resolve_auto_parsers
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+__getattr__ = lazy_exports(__name__, _LAZY_ENGINE_EXPORTS, globals())

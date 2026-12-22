@@ -21,9 +21,7 @@ import msgspec
 import numpy as np
 import torch
 
-def divide(numerator: int, denominator: int) -> int:
-    assert numerator % denominator == 0, f"{numerator} is not divisible by {denominator}"
-    return numerator // denominator
+from sglang.srt.configs.model_constants import divide
 from sglang.srt.environ import envs
 
 if TYPE_CHECKING:

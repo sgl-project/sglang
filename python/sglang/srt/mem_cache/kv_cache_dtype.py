@@ -3,9 +3,13 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+
 def _get_fp8_dtype() -> torch.dtype:
     from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+
     return fp8_dtype
+
+
 from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
 )

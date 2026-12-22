@@ -26,6 +26,7 @@ from .common import (
     _ensure_sub_configs,
     _remote_file_exists,
     download_from_hf,
+    ensure_config_registered,
 )
 
 
@@ -802,6 +803,7 @@ def load_mistral_config(
     parser = MistralConfigParser()
     config_dict, _ = parser.parse(local_path)
 
+    ensure_config_registered(config_dict)
     with tempfile.NamedTemporaryFile(mode="w+", suffix=".json") as f:
         json.dump(config_dict, f)
         f.flush()

@@ -588,9 +588,7 @@ def _install_lazy_image_processor_patches():
 
             class _WrappedLoader(importlib.abc.Loader):
                 def create_module(self, s):
-                    if hasattr(orig_loader, "create_module"):
-                        return orig_loader.create_module(s)
-                    return None
+                    return orig_loader.create_module(s)
 
                 def exec_module(self, module):
                     orig_loader.exec_module(module)
@@ -613,19 +611,24 @@ def _patch_transformers_auto_docstring():
     ``auto_docstring`` only formats ``cls.__doc__``/``func.__doc__`` yet triggers
     an eager import of ``transformers.models.auto.modeling_auto`` -> ``generation``
     -> ``distributed.fsdp`` -> ``torch.distributed.tensor`` -> ``sympy`` +
-    ``torch._dynamo`` (~3.1s per process).  Opt out with
-    ``SGLANG_DISABLE_HF_AUTO_DOCSTRING=0``.
+    ``torch._dynamo`` (~3.1s per process). Opt in with
+    ``SGLANG_ENABLE_HF_AUTO_DOCSTRING=1``.
     """
-    if os.environ.get("SGLANG_DISABLE_HF_AUTO_DOCSTRING", "1") == "0":
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_ENABLE_HF_AUTO_DOCSTRING.get():
         return
 
-    def _noop_auto_docstring(obj=None, *, custom_intro=None, custom_args=None, checkpoint=None):
+    def _noop_auto_docstring(
+        obj=None, *, custom_intro=None, custom_args=None, checkpoint=None
+    ):
         if obj is not None:
             return obj
         return lambda target: target
 
     try:
         import transformers.utils as _tu
+
         _tu.auto_docstring = _noop_auto_docstring
     except Exception:
         pass

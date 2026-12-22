@@ -238,3 +238,18 @@ class Cosmos3EdgeConfig(PretrainedConfig):
                 setattr(self.text_config, attr, parent_value)
         if not hasattr(self.text_config, "tie_word_embeddings"):
             self.text_config.tie_word_embeddings = tie_word_embeddings
+
+
+from transformers import AutoConfig as _AutoConfig
+
+for _cosmos3_edge_cls in (
+    Cosmos3EdgeTextConfig,
+    Cosmos3EdgeVisionConfig,
+    Cosmos3EdgeProjectorConfig,
+    Cosmos3EdgeConfig,
+):
+    _AutoConfig.register(
+        _cosmos3_edge_cls.model_type,
+        _cosmos3_edge_cls,
+        exist_ok=True,
+    )

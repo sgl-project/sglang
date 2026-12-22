@@ -2,6 +2,11 @@ import pickle
 import subprocess
 import sys
 import unittest
+from unittest import mock
+
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestParentLazyImports(unittest.TestCase):
@@ -16,7 +21,7 @@ class TestParentLazyImports(unittest.TestCase):
             "'transformers', 'torch._inductor', 'flashinfer', 'fastapi', "
             "'uvicorn', 'redis', 'botocore'"
             ") if m in sys.modules]; "
-            "print(json.dumps({'bad': bad, 'has_engine': hasattr(engine, 'Engine')}))"
+            "print(json.dumps({'bad': bad, 'has_engine': engine.Engine is not None}))"
         )
         out = subprocess.check_output([sys.executable, "-c", code], text=True)
         self.assertIn('"bad": []', out)
@@ -25,23 +30,63 @@ class TestParentLazyImports(unittest.TestCase):
     def test_engine_spawn_trampolines_are_picklable(self):
         from sglang.srt.entrypoints import engine
 
-        for name in (
-            "_lazy_run_scheduler_process",
-            "_lazy_run_scheduler_process_with_init_pipe",
-            "_lazy_run_detokenizer_process",
-            "_lazy_run_data_parallel_controller_process",
+        for fn in (
+            engine._lazy_run_scheduler_process,
+            engine._lazy_run_scheduler_process_with_init_pipe,
+            engine._lazy_run_detokenizer_process,
+            engine._lazy_run_data_parallel_controller_process,
         ):
-            fn = getattr(engine, name)
             self.assertIs(pickle.loads(pickle.dumps(fn)), fn)
 
     def test_lazy_config_and_quantization_registries_preserve_keys(self):
-        from sglang.srt.hf_transformers.common import _CONFIG_REGISTRY
+        from sglang.srt.hf_transformers.common import (
+            _AUTOCONFIG_ONLY_SPECS,
+            _CONFIG_REGISTRY,
+            _LAZY_CONFIG_SPECS,
+            ensure_config_registered,
+        )
         from sglang.srt.layers.quantization import QUANTIZATION_METHODS
 
-        for key in ("qwen3_next", "deepseek_v4", "hy_v4_vl", "qwen3_5_moe", "gemma4_unified"):
+        for key in (
+            "qwen3_next",
+            "deepseek_v4",
+            "hy_v4_vl",
+            "qwen3_5_moe",
+            "gemma4_unified",
+        ):
             self.assertIn(key, _CONFIG_REGISTRY)
-        for key in ("fp8", "mxfp4", "modelopt_fp4", "awq", "gptq"):
+        # Cross-platform quantization methods (avoid platform-gated keys like gptq/mxfp4).
+        for key in ("fp8", "modelopt_fp4", "awq", "w8a8_int8"):
             self.assertIn(key, QUANTIZATION_METHODS)
+
+        # Every lazy config spec key matches its resolved config class's model_type.
+        for key in _LAZY_CONFIG_SPECS:
+            cls = _CONFIG_REGISTRY[key]
+            self.assertEqual(cls.model_type, key)
+
+        # Self-registering model_types that previously ran at import time via
+        # AutoConfig.register must still be resolved on demand by ensure_config_registered.
+        for model_type in (
+            "cohere2_moe",
+            "lfm2",
+            "lfm2_moe",
+            "lfm2_vl",
+            "muse_spark",
+            "qwen3_asr",
+            "unlimited_ocr",
+            "unlimited-ocr",
+            "zaya",
+        ):
+            self.assertIn(model_type, _AUTOCONFIG_ONLY_SPECS)
+            ensure_config_registered(model_type)
+
+    def test_lazy_quantization_registry_supports_patch_dict(self):
+        from sglang.srt.layers.quantization import QUANTIZATION_METHODS
+
+        sentinel = object()
+        with mock.patch.dict(QUANTIZATION_METHODS, {"_test_dummy_quant": sentinel}):
+            self.assertIs(QUANTIZATION_METHODS["_test_dummy_quant"], sentinel)
+        self.assertNotIn("_test_dummy_quant", QUANTIZATION_METHODS)
 
 
 if __name__ == "__main__":

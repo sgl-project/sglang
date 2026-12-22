@@ -65,22 +65,14 @@ __all__ = [
 ]
 
 
+from sglang._lazy_import import lazy_exports
+
 _LAZY_MOE_EXPORTS = {
     "MoeRunner": ("sglang.srt.layers.moe.moe_runner", "MoeRunner"),
     "MoeRunnerConfig": ("sglang.srt.layers.moe.moe_runner", "MoeRunnerConfig"),
 }
 
-
-def __getattr__(name: str):
-    spec = _LAZY_MOE_EXPORTS.get(name)
-    if spec is not None:
-        import importlib
-
-        mod_name, attr = spec
-        value = getattr(importlib.import_module(mod_name), attr)
-        globals()[name] = value
-        return value
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+__getattr__ = lazy_exports(__name__, _LAZY_MOE_EXPORTS, globals())
 
 
 def __dir__():

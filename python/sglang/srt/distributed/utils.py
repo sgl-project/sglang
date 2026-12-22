@@ -73,11 +73,7 @@ def ensure_divisibility(numerator, denominator):
     )
 
 
-def divide(numerator, denominator):
-    """Ensure that numerator is divisible by the denominator and return
-    the division value."""
-    ensure_divisibility(numerator, denominator)
-    return numerator // denominator
+from sglang.srt.configs.model_constants import divide  # noqa: F401
 
 
 def split_tensor_along_last_dim(
