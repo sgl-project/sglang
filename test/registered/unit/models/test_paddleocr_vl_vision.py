@@ -5,6 +5,8 @@ The tower encodes a whole (possibly cross-request) batch as one packed
 straightforward per-image reference so the packing stays a pure optimization.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn as nn
@@ -241,6 +243,22 @@ def test_vision_attention_backend_prefers_sdpa_on_sm8x(
     monkeypatch.setattr(paddleocr_vl, "is_cuda", lambda: cuda)
     monkeypatch.setattr(paddleocr_vl, "get_device_capability", lambda: capability)
     assert paddleocr_vl._vision_attention_backend() == expected
+
+
+def test_encoder_layer_passes_the_backend_to_its_attention(monkeypatch):
+    seen = []
+
+    class _Attention(nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+            seen.append(kwargs["qkv_backend"])
+
+    monkeypatch.setattr(paddleocr_vl, "VisionAttention", _Attention)
+    monkeypatch.setattr(paddleocr_vl, "SiglipMLP", lambda *a, **k: nn.Identity())
+    monkeypatch.setattr(paddleocr_vl, "_vision_attention_backend", lambda: "sdpa")
+    config = SimpleNamespace(hidden_size=32, num_attention_heads=4, layer_norm_eps=1e-6)
+    paddleocr_vl.SiglipEncoderLayer(config)
+    assert seen == ["sdpa"]
 
 
 if __name__ == "__main__":
