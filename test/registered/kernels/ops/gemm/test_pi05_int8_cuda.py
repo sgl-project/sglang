@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pi0.5 online W8A8 INT8 projections: selection, caller interface, accuracy, graph replay."""
+"""Pi0.5 online W8A8 (INT8, FP8) projections: selection, caller interface, accuracy, graph replay."""
 
 import unittest
 
@@ -19,8 +19,9 @@ from sglang.multimodal_gen.runtime.models.vlas.pi05_core import PiGemmaDecoderLa
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.vla.pi05_int8 import (
     INT8_COMPONENTS,
+    Pi05Fp8OnlineLinear,
     Pi05Int8Linear,
-    int8_supported,
+    quantize_projections_fp8,
     quantize_projections_int8,
 )
 from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import (
@@ -32,7 +33,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
 def tiny_core():
@@ -84,8 +85,8 @@ def tiny_core():
 
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and int8_supported(torch.device("cuda")),
-    "needs the BF16-output INT8 kernel on SM8x or SM90",
+    torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0),
+    "needs sm80+",
 )
 class TestPi05Int8CUDA(CustomTestCase):
     @classmethod
@@ -102,6 +103,16 @@ class TestPi05Int8CUDA(CustomTestCase):
         restore_context(cls.saved_context)
 
     def test_projections_keep_interface_accuracy_and_graph_replay(self):
+        self._check_projections(quantize_projections_int8, Pi05Int8Linear)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9),
+        "FP8 needs sm89+",
+    )
+    def test_fp8_projections_keep_interface_accuracy_and_graph_replay(self):
+        self._check_projections(quantize_projections_fp8, Pi05Fp8OnlineLinear)
+
+    def _check_projections(self, quantize, linear_cls):
         torch.manual_seed(0)
         core = tiny_core()
         x = torch.randn(1, 10, 64, device="cuda", dtype=torch.bfloat16)
@@ -121,7 +132,7 @@ class TestPi05Int8CUDA(CustomTestCase):
 
         with torch.no_grad():
             baseline = run(core)
-            names = quantize_projections_int8(core, list(INT8_COMPONENTS))
+            names = quantize(core, list(INT8_COMPONENTS))
             # 4 action-expert + 4 SigLIP projections + projector; the FP32 action/time heads and
             # AdaRMS modulation dense layers must stay unquantized.
             self.assertEqual(len(names), 9)
@@ -129,7 +140,7 @@ class TestPi05Int8CUDA(CustomTestCase):
                 any(n.startswith("action_") or ".dense" in n for n in names)
             )
             self.assertTrue(
-                all(isinstance(core.get_submodule(n), Pi05Int8Linear) for n in names)
+                all(isinstance(core.get_submodule(n), linear_cls) for n in names)
             )
             actual = run(core)
         self.assertEqual(actual.dtype, torch.float32)

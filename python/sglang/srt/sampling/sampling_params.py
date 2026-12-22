@@ -62,6 +62,10 @@ logger = logging.getLogger(__name__)
 # delimiter follows every existing tokenizer/session/disaggregation path
 # without changing the public SamplingParams wire layout.
 REQUEST_REASONING_END_TOKEN_IDS_KEY = "__sglang_reasoning_end_token_ids"
+# custom_params key the engine sets on speculative verify and overlap decode
+# rows (see custom_logit_processor.output_ids_with_uncommitted). Clients must
+# not send it.
+UNCOMMITTED_OUTPUT_IDS_KEY = "__uncommitted_output_ids__"
 MAX_REQUEST_REASONING_END_TOKEN_IDS = 32
 
 
@@ -118,9 +122,21 @@ def set_request_reasoning_end_token_ids(
         type(token_id) is not int or token_id < 0 for token_id in token_ids
     ):
         raise ValueError("reasoning end token IDs must be non-empty integers")
+    _set_custom_param(
+        sampling_params, REQUEST_REASONING_END_TOKEN_IDS_KEY, list(token_ids)
+    )
+
+
+def _set_custom_param(sampling_params: Dict, key: str, value: CustomParamValue) -> None:
     custom_params = dict(sampling_params.get("custom_params") or {})
-    custom_params[REQUEST_REASONING_END_TOKEN_IDS_KEY] = list(token_ids)
+    custom_params[key] = value
     sampling_params["custom_params"] = custom_params
+
+
+def _get_request_flag(
+    custom_params: Optional[Dict[str, CustomParamValue]], key: str
+) -> bool:
+    return isinstance(custom_params, dict) and custom_params.get(key) is True
 
 
 # Private transport, like the reasoning terminator above: the request's grammar
@@ -131,19 +147,54 @@ REQUEST_REASONING_IN_GRAMMAR_KEY = "__sglang_reasoning_in_grammar"
 def get_request_reasoning_in_grammar(
     custom_params: Optional[Dict[str, CustomParamValue]],
 ) -> bool:
-    return (
-        isinstance(custom_params, dict)
-        and custom_params.get(REQUEST_REASONING_IN_GRAMMAR_KEY) is True
-    )
+    return _get_request_flag(custom_params, REQUEST_REASONING_IN_GRAMMAR_KEY)
 
 
 def set_request_reasoning_in_grammar(sampling_params: Dict, enabled: bool) -> None:
     """Mark a request whose grammar also describes the reasoning."""
-    if not enabled:
-        return
-    custom_params = dict(sampling_params.get("custom_params") or {})
-    custom_params[REQUEST_REASONING_IN_GRAMMAR_KEY] = True
-    sampling_params["custom_params"] = custom_params
+    if enabled:
+        _set_custom_param(sampling_params, REQUEST_REASONING_IN_GRAMMAR_KEY, True)
+
+
+# Private transport: the prompt ends inside a reasoning block, as a continued
+# assistant message can, so output continues the reasoning rather than opening it.
+REQUEST_REASONING_OPEN_KEY = "__sglang_reasoning_open"
+
+
+def get_request_reasoning_open(
+    custom_params: Optional[Dict[str, CustomParamValue]],
+) -> bool:
+    return _get_request_flag(custom_params, REQUEST_REASONING_OPEN_KEY)
+
+
+def set_request_reasoning_open(sampling_params: Dict, enabled: bool) -> None:
+    if enabled:
+        _set_custom_param(sampling_params, REQUEST_REASONING_OPEN_KEY, True)
+
+
+# Private transport: how the reasoning format's answer frame (see
+# ``sglang.srt.parser.answer_frame``) shapes this request's grammar. Unset, the
+# frame constrains the answer alone.
+REQUEST_ANSWER_FRAME_KEY = "__sglang_answer_frame"
+# The request offers tools, so the framed turn may end in tool calls instead.
+ANSWER_FRAME_ALLOWS_TOOLS = "allows_tools"
+# The chat template does not tell the model the requested format, which a frame
+# that constrains only the answer relies on, so the grammar is left unframed.
+ANSWER_FRAME_OFF = "off"
+
+
+def get_request_answer_frame(
+    custom_params: Optional[Dict[str, CustomParamValue]],
+) -> Optional[str]:
+    if not isinstance(custom_params, dict):
+        return None
+    mode = custom_params.get(REQUEST_ANSWER_FRAME_KEY)
+    return mode if mode in (ANSWER_FRAME_ALLOWS_TOOLS, ANSWER_FRAME_OFF) else None
+
+
+def set_request_answer_frame(sampling_params: Dict, mode: Optional[str]) -> None:
+    if mode is not None:
+        _set_custom_param(sampling_params, REQUEST_ANSWER_FRAME_KEY, mode)
 
 
 def validate_custom_params(custom_params: Any) -> None:
@@ -153,6 +204,12 @@ def validate_custom_params(custom_params: Any) -> None:
     # msgpack IPC, and custom logit processors read it as a dict.
     try:
         msgspec.convert(custom_params, Dict[str, CustomParamValue])
+        # convert accepts arbitrary Python ints, but scheduler IPC cannot.
+        msgspec.msgpack.encode(custom_params)
+    except OverflowError:
+        raise ValueError(
+            "custom_params integers must be in the MessagePack range [-2**63, 2**64 - 1]"
+        ) from None
     except msgspec.ValidationError as e:
         raise ValueError(
             "custom_params must be an object whose values are scalars, "
@@ -206,11 +263,13 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     skip_special_tokens: bool = True
     spaces_between_special_tokens: bool = True
     no_stop_trim: bool = False
+    ignore_stop_in_reasoning: bool = False
     stream_interval: Optional[int] = None
     logit_bias: Optional[Dict[str, float]] = None
     sampling_seed: Optional[int] = None
     custom_params: Optional[Dict[str, CustomParamValue]] = None
     watermark: Optional[WatermarkRequestConfig] = None
+    stop_token_ids_only: bool = False
 
     # --- Internal fields (populated by __post_init__ or normalize(), not API-facing) ---
     stop_strs: Optional[Union[str, List[str]]] = None  # from stop
@@ -254,6 +313,13 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         )
         self.n = self.n if self.n is not None else 1
         self.ignore_eos = self.ignore_eos if self.ignore_eos is not None else False
+        self.stop_token_ids_only = (
+            self.stop_token_ids_only if self.stop_token_ids_only is not None else False
+        )
+        if self.stop_token_ids_only and (self.ignore_eos or not self.stop_token_ids):
+            raise ValueError(
+                "stop_token_ids_only requires explicit stop_token_ids and ignore_eos=False."
+            )
         self.skip_special_tokens = (
             self.skip_special_tokens if self.skip_special_tokens is not None else True
         )
@@ -264,6 +330,11 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         )
         self.no_stop_trim = (
             self.no_stop_trim if self.no_stop_trim is not None else False
+        )
+        self.ignore_stop_in_reasoning = (
+            self.ignore_stop_in_reasoning
+            if self.ignore_stop_in_reasoning is not None
+            else False
         )
         self.watermark = normalize_watermark_request(self.watermark)
 
@@ -278,8 +349,10 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
             # top_k = 1 means greedy sampling
             self.temperature = 1.0
             self.top_k = 1
-        if self.top_k == -1:
-            self.top_k = TOP_K_ALL  # whole vocabulary
+        if self.top_k == -1 or self.top_k > TOP_K_ALL:
+            # Whole vocabulary. Any top_k above the vocab size means the same
+            # thing, and the sampling table stores top_k as int32.
+            self.top_k = TOP_K_ALL
 
     def verify(self, vocab_size):
         validate_n(self.n)
@@ -356,6 +429,15 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
                     f"{self.sampling_seed}."
                 )
         validate_custom_params(self.custom_params)
+
+        if (
+            isinstance(self.custom_params, dict)
+            and UNCOMMITTED_OUTPUT_IDS_KEY in self.custom_params
+        ):
+            raise ValueError(
+                f"custom_params key {UNCOMMITTED_OUTPUT_IDS_KEY!r} is reserved for "
+                "the engine."
+            )
 
         get_request_reasoning_end_token_ids(
             self.custom_params,

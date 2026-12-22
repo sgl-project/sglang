@@ -48,7 +48,7 @@ The uv steps below use a managed Python installation that includes its developme
 
 Docker includes Python, SGLang, and its dependencies; no separate host Python installation is required.
 
-The docker images are available on Docker Hub at [lmsysorg/sglang](https://hub.docker.com/r/lmsysorg/sglang/tags), built from [Dockerfile](https://github.com/sgl-project/sglang/tree/main/docker).
+The docker images are published under the [lmsysorg](https://hub.docker.com/u/lmsysorg) Docker Hub organization, one repository per image family (see [Docker image repositories](#docker-image-repositories)), built from [Dockerfile](https://github.com/sgl-project/sglang/tree/main/docker).
 Use Linux with a supported NVIDIA GPU, a CUDA 13-compatible driver, [Docker Engine](https://docs.docker.com/engine/install/), and [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). Complete the Toolkit guide's Docker runtime configuration before starting a GPU container.
 
 SGLang images ship a CUDA 13 environment. CUDA 12 images (`-cu12` / `-cu129`) are no longer published; `lmsysorg/sglang:v0.5.19-cu129` is the last CUDA 12 tag.
@@ -66,11 +66,34 @@ docker pull lmsysorg/sglang:latest
 
 The examples use `latest`. To use another image, replace the tag in the pull and run commands:
 
-- Nightly: Built daily from the latest `main`, including changes not yet in a stable release. Choose a tag from the [nightly image list](https://hub.docker.com/r/lmsysorg/sglang/tags?name=nightly).
-- Runtime: A smaller image of the same stable release, with inference dependencies and fewer development utilities. Use the `latest-runtime` tag.
+- Nightly: Built daily from the latest `main`, including changes not yet in a stable release. Use `lmsysorg/sglang-nightly:dev`, or choose a dated tag from the [nightly image list](https://hub.docker.com/r/lmsysorg/sglang-nightly/tags).
+- Runtime: A smaller image of the same stable release, with inference dependencies and fewer development utilities. Use `lmsysorg/sglang-runtime:latest`.
 - AWS EFA: The CUDA 13 images above include the AWS EFA userspace for EFA-enabled EC2 instances. See [AWS EFA](/docs/advanced_features/pd_disaggregation#aws-efa) for the settings that enable it.
 
+If your rolling tag has a CUDA suffix, switch to `lmsysorg/sglang-nightly:dev` for nightly builds or `latest` in the stable or runtime repository to keep receiving updates.
+
 For reproducible deployments, use a specific release or dated nightly tag from [Docker Hub](https://hub.docker.com/r/lmsysorg/sglang/tags).
+
+<a id="docker-image-repositories"></a>
+**Docker image repositories**
+
+Each image family has its own repository under `lmsysorg`:
+
+| Repository | Contents | Example tags |
+|---|---|---|
+| [`lmsysorg/sglang`](https://hub.docker.com/r/lmsysorg/sglang/tags) | Stable CUDA releases (amd64 + arm64) and day-0 model images | `latest`, `vX.Y.Z`, `<model>` |
+| [`lmsysorg/sglang-nightly`](https://hub.docker.com/r/lmsysorg/sglang-nightly/tags) | Nightly CUDA builds of `main` | `dev`, `nightly-dev-<date>-<sha>` |
+| [`lmsysorg/sglang-runtime`](https://hub.docker.com/r/lmsysorg/sglang-runtime/tags) | Stable runtime images | `latest`, `vX.Y.Z` |
+| [`lmsysorg/sglang-rocm`](https://hub.docker.com/r/lmsysorg/sglang-rocm/tags) | Stable AMD ROCm releases | `vX.Y.Z-rocm720-mi35x` |
+| [`lmsysorg/sglang-rocm-nightly`](https://hub.docker.com/r/lmsysorg/sglang-rocm-nightly/tags) | Nightly AMD ROCm builds | `vX.Y.Z-rocm10-mi35x-<date>` |
+| [`lmsysorg/sglang-xpu`](https://hub.docker.com/r/lmsysorg/sglang-xpu/tags) | Stable Intel XPU releases | `vX.Y.Z` |
+| [`lmsysorg/sglang-npu`](https://hub.docker.com/r/lmsysorg/sglang-npu/tags) | Stable Ascend NPU releases | `vX.Y.Z-cann9.2.0-a3` |
+| [`lmsysorg/sglang-npu-nightly`](https://hub.docker.com/r/lmsysorg/sglang-npu-nightly/tags) | Nightly Ascend NPU builds | `main-cann9.2.0-a3` |
+| [`lmsysorg/sglang-cpu`](https://hub.docker.com/r/lmsysorg/sglang-cpu/tags) | Stable CPU releases (Intel Xeon, Arm64) | `vX.Y.Z-xeon`, `vX.Y.Z-arm64` |
+
+<Note>
+This layout starts with **v1.0.1**. Images for versions **earlier than v1.0.1** keep their original paths: every platform's releases stay in `lmsysorg/sglang` with a platform suffix (for example `lmsysorg/sglang:v1.0.0-rocm720-mi35x`, `lmsysorg/sglang:v1.0.0-runtime`, `lmsysorg/sglang:v1.0.0-xpu`, `lmsysorg/sglang:v1.0.0-xeon`, `lmsysorg/sglang:v1.0.0-arm64-cpu`, `lmsysorg/sglang:v1.0.0-cann9.1.0-a3`), and nightly images published before the split stay in `lmsysorg/sglang` (CUDA, NPU) or `lmsysorg/sglang-rocm` (ROCm). Pinned tags in these docs that predate v1.0.1 use those old paths on purpose.
+</Note>
 
 **Start a container**
 
@@ -100,6 +123,10 @@ Use Python 3.11 or higher and a compatible CUDA 13 environment.
 
 SGLang requires CUDA 13. CUDA 12 (`cu129`) wheels and images were retired with the upgrade to PyTorch 2.14, which publishes no CUDA 12.9 builds. SGLang 0.5.19 is the last release with a CUDA 12 lane (PyTorch 2.13).
 
+SGLang is built and tested against PyTorch 2.15 for CUDA 13.4 (`cu134`); see the CUDA 13.2 / 13.4 warning under **Install SGLang** below.
+
+A source checkout installed with uv (`uv pip install -e "python"`) takes the `cu134` build automatically through `[tool.uv.sources]` in `python/pyproject.toml`; pip ignores that table and needs the same `--extra-index-url`.
+
 </Accordion>
 
 **Prepare the environment**
@@ -124,6 +151,16 @@ source .venv/bin/activate
 uv pip install --prerelease=allow sglang
 ```
 
+<Warning>
+**PyPI's PyTorch 2.15 is built for CUDA 13.2, but SGLang is built and tested with CUDA 13.4.** The command above takes PyTorch from PyPI, so you get its CUDA 13.2 build next to SGLang's compiled kernel packages (`sglang-kernel`, `sgl-deep-gemm`, `sgl-deep-ep`, `sgl-flash-mla`, `sgl-fa3`), which are built with CUDA 13.4. CI does not test that combination. PyTorch's CUDA 13.4 build is only on the PyTorch index, so add it to install the stack CI tests:
+
+```bash Command
+uv pip install --prerelease=allow --index-strategy unsafe-best-match --extra-index-url https://download.pytorch.org/whl/cu134 sglang
+```
+
+To check which build you have, run `python -c "import torch; print(torch.__version__, torch.version.cuda)"`. The tested stack prints `2.15.0+cu134 13.4`; PyPI's build prints `2.15.0 13.2`.
+</Warning>
+
 <Accordion title="Why --prerelease=allow?">
 
 Some of SGLang's dependencies only publish pre-releases on PyPI, so without `--prerelease=allow` uv older than 0.12.0 silently installs SGLang 0.5.9. On [uv 0.12.0](https://github.com/astral-sh/uv/releases/tag/0.12.0) and newer the flag is a harmless no-op.
@@ -134,7 +171,7 @@ Some of SGLang's dependencies only publish pre-releases on PyPI, so without `--p
 To pick up the latest features and fixes before the next stable release, install a nightly build. Nightly wheels are built from the latest `main` and published to the SGLang wheel index. Add that index with `--extra-index-url`, and combine `--prerelease=allow` with `--index-strategy unsafe-best-match` so uv considers the nightly (pre-release) version alongside PyPI:
 
 ```bash Command
-uv pip install --prerelease=allow --index-strategy unsafe-best-match --extra-index-url https://docs.sglang.ai/whl/cu130/ sglang
+uv pip install --prerelease=allow --index-strategy unsafe-best-match --extra-index-url https://docs.sglang.io/whl/cu130/ sglang
 ```
 
 </Accordion>
@@ -143,10 +180,10 @@ uv pip install --prerelease=allow --index-strategy unsafe-best-match --extra-ind
 
 Some GEMM backends ship as optional packages because they are published outside PyPI or target a single GPU generation. The official Docker image installs them when a compatible wheel exists; outside Docker, install the package into the same environment as SGLang.
 
-For example, the HALOps MXFP8 dense GEMM backend (`--fp8-gemm-backend halops`, Blackwell SM100) is published on PaddlePaddle's CUDA 13.2 package page:
+For example, the HALOps MXFP8 dense GEMM backend (`--fp8-gemm-backend halops`, Blackwell SM100), which also serves the DSA prefill top-k under `SGLANG_OPT_USE_PREFILL_LITE_TOPK=1` where the in-repo kernel does not (FlashIndexer's 8 heads, MXFP4 index keys), is published on PaddlePaddle's CUDA 13.2 package page:
 
 ```bash Command
-uv pip install halops==0.1.0 \
+uv pip install halops==0.2.0 \
   -f https://www.paddlepaddle.org.cn/packages/stable/cu132/halops/
 ```
 

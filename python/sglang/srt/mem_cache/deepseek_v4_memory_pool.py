@@ -242,11 +242,19 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
         )
         if mode == "auto" and not supported:
             return KVLayout.V4, None
-        if not supported or mode == "v41_new":
+        if not supported:
             raise ValueError(
-                "V4.1 KV layouts on HIP require gfx950 with aiter_sparse attention, "
-                "which reads the block-split v41 layout"
+                "V4.1 KV layouts on HIP require gfx950 with aiter_sparse attention"
             )
+        if mode == "v41_new":
+            # read only by aiter's opus mla_sparse_prefill_v41 (opus_v41_attention_hip)
+            from sglang.kernels.ops.attention.dsv4.opus_v41_attention_hip import (
+                aiter_mla_sparse_prefill_v41,
+            )
+
+            aiter_mla_sparse_prefill_v41()
+
+            return KVLayout.V41_NEW, option
         return KVLayout.V41, option
     if mode == "auto" and not is_sm100:
         return KVLayout.V4, None
@@ -1375,6 +1383,15 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         self._init_compressed_layer_mapping()
 
         self._init_paged_compress_states(enable_memory_saver)
+
+    @property
+    def supports_decode_radix_cache(self) -> bool:
+        """Whether the decode radix cache can share prefix pages in this layout.
+
+        ``SpeculativeAlgorithm.supports_decode_radix_cache()`` separately checks
+        whether the prefix tree accounts for the draft model's KV.
+        """
+        return getattr(self, "_unified_kv", False)
 
     def get_unified_kv(self, layer_id: int) -> torch.Tensor:
         # Under HiCache the compressed region is loaded H->D per layer; wait for this
