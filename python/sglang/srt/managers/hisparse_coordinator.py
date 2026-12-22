@@ -844,6 +844,14 @@ class HiSparseCoordinator:
 
         self._rdma_0sm = None
         self._rdma_0sm_mode_cfg = os.environ.get("SGLANG_HISPARSE_0SM_MODE", "").strip()
+        self._anchor_hit_locs = None
+        self._anchor_hit_lens = None
+        self._anchor_hit_lens_safe = None
+        self._anchor_miss_locs = None
+        self._anchor_miss_lens = None
+        self._anchor_miss_lens_safe = None
+        self._skip_os_slot = {}
+        self._skip_os_anchor = {}
         _max_grp_sz = (
             max((len(g) for g in self._prefetch_groups.values()), default=0)
             if self.enable_prefetch
@@ -928,6 +936,40 @@ class HiSparseCoordinator:
                     _d.numel() * _d.element_size(),
                 )
             self._rdma_0sm = _eng
+            if self._rdma_0sm_mode_cfg in (
+                "v11_online_softmax",
+                "v11_direct_staging",
+                "online_softmax",
+                "direct_staging",
+            ):
+                _spec_steps = max(4, int(getattr(self.spec_swap, "num_steps", 1) or 1))
+                _max_rows = max_num_req_slots * _spec_steps
+                self._anchor_hit_locs = torch.empty(
+                    (_max_rows, self.top_k), dtype=torch.int32, device=self.device
+                )
+                self._anchor_hit_lens = torch.zeros(
+                    (_max_rows,), dtype=torch.int32, device=self.device
+                )
+                self._anchor_hit_lens_safe = torch.ones(
+                    (_max_rows,), dtype=torch.int32, device=self.device
+                )
+                self._anchor_miss_locs = torch.empty(
+                    (_max_rows, self.top_k), dtype=torch.int32, device=self.device
+                )
+                self._anchor_miss_lens = torch.zeros(
+                    (_max_rows,), dtype=torch.int32, device=self.device
+                )
+                self._anchor_miss_lens_safe = torch.ones(
+                    (_max_rows,), dtype=torch.int32, device=self.device
+                )
+                self._skip_os_max_k = int(
+                    os.environ.get("SGLANG_HISPARSE_SKIP_ONLINE_SOFTMAX_MAX_K", "1")
+                )
+                for _anchor_lid, _grp in self._prefetch_groups.items():
+                    for _k_idx, _slid in enumerate(_grp):
+                        if _k_idx < self._skip_os_max_k:
+                            self._skip_os_slot[_slid] = 1 + _k_idx
+                            self._skip_os_anchor[_slid] = _anchor_lid
             logger.info(
                 "[HiSparse 0-SM GDR v11] Initialized mode=%s dev=%d nic=%s cpu=%d qps=%d layers=%d",
                 self._rdma_0sm_mode_cfg,
@@ -1659,6 +1701,7 @@ class HiSparseCoordinator:
         With prefetch enabled, anchors swap in synchronously (recording the miss
         plan) and prefetch their skip layers' copies; skip layers just wait.
         """
+        self.join_deferred_scatter()
         if self._pool_layer_index is not None:
             layer_id = self._pool_layer_index[layer_id]
         if not self.enable_prefetch:
@@ -1666,7 +1709,14 @@ class HiSparseCoordinator:
             if (
                 rdma_eng is not None
                 and getattr(self, "_rdma_0sm_mode_cfg", "")
-                in ("v11_sync", "v11_online_softmax", "v11_direct_staging", "sync", "online_softmax", "direct_staging")
+                in (
+                    "v11_sync",
+                    "v11_online_softmax",
+                    "v11_direct_staging",
+                    "sync",
+                    "online_softmax",
+                    "direct_staging",
+                )
                 and top_k_result.ndim in (2, 3)
             ):
                 num_reqs = req_pool_indices.size(0)
@@ -1707,7 +1757,19 @@ class HiSparseCoordinator:
         group = self._prefetch_groups.get(layer_id)
         rdma_eng = getattr(self, "_rdma_0sm", None)
         rdma_cfg = getattr(self, "_rdma_0sm_mode_cfg", "")
-        if rdma_eng is not None and rdma_cfg in ("v11_sync", "v11_online_softmax", "v11_direct_staging", "sync", "online_softmax", "direct_staging") and top_k_result.ndim in (2, 3):
+        if (
+            rdma_eng is not None
+            and rdma_cfg
+            in (
+                "v11_sync",
+                "v11_online_softmax",
+                "v11_direct_staging",
+                "sync",
+                "online_softmax",
+                "direct_staging",
+            )
+            and top_k_result.ndim in (2, 3)
+        ):
             # Pure 0-SM GDR for ALL layers (Anchor + Skip group)!
             anchor_locs = self._run_swap_in_kernel(
                 req_pool_indices,
@@ -1753,6 +1815,171 @@ class HiSparseCoordinator:
                         self.prefetch_stream
                     )
         return anchor_locs
+
+    def _map_layer_id(self, layer_id: int) -> int:
+        if self._pool_layer_index is not None:
+            return self._pool_layer_index[layer_id]
+        return layer_id
+
+    def should_use_anchor_online_softmax(self, layer_id: int, top_k_result: torch.Tensor) -> bool:
+        if getattr(self, "_rdma_0sm", None) is None:
+            return False
+        if getattr(self, "_rdma_0sm_mode_cfg", "") not in (
+            "v11_online_softmax",
+            "v11_direct_staging",
+            "online_softmax",
+            "direct_staging",
+        ):
+            return False
+        if top_k_result is None or top_k_result.ndim not in (2, 3):
+            return False
+        num_rows = top_k_result.shape[0] * (top_k_result.shape[1] if top_k_result.ndim == 3 else 1)
+        if self._anchor_hit_locs is None or num_rows > self._anchor_hit_locs.shape[0]:
+            return False
+        layer_id = self._map_layer_id(layer_id)
+        if self.enable_prefetch and self._is_shared_index_layer[layer_id]:
+            return False
+        if top_k_result.shape[0] < int(os.environ.get("SGLANG_HISPARSE_ONLINE_SOFTMAX_MIN_REQS", "16")):
+            return False
+        return True
+
+    def is_anchor_direct_staging(self) -> bool:
+        return getattr(self, "_rdma_0sm_mode_cfg", "") in (
+            "v11_direct_staging",
+            "direct_staging",
+        )
+
+    def get_anchor_stage_kv_tensor(self) -> torch.Tensor:
+        return self._rdma_0sm.get_stage_tensor(0)
+
+    def get_stage_kv_tensor(self, slot_idx: int) -> torch.Tensor:
+        return self._rdma_0sm.get_stage_tensor(slot_idx)
+
+    def should_use_skip_online_softmax(self, layer_id: int, top_k_result: torch.Tensor) -> bool:
+        if getattr(self, "_rdma_0sm", None) is None:
+            return False
+        if not self.is_anchor_direct_staging():
+            return False
+        if top_k_result is None or top_k_result.ndim not in (2, 3):
+            return False
+        layer_id = self._map_layer_id(layer_id)
+        if not (self.enable_prefetch and self._is_shared_index_layer[layer_id]):
+            return False
+        if layer_id not in getattr(self, "_skip_os_slot", {}):
+            return False
+        if top_k_result.shape[0] < int(os.environ.get("SGLANG_HISPARSE_ONLINE_SOFTMAX_MIN_REQS", "16")):
+            return False
+        return True
+
+    def get_skip_os_slot(self, layer_id: int) -> int:
+        return self._skip_os_slot[self._map_layer_id(layer_id)]
+
+    def get_skip_os_anchor(self, layer_id: int) -> int:
+        return self._skip_os_anchor[self._map_layer_id(layer_id)]
+
+    def wait_slot_only(self, slot_idx: int) -> None:
+        self._rdma_0sm.wait_slot_only_0sm(slot_idx)
+
+    def deferred_slot_scatter(self, slot_idx: int, layer_id: int) -> None:
+        layer_id = self._map_layer_id(layer_id)
+        if layer_id >= len(self._is_shared_index_layer) - 1:
+            self._rdma_0sm.scatter_slot_only(slot_idx, layer_id, False)
+        else:
+            self._rdma_0sm.scatter_slot_deferred_async(slot_idx, layer_id)
+
+    def begin_anchor_online_softmax(
+        self,
+        req_pool_indices: torch.Tensor,
+        compressed_seq_lens: torch.Tensor,
+        top_k_result: torch.Tensor,
+        layer_id: int,
+    ):
+        self.join_deferred_scatter()
+        layer_id = self._map_layer_id(layer_id)
+        num_reqs = req_pool_indices.size(0)
+        num_steps = top_k_result.shape[1] if top_k_result.ndim == 3 else 1
+        num_rows = num_reqs * num_steps
+        group = self._prefetch_groups.get(layer_id) if self.enable_prefetch else None
+        anchor_locs = self._run_swap_in_kernel(
+            req_pool_indices,
+            compressed_seq_lens,
+            top_k_result,
+            layer_id,
+            record_plan=True,
+            force_skip_io=True,
+        )
+        anchor_locs_2d = anchor_locs.view(num_rows, self.top_k)
+        hit_locs = self._anchor_hit_locs[:num_rows]
+        hit_lens = self._anchor_hit_lens[:num_rows]
+        hit_lens_safe = self._anchor_hit_lens_safe[:num_rows]
+        miss_locs = self._anchor_miss_locs[:num_rows]
+        miss_lens = self._anchor_miss_lens[:num_rows]
+        miss_lens_safe = self._anchor_miss_lens_safe[:num_rows]
+        all_layers = [layer_id] + (list(group) if group else [])
+        cur_stream = device_module.current_stream()
+        direct_st = self.is_anchor_direct_staging()
+        self._rdma_0sm.anchor_split_enqueue_0sm(
+            self._miss_src[:num_reqs],
+            self._miss_dst[:num_reqs],
+            self._miss_count[:num_reqs],
+            self.num_real_reqs,
+            anchor_locs_2d,
+            hit_locs,
+            hit_lens,
+            miss_locs,
+            miss_lens,
+            all_layers,
+            direct_st,
+            num_steps,
+            hit_lens_safe,
+            miss_lens_safe,
+        )
+        if group:
+            _skip_os_map = getattr(self, "_skip_os_slot", {}) if direct_st else {}
+            _non_os_skips = [(k, sl) for k, sl in enumerate(group) if sl not in _skip_os_map]
+            if _non_os_skips:
+                self.prefetch_stream.wait_stream(cur_stream)
+                with device_module.stream(self.prefetch_stream):
+                    for k, skip_layer in _non_os_skips:
+                        self._rdma_0sm.skip_layer_wait_and_scatter_0sm(1 + k, skip_layer, False)
+                        self._prefetch_events[self._prefetch_slot[skip_layer]].record(
+                            self.prefetch_stream
+                        )
+        return hit_locs, hit_lens, hit_lens_safe, miss_locs, miss_lens, miss_lens_safe
+
+    def finish_anchor_wait_and_scatter(self, layer_id: int) -> None:
+        layer_id = self._map_layer_id(layer_id)
+        if self.is_anchor_direct_staging():
+            self._rdma_0sm.wait_slot_only_0sm(0)
+        else:
+            self._rdma_0sm.skip_layer_wait_and_scatter_0sm(0, layer_id, True)
+
+    def join_deferred_scatter(self) -> None:
+        rdma_eng = getattr(self, "_rdma_0sm", None)
+        if rdma_eng is not None and self.is_anchor_direct_staging():
+            rdma_eng.join_deferred_scatter()
+
+    def deferred_anchor_scatter(self, layer_id: int) -> None:
+        layer_id = self._map_layer_id(layer_id)
+        if self.is_anchor_direct_staging():
+            if layer_id >= len(self._is_shared_index_layer) - 1:
+                self._rdma_0sm.scatter_slot_only(0, layer_id, True)
+            else:
+                self._rdma_0sm.scatter_slot_deferred_async(0, layer_id)
+
+    def merge_anchor_online_softmax(
+        self,
+        o_hit: torch.Tensor,
+        lse_hit: torch.Tensor,
+        o_miss: torch.Tensor,
+        lse_miss: torch.Tensor,
+        o_out: torch.Tensor,
+        hit_lens: torch.Tensor,
+        miss_lens: torch.Tensor,
+    ) -> None:
+        self._rdma_0sm.online_softmax_lse_merge(
+            o_hit, lse_hit, o_miss, lse_miss, o_out, hit_lens, miss_lens
+        )
 
 
 class _RequestState(msgspec.Struct, kw_only=True):

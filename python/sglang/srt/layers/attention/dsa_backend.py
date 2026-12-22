@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -3189,6 +3190,51 @@ class DeepseekSparseAttnBackend(
                 assert topk_indices is not None
                 grouped_topk_indices = topk_indices.view(num_reqs, num_steps, -1)
                 assert metadata.dsa_seqlens_expanded is not None
+                if (
+                    dsa_impl == "flashmla_kv"
+                    and not self.dsa_shards_index_k
+                    and layer.v_head_dim == 512
+                    and q_nope.dtype == torch.bfloat16
+                    and metadata.dsa_cache_seqlens_int32.shape[0] == q_nope.shape[0]
+                    and self.hisparse_coordinator.should_use_anchor_online_softmax(
+                        layer.layer_id, grouped_topk_indices
+                    )
+                ):
+                    if q_rope is not None:
+                        q_all = self._flashmla_kv_q(q_nope, q_rope)
+                    return self._forward_flashmla_kv_online_softmax_anchor(
+                        q_all=q_all,
+                        kv_cache=kv_cache,
+                        v_head_dim=layer.v_head_dim,
+                        sm_scale=layer.scaling,
+                        layer=layer,
+                        metadata=metadata,
+                        forward_batch=forward_batch,
+                        topk_indices=grouped_topk_indices,
+                        compressed_seq_lens=metadata.dsa_seqlens_expanded,
+                    )
+                if (
+                    dsa_impl == "flashmla_kv"
+                    and not self.dsa_shards_index_k
+                    and layer.v_head_dim == 512
+                    and q_nope.dtype == torch.bfloat16
+                    and metadata.dsa_cache_seqlens_int32.shape[0] == q_nope.shape[0]
+                    and self.hisparse_coordinator.should_use_skip_online_softmax(
+                        layer.layer_id, grouped_topk_indices
+                    )
+                    and self._is_skip_os_state_valid(layer.layer_id)
+                ):
+                    if q_rope is not None:
+                        q_all = self._flashmla_kv_q(q_nope, q_rope)
+                    return self._forward_flashmla_kv_online_softmax_skip(
+                        q_all=q_all,
+                        kv_cache=kv_cache,
+                        v_head_dim=layer.v_head_dim,
+                        sm_scale=layer.scaling,
+                        layer=layer,
+                        metadata=metadata,
+                    )
+                self._last_anchor_os_state = None
                 page_table_1 = self.hisparse_coordinator.swap_in_selected_pages(
                     forward_batch.req_pool_indices,
                     metadata.dsa_seqlens_expanded,
@@ -3547,6 +3593,50 @@ class DeepseekSparseAttnBackend(
             topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
 
         if self.hisparse_coordinator is not None:
+            if (
+                dsa_impl == "flashmla_kv"
+                and not self.dsa_shards_index_k
+                and layer.v_head_dim == 512
+                and q_nope.dtype == torch.bfloat16
+                and metadata.dsa_cache_seqlens_int32.shape[0] == q_nope.shape[0]
+                and self.hisparse_coordinator.should_use_anchor_online_softmax(
+                    layer.layer_id, topk_indices
+                )
+            ):
+                if q_rope is not None:
+                    q_all = self._flashmla_kv_q(q_nope, q_rope)
+                return self._forward_flashmla_kv_online_softmax_anchor(
+                    q_all=q_all,
+                    kv_cache=kv_cache,
+                    v_head_dim=layer.v_head_dim,
+                    sm_scale=layer.scaling,
+                    layer=layer,
+                    metadata=metadata,
+                    forward_batch=forward_batch,
+                    topk_indices=topk_indices,
+                )
+            if (
+                dsa_impl == "flashmla_kv"
+                and not self.dsa_shards_index_k
+                and layer.v_head_dim == 512
+                and q_nope.dtype == torch.bfloat16
+                and metadata.dsa_cache_seqlens_int32.shape[0] == q_nope.shape[0]
+                and self.hisparse_coordinator.should_use_skip_online_softmax(
+                    layer.layer_id, topk_indices
+                )
+                and self._is_skip_os_state_valid(layer.layer_id)
+            ):
+                if q_rope is not None:
+                    q_all = self._flashmla_kv_q(q_nope, q_rope)
+                return self._forward_flashmla_kv_online_softmax_skip(
+                    q_all=q_all,
+                    kv_cache=kv_cache,
+                    v_head_dim=layer.v_head_dim,
+                    sm_scale=layer.scaling,
+                    layer=layer,
+                    metadata=metadata,
+                )
+            self._last_anchor_os_state = None
             page_table_1 = self.hisparse_coordinator.swap_in_selected_pages(
                 forward_batch.req_pool_indices,
                 forward_batch.seq_lens,
@@ -4476,6 +4566,308 @@ class DeepseekSparseAttnBackend(
         ):
             out[real:].zero_()
         return out
+
+    def _is_skip_os_state_valid(self, layer_id: int) -> bool:
+        state = getattr(self, "_last_anchor_os_state", None)
+        if state is None:
+            return False
+        expected_anchor = self.hisparse_coordinator.get_skip_os_anchor(layer_id)
+        return state[-1] == expected_anchor
+
+    def _precompute_os_flashmla_meta(
+        self,
+        q: torch.Tensor,
+        indices: torch.Tensor,
+        topk_length: torch.Tensor,
+    ):
+        sched_meta = self._call_get_mla_metadata()[0]
+        if os.environ.get("SGLANG_HISPARSE_OS_PRECOMPUTE_META", "1") != "1":
+            return sched_meta
+        sched_mode = os.environ.get("SGLANG_HISPARSE_OS_SCHED_MODE", "windowed").strip()
+        fn_info = getattr(self, "_os_sched_meta_fn", False)
+        if fn_info is False:
+            try:
+                from sglang.kernels.ops.attention import flash_mla_interface
+                from sglang.kernels.ops.attention.dsv4.flashmla_sched_meta import (
+                    META_INTS,
+                    flashmla_sched_meta,
+                )
+                from sglang.srt.layers.attention.deepseek_v4_backend import (
+                    _FLASHMLA_SCHED_BLOCK_SIZE_N,
+                    _FLASHMLA_SCHED_FIXED_OVERHEAD,
+                    _fast_flashmla_sched_shape,
+                    _num_sms,
+                )
+                fn_info = (
+                    flash_mla_interface,
+                    flashmla_sched_meta,
+                    META_INTS,
+                    _FLASHMLA_SCHED_BLOCK_SIZE_N,
+                    _FLASHMLA_SCHED_FIXED_OVERHEAD,
+                    _fast_flashmla_sched_shape,
+                    _num_sms,
+                )
+            except Exception:
+                fn_info = None
+            self._os_sched_meta_fn = fn_info
+        if fn_info is not None:
+            (
+                flash_mla_interface,
+                flashmla_sched_meta,
+                META_INTS,
+                block_size_n,
+                fixed_overhead,
+                fast_shape_fn,
+                num_sms_fn,
+            ) = fn_info
+            if fast_shape_fn(q):
+                b, s_q = q.shape[0], q.shape[1]
+                if hasattr(flash_mla_interface, "supports_native_heads") and flash_mla_interface.supports_native_heads():
+                    num_sm_parts = flash_mla_interface.sparse_decode_num_sm_parts(
+                        b, s_q, q.shape[2]
+                    )
+                else:
+                    num_sm_parts = max(num_sms_fn(q.device.index) // s_q, 1)
+                if 4 * (5 * b + 1 + num_sm_parts * META_INTS) <= 48 * 1024:
+                    meta = torch.empty(
+                        (num_sm_parts, META_INTS), dtype=torch.int32, device=q.device
+                    )
+                    num_splits = torch.empty(
+                        (b + 1,), dtype=torch.int32, device=q.device
+                    )
+                    flashmla_sched_meta(
+                        meta,
+                        num_splits,
+                        topk_length=topk_length,
+                        extra_topk_length=None,
+                        block_size_n=block_size_n,
+                        fixed_overhead_num_blocks=fixed_overhead,
+                        topk=indices.shape[-1],
+                        extra_topk=0,
+                        schedule=sched_mode,
+                    )
+                    sched_meta.tile_scheduler_metadata = meta
+                    sched_meta.num_splits = num_splits
+        return sched_meta
+
+    def _forward_flashmla_kv_online_softmax_anchor(
+        self,
+        q_all: torch.Tensor,
+        kv_cache: torch.Tensor,
+        v_head_dim: int,
+        sm_scale: float,
+        layer,
+        metadata: DSAMetadata,
+        forward_batch: ForwardBatch,
+        topk_indices: torch.Tensor,
+        compressed_seq_lens: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        coord = self.hisparse_coordinator
+        seq_lens_in = compressed_seq_lens if compressed_seq_lens is not None else forward_batch.seq_lens
+        # 1. Start 0-SM GDR immediately & build compact hit/miss locs + safe lengths (zero clamp kernels)
+        (
+            hit_locs, hit_lens, hit_lens_safe,
+            miss_locs, miss_lens, miss_lens_safe,
+        ) = coord.begin_anchor_online_softmax(
+            forward_batch.req_pool_indices,
+            seq_lens_in,
+            topk_indices,
+            layer.layer_id,
+        )
+
+        cache_seqlens = metadata.dsa_cache_seqlens_int32
+        num_q_heads = layer.tp_q_head_num
+        target_q_heads = self.flashmla_kv_num_q_heads
+        prepadded = q_all.dim() == 3 and q_all.shape[1] == target_q_heads
+        q_all = q_all.view(
+            -1, 1, target_q_heads if prepadded else num_q_heads, layer.head_dim
+        )
+        B = q_all.shape[0]
+        if prepadded:
+            q_input = q_all
+        elif target_q_heads != num_q_heads:
+            q_input = q_all.new_zeros(B, 1, target_q_heads, q_all.shape[3])
+            q_input[:, :, :num_q_heads, :] = q_all
+        else:
+            q_input = q_all
+
+        kv_cache_4d = kv_cache.view(-1, self.physical_page_size, 1, self.kv_cache_dim)
+        if not self.dsa_kv_cache_store_fp8:
+            kv_cache_4d = quantize_k_cache(kv_cache_4d, scale_ue8m0=self.kv_scale_ue8m0)
+
+        empty_bt = torch.empty((B, 0), dtype=torch.int32, device=q_all.device)
+        hit_indices = hit_locs.unsqueeze(1)
+        miss_indices = miss_locs.unsqueeze(1)
+        tile_meta_hit = self._precompute_os_flashmla_meta(
+            q_input, hit_indices, hit_lens_safe
+        )
+
+        # 2. Pass 1: FlashMLA(Hit) — overlapped with 0-SM RDMA transfer of misses!
+        o_hit, lse_hit = self._call_flash_mla_with_kvcache(
+            q=q_input,
+            k_cache=kv_cache_4d,
+            cache_seqlens=cache_seqlens,
+            head_dim_v=v_head_dim,
+            tile_scheduler_metadata=tile_meta_hit,
+            num_splits=None,
+            topk_length=hit_lens_safe,
+            softmax_scale=sm_scale,
+            indices=hit_indices,
+            block_table=empty_bt,
+            is_fp8_kvcache=True,
+            kv_format=self.flashmla_kv_format,
+        )
+
+        # Precompute miss split-KV schedule BEFORE cuStreamWaitValue32 so it overlaps with RDMA wait!
+        tile_meta_miss = self._precompute_os_flashmla_meta(
+            q_input, miss_indices, miss_lens_safe
+        )
+
+        # Save anchor split + FlashMLASchedMeta objects for zero-metadata-overhead Skip L1 reuse!
+        self._last_anchor_os_state = (
+            hit_locs, hit_lens, hit_lens_safe,
+            miss_locs, miss_lens, miss_lens_safe,
+            tile_meta_hit, tile_meta_miss,
+            coord._map_layer_id(layer.layer_id),
+        )
+
+        # 3. 0-SM hardware wait (direct staging: cuStreamWaitValue32 only, zero sync scatter!)
+        coord.finish_anchor_wait_and_scatter(layer.layer_id)
+
+        # 4. Pass 2: FlashMLA(Miss) — direct staging reads directly from contiguous d_stage[0]!
+        if coord.is_anchor_direct_staging():
+            miss_kv_4d = coord.get_anchor_stage_kv_tensor().view(
+                -1, self.physical_page_size, 1, self.kv_cache_dim
+            )
+        else:
+            miss_kv_4d = kv_cache_4d
+
+        o_miss, lse_miss = self._call_flash_mla_with_kvcache(
+            q=q_input,
+            k_cache=miss_kv_4d,
+            cache_seqlens=cache_seqlens,
+            head_dim_v=v_head_dim,
+            tile_scheduler_metadata=tile_meta_miss,
+            num_splits=None,
+            topk_length=miss_lens_safe,
+            softmax_scale=sm_scale,
+            indices=miss_indices,
+            block_table=empty_bt,
+            is_fp8_kvcache=True,
+            kv_format=self.flashmla_kv_format,
+        )
+
+        # 5. ~2us vectorized bf16x2 Online Softmax LSE Merge (zero overflow)
+        o_out = torch.empty((B, num_q_heads, v_head_dim), dtype=o_hit.dtype, device=o_hit.device)
+        coord.merge_anchor_online_softmax(
+            o_hit.view(B, target_q_heads, v_head_dim),
+            lse_hit.view(B, target_q_heads),
+            o_miss.view(B, target_q_heads, v_head_dim),
+            lse_miss.view(B, target_q_heads),
+            o_out,
+            hit_lens,
+            miss_lens,
+        )
+
+        # 6. Deferred async local HBM scatter on side stream overlapped with o_proj + MoE!
+        if coord.is_anchor_direct_staging():
+            coord.deferred_anchor_scatter(layer.layer_id)
+
+        return o_out.view(B, 1, num_q_heads, v_head_dim)
+
+    def _forward_flashmla_kv_online_softmax_skip(
+        self,
+        q_all: torch.Tensor,
+        kv_cache: torch.Tensor,
+        v_head_dim: int,
+        sm_scale: float,
+        layer,
+        metadata: DSAMetadata,
+    ) -> torch.Tensor:
+        coord = self.hisparse_coordinator
+        slot_idx = coord.get_skip_os_slot(layer.layer_id)
+        (
+            hit_locs, hit_lens, hit_lens_safe,
+            miss_locs, miss_lens, miss_lens_safe,
+            tile_meta_hit, tile_meta_miss,
+            _anchor_lid,
+        ) = self._last_anchor_os_state
+
+        cache_seqlens = metadata.dsa_cache_seqlens_int32
+        num_q_heads = layer.tp_q_head_num
+        target_q_heads = self.flashmla_kv_num_q_heads
+        prepadded = q_all.dim() == 3 and q_all.shape[1] == target_q_heads
+        q_all = q_all.view(
+            -1, 1, target_q_heads if prepadded else num_q_heads, layer.head_dim
+        )
+        B = q_all.shape[0]
+        if prepadded:
+            q_input = q_all
+        elif target_q_heads != num_q_heads:
+            q_input = q_all.new_zeros(B, 1, target_q_heads, q_all.shape[3])
+            q_input[:, :, :num_q_heads, :] = q_all
+        else:
+            q_input = q_all
+
+        kv_cache_4d = kv_cache.view(-1, self.physical_page_size, 1, self.kv_cache_dim)
+        if not self.dsa_kv_cache_store_fp8:
+            kv_cache_4d = quantize_k_cache(kv_cache_4d, scale_ue8m0=self.kv_scale_ue8m0)
+        empty_bt = torch.empty((B, 0), dtype=torch.int32, device=q_all.device)
+
+        # 1. Pass 1: FlashMLA(Hit) — REUSES Anchor tile_meta_hit (0 metadata cost!) & overlaps Skip RDMA!
+        o_hit, lse_hit = self._call_flash_mla_with_kvcache(
+            q=q_input,
+            k_cache=kv_cache_4d,
+            cache_seqlens=cache_seqlens,
+            head_dim_v=v_head_dim,
+            tile_scheduler_metadata=tile_meta_hit,
+            num_splits=None,
+            topk_length=hit_lens_safe,
+            softmax_scale=sm_scale,
+            indices=hit_locs.unsqueeze(1),
+            block_table=empty_bt,
+            is_fp8_kvcache=True,
+            kv_format=self.flashmla_kv_format,
+        )
+
+        # 2. 0-SM hardware wait for THIS skip layer's RDMA slot (ZERO sync hbm_scatter!)
+        coord.wait_slot_only(slot_idx)
+
+        # 3. Pass 2: FlashMLA(Miss) directly from d_stage[slot_idx] — REUSES Anchor tile_meta_miss!
+        miss_kv_4d = coord.get_stage_kv_tensor(slot_idx).view(
+            -1, self.physical_page_size, 1, self.kv_cache_dim
+        )
+        o_miss, lse_miss = self._call_flash_mla_with_kvcache(
+            q=q_input,
+            k_cache=miss_kv_4d,
+            cache_seqlens=cache_seqlens,
+            head_dim_v=v_head_dim,
+            tile_scheduler_metadata=tile_meta_miss,
+            num_splits=None,
+            topk_length=miss_lens_safe,
+            softmax_scale=sm_scale,
+            indices=miss_locs.unsqueeze(1),
+            block_table=empty_bt,
+            is_fp8_kvcache=True,
+            kv_format=self.flashmla_kv_format,
+        )
+
+        # 4. Ultra-fast uint4 128-bit Online Softmax LSE Merge
+        o_out = torch.empty((B, num_q_heads, v_head_dim), dtype=o_hit.dtype, device=o_hit.device)
+        coord.merge_anchor_online_softmax(
+            o_hit.view(B, target_q_heads, v_head_dim),
+            lse_hit.view(B, target_q_heads),
+            o_miss.view(B, target_q_heads, v_head_dim),
+            lse_miss.view(B, target_q_heads),
+            o_out,
+            hit_lens,
+            miss_lens,
+        )
+
+        # 5. Deferred async HBM scatter on async_scatter_stream overlapped with o_proj + MoE!
+        coord.deferred_slot_scatter(slot_idx, layer.layer_id)
+
+        return o_out.view(B, 1, num_q_heads, v_head_dim)
 
     def _forward_standard_mha(
         self,
