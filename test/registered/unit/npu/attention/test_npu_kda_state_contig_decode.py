@@ -72,18 +72,22 @@ def _run(steps: int, *, dedicated: bool) -> tuple[torch.Tensor, torch.Tensor]:
     for step in range(steps):
         inputs = _decode_inputs(step)
         if dedicated:
+            # The dedicated kernel's decode contract is [B, T=1, ...]
+            # (one token per sequence, B = number of sequences), while the
+            # shared kernel takes the varlen [1, total_tokens, ...] layout.
+            # The underlying memory is identical, so a plain view adapts.
             out = kda_decode_arch35(
-                inputs["q"],
-                inputs["k"],
-                inputs["v"],
-                inputs["a"],
-                inputs["b"],
+                inputs["q"].view(-1, 1, H, K),
+                inputs["k"].view(-1, 1, H, K),
+                inputs["v"].view(-1, 1, HV, V),
+                inputs["a"].view(-1, 1, HV * K),
+                inputs["b"].view(-1, 1, HV),
                 A_log=inputs["A_log"],
                 dt_bias=inputs["dt_bias"],
                 ssm_states=state,
                 cache_indices=indices,
                 query_start_loc=inputs["cu_seqlens"],
-            )
+            ).view(1, -1, HV, V)
         else:
             out = fused_sigmoid_gating_delta_rule_update(
                 **inputs,
@@ -122,34 +126,45 @@ def test_dedicated_kernel_matches_shared_default():
 
 def test_dedicated_kernel_safe_gate_matches_shared():
     """The safe gate (lower_bound) path matches the shared kernel too."""
-    state = _initial_state()
-    indices = torch.tensor(ACTIVE_SLOTS[:N_ACTIVE], dtype=torch.int32, device="npu")
+    # Full index list (active + -1 padding) to match the varlen batch:
+    # query_start_loc covers all 8 rows, so cache_indices must have one
+    # entry per row; a truncated list would make the kernels read past it.
+    indices = torch.tensor(ACTIVE_SLOTS, dtype=torch.int32, device="npu")
     inputs = _decode_inputs(0)
 
+    # Both kernels update the state pool in place, so each path gets its
+    # own copy of the same initial state; sharing one tensor would make the
+    # second run read the first run's updated state.
+    dedicated_state = _initial_state()
+    shared_state = _initial_state()
+
     dedicated_out = kda_decode_arch35(
-        inputs["q"],
-        inputs["k"],
-        inputs["v"],
-        inputs["a"],
-        inputs["b"],
+        inputs["q"].view(-1, 1, H, K),
+        inputs["k"].view(-1, 1, H, K),
+        inputs["v"].view(-1, 1, HV, V),
+        inputs["a"].view(-1, 1, HV * K),
+        inputs["b"].view(-1, 1, HV),
         A_log=inputs["A_log"],
         dt_bias=inputs["dt_bias"],
-        ssm_states=state,
+        ssm_states=dedicated_state,
         cache_indices=indices,
         query_start_loc=inputs["cu_seqlens"],
         lower_bound=-5.0,
-    )
+    ).view(1, -1, HV, V)
     shared_out = fused_sigmoid_gating_delta_rule_update(
         **inputs,
         softplus_beta=1.0,
         softplus_threshold=20.0,
-        initial_state_source=state,
+        initial_state_source=shared_state,
         initial_state_indices=indices,
         use_qk_l2norm_in_kernel=True,
         is_kda=True,
         lower_bound=-5.0,
     )
     torch.testing.assert_close(dedicated_out, shared_out, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(
+        dedicated_state, shared_state, rtol=1e-5, atol=1e-5
+    )
 
 
 if __name__ == "__main__":
