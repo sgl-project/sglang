@@ -121,11 +121,6 @@ def handle_pd_role_switch(
             worker = scheduler.tp_worker
             try:
                 worker.ensure_decode_cuda_graphs(capture_bs)
-            except Exception:
-                if ep_group is not None:
-                    raise
-                # Preserve best-effort capture without EP communication.
-                logger.exception("Decode CUDA graph capture on role switch failed")
             finally:
                 scheduler.emit_graph_memory_usage()
             if ep_group is not None and not worker.get_decode_cuda_graph_bs():
