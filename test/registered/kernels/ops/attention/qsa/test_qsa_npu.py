@@ -17,9 +17,9 @@ from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
 from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
-from sglang.srt.mem_cache.qsa_kv_pool import qsa_pending_ring_size
+from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool, qsa_pending_ring_size
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.runtime_context import get_parallel, get_spec, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_npu
 from sglang.test.ci.ci_register import register_npu_ci
@@ -377,6 +377,315 @@ def test_qsa_pool_write_and_padding(monkeypatch, fia):
             flat = backend_module._flatten_qsa_kv_cache(cache, "cache")
             assert flat.data_ptr() == cache.data_ptr()
             torch.testing.assert_close(flat[locations.long()], updates, atol=0, rtol=0)
+
+
+def _block_backend(width=4):
+    # Interleave physical pages so neither cache can use logical positions as slots.
+    page_size, pages_per_request = 128, 200
+    pages = torch.arange(1, 3 * pages_per_request + 1).reshape(-1, 3).T
+    slots = (pages[:, :, None] * page_size + torch.arange(page_size)).flatten(1)
+    table = torch.cat([torch.zeros_like(slots[:1]), slots]).int()
+    pool = QSATokenToKVPool(
+        size=slots.numel(),
+        page_size=page_size,
+        device="npu",
+        dtype=torch.bfloat16,
+        head_num=1,
+        head_dim=256,
+        full_attention_layer_ids=[0],
+        mamba_pool=None,
+        qsa_index_kv_heads=1,
+        qsa_index_head_dim=128,
+        qsa_compress_ratio=4,
+        qsa_token_topk=2048,
+        num_request_slots=4,
+        qsa_max_rows_per_request=width,
+    )
+    config = SimpleNamespace(
+        hidden_size=2560,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+    )
+    return QwenSparseAttnBackend(
+        SimpleNamespace(
+            is_draft_worker=False,
+            device=torch.device("npu"),
+            token_to_kv_pool=pool,
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=table.npu(), row_width=table.size(1)
+            ),
+            model_config=SimpleNamespace(
+                hf_text_config=config,
+                head_dim=256,
+                get_num_attention_heads=lambda tp: 3,
+                get_num_kv_heads=lambda tp: 1,
+            ),
+        )
+    )
+
+
+@pytest.fixture
+def block_backend(runtime_context):
+    backend = _block_backend()
+    pool = backend.token_to_kv_pool
+    cache = pool.layer_router.read(0)
+    cache.key().zero_()
+    # Channels 0..127 identify the token within a page. The rest identify its request.
+    slots = backend.req_to_token[1:].long()
+    values = cache.value().view(-1, 256)
+    offsets = torch.eye(128, dtype=values.dtype, device="npu") * 128
+    values[slots, :128] = offsets.repeat(slots.size(1) // 128, 1)
+    for req, row in enumerate(slots, start=1):
+        values[row, 128:] = req
+    # Increasing scores pick the newest blocks. Request 2 favors its first 512
+    # instead, so using another request's indexer pages changes the selection.
+    keys = pool.get_qsa_compressed_k_buffer(0)
+    keys[slots[:, ::4] // 4] = _index_keys(slots.size(1) // 4)
+    keys[slots[1, :2048:4] // 4, 0, 0] = 64
+    return backend
+
+
+def _block_forward(backend, batch):
+    from sglang.srt.hardware_backend.npu.attention.qsa import select_blocks
+
+    rows = batch.input_ids.numel()
+    index_q = torch.ones(rows, 4, 128, device="npu", dtype=torch.bfloat16)
+    q = torch.zeros(rows, 3, 256, device="npu", dtype=torch.bfloat16)
+    layer = SimpleNamespace(layer_id=0, scaling=1 / 16, tp_q_head_num=3, head_dim=256)
+    attention = (
+        backend.forward_decode
+        if batch.forward_mode.is_decode()
+        else backend.forward_extend
+    )
+
+    def forward():
+        metadata = backend.get_indexer_metadata(0, batch)
+        blocks = select_blocks(index_q, backend.token_to_kv_pool, 0, metadata.npu_qsa)
+        output = attention(
+            q, None, None, layer, batch, save_kv_cache=False, topk_indices=blocks
+        )
+        return blocks, output
+
+    return forward
+
+
+def _check_block_attention(blocks, output, requests, visible):
+    expected = torch.full((len(visible), 512), -1, dtype=torch.int32)
+    means = torch.empty(len(visible), 256)
+    for row, (req, length) in enumerate(zip(requests, visible, strict=True)):
+        complete = length // 4
+        candidates = torch.arange(complete)
+        chosen = candidates[:512] if req == 2 else candidates[-512:]
+        expected[row, : len(chosen)] = chosen
+        # With Q=0 the output is the mean over all selected tokens, including the tail.
+        full = (chosen[:, None] * 4 + torch.arange(4)).flatten()
+        positions = torch.cat([full, torch.arange(complete * 4, length)])
+        means[row, :128] = torch.bincount(positions % 128, minlength=128) * (
+            128 / len(positions)
+        )
+        means[row, 128:] = req
+    torch.testing.assert_close(blocks.cpu().sort(1).values, expected.sort(1).values)
+    result = output.cpu().float().view(len(visible), 3, 256)
+    torch.testing.assert_close(
+        result, means[:, None, :].expand_as(result), atol=0.001, rtol=0.01
+    )
+
+
+def test_qwen38_block_prefill(block_backend):
+    # A fits in top-k. B crosses 512 blocks at 2052 tokens. C has a long prefix.
+    sizes = [3, 7, 3]
+    prefixes = [128, 2048, 24576]
+    lengths = torch.tensor(prefixes, dtype=torch.int32) + torch.tensor(
+        sizes, dtype=torch.int32
+    )
+    positions = torch.cat([torch.arange(p, p + n) for p, n in zip(prefixes, sizes)])
+    requests = torch.repeat_interleave(torch.arange(1, 4), torch.tensor(sizes))
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        _original_forward_mode=None,
+        batch_size=3,
+        input_ids=torch.zeros_like(positions, device="npu"),
+        req_pool_indices=torch.arange(1, 4, device="npu", dtype=torch.int32),
+        seq_lens=lengths.npu(),
+        seq_lens_cpu=lengths,
+        positions=positions.npu(),
+        extend_seq_lens=torch.tensor(sizes, dtype=torch.int32, device="npu"),
+        extend_seq_lens_cpu=sizes,
+        spec_info=None,
+        mrope_positions=None,
+        out_cache_loc=block_backend.req_to_token[requests.npu(), positions.npu()],
+    )
+    block_backend.init_forward_metadata(batch)
+    forward = _block_forward(block_backend, batch)
+    _check_block_attention(*forward(), requests.tolist(), (positions + 1).tolist())
+
+
+def _graph_batch(mode, width):
+    lengths = torch.tensor([2405, 130], dtype=torch.int32)
+    return SimpleNamespace(
+        forward_mode=mode,
+        batch_size=2,
+        input_ids=torch.zeros(2 * width, dtype=torch.int64, device="npu"),
+        req_pool_indices=torch.tensor([1, 2], dtype=torch.int32, device="npu"),
+        seq_lens=lengths.npu(),
+        seq_lens_cpu=lengths,
+        spec_info=SimpleNamespace(topk=1, draft_token_num=width),
+        num_padding=0,
+    )
+
+
+@pytest.mark.parametrize(
+    "mode,width",
+    [
+        pytest.param(ForwardMode.DECODE, 1, id="decode-b2"),
+        pytest.param(ForwardMode.TARGET_VERIFY, 4, id="verify-b2-w4"),
+    ],
+)
+def test_qwen38_block_graph_replay(block_backend, mode, width):
+    from sglang.srt.hardware_backend.npu.graph_runner.npu_cudagraph_backend import (
+        NPUCudaGraphBackend,
+    )
+    from sglang.srt.model_executor.runner.shape_key import ShapeKey
+
+    batch = _graph_batch(mode, width)
+    block_backend.init_cuda_graph_state(2, 2 * width)
+    block_backend.init_forward_metadata_out_graph(batch, in_capture=True)
+    # Hybrid attention still needs CPU lengths for its linear layers.
+    runner = SimpleNamespace(
+        device_module=torch.npu,
+        model_runner=block_backend.runner,
+        attn_backend=SimpleNamespace(
+            full_attn_backend=block_backend, needs_cpu_seq_lens=True
+        ),
+    )
+    key = ShapeKey(size=batch.batch_size)
+    with get_parallel().override(tp_group=SimpleNamespace(barrier=lambda: None)):
+        graph = NPUCudaGraphBackend(runner)
+    graph.capture_one(key, _block_forward(block_backend, batch))
+    for requests, lengths in [([1, 2], [2405, 130]), ([3, 1], [7, 2051])]:
+        batch.req_pool_indices.copy_(torch.tensor(requests, dtype=torch.int32))
+        batch.seq_lens_cpu.copy_(torch.tensor(lengths, dtype=torch.int32))
+        batch.seq_lens.copy_(batch.seq_lens_cpu)
+        block_backend.init_forward_metadata_out_graph(batch, in_capture=False)
+        blocks, output = graph.replay(key, batch)
+        visible = (
+            [n + step + 1 for n in lengths for step in range(width)]
+            if mode.is_target_verify()
+            else lengths
+        )
+        _check_block_attention(
+            blocks, output, [r for r in requests for _ in range(width)], visible
+        )
+
+
+@pytest.fixture(params=[4, 5, 6, 7, 8], ids=lambda width: f"verify-w{width}")
+def verify_width(runtime_context, request):
+    with get_spec().override(speculative_num_draft_tokens=request.param):
+        yield request.param
+
+
+@torch.no_grad()
+def test_qwen38_verify_preserves_pending_keys(verify_width):
+    from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
+
+    backend = _block_backend(verify_width)
+    pool = backend.token_to_kv_pool
+    rotary = MRotaryEmbedding(
+        head_size=256,
+        rotary_dim=64,
+        max_position_embeddings=256,
+        base=10000000,
+        is_neox_style=True,
+        dtype=torch.bfloat16,
+        mrope_section=[11, 11, 10],
+        mrope_interleaved=True,
+    )
+    indexer = QSAIndexer(
+        backend.runner.model_config.hf_text_config, 0, rotary_emb=rotary
+    ).npu()
+    indexer.k_layernorm.bfloat16()
+    indexer.k_layernorm.weight.zero_()
+    # Request 1 has three pending keys. Verify starts at 103. The second request is padding.
+    batch = _graph_batch(ForwardMode.TARGET_VERIFY, verify_width)
+    batch.req_pool_indices[1] = 0
+    batch.num_padding = 1
+    batch.seq_lens_cpu[:] = torch.tensor([103, 0])
+    batch.seq_lens.copy_(batch.seq_lens_cpu)
+    backend.init_cuda_graph_state(2, 2 * verify_width)
+    backend.init_forward_metadata_out_graph(batch, in_capture=True)
+    backend.init_forward_metadata_out_graph(batch, in_capture=False)
+    metadata = backend.get_indexer_metadata(0, batch)
+    positions = torch.arange(100, 103 + 2 * verify_width, device="npu")
+    keys = torch.eye(128, device="npu", dtype=torch.bfloat16)[: len(positions), None, :]
+    pending = pool.qsa_ring_size + positions[:3] % pool.qsa_ring_size
+    pool.set_qsa_key_state_buffer(0, pending, keys[:3])
+    pool.set_qsa_rope_position_buffer(pending, positions[:3])
+    indexer.update_key_state_and_compress(
+        keys[3:],
+        positions[3:],
+        positions[3:],
+        metadata,
+        state_slots=metadata.pending_ring_slots,
+    )
+
+    # A write at 108 must not replace key 100 before the first block is pooled.
+    complete = (3 + verify_width) // 4
+    # Compute the means from the original keys, without reading any ring slots.
+    means = keys[: 4 * complete].reshape(complete, 4, 1, 128).mean(1)
+    starts = positions[: 4 * complete : 4]
+    expected = indexer.normalize_compressed_keys(means, starts.expand(3, -1))
+    compressed_slots = backend.req_to_token[1, starts].long() // 4
+    actual = pool.get_qsa_compressed_k_buffer(0)[compressed_slots]
+    torch.testing.assert_close(actual, expected)
+    assert metadata.pending_ring_slots[verify_width:].tolist() == [0] * verify_width
+
+
+def test_qwen38_single_token_rope_chunk(runtime_context):
+    """A one-token chunk with strided RoPE axes used to crash on 950DT."""
+    pool = _block_backend().token_to_kv_pool
+    # Last token of a 129-token prefill. The three axes still have the full batch stride.
+    positions = torch.arange(3 * 131072, device="npu").view(3, -1)
+    loc = torch.tensor([5], device="npu")
+    pool.set_qsa_rope_position_buffer(loc, positions[:, 128:129])
+    actual = pool.get_qsa_rope_position_buffer(torch.tensor([4, 5, 6], device="npu"))
+    expected = torch.zeros(3, 3, dtype=torch.long)
+    expected[1] = torch.tensor([128, 131072 + 128, 2 * 131072 + 128])
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
+def test_qwen38_draft_blocks_follow_request_ids():
+    from sglang.srt.hardware_backend.npu.attention.qsa import DraftBlockIndices
+
+    cache = DraftBlockIndices(
+        layer_ids=[3],
+        num_requests=6,
+        tail_width=8,
+        device="npu",
+        token_topk=2051,
+        compress_ratio=4,
+    )
+    requests = torch.tensor([5, 2], device="npu", dtype=torch.int32)
+    blocks = torch.full((2, 512), -1, device="npu", dtype=torch.int32)
+    blocks[0, 0] = 0
+    # Of 1024 complete blocks, the indexer selected only the odd IDs.
+    blocks[1] = torch.arange(1023, 0, -2, device="npu")
+    cache.capture(blocks, requests, requests.new_tensor([7, 4099]), 3)
+
+    result = cache.lookup(requests.flip(0), requests.new_tensor([4103, 10]), 3)
+    assert result.shape == blocks.shape
+    # Keep both new blocks and any 510 of the saved blocks.
+    saved = set(blocks[1].tolist())
+    full = set(result[0].tolist())
+    assert len(full) == 512
+    assert full - saved == {1024, 1025}
+    # The short request completes block 1. Block 2 still has only three tokens.
+    assert sorted(result[1].tolist()) == [-1] * 510 + [0, 1]
+    # Looking up an earlier step must still start from the original selection.
+    original = cache.lookup(requests, requests.new_tensor([6, 4098]), 3)
+    torch.testing.assert_close(original.sort(1).values, blocks.sort(1).values)
 
 
 if __name__ == "__main__":
