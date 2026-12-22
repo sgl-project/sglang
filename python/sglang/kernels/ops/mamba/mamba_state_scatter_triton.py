@@ -328,7 +328,7 @@ def _fused_mamba_state_scatter_with_mask_kernel(
     tl.store(dst_ptr + dst_offset + offsets, data, mask=mask)
 
 
-_NPU_SCATTER_MAMBA_BLOCK_SIZE = 8192
+NPU_SCATTER_MAMBA_BLOCK_SIZE = 8192
 _NPU_SCATTER_CONV_BLOCK_SIZE = 4096
 _DEFAULT_NPU_VECTOR_CORES = 40
 
@@ -578,7 +578,7 @@ def fused_mamba_state_scatter_with_mask(
     _require_entry_contiguous(src, 3, "fused_mamba_state_scatter_with_mask", "src")
 
     if dst.device.type == "npu":
-        block_size = _NPU_SCATTER_MAMBA_BLOCK_SIZE
+        block_size = NPU_SCATTER_MAMBA_BLOCK_SIZE
         num_blocks = triton.cdiv(elem_per_entry, block_size)
         total_work = total_requests * num_layers * num_blocks
         grid = (_npu_scatter_num_programs(dst.device.index or 0, total_work),)

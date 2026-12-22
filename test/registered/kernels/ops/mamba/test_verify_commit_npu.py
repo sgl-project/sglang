@@ -1,6 +1,7 @@
 """MTP verify commits into the native Ascend MambaPool layout."""
 
 import unittest
+from types import SimpleNamespace
 
 import torch
 
@@ -21,6 +22,44 @@ register_npu_ci(est_time=30, suite="extra-b-test-1-npu-a3")
 
 
 class TestVerifyCommitNPU(CustomTestCase):
+    def test_large_temporal_commit_with_tracking(self):
+        from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
+            AscendHybridLinearAttnBackend,
+        )
+
+        # A 128 x 128 GDN head spans two tiles. Tracking crosses a
+        # checkpoint only for the first request.
+        values = torch.arange(2 * 2 * 4 * 128 * 128, dtype=torch.float32).view(
+            2, 2, 4, 1, 128, 128
+        )
+        expected = torch.full((2, 5, 1, 128, 128), -1.0)
+        cache = SimpleNamespace(
+            temporal=expected.to("npu"),
+            intermediate_ssm=values.to("npu"),
+            conv=[torch.zeros((2, 5, 6, 128), dtype=torch.bfloat16, device="npu")],
+        )
+        backend = object.__new__(AscendHybridLinearAttnBackend)
+        backend.linear_attn_backend = SimpleNamespace(
+            state_pool=SimpleNamespace(
+                get_speculative_mamba2_params_all_layers=lambda: cache
+            )
+        )
+        slots = SimpleNamespace(
+            working=torch.tensor([2, 3], device="npu", dtype=torch.int32),
+            track=torch.tensor([1, 4], device="npu", dtype=torch.int32),
+        )
+        backend.update_mamba_state_after_mtp_verify(
+            last_correct_step_indices=torch.tensor([3, 1], device="npu"),
+            mamba_track_indices=slots.track,
+            mamba_steps_to_track=torch.tensor([0, -1], device="npu"),
+            model=None,
+            state_slots=slots,
+        )
+        expected[:, 2] = values[:, 0, 3]
+        expected[:, 3] = values[:, 1, 1]
+        expected[:, 1] = values[:, 0, 0]
+        torch.testing.assert_close(cache.temporal.cpu(), expected, rtol=0, atol=0)
+
     def test_conv_window_commit(self):
         layers = [0, 1]
         mamba = Mamba2CacheParams(
