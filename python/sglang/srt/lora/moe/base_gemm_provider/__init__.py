@@ -81,6 +81,13 @@ def select_provider_cls(
             )
 
             return MarlinMxfp4PairProvider
+        case "marlin", ("fp8" | "fp8_channel" | "fp8_tensor" | "mxfp8"):
+            # One W8A16 provider: every FP8 scale layout repacks into Marlin groups.
+            from sglang.srt.lora.moe.base_gemm_provider.marlin import (
+                MarlinFp8PairProvider,
+            )
+
+            return MarlinFp8PairProvider
         case "cutedsl", "mxfp4":
             from sglang.srt.lora.moe.base_gemm_provider.cutedsl_blockscaled import (
                 CuteDslMxfp4ContiguousProvider,
@@ -103,6 +110,13 @@ def select_provider_cls(
                 if expert_major
                 else CuteDslNvFp4ContiguousProvider
             )
+        case "cutedsl_w4a16", "nvfp4":
+            # One provider: FlashInfer's row sort serves either plan layout.
+            from sglang.srt.lora.moe.base_gemm_provider.cutedsl_w4a16 import (
+                CuteDslNvFp4W4A16Provider,
+            )
+
+            return CuteDslNvFp4W4A16Provider
         case "cutedsl", "mxfp8":
             from sglang.srt.lora.moe.base_gemm_provider.cutedsl_blockscaled import (
                 CuteDslMxfp8ContiguousProvider,
