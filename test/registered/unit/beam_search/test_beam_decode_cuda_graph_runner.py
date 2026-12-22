@@ -46,6 +46,7 @@ def _inputs(max_rows, *, trie_head=True) -> BeamGraphInputs:
         shared_context_input=FixedWidthSharedContextInput(
             max_rows=max_rows, device="cpu", config=CONFIG
         ),
+        logits_in_lm_head_dtype=False,
     )
 
 
