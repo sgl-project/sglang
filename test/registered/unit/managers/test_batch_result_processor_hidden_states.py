@@ -144,6 +144,45 @@ class TestPrefillEmbeddingResults(CustomTestCase):
 
 
 class TestSamplingMaskMaterialization(CustomTestCase):
+    def test_only_visible_speculative_tokens_can_overflow(self):
+        for budget, stop_ids, expected in (
+            (1, None, SamplingMaskStatus.OK),
+            (2, [7], SamplingMaskStatus.OK),
+            (2, None, SamplingMaskStatus.OVERFLOW),
+        ):
+            with self.subTest(budget=budget, stop_ids=stop_ids):
+                params = SamplingParams(max_new_tokens=budget, stop_token_ids=stop_ids)
+                params.normalize(None)
+                req = Req(
+                    rid="spec",
+                    origin_input_text="",
+                    origin_input_ids=[1],
+                    sampling_params=params,
+                    return_sampling_mask=True,
+                )
+                output = LogitsProcessorOutput(
+                    next_token_logits=None,
+                    sampling_mask_output=SamplingMaskOutput(
+                        token_ids=torch.tensor([[[7], [8]]]),
+                        lengths=torch.tensor([[1, 1]]),
+                        selected_logprobs=torch.tensor([[0.0, -0.5]]),
+                        support_logprobs=None,
+                        statuses=torch.tensor(
+                            [[SamplingMaskStatus.OK, SamplingMaskStatus.OVERFLOW]]
+                        ),
+                        num_accept_tokens=torch.tensor([2]),
+                    ),
+                )
+                SchedulerBatchResultProcessor.materialize_sampling_mask_output(
+                    [req], output, [[7, 8]]
+                )
+                self.assertEqual(output.next_token_sampling_mask_status, [expected])
+                self.assertFalse(req.output_ids)
+                self.assertFalse(req.finished())
+                if expected == SamplingMaskStatus.OK:
+                    rows = output.next_token_sampling_mask_idx[0]
+                    self.assertEqual([row.tolist() for row in rows], [[7]])
+
     def test_selected_and_support_modes_share_one_batch(self):
         output = LogitsProcessorOutput(
             next_token_logits=None,

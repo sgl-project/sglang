@@ -192,6 +192,7 @@ def _accept_sampling_core(
     block_verification: bool,
     uniform_samples: Optional[torch.Tensor],
     uniform_samples_final: Optional[torch.Tensor],
+    capture_top_p: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
@@ -250,6 +251,7 @@ def _accept_sampling_core(
     # top-p on build_speculative_verify_target_probs for row-split bitwise parity.
     if plain or (
         not is_hip()
+        and not capture_top_p
         and not sampling_info.facts.need_top_k
         and not sampling_info.facts.need_min_p
     ):
@@ -345,7 +347,14 @@ def _dispatch_accept_sampling(
     uniform_samples: Optional[torch.Tensor],
     uniform_samples_final: Optional[torch.Tensor],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if _split_eligible(
+    # Rebuild captured nuclei with the same softmax and row count used by
+    # acceptance. A rounding change at the top-p cutoff can change support.
+    capture_top_p = (
+        sampling_info.facts.need_top_p
+        and not sampling_info.facts.need_top_k
+        and sampling_info.sampling_mask_batch_indices is not None
+    )
+    if not capture_top_p and _split_eligible(
         group=split_group,
         sampling_info=sampling_info,
         num_logits=target_logits.numel(),
@@ -367,6 +376,7 @@ def _dispatch_accept_sampling(
             gather_bonus=gather_bonus,
         )
     return _accept_sampling_local(
+        capture_top_p=capture_top_p,
         gather_bonus=gather_bonus,
         candidates=candidates,
         target_logits=target_logits,

@@ -145,6 +145,7 @@ class TestAcceptSamplingPrimitives(CustomTestCase):
             top_ps=torch.full((BS,), 0.9),
             top_ks=torch.zeros(BS, dtype=torch.int32),
             min_ps=None,
+            sampling_mask_batch_indices=None,
             facts=SamplingFacts(need_top_p=True),
         )
         # Non-contiguous slice from a combined (BS, GAMMA + 1) coin buffer.
@@ -202,7 +203,9 @@ class TestAcceptSamplingPrimitives(CustomTestCase):
 
         self.assertTrue(seen["u_contig"])
         self.assertTrue(seen["u_final_contig"])
-        self.assertTrue(torch.equal(seen["u"], u))
+        # The NPU verifier strides over the root slot as well as the drafts.
+        expected_u = torch.nn.functional.pad(u, (0, 1)) if dspark_accept._is_npu else u
+        self.assertTrue(torch.equal(seen["u"], expected_u))
         self.assertTrue(torch.equal(seen["u_final"], u_final))
         self.assertTrue(torch.equal(after_next, expected_next))
         torch.testing.assert_close(seen["target_probs"], expected_probs)
