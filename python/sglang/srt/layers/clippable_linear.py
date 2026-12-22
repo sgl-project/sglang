@@ -216,7 +216,13 @@ class ClippableGLUParallelLinear(nn.Module):
             orig_loader(param, loaded_weight[:half], 0)
             orig_loader(param, loaded_weight[half:], 1)
 
-        self.linear.weight.weight_loader = _fused_weight_loader
+        # Quantized weight parameters expose weight_loader as a read-only property
+        # backed by _weight_loader.
+        weight = self.linear.weight
+        attr = (
+            "_weight_loader" if hasattr(weight, "_weight_loader") else "weight_loader"
+        )
+        setattr(weight, attr, _fused_weight_loader)
 
         self.input_min = nn.parameter.Buffer(torch.tensor(-_INF), persistent=False)
         self.input_max = nn.parameter.Buffer(torch.tensor(_INF), persistent=False)
