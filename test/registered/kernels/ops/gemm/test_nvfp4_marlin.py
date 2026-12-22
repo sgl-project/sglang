@@ -63,6 +63,12 @@ def test_nvfp4_marlin_support_and_scale_transforms_sm80_sm90_sm120(dtype):
         (torch.bfloat16, 33, 6656, 128),
         (torch.bfloat16, 64, 8192, 128),
         (torch.bfloat16, 65, 6656, 128),
+        # On 68 SMs, 51 to 67 output tiles take one block each up to M = 8.
+        (torch.bfloat16, 1, 2048, 6656),
+        (torch.bfloat16, 8, 9984, 6656),
+        (torch.bfloat16, 8, 2048, 6528),
+        (torch.bfloat16, 8, 2048, 6400),
+        (torch.bfloat16, 9, 2048, 6656),
     ],
 )
 def test_nvfp4_marlin_dense_matches_dequant_reference(dtype, size_m, size_k, size_n):
