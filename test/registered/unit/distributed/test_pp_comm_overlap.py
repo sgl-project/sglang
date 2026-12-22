@@ -370,6 +370,8 @@ class TestPPCommOverlap(CustomTestCase):
         def recv(tensor, src, group=None, tag=0):
             sent = mailboxes[src, active["rank"], group].popleft()
             self.assertEqual((tensor.shape, tensor.dtype), (sent.shape, sent.dtype))
+            # A TP slice must not keep a full activation alive until all-gather.
+            self.assertEqual(tensor.untyped_storage().nbytes(), tensor.nbytes)
             tensor.copy_(sent)
             return work
 
