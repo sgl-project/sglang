@@ -9,6 +9,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -64,6 +65,17 @@ class _SwaCache(RadixCache):
         return super().swa_retain_floor(req)
 
 
+def _single_req_batch(req, cache, mode, **options):
+    return ScheduleBatch(
+        reqs=[req],
+        tree_cache=cache,
+        req_to_token_pool=cache.req_to_token_pool,
+        token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
+        forward_mode=mode,
+        **options,
+    )
+
+
 class TestSWAEvictionInterval(unittest.TestCase):
     def test_scheduler_gates_on_request_cursor_before_protected_prefix(self):
         for protected, shield in [(256, 0), (0, 249)]:
@@ -82,13 +94,7 @@ class TestSWAEvictionInterval(unittest.TestCase):
                         window_evict_floor=shield,
                     ),
                 )
-                batch = ScheduleBatch(
-                    reqs=[req],
-                    tree_cache=cache,
-                    req_to_token_pool=cache.req_to_token_pool,
-                    token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
-                    forward_mode=ForwardMode.DECODE,
-                )
+                batch = _single_req_batch(req, cache, ForwardMode.DECODE)
                 free = cache.token_to_kv_pool_allocator.free_swa_segment
 
                 # The raw cursor makes eviction due; the protected prefix only
@@ -130,13 +136,7 @@ class TestSWAEvictionInterval(unittest.TestCase):
                 req = SimpleNamespace(
                     seqlen=401, decode_batch_idx=1, kv=ReqKvInfo(req_pool_idx=0)
                 )
-                batch = ScheduleBatch(
-                    reqs=[req],
-                    tree_cache=cache,
-                    req_to_token_pool=cache.req_to_token_pool,
-                    token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
-                    forward_mode=ForwardMode.DECODE,
-                )
+                batch = _single_req_batch(req, cache, ForwardMode.DECODE)
                 batch.maybe_evict_swa()
                 self.assertEqual(req.kv.get_evicted_seqlen("swa"), cursor)
 
@@ -147,14 +147,7 @@ class TestSWAEvictionInterval(unittest.TestCase):
             decode_batch_idx=1,
             kv=ReqKvInfo(req_pool_idx=0),
         )
-        batch = ScheduleBatch(
-            reqs=[req],
-            tree_cache=cache,
-            req_to_token_pool=cache.req_to_token_pool,
-            token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
-            forward_mode=ForwardMode.DECODE,
-            forward_iter=127,
-        )
+        batch = _single_req_batch(req, cache, ForwardMode.DECODE, forward_iter=127)
         free = cache.token_to_kv_pool_allocator.free_swa_segment
         with (
             patch("sglang.srt.utils.is_hip", return_value=True),
@@ -419,13 +412,7 @@ class TestForwardCadenceRetirementIsPriced(unittest.TestCase):
                     kv=ReqKvInfo(req_pool_idx=0 if held else None),
                     session=session,
                 )
-                batch = ScheduleBatch(
-                    reqs=[req],
-                    tree_cache=cache,
-                    req_to_token_pool=cache.req_to_token_pool,
-                    token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
-                    forward_mode=ForwardMode.EXTEND,
-                )
+                batch = _single_req_batch(req, cache, ForwardMode.EXTEND)
                 batch.prefix_lens = [800]
                 free = cache.token_to_kv_pool_allocator.free_swa_segment
 
@@ -441,6 +428,40 @@ class TestForwardCadenceRetirementIsPriced(unittest.TestCase):
                 self.assertTrue(
                     torch.equal(free.call_args.args[0], torch.arange(frontier - 128))
                 )
+                self.assertEqual(req.kv.get_evicted_seqlen("swa"), frontier - 128)
+
+    def test_prefill_lag_is_priced_where_retirement_applies_it(self):
+        # Without prefix sharing a prefill retires a chunk behind its frontier
+        # only where its previous chunk may still run (the overlap loop), and
+        # the price charges that lag in exactly the same configurations. The
+        # pipeline-parallel loop has overlap on but retires without the lag.
+        for pp_size, overlap in product((1, 2), (False, True)):
+            with (
+                self.subTest(pp_size=pp_size, overlap=overlap),
+                published_topology(
+                    device="cpu",
+                    chunked_prefill_size=256,
+                    pp_size=pp_size,
+                    disable_overlap_schedule=not overlap,
+                ),
+                envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(False),
+            ):
+                lags = overlap and pp_size == 1
+                retirement = window_retirement(shares_prefixes=False)
+                self.assertEqual(retirement.prefill_retire_lag, 256 if lags else 0)
+                cache = _SwaCache()
+                cache.disable = True
+                req = SimpleNamespace(
+                    extend_batch_idx=2,
+                    kv=ReqKvInfo(req_pool_idx=0),
+                    session=None,
+                )
+                batch = _single_req_batch(req, cache, ForwardMode.EXTEND)
+                batch.prefix_lens = [800]
+
+                batch.maybe_evict_swa()
+
+                frontier = 800 - retirement.prefill_retire_lag
                 self.assertEqual(req.kv.get_evicted_seqlen("swa"), frontier - 128)
 
 
