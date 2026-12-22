@@ -1408,9 +1408,13 @@ class MambaAttnBackendBase(AttentionBackend):
                 else:
                     assert h is not None
                     h = h.squeeze(0)
-                    ssm_states[forward_metadata.track_ssm_h_dst] = h[
-                        forward_metadata.track_ssm_h_src
-                    ].to(ssm_states.dtype, copy=False)
+                    ssm_states.index_copy_(
+                        0,
+                        forward_metadata.track_ssm_h_dst.long(),
+                        h[forward_metadata.track_ssm_h_src].to(
+                            ssm_states.dtype, copy=False
+                        ),
+                    )
             if (
                 forward_metadata.track_ssm_recompute_dst is not None
                 and forward_metadata.track_ssm_recompute_dst.numel() > 0
