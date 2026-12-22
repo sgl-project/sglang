@@ -816,6 +816,171 @@ class TestForwardDsaPrepare(CustomTestCase):
         self.assertEqual(result[4], "previous-topk")
         m.indexer.assert_not_called()
 
+    def _alt_stream(self):
+        # torch.npu.stream / wait_stream / record_event are stubbed; the
+        # stream object itself only needs the stream-API surface used.
+        return SimpleNamespace(
+            wait_stream=MagicMock(),
+            record_event=MagicMock(return_value=MagicMock(wait_event=MagicMock())),
+        )
+
+    def _alt_patches(self):
+        # CPU runners: torch.npu may be absent or stream-less; swap in a
+        # stub namespace so the overlap branch is drivable end to end.
+        class _NullStreamCtx:
+            def __init__(self, s):
+                self.s = s
+
+            def __enter__(self):
+                return self.s
+
+            def __exit__(self, *exc):
+                return False
+
+        stub = SimpleNamespace(
+            stream=_NullStreamCtx,
+            current_stream=lambda: SimpleNamespace(),
+        )
+        return (
+            patch.object(torch, "npu", stub),
+            # CPU tensors cannot record_stream; allocator semantics are not
+            # under test here.
+            patch.object(torch.Tensor, "record_stream", lambda self, s: None),
+        )
+
+    def _decode_batch(self):
+        return _forward_batch(
+            npu_dsa_token_shard_plan=None,
+            forward_mode=SimpleNamespace(
+                is_decode=lambda: True,
+                is_decode_or_idle=lambda: True,
+                is_target_verify=lambda: False,
+                is_idle=lambda: False,
+                is_extend=lambda **kw: False,
+                is_extend_or_draft_extend_or_mixed=lambda: False,
+            ),
+        )
+
+    def test_alt_stream_nope_overlap_runs_indexer_concurrently(self):
+        m = _module()
+        m.indexer = MagicMock(return_value="topk", rotary_emb=None)
+        stream = self._alt_stream()
+        gather = MagicMock()
+
+        with (
+            patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
+            patch.object(mod, "is_mla_preprocess_enabled", return_value=False),
+            patch.object(mod, "dsa_use_prefill_cp", return_value=False),
+            patch.object(mod, "is_npu_arch35", return_value=True),
+            *self._alt_patches(),
+            patch.object(
+                mod.forward_context,
+                "get_attn_backend",
+                return_value=SimpleNamespace(page_size=1),
+            ),
+            patch.object(mod, "get_mla_dcp_backend", return_value=_dcp_backend()),
+            patch.object(mod.dcp_comm, "all_gather_q_for_mla_decode", gather),
+            patch.object(
+                mod,
+                "batch_matmul_transpose",
+                lambda q, w, **kw: torch.einsum("thd,hdv->thv", q, w),
+            ),
+            patch.object(
+                mod,
+                "maybe_capture_indexer_topk",
+                side_effect=lambda layer_id, topk: topk,
+            ),
+        ):
+            m.alt_stream = stream
+            result = mod.forward_dsa_prepare_npu(
+                m,
+                positions=torch.arange(_TOKENS),
+                hidden_states=_zeros(_TOKENS, 8),
+                forward_batch=self._decode_batch(),
+                zero_allocator="zero",
+                input_on_attn_tp_slices=False,
+                prev_topk_indices=None,
+            )
+
+        # The overlap path ran the indexer while the projections were on the
+        # alt stream, and both streams were synchronized around it.
+        m.indexer.assert_called_once()
+        stream.wait_stream.assert_called()
+        q_pe, k_pe, q_nope_out, k_nope, topk_indices = result[:5]
+        self.assertEqual(tuple(q_pe.shape), (_TOKENS, _HEADS, _ROPE))
+        self.assertEqual(tuple(k_pe.shape), (_TOKENS, 1, _ROPE))
+        self.assertEqual(tuple(q_nope_out.shape), (_TOKENS, _HEADS, _KV_LORA))
+        self.assertEqual(tuple(k_nope.shape), (_TOKENS, 1, _KV_LORA))
+        self.assertEqual(topk_indices, "topk")
+
+    def test_alt_stream_nope_overlap_respects_replicate(self):
+        """The overlap branch must follow _dcp_q_mode, not hardcode q_b_proj.
+
+        With DCP Q-replication active the branch projects through
+        q_b_proj_replicated_forward and pairs it with w_kc_qrep, skipping
+        all_gather_q_for_mla_decode exactly like the serial path.
+        """
+        from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA as MLA
+
+        x = torch.eye(_TOKENS, _Q_LORA, dtype=_DTYPE)
+        weight = torch.arange(2 * _HEAD_DIM * _Q_LORA, dtype=_DTYPE).view(-1, _Q_LORA)
+        kc = torch.eye(_NOPE, _KV_LORA, dtype=_DTYPE)
+
+        m = _module(
+            dcp_size=2,
+            fused_qkv_a_proj_with_mqa=lambda h: (torch.cat([x, _zeros(_TOKENS, _KV_LORA + _ROPE)], dim=1), None),
+        )
+        m.indexer = MagicMock(return_value="topk", rotary_emb=None)
+        m.is_dcp_q_replicate_phase = partial(MLA.is_dcp_q_replicate_phase, m)
+        m.q_b_proj_replicated_forward = partial(MLA.q_b_proj_replicated_forward, m)
+        m.q_b_proj_qrep_weight = weight
+        m.w_kc_qrep = torch.stack([kc, 2 * kc])
+        m.w_kc = kc.unsqueeze(0)
+        stream = self._alt_stream()
+        gather = MagicMock()
+        backend = SimpleNamespace(
+            uses_dcp_partial_attention=lambda fb: True, page_size=1
+        )
+
+        with (
+            patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
+            patch.object(mod, "is_npu_arch35", return_value=True),
+            *self._alt_patches(),
+            patch.object(mod, "is_mla_preprocess_enabled", return_value=False),
+            patch.object(mod, "dsa_use_prefill_cp", return_value=False),
+            patch.object(mod.forward_context, "get_attn_backend", return_value=backend),
+            patch.object(mod.dcp_comm, "all_gather_q_for_mla_decode", gather),
+            patch.object(
+                mod,
+                "batch_matmul_transpose",
+                lambda q, w, **kw: torch.einsum("thd,hdv->thv", q, w),
+            ),
+            patch.object(
+                mod,
+                "maybe_capture_indexer_topk",
+                side_effect=lambda layer_id, topk: topk,
+            ),
+            mod.runtime_context.get_parallel().override(dcp_replicate_q_proj=True),
+        ):
+            m.alt_stream = stream
+            result = mod.forward_dsa_prepare_npu(
+                m,
+                positions=torch.arange(_TOKENS),
+                hidden_states=x,
+                forward_batch=self._decode_batch(),
+                zero_allocator="zero",
+                input_on_attn_tp_slices=False,
+                prev_topk_indices=None,
+            )
+
+        # Replicated projection + w_kc_qrep, so no decode-time Q all-gather.
+        gather.assert_not_called()
+        m.indexer.assert_called_once()
+        stream.wait_stream.assert_called()
+        # Both replicated heads present (num_local_heads * dcp_size).
+        self.assertEqual(tuple(result[0].shape), (_TOKENS, 2 * _HEADS, _ROPE))
+        self.assertEqual(tuple(result[2].shape), (_TOKENS, 2 * _HEADS, _KV_LORA))
+
 
 class TestDcpGatherExtendKv(CustomTestCase):
     def _metadata(self, plan) -> Any:

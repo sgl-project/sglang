@@ -494,9 +494,10 @@ def forward_dsa_prepare_npu(
         _main_stream = torch.npu.current_stream()
         m.alt_stream.wait_stream(_main_stream)
         with torch.npu.stream(m.alt_stream):
-            q = m.q_b_proj(q_lora)[0].view(-1, m.num_local_heads, m.qk_head_dim)
+            q = _project_q(m, q_lora, replicate)
             q_nope, q_pe = q.split([m.qk_nope_head_dim, m.qk_rope_head_dim], dim=-1)
-            q_nope_out = batch_matmul_transpose(q_nope, m.w_kc, impl="torch_npu")
+            w_kc = m.w_kc_qrep if replicate else m.w_kc
+            q_nope_out = batch_matmul_transpose(q_nope, w_kc, impl="torch_npu")
             k_nope, k_pe = latent_cache.unsqueeze(1).split(
                 [m.kv_lora_rank, m.qk_rope_head_dim], dim=-1
             )
@@ -518,10 +519,10 @@ def forward_dsa_prepare_npu(
             dynamic_scale,
         )
         _main_stream.wait_event(_alt_event)
+        # Allocated on alt_stream, consumed on the main stream below.
         q_nope_out.record_stream(_main_stream)
         q_pe.record_stream(_main_stream)
         k_nope.record_stream(_main_stream)
-        k_pe.record_stream(_main_stream)
         _alt_overlap_did_indexer = True
     else:
         fused_qkv_a_proj_out = m.fused_qkv_a_proj_with_mqa(hidden_states)[0]
