@@ -442,7 +442,8 @@ class TestAttnTpScatterAllGather(CustomTestCase):
                     self.assertEqual(calls, [("tensor", (total_rows, 4), (shard, 4))])
 
     def test_cuda_uneven_and_empty_chunks_keep_list_all_gather(self):
-        for attn_tp_size, total_rows in ((2, 0), (2, 1), (2, 3), (4, 1), (4, 5)):
+        cases = ((2, 0), (2, 1), (2, 3), (4, 1), (4, 5), (8, 3))
+        for attn_tp_size, total_rows in cases:
             with self.subTest(attn_tp_size=attn_tp_size, total_rows=total_rows):
                 per_rank_calls = self._run_all_ranks(
                     total_rows, attn_tp_size, is_cuda=True, is_hip=False
