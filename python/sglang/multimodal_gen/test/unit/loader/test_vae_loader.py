@@ -45,8 +45,8 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     keep_checkpoint_mapped,
     load_model_state_dict,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers import (
-    host_memory_budget,
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget import (
+    host as host_memory_budget,
 )
 from sglang.multimodal_gen.runtime.models.vaes import wanvae
 from sglang.multimodal_gen.runtime.models.vaes.autoencoder_dc import AutoencoderDC
