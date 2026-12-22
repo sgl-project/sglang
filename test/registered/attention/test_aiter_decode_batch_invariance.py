@@ -1,16 +1,14 @@
 """AITER paged decode must give a request the same bits whatever else is in the batch.
 
 The AITER backend's non-MLA decode on gfx950 (``paged_attention_ragged``) splits
-each request's KV into fixed 256-token partitions, so a request's output does not
-depend on its batchmates. Deterministic inference needs exactly that from decode
-attention, but nothing tests it: an AITER update that changed it, for example by
-choosing the number of KV partitions from the batch, would go unnoticed. This
-decodes a request alone and next to batchmates of other lengths and positions,
-and compares its output bit for bit.
+each request's KV into fixed 256-token partitions, and the backend picks the
+number of partitions from the batch's longest request; both a request alone and
+the same request next to longer batchmates must give the same output.
 """
 
 import random
 import unittest
+from types import SimpleNamespace
 
 import torch
 
@@ -23,15 +21,39 @@ register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 try:
     from aiter import paged_attention_ragged
 
-    from sglang.srt.layers.attention.aiter_backend import _AITER_PARTITION_SIZE_ROCM
+    from sglang.srt.layers.attention.aiter_backend import (
+        _AITER_PARTITION_SIZE_ROCM,
+        AiterAttnBackend,
+    )
 except ImportError:
     paged_attention_ragged = None
 
 NUM_HEADS, NUM_KV_HEADS, HEAD_DIM = 32, 8, 128
-MAX_CONTEXT = 16384
+# Long enough for every partition-count bucket the backend has (16, 128, all).
+MAX_CONTEXT = 131072
 # Target lengths cover one partial partition, partition edges and many partitions.
-TARGET_LENS = (1, 255, 256, 257, 4000, 12000)
-BATCH_SIZES = (2, 8, 33)
+TARGET_LENS = (1, 255, 256, 257, 4000, 12000, 40000)
+# Batchmate lengths per batch size: past 4,096 and 32,768 tokens, so the batch takes
+# a larger partition count than the target alone; the 33-row batch draws at random.
+MATE_LENS = {2: (5000,), 8: (17, 300, 4097, 9000, 32769, 40000, 70000), 33: None}
+
+
+def _production_partitions(max_seq_len):
+    """The partition count AiterAttnBackend's decode launches a batch with."""
+    backend = SimpleNamespace(
+        use_mla=False,
+        use_triton_unified_attention=False,
+        kv_cache_is_vectorized_5d=False,
+        max_kv_len=MAX_CONTEXT,
+        max_num_partitions=-(-MAX_CONTEXT // _AITER_PARTITION_SIZE_ROCM),
+    )
+    backend._uses_paged_ragged_decode = lambda: (
+        AiterAttnBackend._uses_paged_ragged_decode(backend)
+    )
+    backend._decode_partition_buckets = (
+        AiterAttnBackend._build_decode_partition_buckets(backend)
+    )
+    return AiterAttnBackend._partitions_for_max_seq_len(backend, max_seq_len)
 
 
 @unittest.skipIf(
@@ -48,9 +70,7 @@ class TestAiterDecodeBatchInvariance(CustomTestCase):
             torch.tensor(seq_lens, dtype=torch.int32, device=device), 0
         )
         kv_indices = torch.arange(sum(seq_lens), dtype=torch.int32, device=device)
-        num_partitions = (MAX_CONTEXT + _AITER_PARTITION_SIZE_ROCM - 1) // (
-            _AITER_PARTITION_SIZE_ROCM
-        )
+        num_partitions = _production_partitions(max(seq_lens))
         # Sized as in AiterAttnBackend: fp32 partial outputs plus two fp32 stats.
         workspace = torch.empty(
             bs * NUM_HEADS * num_partitions * HEAD_DIM * 4
@@ -105,8 +125,10 @@ class TestAiterDecodeBatchInvariance(CustomTestCase):
                 kv_cache_dtype,
                 scale,
             )[0]
-            for bs in BATCH_SIZES:
-                mates = [request(rng.randrange(1, MAX_CONTEXT)) for _ in range(bs - 1)]
+            for bs, mate_lens in MATE_LENS.items():
+                if mate_lens is None:
+                    mate_lens = [rng.randrange(1, MAX_CONTEXT) for _ in range(bs - 1)]
+                mates = [request(n) for n in mate_lens]
                 pos = rng.randrange(bs)
                 reqs = mates[:pos] + [target] + mates[pos:]
                 out = self._decode(
