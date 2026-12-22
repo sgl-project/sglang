@@ -980,6 +980,43 @@ class TestFdfoOverlap(CustomTestCase):
             self.assertEqual(adder.can_run_list, [retained])
             self.scheduler.process_dllm_incoming_reqs.assert_not_called()
 
+    def test_short_compute_quota_does_not_trigger_kv_recovery(self):
+        self.config.requires_separate_context_encoding = True
+        req = self.req([1] * 4)
+        req.prefix_len = 4
+        req.kv.req_pool_idx = 0
+        req.init_next_round_input()
+        for compute, blocked_on_kv in ((3, False), (4, True)):
+            with self.subTest(compute=compute):
+                adder = self._make_prefill_adder(
+                    available_size=3, rem_input_tokens=compute
+                )
+                admission = DllmAdmission(self.config, adder)
+                self.assertEqual(admission.add_staged(req), AddReqResult.NO_TOKEN)
+                self.assertFalse(adder.can_run_list)
+                self.assertEqual(admission.blocked_on_kv, blocked_on_kv)
+
+    def test_retained_canvases_run_even_when_fresh_work_must_wait(self):
+        self.config.requires_separate_context_encoding = True
+        staged = [self.req([1] * 4), self.req([2] * 4)]
+        for row, req in enumerate(staged):
+            req.prefix_len = 4
+            req.kv.req_pool_idx = row
+            req.dllm_incomplete_ids = array("q", [2, 7, 15, 15])
+            req.init_next_round_input()
+        for free, compute, verdict in (
+            (3, 12, AddReqResult.NO_TOKEN),  # no space for a fresh canvas
+            (4, 11, AddReqResult.NO_TOKEN),  # short of a full block of compute
+            (4, 12, AddReqResult.CONTINUE),
+        ):
+            with self.subTest(free=free, compute=compute):
+                adder = self._make_prefill_adder(
+                    available_size=free, rem_input_tokens=compute
+                )
+                result = DllmAdmission(self.config, adder).add_staged_reqs(staged)
+                self.assertEqual(adder.can_run_list, staged)
+                self.assertEqual(result, verdict)
+
     def test_fixed_width_staging_keeps_queue_order_when_all_fit(self):
         retained = self.req([1], limit=4096)
         self.launch([retained], one_token=True)

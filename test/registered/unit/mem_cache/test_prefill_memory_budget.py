@@ -961,11 +961,11 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
         allocator = self._allocator()
         budget = create_prefill_budget(allocator, _cache())
         with patch.object(allocator, "swa_available_size", return_value=64) as window:
-            self.assertFalse(budget.can_fit_block(132))
+            self.assertFalse(budget.can_fit_block(None, width=132))
             window.assert_not_called()
-            self.assertFalse(budget.can_fit_block(68))
-            self.assertTrue(budget.can_fit_block(64))
-            self.assertEqual(budget.available_block_tokens(), 64)
+            self.assertFalse(budget.can_fit_block(None, width=65))
+            self.assertTrue(budget.can_fit_block(None, width=64))
+            self.assertEqual(budget.max_extend_tokens(None, limit=128), 60)
 
     def test_dllm_window_shortage_blocks_only_fresh_rows(self):
         """FULL has room, but a fresh block needs a whole window allocation too."""
@@ -1097,31 +1097,17 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
         allocator = self._allocator()
         allocator.swa_available_size = lambda: 8
         budget = create_prefill_budget(allocator, _cache())
-        self.assertEqual(
-            budget.block_limit(
-                None, compute_tokens=8, width=8, aligned=False, reuses_kv=False
-            ),
-            8,
-        )
+        self.assertTrue(budget.can_fit_block(None, width=8, check_current=True))
+        self.assertEqual(budget.max_extend_tokens(None, limit=8), 4)
 
     def test_dllm_full_only_pool_needs_no_window_rows(self):
         setup_allocator_context()
         allocator = TokenToKVPoolAllocator(8, torch.bfloat16, "cpu", None, False)
         cache = RadixCache.create_simulated(mock_allocator=allocator)
         budget = create_prefill_budget(allocator, cache)
-        self.assertEqual(
-            budget.block_limit(
-                None, compute_tokens=16, width=8, aligned=True, reuses_kv=False
-            ),
-            8,
-        )
+        self.assertTrue(budget.can_fit_block(None, width=8))
         allocator.alloc(1)
-        self.assertEqual(
-            budget.block_limit(
-                None, compute_tokens=16, width=8, aligned=True, reuses_kv=False
-            ),
-            0,
-        )
+        self.assertFalse(budget.can_fit_block(None, width=8))
 
     def test_waiting_blocks_protect_both_fixed_pools(self):
         budget = create_prefill_budget(self._allocator(), _cache())

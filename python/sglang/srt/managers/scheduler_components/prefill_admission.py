@@ -1261,18 +1261,14 @@ class PrefillAdder:
                 "Block boundaries do not support an additional truncation alignment"
             )
             remaining = self.rem_block_tokens
-            if block.end is None:
-                remaining = self.memory_budget.block_limit(
-                    req,
-                    compute_tokens=remaining,
-                    width=block.width,
-                    aligned=True,
-                    reuses_kv=False,
-                )
-            elif chunk_tokens_limit is not None:
+            if block.end is not None and chunk_tokens_limit is not None:
                 remaining = min(remaining, chunk_tokens_limit)
             extend_len = block.length(prefix_len=prefix_len, remaining=remaining)
             if extend_len <= 0:
+                return AddReqResult.OTHER
+            if block.end is None and not self.memory_budget.can_fit_block(
+                req, width=extend_len
+            ):
                 return AddReqResult.OTHER
             max_new_tokens = 0
         elif chunk_tokens_limit is not None and chunk_fit_tokens > chunk_tokens_limit:
