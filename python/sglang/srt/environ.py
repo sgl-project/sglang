@@ -1909,6 +1909,13 @@ class Envs:
     SGLANG_DEEPEP_LL_COMBINE_SEND_NUM_SMS = EnvInt(32)
     SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO = EnvBool(False)
     SGLANG_ENABLE_QWEN_DEEPEP_SHARED_OVERLAP = EnvBool(True)
+
+    # MSCCL++ EP
+    # Use direct-send combine instead of the default rank-local reduction.
+    SGLANG_MSCCLPP_ENABLE_DIRECT_SEND = EnvBool(False)
+    # Retain SM capacity for shared-expert work by reducing the rank-major
+    # combine grid while keeping the full dispatch grid.
+    SGLANG_MSCCLPP_ENABLE_SHARED_EXPERTS_OVERLAP = EnvBool(False)
     # Force dynamic Waterfill with runtime EP all-reduce instead of the default
     # static local-batch path.
     SGLANG_DISABLE_STATIC_WATERFILL = EnvBool(False)
@@ -1958,6 +1965,7 @@ class Envs:
     # the tuned production path); the Triton path is bit-exact on DeepSeek-V3.2 e2e
     # and benchmarks at parity, so this is a consolidation escape hatch, not a perf flip.
     SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK = EnvBool(False)
+    # ROCm and XPU only: CUDA always runs the top-k v2 kernel for sparse-attention top-k.
     SGLANG_OPT_USE_TOPK_V2 = EnvBool(True)
     # Exactness of the top-k v2 kernel, compiled in once per process: 0 fast (an
     # overflowing threshold bin keeps an arbitrary subset; opt-in), 1 exact (values
