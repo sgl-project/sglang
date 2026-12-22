@@ -94,11 +94,11 @@ _use_aiter = use_aiter()
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _use_aiter_gfx95 = use_aiter_gfx95()
 if _use_aiter:
+    from sglang.kernels.ops.layernorm import glm5_dsa_norm_quant_gfx942
     from sglang.kernels.ops.layernorm.dsr1_norm_quant_gfx942 import (
         takes_quantized_input,
         try_qk_rmsnorm_quant,
     )
-    from sglang.kernels.ops.layernorm import glm5_dsa_norm_quant_gfx942
 logger = logging.getLogger(__name__)
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 # One per owned attention kernel (asm or Triton), whose costs differ.
