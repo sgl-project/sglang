@@ -1642,15 +1642,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
         return core_attn_out
 
     def _split_eager_qkv(self, layer, mixed_qkv):
-        if isinstance(mixed_qkv, tuple):
-            # The split prefill conv already wrote contiguous q, k and v planes.
-            query, key, value = mixed_qkv
-            seq_len = query.shape[0]
-            return (
-                query.view(1, seq_len, layer.num_q_heads, layer.head_q_dim),
-                key.view(1, seq_len, layer.num_k_heads, layer.head_k_dim),
-                value.view(1, seq_len, layer.num_v_heads, layer.head_v_dim),
-            )
         return self._split_prefill_qkv(
             layer,
             mixed_qkv,
@@ -1673,7 +1664,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
         """Run non-verify prefill; platform subclasses may override this path."""
         forward_metadata = self.forward_metadata
         qk_planes = isinstance(mixed_qkv, tuple)
-        query, key, value = self._split_eager_qkv(layer, mixed_qkv)
+        if qk_planes:
+            # The split prefill conv already wrote contiguous q, k and v planes.
+            query, key, value = mixed_qkv
+            seq_len = query.shape[0]
+            query = query.view(1, seq_len, layer.num_q_heads, layer.head_q_dim)
+            key = key.view(1, seq_len, layer.num_k_heads, layer.head_k_dim)
+            value = value.view(1, seq_len, layer.num_v_heads, layer.head_v_dim)
+        else:
+            query, key, value = self._split_eager_qkv(layer, mixed_qkv)
         if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
             g = beta = None
         else:
