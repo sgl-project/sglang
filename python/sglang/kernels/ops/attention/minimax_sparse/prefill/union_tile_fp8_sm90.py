@@ -308,8 +308,9 @@ def union_tile_fp8_plan(
     widen_rows = _widen_rows(T=T, dense_tokens=dense_tokens) if dense else 0
     nsplit = 1
     if not dense and n_tiles < num_sms:
+        # a tile walks at most nblk blocks: more splits would write empty partials
         nsplit = min(
-            ATTN_SPLIT["MAX_SPLIT"], _cdiv(ATTN_SPLIT["TARGET_PROGS"], n_tiles)
+            ATTN_SPLIT["MAX_SPLIT"], _cdiv(ATTN_SPLIT["TARGET_PROGS"], n_tiles), nblk
         )
     if dense:
         path = "trivial_dense" if trivial else "dense"
@@ -772,15 +773,11 @@ def _inreg_attention(
     pdl,
 ):
     """In-register attention over the paged fp8 K / V (split + merge below one tile
-    per SM); a trivial selection is folded in and writes topk_idx."""
+    per SM); a trivial selection is folded in and writes topk_idx if asked."""
     B = cu.shape[0] - 1
     _, H, D = q.shape
     n_tiles = plan.n_tiles
     split = plan.nsplit > 1
-    if plan.trivial:  # unions unused: every token selects its blocks 0 .. own
-        uid = umem = ucnt = topk_idx
-    else:
-        uid, umem, ucnt = scratch.uid, scratch.umem, scratch.ucnt
     # the kernel widens K / V to value * 2^-8 (exact bit moves): the 2^8 goes into
     # the softmax scale and the final normalisation
     _launch(
@@ -791,10 +788,10 @@ def _inreg_attention(
         v_cache,
         o,
         r2t,
-        uid,
-        umem,
-        ucnt,
-        topk_idx,
+        scratch.uid,
+        scratch.umem,
+        scratch.ucnt,
+        _topk_arg(topk_idx, scratch),
         cu,
         seq_lens,
         prefix_lens,
@@ -817,10 +814,13 @@ def _inreg_attention(
         BLK=BLOCK,
         UCAP_=UCAP,
         SUBK=ATTN_CFG["SUBK"],
-        NUM_STAGES=ATTN_CFG["NUM_STAGES"],
+        # Triton 3.9's pipeliner asserts on the union walk's dependent loads
+        # ("Op used before defined"); one stage is as fast there on 3.8 (H200).
+        NUM_STAGES=ATTN_CFG["NUM_STAGES"] if plan.trivial else 1,
         TRIVIAL=plan.trivial,
         TOPK_=TOPK,
         SPLIT=split,
+        WRITE_TOPK=plan.trivial and topk_idx is not None,
         num_warps=ATTN_CFG["num_warps"],
         launch_pdl=pdl and not plan.trivial,
     )

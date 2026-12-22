@@ -596,12 +596,13 @@ def _attn_kernel(
     TRIVIAL: tl.constexpr,
     TOPK_: tl.constexpr,
     SPLIT: tl.constexpr,
+    WRITE_TOPK: tl.constexpr,
 ):
     # SPLIT (fewer tiles than SMs, e.g. a short extend after a long prefix): program_id(1) takes an even share of the
     # tile's union walk and writes its unnormalised (acc, m, l) to part_ptr; _merge_kernel combines the splits.
     # TRIVIAL (every row of the batch has <= TOPK_ visible blocks): no score / select pass ran; each token selects
     # all its blocks, so the tile's union is blocks 0 .. last with every token a member (blocks after a token's own
-    # block are causally masked anyway). This kernel then also writes topk_idx (0 .. nb - 1, -1 tail).
+    # block are causally masked anyway). This kernel then also writes topk_idx (0 .. nb - 1, -1 tail) if asked.
     # requests in batch order, each request's latest tiles first: they have the most union blocks (longest-job-first
     # evens out the tail)
     gdc_launch_dependents()  # PDL: the merge grid may start (it waits for this grid's partials)
@@ -622,17 +623,18 @@ def _attn_kernel(
     p_last = prefix + tl.minimum(q_len, (pid_t + 1) * G_) - 1
     if TRIVIAL:
         ucnt = p_last // BLK + 1
-        offs_g = pid_t * G_ + tl.arange(0, G_)
-        offs_tk = tl.arange(0, TOPK_)
-        nb_g = (prefix + offs_g) // BLK + 1
-        ids = tl.where(offs_tk[None, :] < nb_g[:, None], offs_tk[None, :], -1)
-        tl.store(
-            topk_ptr
-            + (q_start + offs_g).to(tl.int64)[:, None] * TOPK_
-            + offs_tk[None, :],
-            ids,
-            mask=(offs_g < q_len)[:, None] & (pid_s == 0),
-        )
+        if WRITE_TOPK:
+            offs_g = pid_t * G_ + tl.arange(0, G_)
+            offs_tk = tl.arange(0, TOPK_)
+            nb_g = (prefix + offs_g) // BLK + 1
+            ids = tl.where(offs_tk[None, :] < nb_g[:, None], offs_tk[None, :], -1)
+            tl.store(
+                topk_ptr
+                + (q_start + offs_g).to(tl.int64)[:, None] * TOPK_
+                + offs_tk[None, :],
+                ids,
+                mask=(offs_g < q_len)[:, None] & (pid_s == 0),
+            )
     else:
         gdc_wait()  # PDL (non-trivial selection): the select's unions complete and visible
         ucnt = tl.load(ucnt_ptr + tile)
