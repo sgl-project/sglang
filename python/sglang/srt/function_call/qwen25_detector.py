@@ -108,14 +108,12 @@ class Qwen25Detector(BaseFormatDetector):
             text, self._buffer = self._buffer, ""
             return StreamingParseResult(normal_text=text)
 
-        # The base parser can read bare JSON after a separator. Qwen requires
-        # a fresh opening tag, so emit any intervening text before delegating.
-        if start and self.current_tool_id > 0:
-            text, self._buffer = self._buffer[:start], self._buffer[start:]
-            return StreamingParseResult(normal_text=text)
-
+        # Text before a tagged call is content, even if it contains a literal
+        # closing tag or an untagged JSON example between two calls.
+        prefix, self._buffer = self._buffer[:start], self._buffer[start:]
         previous_id = self.current_tool_id
         result = super().parse_streaming_increment("", tools)
+        result.normal_text = prefix + result.normal_text
         # The base parser advances the tool index after consuming the JSON.
         self._expecting_close = (
             self.current_tool_id > 0 and self.current_tool_id != previous_id

@@ -5101,6 +5101,19 @@ class TestQwen25Detector(unittest.TestCase):
                     self.assertEqual("".join(part for part, _ in output), text)
                     self.assertFalse(any(calls for _, calls in output))
 
+    def test_streaming_literal_before_first_call(self):
+        """A real call can follow a literal end tag in the same chunk."""
+        prefix = "Write </tool_call> here. "
+        call = (
+            '<tool_call>\n{"name":"get_weather","arguments":{"city":"NYC"}}</tool_call>'
+        )
+        for model in ("qwen", "trinity"):
+            with self.subTest(model=model):
+                parser = FunctionCallParser(_city_tools(), model)
+                text, calls = parser.parse_stream_chunk(prefix + call)
+                self.assertEqual(text, prefix)
+                self.assertEqual([c.name for c in calls if c.name], ["get_weather"])
+
     def test_streaming_text_between_tagged_calls(self):
         """Untagged JSON between calls is assistant text, even in a single chunk."""
         first = '<tool_call>\n{"name":"get_weather","arguments":{"city":"NYC"}}\n</tool_call>'
