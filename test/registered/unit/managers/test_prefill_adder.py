@@ -31,7 +31,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     IncLockRefResult,
     TreeLock,
 )
-from sglang.srt.mem_cache.kv.alloc.demand import WindowRetirement
+from sglang.srt.mem_cache.kv.alloc.demand import PrefillWrite, WindowRetirement
 from sglang.srt.mem_cache.page_interleave import PageShardSpec
 from sglang.srt.mem_cache.prefill_budget import (
     ChainPrefillBudget,
@@ -61,6 +61,11 @@ register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 # Window rows retire at once here; the scheduler's window retirement is
 # priced in test_request_demand.py.
 RETIRE_AT_ONCE = dict(prefill_retire_lag=0, eviction_interval=1)
+
+
+def tearDownModule():
+    # pytest runs module teardown but omits unittest's module cleanup stack.
+    unittest.doModuleCleanups()
 
 
 def setUpModule():
@@ -1944,6 +1949,27 @@ class TestPrefillAdder(CustomTestCase):
                     held = self._write_chunk(allocator, req, held)
                 self.assertEqual(req.extend_end, prompt)
 
+    def test_selected_chunk_reserves_the_checked_cost(self):
+        adder = self.create_shared_adder(total_bytes=8192)
+        req = self.create_shared_req("chunk")
+        req.full_untruncated_fill_ids = list(range(35))
+        budget = adder.memory_budget
+        with (
+            patch.object(
+                budget, "can_allocate_prefill", wraps=budget.can_allocate_prefill
+            ) as check,
+            patch.object(budget, "reserve", wraps=budget.reserve) as reserve,
+        ):
+            _add_req(adder, req)
+        self.assertIs(adder.new_chunked_req, req)
+        cost = check.call_args.args[0]
+        reserve.assert_called_once()
+        self.assertIs(reserve.call_args.args[0], cost)
+        self.assertEqual(budget.current_offset, cost.step.full_tokens)
+        self.assertEqual(budget.total_offset, cost.committed.full_tokens)
+        self.assertGreater(budget.total_offset, budget.current_offset)
+        self.assertEqual(budget.window_offsets, cost.committed.window_tokens)
+
     def test_fresh_chunked_request_commits_its_window_peak(self):
         """A fresh chunked request's first commitment covers its window peak (the
         window plus a chunk), so later chunks never take room promised to others."""
@@ -1996,7 +2022,9 @@ class TestPrefillAdder(CustomTestCase):
             if committed:
                 self.assertIs(probe.add_chunked_req(req, probe.chunk_budget(req)), req)
             else:
-                probe.memory_budget.reserve(16, 0, chunk_limit=16)
+                probe.memory_budget.reserve(
+                    probe.memory_budget.price(PrefillWrite(16, 0, chunk_limit=16))
+                )
             req.extend_end = None
             # Leave chunk budget over, so only memory limits what fits.
             probe.rem_chunk_tokens = 4096

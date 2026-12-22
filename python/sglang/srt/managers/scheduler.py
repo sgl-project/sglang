@@ -5885,6 +5885,7 @@ class Scheduler(
 
                 outcome = adder.add_one_req(
                     req,
+                    match=scope,
                     has_chunked_req=(self.chunked_req is not None),
                     truncation_align_size=self.truncation_align_size,
                 )
@@ -5892,10 +5893,8 @@ class Scheduler(
                     # No holder can free enough memory for a later retry.
                     unschedulable.append(req)
                     continue
-                if outcome.admitted:
-                    scope.keep()
-                    if running_loras is not None:
-                        running_loras.add(req.lora_id)
+                if outcome.admitted and running_loras is not None:
+                    running_loras.add(req.lora_id)
 
                 if outcome.scan_verdict == AddReqResult.NO_TOKEN:
                     # A cache may free capacity even when this request
