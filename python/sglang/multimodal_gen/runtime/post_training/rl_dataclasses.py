@@ -151,13 +151,13 @@ def _slice_rows(value: Any, rows: slice, sample_batch_size: int | None) -> Any:
         for key, item in value.items():
             if key in _SHARED_COND_KEYS:
                 if isinstance(item, list):
-                    if sample_batch_size is not None:
-                        out[key] = (
-                            item[rows.start] if rows.start < len(item) else item[0]
+                    out[key] = (
+                        item[rows.start]
+                        if sample_batch_size is not None
+                        else _collapse_freqs_cis(
+                            [item[i] for i in range(rows.start, rows.stop)]
                         )
-                    else:
-                        sliced = item[rows] if rows.start < len(item) else item
-                        out[key] = _collapse_freqs_cis(sliced)
+                    )
                 else:
                     out[key] = item
             elif _is_row_list(value, key):

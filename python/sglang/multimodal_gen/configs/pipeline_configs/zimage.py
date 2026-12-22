@@ -453,13 +453,6 @@ class ZImagePipelineConfig(ImagePipelineConfig):
             ids = torch.nn.functional.pad(ids, (0, 0, 0, padding))
         return rotary_emb(ids)
 
-    def _freqs_cis_for_cap_len(self, batch, cap_len, device, rotary_emb, plan):
-        cap_ids = self._rope_positions((cap_len, 1, 1), (1, 0, 0), device)
-        return (
-            rotary_emb(cap_ids),
-            self._image_rope(batch, cap_len, device, rotary_emb, plan),
-        )
-
     def _prepare_cond_kwargs(self, batch, device, rotary_emb, *, negative):
         if rotary_emb is None:
             raise ValueError(
@@ -470,10 +463,12 @@ class ZImagePipelineConfig(ImagePipelineConfig):
         embeds = batch.negative_prompt_embeds if negative else batch.prompt_embeds
         cap_len = self._caption_rope_length(embeds[0], batch, negative=negative)
         cap_len = self._ceil_to_multiple(cap_len, self.SEQ_LEN_MULTIPLE)
+        cap_ids = self._rope_positions((cap_len, 1, 1), (1, 0, 0), device)
         plan = self._get_zimage_sp_plan(batch) if get_sp_world_size() > 1 else None
         return {
-            "freqs_cis": self._freqs_cis_for_cap_len(
-                batch, cap_len, device, rotary_emb, plan
+            "freqs_cis": (
+                rotary_emb(cap_ids),
+                self._image_rope(batch, cap_len, device, rotary_emb, plan),
             ),
             "image_seq_len_target": plan["img_seq_target"] if plan else None,
             "image_sp_unpadded": plan["image_sp_unpadded"] if plan else False,
@@ -493,8 +488,10 @@ class ZImagePipelineConfig(ImagePipelineConfig):
     def prepare_rollout_cond_kwargs(self, batch, cond_kwargs, rotary_emb):
         if cond_kwargs.get("freqs_cis") is None:
             return cond_kwargs
-        caption, _ = cond_kwargs["freqs_cis"]
+        caption, image = cond_kwargs["freqs_cis"]
         device = caption[0].device
+        shared_cap_len = caption[0].shape[0]
+        sharded = getattr(batch, "did_sp_shard_latents", True)
         valid_lens = cond_kwargs.get("caption_valid_lens")
         cap_lens = (
             [
@@ -504,36 +501,42 @@ class ZImagePipelineConfig(ImagePipelineConfig):
             if isinstance(valid_lens, torch.Tensor) and valid_lens.ndim == 1
             else []
         )
-        if len(set(cap_lens)) > 1:
-            # At SP=1 the DiT replaces the shared max-length table with per-row
-            # offsets; rebuild one table per distinct padded caption length so
-            # split/selected rows match standalone replay.
-            tables: dict[int, tuple] = {}
-            freqs_cis = [
-                tables.setdefault(
-                    cap_len,
-                    self._freqs_cis_for_cap_len(
-                        batch, cap_len, device, rotary_emb, plan=None
-                    ),
-                )
-                for cap_len in cap_lens
-            ]
-            return dict(
-                cond_kwargs,
-                freqs_cis=freqs_cis,
-                image_seq_len_target=None,
-                image_sp_unpadded=False,
-            )
-        if not getattr(batch, "did_sp_shard_latents", True):
+        mixed_caps = len(set(cap_lens)) > 1
+        if not mixed_caps and not sharded:
             return cond_kwargs
-        # Captions are replicated. Concatenating image shards would interleave
-        # rows incorrectly on width splits and keep per-rank padding.
-        image = self._image_rope(
-            batch, caption[0].shape[0], device, rotary_emb, plan=None
-        )
+        # At SP=1 the DiT replaces the shared max-length table with per-row
+        # offsets; at SP>1 it keeps the shared image offset while each split
+        # sample still replays with its own padded caption prefix.
+        per_sample_offsets = mixed_caps and get_sp_world_size() == 1
+        if not per_sample_offsets and sharded:
+            # Captions are replicated. Concatenating image shards would
+            # interleave rows incorrectly on width splits and keep per-rank
+            # padding.
+            image = self._image_rope(
+                batch, shared_cap_len, device, rotary_emb, plan=None
+            )
+        if mixed_caps:
+            tables: dict[int, tuple] = {}
+            freqs_cis = []
+            for cap_len in cap_lens:
+                if cap_len not in tables:
+                    cap_rope = (
+                        caption
+                        if cap_len == shared_cap_len
+                        else tuple(tensor[:cap_len] for tensor in caption)
+                    )
+                    img_rope = (
+                        self._image_rope(batch, cap_len, device, rotary_emb, plan=None)
+                        if per_sample_offsets
+                        else image
+                    )
+                    tables[cap_len] = (cap_rope, img_rope)
+                freqs_cis.append(tables[cap_len])
+        else:
+            freqs_cis = (caption, image)
         return dict(
             cond_kwargs,
-            freqs_cis=(caption, image),
+            freqs_cis=freqs_cis,
             image_seq_len_target=None,
             image_sp_unpadded=False,
         )

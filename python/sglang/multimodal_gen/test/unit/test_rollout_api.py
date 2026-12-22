@@ -19,6 +19,7 @@ from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutDitTrajectory,
     RolloutTrajectoryData,
     concat_rollout_trajectory_data,
+    slice_rollout_trajectory_range,
 )
 
 
@@ -358,38 +359,30 @@ class TestBuildResponse(unittest.TestCase):
         def rope(ids):
             return ids, -ids
 
-        def standalone_cond(seq_len):
+        def build_cond(seq_lens, *, sharded: bool, prepare_replay: bool):
+            embeds = torch.zeros(len(seq_lens), max(seq_lens), 4)
+            for row, seq_len in enumerate(seq_lens):
+                embeds[row, :seq_len] = float(seq_len)
             batch = types.SimpleNamespace(
                 height=208,
                 width=272,
-                did_sp_shard_latents=False,
-                prompt_embeds=[torch.full((1, seq_len, 4), float(seq_len))],
-                prompt_seq_lens=[[seq_len]],
+                raw_latent_shape=(len(seq_lens), 16, 1, 26, 34),
+                did_sp_shard_latents=sharded,
+                prompt_embeds=[embeds],
+                prompt_seq_lens=[list(seq_lens)],
             )
             cond = config.prepare_pos_cond_kwargs(batch, "cpu", rope, None)
             cond["encoder_hidden_states"] = config.get_pos_prompt_embeds(batch)
+            if prepare_replay:
+                return config.prepare_rollout_cond_kwargs(batch, cond, rope)
             return cond
 
         with patch.object(zimage, "get_sp_world_size", return_value=1):
-            standalone = [standalone_cond(113), standalone_cond(177)]
-            merged_batch = types.SimpleNamespace(
-                height=208,
-                width=272,
-                did_sp_shard_latents=False,
-                prompt_embeds=[torch.zeros(2, 177, 4)],
-                prompt_seq_lens=[[113, 177]],
-            )
-            merged_batch.prompt_embeds[0][0, :113] = 113.0
-            merged_batch.prompt_embeds[0][1, :177] = 177.0
-            merged_cond = config.prepare_pos_cond_kwargs(
-                merged_batch, "cpu", rope, None
-            )
-            merged_cond["encoder_hidden_states"] = config.get_pos_prompt_embeds(
-                merged_batch
-            )
-            replay_cond = config.prepare_rollout_cond_kwargs(
-                merged_batch, merged_cond, rope
-            )
+            standalone = [
+                build_cond([113], sharded=False, prepare_replay=False),
+                build_cond([177], sharded=False, prepare_replay=False),
+            ]
+            replay_cond = build_cond([113, 177], sharded=False, prepare_replay=True)
 
         # Verify both dynamic-batch splitting and concat_rollout_trajectory_data
         # preserve per-sample RoPE offsets (129 vs 193) across the 32-token boundary.
@@ -429,6 +422,49 @@ class TestBuildResponse(unittest.TestCase):
                 torch.testing.assert_close(
                     out["freqs_cis"][1][0], expected["freqs_cis"][1][0]
                 )
+
+        # At SP=2 the DiT keeps the shared max-length image offset (193) for both rows
+        # while each HTTP response still gets its own padded caption RoPE prefix.
+        with (
+            patch.object(zimage, "get_sp_world_size", return_value=2),
+            patch.object(zimage, "get_sp_parallel_rank", return_value=1),
+        ):
+            sp2_replay = build_cond([113, 177], sharded=True, prepare_replay=True)
+
+        sp2_output = OutputBatch(
+            output=torch.randn(2, 3, 4, 4),
+            rollout_trajectory_data=RolloutTrajectoryData(
+                denoising_env=RolloutDenoisingEnv(pos_cond_kwargs=sp2_replay)
+            ),
+        )
+        for i, response in enumerate(_build_response("r", "p", 0, True, sp2_output)):
+            out = _maybe_deserialize(response.denoising_env["pos_cond_kwargs"])
+            torch.testing.assert_close(
+                out["encoder_hidden_states"], standalone[i]["encoder_hidden_states"]
+            )
+            self.assertEqual(int(out["freqs_cis"][1][0][0, 0]), 193)
+            torch.testing.assert_close(
+                out["freqs_cis"][0][0], standalone[i]["freqs_cis"][0][0]
+            )
+            torch.testing.assert_close(
+                out["freqs_cis"][1][0], standalone[1]["freqs_cis"][1][0]
+            )
+
+    def test_per_row_rope_out_of_range_raises_index_error(self):
+        rope = torch.arange(8).reshape(2, 4)
+        rtd = RolloutTrajectoryData(
+            denoising_env=RolloutDenoisingEnv(
+                pos_cond_kwargs={"freqs_cis": [((rope, rope), (rope, rope))]}
+            )
+        )
+        batch = OutputBatch(
+            output=torch.randn(2, 1, 8, 8),
+            rollout_trajectory_data=rtd,
+        )
+        with self.assertRaises(IndexError):
+            _build_response("r", "p", 0, True, batch)
+        with self.assertRaises(IndexError):
+            slice_rollout_trajectory_range(rtd, 1, 2)
 
     def test_batch_dit_timesteps_on_each_row_one_serialize(self):
         B, T, D = 2, 4, 3
