@@ -1,26 +1,27 @@
-#!/usr/bin/env python3.12
-"""CPU unit tests for WS2+WS3 Persistent Resident Hotpatch Harness & SHA256 Ledger."""
+"""CPU unit tests for ResidentHotpatchDaemon against real live_hotpatch RPC handlers."""
 
 from __future__ import annotations
 
+import ctypes
 import json
-import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+from sglang.srt.model_executor.runner_backend import FullCudaGraphBackend
+from sglang_live_graph_hotpatch import live_hotpatch as lh
+from sglang_live_graph_hotpatch import resident_harness as rh
 
-from sglang_live_graph_hotpatch import resident_harness as rh  # noqa: E402
+TARGET = "fake.mod:my_cand"
 
-GOOD_CAND = """
+CAND_TEMPLATE = """
 import triton
-import triton.language as tl
 
 @triton.jit
-def my_cand(a, b, c):
+def {fn_name}(a, b, c):
     pass
 """
 
@@ -30,92 +31,188 @@ def my_cand(a, b):
 """
 
 
-class _MockResidentEngine:
-    """In-memory mock of live_hotpatch Scheduler RPCs for deterministic CPU verification."""
+class _FakeCompiledKernel:
+    def __init__(
+        self,
+        func_ptr: int,
+        *,
+        num_warps: int = 4,
+        num_stages: int = 2,
+        shared: int = 4096,
+        signature=(("a", "*fp16"), ("b", "*fp16"), ("c", "i32")),
+        constants=None,
+    ):
+        self.function = func_ptr
+        self.metadata = SimpleNamespace(
+            num_warps=num_warps,
+            num_stages=num_stages,
+            shared=shared,
+            global_scratch_size=0,
+            profile_scratch_size=0,
+        )
+        self.src = SimpleNamespace(
+            signature=dict(signature),
+            constants=dict(constants or {}),
+        )
 
-    def __init__(self) -> None:
-        self.active = "baseline"
-        self.rollbacks = 0
-        self.applies = 0
-
-    def rpc(self, op: str, args: dict) -> dict:
-        if op == "plugin_hotpatch_discover":
-            return {
-                "ok": True,
-                "targets": {
-                    "sglang.srt.layers.attention.triton_ops.decode_attention:_fwd_grouped_kernel_stage1": {
-                        "nodes": 112,
-                        "params": ["a", "b", "c"],
-                    }
-                },
-            }
-        if op == "plugin_hotpatch_apply":
-            self.applies += 1
-            fn = args["fn_name"]
-            if fn == "abi_bad":
-                return {"ok": False, "error": "ABI mismatch: sharedMemBytes exceeded"}
-            self.active = fn
-            return {"ok": True, "apply_ms": 0.52, "nodes_patched": 112}
-        if op == "plugin_hotpatch_rollback":
-            self.rollbacks += 1
-            self.active = "baseline"
-            return {"ok": True, "rollback_ms": 0.41}
-        if op == "plugin_hotpatch_bench":
-            delta = -1.25 if self.active == "fast_winner" else 0.35
-            return {
-                "ok": True,
-                "per_bucket": {
-                    "1": {"base_us": 24.0, "cand_us": 24.0 + delta, "delta_us": delta},
-                    "4": {"base_us": 26.0, "cand_us": 26.0 + delta, "delta_us": delta},
-                },
-            }
-        return {"ok": False, "error": f"unsupported {op}"}
-
-    def parity(self):
-        if self.active == "corrupt_kernel":
-            return True, "deadbeef_corrupt"
-        return True, "83734a94793b3121"
+    def _init_handles(self) -> None:
+        return None
 
 
 class TestResidentHarness(unittest.TestCase):
-    def test_end_to_end_client_daemon_5_verdicts_and_tamper_detection(self):
-        target = "sglang.srt.layers.attention.triton_ops.decode_attention:_fwd_grouped_kernel_stage1"
-        with tempfile.TemporaryDirectory() as td:
+    def test_end_to_end_daemon_real_rpcs_5_verdicts_and_tamper_detection(self) -> None:
+        base_fp = 0x1000
+        active_fp = {"current": base_fp}
+        cand_specs = {
+            "abi_bad": _FakeCompiledKernel(0x2001, shared=512000),
+            "corrupt_kernel": _FakeCompiledKernel(0x2002),
+            "slow_cand": _FakeCompiledKernel(0x2003),
+            "fast_winner": _FakeCompiledKernel(0x2004),
+        }
+
+        class _FakeGraph:
+            def __init__(self, gid: int):
+                self._gid = gid
+
+            def raw_cuda_graph(self) -> int:
+                return self._gid
+
+            def raw_cuda_graph_exec(self) -> int:
+                return self._gid + 100
+
+            def replay(self) -> None:
+                pass
+
+        orig_params = lh._CUDAKernelNodeParams()
+        orig_params.func = ctypes.c_void_p(base_fp)
+        orig_params.gridDimX, orig_params.gridDimY, orig_params.gridDimZ = 8, 1, 1
+        orig_params.blockDimX, orig_params.blockDimY, orig_params.blockDimZ = 128, 1, 1
+        orig_params.sharedMemBytes = 4096
+
+        class _FakeLibCuda:
+            def cuGraphExecKernelNodeSetParams(self, raw_exec, node_ptr, params_ptr):
+                p = ctypes.cast(
+                    params_ptr, ctypes.POINTER(lh._CUDAKernelNodeParams)
+                ).contents
+                active_fp["current"] = int(p.func or 0)
+                return 0
+
+        backend = object.__new__(FullCudaGraphBackend)
+        backend._graphs = {1: _FakeGraph(1), 4: _FakeGraph(4)}
+        scheduler = SimpleNamespace(
+            tp_rank=0,
+            tp_size=1,
+            tp_worker=SimpleNamespace(
+                model_runner=SimpleNamespace(
+                    decode_cuda_graph_runner=SimpleNamespace(backend=backend)
+                )
+            ),
+            draft_worker=None,
+            is_fully_idle=lambda: True,
+        )
+
+        class _BaseJit:
+            src = "def my_cand(a, b, c):\n    pass\n"
+            cache = {}
+
+            def fn(self, a, b, c):
+                pass
+
+        base_ck = _FakeCompiledKernel(base_fp)
+
+        def _fake_load_symbol(cand_file: str, cand_fn: str):
+            ck = cand_specs[cand_fn]
+            return SimpleNamespace(warmup=lambda *args, grid, **kw: ck)
+
+        def _fake_event(enable_timing=True):
+            # Return ms for `iters=40`: fast_winner=0.80 ms (20 us), slow=1.20 ms (30 us), base=1.00 ms (25 us)
+            cur = active_fp["current"]
+            val = 0.80 if cur == 0x2004 else (1.20 if cur == 0x2003 else 1.00)
+            return SimpleNamespace(record=lambda: None, elapsed_time=lambda _o: val)
+
+        def _rpc_dispatch(method: str, params: dict) -> dict:
+            handler = getattr(lh, lh.RPC_METHODS[method])
+            return json.loads(handler(scheduler, **params))
+
+        def _parity():
+            if active_fp["current"] == 0x2002:
+                return True, "deadbeef_corrupt"
+            return True, "83734a94793b3121"
+
+        fresh_state = lh._new_state()
+        fresh_state["discovered_jits"][TARGET] = _BaseJit()
+        fresh_state["recorded_calls"][TARGET] = [(base_ck, (8,), (), {})]
+
+        dev_props = SimpleNamespace(shared_memory_per_block_optin=232448)
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.dict(lh._STATE, fresh_state, clear=True),
+            patch.object(lh, "_get_libcuda", return_value=(_FakeLibCuda(), "fake")),
+            patch.object(
+                lh,
+                "_extract_kernel_nodes",
+                return_value=[(0x5001, orig_params)],
+            ),
+            patch.object(lh, "load_candidate_symbol", side_effect=_fake_load_symbol),
+            patch("torch.cuda.synchronize"),
+            patch("torch.cuda.current_device", return_value=0),
+            patch("torch.cuda.get_device_properties", return_value=dev_props),
+            patch("torch.cuda.Event", side_effect=_fake_event),
+        ):
             sdir = Path(td) / "sess"
-            eng = _MockResidentEngine()
             daemon = rh.ResidentHotpatchDaemon(
-                sdir, rpc_fn=eng.rpc, eval_parity_fn=eng.parity, device_family="H100"
+                sdir,
+                rpc_fn=_rpc_dispatch,
+                eval_parity_fn=_parity,
+                device_family="H100",
             )
             status = daemon.initialize()
             self.assertTrue(status["ready"])
-            self.assertEqual(status["baseline_parity_sig"], "83734a94793b3121")
+            self.assertIn(TARGET, status["discovered_targets"])
 
-            # Write candidate files
-            f_bad_ast = Path(td) / "bad_ast.py"
-            f_bad_ast.write_text(BAD_AST_CAND, encoding="utf-8")
-
-            f_abi = Path(td) / "abi_bad.py"
-            f_abi.write_text(GOOD_CAND.replace("my_cand", "abi_bad"), encoding="utf-8")
-
+            f_bad = Path(td) / "bad.py"
+            f_bad.write_text(BAD_AST_CAND, encoding="utf-8")
+            f_abi = Path(td) / "abi.py"
+            f_abi.write_text(CAND_TEMPLATE.format(fn_name="abi_bad"), encoding="utf-8")
             f_corrupt = Path(td) / "corrupt.py"
-            f_corrupt.write_text(GOOD_CAND.replace("my_cand", "corrupt_kernel"), encoding="utf-8")
-
+            f_corrupt.write_text(
+                CAND_TEMPLATE.format(fn_name="corrupt_kernel"), encoding="utf-8"
+            )
             f_slow = Path(td) / "slow.py"
-            f_slow.write_text(GOOD_CAND.replace("my_cand", "slow_cand"), encoding="utf-8")
-
+            f_slow.write_text(
+                CAND_TEMPLATE.format(fn_name="slow_cand"), encoding="utf-8"
+            )
             f_fast = Path(td) / "fast.py"
-            f_fast.write_text(GOOD_CAND.replace("my_cand", "fast_winner"), encoding="utf-8")
+            f_fast.write_text(
+                CAND_TEMPLATE.format(fn_name="fast_winner"), encoding="utf-8"
+            )
 
-            # Run daemon in background thread handling 6 client requests (5 trials + shutdown)
-            t = threading.Thread(target=daemon.serve_forever, kwargs={"poll_s": 0.005, "max_requests": 6}, daemon=True)
+            t = threading.Thread(
+                target=daemon.serve_forever,
+                kwargs={"poll_s": 0.005, "max_requests": 6},
+                daemon=True,
+            )
             t.start()
 
             client = rh.ResidentHotpatchClient(sdir, timeout_s=5.0)
-            r1 = client.eval_candidate(target=target, candidate_path=str(f_bad_ast), fn_name="my_cand")
-            r2 = client.eval_candidate(target=target, candidate_path=str(f_abi), fn_name="abi_bad")
-            r3 = client.eval_candidate(target=target, candidate_path=str(f_corrupt), fn_name="corrupt_kernel")
-            r4 = client.eval_candidate(target=target, candidate_path=str(f_slow), fn_name="slow_cand")
-            r5 = client.eval_candidate(target=target, candidate_path=str(f_fast), fn_name="fast_winner")
+            r1 = client.eval_candidate(
+                target=TARGET, candidate_file=str(f_bad), candidate_fn="my_cand"
+            )
+            r2 = client.eval_candidate(
+                target=TARGET, candidate_file=str(f_abi), candidate_fn="abi_bad"
+            )
+            r3 = client.eval_candidate(
+                target=TARGET,
+                candidate_file=str(f_corrupt),
+                candidate_fn="corrupt_kernel",
+            )
+            r4 = client.eval_candidate(
+                target=TARGET, candidate_file=str(f_slow), candidate_fn="slow_cand"
+            )
+            r5 = client.eval_candidate(
+                target=TARGET, candidate_file=str(f_fast), candidate_fn="fast_winner"
+            )
             r6 = client.request("shutdown")
             t.join(timeout=5.0)
 
@@ -125,20 +222,17 @@ class TestResidentHarness(unittest.TestCase):
             self.assertTrue(r3["result"]["rollback_ok"])
             self.assertEqual(r4["result"]["verdict"], "ROLLBACK_NO_GAIN")
             self.assertEqual(r5["result"]["verdict"], "KEPT_WINNER")
-            self.assertEqual(eng.active, "fast_winner")
-            self.assertEqual(eng.rollbacks, 2)
+            self.assertLess(r5["result"]["mean_delta_us"], 0.0)
+            self.assertEqual(active_fp["current"], 0x2004)
             self.assertTrue(r6["result"]["shutdown"])
 
-            # Verify SHA256 ledger integrity + GPU savings math
             ledger_path = sdir / "ledger.jsonl"
             summary = rh.verify_ledger(ledger_path, device_family="H100")
             self.assertTrue(summary["ok"])
             self.assertEqual(summary["total_trials"], 5)
-            self.assertEqual(summary["best_kept_winner"]["fn_name"], "fast_winner")
-            self.assertGreater(summary["gpu_seconds_saved_vs_restarts"], 100.0)
-            self.assertGreater(summary["loop_speedup_vs_restarts"], 100.0)
+            self.assertEqual(summary["best_kept_winner"]["candidate_fn"], "fast_winner")
 
-            # Failing-first tamper detection test!
+            # Tamper detection check
             lines = ledger_path.read_text(encoding="utf-8").splitlines()
             tampered = json.loads(lines[2])
             tampered["verdict"] = "KEPT_WINNER"

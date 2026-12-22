@@ -1,22 +1,4 @@
-#!/usr/bin/env python3.12
-"""WS2 + WS3 Persistent Resident Hotpatch Harness, Agent Client, and SHA256 Ledger.
-
-Provides a zero-boilerplate persistent evaluation loop for autonomous coding agents
-iterating on Triton kernels inside ONE resident SGLang `Engine` (zero restarts, zero
-CUDA graph recaptures):
-
-  Agent -> ResidentHotpatchClient (or `rsi.py hotpatch-eval`)
-        -> Atomic file-queue request in <session_dir>/queue/
-        -> ResidentHotpatchDaemon (inside resident SGLang Engine process)
-             1. CPU AST preflight (`validate_candidate_file_ast`, < 0.2 ms)
-             2. Live `plugin_hotpatch_apply` (`cuGraphExecKernelNodeSetParams`, < 0.7 ms)
-             3. Greedy generation parity check (auto-rollback on any mismatch)
-             4. Paired ABBA live `plugin_hotpatch_bench` (`g.replay()` CUDA events)
-             5. Auto-keep faster winner OR atomic `< 0.7 ms` rollback
-             6. Append SHA256 hash-chained record to `<session_dir>/ledger.jsonl`
-
-Zero external dependencies beyond Python stdlib + `live_hotpatch.py`.
-"""
+"""Resident hotpatch evaluation harness, file-queue client, and SHA256-chained trial ledger."""
 
 from __future__ import annotations
 
@@ -25,19 +7,13 @@ import json
 import os
 import secrets
 import statistics
-import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-HERE = Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
-
-import live_hotpatch as lh  # noqa: E402
+from . import live_hotpatch as lh
 
 GENESIS_SHA = "0" * 64
-# Reference warm-restart baselines (seconds) on single-GPU H100/B200 containers.
 DEFAULT_WARM_RESTART_MS = {
     "H100": 23321.78,
     "B200": 29496.60,
@@ -50,8 +26,32 @@ def _canonical_json(obj: Dict[str, Any]) -> str:
 
 def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
     os.replace(tmp, path)
+
+
+def make_engine_rpc_fn(
+    engine: Any, reply_dir: Path
+) -> Callable[[str, Dict[str, Any]], Dict[str, Any]]:
+    """Build an ``rpc_fn`` bridging ``ResidentHotpatchDaemon`` to ``Engine.collective_rpc``."""
+    rdir = Path(reply_dir)
+    rdir.mkdir(parents=True, exist_ok=True)
+
+    def _call(method: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        reply_file = rdir / f"rpc_{method}_{secrets.token_hex(6)}.json"
+        call_params = dict(params)
+        call_params["reply_file"] = str(reply_file)
+        engine.collective_rpc(method, **call_params)
+        if not reply_file.is_file():
+            raise RuntimeError(f"RPC {method} did not produce reply file {reply_file}")
+        try:
+            return json.loads(reply_file.read_text(encoding="utf-8"))
+        finally:
+            reply_file.unlink(missing_ok=True)
+
+    return _call
 
 
 class HashChainedLedger:
@@ -64,7 +64,11 @@ class HashChainedLedger:
     def _last_hash(self) -> str:
         if not self.path.is_file():
             return GENESIS_SHA
-        lines = [ln for ln in self.path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        lines = [
+            ln
+            for ln in self.path.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
         if not lines:
             return GENESIS_SHA
         return str(json.loads(lines[-1])["entry_sha256"])
@@ -87,7 +91,7 @@ def verify_ledger(
     warm_restart_ms: Optional[float] = None,
     device_family: str = "H100",
 ) -> Dict[str, Any]:
-    """Verify SHA256 hash chain and compute edit-to-validated-result & GPU-s savings."""
+    """Verify SHA256 hash chain and summarize latency and restart savings."""
     p = Path(path)
     if not p.is_file():
         return {"ok": False, "error": f"ledger not found: {p}", "total_trials": 0}
@@ -99,7 +103,11 @@ def verify_ledger(
         try:
             obj = json.loads(ln)
         except json.JSONDecodeError as exc:
-            return {"ok": False, "error": f"line {idx + 1}: invalid JSON ({exc})", "total_trials": idx}
+            return {
+                "ok": False,
+                "error": f"line {idx + 1}: invalid JSON ({exc})",
+                "total_trials": idx,
+            }
         if obj.get("prev_sha256") != expected_prev:
             return {
                 "ok": False,
@@ -108,7 +116,9 @@ def verify_ledger(
             }
         got_sha = obj.get("entry_sha256")
         check_obj = {k: v for k, v in obj.items() if k != "entry_sha256"}
-        calc_sha = hashlib.sha256(_canonical_json(check_obj).encode("utf-8")).hexdigest()
+        calc_sha = hashlib.sha256(
+            _canonical_json(check_obj).encode("utf-8")
+        ).hexdigest()
         if got_sha != calc_sha:
             return {
                 "ok": False,
@@ -133,14 +143,16 @@ def verify_ledger(
                     best_winner = {
                         "trial_id": e.get("trial_id"),
                         "target": e.get("target"),
-                        "fn_name": e.get("fn_name"),
+                        "candidate_fn": e.get("candidate_fn"),
                         "mean_delta_us": round(float(d), 4),
                     }
 
     restart_ms = (
         float(warm_restart_ms)
         if warm_restart_ms is not None
-        else DEFAULT_WARM_RESTART_MS.get(device_family.upper(), DEFAULT_WARM_RESTART_MS["H100"])
+        else DEFAULT_WARM_RESTART_MS.get(
+            device_family.upper(), DEFAULT_WARM_RESTART_MS["H100"]
+        )
     )
     total_trial_ms = sum(latencies_ms)
     matched_restarts_ms = len(entries) * restart_ms
@@ -153,7 +165,9 @@ def verify_ledger(
         "total_trials": len(entries),
         "chain_head_sha256": expected_prev,
         "by_verdict": by_verdict,
-        "median_edit_to_validated_ms": round(statistics.median(latencies_ms), 3) if latencies_ms else 0.0,
+        "median_edit_to_validated_ms": (
+            round(statistics.median(latencies_ms), 3) if latencies_ms else 0.0
+        ),
         "total_trial_ms": round(total_trial_ms, 3),
         "matched_warm_restarts_ms": round(matched_restarts_ms, 2),
         "warm_restart_unit_ms": restart_ms,
@@ -166,7 +180,7 @@ def verify_ledger(
 
 
 class ResidentHotpatchDaemon:
-    """In-process daemon serving discover/eval/rollback requests against ONE resident Engine."""
+    """In-process daemon serving discover/eval/rollback requests against a live Engine."""
 
     def __init__(
         self,
@@ -188,7 +202,7 @@ class ResidentHotpatchDaemon:
         self.trial_counter = 0
 
     def initialize(self) -> Dict[str, Any]:
-        """Auto-discover live graph targets and capture baseline greedy parity signature."""
+        """Discover live graph targets and capture baseline greedy parity signature."""
         disc = self.rpc_fn("plugin_hotpatch_discover", {})
         self.discovered = disc
         ok, sig = self.eval_parity_fn()
@@ -200,7 +214,7 @@ class ResidentHotpatchDaemon:
             "ready": True,
             "device_family": self.device_family,
             "baseline_parity_sig": sig,
-            "discovered_targets": disc.get("targets", {}),
+            "discovered_targets": disc.get("discovered_targets", {}),
             "started_at_epoch_s": round(time.time(), 3),
         }
         _atomic_write_json(self.session_dir / "status.json", status)
@@ -210,37 +224,36 @@ class ResidentHotpatchDaemon:
         self,
         *,
         target: str,
-        candidate_path: str,
-        fn_name: str,
-        buckets: Optional[List[int]] = None,
+        candidate_file: str,
+        candidate_fn: str,
+        buckets: Optional[List[str]] = None,
         iters: int = 40,
         warmup: int = 8,
         auto_keep: bool = True,
         min_gain_us: float = 0.05,
         trial_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Run full fail-fast -> live swap -> parity -> ABBA bench -> keep/rollback -> ledger."""
+        """Run AST preflight, live swap, parity check, ABBA timing, keep/rollback, and ledger write."""
         t0 = time.perf_counter()
         self.trial_counter += 1
         tid = trial_id or f"trial_{self.trial_counter:04d}"
 
-        # Stage 1: CPU AST preflight (< 0.2 ms, zero GPU touch)
         baseline_params = None
-        tinfo = (self.discovered.get("targets") or {}).get(target)
+        tinfo = (self.discovered.get("discovered_targets") or {}).get(target)
         if isinstance(tinfo, dict) and isinstance(tinfo.get("params"), list):
             baseline_params = tinfo["params"]
 
         ast_verdict = lh.validate_candidate_file_ast(
-            candidate_path, fn_name, baseline_params=baseline_params
+            candidate_file, candidate_fn, baseline_params=baseline_params
         )
         if not ast_verdict["ok"]:
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-            rec = self.ledger.append(
+            return self.ledger.append(
                 {
                     "trial_id": tid,
                     "target": target,
-                    "candidate_path": str(candidate_path),
-                    "fn_name": fn_name,
+                    "candidate_file": str(candidate_file),
+                    "candidate_fn": candidate_fn,
                     "verdict": "REJECT_AST",
                     "reasons": ast_verdict["reasons"],
                     "elapsed_ms": elapsed_ms,
@@ -248,21 +261,23 @@ class ResidentHotpatchDaemon:
                     "recaptures": 0,
                 }
             )
-            return rec
 
-        # Stage 2: Live in-place cuGraphExecKernelNodeSetParams apply (enforces ABI gate)
         apply_res = self.rpc_fn(
             "plugin_hotpatch_apply",
-            {"target": target, "candidate_path": str(candidate_path), "fn_name": fn_name},
+            {
+                "target": target,
+                "candidate_file": str(candidate_file),
+                "candidate_fn": candidate_fn,
+            },
         )
         if not apply_res.get("ok"):
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-            rec = self.ledger.append(
+            return self.ledger.append(
                 {
                     "trial_id": tid,
                     "target": target,
-                    "candidate_path": str(candidate_path),
-                    "fn_name": fn_name,
+                    "candidate_file": str(candidate_file),
+                    "candidate_fn": candidate_fn,
                     "verdict": "REJECT_ABI_OR_APPLY",
                     "reasons": [apply_res.get("error", "apply failed")],
                     "elapsed_ms": elapsed_ms,
@@ -270,45 +285,44 @@ class ResidentHotpatchDaemon:
                     "recaptures": 0,
                 }
             )
-            return rec
 
-        # Stage 3: Live greedy generation parity check
         parity_ok, got_sig = self.eval_parity_fn()
-        if not parity_ok or (self.baseline_sig is not None and got_sig != self.baseline_sig):
+        if not parity_ok or (
+            self.baseline_sig is not None and got_sig != self.baseline_sig
+        ):
             rb = self.rpc_fn("plugin_hotpatch_rollback", {"target": target})
             rb_ok, rb_sig = self.eval_parity_fn()
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-            rec = self.ledger.append(
+            return self.ledger.append(
                 {
                     "trial_id": tid,
                     "target": target,
-                    "candidate_path": str(candidate_path),
-                    "fn_name": fn_name,
+                    "candidate_file": str(candidate_file),
+                    "candidate_fn": candidate_fn,
                     "verdict": "ROLLBACK_PARITY_MISMATCH",
                     "baseline_sig": self.baseline_sig,
                     "candidate_sig": got_sig,
-                    "rollback_ok": bool(rb.get("ok") and rb_ok and rb_sig == self.baseline_sig),
-                    "rollback_ms": rb.get("rollback_ms"),
-                    "apply_ms": apply_res.get("apply_ms"),
-                    "nodes_patched": apply_res.get("nodes_patched"),
+                    "rollback_ok": bool(
+                        rb.get("ok") and rb_ok and rb_sig == self.baseline_sig
+                    ),
+                    "total_rollback_ms": rb.get("total_rollback_ms"),
+                    "swap_ms": apply_res.get("swap_ms"),
+                    "patched_nodes": apply_res.get("patched_nodes"),
                     "elapsed_ms": elapsed_ms,
                     "restarts": 0,
                     "recaptures": 0,
                 }
             )
-            return rec
 
-        # Stage 4: Paired ABBA live CUDA-graph replay benchmark
-        bench_res = self.rpc_fn(
-            "plugin_hotpatch_bench",
-            {
-                "target": target,
-                "buckets": buckets or [1, 2, 4],
-                "iters": iters,
-                "warmup": warmup,
-            },
-        )
-        per_bucket = bench_res.get("per_bucket") or {}
+        bench_params: Dict[str, Any] = {
+            "targets": [target],
+            "iters": iters,
+            "warmup": warmup,
+        }
+        if buckets is not None:
+            bench_params["buckets"] = [str(b) for b in buckets]
+        bench_res = self.rpc_fn("plugin_hotpatch_bench", bench_params)
+        per_bucket = bench_res.get("buckets") or {}
         deltas = [
             float(v["delta_us"])
             for v in per_bucket.values()
@@ -316,12 +330,11 @@ class ResidentHotpatchDaemon:
         ]
         mean_delta_us = statistics.mean(deltas) if deltas else 0.0
 
-        # Stage 5: Auto-keep winning faster kernel OR atomically roll back
         kept = bool(auto_keep and mean_delta_us < -abs(min_gain_us))
         rollback_ms = None
         if not kept:
             rb = self.rpc_fn("plugin_hotpatch_rollback", {"target": target})
-            rollback_ms = rb.get("rollback_ms")
+            rollback_ms = rb.get("total_rollback_ms")
             verdict = "ROLLBACK_NO_GAIN"
         else:
             verdict = "KEPT_WINNER"
@@ -331,15 +344,15 @@ class ResidentHotpatchDaemon:
             {
                 "trial_id": tid,
                 "target": target,
-                "candidate_path": str(candidate_path),
-                "fn_name": fn_name,
+                "candidate_file": str(candidate_file),
+                "candidate_fn": candidate_fn,
                 "verdict": verdict,
                 "kept_live": kept,
-                "apply_ms": apply_res.get("apply_ms"),
-                "rollback_ms": rollback_ms,
-                "nodes_patched": apply_res.get("nodes_patched"),
+                "swap_ms": apply_res.get("swap_ms"),
+                "total_rollback_ms": rollback_ms,
+                "patched_nodes": apply_res.get("patched_nodes"),
                 "mean_delta_us": round(mean_delta_us, 4),
-                "per_bucket": per_bucket,
+                "buckets": per_bucket,
                 "parity_sig": got_sig,
                 "elapsed_ms": elapsed_ms,
                 "restarts": 0,
@@ -348,7 +361,7 @@ class ResidentHotpatchDaemon:
         )
 
     def handle_one_request_file(self, req_path: Path) -> Tuple[bool, Dict[str, Any]]:
-        """Process one atomic request file in queue/ and write matching resp_*.json."""
+        """Process one atomic request file in ``queue/`` and write ``resp_*.json``."""
         req = json.loads(req_path.read_text(encoding="utf-8"))
         req_id = req["req_id"]
         op = req["op"]
@@ -374,7 +387,9 @@ class ResidentHotpatchDaemon:
         req_path.unlink(missing_ok=True)
         return should_stop, resp
 
-    def serve_forever(self, *, poll_s: float = 0.02, max_requests: Optional[int] = None) -> int:
+    def serve_forever(
+        self, *, poll_s: float = 0.02, max_requests: Optional[int] = None
+    ) -> int:
         served = 0
         while True:
             reqs = sorted(self.queue_dir.glob("req_*.json"))
@@ -387,7 +402,7 @@ class ResidentHotpatchDaemon:
 
 
 class ResidentHotpatchClient:
-    """Zero-boilerplate client for agents (and `rsi.py hotpatch-eval`) to talk to a resident Engine."""
+    """File-queue client for sending hotpatch evaluation trials to a resident daemon."""
 
     def __init__(self, session_dir: Path, *, timeout_s: float = 60.0) -> None:
         self.session_dir = Path(session_dir)
@@ -408,32 +423,33 @@ class ResidentHotpatchClient:
                 resp_path.unlink(missing_ok=True)
                 return data
             time.sleep(0.01)
-        raise TimeoutError(f"Resident hotpatch daemon did not answer op={op} within {self.timeout_s}s")
+        raise TimeoutError(
+            f"Resident hotpatch daemon did not answer op={op} within {self.timeout_s}s"
+        )
 
     def eval_candidate(
         self,
         *,
         target: str,
-        candidate_path: str,
-        fn_name: str,
-        buckets: Optional[List[int]] = None,
+        candidate_file: str,
+        candidate_fn: str,
+        buckets: Optional[List[str]] = None,
         iters: int = 40,
         warmup: int = 8,
         auto_keep: bool = True,
         min_gain_us: float = 0.05,
         trial_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        return self.request(
-            "eval_candidate",
-            {
-                "target": target,
-                "candidate_path": str(candidate_path),
-                "fn_name": fn_name,
-                "buckets": buckets or [1, 2, 4],
-                "iters": iters,
-                "warmup": warmup,
-                "auto_keep": auto_keep,
-                "min_gain_us": min_gain_us,
-                "trial_id": trial_id,
-            },
-        )
+        params: Dict[str, Any] = {
+            "target": target,
+            "candidate_file": str(candidate_file),
+            "candidate_fn": candidate_fn,
+            "iters": iters,
+            "warmup": warmup,
+            "auto_keep": auto_keep,
+            "min_gain_us": min_gain_us,
+            "trial_id": trial_id,
+        }
+        if buckets is not None:
+            params["buckets"] = [str(b) for b in buckets]
+        return self.request("eval_candidate", params)
