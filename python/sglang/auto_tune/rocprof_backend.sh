@@ -2,7 +2,7 @@
 # Profile one all-reduce backend with rocprofv3, one profiler instance per rank.
 #
 #   ./rocprof_backend.sh --gpus 8 --mode graph --output-dir /workspace/prof \
-#       --reduce-backend sglang.srt.distributed.device_communicators.quick_all_reduce.QuickAllReduce@INT4 \
+#       --reduce-backend sglang.srt.distributed.device_communicators.custom_all_reduce_v2.CustomAllReduceV2 \
 #       --sizes 65536 1048576 --aiter-dir /sgl-workspace/aiter --sglang-dir /sgl-workspace/sglang/python
 #
 # Rank i runs on GPU i of 0..N-1, under its own rocprofv3, so every rank leaves its own kernel trace. The tuner
