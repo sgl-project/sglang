@@ -20,7 +20,7 @@ from sglang.srt.mem_cache.kv.advance import tracking_up_to
 from sglang.srt.mem_cache.kv.state_storage import ResumePoint
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_context, get_disagg, get_spec
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import is_npu
 
@@ -47,7 +47,9 @@ class SessionSlot:
 
     virtual_node: _VirtualNode = field(default_factory=_VirtualNode)
 
-    # KV pool state
+    # Between take and park the current turn owns the row, even if it is
+    # still in the waiting queue for a prebuilt batch.
+    in_use: bool = False
     kv: ReqKvInfo = field(default_factory=ReqKvInfo)
 
     # Tree lock on the session's tree-owned prefix.
@@ -184,7 +186,7 @@ class StreamingSession:
             if reuse is not None:
                 return reuse
         slot = self.find_active_slot(params.req)
-        if slot is None:
+        if slot is None or slot.in_use:
             return None
 
         req = params.req
@@ -315,8 +317,16 @@ class StreamingSession:
 
         req.detach_kv()
         req.swa_branching_seqlen = None
-        # The slot keeps its row until the next turn, with nothing running.
-        self._storage().park_row(slot)
+        # A PD receiver binds fresh transfer destinations before it gets a
+        # batch. Only the sender can resume a private prefill checkpoint.
+        if (
+            get_context().is_config_namespace_published("disagg")
+            and get_disagg().disaggregation_mode == "decode"
+        ):
+            self.release_session(req.session.session_id)
+        else:
+            self._storage().park_row(slot)
+            slot.in_use = False
 
         return True
 
@@ -350,6 +360,7 @@ class StreamingSession:
         slot = self.borrowed_slot(req)
         if slot is not None:
             self._storage().unpark_row(slot)
+            slot.in_use = True
             return
         session_id = req.session.session_id
         assert session_id not in self.slots, f"{session_id=} already has a slot"
@@ -362,6 +373,7 @@ class StreamingSession:
         # publish private history. A first-turn replay can include output too.
         slot = SessionSlot(
             kv=req.kv,
+            in_use=True,
             publishes_prompt=(
                 history is None and req.eviction_request is None and not req.output_ids
             ),

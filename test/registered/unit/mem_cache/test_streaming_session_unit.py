@@ -291,6 +291,22 @@ def test_retraction_keeps_the_append_private(outcome):
         reset_context()
 
 
+def test_only_parked_rows_can_supply_a_session_prefix():
+    cache = _single_row_cache()
+    req = _FakeReq("session-a", 0, 4, 4)
+    cache.session.take(req)
+    probe = SimpleNamespace(req=req, key=range(2), cow_mamba=False)
+    assert cache.session.try_match_prefix(probe) is None
+    assert req.kv.kv_allocated_len == 4
+    assert not cache.token_to_kv_pool_allocator.freed
+
+    req.finished_reason = FINISH_LENGTH(length=0)
+    assert cache.session.try_cache_finished_req(req)
+    next_turn = _FakeReq("session-a", None, 0, 0)
+    probe = SimpleNamespace(req=next_turn, key=range(4), cow_mamba=False)
+    assert cache.session.try_match_prefix(probe).device_prefix_len == 4
+
+
 def test_finished_turn_leaves_its_record_in_the_slot():
     req = _FakeReq("session-a", req_pool_idx=0, committed=4, allocated=4)
     record = req.kv
@@ -478,6 +494,38 @@ def _recurrent_slot():
     slot = SessionSlot(kv=kv, working_depth=15)
     cache.session.slots["session-a"] = slot
     return cache, slot, turn
+
+
+def test_pd_receiver_releases_the_row_after_each_transfer():
+    cache = _single_row_cache()
+    cache.mamba = True
+    state = StateStorage.empty("mamba")
+    freed = []
+    state.slots = SimpleNamespace(free=lambda indices: freed.extend(indices.tolist()))
+    cache.token_to_kv_pool_allocator.state = state
+    reset_context()
+    publish(ServerArgs(model_path="dummy"), role="scheduler")
+    try:
+        with get_context().override_server_args(disaggregation_mode="decode"):
+            for length in (4, 8):
+                req = _FakeReq("receiver", 0, length, length)
+                req.decode_batch_idx = 0
+                req.kv.mamba_pool_idx = torch.tensor(1)
+                cache.session.take(req)
+                # Ranking and prebuilt batch assembly can both match after transfer.
+                for cow in (False, True):
+                    params = SimpleNamespace(req=req, key=range(length), cow_mamba=cow)
+                    assert cache.session.try_match_prefix(params) is None
+                    assert req.kv.req_pool_idx == 0
+                    assert req.kv.mamba_pool_idx.item() == 1
+                    assert not freed and not cache.req_to_token_pool.free_slots
+                req.finished_reason = FINISH_LENGTH(length=0)
+                assert cache.session.try_cache_finished_req(req)
+                assert not cache.session.slots
+                assert cache.req_to_token_pool.free_slots.pop() == 0
+                assert freed.pop() == 1
+    finally:
+        reset_context()
 
 
 def test_only_exact_recurrent_sources_are_usable():
