@@ -1,5 +1,6 @@
 """Row-style request-window storage and metadata for Ascend 950 bounded replay."""
 
+from itertools import accumulate
 from typing import Optional
 
 import msgspec
@@ -59,6 +60,7 @@ class NPUWindowLayout(WindowLayout, frozen=True, kw_only=True):
     num_reqs: int
     group_pages_max: int
     ring_page_table: Optional[torch.Tensor] = None
+    # Staged writes use the workspace suffix unless requests leave gaps.
     commit_src: Optional[torch.Tensor] = None
     commit_dst: Optional[torch.Tensor] = None
     commit_pos: Optional[torch.Tensor] = None
@@ -68,19 +70,22 @@ class NPUWindowLayout(WindowLayout, frozen=True, kw_only=True):
             self.size != other.size
             or self.direct != other.direct
             or (self.ring_page_table is None) != (other.ring_page_table is None)
-            or (self.commit_src is None) != (other.commit_src is None)
             or self.num_reqs != other.num_reqs
             or self.group_pages_max != other.group_pages_max
             or self.indices.shape != other.indices.shape
         ):
             raise ValueError("request-window graph geometry must stay fixed")
+        if not self.direct and (
+            (self.commit_src is None) != (other.commit_src is None)
+            or self.commit_dst.shape != other.commit_dst.shape
+        ):
+            raise ValueError("request-window commit geometry must stay fixed")
         super().copy_(other)
         if self.ring_page_table is not None:
             self.ring_page_table.copy_(other.ring_page_table)
         if self.commit_src is not None:
-            if self.commit_src.shape != other.commit_src.shape:
-                raise ValueError("request-window commit geometry must stay fixed")
             self.commit_src.copy_(other.commit_src)
+        if not self.direct:
             self.commit_dst.copy_(other.commit_dst)
             self.commit_pos.copy_(other.commit_pos)
 
@@ -104,21 +109,16 @@ def token_live_rows(
     if raw_bs <= 0 or forward_batch.positions.numel() < rows:
         return None
     loc = forward_batch.out_cache_loc.reshape(-1)
+    count = min(rows, loc.numel())
+    if ragged_layout is None:
+        count = min(count, raw_bs * tokens_per_req)
+    live = loc[:count] >= page_size
     if ragged_layout is not None:
-        owner = ragged_verify_token_rows(ragged_layout, rows).to(device=device)
-        if loc.numel() >= rows:
-            valid_loc = loc[:rows] >= page_size
-        else:
-            valid_loc = torch.zeros(rows, dtype=torch.bool, device=device)
-            if loc.numel():
-                valid_loc[: loc.numel()] = loc >= page_size
-        return (owner < raw_bs) & valid_loc
-    count = min(rows, raw_bs * tokens_per_req, loc.numel())
-    if count == rows:
-        return loc[:rows] >= page_size
-    live = torch.zeros(rows, dtype=torch.bool, device=device)
-    if count:
-        live[:count] = loc[:count] >= page_size
+        # The live requests form a prefix, including any empty requests.
+        end = ragged_layout.qo_indptr_device[raw_bs]
+        live &= torch.arange(count, device=device) < end
+    if count < rows:
+        live = torch.cat((live, live.new_zeros(rows - count)))
     return live
 
 
@@ -213,7 +213,7 @@ class NPURequestWindow(RequestWindow):
         device = pos.device
         slots = req.reshape(-1).to(device=device, dtype=torch.int64)
         bs = int(slots.numel())
-        counts_cpu = list(counts) if isinstance(counts, (list, tuple)) else None
+        counts_cpu = counts if isinstance(counts, (list, tuple)) else None
         if counts_cpu is not None:
             if sum(counts_cpu) != rows:
                 raise ValueError(
@@ -240,33 +240,28 @@ class NPURequestWindow(RequestWindow):
             floor=floor,
             num_groups=bs,
         )
-        # Precompute valid commit rows once for all layers; CPU counts avoid D2H sync.
-        commit_idx = None
-        if counts_cpu is not None:
-            commit_rows = []
-            offset = 0
-            for c in counts_cpu:
-                c_int = int(c)
-                if c_int > 0:
-                    keep_n = min(c_int, self.capacity)
-                    commit_rows.extend(range(offset + c_int - keep_n, offset + c_int))
-                    offset += c_int
-            if len(commit_rows) < rows:
-                commit_idx = async_h2d(commit_rows, dtype=torch.int64, device=device)
+        commit_src = None
+        if counts_cpu is None:
+            # Keep a fixed shape when the host does not know the retained row count.
+            dst = self.row_loc(row_req.clamp(0, self.num_slots - 1), pos)
+            commit_dst = torch.where(shared.commit_mask, dst, self.sink_row)
+            commit_pos = pos
         else:
-            commit_idx = torch.nonzero(shared.commit_mask, as_tuple=False).reshape(-1)
-        if commit_idx is None:
-            commit_src = shared.write_loc.to(torch.int64)
-            commit_pos = shared.pos
-            commit_req = shared.req
-        else:
-            commit_src = shared.write_loc.index_select(0, commit_idx).to(torch.int64)
-            commit_pos = shared.pos.index_select(0, commit_idx)
-            commit_req = shared.req.index_select(0, commit_idx)
-        commit_dst = self.row_loc(
-            commit_req.to(torch.int64).clamp(0, self.num_slots - 1),
-            commit_pos.to(torch.int64),
-        )
+            # Only truncating a later request can leave a gap in the suffix.
+            if any(n > self.capacity for n in counts_cpu[1:]):
+                rows_to_keep = [
+                    i
+                    for n, end in zip(counts_cpu, accumulate(counts_cpu))
+                    for i in range(end - min(n, self.capacity), end)
+                ]
+                keep = async_h2d(rows_to_keep, dtype=torch.int64, device=device)
+                commit_src = keep + shared.history_loc.numel()
+            else:
+                keep = slice(max(0, counts_cpu[0] - self.capacity), None)
+            commit_pos = pos[keep]
+            commit_dst = self.row_loc(
+                row_req[keep].clamp(0, self.num_slots - 1), commit_pos
+            )
         group_pages_max = ceil_align(shared.size, self.page_size) // self.page_size
         return NPUWindowLayout(
             **msgspec.structs.asdict(shared),
@@ -301,9 +296,7 @@ class NPURequestWindow(RequestWindow):
             else None
         )
         if ragged_layout is not None:
-            verify_lens = ragged_layout.verify_lens.to(
-                device=device, dtype=torch.int64
-            ).reshape(-1)
+            verify_lens = ragged_layout.verify_lens
             if verify_lens.numel() != bs:
                 raise ValueError(
                     f"request-window lengths describe {verify_lens.numel()} requests "
@@ -460,26 +453,15 @@ class NPURequestWindow(RequestWindow):
                 self._tags_layout = layout
             self._tags_layer = layer
             return
-        if layout.commit_src is not None:
-            if layout.commit_src.numel() == 0:
-                self.prepared = None
-                return
-            src = layout.commit_src
-            dst = layout.commit_dst
-            pos = layout.commit_pos
-        else:
-            # Fallback if a layout was built without precomputed commit tables.
-            pos = layout.pos.to(torch.int64)
-            keep = layout.commit_mask.to(torch.bool)
-            req_safe = layout.req.to(torch.int64).clamp(0, self.num_slots - 1)
-            dst = torch.where(keep, self.row_loc(req_safe, pos), self.sink_row)
-            src = layout.write_loc.to(torch.int64)
-        _row_view(self.state[layer]).index_copy_(
-            0,
-            dst,
-            _row_view(self.workspace).index_select(0, src),
+        dst = layout.commit_dst
+        workspace = _row_view(self.workspace)
+        rows = (
+            workspace[layout.size - dst.numel() : layout.size]
+            if layout.commit_src is None
+            else workspace.index_select(0, layout.commit_src)
         )
-        self.tags[layer].index_copy_(0, dst, pos.to(self.tags.dtype))
+        _row_view(self.state[layer]).index_copy_(0, dst, rows)
+        self.tags[layer].index_copy_(0, dst, layout.commit_pos)
         self.prepared = None
 
 
@@ -546,9 +528,8 @@ class NPURequestWindowController:
         bs: int,
         rows: int,
         raw_bs: int,
-        tokens_per_req: Optional[int],
+        width: int,
         ragged_layout,
-        max_rows_per_req: Optional[int] = None,
         is_idle: bool = False,
     ) -> NPUWindowLayout:
         live = (
@@ -560,7 +541,7 @@ class NPURequestWindowController:
                 raw_bs,
                 self.page_size,
                 self.device,
-                tokens_per_req=1 if tokens_per_req is None else tokens_per_req,
+                tokens_per_req=width,
                 ragged_layout=ragged_layout,
             )
         )
@@ -579,9 +560,9 @@ class NPURequestWindowController:
         return self.window.build_direct_layout(
             req,
             positions,
-            tokens_per_req=tokens_per_req,
+            tokens_per_req=width if ragged_layout is None else None,
             ragged_layout=ragged_layout,
-            max_rows_per_req=max_rows_per_req,
+            max_rows_per_req=width,
             window=self.sliding_window,
             live=live,
         )
@@ -597,32 +578,40 @@ class NPURequestWindowController:
                 floor=floor,
                 window=self.sliding_window,
             )
-        elif mode.is_decode() or mode.is_target_verify():
-            ragged = ragged_layout if mode.is_target_verify() else None
-            if ragged is not None:
-                bs, num_rows, width = int(ragged.bs), int(ragged.graph_num_tokens), None
-                max_rows = int(forward_batch.spec_info.draft_token_num)
-            else:
-                bs = int(forward_batch.batch_size)
-                width = (
-                    1
-                    if mode.is_decode()
-                    else int(forward_batch.spec_info.draft_token_num)
-                )
-                num_rows = bs * width
-                max_rows = width
-            layout = self._step_layout(
-                forward_batch,
-                bs=bs,
-                rows=num_rows,
-                raw_bs=bs,
-                tokens_per_req=width,
-                ragged_layout=ragged,
-                max_rows_per_req=max_rows,
+            self._bind_layout(fm, layout)
+        else:
+            self._init_step(fm, forward_batch, ragged_layout, graph=False)
+
+    def _init_step(self, fm, forward_batch, ragged_layout, *, graph: bool) -> None:
+        mode = forward_batch.forward_mode
+        if mode.is_decode():
+            width, ragged_layout = 1, None
+        elif mode.is_target_verify():
+            width = (
+                self.graph_tokens_per_req
+                if graph
+                else int(forward_batch.spec_info.draft_token_num)
             )
         else:
             return
+        if ragged_layout is None:
+            bs = int(forward_batch.batch_size)
+            rows = bs * width
+        else:
+            bs = int(ragged_layout.bs)
+            rows = int(ragged_layout.graph_num_tokens)
+        padding = getattr(forward_batch, "num_padding", 0) if graph else 0
+        layout = self._step_layout(
+            forward_batch,
+            bs=bs,
+            rows=rows,
+            raw_bs=bs - int(padding or 0),
+            width=width,
+            ragged_layout=ragged_layout,
+        )
         self._bind_layout(fm, layout)
+        if graph:
+            fm._window_in_graph_mode = None
 
     def _bind_layout(self, metadata, layout: NPUWindowLayout):
         metadata.request_window_layout = layout
@@ -634,37 +623,7 @@ class NPURequestWindowController:
     def init_graph_metadata(
         self, metadata, forward_batch, *, ragged_layout=None
     ) -> None:
-        mode = forward_batch.forward_mode
-        if mode.is_decode():
-            bs, num_draft, rows, ragged = (
-                int(forward_batch.batch_size),
-                1,
-                int(forward_batch.batch_size),
-                None,
-            )
-        elif mode.is_target_verify():
-            ragged = ragged_layout
-            bs = int(ragged.bs) if ragged is not None else int(forward_batch.batch_size)
-            num_draft = None if ragged is not None else self.graph_tokens_per_req
-            rows = (
-                int(ragged.graph_num_tokens) if ragged is not None else bs * num_draft
-            )
-        else:
-            return
-        raw_bs = bs - int(getattr(forward_batch, "num_padding", 0) or 0)
-        layout = self._step_layout(
-            forward_batch,
-            bs=bs,
-            rows=rows,
-            raw_bs=raw_bs,
-            tokens_per_req=num_draft,
-            ragged_layout=ragged,
-            max_rows_per_req=(
-                self.graph_tokens_per_req if ragged is not None else num_draft
-            ),
-        )
-        self._bind_layout(metadata, layout)
-        metadata._window_in_graph_mode = None
+        self._init_step(metadata, forward_batch, ragged_layout, graph=True)
 
     def refresh_graph_in_graph(
         self,
@@ -683,13 +642,10 @@ class NPURequestWindowController:
                 bs=bs,
                 rows=rows,
                 raw_bs=bs if raw_bs is None else raw_bs,
-                tokens_per_req=None if ragged_layout is not None else rows // bs,
+                width=self.graph_tokens_per_req
+                if ragged_layout is not None
+                else rows // bs,
                 ragged_layout=ragged_layout,
-                max_rows_per_req=(
-                    self.graph_tokens_per_req
-                    if ragged_layout is not None
-                    else rows // bs
-                ),
                 is_idle=is_idle,
             )
         )

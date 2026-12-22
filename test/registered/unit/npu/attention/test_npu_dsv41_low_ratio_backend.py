@@ -707,6 +707,7 @@ class TestWindowIndices(CustomTestCase):
         )
         self.assertEqual(lengths[:, 0].tolist(), [1, 2, 4])
 
+    def test_extend_window_visibility_and_commit(self):
         slots = torch.tensor([1, 2, 3])
         positions = torch.cat((torch.arange(3, 5), torch.arange(30, 50)))
         window = self._request_window(torch.float8_e4m3fn)
@@ -789,6 +790,35 @@ class TestWindowIndices(CustomTestCase):
                 slots[:2], positions, counts=[2, 20, 0], window=8
             )
 
+    def test_extend_commit_suffix_and_device_counts(self):
+        req = torch.tensor([3, 1])
+        pos = torch.cat((torch.arange(20), torch.arange(2)))
+        for counts in ([20, 2], torch.tensor([20, 2])):
+            window = self._request_window(torch.float8_e4m3fn)
+            layout = window.build_extend_layout(req, pos, counts=counts, window=8)
+            self.assertIsNone(layout.commit_src)
+            window.activate(layout)
+            data = torch.arange(22, dtype=torch.uint8)[:, None].expand(-1, 4)
+            window.buffer(0).view(torch.uint8)[layout.write_loc.long()] = data
+            window.commit(0)
+            dst = window.row_loc(layout.req[4:], pos[4:])
+            self.assertTrue(
+                torch.equal(window.state.view(torch.uint8)[0, dst], data[4:])
+            )
+            self.assertTrue(torch.equal(window.tags[0, dst], pos[4:]))
+
+    def test_incompatible_commit_does_not_modify_layout(self):
+        window = self._request_window(torch.float8_e4m3fn)
+        req, pos = torch.tensor([1, 2]), torch.arange(24)
+        layout = window.build_extend_layout(req, pos, counts=[12, 12], window=8)
+        other = window.build_extend_layout(
+            req.flip(0), pos + 1, counts=[20, 4], window=8
+        )
+        before = layout.req.clone()
+        with self.assertRaisesRegex(ValueError, "commit geometry"):
+            layout.copy_(other)
+        self.assertTrue(torch.equal(layout.req, before))
+
     def test_buffers_are_reused_when_the_row_count_matches(self):
         backend = _low_ratio_backend(window=4)
         batch = _batch(
@@ -799,6 +829,7 @@ class TestWindowIndices(CustomTestCase):
         self.assertIs(first, second)
         self.assertIs(lengths_first, lengths_second)
 
+    def test_direct_layout_refresh_preserves_addresses(self):
         window = self._request_window(torch.float8_e4m3fn)
         live = torch.tensor([True] * 3 + [False] * 6)
         layout = window.build_direct_layout(
@@ -836,6 +867,9 @@ class TestWindowIndices(CustomTestCase):
                 torch.equal(getattr(layout, name), getattr(refreshed, name))
             )
         self.assertEqual(layout.req.tolist(), [2] * 3 + [3] * 3 + [0] * 3)
+
+    def test_staged_history_check_after_capture(self):
+        window = self._request_window(torch.float8_e4m3fn)
         staged = window.build_extend_layout(
             torch.tensor([2, 3]),
             torch.cat((torch.arange(20, 23), torch.arange(40, 43))),
@@ -862,6 +896,40 @@ class TestWindowIndices(CustomTestCase):
             self.assertEqual(window.prepared, (0, False))
             validate.assert_called_once()
 
+    def test_ragged_graph_only_writes_live_requests(self):
+        from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
+
+        window = self._request_window(torch.float8_e4m3fn)
+        ragged = RaggedVerifyLayout.from_verify_lens(
+            verify_lens_cpu=[2, 1, 3], grid=[8], device=torch.device("cpu")
+        )
+        ctrl = NPURequestWindowController(
+            window=window,
+            page_size=4,
+            sliding_window=8,
+            device=torch.device("cpu"),
+            graph_tokens_per_req=3,
+        )
+        fb = SimpleNamespace(
+            forward_mode=dsv4_backend.ForwardMode.TARGET_VERIFY,
+            req_pool_indices=torch.tensor([3, 1, 0]),
+            positions=torch.arange(8),
+            out_cache_loc=torch.arange(4, 12),
+            num_padding=1,
+            spec_info=SimpleNamespace(draft_token_num=3),
+        )
+        fm = SimpleNamespace()
+        ctrl.init_graph_metadata(fm, fb, ragged_layout=ragged)
+        self.assertEqual(
+            fm.request_window_layout.commit_mask.tolist(), [True] * 3 + [False] * 5
+        )
+        ctrl.init_forward(fm, fb, ragged_layout=ragged)
+        self.assertEqual(
+            fm.request_window_layout.commit_mask.tolist(), [True] * 6 + [False] * 2
+        )
+
+    def test_controller_switch_and_graph_refresh(self):
+        window = self._request_window(torch.float8_e4m3fn)
         controller = NPURequestWindowController(
             window=window,
             page_size=4,
@@ -1054,6 +1122,10 @@ class TestRatioMetadata(CustomTestCase):
         fm = self._build(1, batch)
         self.assertEqual(fm.c1_loc.tolist(), [200, 201, 202])
         self.assertEqual(fm.positions_cmp_padding_c1.tolist(), [0, 1, 2])
+        batch.encoder_swa_compress_rows = torch.tensor([0, 2])
+        fm = self._build(1, batch)
+        self.assertEqual(fm.c1_loc.tolist(), [200, -1, 202])
+        self.assertEqual(fm.positions_cmp_padding_c1.tolist(), [0, 0, 2])
 
     def test_padding_rows_are_skipped(self):
         # out_cache_loc 0 marks a DP padding row; it must never become a slot.

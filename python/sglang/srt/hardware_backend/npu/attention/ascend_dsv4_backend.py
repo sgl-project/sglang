@@ -65,7 +65,7 @@ from sglang.srt.speculative.ragged_verify import (
 )
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, async_h2d_tensor
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -2633,27 +2633,27 @@ class LowRatioCompressAscendBackendMixin:
     ):
         """Select compressed rows, aligned group starts and cache slots.
         Keep compressor order while write_rows filters writes for folded replay."""
-        keep = (positions % ratio) == (ratio - 1)
         writable = out_loc >= page_size
-        if row_live is not None:
-            live = row_live > 0
-            keep = keep & live
+        if write_rows is not None:
+            writable &= write_rows
         if ratio == 1:
-            return keep & writable, positions, out_loc
-        slot_values = out_loc // ratio
-        if write_rows is None:
-            keep = keep & writable
+            keep, slot_values = writable, out_loc
         else:
-            if row_live is not None:
-                writable = writable & live
-            slot_values = torch.where(
-                writable & write_rows,
-                slot_values,
-                torch.full_like(
-                    out_loc, LowRatioCompressAscendBackendMixin._DSV41_SLOT_SKIP
-                ),
-            )
-        return keep, (positions // ratio) * ratio, slot_values
+            keep = positions % ratio == ratio - 1
+            slot_values = out_loc // ratio
+            if write_rows is None:
+                keep &= writable
+            else:
+                # Folded rows still close groups, but must not overwrite cached KV.
+                slot_values = torch.where(
+                    writable,
+                    slot_values,
+                    LowRatioCompressAscendBackendMixin._DSV41_SLOT_SKIP,
+                )
+            positions = (positions // ratio) * ratio
+        if row_live is not None:
+            keep &= row_live > 0
+        return keep, positions, slot_values
 
     def _dsv41_fill_ratio_rows(
         self,
@@ -2750,25 +2750,12 @@ class LowRatioCompressAscendBackendMixin:
         new_extend_rows = getattr(forward_batch, "encoder_swa_compress_rows", None)
         write_rows = None
         if new_extend_rows is not None:
-            if ratio == 1:
-                # Ratio 1 is per-row: zeroing replay rows keeps order and skips writes.
-                out_loc = torch.zeros_like(out_loc).index_copy_(
-                    0, new_extend_rows, out_loc[new_extend_rows]
-                )
-            else:
-                write_rows = torch.zeros(n, dtype=torch.bool, device=device)
-                if new_extend_rows.numel():
-                    write_rows[new_extend_rows.to(device, torch.int64)] = True
-        bs = int(forward_batch.batch_size)
-        if ratio == 1:
-            # Ratio 1 has no fused compressor: one row per token.
-            pos_row = torch.empty(n, dtype=torch.int64, device=device)
-            slot_row = torch.empty(n, dtype=torch.int32, device=device)
-        else:
-            # The fused compressor emits min(n, n // ratio + bs) rows.
-            pad = min(n, n // ratio + bs)
-            pos_row = torch.empty(pad, dtype=torch.int64, device=device)
-            slot_row = torch.empty(pad, dtype=torch.int32, device=device)
+            write_rows = torch.zeros(n, dtype=torch.bool, device=device)
+            write_rows.index_fill_(0, new_extend_rows.to(device, torch.int64), True)
+        # Ratio 1 keeps every row. The fused compressor emits at most n // ratio + bs.
+        pad = min(n, n // ratio + int(forward_batch.batch_size))
+        pos_row = torch.empty(pad, dtype=torch.int64, device=device)
+        slot_row = torch.empty(pad, dtype=torch.int32, device=device)
         if pos_row.numel():
             self._dsv41_fill_ratio_rows(
                 ratio=ratio,
@@ -4981,6 +4968,14 @@ class DeepseekV4AscendAttnBackend(
         # Planning main and tail metadata leaves activation to this entry point.
         self._activate_request_window()
 
+    @staticmethod
+    def _set_extend_q_lengths(fm: ForwardMetadata, lengths_cpu, device) -> None:
+        lengths = torch.as_tensor(lengths_cpu, dtype=torch.int32, device="cpu")
+        cu = F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
+        fm.actual_seq_lengths_q_pa_cpu = cu
+        fm.actual_seq_lengths_q_pa = async_h2d_tensor(cu, device)
+        fm.actual_seq_lengths_q = fm.actual_seq_lengths_q_pa[1:]
+
     def _build_late_layer_tail_metadata(
         self, forward_batch: ForwardBatch
     ) -> Optional[ForwardMetadata]:
@@ -5012,7 +5007,8 @@ class DeepseekV4AscendAttnBackend(
             swa_replay_start = torch.maximum(
                 swa_replay_start, row_floor[token_indices].to(swa_replay_start.dtype)
             )
-        if sum(tail_lens_cpu) == 0:
+        num_rows = sum(tail_lens_cpu)
+        if num_rows == 0:
             return None
         contiguous_start = (
             extend_lens_cpu[0] - tail_lens_cpu[0] if len(extend_lens_cpu) == 1 else None
@@ -5028,7 +5024,7 @@ class DeepseekV4AscendAttnBackend(
         tail_view = copy(forward_batch)
         tail_view.positions = positions
         tail_view.out_cache_loc = out_cache_loc
-        tail_view.extend_num_tokens = sum(tail_lens_cpu)
+        tail_view.extend_num_tokens = num_rows
         tail_view.extend_seq_lens_cpu = tail_lens_cpu
         tail_view.extend_seq_lens = async_h2d(
             tail_lens_cpu, dtype=torch.int32, device=device
@@ -5044,38 +5040,16 @@ class DeepseekV4AscendAttnBackend(
         tail_metadata.block_tables_swa = getattr(main_fm, "block_tables_swa", None)
         tail_metadata.actual_seq_lengths_kv = main_fm.actual_seq_lengths_kv
         tail_metadata.seq_lens_cpu_int = getattr(main_fm, "seq_lens_cpu_int", None)
-        tail_metadata.seq_lens_cpu_list = getattr(main_fm, "seq_lens_cpu_list", None)
-        for ratio in self._dsv4_unique_compress_ratios:
-            setattr(
-                tail_metadata,
-                f"c{ratio}_page_table",
-                getattr(main_fm, f"c{ratio}_page_table", None),
-            )
-            setattr(
-                tail_metadata,
-                f"c{ratio}_index_page_table",
-                getattr(main_fm, f"c{ratio}_index_page_table", None),
-            )
+        for ratio in self._dsv41_low_ratios():
+            for suffix in ("page_table", "index_page_table"):
+                field = f"c{ratio}_{suffix}"
+                setattr(tail_metadata, field, getattr(main_fm, field))
 
-        actual_q_cpu = torch.cumsum(
-            torch.tensor(tail_lens_cpu, dtype=torch.int32), dim=0
-        ).int()
-        actual_q = async_h2d(actual_q_cpu.tolist(), dtype=torch.int32, device=device)
-        tail_metadata.actual_seq_lengths_q = actual_q
-        tail_metadata.actual_seq_lengths_q_pa = torch.cat(
-            [torch.zeros(1, dtype=torch.int32, device=device), actual_q], dim=0
-        )
-        tail_metadata.actual_seq_lengths_q_pa_cpu = torch.cat(
-            [torch.zeros(1, dtype=torch.int32), actual_q_cpu], dim=0
-        )
+        self._set_extend_q_lengths(tail_metadata, tail_lens_cpu, device)
         if self.enable_encoder_swa_bounded_replay:
             self.request_window_controller.init_forward(tail_metadata, tail_view)
         else:
-            tail_metadata.swa_page_table = (
-                tail_metadata.block_tables_swa
-                if tail_metadata.block_tables_swa is not None
-                else tail_metadata.block_tables
-            )
+            tail_metadata.swa_page_table = main_fm.swa_page_table
         tail_metadata.dsv41_win_floor = swa_replay_start
         try:
             self.forward_metadata = tail_metadata
@@ -5173,22 +5147,7 @@ class DeepseekV4AscendAttnBackend(
             and not forward_batch.forward_mode.is_draft_extend_v2()
             and not forward_batch.forward_mode.is_target_verify()
         ):
-            seq_lens_cpu = forward_batch.extend_seq_lens_cpu
-            if isinstance(seq_lens_cpu, list):
-                seq_lens_cpu = torch.tensor(seq_lens_cpu, dtype=torch.int32)
-            else:
-                seq_lens_cpu = seq_lens_cpu.int()
-            actual_q_cpu = torch.cumsum(seq_lens_cpu, dim=0).int()
-            actual_q = actual_q_cpu.to(device)
-            fm.actual_seq_lengths_q = actual_q
-            fm.actual_seq_lengths_q_pa = torch.cat(
-                [torch.zeros(1, dtype=torch.int32, device=device), actual_q],
-                dim=0,
-            )
-            fm.actual_seq_lengths_q_pa_cpu = torch.cat(
-                [torch.zeros(1, dtype=torch.int32), actual_q_cpu],
-                dim=0,
-            )
+            self._set_extend_q_lengths(fm, forward_batch.extend_seq_lens_cpu, device)
         elif forward_batch.forward_mode.is_decode():
             B = forward_batch.batch_size
             fm.actual_seq_lengths_q = torch.arange(
