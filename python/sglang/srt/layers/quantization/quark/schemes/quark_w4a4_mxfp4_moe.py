@@ -1286,6 +1286,11 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self._w4a16_fused_act = (
             _fused_swiglu_oai(self._w4a16_alpha, clamp_limit) if clamp_limit else None
         )
+        if clamp_limit and self._w4a16_fused_act is None:
+            logger.warning_once(
+                "triton_kernels has no swiglu module; the W4A16 MoE runs the clamped "
+                "SwiGLU-OAI as a separate kernel instead of fused in the gate-up GEMM."
+            )
         if self._w4a16_fused_act is not None:
             for name in ("w13_weight", "w13_weight_scale"):
                 param = getattr(layer, name)

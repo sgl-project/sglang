@@ -32,6 +32,12 @@ try:
 except ImportError:
     _has_triton_kernels = False
 
+# triton_kernels builds without the swiglu module fall back to the unfused path.
+_has_fused_swiglu = (
+    _has_triton_kernels
+    and quark_w4a4_mxfp4_moe._fused_swiglu_oai(1.702, 7.0) is not None
+)
+
 NUM_EXPERTS, HIDDEN, INTERMEDIATE, TOP_K = 8, 512, 256, 2
 EP_SIZE = 2
 LOCAL_EXPERTS = NUM_EXPERTS // EP_SIZE
@@ -178,6 +184,7 @@ class TestQuarkMxfp4MoeW4A16ExpertParallel(unittest.TestCase):
         out = _run(scheme, layer, self.hidden_states, self.topk_weights, self.topk_ids)
         self.assertEqual(out.shape, self.hidden_states.shape)
 
+    @unittest.skipUnless(_has_fused_swiglu, "needs triton_kernels.swiglu")
     def test_fused_swiglu_oai_matches_the_unfused_path(self):
         # The gate-up GEMM fuses the clamped SwiGLU-OAI over interleaved gate/up
         # columns; it must match the split-halves torch path it replaces.
@@ -198,6 +205,44 @@ class TestQuarkMxfp4MoeW4A16ExpertParallel(unittest.TestCase):
             scheme, layer, self.hidden_states, self.topk_weights, self.topk_ids
         )
         torch.testing.assert_close(fused.float(), unfused.float(), rtol=2e-2, atol=2e-2)
+
+    @unittest.skipUnless(_has_fused_swiglu, "needs triton_kernels.swiglu")
+    def test_fused_swiglu_oai_ep_rank_outputs_sum_to_single_rank_output(self):
+        # The fused epilogue must also drop the -1 (other-rank) slots.
+        oai = MoeRunnerConfig(
+            activation="silu", gemm1_alpha=1.702, gemm1_clamp_limit=7.0
+        )
+        scheme, layer = _build_rank(self.weights, slice(None), oai)
+        self.assertIsNotNone(scheme._w4a16_fused_act)
+        expected = _run(
+            scheme, layer, self.hidden_states, self.topk_weights, self.topk_ids
+        )
+
+        combined = torch.zeros_like(expected, dtype=torch.float32)
+        for rank in range(EP_SIZE):
+            experts = slice(rank * LOCAL_EXPERTS, (rank + 1) * LOCAL_EXPERTS)
+            scheme, layer = _build_rank(self.weights, experts, oai)
+            self.assertIsNotNone(scheme._w4a16_fused_act)
+            local_ids = _to_rank_local(self.topk_ids, rank)
+            self.assertTrue((local_ids < 0).any())
+            out = _run(scheme, layer, self.hidden_states, self.topk_weights, local_ids)
+            combined += out.float()
+
+        torch.testing.assert_close(combined, expected.float(), rtol=2e-2, atol=2e-2)
+
+    @unittest.skipUnless(_has_fused_swiglu, "needs triton_kernels.swiglu")
+    def test_fused_swiglu_oai_remote_only_tokens_produce_zero_output(self):
+        oai = MoeRunnerConfig(
+            activation="silu", gemm1_alpha=1.702, gemm1_clamp_limit=7.0
+        )
+        scheme, layer = _build_rank(self.weights, slice(0, LOCAL_EXPERTS), oai)
+        self.assertIsNotNone(scheme._w4a16_fused_act)
+        all_remote = torch.full_like(self.topk_ids, -1)
+
+        out = _run(scheme, layer, self.hidden_states, self.topk_weights, all_remote)
+
+        self.assertEqual(out.shape, self.hidden_states.shape)
+        self.assertTrue(torch.equal(out, torch.zeros_like(out)))
 
 
 if __name__ == "__main__":
