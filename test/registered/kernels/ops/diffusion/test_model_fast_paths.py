@@ -34,6 +34,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from diffusers.models.upsampling import Upsample2D
 
+import sglang.kernels.ops.diffusion as diffusion
 import sglang.kernels.ops.diffusion.sites.hunyuan_qknorm_site as hunyuan_qknorm
 import sglang.multimodal_gen.runtime.models.dits.ernie_image as ernie_image
 import sglang.multimodal_gen.runtime.models.dits.flux as flux
@@ -41,6 +42,7 @@ import sglang.multimodal_gen.runtime.models.dits.flux_2 as flux2
 import sglang.multimodal_gen.runtime.models.dits.glm_image as glm_image
 import sglang.multimodal_gen.runtime.models.dits.longcat_image as longcat_image
 import sglang.multimodal_gen.runtime.models.dits.ltx_2 as ltx2_module
+import sglang.multimodal_gen.runtime.models.dits.minimax_h3 as h3
 import sglang.multimodal_gen.runtime.models.dits.qwen_image as qwen_image
 import sglang.multimodal_gen.runtime.models.dits.qwen_image21 as qwen_image21
 import sglang.multimodal_gen.runtime.models.dits.sana as sana
@@ -3102,6 +3104,101 @@ def test_hidream_rope_dispatch_and_fallback(monkeypatch, mode):
     )
     assert gate.verified == (mode == "fused")
     assert gate.disabled == (mode == "mismatch")
+
+
+requires_h3_hopper = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="Requires NVIDIA Hopper",
+)
+
+
+def _h3_projection_input(rows):
+    return torch.randn(rows, 5376, device="cuda", dtype=torch.bfloat16)
+
+
+@requires_h3_hopper
+@pytest.mark.parametrize("rows", [192, 385, 4160])
+@torch.inference_mode()
+def test_minimax_h3_hopper_swiglu_matches_rounded_activation(rows):
+    x = _h3_projection_input(rows)
+    w = _h3_projection_input(2 * 14336)
+    projected = nn.functional.linear(x, w)
+    expected = h3._silu_mul(projected, reuse_input=True)
+    actual = diffusion.minimax_h3_hopper_swiglu(x, w)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@requires_h3_hopper
+@pytest.mark.parametrize("rows", [192, 385, 4160])
+@torch.inference_mode()
+def test_minimax_h3_hopper_qkv_matches_inplace_norm_rope(rows):
+    x = _h3_projection_input(rows)
+    w = _h3_projection_input(3 * 56 * 128)
+    qw, kw = torch.randn(2, 128, device=x.device, dtype=x.dtype)
+    angles = torch.randn(211, 48, device=x.device)
+    cache = torch.cat((angles.cos(), angles.sin()), dim=1).to(x.dtype)
+    positions = torch.arange(rows, device=x.device) % len(cache)
+    expected = nn.functional.linear(x, w)
+    q, k, _ = expected.view(rows, 3, 56, 128).unbind(1)
+    diffusion.fused_inplace_qknorm_rope(
+        q,
+        k,
+        qw,
+        kw,
+        cache,
+        positions,
+        is_neox=True,
+        eps=1e-5,
+        head_dim=128,
+        rope_dim=96,
+        round_norm_before_rope=True,
+    )
+    actual = diffusion.minimax_h3_hopper_qkv(x, w, qw, kw, cache, positions, 1e-5)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+def test_minimax_h3_hopper_unsupported_layers_skip_both_kernels():
+    layer = nn.Linear(8, 8)
+    attention = SimpleNamespace(
+        qkv_proj=layer, _use_fused_qknorm_rope=True, head_dim=128, hybrid=None
+    )
+    x = torch.zeros(2, 8)
+    with torch.inference_mode():
+        assert h3._try_hopper_swiglu(SimpleNamespace(fc1=layer), x) is None
+        assert h3._try_hopper_qkv(attention, x, (None, None)) is None
+
+
+@requires_h3_hopper
+@torch.inference_mode()
+def test_minimax_h3_hopper_skips_hooks_and_tp_and_disables_after_mismatch(monkeypatch):
+    # Exercise the actual model gate without a distributed group or model weights.
+    x = _h3_projection_input(192)
+    layer = h3.MergedColumnParallelLinear.__new__(h3.MergedColumnParallelLinear)
+    nn.Module.__init__(layer)
+    layer.bias = None
+    layer.tp_size = 1
+    layer.gather_output = False
+    layer.quant_method = h3.UnquantizedLinearMethod.__new__(h3.UnquantizedLinearMethod)
+    layer.weight = nn.Parameter(_h3_projection_input(2 * 14336), requires_grad=False)
+    expected = torch.zeros(192, 14336, dtype=x.dtype, device=x.device)
+    mlp = SimpleNamespace(fc1=layer, fc2_input=lambda _: expected)
+    gate = BitExactFusionGate("test SwiGLU", per_signature=True)
+    monkeypatch.setattr(h3, "_H3_SWIGLU", gate)
+    bad = MagicMock(return_value=torch.ones_like(expected))
+    monkeypatch.setattr(diffusion, "minimax_h3_hopper_swiglu", bad)
+    with layer.register_forward_hook(lambda *_: None):
+        assert h3._try_hopper_swiglu(mlp, x) is None
+    layer.tp_size = 2
+    assert h3._try_hopper_swiglu(mlp, x) is None
+    layer.tp_size = 1
+    assert h3._try_hopper_swiglu(mlp, x[:191]) is None
+    assert h3._try_hopper_swiglu(mlp, x.to(torch.float16)) is None
+    assert h3._try_hopper_swiglu(mlp, x[:, ::2]) is None
+    bad.assert_not_called()
+    assert h3._try_hopper_swiglu(mlp, x) is expected
+    assert gate.disabled
+    assert h3._try_hopper_swiglu(mlp, x) is None
+    bad.assert_called_once()
 
 
 if __name__ == "__main__":

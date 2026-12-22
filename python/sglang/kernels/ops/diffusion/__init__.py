@@ -252,6 +252,8 @@ _EXPORTS: dict[str, str] = {
     "try_winograd_conv3d": "conv.winograd_conv3d_triton",
     "magi2_moe_bf16_ranked": "gemm.magi2_moe_triton",
     "magi2_moe_ranked_supported": "gemm.magi2_moe_triton",
+    "minimax_h3_hopper_qkv": "gemm.minimax_h3_hopper_jit",
+    "minimax_h3_hopper_swiglu": "gemm.minimax_h3_hopper_jit",
     # Data movement: bitwise identical to the aten chains they replace
     "can_use_fused_causal_conv3d_cat_pad_cuda": "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit",
     "fused_causal_conv3d_cat_pad_cuda": "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit",
@@ -575,6 +577,8 @@ for _symbol in (
     "magi2_route_tokens",
 ):
     _register(_symbol, KernelBackend.TRITON)
+_register("minimax_h3_hopper_qkv", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
+_register("minimax_h3_hopper_swiglu", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
 _register("magi2_moe_bf16_ranked", KernelBackend.TRITON, spec.CUDA_SM9X_SM10X)
 _register("usp_merge_heads", KernelBackend.JIT)
 _register(
