@@ -79,7 +79,7 @@ export const config = (() => {
           flags.push("--performance-mode speed");
         }
         if (s.variant === "t2v-14b") {
-          flags.push("--flow-shift 12.0", "--warmup-resolutions 1280x720");
+          flags.push("--warmup-resolutions 1280x720");
           if (layout.warmupFrames) flags.push("--warmup-num-frames " + layout.warmupFrames);
         }
       }

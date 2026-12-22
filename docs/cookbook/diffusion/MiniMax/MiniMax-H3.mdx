@@ -91,10 +91,10 @@ For single-node BF16 FL2VA serving with `lmsysorg/sglang:v1.0.1`, high-VRAM card
 
 | Hardware | GPUs | `--tp-size` | `--ulysses-degree` | Serving policy |
 | --- | --- | --- | --- | --- |
-| B200 / H200 | 1, 2, 4, 8 | `1` | `1`, `2`, `4`, `8` | `--model-variant fl2va --performance-mode speed --encoder-parallel auto --warmup-resolutions 1344x768` |
-| H100 / A100 (80 GB) | 2, 4, 8 | `2` | `1`, `2`, `4` | `--model-variant fl2va --performance-mode speed --encoder-parallel auto --warmup-resolutions 1344x768` |
+| B200 / H200 | 1, 2, 4, 8 | `1` | `1`, `2`, `4`, `8` | `--model-variant fl2va --performance-mode speed --warmup-resolutions 1344x768` |
+| H100 / A100 (80 GB) | 2, 4, 8 | `2` | `1`, `2`, `4` | `--model-variant fl2va --performance-mode speed --warmup-resolutions 1344x768` |
 
-`--enable-torch-compile false` and `--dit-cpu-offload false` match the eager resident default under `--performance-mode speed` and may be set explicitly when pinning a deployment command.
+`--encoder-parallel auto`, `--enable-torch-compile false`, and `--dit-cpu-offload false` (under `--performance-mode speed`) are `v1.0.1` runtime defaults and do not need to be passed explicitly.
 
 ### Grace Blackwell
 

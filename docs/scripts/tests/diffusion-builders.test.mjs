@@ -589,7 +589,7 @@ test("Wan preserves standard, multi-GPU, Ascend and LoRA recipes", () => {
       const result = resolve(wan22, { hw, gpus_per_node: gpus });
       assert.deepEqual(result.builder.errors, []);
       assert.ok(result.flags.includes("--performance-mode speed"));
-      assert.ok(result.flags.includes("--flow-shift 12.0"));
+      assert.ok(!result.flags.some((flag) => flag.startsWith("--flow-shift")));
       assert.ok(result.flags.includes("--warmup-resolutions 1280x720"));
       if (gpus > 1) assert.ok(result.flags.includes(`--num-gpus ${gpus}`));
       if (cfg > 1) assert.ok(result.flags.includes(`--cfg-parallel-size ${cfg}`));
@@ -598,7 +598,7 @@ test("Wan preserves standard, multi-GPU, Ascend and LoRA recipes", () => {
   }
   const h100g4 = resolve(wan22, { hw: "h100", gpus_per_node: 4 });
   assert.deepEqual(h100g4.builder.errors, []);
-  for (const flag of ["--num-gpus 4", "--cfg-parallel-size 1", "--ulysses-degree 4", "--performance-mode speed", "--flow-shift 12.0"])
+  for (const flag of ["--num-gpus 4", "--cfg-parallel-size 1", "--ulysses-degree 4", "--performance-mode speed"])
     assert.ok(h100g4.flags.includes(flag));
   const h100g8 = resolve(wan22, { hw: "h100", gpus_per_node: 8 });
   assert.deepEqual(h100g8.builder.errors, []);
