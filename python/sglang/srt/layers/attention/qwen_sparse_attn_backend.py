@@ -1309,7 +1309,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 seq_lens=seq_lens,
                 forward_mode=forward_mode,
                 spec_info=spec_info,
-                seq_lens_cpu=None,
                 num_padding=bs,
             )
         self._cuda_graph_metadata[(forward_mode, bs)] = metadata
