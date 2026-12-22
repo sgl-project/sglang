@@ -17,9 +17,10 @@ use crate::config::{
     CacheAwareConfig, CachePrefixProvider, ChatRoutingKind, CircuitBreakerConfig, Config,
     DecodePolicyKind, DiscoveryBackend, DpRankPolicy, EligibilityConfig, FilterKind, FusedTerm,
     InflightLoadConfig, K8sDiscoveryConfig, K8sDiscoveryMode, KvIndexerEndpointConfig, LogFormat,
-    ModelConfig, ObservabilityConfig, PolicyKind, ProxyConfig, ServerConfig, SessionAffinityMode,
-    StaticUrlsDiscoveryConfig, StickyConfig, StickyFallbackKind, TokenizerBackend, TokenizerConfig,
-    DEFAULT_FUSE, DEFAULT_KV_BOOTSTRAP_FETCH_TIMEOUT_CAP_MS, DEFAULT_KV_BOOTSTRAP_TIMEOUT_MS,
+    MmPrefetchConfig, ModelConfig, ObservabilityConfig, PolicyKind, ProxyConfig, ServerConfig,
+    SessionAffinityMode, StaticUrlsDiscoveryConfig, StickyConfig, StickyFallbackKind,
+    TokenizerBackend, TokenizerConfig, DEFAULT_FUSE, DEFAULT_KV_BOOTSTRAP_FETCH_TIMEOUT_CAP_MS,
+    DEFAULT_KV_BOOTSTRAP_TIMEOUT_MS,
 };
 use crate::policies_reorg::admission::AdmissionLimits;
 use crate::policies_reorg::factory::AffinitySpec;
@@ -32,7 +33,7 @@ const DEFAULT_KV_INDEXER_QUERY_MAX_INFLIGHT: usize = sgl_kv_indexer::DEFAULT_QUE
     name = "sgl-router",
     version,
     about = "Slim KV-aware OpenAI-compatible router for SGLang workers",
-    after_help = "Examples:\n  sgl-router --model-id Qwen/Qwen3-0.6B --worker-urls http://localhost:30001\n  sgl-router --model-id Qwen/Qwen3-0.6B --service-discovery --selector app=sglang\n\nChoose exactly one discovery backend. Policy-specific options name their required policy in the descriptions."
+    after_help = "Examples:\n  sgl-router --model-id Qwen/Qwen3-0.6B --worker-urls http://localhost:30001\n  sgl-router --model-id Qwen/Qwen3-0.6B --service-discovery --selector app=sglang\n\nWorker URLs are optional; omit discovery options to manage workers through the Worker API. Policy-specific options name their required policy in the descriptions."
 )]
 pub struct Cli {
     #[command(flatten, next_help_heading = "Model, tokenizer and sampling")]
@@ -200,6 +201,53 @@ pub struct ServerArgs {
     /// --disaggregation-decode-allocation-policy prefill_complete; others are refused.
     #[arg(long)]
     pub decode_dispatch_limit: Option<NonZeroU32>,
+
+    /// Do not prefetch chat images in the router. By default the router
+    /// downloads every http(s) `image_url` of a chat request once, rewrites it
+    /// to a `data:` URL and sends that body to every engine (prefill and decode
+    /// in PD), so the engines do not download it themselves. It applies the
+    /// media URL policy that every engine of the model reports, and prefetches
+    /// nothing while they report none or disagree. An image that cannot be
+    /// loaded answers the request 400 before dispatch.
+    #[arg(long)]
+    pub disable_mm_prefetch: bool,
+    /// Seconds for one image download attempt: connect, headers and body.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().timeout_secs)]
+    pub mm_prefetch_timeout_secs: u64,
+    /// Extra download attempts after the first, each on a new connection, for
+    /// connection, timeout and body errors and HTTP 5xx, 408 and 429.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().retries)]
+    pub mm_prefetch_retries: u32,
+    /// Largest image, in bytes, the router downloads; a larger one answers 400.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().max_image_bytes)]
+    pub mm_prefetch_max_image_bytes: u64,
+    /// Largest total of image bytes in one request, counted once per
+    /// reference; a larger total answers 400.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().max_request_bytes)]
+    pub mm_prefetch_max_request_bytes: u64,
+    /// Most images one request may make the router download (cache hits do
+    /// not count); more answers 400.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().max_images)]
+    pub mm_prefetch_max_images: usize,
+    /// Parallel image downloads per request.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().concurrency)]
+    pub mm_prefetch_concurrency: usize,
+    /// Image downloads in flight across the router. One image host may hold at
+    /// most a quarter of them, so a slow host cannot stall the others.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().global_concurrency)]
+    pub mm_prefetch_global_concurrency: usize,
+    /// Seconds for the whole prefetch of one request: waiting for download
+    /// slots, every attempt and backoff. Past it the request answers 400.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().total_timeout_secs)]
+    pub mm_prefetch_total_timeout_secs: u64,
+    /// Byte budget for cached base64 data URLs and keys. Leave extra memory
+    /// for cache metadata, concurrent downloads and rewritten request bodies.
+    /// Set to 0 to disable caching while keeping prefetch enabled.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().cache_bytes)]
+    pub mm_prefetch_cache_bytes: u64,
+    /// Seconds a cached image is served.
+    #[arg(long, default_value_t = MmPrefetchConfig::default().cache_ttl_secs)]
+    pub mm_prefetch_cache_ttl_secs: u64,
 
     /// Maximum in-flight request lifetime in seconds, including streaming responses.
     /// Expiry returns 504 `stale_request_expired` before response headers are sent;
@@ -509,7 +557,9 @@ pub struct AffinityArgs {
     #[arg(long, value_enum)]
     pub affinity_balanced_by: Option<BalancedBy>,
 
-    /// Reorg balanced affinity: switch only above this load ratio (>= 1, default 2).
+    /// Reorg balanced affinity: switch only above this load ratio (>= 1, default 4).
+    /// The alternative's load includes the whole prompt, so the bar scales with
+    /// prompt length; long-prompt or agentic traffic wants a higher value.
     #[arg(long)]
     pub affinity_load_factor: Option<f64>,
 
@@ -757,6 +807,19 @@ impl Cli {
                 decode_dispatch_limit: self.server.decode_dispatch_limit,
                 stream_after_prefill: self.server.pd_stream_after_prefill,
                 one_token_on_prefill_only: self.server.pd_one_token_on_prefill_only,
+                mm_prefetch: MmPrefetchConfig {
+                    enabled: !self.server.disable_mm_prefetch,
+                    timeout_secs: self.server.mm_prefetch_timeout_secs,
+                    retries: self.server.mm_prefetch_retries,
+                    max_image_bytes: self.server.mm_prefetch_max_image_bytes,
+                    max_request_bytes: self.server.mm_prefetch_max_request_bytes,
+                    max_images: self.server.mm_prefetch_max_images,
+                    concurrency: self.server.mm_prefetch_concurrency,
+                    global_concurrency: self.server.mm_prefetch_global_concurrency,
+                    total_timeout_secs: self.server.mm_prefetch_total_timeout_secs,
+                    cache_bytes: self.server.mm_prefetch_cache_bytes,
+                    cache_ttl_secs: self.server.mm_prefetch_cache_ttl_secs,
+                },
             },
             router_inflight_load: InflightLoadConfig {
                 stale_request_timeout_secs: self.server.stale_request_timeout_secs,
@@ -779,13 +842,7 @@ impl DiscoveryArgs {
                     "--worker-urls and --service-discovery are mutually exclusive; pass exactly one"
                 ));
             }
-            (false, false) => {
-                return Err(anyhow!(
-                    "no discovery backend selected; pass --worker-urls <URL...> (static) \
-                     or --service-discovery (kubernetes)"
-                ));
-            }
-            (true, false) => {
+            (_, false) => {
                 ensure!(
                     self.service_discovery_namespace.is_none()
                         && self.selector.is_empty()
@@ -1546,7 +1603,7 @@ mod tests {
                 }
             }
             assert!(help.contains("Examples:"));
-            assert!(help.contains("Choose exactly one discovery backend"));
+            assert!(help.contains("Worker URLs are optional"));
         }
     }
 
@@ -1731,9 +1788,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_no_discovery_backend() {
-        let err = into_config_owned(with_model(&[])).unwrap_err().to_string();
-        assert!(err.contains("no discovery backend"), "got: {err}");
+    fn defaults_to_empty_static_discovery() {
+        let config = into_config_owned(with_model(&[])).unwrap();
+        let DiscoveryBackend::StaticUrls(static_urls) = config.discovery else {
+            panic!("expected static discovery");
+        };
+        assert!(static_urls.urls.is_empty());
     }
 
     #[test]
@@ -1750,15 +1810,20 @@ mod tests {
 
     #[test]
     fn rejects_k8s_flags_without_service_discovery() {
-        let err = into_config_owned(with_model(&[
-            "--worker-urls",
-            "http://x:30000",
-            "--selector",
-            "app=sglang",
-        ]))
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("require --service-discovery"), "got: {err}");
+        for args in [
+            vec![
+                "--worker-urls",
+                "http://x:30000",
+                "--selector",
+                "app=sglang",
+            ],
+            vec!["--selector", "app=sglang"],
+        ] {
+            let err = into_config_owned(with_model(&args))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("require --service-discovery"), "got: {err}");
+        }
     }
 
     // ---- peer bootstrap ----

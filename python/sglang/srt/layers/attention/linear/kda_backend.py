@@ -38,9 +38,11 @@ from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
 from sglang.srt.layers.attention.linear.utils import (
+    LinearAttnBackends,
     LinearAttnKernelBackend,
     bound_linear_attn_backends,
     build_verify_intermediate_state_indices,
+    kda_replayssm_verify_commits_in_place,
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
@@ -574,6 +576,48 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
     supports_request_scratch: bool = True
 
+    @staticmethod
+    def fused_decode_supported_heads():
+        from sglang.kernels.ops.attention.kda_fused_decode import SUPPORTED_HEADS
+
+        return SUPPORTED_HEADS
+
+    @staticmethod
+    def prepare_fused_decode_weights(layer) -> None:
+        """Shared static inputs are prepared by the model; no extra buffer needed."""
+
+    @staticmethod
+    def commit_replayssm_after_verify(
+        spec_state,
+        state_batch_indices,
+        accept_lens,
+        last_correct_step_indices,
+        mamba_track_indices=None,
+        mamba_steps_to_track=None,
+        src_indices_raw=None,
+        null_block_id=-1,
+        ring_indices=None,
+        ssm_committed_in_verify: bool = False,
+        conv_raw_indices: bool = False,
+    ) -> None:
+        from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+            commit_kda_replayssm_after_verify,
+        )
+
+        commit_kda_replayssm_after_verify(
+            spec_state=spec_state,
+            state_batch_indices=state_batch_indices,
+            accept_lens=accept_lens,
+            last_correct_step_indices=last_correct_step_indices,
+            mamba_track_indices=mamba_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+            src_indices_raw=src_indices_raw,
+            null_block_id=null_block_id,
+            ring_indices=ring_indices,
+            ssm_committed_in_verify=ssm_committed_in_verify,
+            conv_raw_indices=conv_raw_indices,
+        )
+
     def request_scratch_verify_kernels(self) -> dict:
         return {"verify": self.kernel_dispatcher.verify_kernel}
 
@@ -592,6 +636,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
     # gfx950's one-kernel chain verify (kda_backend_hip), set in __init__.
     _hip_chain_verify_fn = None
 
+    @staticmethod
+    def _effective_backends(backends: LinearAttnBackends) -> LinearAttnBackends:
+        """The kernel choice the dispatcher binds; every backend-keyed check reads it."""
+        return backends
+
     def _create_kernel_dispatcher(self, backends):
         batch_invariant_kernel = create_kda_batch_invariant_kernel(
             model_config=self._model_runner.model_config,
@@ -608,6 +657,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
             batch_invariant_kernel=batch_invariant_kernel,
         )
 
+    def _needs_intermediate_states(self, track_ssm: bool) -> bool:
+        """Keep the default tracking schedule; platforms may specialize it."""
+        return track_ssm
+
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
         self.prefill_graph_max_seqs = envs.SGLANG_KDA_PREFILL_GRAPH_MAX_SEQS.get()
@@ -618,7 +671,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         self.conv_states_shape = (
             self.state_pool.mamba_cache.conv[0].transpose(-1, -2).shape
         )
-        backends = bound_linear_attn_backends()
+        backends = self._effective_backends(bound_linear_attn_backends())
         decode_backend = backends.decode
         prefill_backend = backends.prefill
         verify_backend = backends.verify
@@ -1150,7 +1203,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
                 if core_attn_out is not None:
                     layer._k3_onorm_consumed = True
-                    self._track_mamba_state_decode(
+                    self.track_mamba_state_decode(
                         forward_batch,
                         conv_states,
                         ssm_states,
@@ -1187,7 +1240,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 and onorm_gate is not None
                 and mixed_qkv.shape[0] == cache_indices.shape[0]
                 and b.ndim == 3
-                and kda_fused_decode.covered(
+                and self._fused_decode_covered(
                     mixed_qkv,
                     a,
                     b[0],
@@ -1200,28 +1253,20 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 if self._fused_override_notice is not None:
                     rank0_log(self._fused_override_notice)
                     self._fused_override_notice = None
-                w_q_t, w_k_t, w_v_t, conv_bias, a_log, onorm_w, onorm_eps = fused_static
-                core_attn_out = kda_fused_decode.kda_fused_decode(
-                    mixed_qkv,
-                    a,
-                    b[0],
-                    conv_states,
-                    w_q_t,
-                    w_k_t,
-                    w_v_t,
-                    conv_bias,
-                    a_log,
-                    layer.dt_bias,
-                    onorm_gate,
-                    onorm_w,
-                    ssm_states,
-                    cache_indices,
-                    scale=layer.head_k_dim**-0.5,
-                    onorm_eps=onorm_eps,
-                    lower_bound=layer.lower_bound,
+                core_attn_out = self._run_fused_decode(
+                    mixed_qkv=mixed_qkv,
+                    a=a,
+                    b=b[0],
+                    conv_states=conv_states,
+                    fused_static=fused_static,
+                    layer=layer,
+                    forward_batch=forward_batch,
+                    onorm_gate=onorm_gate,
+                    ssm_states=ssm_states,
+                    cache_indices=cache_indices,
                 )
                 layer._k3_onorm_consumed = True
-                self._track_mamba_state_decode(
+                self.track_mamba_state_decode(
                     forward_batch,
                     conv_states,
                     ssm_states,
@@ -1281,7 +1326,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 replayssm_write_pos=replayssm_write_pos,
                 replayssm_force_flush=replayssm_force_flush,
             )
-            self._track_mamba_state_decode(
+            self.track_mamba_state_decode(
                 forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
             )
             return core_attn_out
@@ -1305,11 +1350,61 @@ class KDAAttnBackend(MambaAttnBackendBase):
             lower_bound=layer.lower_bound,
         )
 
-        self._track_mamba_state_decode(
+        self.track_mamba_state_decode(
             forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
         )
 
         return core_attn_out
+
+    def _fused_decode_covered(
+        self,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        conv_states: torch.Tensor,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        onorm_gate: torch.Tensor,
+    ) -> bool:
+        """Whether the fused decode kernel covers this decode batch."""
+        return kda_fused_decode.covered(
+            mixed_qkv, a, b, conv_states, ssm_states, cache_indices, onorm_gate
+        )
+
+    def _run_fused_decode(
+        self,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        conv_states: torch.Tensor,
+        fused_static: tuple,
+        layer: RadixLinearAttention,
+        forward_batch,
+        onorm_gate: torch.Tensor,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        """Fused decode step: conv update, recurrence and gated RMSNorm."""
+        w_q_t, w_k_t, w_v_t, conv_bias, a_log, onorm_w, onorm_eps = fused_static
+        return kda_fused_decode.kda_fused_decode(
+            mixed_qkv,
+            a,
+            b,
+            conv_states,
+            w_q_t,
+            w_k_t,
+            w_v_t,
+            conv_bias,
+            a_log,
+            layer.dt_bias,
+            onorm_gate,
+            onorm_w,
+            ssm_states,
+            cache_indices,
+            scale=layer.head_k_dim**-0.5,
+            onorm_eps=onorm_eps,
+            lower_bound=layer.lower_bound,
+        )
 
     def _convolve_prefill(
         self,
@@ -1426,14 +1521,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
         mixed_qkv, a, b = _trim_kda_token_padding(mixed_qkv, a, b, logical_num_tokens)
 
         if self.forward_metadata.has_mamba_track_mask:
-            # Snapshot the conv sliding window at the last track-aligned chunk
-            # boundary into the ping-pong track slots (the prefix-cache restore
-            # source). The KDA pool stores conv states as [kernel-1, dim], so
-            # rows of the raw [tokens, dim] pre-conv input index in directly
-            # (GDN needs a transpose here; KDA does not).
-            mamba_cache_params.conv[0][
-                self.forward_metadata.conv_states_mask_indices
-            ] = mixed_qkv[self.forward_metadata.track_conv_indices]
+            # The KDA pool stores conv states as [kernel-1, dim], the layout
+            # track_conv_states_extend expects, so the raw pre-conv inputs index in.
+            self.track_conv_states_extend(
+                forward_batch, mixed_qkv, mamba_cache_params.conv[0]
+            )
 
         q, k, v = self._convolve_prefill(
             layer,
@@ -1480,7 +1572,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 dtype=torch.float32,
                 device=ssm_states.device,
             )
-        core_attn_out = self.kernel_dispatcher.extend(
+        need_intermediate_states = self._needs_intermediate_states(track_ssm)
+        result = self.kernel_dispatcher.extend(
             q=q,
             k=k,
             v=v,
@@ -1502,7 +1595,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             # draft_extend_v2 must stay rollback-able, so kernels that commit state
             # in place (e.g. FlashKDA) must not run for it.
             is_spec_decode=forward_batch.forward_mode.is_draft_extend_v2(),
-            return_intermediate_states=track_ssm,
+            return_intermediate_states=need_intermediate_states,
             # Which global chunk rows of h the track snapshot will read; lets
             # kernels that cannot materialize per-chunk states (NVIDIA KDA) take the
             # fast path when the snapshot only needs the final state.
@@ -1519,14 +1612,16 @@ class KDAAttnBackend(MambaAttnBackendBase):
             state_checkpoint_indices=self.forward_metadata.state_checkpoint_indices,
             track_ssm_h_batch_src=self.forward_metadata.track_ssm_h_batch_src,
         )
+        # Kernels that emit per-chunk states return (out, h); the rest return a
+        # bare output tensor.
+        core_attn_out, h = result if isinstance(result, tuple) else (result, None)
         if track_ssm:
             # Snapshot the SSM state at the last track-aligned chunk boundary
             # from the kernel's per-chunk states (h) / final states into the
             # ping-pong track slots (see _init_track_ssm_indices).
-            core_attn_out, h = core_attn_out
             self._track_mamba_state_extend(
                 forward_batch,
-                h,
+                h if need_intermediate_states else None,
                 ssm_states,
                 self.forward_metadata,
                 h_track_buf=h_track_buf,
@@ -1625,7 +1720,18 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
         draft_token_num = forward_batch.spec_info.draft_token_num
         ragged_layout = forward_batch.ragged_verify_layout
-        if self._can_run_dspark_cutedsl_mtp(
+        step0_inplace = (
+            replayssm_on
+            and getattr(self.state_pool, "replayssm_spec_fold", False)
+            and kda_replayssm_verify_commits_in_place(draft_token_num)
+        )
+        if step0_inplace:
+            # The commit skips the fold on the same predicate; a ragged layout
+            # would need the ring.
+            assert ragged_layout is None
+            assert isinstance(self.kernel_dispatcher.verify_kernel, TritonKDAKernel)
+            ring_kwargs = {"inplace_single_step": True}
+        if not step0_inplace and self._can_run_dspark_cutedsl_mtp(
             layer=layer,
             mixed_qkv=mixed_qkv,
             a=a,
@@ -1664,7 +1770,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             # conv1d + transpose-copy + recurrence sequence. Chain (topk==1) only --
             # retrieve_* are None there; the tree path and any unsupported shape keep
             # the reference kernels.
-            fused_ok = self._can_run_fused_chain_verify(
+            fused_ok = not step0_inplace and self._can_run_fused_chain_verify(
                 layer=layer,
                 mixed_qkv=mixed_qkv,
                 a=a,
@@ -1704,7 +1810,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     replayssm_on=replayssm_rawv is not None,
                 )
             )
-            if self._hip_chain_verify_fn is not None and not flydsl_first:
+            if (
+                self._hip_chain_verify_fn is not None
+                and not step0_inplace
+                and not flydsl_first
+            ):
                 core_attn_out = self._hip_chain_verify_fn(
                     layer,
                     mixed_qkv=mixed_qkv,
@@ -1807,6 +1917,30 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )
             padded_flat[: batch_size * draft_token_num] = mixed_qkv_flat
             mixed_qkv = padded_flat[dense_token_indices]
+
+        # One token per request, state updated in place: the plain-decode kernel,
+        # with no ring kwargs so it skips the ring write.
+        if (
+            step0_inplace
+            and self.kernel_dispatcher.supports_packed_decode
+            and (
+                layer.lower_bound is None
+                or self.kernel_dispatcher.supports_packed_decode_safe_gate
+            )
+        ):
+            return self.kernel_dispatcher.packed_decode(
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                scale=layer.head_k_dim**-0.5,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices[:batch_size],
+                num_v_heads=layer.num_v_heads,
+                head_v_dim=layer.head_v_dim,
+                lower_bound=layer.lower_bound,
+            )
 
         q, k, v = mixed_qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
         q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)  # n (h d) -> 1 n h d

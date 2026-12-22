@@ -58,6 +58,7 @@ def check_marlin_lora_replay(
     tol,
     check_distinct_slots=False,
     check_base_only=False,
+    swiglu_limit=None,
 ):
     """Check Marlin MoE LoRA against FP32 before and after changing graph inputs."""
     from sglang.kernels.ops.lora.moe.activation import ActivationFn
@@ -83,6 +84,7 @@ def check_marlin_lora_replay(
         routed_scaling_factor=0.75,
         activation=ActivationFn.SILU if slices == 2 else ActivationFn.RELU2,
         is_gated=slices == 2,
+        swiglu_limit=swiglu_limit,
     )
     runner.validate_plan(selected.plan, base_gemm_rows=selected.base_gemm_rows)
     runner.plans = {phase: selected}
@@ -96,7 +98,7 @@ def check_marlin_lora_replay(
         ),
     )
 
-    def reference(token_slots):
+    def reference(token_slots, *, native_swiglu=False):
         pair_tokens = torch.arange(n_tokens, device=device).repeat_interleave(top_k)
         experts = topk_ids.flatten().long()
         routed = (experts >= 0).float()[:, None]
@@ -123,11 +125,24 @@ def check_marlin_lora_replay(
             dim=1,
         )
         gate_up = gate_up + adapted * delta
-        if slices == 2:
-            act = (
-                torch.nn.functional.silu(gate_up[:, :intermediate])
-                * gate_up[:, intermediate:]
+        if native_swiglu:
+            from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import (
+                swiglu_limit_func,
             )
+
+            native = gate_up.new_empty(
+                (gate_up.shape[0], intermediate), dtype=torch.bfloat16
+            )
+            swiglu_limit_func(native, gate_up.bfloat16(), swiglu_limit)
+            act = native.float()
+        elif slices == 2:
+            gate, up = gate_up.chunk(2, dim=1)
+            if swiglu_limit is not None:
+                gate = gate.clamp(max=swiglu_limit)
+                up = up.clamp(-swiglu_limit, swiglu_limit)
+            act = torch.nn.functional.silu(gate) * up
+            if swiglu_limit is not None:
+                act = act.bfloat16().float()
         else:
             act = gate_up.relu().square()
         pairs = torch.einsum("pi,phi->ph", act, w2[experts])
@@ -140,14 +155,23 @@ def check_marlin_lora_replay(
         pairs = pairs * routed
         return (pairs.view(n_tokens, top_k, -1) * weights[..., None]).sum(1) * 0.75
 
+    def check_output(output, token_slots):
+        expected = reference(token_slots)
+        assert rel_l2(output.float(), expected) < tol, selected.name
+        if swiglu_limit is not None:
+            # Native Marlin rounds SiLU to BF16 before multiplying by up.
+            # LoRA rounds the product, so compare within the same BF16 budget.
+            native = reference(token_slots, native_swiglu=True)
+            assert rel_l2(output.float(), native) < tol, selected.name
+        return expected
+
     def forward():
         with get_context().override_server_args():
             return runner.run(dispatch, batch).hidden_states
 
     output = forward()
     torch.cuda.synchronize()
-    expected = reference(mapping)
-    assert rel_l2(output.float(), expected) < tol, selected.name
+    expected = check_output(output, mapping)
     assert rel_l2(reference(torch.full_like(mapping, -1)), expected) > 0.1
     if check_distinct_slots:
         assert rel_l2(reference(mapping.clamp(max=0)), expected) > 0.02
@@ -177,7 +201,7 @@ def check_marlin_lora_replay(
     hidden.mul_(-0.5)
     graph.replay()
     torch.cuda.synchronize()
-    assert rel_l2(captured.float(), reference(mapping)) < tol, selected.name
+    check_output(captured, mapping)
 
     if check_base_only:
         rows = "route_major" if batch.is_prefill else "expert_major"
@@ -194,6 +218,4 @@ def check_marlin_lora_replay(
         hidden.mul_(0.5)
         base_graph.replay()
         torch.cuda.synchronize()
-        assert (
-            rel_l2(base_output.float(), reference(torch.full_like(mapping, -1))) < tol
-        )
+        check_output(base_output, torch.full_like(mapping, -1))

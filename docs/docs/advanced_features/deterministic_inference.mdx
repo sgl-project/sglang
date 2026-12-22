@@ -47,24 +47,24 @@ The following table shows feature compatibility for deterministic inference on t
   <tbody>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>**FlashInfer**</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅ Yes</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>✅ Yes</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌ No</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>✅ Yes</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-ok" aria-hidden="true" /> Yes</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-ok" aria-hidden="true" /> Yes</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" aria-hidden="true" /> No</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-ok" aria-hidden="true" /> Yes</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>**FlashAttention 3 (FA3)**</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅ Yes</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>✅ Yes</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅ Yes</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>✅ Yes</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-ok" aria-hidden="true" /> Yes</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-ok" aria-hidden="true" /> Yes</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-ok" aria-hidden="true" /> Yes</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-ok" aria-hidden="true" /> Yes</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>**Triton**</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅ Yes</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>✅ Yes</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅ Yes</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>✅ Yes</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-ok" aria-hidden="true" /> Yes</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-ok" aria-hidden="true" /> Yes</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-ok" aria-hidden="true" /> Yes</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-ok" aria-hidden="true" /> Yes</td>
     </tr>
   </tbody>
 </table>
@@ -210,6 +210,10 @@ This approach ensures that:
 ## BF16 GEMMs
 
 On SM100 / SM103 / SM107 GPUs with FlashInfer 0.7.4 or later, deterministic inference runs BF16 GEMMs (`torch.mm` / `torch.addmm` with bf16 inputs and output, through SGLang's batch-invariant ops) on FlashInfer's batch-invariant `mm_bf16(..., batch_invariant=True)`; other dtypes and inputs it does not take keep the DeepGEMM / Triton persistent kernels. `SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS=0` returns BF16 GEMMs to those kernels as well; it is the one switch for all of FlashInfer's batch-invariant kernels under the mode.
+
+## BF16 MoE
+
+On SM100 / SM103 / SM107 GPUs with FlashInfer 0.7.7 or later, deterministic inference runs unquantized BF16 MoE layers (`--moe-runner-backend auto` or `flashinfer_batch_invariant`, with `--moe-a2a-backend none` and `--ep-size 1`) on FlashInfer's `BatchInvariantBf16Config` through its unified `MoELayer`, instead of the pinned Triton MoE config. Shared-expert fusion is turned off automatically for this runner. `--rl-on-policy-target` keeps `auto` on the Triton MoE runner so rollout numerics continue to match Triton-based trainers unless `--moe-runner-backend flashinfer_batch_invariant` is passed explicitly. Layers outside the class's contract (expert biases, non-supported activations, unaligned dimensions, or MoE-targeted LoRA) fall back to the Triton MoE runner when `--moe-runner-backend` is `auto`, and raise at startup when `--moe-runner-backend flashinfer_batch_invariant` is passed explicitly. Set `SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS=0` (or `--moe-runner-backend triton`) to keep the Triton MoE runner.
 
 ## Quantization
 
