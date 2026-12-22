@@ -2287,6 +2287,14 @@ class ModelRunner:
                 output = self._maybe_rebalance_after_rank_fault(
                     output, forward_batch, pp_proxy_tensors
                 )
+        # Diagnostic branch only. Inspect completed, aligned prefill pages
+        # before the corresponding slots can be released or reassigned.
+        if not self.is_draft_worker and forward_batch.forward_mode.is_extend():
+            from sglang.srt.mem_cache.storage.mooncake_store.index_smoke import (
+                audit_prefill,
+            )
+
+            audit_prefill(self, forward_batch, get_parallel().tp_rank)
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
         if isinstance(output.logits_output, LogitsProcessorOutput):
             output.logits_output.own_customized_info()
