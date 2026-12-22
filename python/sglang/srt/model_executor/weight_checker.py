@@ -129,8 +129,7 @@ class WeightChecker:
         )
         self._snapshot_tensors = None
         self._snapshot_arena = None
-        self._nccl_param_names_digest: Optional[str] = None
-        self._nccl_param_names_digest_model_id: Optional[int] = None
+        self._nccl_digest_cache: Optional[tuple[int, str]] = None
 
     def handle(
         self,
@@ -279,14 +278,10 @@ class WeightChecker:
             raise RuntimeError(
                 f"Model on {role} runner does not support NCCL parameter digest."
             )
-        model_id = id(model)
-        if (
-            self._nccl_param_names_digest is None
-            or self._nccl_param_names_digest_model_id != model_id
-        ):
-            self._nccl_param_names_digest = compute_nccl_param_names_digest(model)
-            self._nccl_param_names_digest_model_id = model_id
-        checksums = {NCCL_PARAM_NAMES_DIGEST_KEY: self._nccl_param_names_digest}
+        if self._nccl_digest_cache is None or self._nccl_digest_cache[0] != id(model):
+            digest = compute_nccl_param_names_digest(model)
+            self._nccl_digest_cache = (id(model), digest)
+        checksums = {NCCL_PARAM_NAMES_DIGEST_KEY: self._nccl_digest_cache[1]}
         return ChecksumInfo(
             checksums=checksums,
             per_gpu_checksum=overall_checksum(checksums),

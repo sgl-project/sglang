@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import enum
 import hashlib
 import logging
 import time
 from typing import List, Optional
 
-import msgspec
 import requests
 from torch import nn
 
@@ -16,227 +16,101 @@ from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
 
-NCCL_PARAM_NAMES_DIGEST_KEY = "nccl_param_names_digest"
-_WEIGHTS_CHECKER_TIMEOUT_S = 10
-_UNSUPPORTED_DIGEST_ACTION_MSG = f"Unsupported action={NCCL_PARAM_NAMES_DIGEST_KEY!r}"
+NCCL_PARAM_NAMES_DIGEST_KEY = _KEY = "nccl_param_names_digest"
+SeedDigestResult = tuple[Optional[tuple[str, ...]], Optional[str]]
 
 
 def _seed_admin_headers() -> dict:
     # The seed instance's weight-send endpoints take its admin key; a deployment shares one.
     try:
-        admin_api_key = get_serving().admin_api_key
+        return bearer_auth_headers(get_serving().admin_api_key)
     except ValueError:
-        admin_api_key = None
-    return bearer_auth_headers(admin_api_key)
-
-
-class SeedParamDigestResult(msgspec.Struct, frozen=True):
-    seed_digests: Optional[tuple[str, ...]] = None
-    error: Optional[str] = None
-
-
-def _is_plain_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _is_multi_pp(mapping: dict) -> bool:
-    pp_size = mapping.get("pp_size")
-    return _is_plain_int(pp_size) and pp_size > 1
-
-
-def _is_multi_dp(mapping: dict) -> bool:
-    dp_size = mapping.get("dp_size")
-    dp_rank = mapping.get("dp_rank")
-    return (_is_plain_int(dp_size) and dp_size > 1) or (
-        _is_plain_int(dp_rank) and dp_rank != 0
-    )
+        return {}
 
 
 def compute_nccl_param_names_digest(model: nn.Module) -> str:
-    """Deterministic SHA-256 over the ordered parameter names broadcast via NCCL."""
-    has_kvqr_remap = (
-        getattr(model, "post_remote_instance_nccl_recv_tensor", None) is not None
-        or getattr(model, "prepare_remote_instance_nccl_send_tensor", None) is not None
+    """Deterministic SHA-256 over ordered parameter names broadcast via NCCL."""
+    kvqr = getattr(model, "post_remote_instance_nccl_recv_tensor", None) or getattr(
+        model, "prepare_remote_instance_nccl_send_tensor", None
     )
-    hasher = hashlib.sha256()
+    h = hashlib.sha256()
     for name, _ in model.named_parameters():
-        # BaseLayerWithLoRA wraps loaded layers after RemoteInstanceModelLoader runs,
-        # inserting `.base_layer.` on unaliased parameters while broadcasting in place.
-        canonical = name.replace(".base_layer.", ".").removeprefix("base_layer.")
-        if (
-            has_kvqr_remap
-            and ".attn.kvqr." in canonical
-            and canonical.endswith((".weight", ".bias"))
-        ):
-            canonical = canonical.replace(".attn.kvqr.", ".attn.qkvr.")
-        encoded = canonical.encode("utf-8")
-        hasher.update(f"{len(encoded)}:".encode("ascii"))
-        hasher.update(encoded)
-    return hasher.hexdigest()
-
-
-def _parse_weights_checker_ranks(
-    data: object,
-    *,
-    seed_url: str,
-    endpoint: str,
-) -> SeedParamDigestResult:
-    if not isinstance(data, dict) or data.get("success") is not True:
-        return SeedParamDigestResult(error=f"Invalid JSON payload from {endpoint}")
-    ranks = data.get("ranks")
-    if (
-        not isinstance(ranks, list)
-        or not ranks
-        or not all(isinstance(r, dict) for r in ranks)
-    ):
-        return SeedParamDigestResult(error=f"Missing ranks in {endpoint}")
-
-    parsed_ranks: list[tuple[int, int, str]] = []
-    for rank_entry in ranks:
-        raw_p_infos = rank_entry.get("parallelism_info")
-        p_infos = (
-            [p for p in raw_p_infos if isinstance(p, dict)]
-            if isinstance(raw_p_infos, list)
-            else []
-        )
-        if not p_infos:
-            return SeedParamDigestResult(
-                error=f"Missing parallelism_info in {endpoint}"
-            )
-        if any(_is_multi_pp(p) for p in p_infos):
-            return SeedParamDigestResult(
-                error=(
-                    f"seed {seed_url} uses pipeline parallelism (pp_size > 1), which "
-                    "remote_instance NCCL weight loading does not support"
-                )
-            )
-        if any(_is_multi_dp(p) for p in p_infos):
-            return SeedParamDigestResult(
-                error=(
-                    f"seed {seed_url} uses data parallelism, which "
-                    "remote_instance NCCL weight loading does not support"
-                )
-            )
-        tp_rank = p_infos[0].get("tp_rank")
-        tp_size = p_infos[0].get("tp_size")
-        checksums = rank_entry.get("checksums")
-        digest = (
-            checksums.get(NCCL_PARAM_NAMES_DIGEST_KEY)
-            if isinstance(checksums, dict)
-            else None
-        )
-        if (
-            not _is_plain_int(tp_rank)
-            or not _is_plain_int(tp_size)
-            or tp_size < 1
-            or not (0 <= tp_rank < tp_size)
-            or not isinstance(digest, str)
-            or not digest
-        ):
-            return SeedParamDigestResult(
-                error=f"Malformed rank digest entry from {endpoint}: {rank_entry!r}"
-            )
-        parsed_ranks.append((tp_rank, tp_size, digest))
-
-    expected_tp_size = parsed_ranks[0][1]
-    if (
-        any(tp_size != expected_tp_size for _, tp_size, _ in parsed_ranks)
-        or len(parsed_ranks) != expected_tp_size
-        or {tp_rank for tp_rank, _, _ in parsed_ranks} != set(range(expected_tp_size))
-    ):
-        return SeedParamDigestResult(
-            error=(
-                f"Expected {expected_tp_size} unique TP ranks from {endpoint}, got "
-                f"{len(parsed_ranks)} entries (data parallelism is not supported)"
-            )
-        )
-    parsed_ranks.sort(key=lambda item: item[0])
-    return SeedParamDigestResult(
-        seed_digests=tuple(digest for _, _, digest in parsed_ranks)
-    )
+        # BaseLayerWithLoRA wraps loaded layers after RemoteInstanceModelLoader runs.
+        c = name.replace(".base_layer.", ".").removeprefix("base_layer.")
+        if kvqr and ".attn.kvqr." in c and c.endswith((".weight", ".bias")):
+            c = c.replace(".attn.kvqr.", ".attn.qkvr.")
+        b = c.encode("utf-8")
+        h.update(f"{len(b)}:".encode("ascii") + b)
+    return h.hexdigest()
 
 
 def get_remote_instance_nccl_param_names_digest(
-    seed_ip: str,
-    seed_port: int,
-) -> SeedParamDigestResult:
+    seed_ip: str, seed_port: int
+) -> SeedDigestResult:
     seed_url = NetworkAddress(seed_ip, seed_port).to_url()
-    endpoint = f"{seed_url}/weights_checker"
+    url = f"{seed_url}/weights_checker"
+    req = {"action": _KEY, "selector": "target"}
     try:
-        response = requests.post(
-            endpoint,
-            json={"action": NCCL_PARAM_NAMES_DIGEST_KEY, "selector": "target"},
-            headers=_seed_admin_headers(),
-            timeout=_WEIGHTS_CHECKER_TIMEOUT_S,
-        )
-        if response.status_code != 200:
-            try:
-                err_data = response.json()
-            except Exception:
-                err_data = None
-            err_msg = (
-                err_data.get("message")
-                if isinstance(err_data, dict)
-                and isinstance(err_data.get("message"), str)
-                else None
-            )
-            if (
-                response.status_code == 400
-                and err_msg == _UNSUPPORTED_DIGEST_ACTION_MSG
-            ):
-                return SeedParamDigestResult(
-                    error=(
-                        f"seed {seed_url} does not support {endpoint} "
-                        f"action={NCCL_PARAM_NAMES_DIGEST_KEY!r}; upgrade the seed "
-                        "instance to a compatible SGLang version before using "
-                        "remote_instance NCCL weight loading"
-                    )
-                )
-            detail = err_msg or f"HTTP {response.status_code}"
-            return SeedParamDigestResult(error=f"{detail} from {endpoint}")
-        data = response.json()
+        resp = requests.post(url, json=req, headers=_seed_admin_headers(), timeout=10)
+        if resp.status_code != 200:
+            err = None
+            with contextlib.suppress(Exception):
+                err = resp.json()
+            msg = err.get("message") if isinstance(err, dict) else None
+            msg = msg if isinstance(msg, str) else None
+            if resp.status_code == 400 and msg == f"Unsupported action={_KEY!r}":
+                return None, f"seed {seed_url} lacks {_KEY!r}; upgrade seed instance"
+            return None, f"{msg or f'HTTP {resp.status_code}'} from {url}"
+        data = resp.json()
     except Exception as exc:
-        return SeedParamDigestResult(error=str(exc))
+        return None, str(exc)
 
-    return _parse_weights_checker_ranks(data, seed_url=seed_url, endpoint=endpoint)
+    ok = isinstance(data, dict) and data.get("success") is True
+    ranks = data.get("ranks") if ok else None
+    if not isinstance(ranks, list) or not ranks:
+        return None, f"Invalid or empty ranks payload from {url}"
+
+    parsed: list[tuple[int, int, str]] = []
+    for r in ranks:
+        rp = r.get("parallelism_info") if isinstance(r, dict) else None
+        p_infos = [p for p in rp if isinstance(p, dict)] if isinstance(rp, list) else []
+        if not p_infos:
+            return None, f"Missing parallelism_info in {url}"
+        if any(type(p.get("pp_size")) is int and p["pp_size"] > 1 for p in p_infos):
+            return None, f"seed {seed_url} uses pp_size > 1 (unsupported by NCCL)"
+        if any(
+            (type(p.get("dp_size")) is int and p["dp_size"] > 1)
+            or (type(p.get("dp_rank")) is int and p["dp_rank"] != 0)
+            for p in p_infos
+        ):
+            return None, f"seed {seed_url} uses data parallelism (unsupported by NCCL)"
+        tr, ts = p_infos[0].get("tp_rank"), p_infos[0].get("tp_size")
+        cs = r.get("checksums")
+        d = cs.get(_KEY) if isinstance(cs, dict) else None
+        valid_tp = type(tr) is int and type(ts) is int and 0 <= tr < ts
+        if not (valid_tp and isinstance(d, str) and d):
+            return None, f"Malformed rank digest entry from {url}: {r!r}"
+        parsed.append((tr, ts, d))
+
+    ts0 = parsed[0][1]
+    expected = {(i, ts0) for i in range(ts0)}
+    if len(parsed) != ts0 or {(tr, ts) for tr, ts, _ in parsed} != expected:
+        return None, f"Expected {ts0} unique TP ranks from {url}, got {len(parsed)}"
+    return tuple(d for _, _, d in sorted(parsed)), None
 
 
-def check_remote_instance_nccl_param_names_digest(
-    *,
-    client_digests: tuple[str, ...],
-    seed_result: SeedParamDigestResult,
-    seed_url: str,
-    tp_rank: int,
-) -> Optional[str]:
-    if seed_result.error is not None:
-        return (
-            f"Failed to verify remote instance NCCL parameter layout against "
-            f"{seed_url}/weights_checker on {tp_rank=}: {seed_result.error}"
-        )
-    seed_digests = seed_result.seed_digests
-    if seed_digests is None:
-        return (
-            f"Failed to verify remote instance NCCL parameter layout against "
-            f"{seed_url}/weights_checker on {tp_rank=}: missing seed digests"
-        )
-    if len(seed_digests) != len(client_digests):
-        return (
-            f"Remote instance NCCL TP size mismatch with seed {seed_url} "
-            f"on {tp_rank=}: seed_tp_size={len(seed_digests)} != "
-            f"client_tp_size={len(client_digests)}."
-        )
-    for rank_idx, (seed_digest, client_digest) in enumerate(
-        zip(seed_digests, client_digests)
-    ):
-        if seed_digest != client_digest:
-            return (
-                f"Remote instance NCCL parameter layout mismatch with seed "
-                f"{seed_url} at tp_rank={rank_idx} (local {tp_rank=}): "
-                f"{seed_digest=!r} != {client_digest=!r}. "
-                "Ensure seed and client share the same model, parallelism, and "
-                "vision-tower configuration, or use transfer_engine."
+def verify_nccl_param_names_digest(cds, res, url: str, rank: int) -> None:
+    sds, err = res or (None, "missing seed digests")
+    if err is not None or sds is None:
+        raise RuntimeError(f"{url}/weights_checker failed on {rank=}: {err or 'empty'}")
+    if len(sds) != len(cds):
+        raise RuntimeError(f"NCCL TP mismatch ({url}, {rank=}): {len(sds)}!={len(cds)}")
+    for i, (sd, cd) in enumerate(zip(sds, cds)):
+        if sd != cd:
+            raise RuntimeError(
+                f"NCCL layout mismatch ({url}, tp_rank={i}, local={rank}): "
+                f"{sd!r} != {cd!r}; align config or use transfer_engine."
             )
-    return None
 
 
 class RemoteInstanceWeightLoaderBackend(str, enum.Enum):
