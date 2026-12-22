@@ -3,7 +3,10 @@ title: MiniMax-M3.1
 description: "Deploy MiniMax-M3.1-Flash with SGLang — the static-NVFP4 build of MiniMax's sparse-attention Mixture-of-Experts reasoning model, with its bundled DSpark draft or RadixArk's DFlash2 draft for speculative decoding, on NVIDIA and AMD."
 tag: NEW
 modalities: [text]
+capabilities: [vlm, mllm, vqa, video-understanding, moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=video-understanding">Video Understanding</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## Deployment
 
@@ -32,12 +35,13 @@ uv pip install --prerelease=allow -e python
 cd ..
 ```
 
-On NVIDIA Blackwell (B300 / GB300 / B200), also install the MSA sparse-attention kernels at the tested commit. SGLang imports them at startup, and the server fails without them. Hopper and AMD do not use them. Some of these kernels are compiled at runtime and need a **CUDA toolkit (`nvcc`) >= 13.4** on the machine. The CUDA version of the PyTorch wheel (`cu130`) does not count. See [Blackwell prerequisites](#blackwell-prerequisites).
+On NVIDIA Blackwell (B300 / GB300 / B200), also install the MSA sparse-attention kernels at the commit SGLang pins (`ARG MSA_COMMIT` in `docker/Dockerfile`). SGLang imports them at startup, and the server fails without them; an older MSA commit fails too. Hopper and AMD do not use them. Some of these kernels are compiled at runtime and need a **CUDA toolkit (`nvcc`) >= 13.4** on the machine. The CUDA version of the PyTorch wheel (`cu130`) does not count. See [Blackwell prerequisites](#blackwell-prerequisites). The `submodule update` step fetches the CUTLASS headers that the MSA kernels compile against.
 
 ```bash Command
 git clone https://github.com/MiniMax-AI/MSA.git
 cd MSA
-git checkout c8e1013a16a708d2a7656805d5fc26f2b87715d1
+git checkout 1e7bf76f26a5f53cfc2d4d297e1ec2e40955e431
+git submodule update --init --recursive
 uv pip install --no-deps -e .
 cd ..
 ```
@@ -114,6 +118,7 @@ import { agentx } from "/src/snippets/agentx/MiniMaxAI/minimax-m3.1.jsx";
 - **The first launch is slow** while these kernels and the FlashInfer kernels compile. Later launches on the same machine reuse the caches.
 - **DSpark draft.** The checkpoint ships the DSpark draft in its own `dspark/` subfolder. With `--speculative-algorithm DSPARK` and no `--speculative-draft-model-path`, the server finds that subfolder and loads the draft from it, for a Hub repo id as well as a local directory, so the recipes need no draft flag. Pass `--speculative-draft-model-path` only to use a different draft.
 - **DFlash2 draft.** Pick **DFlash2** under **Speculative Decoding** in the command panel to use RadixArk's trained draft instead. It is a separate checkpoint, so the command passes `--speculative-algorithm DFLASH --speculative-draft-model-path RadixArk/Minimax-M3.1-Flash-Dflash2`. It also adds `--speculative-use-block-verification`, which accepts sampled draft proposals by their joint probability instead of token by token. For a greedy draft the two are the same, and the server logs that the flag has no effect. DFlash2 runs on Blackwell only, without DP attention (so not with the B300 / B200 High-Throughput recipes, which use `--attn-dp-size 2`), and only in colocated serving.
+- **DeepEP + FlashInfer CuTe DSL MoE.** On SM100 / SM103, M3.1 NVFP4 experts can run through DeepEP low-latency per-token NVFP4 dispatch and FlashInfer's CuTe DSL masked grouped GEMM (fused SwiGLU and NVFP4 output epilogue) with `--moe-a2a-backend deepep --deepep-mode low_latency --moe-runner-backend flashinfer_cutedsl`. This path is intended primarily for disaggregated decode (`--disaggregation-mode decode`); in colocated serving where DeepEP low-latency mode also handles prefill, raise the per-rank dispatch buffer and cap prefill batches to fit it, for example `SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=1024` with `--chunked-prefill-size 1024 --cuda-graph-max-bs-prefill 1024`.
 
 <a id="monokernel" />
 
@@ -134,6 +139,13 @@ The B300 **Low-Latency** recipe serves batch-size-1 decode through the MSA-V1 Mo
 - **`--tokenizer-worker-num 8`.** With 100K-token prompts a single tokenizer process becomes the bottleneck: tokenization blocks the server's event loop and TTFT climbs under load even when the GPUs have headroom. Eight workers remove that ceiling, so every recipe above sets it.
 - **Hierarchical KV cache for multi-turn traffic.** `--enable-hierarchical-cache --hicache-size <GB per rank>` keeps evicted prefixes in host memory so a returning session reloads its prefix instead of recomputing it. Adding `--hicache-storage-backend mooncake` puts a Mooncake storage tier (L3) under it, which a set of replicas can share; pick **Mooncake** under **Storage** in the HiCache card of the [Playground](#playground). The Mooncake tier is validated on GB300 and B300, with DSpark and with DFlash speculative decoding. Other storage backends have not been validated. For the Mooncake master and environment setup, see [Deployment with Mooncake](../../../docs/advanced_features/hicache_best_practices#deployment-with-mooncake). When several replicas serve one endpoint, put the router in front with `--policy cache_aware` so a session's later turns reach the replica that holds its prefix.
 - **`--max-running-requests` and `--cuda-graph-max-bs-decode`** are both 128 in the recipes. Keep them equal so every decode batch the scheduler can form replays a captured CUDA graph.
+
+<a id="h200-tips" />
+
+### NVIDIA H200
+
+- **DSpark.** The H200 recipes run without speculative decoding. To turn it on, start from **Balanced** and pick **DSpark** in the Speculative card of the [Playground](#playground). On 8x H200 (GSM8K, up to 8,192 output tokens), DSpark raised output throughput at concurrency 1 from 200 to 389 tokens/s, or to 459 without `--speculative-use-block-verification`. With 64 concurrent clients it is faster to keep that flag: 4,036 tokens/s with it and 3,689 without. With speculative decoding the server runs at most 48 requests at once unless you set `--max-running-requests`. GSM8K accuracy was 95.75% with DSpark and 95.9% without.
+- DFlash2 needs Blackwell; the server rejects it on H200.
 
 <a id="amd-tips" />
 
@@ -459,7 +471,6 @@ sgl-router \
   --model-id MiniMaxAI/MiniMax-M3.1-Flash \
   --no-tokenizer \
   --worker-urls http://<node-A>:30000 http://<node-B>:30100 \
-  --policy round_robin \
   --host 0.0.0.0 --port 8000
 ```
 

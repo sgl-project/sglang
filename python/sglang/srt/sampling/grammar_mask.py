@@ -6,9 +6,9 @@ step's requests. The mask is built when the stage runs, from the grammar
 objects' state at that point. The scheduler owns everything around it:
 
 - Host-side matching: it advances each grammar over the sampled tokens.
-- With overlap scheduling, `sampling_info.facts.grammar` makes
-  `TpModelWorker.forward_batch_generation` defer the sample until the previous
-  step's tokens were accepted, so the mask sees the advanced grammars.
+- With overlap scheduling, `TpModelWorker.forward_batch_generation` calls the
+  sampling barrier before a batch with decode rows samples; it advances the
+  grammars over the queued results' tokens, so the mask sees them.
 - `Sampler` syncs the sampled tokens across TP ranks when `grammars` is set.
 
 Speculative verify builds its own mask over the draft tree:
@@ -63,7 +63,20 @@ def build_grammar_mask(
         for row, grammar in enumerate(grammars)
         if grammar and not grammar.finished and not grammar.is_terminated()
     ]
-    first_grammar.fill_vocab_mask_batched(entries, vocab_mask)
+    dispatcher = next(
+        (
+            entry.grammar
+            for entry in entries
+            if getattr(
+                type(entry.grammar),
+                "fill_vocab_mask_batched",
+                BaseGrammarObject.fill_vocab_mask_batched,
+            )
+            is not BaseGrammarObject.fill_vocab_mask_batched
+        ),
+        first_grammar,
+    )
+    dispatcher.fill_vocab_mask_batched(entries, vocab_mask)
 
     vocab_mask = first_grammar.move_vocab_mask(vocab_mask, device)
     return GrammarMask(first_grammar, vocab_mask)

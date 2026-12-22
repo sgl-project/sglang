@@ -82,6 +82,9 @@ class StandardCombineInput(NamedTuple):
     """Standard combine input."""
 
     hidden_states: torch.Tensor
+    # With no_combine_rows: hidden_states holds the runner's expert-sorted rows and
+    # this [num_tokens, top_k] int32 maps each route to its row (-1: not on this rank).
+    route_index: Optional[torch.Tensor] = None
 
     @property
     def format(self) -> CombineInputFormat:
@@ -124,6 +127,8 @@ class StandardDispatcher(BaseDispatcher):
             backend is not None and backend.is_flashinfer_cutlass()
         )
         self.use_aiter_moe_runner = backend is not None and backend.is_aiter()
+        # Decided once for the layer this dispatcher is built for.
+        self.fp4_allgather = should_use_flashinfer_cutlass_moe_fp4_allgather()
         self.skip_local_expert_mapping = _keeps_global_expert_ids(backend)
         if (
             self.moe_ep_size > 1
@@ -184,7 +189,7 @@ class StandardDispatcher(BaseDispatcher):
         self, hidden_states: torch.Tensor, topk_output: TopKOutput
     ) -> StandardDispatchOutput:
 
-        needs_dp_allgather = should_use_flashinfer_cutlass_moe_fp4_allgather()
+        needs_dp_allgather = self.fp4_allgather
         use_fp4_payload = (
             needs_dp_allgather
             and self.enable_flashinfer_cutlass_moe
@@ -300,8 +305,8 @@ class StandardDispatcher(BaseDispatcher):
         )
 
     def combine(self, combine_input: StandardCombineInput) -> torch.Tensor:
-        (hidden_states,) = combine_input
-        if should_use_flashinfer_cutlass_moe_fp4_allgather():
+        hidden_states = combine_input.hidden_states
+        if self.fp4_allgather:
             hidden_states, global_hidden_states = (
                 get_local_dp_buffer(get_parallel().tp_group),
                 hidden_states,
