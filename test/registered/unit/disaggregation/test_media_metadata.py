@@ -1,6 +1,7 @@
 import unittest
 from array import array
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import msgspec
 import torch
@@ -57,10 +58,11 @@ def decode_request(ids=EXPANDED_IDS):
     return req
 
 
-def restore(payload, req, *, expected_image_tokens=6):
+def restore(payload, req, *, expected_image_tokens=6, group=None):
     import_metadata(
-        payload,
+        lambda: payload,
         req,
+        group=group,
         merge_size=2,
         image_token_id=IMAGE_TOKEN_ID,
         expected_image_tokens=expected_image_tokens,
@@ -97,17 +99,29 @@ class TestMediaMetadata(CustomTestCase):
             image_token_id=IMAGE_TOKEN_ID,
             expected_image_tokens=6,
         )
-        digest = result.digest
-        for votes in ([digest], [digest, None], [digest, bytes(32)]):
-            with self.subTest(votes=votes), self.assertRaisesRegex(ValueError, "ranks"):
-                result.commit(req, votes=votes, world_size=2)
-            self.assertIsNone(req.multimodal_inputs)
-            self.assertEqual(list(req.origin_input_ids), EXPANDED_IDS)
+        req.rid, req.bootstrap_room = "a", 12
 
-        result.commit(req, votes=[digest, digest], world_size=2)
+        def gather(votes, local, *, group):
+            votes[0].copy_(local)
+            votes[1].copy_(local)
+            votes[1][group] ^= 1
+
+        with (
+            patch("torch.distributed.get_world_size", return_value=2),
+            patch("torch.distributed.all_gather", side_effect=gather),
+        ):
+            for index in (0, 1):
+                with self.subTest(index=index), self.assertRaisesRegex(
+                    ValueError, "ranks"
+                ):
+                    restore(payload, req, group=index)
+                self.assertIsNone(req.multimodal_inputs)
+                self.assertEqual(list(req.origin_input_ids), EXPANDED_IDS)
+
+        result.commit(req)
         self.assertEqual(req.multimodal_inputs.mm_items[0].identity, IDENTITY)
         with self.assertRaisesRegex(ValueError, "already committed"):
-            result.commit(req, votes=[digest, digest], world_size=2)
+            result.commit(req)
 
     def test_transfer_restores_prefill_identity_without_pixels(self):
         prefill = prefill_request()
@@ -203,12 +217,21 @@ class TestMediaMetadata(CustomTestCase):
             decoupled_spec_role="null",
             enable_pd_role_switch=False,
         )
-        parallel = SimpleNamespace(tp_size=1, pp_size=1, dcp_size=1)
+        parallel = SimpleNamespace(tp_size=1, pp_size=1, dcp_size=1, attn_dp_size=1)
         with envs.SGLANG_PD_MEDIA_METADATA_MODE.override("transfer"):
             disagg = SimpleNamespace(**disagg_args)
             self.assertEqual(
                 validate_server_args(config, disagg, parallel, speculative=False), 2
             )
+            for tp in (2, 4):
+                parallel.tp_size = tp
+                self.assertEqual(
+                    validate_server_args(config, disagg, parallel, speculative=False), 2
+                )
+            for field in ("pp_size", "dcp_size", "attn_dp_size"):
+                multi = SimpleNamespace(**(vars(parallel) | {field: 2}))
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    validate_server_args(config, disagg, multi, speculative=False)
             for options, error in (
                 ({"disaggregation_decode_enable_radix_cache": True}, "radix caching"),
                 ({"disaggregation_transfer_backend": "fake"}, "Mooncake"),

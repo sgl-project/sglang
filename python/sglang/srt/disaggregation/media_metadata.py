@@ -11,9 +11,11 @@ import hashlib
 import struct
 from array import array
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 import msgspec
+import torch
+import torch.distributed as dist
 
 from sglang.srt.environ import envs
 
@@ -46,10 +48,10 @@ def validate_server_args(config, disagg, parallel, *, speculative: bool) -> int 
         raise ValueError(
             "P/D media metadata does not support runtime P/D role switching"
         )
-    # Import errors must retire the request consistently on every model rank.
-    # The initial path has no cross-rank agreement for metadata validation.
-    if (parallel.tp_size, parallel.pp_size, parallel.dcp_size) != (1, 1, 1):
-        raise ValueError("P/D media metadata currently requires TP=PP=DCP=1")
+    if parallel.pp_size != 1 or parallel.dcp_size != 1:
+        raise ValueError("P/D media metadata requires PP=DCP=1")
+    if parallel.attn_dp_size != 1:
+        raise ValueError("P/D media metadata does not support DP attention")
     merge_size = getattr(
         getattr(config, "vision_config", None), "spatial_merge_size", None
     )
@@ -84,7 +86,6 @@ def grid_row(value, *, merge_size: int) -> tuple[int, int, int]:
 
 def image_mrope(length: int, grids, spans, merge_size: int):
     """Qwen image-only position rule, independent of pixel preprocessing."""
-    import torch
 
     positions = torch.empty((3, length), dtype=torch.int64)
     cursor = base = 0
@@ -192,15 +193,7 @@ class PreparedMedia:
     padded_ids: array
     inputs: MultimodalInputs
 
-    def commit(self, req, *, votes: list[bytes | None], world_size: int) -> None:
-        # The transfer queue supplies one slot per rank for the same request
-        # and bootstrap room. A failed local validation contributes None.
-        if (
-            world_size < 1
-            or len(votes) != world_size
-            or any(vote != self.digest for vote in votes)
-        ):
-            raise ValueError("Decode ranks disagree on media metadata")
+    def commit(self, req) -> None:
         if req.multimodal_inputs is not None:
             raise ValueError("Decode media metadata already committed")
         req.origin_input_ids = self.padded_ids
@@ -208,25 +201,54 @@ class PreparedMedia:
         req.full_untruncated_fill_ids = self.padded_ids + array("q", req.output_ids)
 
 
+def _agree_on_media(req, prepared: PreparedMedia | None, valid: bool, group) -> None:
+    """Vote even on empty or invalid slots. Never gather the media or prompt."""
+    if group is None or dist.get_world_size(group) == 1:
+        return
+    digest = prepared.digest if prepared is not None else b""
+    identity = msgspec.msgpack.encode((req.rid, req.bootstrap_room, digest))
+    # One status byte and one request-bound SHA-256 per rank. A text-only
+    # success must be distinguishable from a local validation failure.
+    with torch.inference_mode(False):
+        vote = torch.tensor(
+            [int(valid), *hashlib.sha256(identity).digest()],
+            dtype=torch.uint8,
+            device="cpu",
+        )
+        votes = [torch.empty_like(vote) for _ in range(dist.get_world_size(group))]
+        dist.all_gather(votes, vote, group=group)
+    if not valid or any(not torch.equal(vote, other) for other in votes):
+        raise ValueError("Decode ranks disagree on media metadata or transfer identity")
+
+
 def import_metadata(
-    payload: bytes,
+    read_payload: Callable[[], bytes],
     req,
     *,
     merge_size: int,
     image_token_id: int,
     expected_image_tokens: int,
+    group,
 ) -> None:
-    # Startup still permits a single rank only. Keep collectives out of
-    # this per-request path until the transfer queue orders the votes.
-    prepared = prepare_metadata(
-        payload,
-        req,
-        merge_size=merge_size,
-        image_token_id=image_token_id,
-        expected_image_tokens=expected_image_tokens,
-    )
+    # The transfer queue calls us in its globally polled success order. Include
+    # slot reads in local validation: a corrupt length must not skip the vote.
+    prepared = None
+    error = None
+    try:
+        prepared = prepare_metadata(
+            read_payload(),
+            req,
+            merge_size=merge_size,
+            image_token_id=image_token_id,
+            expected_image_tokens=expected_image_tokens,
+        )
+    except (ValueError, OverflowError, RuntimeError) as exc:
+        error = exc
+    _agree_on_media(req, prepared, error is None, group)
+    if error is not None:
+        raise ValueError(str(error)) from error
     if prepared is not None:
-        prepared.commit(req, votes=[prepared.digest], world_size=1)
+        prepared.commit(req)
 
 
 def prepare_metadata(

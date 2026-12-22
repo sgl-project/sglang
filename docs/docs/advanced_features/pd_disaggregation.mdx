@@ -150,7 +150,13 @@ prompt length for KV allocation. Prefill transfers the image grids, token spans,
 and image identities alongside KV. Decode checks that the expanded prompt
 matches before admitting the request.
 
-The initial support covers images with TP, PP, and DCP each set to one. Disable
+For tensor parallel Decode, each attention TP rank checks its local slot. Ranks
+compare a digest bound to the request ID and bootstrap room before installing
+any image positions. If a rank rejects its slot, the whole group rejects the
+request. This adds one small CPU collective per successful transfer, including
+text-only requests in transfer mode.
+
+Use PP and DCP of one, with DP attention disabled. Disable
 Decode radix caching, speculative decoding, and runtime P/D role switching.
 Omitting the setting keeps the ordinary P/D request path.
 
