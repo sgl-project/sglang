@@ -58,6 +58,7 @@ __global__ void flash_c128_online_decode_v2(const __grid_constant__ Compress128O
   PDLWaitPrimary<kUsePDL>();
 
   const auto plan = params.plan_d[batch_id];
+  if (plan.seq_len == 0) return;
   const auto pos_in_chunk = (plan.seq_len - 1) % 128;
 
   const auto kv_score_buffer = static_cast<BufferFloat*>(params.kv_score_buffer);
