@@ -286,9 +286,11 @@ def topk_unfused_v2(
     lengths: torch.Tensor,
     topk: int,
     row_starts: Optional[torch.Tensor] = None,
+    deterministic: bool = False,
 ) -> torch.Tensor:
     """Select row-local indices for DSA and QSA. The scorer supplies aligned
-    rows and must not reuse logits after the ragged transform."""
+    rows and must not reuse logits after the ragged transform. ``deterministic``
+    keeps the smaller index among equal scores; the output order stays arbitrary."""
     lengths = lengths.to(torch.int32)
     return _topk_transform_v2_ragged(
         logits,
@@ -296,6 +298,7 @@ def topk_unfused_v2(
         topk,
         torch.zeros_like(lengths),
         None if row_starts is None else row_starts.to(torch.int32),
+        deterministic=deterministic,
     )
 
 
@@ -464,6 +467,7 @@ def _topk_transform_v2_ragged(
     topk: int,
     topk_indices_offset: torch.Tensor,
     row_starts: Optional[torch.Tensor],
+    deterministic: bool = False,
 ) -> torch.Tensor:
     """Fused ragged top-k via the DeepSeek-V4 v2 JIT kernel.
 
@@ -485,6 +489,7 @@ def _topk_transform_v2_ragged(
         out_offsets=topk_indices_offset,
         out_indices=out,
         row_starts=row_starts,
+        deterministic=deterministic,
     )
     return out
 
