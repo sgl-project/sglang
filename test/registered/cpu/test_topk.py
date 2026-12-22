@@ -246,6 +246,38 @@ class TestBiasedGroupedTopK(CustomTestCase):
         self.assertTrue(torch.equal(topk_ids, expected_ids))
         torch.testing.assert_close(topk_weights, expected_weights)
 
+    def test_biased_grouped_topk_nemotron(self):
+        """Nemotron-30B (k=6) and Nemotron-120B (E=512, G=8, topk_group=2, k=22 > SmallTopK::kMaxK)."""
+        configs = [
+            # (M, E, G, topk, topk_group, scaling_factor)
+            (34, 128, 1, 6, 1, 2.5),
+            (34, 512, 8, 22, 2, 5.0),
+        ]
+        for M, E, G, topk, topk_group, scaling in configs:
+            for renormalize in [True, False]:
+                for gating_dtype in [torch.bfloat16, torch.float32]:
+                    for routed_scaling_factor in [None, scaling]:
+                        with self.subTest(
+                            E=E,
+                            G=G,
+                            topk=topk,
+                            topk_group=topk_group,
+                            renormalize=renormalize,
+                            gating_dtype=gating_dtype,
+                            routed_scaling_factor=routed_scaling_factor,
+                        ):
+                            self._run_single_test(
+                                M,
+                                E,
+                                G,
+                                topk,
+                                topk_group,
+                                renormalize,
+                                gating_dtype,
+                                torch.float32,
+                                routed_scaling_factor,
+                            )
+
 
 # GLM-4.5 folds its shared expert into the routed set as an always-selected
 # extra slot (id == num_routed_experts); the kernel must match
