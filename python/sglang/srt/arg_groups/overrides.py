@@ -1755,6 +1755,14 @@ def _attention_backend_flashinfer_unsupported_head_dim_fallback(view: Any) -> di
         return {}
     if _deterministic_flashinfer_serves_head_dims(view):
         return {}
+    if view.dllm_algorithm is not None:
+        from sglang.srt.dllm.algorithm import get_algorithm_cls
+
+        # Leave split backends intact for the dLLM hook. A Triton
+        # override would make it replace an explicit FA4 choice.
+        algorithm = get_algorithm_cls(view.dllm_algorithm)
+        if algorithm.required_attention_backend == "flashinfer":
+            return {}
     model_config = model_config_of(view)
     phases = [
         phase

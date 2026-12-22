@@ -65,9 +65,7 @@ class TestFlashInferUnsupportedHeadDimFallback(CustomTestCase):
             with self.subTest(head_dim=head_dim):
                 args = self._resolve(head_dim, attention_backend="flashinfer")
                 self.assertEqual(self._effective_backends(args), ("triton", "triton"))
-                self.assertEqual(
-                    resolution_result(args, "attention_backend"), "triton"
-                )
+                self.assertEqual(resolution_result(args, "attention_backend"), "triton")
 
     def test_per_phase_flashinfer_falls_back_for_unsupported_head_dims(self):
         cases = (
