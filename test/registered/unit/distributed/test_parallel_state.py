@@ -735,6 +735,22 @@ def _run_variable_collectives_gloo(rank, init_method):
                 )
                 torch.testing.assert_close(gathered, expected, rtol=0, atol=0)
                 torch.testing.assert_close(source, base + rank, rtol=0, atol=0)
+
+                # FP8 DP gather reuses distinct payload and scale buffers.
+                local = base.split(counts)[rank]
+                payload = torch.empty_like(base, dtype=torch.uint8)
+                scales = torch.empty_like(base[:, :1].contiguous())
+                outputs = comm.all_gatherv(
+                    [local.byte(), local[:, :1].contiguous()],
+                    sizes=sizes,
+                    output=[payload, scales],
+                )
+                assert outputs[0] is payload and outputs[1] is scales
+                torch.testing.assert_close(payload, base.byte())
+                torch.testing.assert_close(scales, base[:, :1])
+
+            with pytest.raises(ValueError, match="one output buffer"):
+                comm.all_gatherv([source, source], output=[source])
     finally:
         if comm is not None:
             comm.destroy()

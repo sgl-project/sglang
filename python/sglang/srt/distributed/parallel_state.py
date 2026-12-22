@@ -1721,13 +1721,13 @@ class GroupCoordinator:
         self,
         input_: Union[torch.Tensor, List[torch.Tensor]],
         sizes: Optional[List[int]] = None,
-        output: Optional[torch.Tensor] = None,
+        output: Optional[Union[torch.Tensor, List[torch.Tensor]]] = None,
     ) -> Union[torch.Tensor, List[torch.Tensor]]:
         """
         Supports varying sizes per rank and input tensor list.
         `sizes`: a list of len(world_size) with the number of items per rank to gather.
-        `output`: optional pre-allocated destination buffer (single-tensor input only).
-            When given, the gathered result is written into this buffer.
+        `output`: optional pre-allocated buffer for a tensor, or a matching
+            list of buffers for a list of tensors.
         Returns a list and falls back to torch.distributed when no PyNccl
         communicator is present. All ranks must supply the same sizes.
         """
@@ -1760,6 +1760,12 @@ class GroupCoordinator:
                 else:
                     output_size = (input_size[0] * world_size,) + input_size[1:]
                 if output is not None:
+                    if output.dtype != input_.dtype or output.device != input_.device:
+                        raise ValueError(
+                            "all_gatherv output dtype and device must match input"
+                        )
+                    if not output.is_contiguous():
+                        raise ValueError("all_gatherv output must be contiguous")
                     assert tuple(output.shape) == tuple(output_size), (
                         f"all_gatherv output buffer shape {tuple(output.shape)} "
                         f"!= expected {tuple(output_size)}"
@@ -1772,17 +1778,23 @@ class GroupCoordinator:
                     )
                 return output_tensor, sizes
 
-            single_input = isinstance(input_, torch.Tensor)
-            if single_input:
+            if isinstance(input_, torch.Tensor):
+                if isinstance(output, list):
+                    raise ValueError("all_gatherv expects a single output buffer")
                 input_ = [input_]
-            elif output is not None:
-                raise ValueError("all_gatherv `output` requires a single-tensor input")
+                buffers = [output]
+            elif output is None:
+                buffers = [None] * len(input_)
+            elif not isinstance(output, list) or len(output) != len(input_):
+                raise ValueError("all_gatherv expects one output buffer per input")
+            else:
+                buffers = output
 
             output_list = []
             size_list = []
-            for inp in input_:
+            for inp, buf in zip(input_, buffers):
                 output_tensor, s = _all_gather_allocate_output(
-                    inp, sizes=sizes, output=output
+                    inp, sizes=sizes, output=buf
                 )
                 output_list.append(output_tensor)
                 size_list.append(s)
