@@ -20,10 +20,8 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
-from sglang.srt.multimodal.processors.base_processor import (
-    MultimodalSpecialTokens,
-    retry_on_cpu_after_gpu_oom,
-)
+from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens
+from sglang.srt.multimodal.serving_preprocessing import retry_on_cpu_after_gpu_oom
 from sglang.srt.utils import is_cuda, print_warning_once
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
@@ -658,7 +656,9 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         return retry_on_cpu_after_gpu_oom(
             lambda: _run(processor_device, image_kwargs),
             _run_cpu,
-            device=image_kwargs.get("device") if self.retry_on_cpu_after_gpu_oom else None,
+            device=image_kwargs.get("device")
+            if self.retry_on_cpu_after_gpu_oom
+            else None,
             what=f"Multimodal preprocessing of {len(images)} image(s)",
         )
 
@@ -759,7 +759,9 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             isinstance(input_text, list)
             and not video_urls
             and image_data
-            and all(item is not None and not isinstance(item, dict) for item in image_data)
+            and all(
+                item is not None and not isinstance(item, dict) for item in image_data
+            )
         ):
             placeholder_count = input_text.count(self.mm_tokens.image_token_id)
             if placeholder_count == 0:

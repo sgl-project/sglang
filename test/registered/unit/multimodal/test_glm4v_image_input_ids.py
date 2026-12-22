@@ -56,9 +56,7 @@ class _StubImageProcessor(BaseImageProcessor):
 class _StubHFProcessor:
     def __init__(self, *, fail_first_on_gpu: bool = False):
         self.tokenizer = _StubTokenizer()
-        self.image_processor = _StubImageProcessor(
-            fail_first_on_gpu=fail_first_on_gpu
-        )
+        self.image_processor = _StubImageProcessor(fail_first_on_gpu=fail_first_on_gpu)
         self.call_count = 0
 
     def __call__(self, *args, **kwargs):
@@ -156,3 +154,9 @@ def test_glm4v_image_input_ids_gpu_oom_retries_on_cpu(monkeypatch):
 
     assert proc._processor.image_processor.calls == ["cuda:0", "cpu"]
     assert len(out.mm_items) == 1
+
+
+if __name__ == "__main__":
+    import pytest
+
+    raise SystemExit(pytest.main([__file__, "-v"]))
