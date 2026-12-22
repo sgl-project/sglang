@@ -1935,8 +1935,36 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     fill_len=fill_len, prefix_len=0
                 )
 
-            full_required_for_admission = self._required_admission_tokens(
-                decode_req.req, required_alloc_tokens, prefix_len, retractable_tokens
+            hisparse = getattr(self.scheduler, "hisparse_hicache_backend", None)
+            hisparse_max_new = 0
+            hisparse_temp = 0
+            hisparse_idle = False
+            force_resident = False
+            if hisparse is not None:
+                decode_req.req.refresh_fill_ids()
+                hisparse_max_new = min(
+                    decode_req.req.sampling_params.max_new_tokens,
+                    CLIP_MAX_NEW_TOKEN,
+                )
+                hisparse_temp = hisparse.temp_tokens_required(
+                    decode_req.req, max_new_tokens=hisparse_max_new
+                )
+                hisparse_idle = not (
+                    self.scheduler.running_batch.reqs
+                    or self.transfer_queue.queue
+                    or self.scheduler.waiting_queue
+                    or hisparse.pending
+                    or preallocated_reqs
+                )
+
+            full_required_for_admission = (
+                self._required_admission_tokens(
+                    decode_req.req,
+                    required_alloc_tokens,
+                    prefix_len,
+                    retractable_tokens,
+                )
+                + hisparse_temp
             )
             window_admission_tokens = None
             if uses_swa_tail_prealloc:
@@ -1959,7 +1987,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 }
 
             state_slots = self._pending_state_slots(decode_req.req)
-            if not self._prealloc_reservation_fits(
+            reservation_fits = self._prealloc_reservation_fits(
                 self._prealloc_demand(
                     decode_req.req,
                     full_required_for_admission,
@@ -1969,50 +1997,108 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 ),
                 full_allocatable_tokens=full_allocatable_tokens,
                 window_allocatable_tokens=window_allocatable_tokens,
+            )
+            if (
+                not reservation_fits
+                and hisparse is not None
+                and hisparse_idle
+                and hisparse_temp > 0
+                and hisparse.fits_gpu_resident(
+                    decode_req.req, max_new_tokens=hisparse_max_new
+                )
             ):
+                force_resident = True
+                full_required_for_admission -= hisparse_temp
+                hisparse_temp = 0
+                reservation_fits = self._prealloc_reservation_fits(
+                    self._prealloc_demand(
+                        decode_req.req,
+                        full_required_for_admission,
+                        reserved=True,
+                        state_slots=state_slots,
+                        window_tokens=window_admission_tokens,
+                    ),
+                    full_allocatable_tokens=full_allocatable_tokens,
+                    window_allocatable_tokens=window_allocatable_tokens,
+                )
+            if not reservation_fits:
                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                     self.tree_cache.unlock(decode_req.req.lock)
                     decode_req.req.lock = None
                 break
 
-            # Admission includes evictable pages; allocation needs them physically
-            # free. A decode radix cache reclaims full-attention pages too.
-            if window_allocatable_tokens is not None or (
-                get_disagg().disaggregation_decode_enable_radix_cache
-                and not self.scheduler.enable_hisparse
-            ):
-                reclaim_error = self._reclaim_prealloc_capacity(
-                    self._prealloc_demand(
+            host_lock_node = (
+                decode_req.req.best_match_node
+                if hisparse is not None
+                and prefix_match is not None
+                and prefix_match.l2_host_hit_length > 0
+                and decode_req.req.best_match_node is not None
+                else None
+            )
+            host_lock_params = (
+                self.tree_cache.inc_host_lock_ref(host_lock_node).to_dec_params()
+                if host_lock_node is not None
+                else None
+            )
+            reclaim_error = None
+            try:
+                if hisparse is not None:
+                    reserved = hisparse.reserve_prefill(
                         decode_req.req,
-                        ceil_align(
-                            required_alloc_tokens,
-                            self.token_to_kv_pool_allocator.page_size,
+                        max_new_tokens=hisparse_max_new,
+                        allow_resident=hisparse_idle,
+                        force_resident=force_resident,
+                    )
+                    if not reserved:
+                        if prefix_match is not None and prefix_match.l1_prefix_len > 0:
+                            self.tree_cache.unlock(decode_req.req.lock)
+                            decode_req.req.lock = None
+                        break
+
+                # Admission includes evictable pages; allocation needs them physically
+                # free. A decode radix cache reclaims full-attention pages too.
+                if window_allocatable_tokens is not None or (
+                    get_disagg().disaggregation_decode_enable_radix_cache
+                    and not self.scheduler.enable_hisparse
+                ):
+                    reclaim_error = self._reclaim_prealloc_capacity(
+                        self._prealloc_demand(
+                            decode_req.req,
+                            ceil_align(
+                                required_alloc_tokens,
+                                self.token_to_kv_pool_allocator.page_size,
+                            ),
+                            reserved=False,
+                            state_slots=state_slots,
                         ),
-                        reserved=False,
-                        state_slots=state_slots,
-                    ),
-                    decode_req.req.rid,
+                        decode_req.req.rid,
+                    )
+            finally:
+                if host_lock_params is not None:
+                    self.tree_cache.dec_host_lock_ref(host_lock_node, host_lock_params)
+
+            if reclaim_error is not None:
+                if hisparse is not None:
+                    hisparse.release_prefill(decode_req.req.rid)
+                if prefix_match is not None and prefix_match.l1_prefix_len > 0:
+                    self.tree_cache.unlock(decode_req.req.lock)
+                    decode_req.req.lock = None
+                logger.error(reclaim_error)
+                prepare_abort(
+                    decode_req.req,
+                    reclaim_error,
+                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
                 )
-                if reclaim_error is not None:
-                    if prefix_match is not None and prefix_match.l1_prefix_len > 0:
-                        self.tree_cache.unlock(decode_req.req.lock)
-                        decode_req.req.lock = None
-                    logger.error(reclaim_error)
-                    prepare_abort(
-                        decode_req.req,
-                        reclaim_error,
-                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
-                    )
-                    self.scheduler.output_streamer.stream_output(
-                        [decode_req.req], decode_req.req.return_logprob
-                    )
-                    # Tell prefill before dropping the receiver.
-                    decode_req.kv_receiver.abort()
-                    decode_req.kv_receiver.clear()
-                    decode_req.kv_receiver = None
-                    failed_reqs.append(decode_req)
-                    indices_to_remove.add(i)
-                    continue
+                self.scheduler.output_streamer.stream_output(
+                    [decode_req.req], decode_req.req.return_logprob
+                )
+                # Tell prefill before dropping the receiver.
+                decode_req.kv_receiver.abort()
+                decode_req.kv_receiver.clear()
+                decode_req.kv_receiver = None
+                failed_reqs.append(decode_req)
+                indices_to_remove.add(i)
+                continue
             if self.scheduler.enable_decode_hicache:
                 # Prefill is promised only the L3 span the prefetch took.
                 self._start_hicache_prefetch(decode_req.req, prefix_match)

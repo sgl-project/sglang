@@ -116,6 +116,12 @@ class RequestRetirer:
             self.hisparse_coordinator.release_request(req)
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+        else:
+            hisparse_hicache = getattr(
+                self.tree_cache, "hisparse_hicache_backend", None
+            )
+            if hisparse_hicache is not None:
+                hisparse_hicache.release_prefill(req.rid)
 
     def retract(self, req: Req, *, evict_for_req_count: int, offload_kv: bool) -> bool:
         """Free a retracted request's memory without a checkpoint and reset it

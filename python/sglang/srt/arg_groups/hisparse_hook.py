@@ -152,6 +152,11 @@ def validate_hisparse_hicache(server_args: ServerArgs) -> None:
         ),
         (cfg.hicache_host_memory_mode == "cache", "--hicache-host-memory-mode cache"),
         (cfg.page_size == 64, "--page-size 64"),
+        (
+            cfg.disaggregation_mode != "decode"
+            or cfg.disaggregation_decode_enable_radix_cache,
+            "--disaggregation-decode-enable-radix-cache with --disaggregation-mode decode",
+        ),
     )
     for valid, requirement in required:
         if not valid:
@@ -165,7 +170,15 @@ def validate_hisparse_hicache(server_args: ServerArgs) -> None:
         ),
         (cfg.enable_mixed_chunk, "mixed prefill/decode batches"),
         (cfg.enable_session_radix_cache or cfg.enable_streaming_session, "sessions"),
-        (cfg.disaggregation_mode != "null", "PD disaggregation"),
+        (
+            cfg.disaggregation_mode not in ("null", "decode"),
+            "PD disaggregation prefill mode",
+        ),
+        (
+            cfg.disaggregation_mode == "decode"
+            and cfg.disaggregation_decode_host_receive_threshold < 1,
+            "decode host KV buffering",
+        ),
         (cfg.pp_size != 1 or cfg.attn_cp_size != 1 or cfg.dcp_size != 1, "PP or CP"),
         (cfg.enable_two_batch_overlap, "two-batch overlap"),
         (cfg.prefill_only_disable_kv_cache, "prefill without KV allocation"),

@@ -132,6 +132,11 @@ class ScheduleBatchDisaggregationDecodeMixin:
             if req.swa_branching_seqlen is not None:
                 req.swa_branching_seqlen = None
             checkpoint_kv_cache(req, self.tree_cache)
+            hisparse_hicache_backend = getattr(
+                self.tree_cache, "hisparse_hicache_backend", None
+            )
+            if hisparse_hicache_backend is not None:
+                hisparse_hicache_backend.admit_request(req)
             if req.grammar is not None:
                 # FIXME: this try-except block is for handling unexpected xgrammar issue.
                 try:

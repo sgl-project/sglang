@@ -168,7 +168,9 @@ def handle_hicache_ratio_default(server_args: Any):
     if fraction is not None and not 0 < fraction <= 1:
         raise ValueError("--hicache-host-memory-fraction must be in (0, 1].")
     fields = {}
-    if cfg.hicache_ratio is None and cfg.disaggregation_mode != "decode":
+    if cfg.hicache_ratio is None and (
+        cfg.disaggregation_mode != "decode" or cfg.hisparse_backend == "hicache"
+    ):
         fields["hicache_ratio"] = (
             1.2 if cfg.hicache_host_memory_mode == "buffer_only" else 2.0
         )

@@ -30,7 +30,7 @@ from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.runtime_context import get_disagg, get_serving, get_spec
+from sglang.srt.runtime_context import get_disagg, get_memory, get_serving, get_spec
 from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
@@ -343,11 +343,15 @@ def retraction_needs_rebootstrap(
     from sglang.srt.mem_cache.allocator.hisparse import HiSparseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
-    # Neither a DeepSeek-V4 pool nor a HiSparse allocator can take a host copy of a
+    # Neither a DeepSeek-V4 pool nor HiSparse can take a host copy of a
     # retracted request's KV, so the prefill recomputes it.
-    return isinstance(
-        token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator
-    ) or isinstance(token_to_kv_pool_allocator.get_kvcache(), DeepSeekV4TokenToKVPool)
+    return (
+        get_memory().hisparse_backend == "hicache"
+        or isinstance(token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator)
+        or isinstance(
+            token_to_kv_pool_allocator.get_kvcache(), DeepSeekV4TokenToKVPool
+        )
+    )
 
 
 def backup_kv_cache(

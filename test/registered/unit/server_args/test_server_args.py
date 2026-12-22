@@ -2596,10 +2596,34 @@ class TestHiSparseHiCachePolicy(CustomTestCase):
             {"hicache_host_memory_mode": "buffer_only"},
             {"enable_streaming_session": True},
             {"disaggregation_mode": "decode"},
+            {"disaggregation_mode": "prefill"},
+            {
+                "disaggregation_mode": "decode",
+                "disaggregation_decode_enable_radix_cache": True,
+                "disaggregation_decode_host_receive_threshold": 0.5,
+            },
             {"attn_cp_size": 2},
         ):
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 validate_hisparse_hicache(self._args(**overrides))
+
+    @override_platform(is_hip=False)
+    def test_allows_pd_decode_with_decode_radix_cache(self):
+        validate_hisparse_hicache(
+            self._args(
+                disaggregation_mode="decode",
+                disaggregation_decode_enable_radix_cache=True,
+                disable_radix_cache=False,
+            )
+        )
+        args_default_ratio = self._args(
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+            disable_radix_cache=False,
+            hicache_ratio=None,
+        )
+        self.assertEqual(args_default_ratio.hicache_ratio, 2.0)
+        validate_hisparse_hicache(args_default_ratio)
 
     @override_platform(is_hip=False)
     def test_rejects_inconsistent_index_or_swap_capacity(self):
