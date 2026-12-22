@@ -890,8 +890,34 @@ example:
     return parser
 
 
+SUPPORTED_ARCHS = frozenset({"gfx942", "gfx950"})
+
+
+def detect_gpu_arch() -> str:
+    """The GPU architecture name (e.g. ``gfx950``), or ``cuda`` / ``unknown``."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return "unknown"
+    if torch.version.hip is None:
+        return "cuda"
+    return torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+
+
+def check_supported_architecture() -> str:
+    """Return the GPU architecture, or raise NotImplementedError if it is not gfx942 or gfx950."""
+    arch = detect_gpu_arch()
+    if arch not in SUPPORTED_ARCHS:
+        supported = ", ".join(sorted(SUPPORTED_ARCHS))
+        raise NotImplementedError(
+            f"All-reduce tuner is only implemented for {supported}, got {arch!r}"
+        )
+    return arch
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     args = parse_checked(create_parser(), argv)
+    check_supported_architecture()
     names, devices = resolve_round(args)
     seed = (
         args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)

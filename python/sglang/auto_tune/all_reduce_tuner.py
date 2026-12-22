@@ -29,6 +29,7 @@ from typing import List, Optional
 
 from sglang.auto_tune.round import (
     add_round_arguments,
+    check_supported_architecture,
     parse_checked,
     report_failures,
     resolve_round,
@@ -108,6 +109,7 @@ def _sweep_directory(args: argparse.Namespace) -> Path:
 
 def main(argv: Optional[List[str]] = None) -> None:
     args = parse_checked(create_parser(), argv)
+    check_supported_architecture()
     if args.n_rounds < 1:
         sys.exit("--n-rounds must be at least 1")
     if args.seeds is not None and len(args.seeds) != args.n_rounds:

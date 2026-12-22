@@ -140,7 +140,8 @@ class RoundMainTest(CustomTestCase):
             started.append(command)
             return outcomes(len(started)) if outcomes else None
 
-        with mock.patch.object(round_, "plan_scanned_backends", return_value={n: object() for n in names}), \
+        with mock.patch.object(round_, "check_supported_architecture", return_value="gfx950"), \
+             mock.patch.object(round_, "plan_scanned_backends", return_value={n: object() for n in names}), \
              mock.patch.object(round_, "_run_benchmark", side_effect=fake_run):  # fmt: skip
             try:
                 round_.main(argv)
@@ -245,6 +246,21 @@ class PlanNotesTest(CustomTestCase):
         with mock.patch.object(round_, "add_note") as add:
             self.plan(None)
         add.assert_not_called()
+
+
+class SupportedArchitectureTest(CustomTestCase):
+    """The tuner rejects architectures other than gfx942 and gfx950 up front."""
+
+    def test_supported_architectures_pass(self):
+        for arch in ("gfx942", "gfx950"):
+            with mock.patch.object(round_, "detect_gpu_arch", return_value=arch):
+                self.assertEqual(round_.check_supported_architecture(), arch)
+
+    def test_unsupported_architectures_raise_not_implemented(self):
+        for arch in ("gfx1250", "cuda", "unknown"):
+            with mock.patch.object(round_, "detect_gpu_arch", return_value=arch):
+                with self.assertRaises(NotImplementedError):
+                    round_.check_supported_architecture()
 
 
 if __name__ == "__main__":
