@@ -1,8 +1,13 @@
 """Single-GPU live update checks using the current checkout, without model weights."""
 
+import json
 import os
+import runpy
+import sys
+import tempfile
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -16,7 +21,10 @@ from sglang.kernels.ops.activation.activation import (  # noqa: E402
     silu_and_mul,
 )
 from sglang.srt.live_update.cuda_graph import driver, rank, rpc  # noqa: E402
-from sglang.srt.live_update.cuda_graph.capture import CapturedNode, _warmup_key  # noqa: E402
+from sglang.srt.live_update.cuda_graph.capture import (  # noqa: E402
+    CapturedNode,
+    _warmup_key,
+)
 from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     ReplayCheck,
     probe,
@@ -28,6 +36,7 @@ from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     verify_swap,
 )
 from sglang.srt.live_update.cuda_graph.rank import graph_swaps  # noqa: E402
+from sglang.srt.live_update.cuda_graph.recording import _freeze_value  # noqa: E402
 from sglang.srt.live_update.cuda_graph.region_swap import (  # noqa: E402
     _check_region_tensor,
     region_launch,
@@ -35,7 +44,6 @@ from sglang.srt.live_update.cuda_graph.region_swap import (  # noqa: E402
 from sglang.srt.live_update.cuda_graph.registry import (  # noqa: E402
     OpSite,
     TensorMeta,
-    _freeze_value,
     get_registry,
     materialize_value,
     region_copy_binding,
@@ -66,6 +74,43 @@ PLAN = rpc._kernel_plan(PARAMS)
 
 
 class TestGraphCoordination(CustomTestCase):
+    def test_cuda_graph_demo_batching_and_failed_flush(self):
+        script = (
+            Path(__file__).resolve().parents[4]
+            / "scripts/playground/live_update_cuda_graph_demo.py"
+        )
+        flag = "enable_tokenizer_batch_encode"
+        with tempfile.TemporaryDirectory() as out:
+            argv = [str(script), "--out-dir", out, "--tp-size", "2"]
+            for options, expected in [
+                ({}, True),
+                ({flag: False}, False),
+                ({"enable_dynamic_batch_tokenizer": True}, None),
+                ({"dp_size": 2}, None),
+                ({"attn_dp_size": 2}, None),
+                ({"dwdp_size": 2}, None),
+            ]:
+                args = argv + ["--engine-kwargs", json.dumps(options)]
+                with (
+                    self.subTest(options=options),
+                    patch.dict(os.environ),
+                    patch.object(sys, "argv", args),
+                    patch("sglang.Engine", new_callable=Mock) as engine,
+                ):
+                    llm = engine.return_value
+                    llm.flush_cache.return_value = Mock(success=False, message="busy")
+                    llm.generate.side_effect = AssertionError(
+                        "generated after failed flush"
+                    )
+                    with self.assertRaisesRegex(RuntimeError, "busy"):
+                        runpy.run_path(str(script), run_name="__main__")
+                    kwargs = engine.call_args.kwargs
+                    if expected is None:
+                        self.assertNotIn(flag, kwargs)
+                    else:
+                        self.assertIs(kwargs[flag], expected)
+                    llm.shutdown.assert_called_once_with()
+
     def test_registry_adapter_and_recording_share_dispatch_and_sites(self):
         from sglang.srt.live_update.cuda_graph import recording, region_record, registry
 
