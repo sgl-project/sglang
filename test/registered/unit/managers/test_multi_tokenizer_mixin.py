@@ -10,6 +10,10 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import torch
 
+from sglang.srt.observability.detokenizer_load import (
+    DetokenizerWorkerLoad,
+    compare_worker_load,
+)
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.utils.weight_versions import WeightVersionSpan
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -334,6 +338,85 @@ class TestMultiTokenizerMixin(CustomTestCase):
                     grouped.output_ids_offsets,
                     [0, len(rows[1]), len(rows[1]) + len(rows[0])],
                 )
+
+    def test_dispatch_load_counts_new_ids_per_target_after_split(self):
+        """The same streaming rows can generate very different token loads."""
+        from prometheus_client import CollectorRegistry, generate_latest
+
+        output = _make_batch_token_id_output()
+        output.output_ids_flat = array("q", range(10))
+        output.output_ids_offsets = [0, 1, 10]
+        output.completion_tokens = [100, 200]
+        router = _make_router(dict(zip(output.rids, ["detok-a", "detok-b"])))
+        router.socket_mapping = MagicMock()
+        registry = CollectorRegistry()
+        router.worker_load = DetokenizerWorkerLoad(
+            router.ipc_name_list, registry=registry
+        )
+        before = generate_latest(registry).decode()
+        router._send_batch(output)
+        router._send_batch(output)
+        router._send("detok-a", ConfigureLoggingReq(log_level="warning"))
+        router._send("detok-b", _make_batch_embedding_output())
+        output.rids = []
+        router._send("detok-a", output)
+        after = generate_latest(registry).decode()
+        result = compare_worker_load(before, after, workers=2, min_rows=4)
+        self.assertEqual(result["rows"]["by_worker"], [2, 2])
+        self.assertEqual(result["rows"]["status"], "within_threshold")
+        self.assertEqual(result["token_ids"]["by_worker"], [2, 18])
+        self.assertEqual(result["token_ids"]["peak_workers"], [1])
+        self.assertEqual(result["token_ids"]["status"], "skewed")
+        self.assertNotIn("detok-a", after)
+        self.assertNotIn("token-rid", after)
+
+    def test_grouped_and_fallback_count_only_dispatched_rows(self):
+        from prometheus_client import CollectorRegistry, generate_latest
+
+        output = _make_batch_token_id_output()
+        router = _make_router(dict.fromkeys(output.rids, "detok-a"))
+        router.socket_mapping = MagicMock()
+        registry = CollectorRegistry()
+        router.worker_load = DetokenizerWorkerLoad(
+            router.ipc_name_list, registry=registry
+        )
+        before = generate_latest(registry).decode()
+        router._send_batch(output)
+        grouped = generate_latest(registry).decode()
+        result = compare_worker_load(before, grouped, workers=2, min_rows=2)
+        self.assertEqual(result["rows"]["by_worker"], [2, 0])
+        self.assertEqual(result["token_ids"]["by_worker"], [1, 0])
+
+        # The fallback sends one row successfully before the second send fails.
+        router.socket_mapping.send_output.side_effect = [None, OSError("send failed")]
+        with patch.object(
+            multi_tokenizer_mixin, "_split_batch_by_key", return_value=None
+        ):
+            with self.assertRaises(OSError):
+                router._send_batch(output)
+        after = generate_latest(registry).decode()
+        result = compare_worker_load(grouped, after, workers=2)
+        self.assertEqual(result["rows"]["by_worker"], [1, 0])
+        self.assertEqual(result["rows"]["status"], "insufficient_rows")
+        self.assertEqual(result["token_ids"]["by_worker"], [1, 0])
+
+    def test_load_comparison_rejects_reset_or_incomplete_scrapes(self):
+        from prometheus_client import CollectorRegistry, generate_latest
+
+        registry = CollectorRegistry()
+        load = DetokenizerWorkerLoad(["a", "b"], registry=registry)
+        empty = generate_latest(registry).decode()
+        result = compare_worker_load(empty, empty, workers=2)
+        self.assertEqual(result["rows"]["status"], "no_data")
+        self.assertIsNone(result["token_ids"]["peak_to_mean"])
+        load.record("b", 1, 5)
+        populated = generate_latest(registry).decode()
+        with self.assertRaisesRegex(ValueError, "reset"):
+            compare_worker_load(populated, empty, workers=2)
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            compare_worker_load(empty, populated, workers=3)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            compare_worker_load(empty, populated + populated, workers=2)
 
     def test_router_groups_by_target_and_preserves_owner_ipcs(self):
         output = _make_batch_str_output()

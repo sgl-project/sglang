@@ -92,6 +92,7 @@ from sglang.srt.utils.network import await_zmq_send, get_zmq_socket
 
 if TYPE_CHECKING:
     from sglang.srt.managers.detokenizer_manager import DetokenizerManager
+    from sglang.srt.observability.detokenizer_load import DetokenizerWorkerLoad
 
 logger = logging.getLogger(__name__)
 
@@ -614,6 +615,8 @@ class MultiDetokenizerRouter:
     be the key: only some outputs of a request carry its ``http_worker_ipc``.
     """
 
+    worker_load: Optional[DetokenizerWorkerLoad] = None
+
     def __init__(self, ipc_name_list: List[str], port_args: PortArgs):
         self.ipc_name_list = ipc_name_list
         self.num_workers = len(ipc_name_list)
@@ -628,6 +631,12 @@ class MultiDetokenizerRouter:
 
     def _send(self, ipc_name: str, obj: Any) -> None:
         self.socket_mapping.send_output(ipc_name, obj, is_tokenizer=False)
+        if (
+            self.worker_load is not None
+            and isinstance(obj, BatchTokenIDOutput)
+            and obj.rids
+        ):
+            self.worker_load.record(ipc_name, len(obj.rids), len(obj.output_ids_flat))
 
     def _send_batch(self, recv_obj: BaseBatchReq) -> None:
         targets = [self._pick(rid) for rid in recv_obj.rids]
@@ -695,9 +704,12 @@ def run_multi_detokenizer_router_process(
 
     router = None
     try:
-        if enable_metrics:
-            start_cpu_monitor_thread("detokenizer_router")
         router = MultiDetokenizerRouter(ipc_name_list, port_args)
+        if enable_metrics:
+            from sglang.srt.observability.detokenizer_load import DetokenizerWorkerLoad
+
+            start_cpu_monitor_thread("detokenizer_router")
+            router.worker_load = DetokenizerWorkerLoad(ipc_name_list)
         router.event_loop()
     except Exception:
         logger.error(
