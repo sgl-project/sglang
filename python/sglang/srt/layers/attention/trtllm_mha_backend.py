@@ -1400,6 +1400,22 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             and not metadata.is_ragged_verify
         )
 
+    def _capture_translated_decode(
+        self, bs: int, forward_mode: ForwardMode, spec_info: Optional[SpecInput]
+    ) -> bool:
+        # Wide full-only graphs can spend more on idle page tiles than a
+        # separate live-width gather. SWA amortizes the gather over two maps.
+        if self.max_num_pages > 512 and bs > 32 and self._swa_kv_pool is None:
+            return False
+        # Draft and verify can read past seq_lens or share an iteration plan.
+        return (
+            forward_mode.is_decode()
+            and spec_info is None
+            and self._draft_kv_ring is None
+            and self.req_to_token.is_cuda
+            and self.runner_ids.reads_are_translated
+        )
+
     def _apply_cuda_graph_metadata(
         self,
         bs: int,
@@ -1479,19 +1495,30 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         max_seq_pages = self.max_num_pages
         unified = self.runner_ids.is_translating
         ring = self._draft_kv_ring is not None
+        translate = unified and self._capture_translated_decode(
+            bs, forward_mode, spec_info
+        )
+        skip_table = ring or (unified and not translate)
+        full_v2p = swa_v2p = None
+        if translate:
+            full_v2p = self.runner_ids.space(IdSpaceKind.FULL).read_mapping()
+            if metadata.swa_page_table is not None:
+                swa_v2p = self.runner_ids.space(
+                    IdSpaceKind.SLIDING_WINDOW
+                ).read_mapping()
         update_trtllm_mha_graph_metadata(
             req_pool_indices=req_pool_indices,
             seq_lens=seq_lens,
             req_to_token=self.req_to_token,
             cache_seqlens=metadata.cache_seqlens_int32,
             cu_seqlens_k=metadata.cu_seqlens_k,
-            page_table=None if unified or ring else metadata.page_table,
+            page_table=None if skip_table else metadata.page_table,
             bs=bs,
             seqlen_offset=seqlen_offset,
             max_seq_pages=max_seq_pages,
             page_size=self.page_size,
             swa_mapping=self._swa_full_to_swa_mapping,
-            swa_page_table=None if unified else metadata.swa_page_table,
+            swa_page_table=None if skip_table else metadata.swa_page_table,
             out_cache_loc=out_cache_loc,
             swa_out_cache_loc=None if unified else metadata.swa_out_cache_loc,
             cu_seqlens_q=cu_seqlens_q,
@@ -1502,7 +1529,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             causal_seqlen_offset=causal_seqlen_offset,
             dcp_size=self.dcp_size,
             dcp_rank=self.dcp_rank,
-            skip_page_table=unified or ring,
+            skip_page_table=skip_table,
+            full_v2p=full_v2p,
+            swa_v2p=swa_v2p,
         )
         if ring:
             self._fill_ring_page_table(req_pool_indices, metadata.page_table)
@@ -1673,23 +1702,24 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             )
 
         if self.runner_ids.is_translating:
-            # Unified pool: refill this mode's own page table (this runs
-            # out-of-graph on BOTH capture and every replay-prep; the recorded
-            # fused kernel skips its page-table writes so the graph reads the
-            # refreshed content through pointers baked at capture).
             metadata = self.forward_metadata
-            # The kernels bound their page-table reads by `cache_seqlens_int32`
-            # (the fused metadata call above wrote it); the plan's table
-            # reaches that far, a target verify's draft tail included.
-            self.runner_ids.copy_page_table(
-                forward_batch.iteration_ids, out=metadata.page_table[:bs]
-            )
-            if metadata.swa_page_table is not None:
+            if self._capture_translated_decode(bs, forward_mode, spec_info):
+                # Reused graph inputs can still name a previous batch's rows.
+                # Only the real rows belong to this iteration.
+                if not in_capture:
+                    live = forward_batch.iteration_ids.req_pool_indices.numel()
+                    if live < bs:
+                        forward_batch.req_pool_indices[live:bs].zero_()
+            else:
                 self.runner_ids.copy_page_table(
-                    forward_batch.iteration_ids,
-                    out=metadata.swa_page_table[:bs],
-                    kind=IdSpaceKind.SLIDING_WINDOW,
+                    forward_batch.iteration_ids, out=metadata.page_table[:bs]
                 )
+                if metadata.swa_page_table is not None:
+                    self.runner_ids.copy_page_table(
+                        forward_batch.iteration_ids,
+                        out=metadata.swa_page_table[:bs],
+                        kind=IdSpaceKind.SLIDING_WINDOW,
+                    )
             # A capture batch carries no prepared write loc; zeros are the
             # page-0 sink.
             if (
