@@ -124,7 +124,9 @@ def rmsnorm_sumsq_kernel_serial(
     x1_ptr,  # T* [B, D]
     x2_ptr,  # T* [B, D]
     stride_x1,  # int
+    stride_x1_d,  # int
     stride_x2,  # int
+    stride_x2_d,  # int
     sum_sq_ptr,  # float* [B]
     B,  # int
     D1,  # int
@@ -141,8 +143,8 @@ def rmsnorm_sumsq_kernel_serial(
     offsets2 = tl.arange(0, BLOCK_SIZE2)
     mask2 = offsets2 < D2
 
-    x1 = tl.load(x1_row + offsets1, mask=mask1, other=0.0)
-    x2 = tl.load(x2_row + offsets2, mask=mask2, other=0.0)
+    x1 = tl.load(x1_row + offsets1 * stride_x1_d, mask=mask1, other=0.0)
+    x2 = tl.load(x2_row + offsets2 * stride_x2_d, mask=mask2, other=0.0)
 
     x1_f32 = x1.to(tl.float32)
     sum_sq1 = tl.sum(x1_f32 * x1_f32, axis=0)
@@ -167,7 +169,14 @@ def rmsnorm_apply_kernel_serial(
     D1,  # int
     D2,  # int
     stride_x1,  # int
+    stride_x1_d,  # int
     stride_x2,  # int
+    stride_x2_d,  # int
+    stride_w1,  # int
+    stride_w2,  # int
+    stride_sum_sq,  # int
+    stride_out1,  # int
+    stride_out2,  # int
     tp_world,  # int
     eps,  # float
     BLOCK_SIZE1: tl.constexpr,
@@ -176,11 +185,11 @@ def rmsnorm_apply_kernel_serial(
     row_id = tl.program_id(0)
     x1_row = x1_ptr + row_id * stride_x1
     x2_row = x2_ptr + row_id * stride_x2
-    out1_row = out1_ptr + row_id * stride_x1
-    out2_row = out2_ptr + row_id * stride_x2
+    out1_row = out1_ptr + row_id * stride_out1
+    out2_row = out2_ptr + row_id * stride_out2
 
-    sum_sq1 = tl.load(sum_sq_ptr + row_id)
-    sum_sq2 = tl.load(sum_sq_ptr + row_id + B)
+    sum_sq1 = tl.load(sum_sq_ptr + row_id * stride_sum_sq)
+    sum_sq2 = tl.load(sum_sq_ptr + (row_id + B) * stride_sum_sq)
     inv_rms1 = tl.rsqrt(sum_sq1 / D1 / tp_world + eps)
     inv_rms2 = tl.rsqrt(sum_sq2 / D2 / tp_world + eps)
 
@@ -190,10 +199,10 @@ def rmsnorm_apply_kernel_serial(
     mask1 = offsets1 < D1
     mask2 = offsets2 < D2
 
-    x1 = tl.load(x1_row + offsets1, mask=mask1, other=0.0)
-    w1 = tl.load(w1_ptr + offsets1, mask=mask1, other=1.0)
-    x2 = tl.load(x2_row + offsets2, mask=mask2, other=0.0)
-    w2 = tl.load(w2_ptr + offsets2, mask=mask2, other=1.0)
+    x1 = tl.load(x1_row + offsets1 * stride_x1_d, mask=mask1, other=0.0)
+    w1 = tl.load(w1_ptr + offsets1 * stride_w1, mask=mask1, other=1.0)
+    x2 = tl.load(x2_row + offsets2 * stride_x2_d, mask=mask2, other=0.0)
+    w2 = tl.load(w2_ptr + offsets2 * stride_w2, mask=mask2, other=1.0)
 
     out1 = (x1.to(tl.float32) * inv_rms1 * w1.to(tl.float32)).to(x1.dtype)
     out2 = (x2.to(tl.float32) * inv_rms2 * w2.to(tl.float32)).to(x2.dtype)
@@ -210,7 +219,9 @@ def rms_sumsq_serial(x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
     assert B == B2
 
     stride_x1 = x1.stride(0)
+    stride_x1_d = x1.stride(1)
     stride_x2 = x2.stride(0)
+    stride_x2_d = x2.stride(1)
 
     # We found that custom all-reduce `sglang::cross_device_reduce_1stage`
     # is much faster than the nccl all-reduce in torch.
@@ -230,7 +241,9 @@ def rms_sumsq_serial(x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
         x1,
         x2,
         stride_x1,
+        stride_x1_d,
         stride_x2,
+        stride_x2_d,
         sum_sq,
         B,
         D1,
@@ -257,7 +270,9 @@ def rms_apply_serial(
     assert B == B2
 
     stride_x1 = x1.stride(0)
+    stride_x1_d = x1.stride(1)
     stride_x2 = x2.stride(0)
+    stride_x2_d = x2.stride(1)
     out1 = torch.empty(B, D1, device=x1.device, dtype=x1.dtype)
     out2 = torch.empty(B, D2, device=x2.device, dtype=x2.dtype)
 
@@ -278,7 +293,14 @@ def rms_apply_serial(
         D1,
         D2,
         stride_x1,
+        stride_x1_d,
         stride_x2,
+        stride_x2_d,
+        w1.stride(0),
+        w2.stride(0),
+        sum_sq.stride(0),
+        out1.stride(0),
+        out2.stride(0),
         tp_world,
         eps,
         BLOCK_SIZE1,
