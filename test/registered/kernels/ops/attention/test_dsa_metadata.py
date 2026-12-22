@@ -554,12 +554,11 @@ class TestDSAMetadataKernels(CustomTestCase):
             static_extend_len=True,
         )
 
-    def _bounded_vs_unbounded(self, launch, buffers, kernel_name, splits=None):
+    def _bounded_vs_unbounded(self, launch, buffers, kernel, splits=None):
         """Run ``launch`` on copies of ``buffers`` filled with one sentinel, first with
         one program per column block (no cap on programs per row), then with the bounded
         grid: the device's own cap, or ``splits`` programs per row when given. Checks
         the grids and returns the two output dicts."""
-        kernel = getattr(dsa_metadata, kernel_name)
         grids, outs = [], []
 
         class _GridSpy:
@@ -567,7 +566,7 @@ class TestDSAMetadataKernels(CustomTestCase):
                 grids.append(grid[0])
                 return kernel[grid]
 
-        with mock.patch.object(dsa_metadata, kernel_name, _GridSpy()):
+        with mock.patch.object(dsa_metadata, kernel.__name__, _GridSpy()):
             for bounded in (False, True):
                 bufs = {k: v.clone().fill_(-7) for k, v in buffers.items()}
                 if bounded and splits is None:
@@ -576,14 +575,14 @@ class TestDSAMetadataKernels(CustomTestCase):
                     with mock.patch.object(
                         dsa_metadata,
                         "_bounded_splits",
-                        lambda rows, num_col_blocks, device: splits,
+                        lambda rows, num_col_blocks: splits,
                     ):
                         launch(bufs)
                 else:
                     with mock.patch.object(
                         dsa_metadata,
                         "_bounded_splits",
-                        lambda rows, num_col_blocks, device: num_col_blocks,
+                        lambda rows, num_col_blocks: num_col_blocks,
                     ):
                         launch(bufs)
                 outs.append(bufs)
@@ -641,7 +640,10 @@ class TestDSAMetadataKernels(CustomTestCase):
 
             for splits in (None, 37):
                 ref, out = self._bounded_vs_unbounded(
-                    decode, buffers, "_fused_dsa_decode_metadata_kernel", splits
+                    decode,
+                    buffers,
+                    dsa_metadata._fused_dsa_decode_metadata_kernel,
+                    splits,
                 )
                 for k in ref:
                     _assert_equal(
@@ -685,7 +687,7 @@ class TestDSAMetadataKernels(CustomTestCase):
                 ref, out = self._bounded_vs_unbounded(
                     draft_extend,
                     buffers,
-                    "_fused_dsa_draft_extend_metadata_kernel",
+                    dsa_metadata._fused_dsa_draft_extend_metadata_kernel,
                     splits,
                 )
                 for k in ref:

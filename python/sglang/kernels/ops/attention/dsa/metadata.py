@@ -1,10 +1,11 @@
-import functools
 import math
 from typing import Optional
 
 import torch
 import triton
 import triton.language as tl
+
+from sglang.kernels.arch import current_arch
 
 
 @triton.jit
@@ -144,7 +145,7 @@ def _fused_dsa_decode_metadata_kernel(
 
 
 # Warps per program of the decode and draft-extend metadata kernels (Triton's
-# default, passed explicitly because _resident_programs counts with it).
+# default, passed explicitly because _bounded_splits counts with it).
 _NUM_WARPS = 4
 # What one program's step over a 128-column block costs, in launches of extra
 # programs that exit at once: on GB300 a step takes about 0.17 us and a program
@@ -152,34 +153,15 @@ _NUM_WARPS = 4
 _BLOCK_STEP_COST = 128
 
 
-@functools.lru_cache(maxsize=None)
-def _resident_programs(device_index: int) -> int:
-    """Upper bound on the metadata programs the device runs at once: its SM count
-    times the programs one SM holds under its thread limit (16 on a GB300, so 2432
-    on its 152 SMs). Register use can lower the real count, which only makes the
-    fill wave of _bounded_splits last longer."""
-    props = torch.cuda.get_device_properties(device_index)
-    warp_size = getattr(props, "warp_size", 64 if torch.version.hip else 32)
-    per_sm = props.max_threads_per_multi_processor // (_NUM_WARPS * warp_size)
-    return props.multi_processor_count * max(1, per_sm)
-
-
-def _bounded_splits(rows: int, num_col_blocks: int, device: torch.device) -> int:
-    """Programs per request row of a bounded metadata grid. Each program walks its
-    row's live column blocks with a stride of this count. The host cannot see the
-    live lengths, so the count weighs the cases it cannot tell apart:
-
-    - Fill: with few rows, one wave of resident programs, so even a single long row
-      spreads over every SM. More programs only add launch and scheduling work,
-      since those past a row's live length exit at once.
-    - Balance: with many rows, ``p`` programs per row leave one long row a tail of
-      ``num_col_blocks / p`` block steps, and cost ``rows * p`` launches when every
-      row is short. The two costs meet at
-      ``p = sqrt(_BLOCK_STEP_COST * num_col_blocks / rows)``, which minimizes the
-      worse of the two.
-    """
-    index = device.index if device.index is not None else torch.cuda.current_device()
-    fill = triton.cdiv(_resident_programs(index), rows)
+def _bounded_splits(rows: int, num_col_blocks: int) -> int:
+    """Programs per request row; each strides over its row's live column blocks."""
+    arch = current_arch()
+    # One wave of resident programs, bounded by the thread limit only,
+    # so a few long rows still spread over every SM.
+    per_sm = arch.max_threads_per_sm // (_NUM_WARPS * arch.warp_size)
+    fill = triton.cdiv(arch.num_sms * max(1, per_sm), rows)
+    # Equates one long row's tail (num_col_blocks / p steps)
+    # with the launches of all-short rows (rows * p).
     balance = math.isqrt(_BLOCK_STEP_COST * num_col_blocks // rows)
     return max(1, min(num_col_blocks, max(fill, balance)))
 
@@ -252,7 +234,7 @@ def fused_dsa_decode_metadata(
     block_bs = triton.next_power_of_2(bs)
     block_n = 128
     num_col_blocks = triton.cdiv(max_len, block_n)
-    max_splits = _bounded_splits(bs, num_col_blocks, seq_lens.device)
+    max_splits = _bounded_splits(bs, num_col_blocks)
     grid = (1 + bs * min(num_col_blocks, max_splits),)
 
     _fused_dsa_decode_metadata_kernel[grid](
@@ -809,7 +791,7 @@ def fused_dsa_draft_extend_metadata(
     block_rows = triton.next_power_of_2(max_extend_len)
     block_n = 128
     num_col_blocks = triton.cdiv(max_seqlen_k, block_n)
-    max_splits = _bounded_splits(bs, num_col_blocks, seq_lens.device)
+    max_splits = _bounded_splits(bs, num_col_blocks)
     grid = (1 + bs * min(num_col_blocks, max_splits),)
 
     _fused_dsa_draft_extend_metadata_kernel[grid](
