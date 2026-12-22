@@ -2302,50 +2302,80 @@ fn caller_input_ids_visual_deltas(
         let exact_delta = est.exact_tokens.saturating_sub(est.exact_image_count);
         return Some((load_delta, exact_delta));
     }
-    if est.per_image.len() != est.image_count {
+    if est.per_image.len() != est.image_count || runs.len() > est.image_count {
         return None;
     }
-    let mut img_idx = 0usize;
-    let mut load_delta = 0usize;
-    let mut exact_delta = 0usize;
-    let mut remaining_placeholders = total_placeholders;
-    for &run in runs {
-        remaining_placeholders = remaining_placeholders.saturating_sub(run);
-        if img_idx >= est.image_count {
+    let width = est.image_count + 1;
+    let mut memo: Vec<Option<Option<(usize, usize)>>> = vec![None; runs.len() * width];
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve(
+        runs: &[usize],
+        per_image: &[(usize, bool)],
+        run_idx: usize,
+        img_idx: usize,
+        width: usize,
+        memo: &mut [Option<Option<(usize, usize)>>],
+    ) -> Option<(usize, usize)> {
+        if run_idx == runs.len() {
+            return (img_idx == per_image.len()).then_some((0, 0));
+        }
+        if img_idx >= per_image.len() {
             return None;
         }
-        let (tokens, is_exact) = est.per_image[img_idx];
-        let remaining_images_if_expanded = est.image_count.saturating_sub(img_idx + 1);
-        let matches_expanded = remaining_placeholders >= remaining_images_if_expanded
-            && ((run <= tokens && tokens.saturating_sub(run) <= 2)
-                || (!is_exact && run > 1 && img_idx + run > est.image_count));
-        if run == 1 {
-            let d = tokens.saturating_sub(1);
-            load_delta = load_delta.saturating_add(d);
-            if is_exact {
-                exact_delta = exact_delta.saturating_add(d);
-            }
-            img_idx += 1;
-        } else if matches_expanded {
-            // Already-expanded image (exact match with 0..=2 framing tokens
-            // outside the placeholder run, e.g. MiniMax-M3's 200 image tokens +
-            // 2 boundary IDs), AND enough placeholder tokens remain for all
-            // subsequent images.
-            img_idx += 1;
-        } else if img_idx + run <= est.image_count {
-            for &(t, exact) in &est.per_image[img_idx..img_idx + run] {
-                let d = t.saturating_sub(1);
-                load_delta = load_delta.saturating_add(d);
-                if exact {
-                    exact_delta = exact_delta.saturating_add(d);
-                }
-            }
-            img_idx += run;
+        let key = run_idx * width + img_idx;
+        if let Some(cached) = memo[key] {
+            return cached;
+        }
+        let run = runs[run_idx];
+        let (tokens, is_exact) = per_image[img_idx];
+        let result = if run == 1 {
+            solve(runs, per_image, run_idx + 1, img_idx + 1, width, memo).map(
+                |(rest_load, rest_exact)| {
+                    let d = tokens.saturating_sub(1);
+                    (
+                        rest_load.saturating_add(d),
+                        if is_exact {
+                            rest_exact.saturating_add(d)
+                        } else {
+                            rest_exact
+                        },
+                    )
+                },
+            )
         } else {
-            return None;
-        }
+            let matches_expanded = (run <= tokens && tokens.saturating_sub(run) <= 2)
+                || (!is_exact && img_idx + run > per_image.len());
+            let as_expanded = if matches_expanded {
+                solve(runs, per_image, run_idx + 1, img_idx + 1, width, memo)
+            } else {
+                None
+            };
+            as_expanded.or_else(|| {
+                if img_idx + run > per_image.len() {
+                    return None;
+                }
+                solve(runs, per_image, run_idx + 1, img_idx + run, width, memo).map(
+                    |(rest_load, rest_exact)| {
+                        let mut load = rest_load;
+                        let mut exact_sum = rest_exact;
+                        for &(t, exact) in &per_image[img_idx..img_idx + run] {
+                            let d = t.saturating_sub(1);
+                            load = load.saturating_add(d);
+                            if exact {
+                                exact_sum = exact_sum.saturating_add(d);
+                            }
+                        }
+                        (load, exact_sum)
+                    },
+                )
+            })
+        };
+        memo[key] = Some(result);
+        result
     }
-    (img_idx == est.image_count).then_some((load_delta, exact_delta))
+
+    solve(runs, &est.per_image, 0, 0, width, &mut memo)
 }
 
 #[cfg(test)]
@@ -3903,5 +3933,79 @@ mod tests {
         );
         assert!(results[2].input_token_count < 100);
         assert!(results[2].sequence_token_count < results[2].input_token_count);
+    }
+
+    #[test]
+    fn caller_input_ids_visual_deltas_handles_mixed_expanded_and_adjacent_placeholders() {
+        let make_est = |per_image: Vec<(usize, bool)>| {
+            let image_count = per_image.len();
+            let estimated_tokens = per_image.iter().map(|(t, _)| *t).sum();
+            let exact_image_count = per_image.iter().filter(|(_, e)| *e).count();
+            let exact_tokens = per_image.iter().filter(|(_, e)| *e).map(|(t, _)| *t).sum();
+            RequestImageTokenEstimate {
+                image_count,
+                estimated_tokens,
+                exact_image_count,
+                exact_tokens,
+                all_exact: exact_image_count == image_count,
+                per_image,
+            }
+        };
+
+        // 8 adjacent single placeholders (first with max_long_side_pixel=112 -> 10 tokens)
+        // BEFORE an already-expanded 200-token image (202 w/ framing): total prompt = 213.
+        let before_normal = make_est(vec![
+            (10, true),
+            (202, true),
+            (202, true),
+            (202, true),
+            (202, true),
+            (202, true),
+            (202, true),
+            (202, true),
+            (202, true),
+        ]);
+        let (load_d, exact_d) = caller_input_ids_visual_deltas(&[8, 200], &before_normal).unwrap();
+        assert_eq!(213 + load_d, 1629);
+        assert_eq!(213 + exact_d, 1629);
+
+        // Same order with the last of the 8 adjacent images being large (2594 tokens): 4021.
+        let before_large = make_est(vec![
+            (10, true),
+            (202, true),
+            (202, true),
+            (202, true),
+            (202, true),
+            (202, true),
+            (202, true),
+            (2594, true),
+            (202, true),
+        ]);
+        let (load_d, exact_d) = caller_input_ids_visual_deltas(&[8, 200], &before_large).unwrap();
+        assert_eq!(213 + load_d, 4021);
+        assert_eq!(213 + exact_d, 4021);
+
+        // Reverse order: already-expanded image BEFORE 8 adjacent single placeholders.
+        let after_large = make_est(vec![
+            (202, true),
+            (10, true),
+            (202, true),
+            (202, true),
+            (202, true),
+            (202, true),
+            (202, true),
+            (202, true),
+            (2594, true),
+        ]);
+        let (load_d, exact_d) = caller_input_ids_visual_deltas(&[200, 8], &after_large).unwrap();
+        assert_eq!(213 + load_d, 4021);
+        assert_eq!(213 + exact_d, 4021);
+
+        // Already-expanded heuristic URL image (200 tokens, est 1024) + known inline large image.
+        let heuristic_first = make_est(vec![(1024, false), (2594, true)]);
+        let (load_d, exact_d) =
+            caller_input_ids_visual_deltas(&[200, 1], &heuristic_first).unwrap();
+        assert_eq!(206 + load_d, 2799);
+        assert_eq!(206 + exact_d, 2799);
     }
 }
