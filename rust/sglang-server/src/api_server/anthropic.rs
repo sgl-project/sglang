@@ -676,6 +676,15 @@ impl Anthropic<'_> {
         if let Some(top_k) = request.top_k {
             sampling.top_k = top_k;
         }
+        // Anthropic Extended Thinking: stop_sequences apply only to visible text
+        // blocks, never to thinking blocks.
+        let thinking_disabled = request
+            .thinking
+            .as_ref()
+            .is_some_and(|thinking| thinking.r#type == "disabled");
+        if !thinking_disabled {
+            sampling.ignore_stop_in_reasoning = true;
+        }
         if served_chat_model(Some(formatter), self.server_args)
             .keeps_special_tokens(reasoning_parser.as_deref())
         {
