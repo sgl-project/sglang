@@ -90,6 +90,10 @@ if TYPE_CHECKING:
     # sequential when its peers are fully NVLink-connected, where splitting it
     # costs more than it hides
     SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS: int
+    # serialize attention launches across head-group streams while keeping
+    # input/output peer copies overlapped; unset defaults on for SM100 (B200)
+    # to prevent multi-stream 2-CTA self-contention
+    SGLANG_DIFFUSION_ULYSSES_PIPELINE_SERIALIZE_ATTN: bool | None
     # every in-kernel peer wait of the copy-engine transports: a deadlock
     # backstop, not a per-step budget, as a rank can legitimately stall for
     # seconds (layerwise offload, wan2.2 expert-tower swaps). Expiry retires the
@@ -178,6 +182,11 @@ if TYPE_CHECKING:
     SGLANG_USE_ROCM_VAE_CONV2D: bool
     SGLANG_USE_ROCM_VAE_CONV2D_BF16: bool
     SGLANG_USE_ROCM_AITER_TGEMM: bool
+    SGLANG_ROCM_MHA_V4: bool
+    SGLANG_DIFFUSION_AITER_FP8_ATTN: bool
+    SGLANG_USE_ROCM_FLYDSL: bool
+    SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT: bool
+    SGLANG_ROCM_VAE_NATIVE_CONV3D: bool
     SGLANG_USE_NVENC: bool
 
 
@@ -400,6 +409,7 @@ _register_bool("SGLANG_DIFFUSION_FLASHINFER_ULYSSES")
 _register_str("SGLANG_DIFFUSION_FLASHINFER_ULYSSES_BACKEND", "auto")
 _register_bool("SGLANG_DIFFUSION_IPC_A2A_MULTI", None)
 _register_number("SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", int, -1)
+_register_bool("SGLANG_DIFFUSION_ULYSSES_PIPELINE_SERIALIZE_ATTN", None)
 _register_number("SGLANG_DIFFUSION_IPC_A2A_TIMEOUT_MS", float, 10000.0)
 _register_number("SGLANG_DIFFUSION_IPC_A2A_MAX_BUFFERS", int, 16)
 _register_bool("SGLANG_DIFFUSION_SM100_FLASHINFER_CUTE_DSL", "true")
@@ -513,6 +523,17 @@ _register_bool("SGLANG_USE_ROCM_VAE_CONV2D_BF16")
 # ROCm: route unquantized bf16/fp16 linears through aiter tgemm, which picks
 # the backend per (M, N, K) from aiter's bf16_tuned_gemm CSVs
 _register_bool("SGLANG_USE_ROCM_AITER_TGEMM")
+# ROCm: dispatch BF16 head-dim-128 dense attention to the aiter MHA v4 kernel
+_register_bool("SGLANG_ROCM_MHA_V4")
+# ROCm: quantize eligible DiT attention to FP8 before the aiter FMHA FP8 kernel
+_register_bool("SGLANG_DIFFUSION_AITER_FP8_ATTN")
+# ROCm: FlyDSL fused (residual +) norm + scale/shift
+_register_bool("SGLANG_USE_ROCM_FLYDSL")
+# ROCm: FP32-compute Triton LayerNorm + scale/shift
+_register_bool("SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT")
+# ROCm: keep the Conv3d weight so the VAE runs one native conv3d instead of the
+# temporal unfold
+_register_bool("SGLANG_ROCM_VAE_NATIVE_CONV3D")
 # Use NVENC to accelerate video output encoding on the GPU.
 _register_bool("SGLANG_USE_NVENC")
 
