@@ -61,6 +61,9 @@ register_op(
 )
 
 for _mod, _fn, _caps in (
+    ("dmtp", "dmtp_sample_scatter", spec.CUDA_ONLY),
+    ("dmtp", "dmtp_fill_tokens", spec.CUDA_ONLY),
+    ("dmtp", "dmtp_prepare_embeds", spec.CUDA_ONLY),
     ("domino_corrector", "corrector_history_attention", spec.CUDA_ONLY),
     ("domino_corrector", "corrector_context_attention", spec.CUDA_ONLY),
     ("domino_corrector", "corrector_draw", spec.CUDA_ONLY),

@@ -406,6 +406,47 @@ def test_fp4_logits_invisible_tiles_ignore_nonfinite_queries(value):
     assert torch.isneginf(actual).all().item()
 
 
+@pytest.mark.skipif(_is_xpu, reason="Paged decode uses CUDA kernels")
+def test_verify_shard_remaps_logical_positions():
+    from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import (
+        PagedDecodeScores,
+        select_decode,
+    )
+    from sglang.srt.layers.attention.dsv4.v41_indexer.types import RowShard
+
+    def ints(data):
+        return torch.tensor(data, device="cuda", dtype=torch.int32)
+
+    # Rank 1 owns the last of three rows. Its second gather row is padding.
+    def gather(dst, local):
+        torch.testing.assert_close(local, ints([[0, 2, -1, -1], [-1] * 4]))
+        dst[:2] = ints([[1, 3, -1, -1], [2, -1, -1, -1]])
+        dst[2:] = local
+
+    def select(scores, lens, *, out, plan):
+        out.copy_(ints([[2, 1, 3, 0]]))
+
+    group = SimpleNamespace(all_gather_into_tensor=gather)
+    req = ints([1, 0, 1])
+    pages = torch.zeros((4, 4), device="cuda", dtype=torch.int32)
+    inputs = SimpleNamespace(req_rows=req, out_page_indices=pages)
+    data = PagedDecodeScores(
+        bs=1,
+        lmax=4,
+        lens=ints([3]),
+        scores=torch.tensor([[1.0, -torch.inf, 2.0, 0.0]], device="cuda"),
+        req=req[2:],
+        req_to_token=ints([[7, 1, 9, 6], [2, 5, 4, 3]]),
+        ratio=1,
+        plan=None,
+        has_candidate_mask=True,
+        row_shard=RowShard(group=group, rank=1, world=2, row_align=1),
+    )
+    select_decode(inputs, data, 4, selector=SimpleNamespace(raw=select))
+    expected = ints([[5, 3, -1, -1], [9, -1, -1, -1], [2, 4, -1, -1], [-1] * 4])
+    torch.testing.assert_close(pages, expected)
+
+
 @pytest.mark.skipif(_is_xpu, reason="Paged decode uses CUDA persistent kernels")
 @pytest.mark.parametrize(
     "batch,ratio,width,masked",

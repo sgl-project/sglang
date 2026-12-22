@@ -11,6 +11,7 @@ from sglang.srt.utils.device import (
     is_gfx95_supported,
     is_hip,
     is_npu,
+    is_sail,
 )
 
 _is_npu = is_npu()
@@ -29,6 +30,16 @@ except ImportError:
     tilelang = None
     T = None
     HAS_TILELANG = False
+
+
+def _qsa_decode_padded_heads(query_heads: int, *, grouped: bool = False) -> int:
+    # PPU and ungrouped ROCm need n16. The grouped kernel already combines
+    # four rows of four heads, so ROCm can use the same padding as CUDA.
+    head_alignment = 16 if is_sail() or (is_hip() and not grouped) else 8
+    return max(
+        head_alignment,
+        ((query_heads + head_alignment - 1) // head_alignment) * head_alignment,
+    )
 
 
 def _validate_q(q: torch.Tensor) -> None:
@@ -777,14 +788,8 @@ def tilelang_qsa_mqa_decode(
             )
         )
     )
-    # CUDA MMA accepts an eight-wide N dimension, while ROCm MFMA requires
-    # sixteen; the grouped kernel's N is four rows of four heads on both.
     # Zero-padding preserves the weight-free head sum on every path.
-    head_alignment = 16 if is_hip() and not use_grouped else 8
-    kernel_heads = max(
-        head_alignment,
-        ((query_heads + head_alignment - 1) // head_alignment) * head_alignment,
-    )
+    kernel_heads = _qsa_decode_padded_heads(query_heads, grouped=use_grouped)
     scoring_dtype = _scoring_dtype(q, k_cache)
     q_kernel = q.to(scoring_dtype)
     if kernel_heads != query_heads:

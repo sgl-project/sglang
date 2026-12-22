@@ -105,7 +105,7 @@ python3 -m sglang.launch_server \
 | `SGLANG_ENABLE_WAR_BARRIER` | Not needed: unified memory turns the scheduler's write-after-read barrier on, on every device. |
 | `SGLANG_ENABLE_POST_CAPTURE_KV_SIZING` | Sizes the arena after CUDA-graph capture and grows its backing in place (CUDA only). |
 
-A prompt that cannot fit even an otherwise empty arena is aborted at admission with `Request prompt exceeds the KV memory budget`. The memory clip and admission price a request with the same demand model (`ChainAllocator.max_new_tokens_for_memory`). On a model with sliding-window and Mamba layers whose cache keeps state checkpoints, its window bound assumes the checkpoints advance; when no tracking or replacement state slot is free, a request can hold more window rows than it was priced for, so passing the clip does not guarantee that its chunks finish (see [Known limitations](#known-limitations)).
+A prompt that cannot fit even an otherwise empty arena is aborted at admission with `Request prompt exceeds the KV memory budget`. For dLLM, the budget must also fit the first denoising block. If it cannot, the error is `Request prompt and first dLLM block exceed the KV memory budget`. The memory clip and admission price a request with the same demand model (`ChainAllocator.max_new_tokens_for_memory`). On a model with sliding-window and Mamba layers whose cache keeps state checkpoints, its window bound assumes the checkpoints advance; when no tracking or replacement state slot is free, a request can hold more window rows than it was priced for, so passing the clip does not guarantee that its chunks finish (see [Known limitations](#known-limitations)).
 
 ## Interaction with other features
 

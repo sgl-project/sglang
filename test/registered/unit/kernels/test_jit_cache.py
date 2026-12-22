@@ -10,7 +10,9 @@ from __future__ import annotations
 import importlib.util
 import os
 import pathlib
+import runpy
 import sys
+from unittest.mock import Mock
 
 import msgspec
 import pytest
@@ -681,6 +683,33 @@ def test_hgcc_mixed_nvcc_flags_preserve_math_option_order():
         "--fmad=false",
         "--expt-relaxed-constexpr",
     ]
+
+
+def test_dsa_paged_mqa_cache_tracks_kernel_source(tmp_path, monkeypatch):
+    """Recreating a runner should reuse an unchanged kernel but miss after an edit."""
+    monkeypatch.setenv("SGLANG_CUTE_AOT_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100a")
+    # Evaluate the real runner without CUDA packages or torch op registration.
+    for name in ("torch", "cutlass", "cutlass.cute", "cutlass.utils", "tvm_ffi"):
+        monkeypatch.setitem(sys.modules, name, Mock(__version__="test"))
+    kernel = "sglang.kernels.ops.attention.dsa.cutedsl_fp8_paged_mqa_logits"
+    runner = KERNEL_PATH.parent / "ops/attention/dsa/cutedsl_paged_mqa_logits.py"
+
+    def cache_path(directory, kernel_source="v1", runner_suffix=""):
+        directory.mkdir()
+        path = directory / runner.name
+        path.write_text(runner.read_text() + runner_suffix)
+        impl = directory / "cutedsl_fp8_paged_mqa_logits.py"
+        impl.write_text(kernel_source)
+        monkeypatch.setitem(sys.modules, kernel, Mock(__file__=str(impl)))
+        cls = runpy.run_path(str(path))["CuteDSLPagedMQALogitsRunner"]
+        assert cls.kernel_cache.enable_tvm_ffi
+        return cls.kernel_cache.cache_path
+
+    original = cache_path(tmp_path / "a")
+    assert cache_path(tmp_path / "b") == original
+    assert cache_path(tmp_path / "c", kernel_source="v2") != original
+    assert cache_path(tmp_path / "d", runner_suffix="\n# new runner") != original
 
 
 if __name__ == "__main__":

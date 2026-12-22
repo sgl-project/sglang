@@ -7,13 +7,16 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.arg_groups.dllm_hook import handle_dllm_inference
 from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.arg_groups.overrides import _dllm_overlap_disable
+from sglang.srt.dllm.admission import DllmAdmission, block_quota
 from sglang.srt.dllm.algorithm.base import DeviceStepAlgorithm
 from sglang.srt.dllm.algorithm.gemma4_renoise import Gemma4Renoise
 from sglang.srt.dllm.algorithm.joint_threshold import JointThreshold
 from sglang.srt.dllm.algorithm.low_confidence import LowConfidence
 from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.dllm.mixin.req import DllmReqPhase
 from sglang.srt.dllm.mixin.scheduler import DllmManager, SchedulerDllmMixin
 from sglang.srt.dllm.overlap import (
     DllmBlock,
@@ -24,15 +27,22 @@ from sglang.srt.dllm.overlap import (
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler_components.metrics_reporter import (
+    SchedulerMetricsReporter,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
 )
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
 from sglang.srt.mem_cache.prefill_budget import PrefillBudget
+from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_context, override_platform
+from sglang.srt.observability.metrics_collector import SchedulerMetricsCollectorContext
+from sglang.srt.runtime_context import get_context, get_parallel, override_platform
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -49,7 +59,14 @@ class TestFdfoOverlap(CustomTestCase):
                 disable_overlap_schedule=False, pp_size=1
             )
         )
-        self.config = DllmConfig("LowConfidence", {}, 4, 15, 8, True)
+        self.config = DllmConfig(
+            algorithm="LowConfidence",
+            algorithm_config={},
+            block_size=4,
+            mask_id=15,
+            max_running_requests=8,
+            first_done_first_out_mode=True,
+        )
         self.scheduler = SchedulerDllmMixin()
         self.scheduler.dllm_config = self.config
         self.scheduler.model_config = SimpleNamespace(context_len=64)
@@ -65,7 +82,7 @@ class TestFdfoOverlap(CustomTestCase):
             dllm_algorithm=LowConfidence(self.config), model_runner=Mock()
         )
 
-    def req(self, prompt, *, output=(), limit=32):
+    def req(self, prompt, *, output=(), limit=32, incoming=False):
         req = Req(
             rid=str(len(self.manager.waiting_queue)),
             origin_input_text="",
@@ -76,7 +93,8 @@ class TestFdfoOverlap(CustomTestCase):
         )
         req.sampling_params.normalize(None)
         req.output_ids.extend(output)
-        req.init_next_round_input()
+        if not incoming:
+            req.init_next_round_input()
         self.manager.add_waiting_reqs([req])
         return req
 
@@ -244,6 +262,27 @@ class TestFdfoOverlap(CustomTestCase):
             req, checkpoint=False
         )
 
+    def test_resolution_keeps_dllm_on_the_block_scheduler(self):
+        args = ServerArgs(
+            model_path="dummy",
+            device="cuda",
+            dllm_algorithm="LowConfidence",
+            page_size=4,
+            pp_size=2,
+            cuda_graph_config=CudaGraphConfig(),
+            disaggregation_mode="prefill",
+            enable_mixed_chunk=True,
+        )
+        with (
+            override_platform(is_cuda=True),
+            patch.object(DllmConfig, "from_server_args", return_value=self.config),
+        ):
+            handle_dllm_inference(args)
+        config = resolved_view(args)
+        self.assertEqual(config.pp_size, 1)
+        self.assertEqual(config.disaggregation_mode, "null")
+        self.assertFalse(config.enable_mixed_chunk)
+
     def test_overlap_gate(self):
         args = dict(
             dllm_algorithm="LowConfidence",
@@ -338,7 +377,14 @@ class TestFdfoOverlap(CustomTestCase):
 
     def test_step_falls_back_to_highest_confidence_position(self):
         algo = LowConfidence(
-            DllmConfig("LowConfidence", {"threshold": 0.5}, 4, 0, 2, True)
+            DllmConfig(
+                algorithm="LowConfidence",
+                algorithm_config={"threshold": 0.5},
+                block_size=4,
+                mask_id=0,
+                max_running_requests=2,
+                first_done_first_out_mode=True,
+            )
         )
         input_ids = torch.tensor([[0, 0, 3, 4], [1, 2, 3, 4]], dtype=torch.int64)
         logits = torch.zeros((2, 4, 6))
@@ -531,23 +577,33 @@ class TestFdfoOverlap(CustomTestCase):
         self.consume(replacement)
         self.assertTrue(retract.dllm_block.may_finish)
 
-    def _make_prefill_adder(self, *, available_size, rem_input_tokens=8):
-        tree_cache = Mock(
-            disable=False, buffer_pipeline=None, logical_page_size=1, page_size=1
-        )
-        tree_cache.evictable_size.return_value = 0
-        tree_cache.full_evictable_size.return_value = 0
-        tree_cache.supports_mamba.return_value = False
-        tree_cache.supports_swa.return_value = False
-        tree_cache.supports_prefix_sharing.return_value = False
+    def _make_prefill_adder(
+        self, *, available_size, rem_input_tokens=8, tree_cache=None
+    ):
+        if tree_cache is None:
+            tree_cache = Mock(
+                disable=False, buffer_pipeline=None, logical_page_size=1, page_size=1
+            )
+            tree_cache.evictable_size.return_value = 0
+            tree_cache.full_evictable_size.return_value = 0
+            tree_cache.supports_mamba.return_value = False
+            tree_cache.supports_swa.return_value = False
+            tree_cache.supports_prefix_sharing.return_value = False
 
+        self.scheduler.tree_cache = tree_cache
+        self.scheduler.enable_priority_preemption = False
+        self.scheduler.get_num_allocatable_reqs = Mock(return_value=2)
+        self.scheduler.truncation_align_size = None
         allocator = Mock(
-            page_size=1,
+            page_size=tree_cache.page_size,
             state=None,
+            state_slots=None,
+            forward_steps=None,
             pools_share_memory=False,
             has_window_pool=False,
             swa_req_ring=False,
         )
+        tree_cache.token_to_kv_pool_allocator = allocator
         allocator.available_size.return_value = available_size
         allocator.request_slot_reserve.return_value = 0
         allocator.create_prefill_budget.side_effect = lambda tc, **kwargs: (
@@ -555,7 +611,7 @@ class TestFdfoOverlap(CustomTestCase):
         )
 
         return PrefillAdder(
-            page_size=1,
+            page_size=tree_cache.page_size,
             tree_cache=tree_cache,
             token_to_kv_pool_allocator=allocator,
             running_batch=ScheduleBatch(reqs=[]),
@@ -563,8 +619,331 @@ class TestFdfoOverlap(CustomTestCase):
             rem_input_tokens=rem_input_tokens,
             rem_chunk_tokens=None,
             num_mixed_decode_tokens=0,
-            dllm_config=self.config,
+            block_tokens=block_quota(self.config, input_tokens=rem_input_tokens),
         )
+
+    def test_context_can_split_but_its_next_canvas_cannot(self):
+        self.config.requires_separate_context_encoding = True
+        req = self.req([1] * 5)
+        for prefix, budget, end in ((0, 3, 3), (3, 3, 5), (5, 3, None), (5, 4, 9)):
+            with self.subTest(prefix=prefix, budget=budget):
+                req.prefix_len = prefix
+                req.init_next_round_input()
+                adder = self._make_prefill_adder(
+                    available_size=64, rem_input_tokens=budget
+                )
+                mode = self.scheduler._process_dllm_batches(
+                    adder, ScheduleBatch(reqs=[])
+                )
+                if end is None:
+                    self.assertFalse(adder.can_run_list)
+                else:
+                    self.assertEqual(adder.can_run_list, [req])
+                    self.assertEqual(req.extend_end, end)
+                    self.assertEqual(
+                        mode,
+                        ForwardMode.EXTEND if prefix < 5 else ForwardMode.DLLM_EXTEND,
+                    )
+
+    def test_rejected_prefix_is_matched_again_after_eviction(self):
+        """The second request must not reuse a block evicted between passes."""
+        first = self.req([1] * 8, incoming=True)
+        retry = self.req([2] * 8, incoming=True)
+        cache = RadixCache.create_simulated()
+        cache.insert(InsertParams(key=RadixKey(array("q", [2] * 4))))
+
+        def run(reqs):
+            adder = self._make_prefill_adder(
+                available_size=512, rem_input_tokens=128, tree_cache=cache
+            )
+            adder.prefill_max_requests = 1
+            self.scheduler._process_batch_by_phase(
+                DllmAdmission(self.config, adder),
+                reqs,
+                DllmReqPhase.STAGING_PREFILL,
+                DllmReqPhase.INCOMING_PREFILL,
+                ScheduleBatch(reqs=[]),
+            )
+            return adder.can_run_list
+
+        self.assertEqual(run([first, retry]), [first])
+        self.assertEqual(retry.prefix_len, 4)
+        self.assertIsNone(retry.lock)
+        self.assertEqual(cache.evict(EvictParams(num_tokens=4)).num_tokens_evicted, 4)
+        self.assertEqual(run([retry]), [retry])
+        self.assertEqual(retry.prefix_len, 0)
+        self.assertEqual(retry.dllm_block_offset, 0)
+        self.assertIsNotNone(retry.lock)
+
+    def test_first_block_fits_at_the_output_limit(self):
+        """Synthetic masks stand for output tokens already in the budget."""
+        req = self.req([2] * 8, limit=32, incoming=True)
+        adder = self._make_prefill_adder(
+            available_size=48,
+            rem_input_tokens=128,
+            tree_cache=RadixCache.create_simulated(page_size=4),
+        )
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertEqual(req.extend_end, 4)
+        self.assertIsNotNone(req.lock)
+
+    def test_short_output_needs_a_full_final_block(self):
+        self.config.block_size = 32
+        req = self.req([2] * 32, limit=1, incoming=True)
+        adder = self._make_prefill_adder(
+            available_size=48,
+            rem_input_tokens=128,
+            tree_cache=RadixCache.create_simulated(page_size=4),
+        )
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.assertEqual(adder.can_run_list, [])
+        self.assertIsNone(req.lock)
+        self.assertFalse(req.dllm_initialized)
+
+        # With sufficient capacity the same request can advance on its own.
+        adder.memory_budget.allocator.available_size.return_value = 72
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertEqual(req.extend_end, 32)
+        req.kv.req_pool_idx = 0
+        req.prefix_len = req.extend_end
+        req.init_next_round_input()
+        self.assertEqual(
+            DllmAdmission(self.config, adder).add_staged(req), AddReqResult.CONTINUE
+        )
+        self.assertEqual(req.extend_end, 64)
+
+    def test_output_charge_respects_the_block_origin(self):
+        self.config.block_size = 32
+        for prompt, limit, separate, physical_end in (
+            (32, 1, False, 64),
+            (32, 31, False, 64),
+            (32, 32, False, 64),
+            (32, 33, False, 96),
+            (31, 1, False, 32),
+            (31, 2, False, 64),
+            (31, 1, True, 63),
+        ):
+            with self.subTest(prompt=prompt, limit=limit, separate=separate):
+                self.config.requires_separate_context_encoding = separate
+                req = self.req([2] * prompt, limit=limit, incoming=True)
+                cache = RadixCache.create_simulated(page_size=4)
+                # The physical output and one guard page must leave a spare token.
+                charge = physical_end + cache.page_size
+                adder = self._make_prefill_adder(
+                    available_size=charge, rem_input_tokens=128, tree_cache=cache
+                )
+                req.init_next_round_input(cache)
+                admission = DllmAdmission(self.config, adder)
+                blocked = admission.add_incoming(req, truncation_align_size=None)
+                self.assertFalse(blocked.admitted)
+                self.assertEqual(blocked.scan_verdict, AddReqResult.NO_TOKEN)
+
+                adder.memory_budget.allocator.available_size.return_value = charge + 1
+                self.assertTrue(
+                    admission.add_incoming(req, truncation_align_size=None).admitted
+                )
+
+    def test_blocked_incoming_prefill_allows_the_next_decode_block(self):
+        """A blocked prefill needs the KV that a previous decode can release."""
+        decoding = self.req([1], output=[2, 3, 4])
+        decoding.kv.req_pool_idx = 1
+        decoding.prefix_len = 4
+        decoding.init_next_round_input()
+        waiting = self.req([2] * 8, limit=32, incoming=True)
+        adder = self._make_prefill_adder(
+            available_size=16,
+            rem_input_tokens=128,
+            tree_cache=RadixCache.create_simulated(page_size=4),
+        )
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.assertEqual(adder.can_run_list, [decoding])
+        self.assertIsNone(waiting.lock)
+        self.assertEqual(waiting.dllm_phase, DllmReqPhase.INCOMING_PREFILL)
+
+    def test_full_pool_retracts_one_holder_only_after_inflight_steps_finish(self):
+        """Two decode rows can fill the pool before either gets its next block."""
+        first, second = self.req([1]), self.req([2])
+        for row, req in enumerate((first, second)):
+            req.kv.req_pool_idx = row
+        self.scheduler.enable_priority_preemption = False
+        self.scheduler._ack_waiting_health_checks = Mock()
+        self.scheduler.schedule_planner = Mock()
+        self.scheduler.waiting_queue = Mock()
+        self.scheduler._fetch_waiting_reqs = Mock()
+        self.scheduler._create_dllm_prefill_adder = Mock(
+            return_value=self._make_prefill_adder(
+                available_size=0, tree_cache=RadixCache.create_simulated()
+            )
+        )
+        running = ScheduleBatch(reqs=[])
+        first.inflight_steps = 1
+        self.assertIsNone(self.scheduler.get_new_batch_dllm(running, staged=[]))
+        self.scheduler.request_retirer.retract.assert_not_called()
+        self.scheduler.metrics_reporter.record_retractions.assert_not_called()
+        first.inflight_steps = 0
+        self.assertIsNone(self.scheduler.get_new_batch_dllm(running, staged=[]))
+        self.scheduler.request_retirer.retract.assert_called_once()
+        self.assertIs(self.scheduler.request_retirer.retract.call_args.args[0], second)
+
+        self.scheduler.metrics_reporter.record_retractions.assert_called_once_with(
+            [second]
+        )
+
+        # Model the release and check the next pass actually advances the survivor.
+        second.kv.req_pool_idx = None
+        second.reset_for_retract()
+        adder = self._make_prefill_adder(
+            available_size=4, tree_cache=RadixCache.create_simulated()
+        )
+        self.scheduler._process_dllm_batches(adder, running)
+        self.assertEqual(adder.can_run_list, [first])
+        self.assertEqual(first.extend_end, 4)
+
+    def test_stalled_retraction_without_backup_counts_an_abort(self):
+        """An unrecoverable row counts only toward the 503 abort metric."""
+        first, second = self.req([1]), self.req([2])
+        first.kv.req_pool_idx, second.kv.req_pool_idx = 0, 1
+        self.scheduler.tree_cache = RadixCache.create_simulated()
+        self.scheduler.request_retirer.retract.return_value = False
+        collector = Mock()
+        context = SchedulerMetricsCollectorContext(
+            enable_metrics=True,
+            is_stats_logging_rank=True,
+            current_scheduler_metrics_enabled=True,
+            collector=collector,
+        )
+        self.enterContext(
+            get_parallel().override(attn_dp_rank=0, attn_tp_rank=0, attn_cp_rank=0)
+        )
+        reporter = SchedulerMetricsReporter(
+            scheduler=self.scheduler,
+            metrics_collector_context=context,
+            metrics_collector=collector,
+        )
+        self.scheduler.metrics_reporter = reporter
+
+        self.scheduler._retract_stalled_dllm_request()
+
+        self.assertEqual(second.to_finish.status_code, 503)
+        self.assertEqual(reporter.num_retracted_reqs, 0)
+        collector.increment_retraction_aborts.assert_called_once_with(1)
+        collector.increment_retracted_reqs.assert_not_called()
+
+    def test_last_holder_waits_for_transfers_but_not_parked_rows(self):
+        holder = self.req([1])
+        holder.kv.req_pool_idx = 0
+        cache = RadixCache.create_simulated()
+        adder = self._make_prefill_adder(available_size=0, tree_cache=cache)
+        self.scheduler._abort_unavailable = Mock()
+        cache.transfers_in_flight = Mock(return_value=True)
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.scheduler._abort_unavailable.assert_not_called()
+        cache.transfers_in_flight.return_value = False
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.scheduler._abort_unavailable.assert_called_once()
+        self.assertIs(self.scheduler._abort_unavailable.call_args.args[0], holder)
+
+    def test_context_respects_a_tighter_memory_cut(self):
+        self.config.requires_separate_context_encoding = True
+        req = self.req([2] * 12, incoming=True)
+        adder = self._make_prefill_adder(
+            available_size=128,
+            rem_input_tokens=16,
+            tree_cache=RadixCache.create_simulated(),
+        )
+        adder.memory_budget.check_prefill = Mock(return_value=(True, 4))
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertEqual(req.extend_end, 4)
+
+    def _assert_parked_session_stall(self, *, tokens, rows, reason):
+        req = self.req([1] * 8, incoming=True)
+        cache = RadixCache.create_simulated()
+        cache.session_records = Mock(
+            return_value={"idle": SimpleNamespace(holds_kv=True)}
+        )
+        adder = self._make_prefill_adder(available_size=tokens, tree_cache=cache)
+        self.scheduler.get_num_allocatable_reqs.return_value = rows
+        abort = self.scheduler._abort_unavailable = Mock()
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        abort.assert_called_once()
+        self.assertIs(abort.call_args.args[0], req)
+        self.assertIn(reason, abort.call_args.kwargs["message"])
+
+    def test_blocked_incoming_does_not_wait_forever_for_parked_rows(self):
+        self._assert_parked_session_stall(tokens=4, rows=2, reason="KV memory")
+
+    def test_parked_sessions_can_exhaust_rows_even_with_free_kv(self):
+        self._assert_parked_session_stall(tokens=128, rows=0, reason="request row")
+
+    def test_stalled_session_turns_cannot_be_parked_to_recover_space(self):
+        """Prefer a releasable row. Parking a session would keep its KV live."""
+        first, second = self.req([1]), self.req([2])
+        for row, req in enumerate((first, second)):
+            req.kv.req_pool_idx = row
+        self.scheduler.tree_cache = Mock()
+        self.scheduler._abort_unavailable = Mock()
+        owned = self.scheduler.tree_cache.is_session_owned
+        owned.side_effect = lambda req: req is second
+        self.scheduler._retract_stalled_dllm_request()
+        retract = self.scheduler.request_retirer.retract
+        self.assertIs(retract.call_args.args[0], first)
+        owned.side_effect = lambda req: True
+        self.scheduler._retract_stalled_dllm_request()
+        retract.assert_called_once()
+        self.scheduler._abort_unavailable.assert_called_once()
+
+    def test_retraction_allows_new_requests_beside_a_long_decode(self):
+        holder = self.req([1], limit=4096)
+        holder.kv.req_pool_idx = 1
+        retry = self.req([2] * 8, limit=1)
+        retry.reset_for_retract()
+        incoming = self.req([3] * 8, limit=5, incoming=True)
+        adder = self._make_prefill_adder(
+            available_size=100000,
+            rem_input_tokens=128,
+            tree_cache=RadixCache.create_simulated(page_size=4),
+        )
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.assertEqual(adder.can_run_list, [retry, incoming])
+        self.assertEqual(holder.dllm_phase, DllmReqPhase.STAGING_DECODE)
+
+    def test_retry_leaves_the_next_block_for_the_holder(self):
+        holder = self.req([1], limit=4096)
+        holder.kv.req_pool_idx = 1
+        retry = self.req([2] * 8, limit=1)
+        retry.reset_for_retract()
+        # 13 tokens for the retry fit alone but not beside the next four.
+        adder = self._make_prefill_adder(
+            available_size=16,
+            rem_input_tokens=128,
+            tree_cache=RadixCache.create_simulated(),
+        )
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.assertEqual(adder.can_run_list, [holder])
+        self.assertIsNone(retry.lock)
+        self.assertEqual(holder.extend_end, 4)
+
+    def test_retracted_context_waits_for_the_other_decode_to_finish(self):
+        """Replaying the context immediately would starve the next decode block."""
+        self.config.requires_separate_context_encoding = True
+        decoding = self.req([1] * 8)
+        decoding.kv.req_pool_idx = 1
+        decoding.prefix_len = 8
+        decoding.init_next_round_input()
+        retry = self.req([2] * 8, limit=1)
+        retry.reset_for_retract()
+        adder = self._make_prefill_adder(
+            available_size=12,
+            rem_input_tokens=128,
+            tree_cache=RadixCache.create_simulated(),
+        )
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.assertEqual(adder.can_run_list, [decoding])
+        self.assertEqual(decoding.extend_end, 12)
+        self.assertIsNone(retry.lock)
 
     def test_revisit_can_run_when_a_new_block_would_be_truncated(self):
         fresh = self.req([1], limit=4096)
@@ -573,7 +952,7 @@ class TestFdfoOverlap(CustomTestCase):
         retained.kv.req_pool_idx = 1
 
         adder = self._make_prefill_adder(available_size=3, rem_input_tokens=8)
-        result = self.scheduler.process_dllm_staging_reqs(adder, [fresh, retained])
+        result = DllmAdmission(self.config, adder).add_staged_reqs([fresh, retained])
         self.assertEqual(result, AddReqResult.NO_TOKEN)
         self.assertEqual(adder.can_run_list, [retained])
         self.assertEqual(retained.extend_len, 4)
@@ -581,7 +960,9 @@ class TestFdfoOverlap(CustomTestCase):
         self.assertEqual(adder.memory_budget.current_offset, 0)
 
         adder.memory_budget.allocator.available_size.return_value = 4
-        self.assertEqual(adder.add_dllm_staging_req(fresh), AddReqResult.CONTINUE)
+        self.assertEqual(
+            DllmAdmission(self.config, adder).add_staged(fresh), AddReqResult.CONTINUE
+        )
         self.assertEqual(fresh.extend_len, 4)
 
     def test_blocked_staging_keeps_scanning_but_skips_incoming(self):
@@ -599,6 +980,43 @@ class TestFdfoOverlap(CustomTestCase):
             self.assertEqual(adder.can_run_list, [retained])
             self.scheduler.process_dllm_incoming_reqs.assert_not_called()
 
+    def test_short_compute_quota_does_not_trigger_kv_recovery(self):
+        self.config.requires_separate_context_encoding = True
+        req = self.req([1] * 4)
+        req.prefix_len = 4
+        req.kv.req_pool_idx = 0
+        req.init_next_round_input()
+        for compute, blocked_on_kv in ((3, False), (4, True)):
+            with self.subTest(compute=compute):
+                adder = self._make_prefill_adder(
+                    available_size=3, rem_input_tokens=compute
+                )
+                admission = DllmAdmission(self.config, adder)
+                self.assertEqual(admission.add_staged(req), AddReqResult.NO_TOKEN)
+                self.assertFalse(adder.can_run_list)
+                self.assertEqual(admission.blocked_on_kv, blocked_on_kv)
+
+    def test_retained_canvases_run_even_when_fresh_work_must_wait(self):
+        self.config.requires_separate_context_encoding = True
+        staged = [self.req([1] * 4), self.req([2] * 4)]
+        for row, req in enumerate(staged):
+            req.prefix_len = 4
+            req.kv.req_pool_idx = row
+            req.dllm_incomplete_ids = array("q", [2, 7, 15, 15])
+            req.init_next_round_input()
+        for free, compute, verdict in (
+            (3, 12, AddReqResult.NO_TOKEN),  # no space for a fresh canvas
+            (4, 11, AddReqResult.NO_TOKEN),  # short of a full block of compute
+            (4, 12, AddReqResult.CONTINUE),
+        ):
+            with self.subTest(free=free, compute=compute):
+                adder = self._make_prefill_adder(
+                    available_size=free, rem_input_tokens=compute
+                )
+                result = DllmAdmission(self.config, adder).add_staged_reqs(staged)
+                self.assertEqual(adder.can_run_list, staged)
+                self.assertEqual(result, verdict)
+
     def test_fixed_width_staging_keeps_queue_order_when_all_fit(self):
         retained = self.req([1], limit=4096)
         self.launch([retained], one_token=True)
@@ -607,8 +1025,8 @@ class TestFdfoOverlap(CustomTestCase):
         fresh_b = self.req([3], limit=4096)
 
         adder = self._make_prefill_adder(available_size=32, rem_input_tokens=16)
-        result = self.scheduler.process_dllm_staging_reqs(
-            adder, [fresh_a, retained, fresh_b]
+        result = DllmAdmission(self.config, adder).add_staged_reqs(
+            [fresh_a, retained, fresh_b]
         )
         self.assertEqual(result, AddReqResult.CONTINUE)
         self.assertEqual(adder.can_run_list, [fresh_a, retained, fresh_b])
@@ -700,7 +1118,7 @@ class TestFdfoOverlap(CustomTestCase):
                 else:
                     self.assertEqual(mode, ForwardMode.DLLM_EXTEND)
                     self.assertEqual(adder.can_run_list, [req])
-                    self.assertEqual(adder.rem_dllm_tokens, 0)
+                    self.assertEqual(adder.rem_block_tokens, 0)
                     self.assertEqual(adder.memory_budget.current_offset, 0)
 
 

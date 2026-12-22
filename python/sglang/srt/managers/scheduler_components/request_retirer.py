@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
 
 from sglang.srt.beam_search.fork import free_member_rows
@@ -14,6 +15,7 @@ from sglang.srt.mem_cache.common import (
     backup_kv_cache,
     discard_kv_cache_backup,
     evict_from_tree_cache,
+    holds_kv_resources,
     release_kv_cache,
 )
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -114,7 +116,7 @@ class RequestRetirer:
         # HiSparse clears its mapping of the row before the row is freed.
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
-        if req.kv.holds_kv or req.kv.holds_mamba:
+        if holds_kv_resources(req):
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
 
     def retract(self, req: Req, *, evict_for_req_count: int, offload_kv: bool) -> bool:
@@ -150,6 +152,23 @@ class RequestRetirer:
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
 
+        if req.eviction_request is not None and not isinstance(
+            req.finished_reason, FINISH_ABORT
+        ):
+            # Attention-eviction sessions cannot replay evicted history after retract;
+            # mark finished_reason as FINISH_ABORT without clearing a pending
+            # req.to_finish abort reason set by retract_to_abort during OOM handling.
+            abort_reason = (
+                req.to_finish
+                if isinstance(req.to_finish, FINISH_ABORT)
+                else FINISH_ABORT(
+                    "Attention-eviction sessions cannot replay shortened history after "
+                    "retraction. Close this episode and reduce admitted concurrency.",
+                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                )
+            )
+            req.finish_outside_step(abort_reason)
+
     def _prepare_resume(self, *, req: Req, offload_kv: bool) -> RetractionAction:
         disagg = get_disagg()
         if disagg.disaggregation_mode != "decode":
@@ -176,7 +195,7 @@ class RequestRetirer:
 
     def _release_for_retraction(self, req: Req, *, evict_for_req_count: int) -> None:
         # TODO (csy): for preempted requests, we may want to insert into the tree
-        if req.kv.holds_kv or req.kv.holds_mamba:
+        if holds_kv_resources(req):
             release_kv_cache(req, self.tree_cache, checkpoint=False)
         # NOTE(lsyin): we should use the newly evictable memory instantly.
         num_tokens = evict_for_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
@@ -225,7 +244,7 @@ class RequestRetirer:
         req.release_mm_inputs_on_abort()
         if req.session is not None:
             if req.session.streaming:
-                req.session.abort_req()
+                req.session.abort_req(req)
             elif req.dllm_config is not None and req.session.turns.get(req.rid) is req:
                 req.session.turns.pop(req.rid, None)
         if self.uocr_runtime is not None:

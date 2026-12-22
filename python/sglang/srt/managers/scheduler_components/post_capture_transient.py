@@ -139,18 +139,28 @@ def _speculative_step(scheduler: Scheduler) -> int:
     batch, through the speculative worker's own forward.
 
     N short requests are prefilled first, so the step starts from the draft input
-    the worker produced itself; their rows are freed by clearing the pools."""
+    the worker produced itself; their rows are freed by clearing the pools. That
+    prefill is one batch the scheduler could form: its tokens stay within the
+    per-rank chunked prefill size, so N page-sized prompts are shortened when they
+    would exceed it. Only the decode step is measured; the largest prefill bucket
+    is measured on its own."""
     model_runner = scheduler.tp_worker.model_runner
     decode_runner = model_runner.decode_cuda_graph_runner
     assert isinstance(decode_runner, DecodeCudaGraphRunner)
     page_size = get_schedule().page_size
+    prompt_len = page_size
+    chunked_prefill_size = get_schedule().chunked_prefill_size
+    if chunked_prefill_size is not None and chunked_prefill_size > 0:
+        prompt_len = max(
+            1, min(page_size, chunked_prefill_size // decode_runner.max_bs)
+        )
     sampling_params = SamplingParams(temperature=0.7, top_p=0.9, max_new_tokens=1 << 20)
     reqs = []
     for i in range(decode_runner.max_bs):
         req = Req(
             rid=f"spec-step-probe-{i}",
             origin_input_text="",
-            origin_input_ids=array("q", [1 + i % 1000] * page_size),
+            origin_input_ids=array("q", [1 + i % 1000] * prompt_len),
             sampling_params=sampling_params,
         )
         req.full_untruncated_fill_ids = req.origin_input_ids

@@ -61,7 +61,7 @@ def _wan_whitespace_clean(text: str) -> str:
     return text.strip()
 
 
-def _make_wan_s2v_text_encoder_config() -> T5Config:
+def _make_wan_umt5_config() -> T5Config:
     config = T5Config()
     arch = config.arch_config
     arch.vocab_size = 256384
@@ -535,7 +535,7 @@ class Wan_Animate_2_14B_Distilled_Config(Wan_Animate_2_14B_Config):
 class Wan2_2_S2V_14B_Config(WanT2V480PConfig, WanI2VCommonConfig):
     dit_config: DiTConfig = field(default_factory=WanS2VConfig)
     text_encoder_configs: tuple[EncoderConfig, ...] = field(
-        default_factory=lambda: (_make_wan_s2v_text_encoder_config(),)
+        default_factory=lambda: (_make_wan_umt5_config(),)
     )
     preprocess_text_funcs: tuple[Callable[[str], str], ...] = field(
         default_factory=lambda: (_wan_whitespace_clean,)

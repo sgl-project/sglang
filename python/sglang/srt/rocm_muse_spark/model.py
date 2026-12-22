@@ -96,6 +96,7 @@ from sglang.srt.rocm_muse_spark import (
     finalize_allreduce,
     mxfp4_moe,
     router_pooler,
+    tlx_decode_moe,
 )
 from sglang.srt.rocm_muse_spark.attention_kv_write import (
     FUSED_QKV_CACHE,
@@ -466,6 +467,10 @@ _EXPERT_PLACEMENT = (
 _GFX950_EXPERT_PLACEMENT = envs.SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT.get()
 # Target verify: the attention partials' split-KV merge runs inside the output norm-gate kernel.
 _VERIFY_REDUCE_NORM_GATE = envs.SGLANG_ROCM_MUSE_VERIFY_REDUCE_NORM_GATE.get()
+# Decode: the attention output's norm-gate can run inside tlx.ops.paged_attention_decode's reduce.
+_TLX_PAGED_DECODE_NORM_GATE = envs.SGLANG_USE_TLX_PAGED_DECODE.get()
+if _TLX_PAGED_DECODE_NORM_GATE:
+    from sglang.kernels.ops.attention.tlx import NORM_GATE as TLX_PAGED_DECODE_NORM_GATE
 # Decode-sized fp32 router as one split-K Triton GEMV (+reduce); MUSE_ROUTER_GEMV=0 restores torch.mm.
 _USE_ROUTER_GEMV = (
     os.environ.get("MUSE_ROUTER_GEMV", "1") == "1" and torch.version.hip is not None
@@ -497,6 +502,9 @@ _FUSED_UNPOOL_BOUNDARY = envs.SGLANG_ROCM_MUSE_FUSED_UNPOOL_BOUNDARY.get()
 _TLX_BOUNDARY_NORM = envs.SGLANG_USE_TLX_BOUNDARY_NORM.get()
 # FP32 router logits on tlx.ops.router_gemm, ahead of the GEMV / tuned / torch paths it beats at every M.
 _TLX_ROUTER_GEMM = envs.SGLANG_USE_TLX_ROUTER_GEMM.get()
+# Router logits and the sigmoid top-k outside the shared router + pooler front on tlx.ops.router_gemm (split-K
+# partials) and tlx.ops.moe_routing, in place of the router GEMM, its reduction and the fused routing op.
+_TLX_MOE_ROUTING = envs.SGLANG_USE_TLX_MOE_ROUTING.get()
 # Device memory left for the KV pool, CUDA graphs and activations beside both MXFP4 expert layouts; below it
 # the experts keep only the a4w4 preshuffled copy. Arbitrary, not tuned.
 _A4W4_RESERVE_BYTES = 64 << 30
@@ -833,9 +841,11 @@ class MuseSpark1xAttention(nn.Module):
         forward_batch: ForwardBatch,
         reduce: bool = True,
         x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+        skip_o_proj: bool = False,
     ) -> torch.Tensor:
         """``x_fp8`` = (per-row FP8 copy, scales) of ``hidden_states`` from the boundary kernel: the QKV projection
-        runs on the FP8 weight copy when both exist for this width."""
+        runs on the FP8 weight copy when both exist for this width. ``skip_o_proj`` returns the output projection's
+        input (this rank's heads after the output norm and gate)."""
         if hidden_states.shape[0] == 0:
             return hidden_states
         prefill_fp8 = _prefill_fp8_rows(forward_batch, hidden_states.shape[0])
@@ -889,18 +899,35 @@ class MuseSpark1xAttention(nn.Module):
             )
             and self._fused_o_norm_gate.merges_verify_partials()
         )
+        offer_gate = (
+            _TLX_PAGED_DECODE_NORM_GATE
+            and forward_batch.forward_mode.is_decode()
+            and self._fused_o_norm_gate.tlx_decode_foldable(o_gate)
+        )
+        if offer_gate:
+            TLX_PAGED_DECODE_NORM_GATE.gate = o_gate
+            TLX_PAGED_DECODE_NORM_GATE.eps = self._fused_o_norm_gate.eps
+            TLX_PAGED_DECODE_NORM_GATE.done = False
         VERIFY_REDUCE_DEFERRAL.requested = defer
         try:
             output = self.attn(q, k, v, forward_batch, save_kv_cache=not kv_written)
         finally:
             VERIFY_REDUCE_DEFERRAL.requested = False
+            if offer_gate:
+                TLX_PAGED_DECODE_NORM_GATE.gate = None
         state = VERIFY_REDUCE_DEFERRAL.take() if defer else None
-        if state is not None:
+        if offer_gate and TLX_PAGED_DECODE_NORM_GATE.done:
+            # The TLX paged decode already applied the norm-gate in its reduce.
+            TLX_PAGED_DECODE_NORM_GATE.done = False
+            output = output.view(output.shape[0], -1)
+        elif state is not None:
             output = self._fused_o_norm_gate.forward_verify_partials(
                 state, output, o_gate
             )
         else:
             output = self._fused_o_norm_gate.forward(output, o_gate)
+        if skip_o_proj:
+            return output
         o_fp8 = _stage_fp8_weight(self.o_proj) if prefill_fp8 else None
         if prefill_fp8 and fp8_prefill_gemm_applies(output, o_fp8):
             xq, xs = quantize_rows_fp8(output)
@@ -1443,6 +1470,40 @@ class MuseSpark1xMoE(nn.Module):
         router_input = hidden_states.float() if self.router_in_fp32 else hidden_states
         return self.router(router_input)
 
+    def _tlx_route(self, hidden_states: torch.Tensor):
+        """(topk_scores, topk_ids) from tlx.ops.router_gemm and tlx.ops.moe_routing, or None when they do not apply.
+        Up to the GEMV's row limit the router GEMM writes the logits; above it, its split-K partials, which the
+        top-k kernel sums in split order (the reduction launch's additions)."""
+        weight = self.router_weight_ek
+        if (
+            weight is None
+            or self.expert_bias.dtype != torch.float32
+            or not router_gemm_tlx_supported(hidden_states, weight)
+            or not tlx_decode_moe.plain_routing(self, replaces_op=True)
+        ):
+            return None
+        from sglang.kernels.ops.gemm import tlx_router_gemm
+        from sglang.kernels.ops.moe.tlx import moe_routing, moe_routing_supported
+
+        if not moe_routing_supported(weight.shape[0], self.top_k):
+            return None
+        if hidden_states.shape[0] <= tlx_router_gemm.GEMV_MAX_TOKENS:
+            logits, splits = router_gemm_tlx(hidden_states, weight), 1
+        else:
+            logits, splits = tlx_router_gemm.router_gemm_partials(hidden_states, weight)
+        scores, ids = moe_routing(
+            logits,
+            self.expert_bias,
+            self.top_k,
+            router_multiplier=(
+                1.0 if self.router_multiplier is None else float(self.router_multiplier)
+            ),
+            route_scale=float(self.route_scale),
+            eps=float(self.route_eps),
+            splits=splits,
+        )
+        return scores, ids
+
     def route(
         self,
         hidden_states: torch.Tensor,
@@ -1475,10 +1536,14 @@ class MuseSpark1xMoE(nn.Module):
             return router_pooler.route_with_shared_pooler(
                 self, hidden_states, quant_out=quant_out, x_fp8=x_fp8
             )
-        router_logits = self._router_logits(hidden_states)
-        topk_scores, topk_ids = self._routing_op().forward(
-            None, router_logits, self.top_k, True
-        )
+        tlx_routed = self._tlx_route(hidden_states) if _TLX_MOE_ROUTING else None
+        if tlx_routed is not None:
+            topk_scores, topk_ids = tlx_routed
+        else:
+            router_logits = self._router_logits(hidden_states)
+            topk_scores, topk_ids = self._routing_op().forward(
+                None, router_logits, self.top_k, True
+            )
         expert_input = (
             _dense_linear(
                 hidden_states,
@@ -1716,8 +1781,30 @@ class MuseSpark1xDecoderLayer(nn.Module):
         attn_input = (
             self.self_attn_input_norm(stream) if attn_input is None else attn_input
         )
+        rows = attn_input.shape[0]
+        if tlx_decode_moe.ATTN_BOUNDARY_ROUTE and tlx_decode_moe.route_applies(
+            self, rows, forward_batch, sp, ffn_boundary
+        ):
+            return tlx_decode_moe.forward_route(
+                self,
+                positions,
+                stream,
+                attn_input,
+                forward_batch,
+                ffn_boundary,
+                pre_norm_dtype,
+                attn_input_fp8,
+            )
+        tlx_all_reduce_boundary = (
+            tlx_decode_moe.ALL_REDUCE_BOUNDARY
+            and tlx_decode_moe.all_reduce_boundary_applies(
+                self, rows, forward_batch, sp
+            )
+        )
         prefill_fp8 = _prefill_fp8_rows(forward_batch, attn_input.shape[0])
-        if sp is not None and not sp.verify and ulysses_prepared(self.self_attn):
+        if tlx_all_reduce_boundary:
+            attn_output = None
+        elif sp is not None and not sp.verify and ulysses_prepared(self.self_attn):
             attn_output = ulysses_attention(
                 self.self_attn,
                 attn_input,
@@ -1740,7 +1827,13 @@ class MuseSpark1xDecoderLayer(nn.Module):
             )
         target_verify = forward_batch.forward_mode.is_target_verify()
         ffn_input_fp8 = None
-        if (
+        if tlx_all_reduce_boundary:
+            # The output projection's partial goes into the TLX all-reduce workspace; one launch sums the ranks'
+            # partials and runs the boundary. No FP8 copy, so the BF16 router / pooler follows.
+            ffn_input, stream = tlx_decode_moe.attention_all_reduce_boundary(
+                self, positions, stream, attn_input, forward_batch, attn_input_fp8
+            )
+        elif (
             _DENSE_FP8
             and self.is_moe_layer
             and (
@@ -1764,6 +1857,12 @@ class MuseSpark1xDecoderLayer(nn.Module):
         else:
             ffn_input, stream, _ = self._fused_attn_boundary.forward(
                 stream, attn_output, branch_dtype=torch.bfloat16
+            )
+        if tlx_decode_moe.TP_MOE and tlx_decode_moe.tp_moe_applies(
+            self, rows, forward_batch, sp, ffn_boundary
+        ):
+            return tlx_decode_moe.forward_tp_moe(
+                self, stream, ffn_input, ffn_input_fp8, ffn_boundary, pre_norm_dtype
             )
         if (
             sp is None
@@ -2621,7 +2720,9 @@ class MuseSparkTextForCausalLM(nn.Module):
         if router_pooler.JOINT_ROUTER_POOLER:
             for moe in moe_layers:
                 router_pooler.prepare_joint_router_pooler(moe)
-        if _TLX_ROUTER_GEMM:
+        # Before the A4W4 copies replace the stored expert layout, which the TP expert slices are cut from.
+        tlx_decode_moe.prepare(self)
+        if _TLX_ROUTER_GEMM or _TLX_MOE_ROUTING:
             for moe in moe_layers:
                 if moe.router_in_fp32:
                     moe.router_weight_ek = moe.router.weight.data.t().contiguous()
@@ -2733,6 +2834,7 @@ class MuseSparkTextForCausalLM(nn.Module):
             ensure = getattr(op, "_ensure_cached_weights", None)
             if ensure is not None:
                 ensure(torch.bfloat16)
+        tlx_decode_moe.finalize_prepare(self)
 
 
 __all__ = [

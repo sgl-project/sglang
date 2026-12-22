@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.runtime_context import get_context
 from sglang.test.ascend.test_ascend_utils import maybe_stub_modules
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -323,13 +324,28 @@ class TestFinalizeTopk(CustomTestCase):
         self.assertIs(output.topk_weights, remapped_w)
 
     def test_padded_rows_are_masked_for_recorder(self):
-        output, _, _ = self._run(
-            _cfg(num_shared_topk_slots=0),
-            num_token_non_padded=torch.tensor(1),
-        )
+        with get_context().override_server_args(
+            expert_distribution_recorder_mode="stat",
+        ):
+            output, _, _ = self._run(
+                _cfg(num_shared_topk_slots=0),
+                num_token_non_padded=torch.tensor(1),
+            )
         recorded = self.recorder.on_select_experts.call_args.kwargs["topk_ids"]
         self.assertTrue(torch.equal(recorded[0], self.topk_ids[0] + 10))
         self.assertTrue(torch.equal(recorded[1], torch.tensor([-1, -1, -1])))
+        self.assertTrue(torch.equal(output.topk_ids, self.topk_ids + 10))
+
+    def test_noop_recorder_reuses_routed_ids_with_padding(self):
+        with get_context().override_server_args(
+            expert_distribution_recorder_mode=None,
+        ):
+            output, _, _ = self._run(
+                _cfg(num_shared_topk_slots=0),
+                num_token_non_padded=torch.tensor(1),
+            )
+        recorded = self.recorder.on_select_experts.call_args.kwargs["topk_ids"]
+        self.assertIs(recorded, output.topk_ids)
 
 
 if __name__ == "__main__":

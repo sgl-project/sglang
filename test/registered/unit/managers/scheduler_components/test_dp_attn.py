@@ -639,7 +639,7 @@ class TestDPStepCounter(CustomTestCase):
     on every rank, from that step's MLP-sync gather."""
 
     @staticmethod
-    def _adapter(last_step_id: int = 0):
+    def _adapter(last_step_id: int = 0, **callbacks):
         adapter = dp_attn.SchedulerDPAttnAdapter(
             model_runner=SimpleNamespace(
                 prefill_cuda_graph_runner=None,
@@ -653,6 +653,7 @@ class TestDPStepCounter(CustomTestCase):
             model_config=None,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             get_require_mlp_sync=lambda: True,
+            **callbacks,
         )
         adapter.step_counter.last = last_step_id
         return adapter
@@ -677,6 +678,7 @@ class TestDPStepCounter(CustomTestCase):
         *,
         peer_tokens: int,
         peer_last_step_id: int,
+        peer_active: bool = True,
         num_dp_ranks: int = 2,
         attn_dp_size: int = 2,
         pp_size: int = 1,
@@ -705,7 +707,7 @@ class TestDPStepCounter(CustomTestCase):
             device_group=object(),
             device="cpu",
             cpu_group=object(),
-            active_ranks_cpu=torch.ones(2, dtype=torch.int64),
+            active_ranks_cpu=torch.tensor([1, int(peer_active)]),
         )
         with (
             envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(skip_gather),
@@ -794,6 +796,19 @@ class TestDPStepCounter(CustomTestCase):
         self.assertTrue(batch.inner_idle_batch.forward_mode.is_idle())
         self.assertEqual(batch.dp_step_id, 6)
 
+    def test_absent_slot_holds_the_profiler_decode_start(self):
+        on_hold = Mock()
+        adapter = self._adapter(
+            get_profiler_decode_hold=lambda batch: False,
+            on_profiler_decode_hold=on_hold,
+        )
+        batch = self._batch(ForwardMode.DECODE)
+        self._gather(adapter, batch, peer_tokens=1, peer_last_step_id=0)
+        self._gather(
+            adapter, batch, peer_tokens=1, peer_last_step_id=1, peer_active=False
+        )
+        self.assertEqual(on_hold.call_args_list, [((1, False),), ((2, True),)])
+
     def test_no_id_without_a_gather_across_attention_dp_ranks(self):
         # No other rank is known to launch the same step, so a consumer must
         # not be told to pair it: the batch loses the id of its previous step
@@ -816,6 +831,75 @@ class TestDPStepCounter(CustomTestCase):
                 )
                 self.assertIsNone(batch.dp_step_id)
                 self.assertEqual(adapter.step_counter.last, 4)
+
+
+class TestDPAlignedProfilerDecodeWindow(CustomTestCase):
+    @staticmethod
+    def _run(rank1_mode):
+        """Two ranks over 6 numbered steps; rank 1 gets /start_profile a step
+        later and runs ``rank1_mode`` batches. Returns each rank's events."""
+        from sglang.srt.managers.scheduler_components import profiler_manager
+
+        manager_cls = profiler_manager.SchedulerProfilerManager
+        events = ([], [])
+        step = rank = 0
+
+        def start(mgr, stage=None):
+            mgr.profile_in_progress = True
+            events[rank].append((f"start {stage.name}", step))
+
+        def stop(mgr, stage=None):
+            mgr.profile_in_progress = False
+            events[rank].append((f"stop {stage.name}", step))
+
+        group = SimpleNamespace(cpu_group=None)
+        with (
+            envs.SGLANG_PROFILE_V2.override(False),
+            dp_attn.get_parallel().override(
+                tp_group=group, attn_tp_group=group, attn_dp_enabled=True
+            ),
+            patch.object(manager_cls, "_start_profile", start),
+            patch.object(manager_cls, "_stop_profile", stop),
+            patch.object(
+                profiler_manager.torch.distributed,
+                "barrier",
+                lambda group: events[rank].append(("barrier", step)),
+            ),
+        ):
+            managers = [manager_cls(get_forward_ct=lambda: 0) for _ in range(2)]
+            for step in range(1, 7):
+                for rank, mgr in enumerate(managers):
+                    if step == rank + 1:
+                        mgr._init_profile(
+                            "/tmp", None, 2, ["CPU"], False, False, True, "test"
+                        )
+                batches = [
+                    SimpleNamespace(
+                        forward_mode=mode, batch_size=lambda: 1, dp_step_id=step
+                    )
+                    for mode in (ForwardMode.DECODE, rank1_mode)
+                ]
+                any_hold = any(
+                    mgr._holds_dp_decode_start(b) for mgr, b in zip(managers, batches)
+                )
+                for rank, (mgr, batch) in enumerate(zip(managers, batches)):
+                    mgr._on_dp_decode_hold(step, any_hold)
+                    mgr._profile_batch_predicate(batch)
+                    # A step only this rank launches does not count.
+                    mgr._profile_batch_predicate(
+                        SimpleNamespace(forward_mode=ForwardMode.IDLE, dp_step_id=None)
+                    )
+        return events
+
+    def test_ranks_ready_at_different_steps_start_and_stop_together(self):
+        expected = [("start DECODE", 2), ("barrier", 2), ("stop DECODE", 4)]
+        self.assertEqual(self._run(ForwardMode.DECODE), (expected, expected))
+
+    def test_idle_rank_holds_the_start_only_under_the_min_bs_gate(self):
+        expected = [("start DECODE", 2), ("barrier", 2), ("stop DECODE", 4)]
+        self.assertEqual(self._run(ForwardMode.IDLE), (expected, expected))
+        with envs.SGLANG_PROFILE_BY_STAGE_DECODE_MIN_BS.override(1):
+            self.assertEqual(self._run(ForwardMode.IDLE), ([], []))
 
 
 _EXCHANGE_WORLDS = (2, 3, 4, 5, 6, 8)

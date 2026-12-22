@@ -159,6 +159,27 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                     self._decode_slots(mm_feature_transport=transport), slots
                 )
 
+    def test_auto_decode_slots_with_video_preprocessed_on_the_cpu(self):
+        """MiniMax-M3 preprocesses video on the CPU: no GPU temporaries are freed
+        between calls, so no feature transport adds a slot."""
+        from sglang.srt.multimodal.processors.base_processor import (
+            BaseMultimodalProcessor,
+        )
+        from sglang.srt.multimodal.processors.minimax_m3_vl import (
+            MiniMaxM3VLProcessor,
+        )
+
+        with patch.object(
+            BaseMultimodalProcessor,
+            "video_preprocessing_device",
+            MiniMaxM3VLProcessor.video_preprocessing_device,
+        ):
+            for transport in ("cpu", "cuda_ipc"):
+                with self.subTest(transport=transport):
+                    self.assertEqual(
+                        self._decode_slots(mm_feature_transport=transport), 1
+                    )
+
     def test_auto_decode_slots_add_one_to_explicit_processor_workers(self):
         from sglang.srt.multimodal.processors.base_processor import (
             BaseMultimodalProcessor,

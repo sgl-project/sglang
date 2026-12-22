@@ -186,6 +186,14 @@ class SRTPlatform(DeviceMixin):
         """
         return None
 
+    def get_default_kda_prefill_backend(self) -> Optional[str]:
+        """A supported platform KDA prefill default, or None for shared policy."""
+        return None
+
+    def supports_linear_attn_extra_buffer(self, backend: str, hf_config: Any) -> bool:
+        """Whether this backend writes the model's tracked recurrent states."""
+        return backend == "triton"
+
     def get_weight_update_handlers(self) -> dict[str, Callable[..., Any]]:
         """Weight transports this platform serves through /plugin_weight_update, by name.
 

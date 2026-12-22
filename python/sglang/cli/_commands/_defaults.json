@@ -1,5 +1,6 @@
 {
   "https://docs.sglang.io/cookbook/autoregressive/Amazon/Ergo": {"order":["Amazon-FMR/Ergo","Amazon-FMR/Ergo-mxfp8"]},
+  "https://docs.sglang.io/cookbook/autoregressive/Amazon/Ora": {"order":["Amazon-FAR/Ora-NVFP4","Amazon-FAR/Ora-FP8","Amazon-FAR/Ora-BF16"],"1x h200":"Amazon-FAR/Ora-FP8","1x h100":"Amazon-FAR/Ora-FP8","1x rtx4090":"Amazon-FAR/Ora-FP8"},
   "https://docs.sglang.io/cookbook/autoregressive/Baidu/ERNIE-5.5-Flash": {"order":["baidu/ERNIE-5.5-Flash-Preview-FP8","baidu/ERNIE-5.5-Flash-Preview","baidu/ERNIE-5.5-Flash-Preview-BF16"],"4x b300":"baidu/ERNIE-5.5-Flash-Preview-BF16","8x b200":"baidu/ERNIE-5.5-Flash-Preview-BF16","4x gb300":"baidu/ERNIE-5.5-Flash-Preview-BF16"},
   "https://docs.sglang.io/cookbook/autoregressive/Cloudflare/clef": {"order":["Cloudflare/clef","Cloudflare/clef-flash"]},
   "https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1": {"order":["deepseek-ai/DeepSeek-V4.1-Flash","deepseek-ai/DeepSeek-V4.1-Flash-1017","deepseek-ai/DeepSeek-V4.1-Flash-1214"],"8x rtxpro6000":"deepseek-ai/DeepSeek-V4.1-Flash-1017"},

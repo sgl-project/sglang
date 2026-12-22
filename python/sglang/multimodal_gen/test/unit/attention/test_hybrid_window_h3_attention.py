@@ -19,14 +19,12 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.hybrid_window_attn_
     window_mask_frames,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn import VDNH3Layout
-from sglang.multimodal_gen.runtime.platforms import current_platform
 
-# torch.cuda.is_available() is also True under ROCm, but the backend lives on the
-# CUDA platform only (RocmPlatform rejects hybrid_window_attn_h3 outright and has
-# no _prepare_flash_attention_for_blackwell), so gate on the platform itself.
+# ROCm admits the same backend and runs the window through AITER fmha v3 varlen.
+# HIP reports torch.cuda.is_available().
 requires_cuda = pytest.mark.skipif(
-    not current_platform.is_cuda(),
-    reason="hybrid_window_attn_h3 kernels need NVIDIA CUDA",
+    not torch.cuda.is_available(),
+    reason="hybrid_window_attn_h3 kernels need a GPU",
 )
 
 # ragged on purpose: 70 and 100 are not tile multiples, 12 frames is not a chunk multiple
@@ -107,10 +105,13 @@ def _masked_reference(q, k, v, mask: torch.Tensor, used: int) -> torch.Tensor:
 
 
 def _prepare_flash_attention() -> None:
-    # the platform resolver runs this before the first forward; a direct impl must too
+    # the CUDA platform resolver runs this before the first forward; a direct
+    # impl must too. ROCm has no FlashAttention prepare step.
     from sglang.multimodal_gen.runtime.platforms import current_platform
 
-    current_platform._prepare_flash_attention_for_blackwell()
+    prepare = getattr(current_platform, "_prepare_flash_attention_for_blackwell", None)
+    if prepare is not None:
+        prepare()
 
 
 def _impl() -> HybridWindowAttentionH3Impl:
@@ -491,6 +492,23 @@ def test_hybrid_attention_core_restores_bcg_live_bounds(monkeypatch) -> None:
 
     assert dense_mock.call_args.kwargs["cu_seqlens_host"] == aligned_bounds
     assert dense_mock.call_args.kwargs["cu_seqlens"].tolist() == list(aligned_bounds)
+
+
+def test_rocm_resolver_requires_aiter_varlen(monkeypatch) -> None:
+    """An AITER build without flash_attn_varlen_func is rejected when the
+    backend is selected, not at the first window forward."""
+    import types
+
+    from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+    from sglang.multimodal_gen.runtime.platforms.rocm import RocmPlatform
+
+    monkeypatch.setitem(sys.modules, "aiter", types.ModuleType("aiter"))
+    with pytest.raises(ImportError, match="flash_attn_varlen_func"):
+        RocmPlatform.get_attn_backend_cls_str(
+            AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3,
+            head_size=HEAD_DIM,
+            dtype=torch.bfloat16,
+        )
 
 
 if __name__ == "__main__":

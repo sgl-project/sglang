@@ -54,6 +54,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import (
     ComponentType,
@@ -710,7 +711,7 @@ class UnifiedCacheLinkerWrapper:
         assert self._ingress_match_capture is None
         captured = self._ingress_match_capture = []
         try:
-            req.init_next_round_input(self.cache, cow_mamba=False)
+            req.init_next_round_input(self.cache, match_mode=PrefixMatchMode.PROBE)
         finally:
             self._ingress_match_capture = None
         assert len(captured) <= 1, "Ingress preparation matched the store twice."
@@ -781,7 +782,7 @@ class UnifiedCacheLinkerWrapper:
                 self._cancel_prefetch(previous, reason="released")
         if self.cache.disable or request in self.prefetches:
             return
-        req.init_next_round_input(self.cache, cow_mamba=False)
+        req.init_next_round_input(self.cache, match_mode=PrefixMatchMode.PROBE)
         if is_virtual_node(req.last_node) or req.positional_embed_overrides is not None:
             return
         page = self.cache.page_size
