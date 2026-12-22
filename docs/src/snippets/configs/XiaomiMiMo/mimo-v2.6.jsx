@@ -36,7 +36,7 @@ export const config = {
   -H 'Content-Type: application/json' \\
   -d '{"model":"{{MODEL_NAME}}","messages":[{"role":"user","content":"What is 15% of 240?"}],"chat_template_kwargs":{"enable_thinking":true}}'`,
   // The MiMo-V2.6 support (PR #40448) is on main, so the nightly tag carries it.
-  dockerImages: { h200: "lmsysorg/sglang:dev", b300: "lmsysorg/sglang:dev" },
+  dockerImages: { h200: "lmsysorg/sglang-nightly:dev", b300: "lmsysorg/sglang-nightly:dev" },
   dockerMounts: ["\"{{MODEL_ROOT}}:/model:ro\""],
   github: { cookbookModel: "MiMo-V2.6 (Flash / Pro)" },
   playgroundFeatures: {

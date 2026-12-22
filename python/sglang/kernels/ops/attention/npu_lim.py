@@ -32,6 +32,21 @@ def load_fused_lim_operator():
     return operator
 
 
+def load_fp8_lim_operator():
+    """Resolve the fully visible FP8 LIM operator before graph capture."""
+    try:
+        from sgl_kernel_npu.operators.indexer.fused_quant_lightning_indexer_manage_full_visible import (
+            fused_quant_lightning_indexer_manage_full_visible as operator,
+        )
+
+        torch.ops.npu.fused_quant_lightning_indexer_manage_full_visible.default
+    except (ImportError, AttributeError) as error:
+        raise RuntimeError(
+            "FP8 KV offload on arch35 requires the paired fully visible LIM wheel."
+        ) from error
+    return operator
+
+
 def fused_lightning_indexer_manage(
     *,
     weights: torch.Tensor,

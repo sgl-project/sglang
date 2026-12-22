@@ -981,7 +981,22 @@ def apply_nvfp4_gemm_prequantized(
         backend=flashinfer_backend,
     )
     out = slice_nvfp4_output(out, layer.output_size_per_partition)
-    return out + bias if bias is not None else out
+    if bias is None:
+        return out
+
+    # Wan A14B's large output projections spend a separate pass on the bias.
+    if (
+        not torch.compiler.is_compiling()
+        and out.is_cuda
+        and out.ndim == 2
+        and out.shape[1] == 5120
+        and out.shape[0] >= 4096
+        and torch.cuda.get_device_capability(out.device) == (10, 3)
+    ):
+        from sglang.kernels.ops.diffusion import add_projection_bias
+
+        return add_projection_bias(out, bias)
+    return out + bias
 
 
 def apply_nvfp4_gemm_swiglu_quant(
