@@ -5,6 +5,7 @@ Both SM90 and SM100 use the same pool layout: [pool, HV, V, K] (K-last).
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 from typing import TYPE_CHECKING, Optional, Tuple
@@ -252,6 +253,61 @@ def is_flashinfer_gdn_prefill_available() -> bool:
 # ---------------------------------------------------------------------------
 # Kernel implementation
 # ---------------------------------------------------------------------------
+
+
+def _prewarm_batch(
+    num_seqs: int,
+    *,
+    num_qk_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    io_dtype: torch.dtype,
+    state_dtype: torch.dtype,
+    checkpoint_every_n_tokens: int,
+    device: torch.device,
+) -> tuple[dict, dict]:
+    """Prefill inputs for ``num_seqs`` sequences, and the checkpoint arguments keyed
+    by checkpoint interval (0: no checkpoints)."""
+    seq_len = max(checkpoint_every_n_tokens, 64)
+    total = num_seqs * seq_len
+    q = torch.zeros((total, num_qk_heads, head_k_dim), dtype=io_dtype, device=device)
+    v = torch.zeros((total, num_v_heads, head_v_dim), dtype=io_dtype, device=device)
+    alpha = torch.ones((total, num_v_heads), dtype=torch.float32, device=device)
+    # extend() hands the kernel a gathered, contiguous state per sequence.
+    initial_state = torch.zeros(
+        (num_seqs, num_v_heads, head_v_dim, head_k_dim),
+        dtype=state_dtype,
+        device=device,
+    )
+    inputs = dict(
+        q=q,
+        k=torch.zeros_like(q),
+        v=v,
+        alpha=alpha,
+        beta=torch.zeros_like(alpha),
+        initial_state=initial_state,
+        cu_seqlens=torch.arange(
+            0, total + 1, seq_len, dtype=torch.int64, device=device
+        ),
+        output=None,
+    )
+    modes = {0: dict(state_checkpoints=None, checkpoint_cu_starts=None)}
+    if checkpoint_every_n_tokens > 0:
+        per_seq = seq_len // checkpoint_every_n_tokens
+        modes[checkpoint_every_n_tokens] = dict(
+            state_checkpoints=initial_state.new_empty(
+                (num_seqs * per_seq, *initial_state.shape[1:])
+            ),
+            checkpoint_cu_starts=torch.arange(
+                0,
+                num_seqs * per_seq + 1,
+                per_seq,
+                dtype=torch.int64,
+                device=device,
+            ),
+        )
+    return inputs, modes
 
 
 class FlashInferGDNKernel(LinearAttnKernelBase):
@@ -711,53 +767,17 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         checkpoints. Returns how many prefills ran.
         """
         assert not torch.cuda.is_current_stream_capturing()
-        seq_len = max(checkpoint_every_n_tokens, 64)
-        state_dtype = self._prefill_state_dtype(pool_state_dtype)
-
-        def batch(num_seqs: int):
-            total = num_seqs * seq_len
-            q = torch.zeros(
-                (total, num_qk_heads, head_k_dim), dtype=io_dtype, device=device
-            )
-            v = torch.zeros(
-                (total, num_v_heads, head_v_dim), dtype=io_dtype, device=device
-            )
-            alpha = torch.ones((total, num_v_heads), dtype=torch.float32, device=device)
-            # extend() hands the kernel a gathered, contiguous state per sequence.
-            initial_state = torch.zeros(
-                (num_seqs, num_v_heads, head_v_dim, head_k_dim),
-                dtype=state_dtype,
-                device=device,
-            )
-            inputs = dict(
-                q=q,
-                k=torch.zeros_like(q),
-                v=v,
-                alpha=alpha,
-                beta=torch.zeros_like(alpha),
-                initial_state=initial_state,
-                cu_seqlens=torch.arange(
-                    0, total + 1, seq_len, dtype=torch.int64, device=device
-                ),
-                output=None,
-            )
-            modes = {0: dict(state_checkpoints=None, checkpoint_cu_starts=None)}
-            if checkpoint_every_n_tokens > 0:
-                per_seq = seq_len // checkpoint_every_n_tokens
-                modes[checkpoint_every_n_tokens] = dict(
-                    state_checkpoints=initial_state.new_empty(
-                        (num_seqs * per_seq, *initial_state.shape[1:])
-                    ),
-                    checkpoint_cu_starts=torch.arange(
-                        0,
-                        num_seqs * per_seq + 1,
-                        per_seq,
-                        dtype=torch.int64,
-                        device=device,
-                    ),
-                )
-            return inputs, modes
-
+        batch = functools.partial(
+            _prewarm_batch,
+            num_qk_heads=num_qk_heads,
+            num_v_heads=num_v_heads,
+            head_k_dim=head_k_dim,
+            head_v_dim=head_v_dim,
+            io_dtype=io_dtype,
+            state_dtype=self._prefill_state_dtype(pool_state_dtype),
+            checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+            device=device,
+        )
         num_runs = 0
         # The native kernel's compile key does not depend on the sequence count.
         # Serving needs it; a failure here is a real one and propagates.

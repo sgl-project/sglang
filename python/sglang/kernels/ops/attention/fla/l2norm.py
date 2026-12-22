@@ -226,8 +226,8 @@ def gdn_prefill_qkv_prepare_fwd(
     if D > 512:
         raise ValueError(f"GDN fused prepare supports head dim <= 512, got {D}")
     if q.is_contiguous() and k.is_contiguous() and v.is_contiguous():
-        # With qk_planes, q and k may be adjacent planes of one buffer; one launch
-        # normalizes both.
+        # With qk_planes, q and k may be adjacent planes of one buffer;
+        # one launch then normalizes both.
         if (
             qk_planes
             and k.untyped_storage().data_ptr() == q.untyped_storage().data_ptr()
