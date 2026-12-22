@@ -2,6 +2,8 @@
 SDSA decode-select per-forward tables on CPU."""
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -92,13 +94,16 @@ class TestDecodeSelectPrep(CustomTestCase):
         rpi = torch.tensor([2, 0, 1])
         # two rows per request; the second sees one more key. One value is out of range.
         ctx = torch.tensor([3000, 3001, 5000, 9999, 70, 71], dtype=torch.int32)
-        page_table, group_lens, group_req, offsets, clamped = sel.prep(rpi, ctx, 2)
+        page_table, group_lens, group_req, offsets, clamped, row_batch = sel.prep(
+            rpi, ctx, 2
+        )
         self.assertEqual(page_table.shape, (3, 5120 // PAGE))
         self.assertEqual(page_table[0, 0].item(), r2t[2, 0].item() // PAGE)
         self.assertEqual(page_table[1, 3].item(), r2t[0, 3 * PAGE].item() // PAGE)
         self.assertEqual(group_lens.tolist(), [3001, 5120, 71])
         self.assertEqual(group_req.tolist(), [0, 1, 2])
-        self.assertEqual(offsets.tolist(), [2 * 5120] * 2 + [0] * 2 + [5120] * 2)
+        self.assertEqual(offsets.tolist(), [0] * 6)
+        self.assertEqual(row_batch.tolist(), [2, 2, 0, 0, 1, 1])
         self.assertEqual(clamped.tolist(), [3000, 3001, 5000, 5120, 70, 71])
 
     def test_get_prep_is_cached_per_forward(self):
@@ -154,7 +159,7 @@ class TestDecodeSelectPrep(CustomTestCase):
         tiny = sds.SdsaDecodeSelect(r2t, 1 << 20, TOPK, "cpu", 1)
         self.assertEqual(tiny.requests_per_chunk(8), 1)  # never below one request
 
-    def _applicable(self, rows_per_req, capturing, batch=2):
+    def _applicable(self, rows_per_req, capturing, batch=8):
         r2t = torch.zeros(batch, 4096, dtype=torch.int32)
         sel = sds.SdsaDecodeSelect(r2t, 4096, TOPK, "cpu", 1 << 30)
         n = batch * rows_per_req
@@ -169,11 +174,6 @@ class TestDecodeSelectPrep(CustomTestCase):
         for r, want in ((0, False), (1, True), (8, True), (9, False)):
             for capturing in (True, False):
                 self.assertEqual(self._applicable(r, capturing), want, (r, capturing))
-
-    def test_overflow_guard(self):
-        r2t = torch.zeros(2, 2**30, dtype=torch.int32, device="meta")
-        sel = sds.SdsaDecodeSelect(r2t, 2**30, TOPK, "cpu", 1 << 30)
-        self.assertFalse(sel.ok)
 
     def test_applicable_routing(self):
         # Static routing: dtype / rows per request / index dim, and the short-page-table

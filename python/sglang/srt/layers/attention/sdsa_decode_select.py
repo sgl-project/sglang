@@ -21,9 +21,8 @@ This path:
 2. scores with ONE group per request (R = 1..8 rows share one key stream): the group
    length is the longest row, per-row lengths mask the extra causal keys in step 3;
 3. takes the exact Top-K with FlashInfer's length-aware cluster radix kernel in ragged
-   mode, with ``offset = slot * row_width`` so that its output indexes the flat
-   ``req_to_token``;
-4. maps flat index -> KV slot (-1 padded) with one tiny Triton kernel.
+   mode (zero offsets: positions are request-relative);
+4. maps position -> KV slot (-1 padded) with ``topk_page_table_transform_``.
 
 Everything is device-side and graph-capture safe (fixed shapes, no host sync). Scoring
 and Top-K run over chunks of whole requests, each chunk's FP32 scores bounded by the
@@ -38,8 +37,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-import triton
-import triton.language as tl
+
+from sglang.kernels.ops.attention.topk_page_table import topk_page_table_transform_
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -58,15 +57,6 @@ SHORT_WIDTH_MAX = 8192
 SHORT_WIDTH_MIN_ROWS = 128
 
 
-@triton.jit
-def _map_slots_kernel(flat_ptr, table_ptr, out_ptr, n, BLOCK: tl.constexpr):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    m = i < n
-    f = tl.load(flat_ptr + i, mask=m, other=-1)
-    v = tl.load(table_ptr + f, mask=m & (f >= 0), other=-1)
-    tl.store(out_ptr + i, v, mask=m)
-
-
 class SdsaDecodeSelect:
     def __init__(
         self,
@@ -77,15 +67,13 @@ class SdsaDecodeSelect:
         score_chunk_bytes: int,
     ):
         self.req_to_token = req_to_token
-        self.table_flat = req_to_token.view(-1)
         self.row_width = req_to_token.shape[1]
         self.score_width = score_width
         self.top_k = top_k
         self.device = device
         self.score_chunk_bytes = score_chunk_bytes
         self.num_cached = None
-        # int32 flat offsets slot * row_width must not overflow.
-        self.ok = req_to_token.numel() < 2**31 and top_k <= 2048
+        self.ok = top_k <= 2048
         self._overflow = None
 
     def _overflow_buf(self):
@@ -141,8 +129,9 @@ class SdsaDecodeSelect:
         context_lens = context_lens.clamp(0, self.row_width)
         group_lens = context_lens.view(batch, r).amax(dim=1)
         group_req = torch.arange(batch, dtype=torch.int32, device=self.device)
-        offsets = (slots * self.row_width).to(torch.int32).repeat_interleave(r)
-        return page_table, group_lens, group_req, offsets, context_lens
+        offsets = torch.zeros(batch * r, dtype=torch.int32, device=self.device)
+        row_batch = req_pool_indices.to(torch.int32).repeat_interleave(r)
+        return page_table, group_lens, group_req, offsets, context_lens, row_batch
 
     def get_prep(self, forward_batch: ForwardBatch, rows, r: int, cache):
         """``prep`` once per forward, shared by the layers: returns the ``(key, prep)``
@@ -172,7 +161,7 @@ class SdsaDecodeSelect:
 
         if self.num_cached is None:
             self.num_cached = get_num_cached_for_topk(self.device, self.top_k)
-        page_table, group_lens, group_req, offsets, context_lens = prep
+        page_table, group_lens, group_req, offsets, context_lens, row_batch = prep
         rows = index_q.shape[0]
         k = self.top_k
         batch = rows // r
@@ -212,9 +201,4 @@ class SdsaDecodeSelect:
                     NUM_CLUSTERS,
                     False,
                 )
-        out = torch.empty_like(flat)
-        n = flat.numel()
-        _map_slots_kernel[(triton.cdiv(n, 1024),)](
-            flat, self.table_flat, out, n, BLOCK=1024
-        )
-        return out
+        return topk_page_table_transform_(flat, self.req_to_token, row_batch, 1)
