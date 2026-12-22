@@ -5512,6 +5512,7 @@ class TestRoutedExpertsForcingArgs(CustomTestCase):
         self._check(tp_size=2, ep_size=2)
         # With attention TP 1, an all-to-all backend still routes whole batches.
         self._check(moe_a2a_backend="deepep")
+        self._check(speculative_algorithm="DSPARK")
         self._check(enable_routed_experts_forcing=False, dp_size=2)
 
     def test_conflicts_are_refused(self):
