@@ -22,6 +22,20 @@ class IndexKeyCache:
     def __init__(self, pool: DSATokenToKVPool, index_buf_size: int):
         self.pool = pool
         num_pages = self._num_pages(index_buf_size)
+        self._fixed_fabric_owner = None
+        if pool.fixed_fabric_pool:
+            from sglang.srt.mem_cache.fixed_fabric_pool import FixedFabricBufferOwner
+
+            self._fixed_fabric_owner = FixedFabricBufferOwner(
+                device=pool.device,
+                dtype=pool.index_k_with_scale_buffer_dtype,
+                shapes=[
+                    self._buffer_shape(self._layer_num_pages(i, num_pages))
+                    for i in range(pool.layer_num)
+                ],
+            )
+            self.buffer = list(self._fixed_fabric_owner.tensors)
+            return
         if pool.post_capture_active:
             self.buffer = pool._create_post_capture_owner_buffers(
                 [
