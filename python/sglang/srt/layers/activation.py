@@ -72,10 +72,15 @@ def _jit_act_supported(out: torch.Tensor) -> bool:
 
 
 def _jit_unary_act_supported(x: torch.Tensor) -> bool:
-    return x.is_contiguous() and x.dtype in (
-        torch.float16,
-        torch.bfloat16,
-        torch.float32,
+    return (
+        x.is_cuda
+        and x.is_contiguous()
+        and x.dtype
+        in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+        )
     )
 
 

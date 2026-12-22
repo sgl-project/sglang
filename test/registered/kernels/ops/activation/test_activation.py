@@ -332,14 +332,26 @@ def test_unary_layer_dispatch_compile_and_cudagraph(
     op_fn = UNARY_OPS[op_name]
     atol, rtol = _unary_tolerances(dtype)
 
-    base = torch.randn((8, 256), dtype=dtype, device="cuda")
+    cpu_x = torch.randn((4, 33), dtype=dtype, device="cpu")
+    torch.testing.assert_close(
+        layer(cpu_x), layer.forward_native(cpu_x), atol=0.0, rtol=0.0
+    )
+
+    base = torch.randn((66, 512), dtype=dtype, device="cuda")
     strided = base[:, ::2]
-    assert not strided.is_contiguous()
+    strided_1d = base.view(-1)[::2]
+    assert not strided.is_contiguous() and not strided_1d.is_contiguous()
     torch.testing.assert_close(
         layer(strided), layer.forward_native(strided), atol=atol, rtol=rtol
     )
+    for bad_in in (strided_1d, strided):
+        with pytest.raises(AssertionError, match="input must be contiguous"):
+            op_fn(bad_in)
+        contig_in = torch.empty_like(bad_in, memory_format=torch.contiguous_format)
+        with pytest.raises(AssertionError, match="out must be contiguous"):
+            op_fn(contig_in, bad_in)
 
-    unaligned = base.view(-1)[1 : 1 + 7 * 129].view(7, 129)
+    unaligned = base.view(-1)[1 : 1 + 65 * 515].view(65, 515)
     assert unaligned.is_contiguous() and unaligned.data_ptr() % 16 != 0
     torch.testing.assert_close(
         op_fn(unaligned), _unary_reference(op_name, unaligned), atol=atol, rtol=rtol
@@ -354,7 +366,7 @@ def test_unary_layer_dispatch_compile_and_cudagraph(
         inplace_aligned, _unary_reference(op_name, base), atol=atol, rtol=rtol
     )
     inplace_buf = base.clone()
-    inplace_unaligned = inplace_buf.view(-1)[1 : 1 + 7 * 129].view(7, 129)
+    inplace_unaligned = inplace_buf.view(-1)[1 : 1 + 65 * 515].view(65, 515)
     assert op_fn(inplace_unaligned, inplace_unaligned) is inplace_unaligned
     torch.testing.assert_close(
         inplace_unaligned, _unary_reference(op_name, unaligned), atol=atol, rtol=rtol

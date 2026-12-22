@@ -156,15 +156,11 @@ __global__ void act_kernel(const __grid_constant__ UnaryActivationParams params)
       }
       out.store(out_ptr, tid);
     } else {
-      const uint32_t base = tid * kVecSize;
-      T in[kVecSize];
 #pragma unroll
       for (uint32_t i = 0; i < kVecSize; ++i) {
-        in[i] = load_as<T>(in_ptr, base + i);
-      }
-#pragma unroll
-      for (uint32_t i = 0; i < kVecSize; ++i) {
-        store_as<T>(out_ptr, cast<T>(apply_activation_f32<kAct, kFastMath>(cast<fp32_t>(in[i]))), base + i);
+        const uint32_t idx = tid + i * num_vecs;
+        const T x = load_as<T>(in_ptr, idx);
+        store_as<T>(out_ptr, cast<T>(apply_activation_f32<kAct, kFastMath>(cast<fp32_t>(x))), idx);
       }
     }
   } else {

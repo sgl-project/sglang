@@ -257,18 +257,22 @@ def run_unary_activation(
 ) -> torch.Tensor:
     """Apply a standalone (non-gated) element-wise activation: ``out = act(input)``.
 
-    Unlike :func:`run_activation`, there is no gate/up split — ``input`` and
-    ``out`` share the same shape.
+    Unlike :func:`run_activation`, there is no gate/up split; ``input`` and
+    ``out`` must be contiguous and share the same shape. In-place aliasing
+    (``out=input``) is supported in eager mode only, as ``torch.compile``
+    rejects aliased mutated custom-op inputs during functionalization.
     """
     assert op_name in SUPPORTED_UNARY_ACTIVATIONS, (
         f"Unsupported unary activation: {op_name}"
     )
+    assert input.is_contiguous(), "input must be contiguous"
     if out is None:
         out = torch.empty_like(input)
     else:
         assert out.shape == input.shape, (
             f"Output shape {out.shape} does not match input shape {input.shape}"
         )
+        assert out.is_contiguous(), "out must be contiguous"
     _run_unary_activation_inplace(op_name, input, out, fast_math)
     return out
 
