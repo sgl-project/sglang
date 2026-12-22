@@ -1586,55 +1586,48 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             self.assertEqual(planner._get_c2_state_fixed_bytes(2), 40 * 2 * 512 * 4)
 
     def test_npu_replay_budget_covers_workspace(self):
-        """Captured workspace and per-request alignment must fit the window budget."""
+        """Captured workspace must fit the A5 request-window budget."""
         import torch
 
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
         from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
             NPURequestWindowMemory,
-            dsv41_request_window_spec,
         )
+        from sglang.srt.mem_cache.dsv41_request_window import RequestWindowSpec
 
-        for arch35 in (False, True):
-            with (
-                self.subTest(arch35=arch35),
-                patch(
-                    "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
-                    return_value=arch35,
-                ),
-                patch(
-                    "sglang.srt.mem_cache.dsv41_request_window.request_window_workspace_rows",
-                    return_value=16384,
-                ),
-                self._planner(
-                    "v41",
-                    None,
-                    128,
-                    128,
-                    [1, 2, 2],
-                    [0, 1],
-                    npu=True,
-                    encoder_replay=True,
-                ) as planner,
-            ):
-                layout = (
-                    NPUDSV4KVLayout.V41_SWA_FP8 if arch35 else NPUDSV4KVLayout.V41_BF16
-                )
-                dim, dtype = layout.kv_info(448, 64)
-                spec = dsv41_request_window_spec(
-                    num_slots=3,
-                    layers=3,
-                    page_size=128,
-                    capacity=128,
-                    workspace_rows=16384,
-                    row_dim=dim,
-                    row_dtype=dtype,
-                )
-                memory = NPURequestWindowMemory(spec, device=torch.device("cpu"))
-                allocated = (
-                    memory.state.nbytes + memory.tags.nbytes + memory.workspace.nbytes
-                )
-                self.assertGreaterEqual(planner.request_window_bytes, allocated)
+        with (
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.mem_cache.dsv41_request_window.request_window_workspace_rows",
+                return_value=16384,
+            ),
+            self._planner(
+                "v41",
+                None,
+                128,
+                128,
+                [1, 2, 2],
+                [0, 1],
+                npu=True,
+                encoder_replay=True,
+            ) as planner,
+        ):
+            spec = RequestWindowSpec.create(
+                num_slots=3,
+                layers=3,
+                page_size=128,
+                capacity=128,
+                workspace_rows=16384,
+                kv_layout=NPUDSV4KVLayout.V41_SWA_FP8.row_layout(448, 64),
+            )
+            memory = NPURequestWindowMemory(spec, device=torch.device("cpu"))
+            allocated = (
+                memory.state.nbytes + memory.tags.nbytes + memory.workspace.nbytes
+            )
+            self.assertGreaterEqual(planner.request_window_bytes, allocated)
 
     def test_a3_v41_c2_state_uses_padded_slots_and_ring_alignment(self):
         npu_utils = "sglang.srt.hardware_backend.npu.utils"

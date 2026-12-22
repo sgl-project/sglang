@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Optional, Protocol
 
 import msgspec
 import torch
@@ -155,23 +155,24 @@ def window_layout(
     indices = torch.where(valid, torch.where(old, old_loc, new_loc), -1).to(torch.int32)
     lengths = valid.sum(-1).to(torch.int32)
 
-    g_req = torch.zeros(groups, dtype=torch.int64, device=device).scatter_(
-        0, group, req
-    )
-    g_first = torch.zeros(groups, dtype=torch.int64, device=device).scatter_(
-        0, group, first_pos
-    )
-    g_live = torch.zeros(groups, dtype=torch.bool, device=device).scatter_(
-        0, group, torch.ones_like(group, dtype=torch.bool)
-    )
+    g_idx = group.clamp_max(groups)
+    g_req = torch.zeros(groups + 1, dtype=torch.int64, device=device).scatter_(
+        0, g_idx, req
+    )[:groups]
+    g_first = torch.zeros(groups + 1, dtype=torch.int64, device=device).scatter_(
+        0, g_idx, first_pos
+    )[:groups]
+    g_live = torch.zeros(groups + 1, dtype=torch.bool, device=device).scatter_(
+        0, g_idx, torch.ones_like(group, dtype=torch.bool)
+    )[:groups]
     history_pos = (g_first[:, None] - window + lookback[None, :]).flatten()
     history_valid = (history_pos >= 0) & g_live.repeat_interleave(
         window, output_size=history_rows
     )
     if floor is not None:
-        g_floor = torch.zeros(groups, dtype=torch.int64, device=device).scatter_(
-            0, group, floor
-        )
+        g_floor = torch.zeros(groups + 1, dtype=torch.int64, device=device).scatter_(
+            0, g_idx, floor
+        )[:groups]
         history_valid &= history_pos >= g_floor.repeat_interleave(
             window, output_size=history_rows
         )
@@ -292,6 +293,10 @@ class PackedWindowView(msgspec.Struct, frozen=True, kw_only=True):
         return self.kv_layout.bytes_per_token
 
 
+class WindowKVLayout(Protocol):
+    def page_bytes(self, page_size: int) -> int: ...
+
+
 class RequestWindowSpec(msgspec.Struct, frozen=True, kw_only=True):
     """Request-owned ring and fixed workspace extents, including padding pages."""
 
@@ -300,7 +305,7 @@ class RequestWindowSpec(msgspec.Struct, frozen=True, kw_only=True):
     page_size: int
     capacity: int
     workspace_rows: int
-    kv_layout: KVLayout
+    kv_layout: WindowKVLayout
 
     def __post_init__(self):
         if (

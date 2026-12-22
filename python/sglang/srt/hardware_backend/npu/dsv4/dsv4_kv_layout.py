@@ -12,6 +12,7 @@ are NPU-only spellings — members are consumed by identity, never by value.
 
 import enum
 
+import msgspec
 import torch
 
 
@@ -25,6 +26,20 @@ def get_a3_c2_state_bank_count(num_req_slots: int) -> int:
 
     # CompressorV2 needs a bank even for TP-padded rows. Slot 0 is reserved.
     return max(num_req_slots, get_eager_max_batch_size(num_req_slots - 1))
+
+
+class NPUKVRowLayout(msgspec.Struct, frozen=True, kw_only=True):
+    """Resolved NPU row shape implementing RequestWindowSpec's page_bytes protocol."""
+
+    row_dim: int
+    row_dtype: torch.dtype
+
+    def __post_init__(self) -> None:
+        if self.row_dim < 1:
+            raise ValueError("row_dim must be positive")
+
+    def page_bytes(self, page_size: int) -> int:
+        return page_size * self.row_dim * self.row_dtype.itemsize
 
 
 class NPUDSV4KVLayout(str, enum.Enum):
@@ -111,6 +126,10 @@ class NPUDSV4KVLayout(str, enum.Enum):
             torch.uint8 if self is NPUDSV4KVLayout.V41_CMP_FP4 else torch.float8_e4m3fn
         )
         return -(-raw // align) * align, dtype
+
+    def row_layout(self, nope_dim: int, rope_dim: int) -> NPUKVRowLayout:
+        dim, dtype = self.kv_info(nope_dim, rope_dim)
+        return NPUKVRowLayout(row_dim=dim, row_dtype=dtype)
 
     def indexer_kv_info(self, head_dim: int) -> tuple:
         """(k_dim, scale_dim, k_dtype, scale_dtype) of the indexer K / K-scale

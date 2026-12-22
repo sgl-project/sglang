@@ -518,20 +518,17 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         enable_memory_saver: bool,
         draft_tokens: int,
     ):
-        """Use shared window metadata with NPU row storage and A3 address mapping."""
+        """Use shared window metadata with NPU row storage."""
         from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
             NPURequestWindowMemory,
-            dsv41_request_window_spec,
         )
         from sglang.srt.mem_cache.dsv41_request_window import (
+            RequestWindowSpec,
             request_window_workspace_rows,
         )
 
         layout = self._window_kv_layout()
-        row_dim, row_dtype = layout.kv_info(
-            self.qk_nope_head_dim, self.qk_rope_head_dim
-        )
-        spec = dsv41_request_window_spec(
+        spec = RequestWindowSpec.create(
             num_slots=self.num_req_slots,
             layers=layers,
             page_size=page_size,
@@ -539,8 +536,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             workspace_rows=request_window_workspace_rows(
                 self.num_req_slots, self.sliding_window, draft_tokens
             ),
-            row_dim=row_dim,
-            row_dtype=row_dtype,
+            kv_layout=layout.row_layout(self.qk_nope_head_dim, self.qk_rope_head_dim),
         )
         memory = NPURequestWindowMemory(
             spec,
@@ -1035,8 +1031,13 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                         f"{loc.numel()} > {cache.shape[0]}"
                     )
             buf = window.buffer(local)
-            # Eager and graph layouts both park dead rows on the workspace tail.
-            sink = buf.shape[0] - 1
+            # Direct mode parks dead rows on the ring sink; staged mode on workspace tail.
+            window_layout = getattr(window, "layout", None)
+            sink = (
+                window.sink_row
+                if window_layout is not None and window_layout.direct
+                else buf.shape[0] - 1
+            )
             if not all_valid:
                 cache, loc = self._dead_rows_to_sink(cache, loc, sink)
             layout = self._window_kv_layout()

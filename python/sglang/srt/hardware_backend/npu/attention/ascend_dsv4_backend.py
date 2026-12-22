@@ -65,6 +65,7 @@ from sglang.srt.speculative.ragged_verify import (
 )
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
+from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -2397,13 +2398,9 @@ class LowRatioCompressAscendBackendMixin:
         # compressed prefix from lengths, masks and the unfinished C2 pair.
         seq_lens = self._dsv41_a3_kv_lengths(forward_batch, metadata=metadata)
         fm = self.forward_metadata if metadata is None else metadata
-        # Window positions are relative to the staged span; the compressed
-        # side still addresses the full sequence.
-        layout = getattr(fm, "request_window_layout", None)
-        ori_lens = layout.kv_lens if layout is not None else seq_lens
         return dict(
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
-            seqused_ori_kv=ori_lens,
+            seqused_ori_kv=seq_lens,
             seqused_cmp_kv=seq_lens // ratio if ratio else None,
             cmp_residual_kv=seq_lens % ratio if ratio > 1 else None,
             cmp_ratio=ratio or 1,
@@ -2469,14 +2466,8 @@ class LowRatioCompressAscendBackendMixin:
                 softmax_scale=layer.scaling,
                 **kwargs,
             )
-            # Query validity follows workspace writes; commit_mask only selects
-            # the retained ring suffix and can exclude live prefill queries.
-            layout = getattr(fm, "request_window_layout", None)
             live = (
-                layout.workspace_write_loc[: attention_q.shape[0]]
-                != self.request_window.workspace.shape[0] - 1
-                if layout is not None
-                else forward_batch.out_cache_loc.reshape(-1)[: attention_q.shape[0]]
+                forward_batch.out_cache_loc.reshape(-1)[: attention_q.shape[0]]
                 >= self.page_size
             )
             attn_out = attn_out.masked_fill(~live[:, None, None], 0)
@@ -2749,9 +2740,12 @@ class LowRatioCompressAscendBackendMixin:
         new_extend_rows = getattr(forward_batch, "encoder_swa_compress_rows", None)
         write_rows = None
         if new_extend_rows is not None:
-            if ratio == 1:
-                # Ratio 1 is per-row: zeroing the replay rows keeps its row
-                # order and masks the write below.
+            if new_extend_rows.dtype == torch.bool:
+                write_rows = new_extend_rows[:n].to(device=device)
+                if ratio == 1:
+                    out_loc = torch.where(write_rows, out_loc, 0)
+            elif ratio == 1:
+                # Ratio 1 is per-row: zeroing replay rows keeps order and skips writes.
                 out_loc = torch.zeros_like(out_loc).index_copy_(
                     0, new_extend_rows, out_loc[new_extend_rows]
                 )
@@ -3485,11 +3479,6 @@ class DeepseekV4AscendAttnBackend(
                 "decoding in static and compact mode (SGLANG_RAGGED_VERIFY_MODE=static/compact) "
                 f"got SGLANG_RAGGED_VERIFY_MODE={ragged_mode.value!r}."
             )
-        if (
-            ragged_mode is RaggedVerifyMode.COMPACT
-            and getattr(self.token_to_kv_pool, "request_window", None) is not None
-        ):
-            raise ValueError("NPU request window requires DSpark static verify mode")
 
     def _validate_draft_window_rows(self) -> None:
         """A draft worker's window rows must match the V4 sparse-attention op.
@@ -3582,12 +3571,17 @@ class DeepseekV4AscendAttnBackend(
         if self._draft_swa_ring_size is not None:
             # Both generations index the draft ring through this per-request
             # table; the default table targets the full paged pool.
+            max_pages = (
+                int(fm.block_tables.shape[1]) + -(-block_size // self.page_size)
+                if getattr(fm, "block_tables", None) is not None
+                else None
+            )
             fm.swa_page_table = self._draft_ring_page_table(
                 req_pool_indices=forward_batch.req_pool_indices,
                 logical_pages=self._draft_logical_pages(
-                    forward_batch.seq_lens_cpu,
                     block_size,
-                    seq_lens=forward_batch.seq_lens,
+                    max_seq_len_host=getattr(forward_batch, "max_seq_len_host", None),
+                    max_pages=max_pages,
                 ),
             )
 
@@ -3604,32 +3598,27 @@ class DeepseekV4AscendAttnBackend(
         # capture and replay share one addressing path.
         table = self._draft_ring_page_table(
             req_pool_indices=torch.arange(bs, device=self.device),
-            logical_pages=self._draft_logical_pages(None, tokens_per_req),
+            logical_pages=self._draft_logical_pages(tokens_per_req),
         )
         self._copy_page_table_into_graph("swa_page_table", table)
 
     def _draft_logical_pages(
         self,
-        seq_lens_cpu,
         block_size: int,
         *,
-        seq_lens: Optional[torch.Tensor] = None,
+        max_seq_len_host: Optional[int] = None,
+        max_pages: Optional[int] = None,
     ) -> int:
-        """Logical page-table width of the draft ring; host lengths first."""
-        max_seq = 0
-        if seq_lens_cpu is not None:
-            if torch.is_tensor(seq_lens_cpu):
-                max_seq = int(seq_lens_cpu.max()) if seq_lens_cpu.numel() else 0
-            else:
-                values = list(seq_lens_cpu)
-                max_seq = max(values) if values else 0
-        if max_seq <= 0 and seq_lens is not None and seq_lens.numel():
-            # No host mirror; the device read is what this path did before.
-            max_seq = int(seq_lens.max())
-        max_seq = max(1, max_seq)
-        # The scan bound already carries the whole draft block, and the captured
-        # graph table holds exactly ceil((max_context + draft) / page) pages.
-        return max(1, -(-(max_seq + block_size) // self.page_size))
+        """Logical page-table width of the draft ring from host bounds only."""
+        if max_seq_len_host is not None and max_seq_len_host > 0:
+            # One page of overlap slack plus the draft block, capped by table width.
+            pages = -(
+                -(int(max_seq_len_host) + self.page_size + block_size) // self.page_size
+            )
+            return max(1, min(pages, max_pages) if max_pages else pages)
+        if max_pages is not None and max_pages > 0:
+            return int(max_pages)
+        return max(1, -(-(1 + block_size) // self.page_size))
 
     def _draft_ring_page_table(self, *, req_pool_indices, logical_pages):
         ring = self._draft_swa_ring_size
@@ -3978,9 +3967,14 @@ class DeepseekV4AscendAttnBackend(
         verify_in_graph = getattr(fm, "dsv41_verify_metadata_in_graph", False)
         controller = self.request_window_controller
         layout = getattr(fm, "request_window_layout", None)
-        if controller is not None and layout is not None and is_npu_arch35():
+        if controller is not None and layout is not None:
             mode = forward_batch.forward_mode
-            if mode.is_decode() or mode.is_target_verify():
+            ragged = (
+                self._dspark_ragged_verify_layout(forward_batch)
+                if mode.is_target_verify()
+                else None
+            )
+            if ragged is None and (mode.is_decode() or mode.is_target_verify()):
                 controller.refresh_graph_in_graph(layout, forward_batch)
                 if not verify_in_graph:
                     ctx = SimpleNamespace(
@@ -4151,7 +4145,9 @@ class DeepseekV4AscendAttnBackend(
             ]
 
         if self.request_window_controller is not None:
-            self.request_window_controller.init_graph_metadata(metadata, forward_batch)
+            self.request_window_controller.init_graph_metadata(
+                metadata, forward_batch, ragged_layout=ragged_layout
+            )
 
         if self._dsv4_has_low_ratio:
             # The live-row mask the captured graphs read; filled per replay by
@@ -4757,8 +4753,8 @@ class DeepseekV4AscendAttnBackend(
         fm = ctx.fm
         layout = getattr(fm, "request_window_layout", None)
         if layout is not None:
-            # fm.swa_loc aliases workspace_write_loc, refreshed in place; the
-            # window page table is fixed per bucket and bound at capture.
+            # fm.swa_loc aliases layout.write_loc, refreshed in place; the
+            # window/ring page table is bound at capture and refreshed with layout.
             return
         ring = self._draft_swa_ring_size
         if ring is not None:
@@ -4839,10 +4835,17 @@ class DeepseekV4AscendAttnBackend(
         topk_dst[: src_len.shape[0], 0].copy_(src_len)
 
         if self._draft_swa_ring_size is not None:
+            swa_table = self.graph_metadata.get("swa_page_table")
             table = self._draft_ring_page_table(
                 req_pool_indices=ctx.forward_batch.req_pool_indices[: ctx.raw_bs],
                 logical_pages=self._draft_logical_pages(
-                    ctx.live_seq_lens_cpu[: ctx.raw_bs], ctx.tokens_per_bs
+                    ctx.tokens_per_bs,
+                    max_seq_len_host=getattr(
+                        ctx.forward_batch, "max_seq_len_host", None
+                    ),
+                    max_pages=int(swa_table.shape[1])
+                    if swa_table is not None
+                    else None,
                 ),
             )
             self._copy_page_table_into_graph("swa_page_table", table)
@@ -4957,11 +4960,13 @@ class DeepseekV4AscendAttnBackend(
             and self.request_window_controller is not None
         ):
             # Eager fallback for capture paths without the in-graph hook.
+            ragged = getattr(ctx, "ragged_layout", None)
             self.request_window_controller.refresh_graph_in_graph(
                 window_layout,
                 ctx.forward_batch,
                 raw_bs=ctx.raw_bs,
                 is_idle=ctx.is_idle_replay,
+                **({"ragged_layout": ragged} if ragged is not None else {}),
             )
 
         # Generation page tables.
@@ -5006,8 +5011,6 @@ class DeepseekV4AscendAttnBackend(
     def _build_late_layer_tail_metadata(
         self, forward_batch: ForwardBatch
     ) -> Optional[ForwardMetadata]:
-        if self._decoder_tail_needs_full_extend(forward_batch):
-            return None
         extend_lens_cpu = forward_batch.extend_seq_lens_cpu
         seq_lens_cpu = forward_batch.seq_lens_cpu
         if extend_lens_cpu is None or seq_lens_cpu is None:
@@ -5055,12 +5058,13 @@ class DeepseekV4AscendAttnBackend(
         tail_view = copy(forward_batch)
         tail_view.positions = positions
         tail_view.out_cache_loc = out_cache_loc
+        tail_view.extend_num_tokens = sum(tail_lens_cpu)
         tail_view.extend_seq_lens_cpu = tail_lens_cpu
-        tail_view.extend_seq_lens = torch.tensor(
+        tail_view.extend_seq_lens = async_h2d(
             tail_lens_cpu, dtype=torch.int32, device=device
         )
         tail_view.extend_prefix_lens_cpu = tail_start_lens
-        tail_view.extend_prefix_lens = torch.tensor(
+        tail_view.extend_prefix_lens = async_h2d(
             tail_start_lens, dtype=torch.int64, device=device
         )
         # Tail rows may read only from swa_replay_start (decoder + fold floor);
@@ -5103,61 +5107,25 @@ class DeepseekV4AscendAttnBackend(
 
     @staticmethod
     def _tail_compress_rows(compress_rows, token_indices, *, num_rows: int):
-        """Remap the extend's keep rows onto the tail's rows; both address the
-        folded extend, so its row count bounds the mask (no device max())."""
+        """Remap the extend's keep rows onto a bool mask over tail rows without D2H sync."""
         if compress_rows is None:
             return None
         rows = token_indices.to(torch.int64)
         if rows.numel() == 0:
-            return rows
+            return torch.zeros(0, dtype=torch.bool, device=rows.device)
         keep = compress_rows.to(torch.int64)
         non_replay = torch.zeros(int(num_rows), dtype=torch.bool, device=rows.device)
         if keep.numel():
             non_replay[keep] = True
-        return torch.nonzero(non_replay[rows], as_tuple=False).flatten()
+        return non_replay[rows]
 
     def late_layer_num_tokens(self, forward_batch: ForwardBatch) -> Optional[int]:
         if not self.enable_decoder_swa_bounded_replay:
             return None
-        if self._decoder_tail_needs_full_extend(forward_batch):
-            # All rows run late here, but the DP row exchange still needs this
-            # rank's count so peers run the same collectives and size buffers.
-            return forward_batch.input_ids.shape[0]
         return late_layer_num_tokens(
             forward_batch,
             dspark=self._is_dspark_algorithm,
         )
-
-    def _decoder_tail_needs_full_extend(self, forward_batch: ForwardBatch) -> bool:
-        """Whether this extend must run the late layers over every row: A3
-        paged SWA cannot express the tail floor; A5 and window layouts can."""
-        if self.request_window is not None:
-            return False
-        if is_npu_arch35():
-            # A5 carries the floor into explicit window indices; A3 needs a
-            # relocated ORI page table, so it keeps the full-extend fallback.
-            return False
-        seq_lens_cpu = forward_batch.seq_lens_cpu
-        extend_lens_cpu = forward_batch.extend_seq_lens_cpu
-        if seq_lens_cpu is None or extend_lens_cpu is None:
-            return True
-        if torch.is_tensor(seq_lens_cpu):
-            seq_lens_cpu = seq_lens_cpu.tolist()
-        if torch.is_tensor(extend_lens_cpu):
-            extend_lens_cpu = extend_lens_cpu.tolist()
-        whole_extend = late_layer_whole_extend(
-            forward_batch, dspark=self._is_dspark_algorithm
-        )
-        for i, (seq_len, extend_len) in enumerate(zip(seq_lens_cpu, extend_lens_cpu)):
-            # Whole-extend rows were all computed by this forward, so only the
-            # rows before their replay start can be missing.
-            if whole_extend is not None and whole_extend[i]:
-                floor = max(0, int(seq_len) - int(extend_len) - SWA_WINDOW)
-            else:
-                floor = max(0, int(seq_len) - SWA_WINDOW)
-            if floor > 0:
-                return True
-        return False
 
     def enter_late_layer_tail(self, forward_batch: ForwardBatch) -> tuple:
         tail_metadata = self.tail_forward_metadata
@@ -5285,7 +5253,9 @@ class DeepseekV4AscendAttnBackend(
             fm.actual_seq_lengths_q_pa_cpu = None
 
         if self.enable_encoder_swa_bounded_replay:
-            self.request_window_controller.init_forward(fm, forward_batch)
+            self.request_window_controller.init_forward(
+                fm, forward_batch, ragged_layout=ragged_layout
+            )
         if ragged_layout is not None:
             fm.actual_seq_lengths_kv = (
                 (
@@ -5872,7 +5842,7 @@ class DeepseekV4AscendAttnBackend(
         window_layout = getattr(metadata, "request_window_layout", None)
         if window_layout is not None:
             self.request_window.activate(window_layout)
-            return window_layout.workspace_write_loc
+            return window_layout.write_loc
         tail = getattr(metadata, "late_layer_tail", None)
         if tail is not None:
             return tail.swa_out_cache_loc

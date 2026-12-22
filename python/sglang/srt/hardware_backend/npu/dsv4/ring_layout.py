@@ -23,6 +23,17 @@ def ring_row_loc(slots, positions, capacity: int) -> torch.Tensor:
     return slots * capacity + positions % capacity
 
 
+def identity_page_table(num_rows: int, width: int, device) -> torch.Tensor:
+    """Flat workspace page table mapping logical page p to physical page p."""
+    cols = max(1, int(width))
+    return (
+        torch.arange(cols, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .expand(int(num_rows), cols)
+        .contiguous()
+    )
+
+
 class RingPageTableCache:
     """Map logical page p to slot * ring_pages + p % ring_pages.
     Reuse table storage, doubling capacity when the required width grows."""
