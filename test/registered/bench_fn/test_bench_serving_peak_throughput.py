@@ -15,6 +15,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+from sglang.benchmark.cache_report import calculate_cache_report
 from sglang.benchmark.steady_state import calculate_steady_state_metrics
 from sglang.benchmark.traffic_args import TrafficArgs
 from sglang.benchmark.traffic_metrics import calculate_metrics
@@ -89,6 +90,7 @@ def _serve_and_run(
     prompt="hi",
     extra_request_body: dict | None = None,
     disable_stream: bool = False,
+    cache_report: bool = False,
 ) -> RequestFuncOutput:
     server = HTTPServer(("127.0.0.1", 0), handler_cls)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -103,7 +105,11 @@ def _serve_and_run(
             lora_name="",
             image_data=None,
             extra_request_body=dict(extra_request_body or {}),
-            args=TrafficArgs(disable_stream=disable_stream, disable_ignore_eos=True),
+            args=TrafficArgs(
+                disable_stream=disable_stream,
+                disable_ignore_eos=True,
+                cache_report=cache_report,
+            ),
         )
         return asyncio.run(request_fn(req))
     finally:
@@ -121,6 +127,7 @@ def _run_sse_request(
     disable_stream: bool = False,
     chunk_delay_s: float = 0.0,
     send_done: bool = True,
+    cache_report: bool = False,
 ) -> RequestFuncOutput:
     class _Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -149,6 +156,7 @@ def _run_sse_request(
         prompt=prompt,
         extra_request_body=extra_request_body,
         disable_stream=disable_stream,
+        cache_report=cache_report,
     )
 
 
@@ -161,6 +169,7 @@ def _run_json_request(
     extra_request_body: dict | None = None,
     disable_stream: bool = False,
     delay_s: float = 0.0,
+    cache_report: bool = False,
 ) -> RequestFuncOutput:
     class _Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -185,7 +194,55 @@ def _run_json_request(
         prompt=prompt,
         extra_request_body=extra_request_body,
         disable_stream=disable_stream,
+        cache_report=cache_report,
     )
+
+
+class TestBenchServingCacheReport(CustomTestCase):
+    def test_openai_usage_without_cache_tiers(self):
+        usage = {"prompt_tokens": 8, "prompt_tokens_details": {"cached_tokens": 6}}
+        chat = _run_json_request(
+            async_request_openai_chat_completions,
+            "/v1/chat/completions",
+            {"choices": [{"message": {"content": "hello"}}], "usage": usage},
+            disable_stream=True,
+            cache_report=True,
+        )
+        stream = _run_sse_request(
+            async_request_openai_completions,
+            "/v1/completions",
+            [{"choices": [{"text": "hello"}]}, {"choices": [], "usage": usage}],
+            cache_report=True,
+        )
+        for output in (chat, stream):
+            self.assertTrue(output.success, output.error)
+            self.assertEqual(output.cached_tokens, 6)
+            self.assertIsNone(output.cached_tokens_details)
+        report = calculate_cache_report([chat, stream])
+        self.assertEqual(report["cache_hit_rate_pct"], 75.0)
+        self.assertIsNone(report["device_cached_tokens"])
+        self.assertIsNone(report["host_cached_tokens"])
+
+    def test_final_usage_preserves_streamed_cache_tiers(self):
+        details = {"device": 3, "host": 2, "storage": 1}
+        out = _run_sse_request(
+            async_request_openai_chat_completions,
+            "/v1/chat/completions",
+            [
+                {
+                    "choices": [{"delta": {"content": "hello"}}],
+                    "sglext": {"cached_tokens_details": details},
+                },
+                {
+                    "choices": [],
+                    "usage": {"prompt_tokens_details": {"cached_tokens": 0}},
+                },
+            ],
+            cache_report=True,
+        )
+        self.assertTrue(out.success, out.error)
+        self.assertEqual(out.cached_tokens, 6)
+        self.assertEqual(out.cached_tokens_details, details)
 
 
 class TestBenchServingPeakOutputThroughput(CustomTestCase):
