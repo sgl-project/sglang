@@ -1117,6 +1117,14 @@ def _tree_accept(
             if use_rejection_sampling
             else torch.zeros_like(target_probs)
         )
+        if (
+            use_rejection_sampling
+            and draft_probs is None
+            and verify_input.draft_token_num == 1
+        ):
+            # Adaptive steps=0 (trivial 1-node verify) has no drafts to accept or
+            # reject; a zero q makes the chain kernel sample the bonus from p.
+            draft_probs = torch.zeros_like(target_probs)
         # Defense-in-depth behind the spec_hook startup allowlist: validate
         # the actual kernel inputs before the Triton kernel.
         if use_rejection_sampling and (
