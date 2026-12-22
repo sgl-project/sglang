@@ -327,7 +327,12 @@ class Magi2DenoisingStage(DenoisingStage):
             batch.extra["magi2_ref_special"] if ref_patches is not None else None
         )
 
-        for step, timestep in enumerate(batch.timesteps):
+        for timestep in self.progress_bar(
+            batch.timesteps,
+            total=len(batch.timesteps),
+            batch=batch,
+            desc="MAGI-2 refiner" if self.refiner_only else "MAGI-2 preview",
+        ):
             # Per token, not a scalar: text and ref-image rows must read zero.
             step_t = timestep.to(device)
             t = packed_sequence.build_timesteps(
