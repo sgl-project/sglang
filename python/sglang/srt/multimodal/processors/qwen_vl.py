@@ -71,6 +71,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 )
 from sglang.srt.multimodal.processors.executor import run_media_batch
 from sglang.srt.multimodal.qwen_vl_media_processing import (
+    IMAGE_FACTOR,
     MAX_PIXELS,
     MIN_PIXELS,
     VIDEO_TOTAL_PIXELS,
@@ -80,6 +81,7 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     normalize_qwen_chat_messages,
     preprocess_video_sync,
     qwen_video_frame_timestamps,
+    resolve_video_image_factor,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     smart_nframes as smart_nframes,
@@ -249,7 +251,12 @@ def _chunk_by_byte_budget(
 
 
 async def preprocess_video(
-    videos, io_executor, *, video_config, retry_on_cpu_after_gpu_oom: bool = False
+    videos,
+    io_executor,
+    *,
+    image_factor: int = IMAGE_FACTOR,
+    video_config,
+    retry_on_cpu_after_gpu_oom: bool = False,
 ):
     """Offload encoder-server videos using its I/O pool and bounded CPU workers."""
     resources = get_resources()
@@ -271,6 +278,7 @@ async def preprocess_video(
 
     preprocess = partial(
         preprocess_video_sync,
+        image_factor=image_factor,
         video_config=video_config,
         retry_on_cpu_after_gpu_oom=retry_on_cpu_after_gpu_oom,
         defer_cpu_retry=True,
@@ -303,11 +311,15 @@ async def preprocess_video(
 
 
 def preprocess_videos_sync(
-    videos, video_config: dict, retry_on_cpu_after_gpu_oom: bool
+    videos,
+    video_config: dict,
+    retry_on_cpu_after_gpu_oom: bool,
+    image_factor: int = IMAGE_FACTOR,
 ):
     return [
         preprocess_video_sync(
             video,
+            image_factor=image_factor,
             video_config=video_config,
             retry_on_cpu_after_gpu_oom=retry_on_cpu_after_gpu_oom,
         )
@@ -492,6 +504,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
     def preprocess_fingerprint_payload(self) -> dict[str, Any]:
         payload = super().preprocess_fingerprint_payload()
         payload["video_total_pixels"] = VIDEO_TOTAL_PIXELS
+        payload["video_image_factor"] = self._video_image_factor()
         return payload
 
     async def _run_preprocess_and_build_artifact_batch(self, entries):
@@ -1167,6 +1180,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         use_ts = self.model_type in _QWEN_TIMESTAMP_VIDEO_MODEL_TYPES
         max_cache_bytes = self.max_artifact_cache_bytes(Modality.VIDEO)
         cfg = self.video_config
+        image_factor = self._video_image_factor(processor)
         vp = processor.video_processor
         built = []
 
@@ -1176,6 +1190,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 with self._video_decode_lock:
                     frames, raw_meta = preprocess_video_sync(
                         entry.media,
+                        image_factor=image_factor,
                         video_config=cfg,
                         retry_on_cpu_after_gpu_oom=self.retry_on_cpu_after_gpu_oom,
                     )
@@ -1827,6 +1842,11 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             mrope_positions = mrope_positions.squeeze(1)
         return input_ids_list, offsets, mrope_positions, mrope_position_delta
 
+    def _video_image_factor(self, processor=None) -> int:
+        return resolve_video_image_factor(
+            self._processor if processor is None else processor, self.hf_config
+        )
+
     async def _preprocess_videos(self, videos):
         """Sample and resize a request's videos in one job, so none waits holding frames."""
         return await self.video_preprocess_executor.run_to_completion(
@@ -1835,6 +1855,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 videos,
                 self.video_config,
                 self.retry_on_cpu_after_gpu_oom,
+                image_factor=self._video_image_factor(),
             ),
         )
 

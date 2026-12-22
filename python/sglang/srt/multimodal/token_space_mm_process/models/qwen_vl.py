@@ -26,6 +26,7 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     qwen3_vl_video_pixel_limits,
     qwen_video_frame_timestamps,
     resize_qwen3_vl_video_frames,
+    resolve_video_image_factor,
     sample_qwen3_vl_video,
 )
 from sglang.srt.multimodal.serving_preprocessing import retry_on_cpu_after_gpu_oom
@@ -290,6 +291,7 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
             )
         frames, metadata = preprocess_video_sync(
             video,
+            image_factor=resolve_video_image_factor(processor, self.hf_config),
             video_config=item_video_config,
             retry_on_cpu_after_gpu_oom=self.retry_on_cpu_after_gpu_oom,
         )
