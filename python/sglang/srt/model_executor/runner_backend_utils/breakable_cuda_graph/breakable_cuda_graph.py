@@ -494,23 +494,34 @@ class BreakableCUDAGraphCapture:
             self._stream or get_device_module().current_stream()
         )
         self._forked_token = _forked_streams_var.set(set())
-        self._begin_new_segment()
+        try:
+            self._begin_new_segment()
+        except BaseException:
+            # __exit__ is not called if the initial capture_begin fails.
+            self._restore_context()
+            raise
         self.cuda_graph._last_pool = self._pool
         return self
 
     def __exit__(self, *args: object):
         try:
-            self._end_current_segment(exc_info=args if args[0] is not None else None)
+            if self._current_graph is not None:
+                self._end_current_segment(
+                    exc_info=args if args[0] is not None else None
+                )
         finally:
-            _forked_streams_var.reset(self._forked_token)
-            _current_stream_var.reset(self._stream_token)
-            self._capture_recorder_ctx.__exit__(*args)
-            self._capture_recorder_ctx = None
-            if self._stream_ctx is not None:
-                self._stream_ctx.__exit__(*args)
-                self._stream_ctx = None
-            _uninstall_wait_stream_hook()
+            self._restore_context()
         return False
+
+    def _restore_context(self) -> None:
+        _forked_streams_var.reset(self._forked_token)
+        _current_stream_var.reset(self._stream_token)
+        self._capture_recorder_ctx.__exit__(None, None, None)
+        self._capture_recorder_ctx = None
+        if self._stream_ctx is not None:
+            self._stream_ctx.__exit__(None, None, None)
+            self._stream_ctx = None
+        _uninstall_wait_stream_hook()
 
     def end_current_segment(self) -> None:
         self._end_current_segment()
@@ -588,6 +599,7 @@ class BreakableCUDAGraphCapture:
                 ctx.__exit__(None, None, None)
         graph = self._current_graph
         assert graph is not None
+        self._current_graph = None
         # A segment that enqueued no kernels (back-to-back breaks, or a segment
         # whose ops all ran eagerly) captures an empty graph, which replays as a
         # no-op. Torch warns about it on every such capture_end; expected here.
@@ -599,7 +611,6 @@ class BreakableCUDAGraphCapture:
             else:
                 graph.capture_end()
         self.cuda_graph._append_segment(graph, self._current_graph_needs_instantiate)
-        self._current_graph = None
         self._current_graph_needs_instantiate = False
 
 

@@ -20,6 +20,7 @@ from typing import (
     Tuple,
     Union,
 )
+from weakref import WeakMethod
 
 import torch
 import torch.nn as nn
@@ -159,7 +160,7 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_interfaces import (
     CPBoundedTailLogits,
     CPLogitsInputs,
@@ -178,6 +179,9 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
 )
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.deepseek_v4_names import (
     remap_weight_name_to_dpsk_hf_format,
@@ -192,6 +196,11 @@ from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models import deepseek_v4_mhc as mhc
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
     is_cross_layer_mhc_fusion_enabled,
+)
+from sglang.srt.models.deepseek_common.amd.prefill_wo_a_graph import (
+    PrefillWoAGraphs,
+    prefill_wo_a_bucket,
+    single_rank_topology,
 )
 from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     enter_late_layer_dp,
@@ -1459,6 +1468,9 @@ class MqaAttentionBase(nn.Module):
 
 
 class MQALayer(MqaAttentionBase):
+    _prefill_wo_a_graphs: Optional[PrefillWoAGraphs] = None
+    _prefill_encoder_graph = False
+
     is_dsv41: bool = False
 
     def __init__(
@@ -1862,6 +1874,11 @@ class MQALayer(MqaAttentionBase):
         q_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         q, _ = self.wq_b(q)
+        return self._finish_q_b(q, positions, q_out)
+
+    def _finish_q_b(
+        self, q: torch.Tensor, positions: torch.Tensor, q_out: Optional[torch.Tensor]
+    ) -> torch.Tensor:
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if self.use_mega_attention:
             return q
@@ -2350,10 +2367,14 @@ class MQALayer(MqaAttentionBase):
         q_rope_out: Optional[torch.Tensor] = None,
         k_nope_out: Optional[torch.Tensor] = None,
         k_rope_out: Optional[torch.Tensor] = None,
+        encoder_qkv=None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         x_linear = x_quant if x_quant is not None else x
         if self.fuse_wqa_wkv:
-            qkv_a, _ = self.wqkv_a(x_linear)
+            if encoder_qkv is None:
+                qkv_a, _ = self.wqkv_a(x_linear)
+            else:
+                qkv_a = encoder_qkv[0]
             q_lora = qkv_a[..., : self.q_lora_rank]
         else:
             q_lora, _ = self.wq_a(x_linear)
@@ -2588,8 +2609,14 @@ class MQALayer(MqaAttentionBase):
             if q_out is not None:
                 q_out.copy_(q)
         else:
-            q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
-            if _is_hip:
+            if encoder_qkv is not None and encoder_qkv[1] is not None:
+                # The tape used the same q_norm and wq_b. RoPE and any write to
+                # the backend's q_out buffer use only the live packed Q.
+                q_lora = encoder_qkv[2]
+                q = self._finish_q_b(encoder_qkv[1], positions, q_out)
+                fuse_q_rope = False
+            elif _is_hip:
+                q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
                 q, q_lora, fuse_q_rope, self._hip_q_rope_freqs = _hip.compute_q_b(
                     self,
                     q_lora,
@@ -2601,6 +2628,7 @@ class MQALayer(MqaAttentionBase):
                     forward_batch,
                 )
             else:
+                q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
                 q = self._compute_q_b(q_for_wqb, positions, q_out)
                 fuse_q_rope = False
             if unified:
@@ -2760,6 +2788,31 @@ class MQALayer(MqaAttentionBase):
         x_quant: Optional[torch.Tensor] = None,
         defer_all_reduce: bool = False,
     ) -> Union[torch.Tensor, mhc.AttnOutput]:
+        if self._prefill_encoder_graph and not torch.compiler.is_compiling():
+            from sglang.srt.models.deepseek_common.amd import prefill_encoder_graph
+
+            if prefill_encoder_graph.recording():
+                merged, _ = self.wqkv_a(x if x_quant is None else x_quant)
+                q = q_lora = None
+                if not self.use_fused_qk_norm_rope:
+                    _, q_for_wqb = self._normalize_q_lora(
+                        merged[..., : self.q_lora_rank]
+                    )
+                    # The stock gfx1250 path presents a BF16 operand to the
+                    # indexer. Keep any alternative quantized layouts eager.
+                    if torch.is_tensor(q_for_wqb):
+                        q, _ = self.wq_b(q_for_wqb)
+                        q_lora = q_for_wqb
+                o = prefill_encoder_graph.attention(self, x, merged, q, q_lora)
+                o = self._project_wo_a(
+                    o,
+                    positions=positions,
+                    forward_batch=None,
+                    inv_rope=None,
+                    wo_a_quant_freqs=None,
+                    forward_mode=ForwardMode.EXTEND,
+                )
+                return self._project_wo_b(o, defer_all_reduce)
         if not get_attn_tp_context().input_scattered and x.shape[0] == 0:
             return x
 
@@ -2783,6 +2836,40 @@ class MQALayer(MqaAttentionBase):
                 defer_all_reduce=defer_all_reduce,
             )
 
+        o, inv_rope, wo_a_quant_freqs, mega = self._attention_output(
+            x, positions, forward_batch, x_quant=x_quant, attn_backend=attn_backend
+        )
+        if mega:
+            return self._project_wo_b(o, defer_all_reduce)
+        projected = None
+        if (
+            self._prefill_wo_a_graphs is not None
+            and inv_rope is None
+            and wo_a_quant_freqs is None
+        ):
+            projected = self._try_prefill_wo_a_graph(o, positions, forward_batch)
+        if projected is None:
+            projected = self._project_wo_a(
+                o,
+                positions=positions,
+                forward_batch=forward_batch,
+                inv_rope=inv_rope,
+                wo_a_quant_freqs=wo_a_quant_freqs,
+            )
+        return self._project_wo_b(projected, defer_all_reduce)
+
+    def _attention_output(
+        self,
+        x,
+        positions,
+        forward_batch,
+        *,
+        x_quant,
+        encoder_qkv=None,
+        attn_backend=None,
+    ):
+        if attn_backend is None:
+            attn_backend = get_attn_backend()
         enable_multi_stream = (
             envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
             and self.alt_streams is not None
@@ -2978,6 +3065,7 @@ class MQALayer(MqaAttentionBase):
                 q_rope_out=q_rope,
                 k_nope_out=k_nope,
                 k_rope_out=k_rope,
+                encoder_qkv=encoder_qkv,
             )
             # set by _forward_prepare when q comes back unroped for the attention to rope
             q_rope_freqs, self._hip_q_rope_freqs = self._hip_q_rope_freqs, None
@@ -2992,7 +3080,7 @@ class MQALayer(MqaAttentionBase):
             o = self._forward_mega(
                 q, kernel_num_heads, attn_sink, forward_batch, attn_backend
             )
-            return self._project_wo_b(o, defer_all_reduce)
+            return o, None, None, True
 
         # save_kv_cache = kv is not None selects who writes the ring. When kv is
         # None the store was already fused into _forward_prepare* (decode) or
@@ -3085,16 +3173,76 @@ class MQALayer(MqaAttentionBase):
                     **({} if q_rope_freqs is None else {"q_rope_freqs": q_rope_freqs}),
                 )
             o = o[:, tp_slice, :]
-        o = self._project_wo_a(
-            o,
-            positions=positions,
-            forward_batch=forward_batch,
-            inv_rope=inv_rope,
-            wo_a_quant_freqs=wo_a_quant_freqs,
-        )
-        return self._project_wo_b(o, defer_all_reduce)
+        return o, inv_rope, wo_a_quant_freqs, False
 
-    def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_freqs):
+    def _try_prefill_wo_a_graph(self, o, positions, forward_batch):
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        rows = o.shape[0]
+        mode = forward_batch.forward_mode
+        bucket = prefill_wo_a_bucket(mode, rows, forward_batch.input_ids.shape[0])
+        if (
+            bucket is None
+            or torch.compiler.is_compiling()
+            or is_in_prefill_graph_scope()
+            or get_is_capture_mode()
+            or get_forward().sp_active
+            or forward_batch.attn_tp_sequence_sharded
+            or forward_batch.attn_cp_metadata is not None
+            or is_batch_invariant_mode_enabled()
+            or not o.is_cuda
+            or o.dtype != torch.bfloat16
+            or o.shape != (rows, self.n_local_heads, self.head_dim)
+            or o.stride(-1) != 1
+            or positions.shape != (rows,)
+            or positions.dtype not in (torch.int32, torch.int64)
+            or positions.device != o.device
+            or not positions.is_contiguous()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+
+        weight = getattr(self.wo_a, "weight", None)
+        if weight is None or getattr(self.wo_a, "lora_active", False):
+            return None
+        fixed = (weight, self.freqs_cis)
+        if self.wo_a_fp8:
+            # Use only the already-selected ROCm FP8 projection, not a
+            # different GEMM or a prequantized handoff to/from attention.
+            if _wo_a_fp8_mxscale is None:
+                return None
+            fixed += (self.wo_a.weight_scale_inv,)
+        elif weight.dtype != torch.bfloat16 or self.use_flashinfer_mxfp8_wo_b:
+            return None
+
+        def compute(activation, pos):
+            # On gfx1250 these branches are row-local and use neither batch
+            # metadata nor row-dependent fused wo_a/wo_b selectors.
+            return self._project_wo_a(
+                activation,
+                positions=pos,
+                forward_batch=None,
+                forward_mode=mode,
+                inv_rope=None,
+                wo_a_quant_freqs=None,
+            )
+
+        return self._prefill_wo_a_graphs.run(
+            self.layer_id, bucket, o, positions, fixed, compute
+        )
+
+    def _project_wo_a(
+        self,
+        o,
+        *,
+        positions,
+        forward_batch,
+        inv_rope,
+        wo_a_quant_freqs,
+        forward_mode=None,
+    ):
+        if forward_mode is None:
+            forward_mode = forward_batch.forward_mode
         if wo_a_quant_freqs is not None:
             # the decode already returned the wo_a mxfp8 (codes, scales)
             G = self.n_local_groups
@@ -3242,7 +3390,7 @@ class MQALayer(MqaAttentionBase):
                 if wo_a_weight is not None:
                     if (
                         _NPU_BF16_WO_A_GEMM
-                        and forward_batch.forward_mode.is_decode()
+                        and forward_mode.is_decode()
                         and self.n_local_groups == 1
                         and o.dtype == wo_a_weight.dtype == torch.bfloat16
                         and wo_a_weight.is_contiguous()
@@ -3263,9 +3411,9 @@ class MQALayer(MqaAttentionBase):
                         o = _apply_wo_a_bf16_matmul(
                             o,
                             wo_a,
-                            is_decode=forward_batch.forward_mode.is_decode(),
-                            is_target_verify=forward_batch.forward_mode.is_target_verify(),
-                            is_prefill=forward_batch.forward_mode.is_extend_without_speculative(),
+                            is_decode=forward_mode.is_decode(),
+                            is_target_verify=forward_mode.is_target_verify(),
+                            is_prefill=forward_mode.is_extend_without_speculative(),
                             fast_path=self.is_dsv41,
                             fuse_mxfp8_quant=fuse_mxfp8_quant,
                             fp8_grid=_is_hip and _hip.wo_a_emits_fp8_grid(self),
@@ -4216,6 +4364,185 @@ class DeepseekV4Model(nn.Module):
         if not self.lora_bounded_replay:
             self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
 
+        self.prefill_encoder_graphs = self._make_prefill_encoder_graphs()
+        if self.prefill_encoder_graphs is not None:
+            for i in range(20):
+                self.layers[i].self_attn._prefill_encoder_graph = True
+        self.prefill_wo_a_graphs = None
+        graph_mib = envs.SGLANG_DSV41_PREFILL_WO_A_GRAPH_MEMORY_MIB.get()
+        if (
+            graph_mib > 0
+            and _is_hip
+            and _is_gfx1250_supported
+            and not _is_gfx95_supported
+            and config.model_type == "deepseek_v41"
+            and config.kv_source_layer_ids
+            and single_rank_topology(get_parallel())
+            and not get_lora().enable_lora
+            and not get_exec().overlap.enable_two_batch_overlap
+        ):
+            from sglang.srt.platforms import current_platform
+
+            if (
+                current_platform.capabilities.graph_capture
+                and current_platform.capabilities.supports_triton
+            ):
+                # The last source layer is the handoff to the decoder tail,
+                # even if bounded replay is disabled.
+                encoder_end = min(self.end_layer, max(config.kv_source_layer_ids))
+                self.prefill_wo_a_graphs = PrefillWoAGraphs(graph_mib << 20)
+                for i in range(self.start_layer, encoder_end):
+                    attn = self.layers[i].self_attn
+                    attn._prefill_wo_a_graphs = self.prefill_wo_a_graphs
+
+    def _make_prefill_encoder_graphs(self):
+        mode = envs.SGLANG_DSV41_PREFILL_ENCODER_GRAPH.get()
+        if mode == "off":
+            return None
+        if mode not in ("exact", "bucket"):
+            raise ValueError(
+                "SGLANG_DSV41_PREFILL_ENCODER_GRAPH must be off, exact, or bucket"
+            )
+        if not (_is_hip and _is_gfx1250_supported and not _is_gfx95_supported):
+            return None
+        from sglang.srt.platforms import current_platform
+
+        p = get_parallel()
+        if not (
+            self.config.model_type == "deepseek_v41"
+            and self.hc_pre_from_prev_sublayer
+            and self.start_layer == 0
+            and self.end_layer > 20
+            and max(self.config.kv_source_layer_ids or [-1]) == 20
+            and p.tp_size == p.attn_tp_size == p.moe_tp_size == 4
+            and p.pp_size == p.dp_size == p.attn_dp_size == p.attn_cp_size == 1
+            and p.moe_ep_size == p.moe_dp_size == 1
+            and self.moe_a2a_backend.is_none()
+            and not get_lora().enable_lora
+            and not get_exec().overlap.enable_two_batch_overlap
+            and not get_exec().kernel.enable_amd_monokernel
+            and current_platform.capabilities.graph_capture
+            and current_platform.capabilities.supports_triton
+        ):
+            return None
+        from sglang.srt.models.deepseek_common.amd.prefill_encoder_graph import (
+            EncoderGraphPool,
+        )
+
+        budget = envs.SGLANG_DSV41_PREFILL_ENCODER_GRAPH_MEMORY_MIB.get()
+        reserve = envs.SGLANG_DSV41_PREFILL_ENCODER_GRAPH_RESERVE_MIB.get()
+        if budget <= 0 or reserve < 0:
+            return None
+        return EncoderGraphPool(mode, budget << 20, reserve << 20)
+
+    def _prefill_encoder_program(self, batch, inputs, groups):
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+            CustomAllReduceV2,
+        )
+        from sglang.srt.layers.attention.deepseek_v4_backend_hip_radix import (
+            DeepseekV4HipRadixBackend,
+        )
+        from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+            is_unified_kv_triton,
+        )
+        from sglang.srt.layers.moe.topk import is_expert_remapping_enabled
+        from sglang.srt.models.deepseek_common.amd.prefill_encoder_graph import (
+            local_moe_route,
+        )
+
+        backend = get_attn_backend()
+        rows = inputs[0].shape[0]
+        if (
+            not isinstance(backend, DeepseekV4HipRadixBackend)
+            or backend.is_draft_worker
+            or is_unified_kv_triton()
+            or batch.attn_cp_metadata is not None
+            or batch.attn_tp_sequence_sharded
+            or get_attn_tp_context().input_scattered
+            or get_forward().sp_active
+            or is_batch_invariant_mode_enabled()
+            or get_exec().deterministic.enable_deterministic_inference
+            or get_exec().moe.expert_distribution_recorder_mode is not None
+            or is_expert_remapping_enabled()
+            or batch.contains_image_inputs()
+            or batch.extend_num_tokens != rows
+            or batch.input_ids.shape != (rows,)
+            or batch.out_cache_loc is None
+            or batch.out_cache_loc.shape != (rows,)
+            or batch.extend_seq_lens_cpu is None
+            or sum(batch.extend_seq_lens_cpu) != rows
+            or any(
+                g.ranks != groups[0].ranks
+                or not isinstance(g.ca_comm, CustomAllReduceV2)
+                or g.ca_comm.disabled
+                for g in groups
+            )
+        ):
+            return None
+        routes = []
+        for i in range(20):
+            layer = self.layers[i]
+            attn = layer.self_attn
+            route = local_moe_route(layer.mlp)
+            if (
+                route is None
+                or layer.hc_boundary_fused
+                or attn.use_mega_attention
+                or not attn.fuse_wqa_wkv
+                or attn.attn_tp_size != 4
+                or attn.attn_mqa.v_head_dim != attn.head_dim
+                or (attn.wo_a_fp8 and _wo_a_fp8_mxscale is None)
+            ):
+                return None
+            routes.append(route)
+        return (tuple(routes), tuple(self.dspark_layers_to_capture or ()))
+
+    def _record_prefill_encoder(self, x, positions, ids):
+        from sglang.srt.models.deepseek_common.amd import prefill_encoder_graph as tape
+
+        batch = tape.EncoderComputeBatch()
+        state = mhc.HcState(x)
+        apply_engram = WeakMethod(self._apply_engram)
+        aux_layers = self.dspark_layers_to_capture or ()
+        for i in range(20):
+            layer = self.layers[i]
+            if layer.engram is not None:
+                state = state.with_residual(
+                    tape.engram(apply_engram, i, state.residual)
+                )
+            if i in aux_layers:
+                tape.aux(self._collect_encoder_aux, state.residual)
+            state = layer.forward_hc_pre_from_prev(
+                positions=positions,
+                state=state,
+                input_ids=ids,
+                forward_batch=batch,
+                input_ids_global=ids,
+            )
+        return state
+
+    @staticmethod
+    def _validate_prefill_encoder_state(state, physical):
+        def check(t):
+            if t.ndim == 0 or t.shape[0] != physical:
+                raise ValueError("encoder graph state is not token-major at Layer 20")
+            return t
+
+        # A stock HIP Layer 20 reads the full residual/pre (and any normed
+        # input) before gathering the SWA tail. Do not slice swizzled scales.
+        if isinstance(state.input, mhc.HcQuantized):
+            raise ValueError("encoder graph cannot hand off swizzled mHC scales")
+        state.take_rows(check)
+
+    @staticmethod
+    def _finish_prefill_encoder(state, physical, rows):
+        # Layer 20 consumes/releases HcState. Give it independent live rows,
+        # never the tape's mutable state object or a view of its static buffers.
+        if not 0 < rows <= physical:
+            raise ValueError("invalid real-Q encoder graph handoff")
+        return state.take_rows(lambda t: t[:rows].clone())
+
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
 
@@ -4329,6 +4656,29 @@ class DeepseekV4Model(nn.Module):
                 hoisted[i] = (emb, kv, side_stream.record_event())
         return hoisted
 
+    def _apply_engram(self, i, residual, input_ids, batch, hash_ids, cp, hoisted):
+        engram = self.layers[i].engram
+        gate_basis = getattr(self, "engram_gate_basis", None)
+        if hoisted is not None:
+            _, kv, kv_ready = hoisted.pop(i)
+            torch.cuda.current_stream().wait_event(kv_ready)
+            return engram.gate(residual, kv, input_ids=input_ids, gate_basis=gate_basis)
+        return engram(
+            residual,
+            hash_ids[:, engram.layer_hash_index],
+            batch,
+            input_ids=input_ids,
+            cp_all_tokens=cp,
+            gate_basis=gate_basis,
+        )
+
+    @staticmethod
+    def _collect_encoder_aux(residual, tail, packer):
+        from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
+
+        aux = residual if tail is None else tail.rows(residual)
+        mhc_stream_mean(aux, out=packer.slot(aux[:, 0]))
+
     def _forward_layers_hc_pre_from_prev(
         self,
         positions: torch.Tensor,
@@ -4419,12 +4769,94 @@ class DeepseekV4Model(nn.Module):
         # its producer update explicitly before these readers below.
         # mHC assumes full token rows per rank; LayerNorm SP needs its own path.
         assert not get_forward().sp_active
+        encoder_pool = self.prefill_encoder_graphs
+        encoder_inputs = encoder_candidates = encoder_key = encoder_groups = None
+        first_layer = self.start_layer
         state = mhc.HcState(hidden_states)
         fused_step = _is_hip and _hip.fused_boundary_this_step(forward_batch)
+        # With this topology the scheduler supplies the same EXTEND step on
+        # every rank. Any *local* layout/stream rejection participates in the
+        # TP vote instead of making a unilateral eager/replay decision.
+        if (
+            encoder_pool is not None
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and not is_in_prefill_graph_scope()
+            and not is_in_breakable_cuda_graph()
+            and not get_is_capture_mode()
+            and not torch.compiler.is_compiling()
+        ):
+            from sglang.srt.distributed.parallel_state import get_moe_tp_group
+            from sglang.srt.models.deepseek_common.amd import (
+                prefill_encoder_graph as tape,
+            )
+
+            p = get_parallel()
+            encoder_groups = (p.tp_group, p.attn_tp_group, get_moe_tp_group())
+            encoder_inputs = (hidden_states, positions, input_ids_global)
+            encoder_candidates = ()
+            try:
+                if (
+                    hoisted_engram_kv is None
+                    and not torch.cuda.is_current_stream_capturing()
+                    and input_ids.shape == positions.shape
+                    and (hash_ids is None or hash_ids.shape[0] == positions.shape[0])
+                ):
+                    program = self._prefill_encoder_program(
+                        forward_batch, encoder_inputs, encoder_groups
+                    )
+                    if program is not None:
+                        encoder_candidates = tape.keys(
+                            encoder_inputs, encoder_pool.mode, program
+                        )
+            except (AttributeError, ImportError, RuntimeError, ValueError) as exc:
+                logger.warning("DeepSeek V4.1 encoder graph preflight failed: %s", exc)
+            encoder_key, hit = encoder_pool.select(
+                p.tp_group, encoder_inputs, encoder_candidates
+            )
+            if hit:
+                live = tape.Live(
+                    forward_batch,
+                    positions,
+                    input_ids,
+                    hash_ids,
+                    tail,
+                    dspark_aux_hidden_states,
+                )
+                state = encoder_pool.run(
+                    encoder_key, encoder_inputs, live, self._finish_prefill_encoder
+                )
+                first_layer = 20
+                encoder_key = None
+                encoder_inputs = None
         if _is_cuda:
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)
-        for i in range(self.start_layer, self.end_layer):
+        for i in range(first_layer, self.end_layer):
+            if i == 20 and encoder_key is not None:
+                # The cold encoder already ran eagerly once. Recording runs
+                # no live breaks and does not change this forward's state.
+                encoder_pool.prime(
+                    encoder_key,
+                    encoder_inputs,
+                    self._record_prefill_encoder,
+                    self._validate_prefill_encoder_state,
+                    encoder_groups,
+                    20,
+                )
+                if encoder_key.bucket and encoder_key in encoder_pool.rejected:
+                    exact, hit = encoder_pool.select(
+                        encoder_groups[0], encoder_inputs, encoder_candidates[-1:]
+                    )
+                    if exact is not None and not hit:
+                        encoder_pool.prime(
+                            exact,
+                            encoder_inputs,
+                            self._record_prefill_encoder,
+                            self._validate_prefill_encoder_state,
+                            encoder_groups,
+                            20,
+                        )
+                encoder_inputs = None
             if _is_cuda:
                 layer = self.layers[i]
                 if (
@@ -4564,35 +4996,25 @@ class DeepseekV4Model(nn.Module):
             if engram is not None:
                 # No local name holds the pre-Engram residual: it would stay alive
                 # until the next Engram layer.
-                gate_basis = getattr(self, "engram_gate_basis", None)
-                if hoisted_engram_kv is not None:
-                    _, kv, kv_ready = hoisted_engram_kv.pop(i)
-                    torch.cuda.current_stream().wait_event(kv_ready)
-                    hidden_states = engram.gate(
-                        state.residual, kv, input_ids=input_ids, gate_basis=gate_basis
-                    )
-                    del kv
-                else:
-                    hidden_states = engram(
-                        state.residual,
-                        hash_ids[:, engram.layer_hash_index],
-                        forward_batch,
-                        input_ids=input_ids,
-                        cp_all_tokens=cp_extend,
-                        gate_basis=gate_basis,
-                    )
+                hidden_states = self._apply_engram(
+                    i,
+                    state.residual,
+                    input_ids,
+                    forward_batch,
+                    hash_ids,
+                    cp_extend,
+                    hoisted_engram_kv,
+                )
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
             if capture_dspark and i in self.dspark_layers_to_capture:
-                from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
-
                 # The draft head reads the attention input of its target layers.
-                aux = state.residual
-                if tail is not None and i < self.late_layer_start:
-                    aux = tail.rows(aux)
-                mhc_stream_mean(aux, out=dspark_aux_hidden_states.slot(aux[:, 0]))
-                del aux
+                self._collect_encoder_aux(
+                    state.residual,
+                    tail if tail is not None and i < self.late_layer_start else None,
+                    dspark_aux_hidden_states,
+                )
             ctx = (
                 nullcontext()
                 if check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
@@ -5573,6 +5995,11 @@ class DeepseekV4ForCausalLM(
                 attn.wo_a.weight_scale_inv.format_ue8m0 = False
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        if not is_nextn:
+            for name in ("prefill_wo_a_graphs", "prefill_encoder_graphs"):
+                graphs = getattr(self.model, name, None)
+                if graphs is not None:
+                    graphs.clear()
         if self.wo_a_fp8:
             self._setup_fp8_wo_a_scales(is_nextn)
 

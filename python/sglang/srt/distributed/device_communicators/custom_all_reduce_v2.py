@@ -646,6 +646,63 @@ class CustomAllReduceV2:
     # All-reduce
     # ------------------------------------------------------------------
 
+    def hip_graph_route(self, inp: torch.Tensor) -> Optional[str]:
+        """Identify the existing ROCm route if it uses permanent device buffers.
+
+        Segmented graphs cannot register per-graph inputs or run a fallback
+        collective during capture. Keep dispatch unchanged, including the stock
+        inbox, push and staged ring routes used at different message sizes.
+        """
+        if (
+            not _is_hip
+            or self.disabled
+            or self._supports_graph_inputs
+            or self.forced_algo is not None
+            or _KERNEL_API_LOG_LEVEL
+            or not self.should_custom_ar(inp)
+        ):
+            return None
+        nbytes = inp.numel() * inp.element_size()
+        if self._inbox is not None:
+            two_shot = self._inbox.choose(nbytes)
+            if two_shot is not None:
+                return "inbox_2shot" if two_shot else "inbox_1shot"
+        plan = self._eager_plan(nbytes, inp.dtype)
+        if (
+            plan is not None
+            and not plan[2]
+            and plan[1]
+            in (
+                "1shot_push",
+                "2shot_push",
+                "hier_2shot_push",
+                "ring_simple",
+                "hier_ring_simple",
+            )
+        ):
+            return plan[1]
+        return None
+
+    def prepare_hip_graph_route(self, inp: torch.Tensor) -> Optional[str]:
+        """Resolve the bucket's stock kernel outside HIP stream capture."""
+        route = self.hip_graph_route(inp)
+        if route in ("1shot_push", "2shot_push"):
+            # The real-Q warmup may have used only the inbox.
+            self.obj
+        elif route in ("ring_simple", "hier_ring_simple"):
+            from sglang.kernels.ops.communication.ring_simple import (
+                get_hier_ring_simple_module,
+                get_ring_simple_module,
+            )
+
+            if route == "ring_simple":
+                get_ring_simple_module(inp.dtype, self.world_size)
+            else:
+                get_hier_ring_simple_module(
+                    inp.dtype, self._hier_ring._plane.num_accels
+                )
+        return route
+
     def uses_one_shot_push(self, nbytes: int) -> bool:
         """Use the normal algorithm policy, including explicit overrides."""
         if self.disabled or nbytes <= 0 or nbytes % 16 or nbytes > self._max_push_size:
