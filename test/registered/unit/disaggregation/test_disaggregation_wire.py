@@ -46,6 +46,7 @@ from sglang.srt.disaggregation.common.staging_buffer import (
 )
 from sglang.srt.disaggregation.common.staging_handler import (
     DecodeStagingHandler,
+    StagingManagerMixin,
     handle_staging_req,
 )
 from sglang.srt.disaggregation.common.utils import (
@@ -3088,6 +3089,89 @@ class TestStagingScatterLifecycle(CustomTestCase):
 
         allocator.assign.assert_not_called()
         self.assertFalse(any(info[0] >= 0 for info in receiver.chunk_staging_infos))
+
+    @patch("sglang.srt.disaggregation.common.staging_buffer.StagingBuffer")
+    def make_staging_manager(self, staging_buffer):
+        """A decode-side manager wired to a real handler and ring allocator."""
+        room = 7
+        staging_buffer.return_value.data_ptr = 0
+        allocator = StagingAllocator(1 << 20, "cpu", 0)
+        receiver = SimpleNamespace(
+            chunk_staging_infos=[],
+            prefill_info=SimpleNamespace(attn_tp_size=4),
+            bootstrap_infos=[],
+        )
+        decode_req = SimpleNamespace(
+            kv_receiver=receiver,
+            req=SimpleNamespace(kv=SimpleNamespace(cache_protected_len=0)),
+        )
+        context = SimpleNamespace(
+            allocator=allocator,
+            room_receivers={room: receiver},
+            room_bootstrap={},
+        )
+        handler = DecodeStagingHandler(
+            kv_manager=SimpleNamespace(_staging_ctx=context),
+            staging_allocator=allocator,
+            kv_buffer_info={
+                "k_buffers": [SimpleNamespace(device=torch.device("cpu", 0))],
+                "page_size": 64,
+            },
+            decode_tp=2,
+            total_kv_heads=4,
+            tp_rank=0,
+            scheduler=None,
+        )
+        handler.register_decode_req(room, decode_req)
+        manager = StagingManagerMixin()
+        manager._staging_handler = handler
+        manager._staging_ctx = context
+        manager.kv_args = SimpleNamespace(
+            page_size=64, kv_item_lens=[4096, 4096], total_kv_head_num=4, engine_rank=0
+        )
+        manager.attn_tp_size = 2
+        req = StagingReq(room=room, chunk_idx=0, num_pages=3, session_id="peer")
+        return manager, handler, allocator, decode_req, req
+
+    def test_late_staging_req_after_receiver_nulled_keeps_decode_thread_alive(self):
+        """A STAGING_REQ after kv_receiver is nulled but before unregister must
+        not raise on decode_thread, and teardown must still free its slot."""
+        manager, handler, allocator, decode_req, req = self.make_staging_manager()
+        decode_req.kv_receiver = None
+
+        manager._handle_staging_req(req)
+        self.assertEqual(len(allocator.allocations), 1)
+
+        handler.unregister_decode_req(req.room)
+        self.assertEqual(allocator.allocations, {})
+
+    def test_staging_req_racing_room_teardown_does_not_leak_allocation(self):
+        """Teardown racing a STAGING_REQ allocation must not leak an alloc_id,
+        which would pin the staging ring watermark forever."""
+        manager, handler, allocator, _, req = self.make_staging_manager()
+        real_assign = allocator.assign
+        teardown_done = []
+
+        def assign_with_teardown(required):
+            # Teardown cannot slip in while the handler holds the room lock.
+            def try_teardown():
+                if not handler._staging_lifecycle.acquire(blocking=False):
+                    return
+                handler._staging_lifecycle.release()
+                handler.unregister_decode_req(req.room)
+                teardown_done.append(True)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(try_teardown).result(timeout=5)
+            return real_assign(required)
+
+        allocator.assign = assign_with_teardown
+        manager._handle_staging_req(req)
+        if not teardown_done:
+            handler.unregister_decode_req(req.room)
+
+        self.assertEqual(allocator.allocations, {})
+        self.assertEqual(allocator.alloc_order, [])
 
     @patch("sglang.srt.disaggregation.common.staging_handler.create_device_event")
     def test_unregister_waits_for_submit_to_publish_its_event(self, make_event):
