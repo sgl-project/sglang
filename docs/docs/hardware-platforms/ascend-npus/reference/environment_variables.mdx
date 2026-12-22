@@ -116,6 +116,10 @@ attention path for that worker. The DeepSeek-V4 NPU attention backend also honor
 for DFlash-family speculative decoding (DFlash/DSpark verify) without the kernel switches
 above, deriving all attention metadata from the device-side `seq_lens` instead.
 
+On Ascend 950 (A5) with DeepSeek-V4.1 static DSpark verification, set
+`SGLANG_NPU_DSV41_EARLY_VERIFY_METADATA=1` (default `0`) to capture target verify metadata
+preparation into a separate NPU glue graph and stage it on a side stream during draft replay.
+
 ## Experimental diffusion caching
 
 Set `SGLANG_CACHE_DIT_ADAPTIVE_RDT=1` to let Cache-DiT adjust its reuse threshold using TaylorSeer prediction errors. This requires TaylorSeer and a supported adapter. The default (`0`) keeps the configured threshold.

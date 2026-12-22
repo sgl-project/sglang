@@ -400,6 +400,77 @@ class TestSkipPrefilledInputs(CustomTestCase):
         self.assertEqual(self._copied(r), ([10, 11, 12], [100, 101, 102]))
 
 
+class TestEarlyVerifyMetadata(CustomTestCase):
+    @staticmethod
+    def _runner(**attrs):
+        return SimpleNamespace(**attrs)
+
+    def test_npu_glue_capture_failure_rebuilds_metadata_eagerly(self):
+        glue = mod.MetadataGlueGraph("npu")
+        backend = mock.Mock(attn_backend_list=None)
+        backend.requires_eager_metadata_for.return_value = False
+        batch = SimpleNamespace(forward_mode=mod.ForwardMode.TARGET_VERIFY)
+        with (
+            mock.patch.object(
+                torch, "device", return_value=SimpleNamespace(type="npu")
+            ),
+            mock.patch.object(torch, "npu", create=True) as npu,
+        ):
+            npu.graph.side_effect = RuntimeError("capture failed")
+            for _ in range(glue.NUM_WARMUP + 1):
+                glue.run(backend, batch, key=1)
+        self.assertTrue(glue.disabled)
+        self.assertFalse(glue.is_captured(1))
+        self.assertEqual(glue.eager, 1)
+        self.assertEqual(
+            backend.init_forward_metadata_out_graph.call_count, glue.NUM_WARMUP + 1
+        )
+
+    def test_early_verify_waits_and_checks_bucket_and_source_views(self):
+        from sglang.srt.model_executor.runner import metadata_glue_graph as mg
+
+        sources = {name: torch.arange(2) for name in mg.STAGED_VERIFY_SLOTS}
+        with (
+            mock.patch.object(mg, "create_device_stream"),
+            mock.patch.object(mg, "create_device_event"),
+            mock.patch.object(mg, "current_device_stream") as current,
+            mock.patch.object(mg, "device_stream_context"),
+            mock.patch.object(torch.Tensor, "record_stream"),
+        ):
+            glue = mg.MetadataGlueGraph(device="cpu")
+            glue._states[(2,)] = {"graph": mock.Mock(), "meta": []}
+            glue._states[(4,)] = {"graph": mock.Mock(), "meta": []}
+            runner = self._runner(_target_metadata_glue=True, _metadata_glue=glue)
+            for key, clone, expected in (
+                ((2,), False, True),
+                ((4,), False, False),
+                ((2,), True, False),
+            ):
+                glue.stage_replay(
+                    key=(2,),
+                    registry=mock.Mock(),
+                    slot_sources=dict(sources),
+                    after=mock.Mock(),
+                )
+                batch = SimpleNamespace(**sources)
+                if clone:
+                    batch.positions = batch.positions.clone()
+                slots = DecodeCudaGraphRunner._take_staged_inputs(
+                    runner,
+                    batch,
+                    raw_bs=key[0],
+                    bs=key[0],
+                    is_ragged=False,
+                    glue_key=key,
+                )
+                self.assertEqual(
+                    slots, mg.STAGED_VERIFY_SLOTS if expected else frozenset()
+                )
+                self.assertFalse(glue.take_staged(key=key, forward_batch=batch))
+            self.assertEqual(current.return_value.wait_event.call_count, 3)
+            self.assertEqual((glue.taken_ct, glue.rejected_ct), (1, 2))
+
+
 class TestInstalledRunnerClass(CustomTestCase):
     def test_an_installed_runner_class_wins(self):
         from sglang.srt.model_executor.model_runner import ModelRunner

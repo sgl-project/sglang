@@ -187,6 +187,10 @@ class AttentionBackend(ABC):
     def requires_eager_metadata_for(self, forward_mode: ForwardMode) -> bool:
         return self.requires_eager_metadata
 
+    def enable_target_verify_metadata_glue(self) -> bool:
+        """Move target verify prep out of the model graph if it is device-only."""
+        return False
+
     def glue_draft_metadata(self) -> str:
         """Empty if the draft prep may be captured into the metadata glue graph (host
         inputs constant per replay key), else the reason it may not."""
