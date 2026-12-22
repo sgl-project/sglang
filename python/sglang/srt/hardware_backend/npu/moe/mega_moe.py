@@ -7,7 +7,13 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.runtime_context import get_buffer, get_resources
+from sglang.srt.hardware_backend.npu.dsv4.fused_ops import get_dsv41_fused_op
+from sglang.srt.runtime_context import (
+    get_buffer,
+    get_context,
+    get_resources,
+    process_model_config,
+)
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
@@ -224,6 +230,30 @@ def _activation_args(config):
 
 def _prepare_inputs(x, ids, weights, capacity, is_arch35):
     rows, topk = ids.shape
+    prepare = get_dsv41_fused_op(x.device.type, "moe", "prepare_mega_moe_inputs")
+    model = (
+        process_model_config()
+        if prepare is not None and get_context().is_config_namespace_published("model")
+        else None
+    )
+    config = getattr(model, "hf_config", None)
+    if (
+        prepare is not None
+        and getattr(config, "model_type", None) == "deepseek_v41"
+        and x.ndim == 2
+        and x.shape[0] == rows
+        and 1 <= x.shape[1] <= 16384
+        and x.dtype == torch.bfloat16
+        and ids.dtype in (torch.int32, torch.int64)
+        and weights.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        and weights.shape == ids.shape
+        and x.device == ids.device == weights.device
+        and x.stride(1) == ids.stride(1) == weights.stride(1) == 1
+        and 1 <= topk <= 16
+        and rows <= 4096
+        and (is_arch35 or (type(capacity) is int and max(1, rows) <= capacity <= 4096))
+    ):
+        return prepare(x, ids, weights, capacity=None if is_arch35 else capacity)
     ids = ids.to(torch.int32).contiguous()
     weights = weights.float().contiguous()
     active = (ids >= 0).all(dim=-1) & (weights != 0).any(dim=-1)
