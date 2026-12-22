@@ -8,6 +8,8 @@ import http.server
 import io
 import ipaddress
 import os
+import select
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -283,6 +285,8 @@ def test_input_storage_modes_admit_identical_bytes(
 ):
     from PIL import Image
 
+    from sglang.srt.multimodal.media_budget import media_budget
+
     buffer = io.BytesIO()
     Image.new("RGB", (4, 4), "navy").save(buffer, format="PNG")
     data = buffer.getvalue()
@@ -311,6 +315,14 @@ def test_input_storage_modes_admit_identical_bytes(
         assert path.read_bytes() == data
         with Image.open(path) as decoded:
             assert decoded.getpixel((0, 0)) == (0, 0, 128)
+        with media_budget(2 * len(data) - 1):
+            upload = UploadFile(io.BytesIO(data), filename="first.png")
+            asyncio.run(utils.save_image_to_path(upload, str(Path(root) / "first.png")))
+            with pytest.raises(Exception, match="budget|download"):
+                asyncio.run(
+                    utils.save_image_to_path(source, str(Path(root) / "second"))
+                )
+            assert not list(Path(root).glob("second*"))
     assert path.exists() is persistent
 
 
@@ -1095,6 +1107,22 @@ def test_pinned_https_preserves_original_sni_host_and_redirect_policy(
     )
     port = server.server_port
     url = f"https://one.media.test:{port}/first"
+    targets = []
+
+    class Proxy(Handler):
+        def do_CONNECT(self):
+            targets.append(self.path)
+            with socket.create_connection(server.server_address, timeout=5) as origin:
+                self.send_response_only(200)
+                self.end_headers()
+                peers = {self.connection: origin, origin: self.connection}
+                while readable := select.select(list(peers), [], [], 5)[0]:
+                    for source in readable:
+                        data = source.recv(65536)
+                        if not data:
+                            return
+                        peers[source].sendall(data)
+
     try:
         assert media_io.get_image_bytes(url) == body
         saved = asyncio.run(utils._save_url_image_to_path(url, str(tmp_path / "saved")))
@@ -1107,10 +1135,24 @@ def test_pinned_https_preserves_original_sni_host_and_redirect_policy(
             media_io.get_image_bytes(f"https://other.media.test:{port}/image.png")
         monkeypatch.setenv("no_proxy", "")
         monkeypatch.setenv("NO_PROXY", "")
-        monkeypatch.setenv("https_proxy", "http://proxy.media.test:3000")
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+            proxy_thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+            proxy_thread.start()
+            try:
+                monkeypatch.setenv(
+                    "https_proxy", f"http://127.0.0.1:{proxy.server_port}"
+                )
+                assert media_io.get_image_bytes(url) == body
+            finally:
+                proxy.shutdown()
+                proxy_thread.join()
+        assert targets == [f"127.0.0.1:{port}"] * 2
+        assert seen[-2:] == [f"one.media.test:{port}", f"two.media.test:{port}"]
+        assert names[-2:] == ["one.media.test", "two.media.test"]
+        monkeypatch.setenv("https_proxy", "socks5://proxy.media.test:3000")
         with pytest.raises(ValueError, match="direct route"):
             media_io.get_image_bytes(url)
-        assert len(seen) == 4
+        assert len(seen) == 6
     finally:
         media_io.configure_media_url_security(*previous)
         server.shutdown()
