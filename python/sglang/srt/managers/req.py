@@ -1537,10 +1537,12 @@ class Req(ReqDllmMixin):
     @cached_property
     def _incremental_stop_regex(self) -> Optional[IncrementalStopRegex]:
         params = self.sampling_params
+        # The incremental decoder assumes the entire output is searchable.
         if (
             not params.stop_strs
             and len(params.stop_regex_strs) == 1
             and params.stop_regex_max_len >= MAX_LEN
+            and not params.ignore_stop_in_reasoning
         ):
             return IncrementalStopRegex.create(
                 params.stop_regex_strs[0], self.tokenizer

@@ -463,6 +463,46 @@ class TestIncrementalStopRegex(CustomTestCase):
                 self.assertEqual(req.finished_reason.matched, pattern)
                 self.assertEqual(req.finished_len, len(prefix) + 1)
 
+    @patch.object(tiktoken, "Encoding", _CountingEncoding)
+    def test_ignore_stop_in_reasoning_skips_regex_decode(self):
+        """A digit in hidden reasoning must not trigger repeated prefix scans."""
+        req = _byte_req(
+            r"\d+",
+            ignore_stop_in_reasoning=True,
+            initial_reasoning_state=InitialReasoningState.OPEN,
+        )
+        cfg = _make_model_config(think_end_ids=[THINK_END_ID])
+        hidden = b"1XXX"
+        for token in hidden:
+            req.output_ids.append(token)
+            update_req_reasoning_tokens(req, token, cfg)
+            req.update_finish_state()
+        self.assertFalse(req.finished())
+        self.assertEqual(req.tokenizer.tokenizer.decoded_tokens, 0)
+
+        chunk = [THINK_END_ID, ord("7"), ord("X")]
+        req.output_ids.extend(chunk)
+        update_req_reasoning_tokens(req, chunk, cfg)
+        req.update_finish_state(new_accepted_len=len(chunk))
+        self.assertEqual(req.finished_len, len(hidden) + 2)
+        self.assertEqual(req.finished_reason.matched_text, "7")
+
+    def test_ignore_stop_in_reasoning_decodes_answer_independently(self):
+        """A hidden lead byte must not complete a character in the answer."""
+        req = _byte_req(
+            r"\ufffd+",
+            ignore_stop_in_reasoning=True,
+            initial_reasoning_state=InitialReasoningState.OPEN,
+        )
+        # Split the UTF-8 bytes of U+0663 at a synthetic reasoning boundary.
+        cfg = _make_model_config(think_end_ids=[0xD9])
+        for token in (0xD9, 0xA3):
+            req.output_ids.append(token)
+            update_req_reasoning_tokens(req, token, cfg)
+            req.update_finish_state()
+        self.assertEqual(req.finished_len, 2)
+        self.assertEqual(req.finished_reason.matched_text, "\ufffd")
+
     def test_hf_no_match_decode_work(self):
         """ByteLevel requests must not decode every growing prefix on misses."""
         decode, id_to_token = Tokenizer.decode, Tokenizer.id_to_token
