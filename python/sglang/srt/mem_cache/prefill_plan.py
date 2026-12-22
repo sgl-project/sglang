@@ -102,7 +102,8 @@ class PrefillCuts(msgspec.Struct, frozen=True, kw_only=True):
         ):
             branch_grid = mamba_checkpoint_grid(tree_cache.page_size)
 
-        # An exact fill can leave a chunk off the page grid.
+        # Exact fill can leave a chunk off the page grid. Shared state
+        # checkpoints and some batch-invariant kernels need page-aligned ends.
         return cls(
             page_size=page_size,
             grid=grid,
@@ -158,7 +159,9 @@ class PrefillCuts(msgspec.Struct, frozen=True, kw_only=True):
         limit: int,
         alignment: int | None,
     ) -> int:
-        """Resolve a truncated first extend after the budget caps it."""
+        """The caller supplies a limit below the remaining input, including
+        any window cap. Even an exact fill must stay within that limit.
+        """
         page_size = self.page_size
         if not self.exact_fill:
             limit = limit // page_size * page_size

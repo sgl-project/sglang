@@ -12,7 +12,7 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.mamba.sconv_tracking import exact_track_seqlen
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.mem_cache.kv.track_slots import upload_track_metadata
 
 if TYPE_CHECKING:
     from sglang.srt.configs.mamba_utils import SnapshotGrid
@@ -31,8 +31,8 @@ def encode_track_seqlen(
         return -1
     if row.origin == "streaming":
         return exact_track_seqlen(row.depth)
-    if row.origin == "extend" and row.depth == snapshots.last_complete(
-        req.prefix_len, req.extend_end
+    if row.origin == "extend" and snapshots.is_last_complete(
+        row.depth, prefix=req.prefix_len, end=req.extend_end
     ):
         # An aligned end selects the final state. A partial last chunk
         # selects the snapshot immediately before it.
@@ -60,8 +60,8 @@ def build_prefill_track_metadata(
     return PrefillTrackMetadata(
         mask,
         lengths,
-        async_h2d(mask, dtype=torch.bool, device=device),
-        async_h2d(lengths, dtype=torch.int64, device=device),
+        upload_track_metadata(mask, dtype=torch.bool, device=device),
+        upload_track_metadata(lengths, dtype=torch.int64, device=device),
     )
 
 

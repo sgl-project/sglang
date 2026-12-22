@@ -17,7 +17,11 @@ from sglang.srt.runtime_context import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+    from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+    from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 
 
 def prefill_checkpoint_boundary(
@@ -100,7 +104,7 @@ def _select_checkpoint(
         # A page or bidirectional cap before the last complete state also
         # limits the branch. Otherwise a fork may lie anywhere in the extend.
         if branch is not None and (
-            branch <= depth or depth == snapshots.last_complete(prefix, end)
+            branch <= depth or snapshots.is_last_complete(depth, prefix=prefix, end=end)
         ):
             depth = branch
             origin = "branch"
@@ -110,7 +114,12 @@ def _select_checkpoint(
 
 
 def prepare_checkpoint(
-    req: Req, *, tree_page: int, snapshots: SnapshotGrid, pool, allocator
+    req: Req,
+    *,
+    tree_page: int,
+    snapshots: SnapshotGrid,
+    pool: ReqToTokenPool,
+    allocator: BaseTokenToKVPoolAllocator,
 ) -> PrefillCheckpoint:
     row = _select_checkpoint(req, tree_page=tree_page, snapshots=snapshots)
     if row.depth is not None:
@@ -135,7 +144,12 @@ class PrefillCheckpoints(msgspec.Struct, frozen=True):
 
 
 def prepare_prefill_checkpoints(
-    reqs: list[Req], *, tree_cache, model_config, pool, allocator
+    reqs: list[Req],
+    *,
+    tree_cache: BasePrefixCache,
+    model_config: ModelConfig,
+    pool: ReqToTokenPool,
+    allocator: BaseTokenToKVPoolAllocator,
 ) -> PrefillCheckpoints | None:
     """Bind only the extends that actually made it into the batch."""
     if not get_exec().mamba.enable_mamba_extra_buffer:
