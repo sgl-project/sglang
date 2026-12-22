@@ -374,6 +374,49 @@ sglang serve \
   --watchdog-timeout 1800
 ```
 
+### MI300X FP8 deployment with the AMD monokernel
+
+Official FP8 checkpoint `zai-org/GLM-5.3` with EAGLE MTP, an FP8 E4M3 KV cache, and the AMD monokernel on one 8×MI300X node: TP8·EP1 with GPU-resident KV at concurrency 1 and 2. **Validation in progress:** the gfx942 monokernel is [sgl-amd-mono#351](https://github.com/sgl-project/sgl-amd-mono/pull/351), which no released image carries yet, and InferenceX has no MI300X configuration for this model.
+
+{/* TODO before this leaves Draft: (1) name the first lmsysorg/sglang-rocm MI30x image whose SGLang pins an sgl-amd-mono commit that contains #351 (after #351 merges, the plugin pin is bumped and the image is rebuilt); (2) quote the AgentX numbers of #351 at concurrency 1 and 2 in the Measured item. */}
+
+- **Monokernel.** `--enable-amd-monokernel` runs the target model's verify step on the gfx942 monokernel: all 78 decoder layers and the tail (the final norm and the LM head). With sgl-amd-mono#351 that is the steps of one or two running requests (4 or 8 tokens a step); [sgl-amd-mono#358](https://github.com/sgl-project/sgl-amd-mono/pull/358), stacked on it, adds the steps of three or four requests (12 or 16 tokens a step). The NextN draft's steps and larger verify steps take the normal forward, so the kernel serves fewer steps as concurrency grows. It serves TP8 and the FP8 block-128 checkpoint.
+- **Measured.** Measured in sgl-amd-mono#351, a draft: InferenceX's AgentX harness at concurrency 1 and 2 on 8×MI300X. The numbers are quoted here when that PR is ready for review; treat the recipe as provisional until then.
+- **KV cache.** Keep `--kv-cache-dtype fp8_e4m3`, the cache the AgentX runs used. The gfx942 monokernel also accepts the BF16 cache: the plugin's server tests check its verify steps layer by layer on it, and no benchmark has run with it.
+- **Container image.** Use an `lmsysorg/sglang-rocm` MI30x image whose SGLang pins an sgl-amd-mono commit that contains #351, and #358 for the steps of three or four requests (the image tag will be named here once that image is built). With an earlier image leave the flag out: its plugin has no gfx942 kernels for this model.
+
+`--max-running-requests` and `--cuda-graph-max-bs-decode` stay at 80, as in the [MI355X recipe](#mi355x-fp8-deployment-with-the-amd-monokernel).
+
+```bash TP8·EP1 (concurrency 1–2)
+SGLANG_OPT_USE_TOPK_V2=false \
+SGLANG_DSA_FUSE_TOPK=true \
+SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python \
+SGLANG_USE_AITER=1 \
+HSA_ENABLE_SDMA=0 \
+SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D=1 \
+sglang serve \
+  --model-path zai-org/GLM-5.3 \
+  --trust-remote-code \
+  --tp 8 \
+  --ep-size 1 \
+  --dsa-prefill-backend triton \
+  --dsa-decode-backend triton \
+  --kv-cache-dtype fp8_e4m3 \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 3 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 \
+  --enable-amd-monokernel \
+  --mem-fraction-static 0.85 \
+  --chunked-prefill-size 32768 \
+  --cuda-graph-backend-prefill breakable \
+  --max-running-requests 80 \
+  --cuda-graph-max-bs-decode 80 \
+  --reasoning-parser auto \
+  --tool-call-parser auto \
+  --watchdog-timeout 1800
+```
+
 ## 1. Model Introduction
 
 **GLM-5.3** is Z.ai's flagship Mixture-of-Experts model built on **DeepSeek Sparse Attention (DSA)**: a lightning indexer selects a sparse set of key tokens per query (top-2048), so attention cost stays near-constant as context grows. It keeps the same base architecture while updating post-training for complex coding and long-horizon tasks. It ships in two precisions — **FP8** (`zai-org/GLM-5.3`) and full **BF16** (`zai-org/GLM-5.3-BF16`) — both with **78 transformer layers**, **256 routed experts** (8 active per token), a **1M-token context window**, and a single **MTP (Multi-Token Prediction)** layer for built-in EAGLE-style speculative decoding. FP8 is the recommended deployment; BF16 (~1.5 TB) needs an 8×B300 node or a multi-node setup. For Blackwell, RadixArk publishes an **experimental NVFP4** build (`RadixArk/GLM-5.3-NVFP4`, Model Optimizer) that quantizes only the routed experts' linear weights and activations to 4-bit (attention, shared experts, dense layers, MTP, embeddings, and the LM head stay unquantized), cutting the weight footprint to ~0.45 TB so a 4-GPU GB300 node can serve it with TP4. **The NVFP4 cells are experimental** — benchmark data (accuracy / throughput) is still pending; treat them as provisional until the benchmark cards fill in.
@@ -421,7 +464,7 @@ sglang serve \
 - **Chunked-prefill size is regime-dependent.** For long-input balanced workloads, start with `--chunked-prefill-size 32768` and tune it together with `--max-running-requests` for your input length and KV capacity. Keep the default chunked-prefill size for the high-throughput recipe unless profiling shows that prefill is the bottleneck.
 
 - **AMD GPUs (MI300X / MI325X / MI355X).** FP8 (`zai-org/GLM-5.3`) runs single-node at `tp=8` on all three. BF16 (`zai-org/GLM-5.3-BF16`, ~1.51 TB) only fits single-node on **MI325X** (2 TB HBM) and **MI355X** (2.3 TB); **MI300X** (1.5 TB) cannot hold the BF16 weights plus KV cache on one node, so use FP8 there. Use the DSA tilelang backend (`--dsa-prefill-backend tilelang --dsa-decode-backend tilelang`) and add `--chunked-prefill-size 131072` plus `--watchdog-timeout 1200` (20 min for weight loading). GLM-5.3 and DeepSeek-V3.2 share the same model structure; for other DSA / HiSparse tips see the [DeepSeek-V3.2 cookbook](../DeepSeek/DeepSeek-V3_2).
-- **MTP / EAGLE speculative decoding on AMD.** On MI355X, the FP8 low-latency Deploy cell serves EAGLE with 3 steps, top-k 1, and 4 draft tokens, as the [MI355X FP8 agentic recipe](#mi355x-fp8-deployment-with-the-amd-monokernel) does. The Playground's 1-1-2 and 5-1-6 presets also run on the MI355X FP8 cells, except 5-1-6 on the high-throughput cell, which runs out of memory at startup. The [MI355X MXFP4 AgentX commands](#mi355x-deployment-measured-with-semianalysis-inferencex) run five-step EAGLE at TP4·EP4 and EAGLE 3/1/4 with the monokernel at TP8·EP1, on `lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261120`. The other AMD Deploy cells serve without MTP, and MTP is not validated with the BF16 checkpoint or on MI300X / MI325X.
+- **MTP / EAGLE speculative decoding on AMD.** On MI355X, the FP8 low-latency Deploy cell serves EAGLE with 3 steps, top-k 1, and 4 draft tokens, as the [MI355X FP8 agentic recipe](#mi355x-fp8-deployment-with-the-amd-monokernel) does. The Playground's 1-1-2 and 5-1-6 presets also run on the MI355X FP8 cells, except 5-1-6 on the high-throughput cell, which runs out of memory at startup. The [MI355X MXFP4 AgentX commands](#mi355x-deployment-measured-with-semianalysis-inferencex) run five-step EAGLE at TP4·EP4 and EAGLE 3/1/4 with the monokernel at TP8·EP1, on `lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261120`. The other AMD Deploy cells serve without MTP. MTP is not validated with the BF16 checkpoint or on MI325X; on MI300X it has run only in the [MI300X FP8 agentic recipe](#mi300x-fp8-deployment-with-the-amd-monokernel), whose validation is in progress.
 
 ## 3. Advanced Usage
 
