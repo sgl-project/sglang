@@ -2038,7 +2038,12 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             return OutputBatch(error=str(e))
 
     def release_memory_occupation(self) -> dict:
-        return self._get_memory_occupation().release_memory_occupation()
+        result = self._get_memory_occupation().release_memory_occupation()
+        if self.pipeline is not None and result.get("success"):
+            self._drop_breakable_cuda_graphs(
+                "weights moved by release_memory_occupation"
+            )
+        return result
 
     def resume_memory_occupation(self) -> dict:
         if self.memory_occupation is None:
