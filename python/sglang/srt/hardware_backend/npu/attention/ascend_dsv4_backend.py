@@ -28,6 +28,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     Dsv41PrefillGraphMetadata,
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
+from sglang.srt.hardware_backend.npu.dsv4.fused_ops import get_dsv41_fused_op
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -38,6 +39,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import DSV4OutCacheLoc
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyMode,
@@ -188,6 +190,27 @@ def _dsv41_a3_ops():
         indexer=lightning_indexer_v2,
         sparse_indexer=sparse_lightning_indexer,
     )
+
+
+def _mask_dsv41_a3_output(output, slots, page_size):
+    """Only mutate fresh A3 attention output when capturing a supported graph."""
+    if (
+        get_is_capture_mode()
+        and output.ndim == 3
+        and output.dtype in (torch.bfloat16, torch.float16)
+        and output.is_contiguous()
+        and slots.shape == (output.shape[0],)
+        and slots.dtype in (torch.int32, torch.int64)
+        and slots.is_contiguous()
+        and slots.device == output.device
+    ):
+        clear = get_dsv41_fused_op(
+            output.device.type, "attention", "zero_invalid_attention_rows_"
+        )
+        if clear is not None:
+            clear(output, slots, min_valid_slot=page_size)
+            return output
+    return output.masked_fill((slots < page_size)[:, None, None], 0)
 
 
 @functools.cache
@@ -2385,11 +2408,8 @@ class LowRatioCompressAscendBackendMixin:
             )
             # Padded graph rows have no real cache slot, even if an operator
             # leaves the result of a zero-length request unspecified.
-            live = (
-                forward_batch.out_cache_loc.reshape(-1)[: attention_q.shape[0]]
-                >= self.page_size
-            )
-            attn_out = attn_out.masked_fill(~live[:, None, None], 0)
+            slots = forward_batch.out_cache_loc.reshape(-1)[: attention_q.shape[0]]
+            attn_out = _mask_dsv41_a3_output(attn_out, slots, self.page_size)
             if attn_out.shape[0] < q.shape[0]:
                 attn_out = F.pad(
                     attn_out, (0, 0, 0, 0, 0, q.shape[0] - attn_out.shape[0])

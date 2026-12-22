@@ -4057,6 +4057,59 @@ class TestRefreshGraphDs41(CustomTestCase):
 
 
 class TestForwardLowRatioAttention(CustomTestCase):
+    def test_a3_graph_clears_invalid_rows_before_restoring_padding(self):
+        backend = self._lr_backend()
+        _fm(backend).kernel_metadata = {"win_metadata": object()}
+        slots = torch.tensor([15, 16, 32], dtype=torch.int32)
+        output = torch.ones(2, 2, 8, dtype=torch.bfloat16)
+        output[0].fill_(float("nan"))
+        ops = SimpleNamespace(attention=MagicMock(return_value=(output, None)))
+
+        def clear(values, locations, *, min_valid_slot):
+            self.assertIs(values, output)
+            self.assertEqual(min_valid_slot, backend.page_size)
+            self.assertEqual(locations.tolist(), [15, 16])
+            values.masked_fill_((locations < min_valid_slot)[:, None, None], 0)
+
+        with (
+            patch.object(dsv4, "is_npu_arch35", return_value=False),
+            patch.object(dsv4, "_dsv41_a3_ops", return_value=ops),
+            patch.object(backend, "_dsv41_a3_query_tokens", return_value=2),
+            patch.object(backend, "_dsv41_a3_attention_kwargs", return_value={}),
+            patch.object(dsv4, "get_is_capture_mode", return_value=True),
+            patch.object(dsv4, "get_dsv41_fused_op", return_value=clear) as resolve,
+        ):
+            result = backend._forward_low_ratio_attention(
+                torch.zeros(3, 2, 8, dtype=torch.bfloat16),
+                SimpleNamespace(layer_id=0, scaling=0.1),
+                _fb(out_cache_loc=slots),
+                None,
+                0,
+            )
+        resolve.assert_called_once_with(
+            output.device.type, "attention", "zero_invalid_attention_rows_"
+        )
+        self.assertEqual(result.shape, (3, 2, 8))
+        self.assertEqual(result[:, 0, 0].tolist(), [0, 1, 0])
+
+    def test_a3_mask_fallback_keeps_input(self):
+        slots = torch.tensor([-1, 0, 15, 16])
+        output = torch.ones(4, 2, 8, dtype=torch.bfloat16)
+        for capturing, values, eligible in (
+            (False, output, False),
+            (True, output, True),
+            (True, output.float(), False),
+            (True, output.transpose(1, 2), False),
+        ):
+            with (
+                patch.object(dsv4, "get_is_capture_mode", return_value=capturing),
+                patch.object(dsv4, "get_dsv41_fused_op", return_value=None) as resolve,
+            ):
+                result = dsv4._mask_dsv41_a3_output(values, slots, 16)
+            self.assertEqual(resolve.called, eligible)
+            self.assertEqual(result[:, 0, 0].tolist(), [0, 0, 0, 1])
+            self.assertTrue(values.eq(1).all().item())
+
     def _lr_backend(self):
         backend = _lr_backend()
         pool = MagicMock()

@@ -33,6 +33,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     get_a3_c2_state_bank_count,
     pa_nd_num_pages,
 )
+from sglang.srt.hardware_backend.npu.dsv4.fused_ops import get_dsv41_fused_op
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
     DSV4IndexerBufferInfo,
@@ -114,10 +115,27 @@ class NPUDeepSeekV4SingleKVPool(DeepSeekV4SingleKVPool):
 def _write_dsv41_bf16_rows(buf, loc, cache):
     """Fixed-shape A3 scatter; page zero is reserved for padding, never live KV."""
     rows = buf.view(-1, 1, buf.shape[-1])
-    slots = loc.reshape(-1).long()
+    slots = loc.reshape(-1)
     values = cache.reshape(-1, 1, buf.shape[-1]).to(rows.dtype)
     if values.shape[0] != slots.shape[0]:
         raise ValueError("DeepSeek-V4.1 cache write requires one slot per token")
+    if (
+        rows.dtype == torch.bfloat16
+        and rows.shape[-1] in (128, 512)
+        and rows.shape[0] > 0
+        and rows.is_contiguous()
+        and slots.dtype in (torch.int32, torch.int64)
+        and slots.is_contiguous()
+        and values.stride(-1) == 1
+        and rows.device == slots.device == values.device
+    ):
+        store = get_dsv41_fused_op(
+            rows.device.type, "mem_cache", "store_padded_cache_rows"
+        )
+        if store is not None:
+            store(rows.squeeze(1), slots, values.squeeze(1))
+            return
+    slots = slots.long()
     # Keep replay shapes fixed. Duplicate padding writers all store zero.
     valid = slots > 0
     values = torch.where(valid[:, None, None], values, 0)

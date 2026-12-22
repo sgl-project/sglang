@@ -283,6 +283,39 @@ class TestNPUIndexerPool(CustomTestCase):
             )
             self.assertEqual(scatter.call_args.args[2].shape, (1, 1, 128))
 
+    def test_v41_bf16_write_uses_original_slots_and_row_views(self):
+        buf = torch.zeros(2, 4, 1, 128, dtype=torch.bfloat16)
+        slots = torch.tensor([-1, 0, 7], dtype=torch.int32)
+        cache = torch.ones(3, 136, dtype=torch.bfloat16)[:, :128]
+        with patch.object(pool_mod, "get_dsv41_fused_op") as resolve:
+            pool_mod._write_dsv41_bf16_rows(buf, slots, cache)
+        resolve.assert_called_once_with(
+            buf.device.type, "mem_cache", "store_padded_cache_rows"
+        )
+        resolve.return_value.assert_called_once()
+        dst, indices, values = resolve.return_value.call_args.args
+        self.assertEqual(dst.shape, (8, 128))
+        self.assertEqual(dst.data_ptr(), buf.data_ptr())
+        self.assertEqual(indices.data_ptr(), slots.data_ptr())
+        self.assertEqual(values.data_ptr(), cache.data_ptr())
+        self.assertEqual(values.stride(), cache.stride())
+        self.assertEqual(buf.count_nonzero().item(), 0)
+
+    def test_v41_bf16_write_fallback(self):
+        buf = torch.full((2, 4, 1, 512), 9, dtype=torch.bfloat16)
+        slots = torch.tensor([-1, 2, 0, 5, 7], dtype=torch.int32)
+        cache = (
+            torch.arange(5, dtype=torch.float32)[:, None].expand(5, 512).contiguous()
+        )
+        with patch.object(pool_mod, "get_dsv41_fused_op", return_value=None):
+            pool_mod._write_dsv41_bf16_rows(buf, slots, cache)
+        self.assertEqual(buf.view(8, 512)[:, 0].tolist(), [0, 9, 1, 9, 9, 3, 9, 4])
+        with patch.object(pool_mod, "get_dsv41_fused_op") as resolve:
+            pool_mod._write_dsv41_bf16_rows(buf, slots[1::2], cache[1::2])
+            with self.assertRaisesRegex(ValueError, "one slot"):
+                pool_mod._write_dsv41_bf16_rows(buf, slots, cache[:-1])
+            resolve.assert_not_called()
+
     def test_v41_a3_bf16_write_and_scale_guard(self):
         with patch.object(pool_mod, "is_npu_arch35", return_value=False):
             pool = self._make(DSV41NPUIndexerPool, use_fp4_indexer=False)
