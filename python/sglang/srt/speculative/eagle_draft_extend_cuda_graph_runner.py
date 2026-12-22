@@ -336,13 +336,14 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                     else ""
                 ),
             )
-        self.specialized_batches = self.draft_runtime.bind_extend_graphs(self)
-        self.attention_graph_variants = self.draft_runtime.graph_variants(
-            model_runner.model,
-            "draft_extend",
-            batch_sizes=self.specialized_batches,
+        self.attention_graph_variants, self.attention_variant_sizes = (
+            self.draft_runtime.graph_variants(
+                model_runner.model,
+                "draft_extend",
+                batch_sizes=self.draft_runtime.bind_extend_graphs(self),
+                attn_backend=self.attn_backend,
+            )
         )
-        self.attention_variant_sizes = self.specialized_batches
 
         self.in_graph_metadata_prep_done: Optional[torch.cuda.Event] = None
         self._runtime_optimization = (
