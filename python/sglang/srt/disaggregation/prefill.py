@@ -2371,10 +2371,19 @@ class SchedulerDisaggregationPrefillMixin:
                 )
 
             def _minimax_payload():
-                return minimax_index_transfer_pages(
-                    self.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :seq_len],
-                    page_size=page_size,
-                    prefix_len=req.disagg_decode_prefix_len,
+                prefix_len = req.disagg_decode_prefix_len
+                if (
+                    page_size <= 0
+                    or not 0 <= prefix_len <= seq_len
+                    or prefix_len % page_size
+                ):
+                    raise ValueError(
+                        "MiniMax transfer prefix must be in range and page-aligned"
+                    )
+                return state_page_indices(
+                    self.req_to_token_pool.req_to_token[
+                        req.kv.req_pool_idx, prefix_len:seq_len
+                    ]
                 )
 
             def _dsa_pages_payload():

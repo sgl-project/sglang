@@ -1560,7 +1560,9 @@ class HiCacheController:
 
     def _storage_batch_size(self) -> int:
         if getattr(self.storage_backend, "supports_fused_kv_get_v2", False):
-            return 64
+            # 40 pages x 4 workers keeps peak burst <=145 MiB/owner so 256 MiB
+            # Node1 SSD offload buffers stay overflow-free (zero prefix_shrank).
+            return 40
         return STORAGE_BATCH_SIZE
 
     def _storage_backup_batch_size(self) -> int:

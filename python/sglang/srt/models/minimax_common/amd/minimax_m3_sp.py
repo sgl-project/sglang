@@ -184,17 +184,26 @@ def _build_sub_forward_batches(fb, cuts, n_tokens: int):
             tok_off += q_len
         if not r_idx or sum(sub_ext) != (c1 - c0):
             return None
-        r_idx_t = torch.tensor(r_idx, dtype=torch.int64, device=dev)
+        pin = dev.type == "cuda"
+
+        def _h2d(vals, dtype):
+            if pin:
+                return torch.tensor(vals, dtype=dtype, pin_memory=True).to(
+                    dev, non_blocking=True
+                )
+            return torch.tensor(vals, dtype=dtype, device=dev)
+
+        r_idx_t = _h2d(r_idx, torch.int64)
         subs.append(
             _SubForwardBatch(
                 fb,
                 out_cache_loc=out_loc[s].contiguous(),
                 req_pool_indices=req_pool.index_select(0, r_idx_t).to(req_dtype),
-                extend_seq_lens=torch.tensor(sub_ext, dtype=ext_dtype, device=dev),
+                extend_seq_lens=_h2d(sub_ext, ext_dtype),
                 extend_seq_lens_cpu=sub_ext,
-                extend_prefix_lens=torch.tensor(sub_pref, dtype=pref_dtype, device=dev),
+                extend_prefix_lens=_h2d(sub_pref, pref_dtype),
                 extend_prefix_lens_cpu=sub_pref,
-                seq_lens=torch.tensor(sub_seq, dtype=seq_dtype, device=dev),
+                seq_lens=_h2d(sub_seq, seq_dtype),
                 seq_lens_cpu=torch.tensor(sub_seq, dtype=seq_cpu.dtype, device=seq_cpu.device),
                 extend_num_tokens=c1 - c0,
             )
