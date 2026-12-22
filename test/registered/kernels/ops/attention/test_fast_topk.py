@@ -129,6 +129,55 @@ def test_fast_topk_negative_and_zero(topk):
     _check_topk_values(score, lengths, indices, topk, None)
 
 
+@pytest.mark.parametrize("topk", [512, 2048])
+@pytest.mark.parametrize("batch,length", [(1, 65536), (4, 65536), (4, 131072)])
+def test_fast_topk_multi_cta_long_rows(topk, batch, length):
+    torch.manual_seed(0)
+    score = torch.randn(batch, length, dtype=torch.float32, device="cuda")
+    lengths = torch.tensor(
+        [length - b * 137 for b in range(batch)], dtype=torch.int32, device="cuda"
+    )
+
+    indices = fast_topk(score, lengths, topk)
+    _check_topk_values(score, lengths, indices, topk, None)
+    for b in range(batch):
+        assert indices[b].unique().numel() == topk
+
+
+@pytest.mark.parametrize("topk", [512, 2048])
+def test_fast_topk_multi_cta_mixed_unaligned_and_duplicates(topk):
+    torch.manual_seed(1)
+    score = torch.randn(6, 70000, dtype=torch.float32, device="cuda")
+    row_starts = torch.tensor([0, 1, 2, 3, 7, 15], dtype=torch.int32, device="cuda")
+    lengths = torch.tensor(
+        [100, topk, 3000, 8192, 8193, 65536], dtype=torch.int32, device="cuda"
+    )
+    indices = fast_topk(score, lengths, topk, row_starts=row_starts)
+    _check_topk_values(score, lengths, indices, topk, row_starts)
+
+    # Heavy duplicates on long rows exercise the eq_total > smem fallback path.
+    dup = torch.randint(0, 3, (4, 65536), dtype=torch.float32, device="cuda")
+    dup_lens = torch.full((4,), 65536, dtype=torch.int32, device="cuda")
+    dup_idx = fast_topk(dup, dup_lens, topk)
+    _check_topk_values(dup, dup_lens, dup_idx, topk, None)
+
+
+def test_fast_topk_multi_cta_cuda_graph_dynamic_lengths():
+    torch.manual_seed(2)
+    score = torch.randn(4, 131072, dtype=torch.float32, device="cuda")
+    lengths = torch.full((4,), 65536, dtype=torch.int32, device="cuda")
+    fast_topk(score, lengths, 512)  # warmup
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = fast_topk(score, lengths, 512)
+
+    for dyn_len in (128, 512, 4096, 8192, 65536, 131072):
+        lengths.fill_(dyn_len)
+        graph.replay()
+        _check_topk_values(score, lengths, out, 512, None)
+
+
 if __name__ == "__main__":
     import sys
 
