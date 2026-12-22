@@ -16,9 +16,26 @@
 namespace sglang {
 
 #ifdef USE_ROCM
-constexpr int WARP_SIZE = 64;
+// Physical wavefront width of the build target: 64 on CDNA, 32 on RDNA. The
+// host pass cannot infer it from __AMDGCN_WAVEFRONT_SIZE__ (hipcc reports 64
+// for an RDNA target there), so the loader passes it and the device pass
+// checks it against the compiler's value.
+#ifndef SGL_HISPARSE_WAVE_SIZE
+#define SGL_HISPARSE_WAVE_SIZE 64
+#endif
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE__)
+static_assert(
+    SGL_HISPARSE_WAVE_SIZE == __AMDGCN_WAVEFRONT_SIZE__, "SGL_HISPARSE_WAVE_SIZE must match the target wavefront size");
+#endif
+constexpr int WARP_SIZE = SGL_HISPARSE_WAVE_SIZE;
+static_assert(WARP_SIZE == 32 || WARP_SIZE == 64);
+#if WARP_SIZE == 32
+using BallotMask = uint32_t;
+constexpr BallotMask FULL_WARP_MASK = 0xFFFFFFFFu;
+#else
 using BallotMask = uint64_t;
 constexpr BallotMask FULL_WARP_MASK = 0xFFFFFFFFFFFFFFFFull;
+#endif
 #else
 constexpr int WARP_SIZE = 32;
 using BallotMask = unsigned int;
@@ -368,7 +385,9 @@ __device__ __forceinline__ void transfer_item_warp(int32_t lane_id, const void* 
 #endif
 
 __device__ __forceinline__ int first_set_lane(BallotMask mask) {
-#ifdef USE_ROCM
+#if defined(USE_ROCM) && WARP_SIZE == 32
+  return __ffs(mask) - 1;
+#elif defined(USE_ROCM)
   // uint64_t (unsigned long) converts equally to HIP's __ffsll overloads
   // (unsigned long long) and (long long); pin the call to the unsigned one.
   return __ffsll(static_cast<unsigned long long>(mask)) - 1;
