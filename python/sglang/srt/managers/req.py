@@ -860,6 +860,14 @@ class Req(ReqDllmMixin):
         return len(self.origin_input_ids) + len(self.output_ids)
 
     @property
+    def blocks_cache_flush(self) -> bool:
+        """A continuation can depend on session state before it borrows a row."""
+        return self.kv.holds_kv or (
+            self.eviction_request is not None
+            and self.eviction_request.physical_start > 0
+        )
+
+    @property
     def resumable_by_rebootstrap(self) -> bool:
         """A rebootstrap recomputes the KV from token ids alone."""
         return (

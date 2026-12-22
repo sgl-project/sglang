@@ -14,6 +14,7 @@ from sglang.test.test_utils import (
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers import mm_schedule
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
@@ -29,15 +30,17 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
+from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.session.attention_eviction import AttentionEvictionState
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def _make_req(is_retracted: bool, holds_kv: bool = False) -> MagicMock:
-    req = MagicMock()
+def _make_req(is_retracted: bool, holds_kv: bool = False) -> Req:
+    req = Req("waiting", "", [1], SamplingParams(max_new_tokens=1))
     req.is_retracted = is_retracted
-    # Retracted and never-scheduled requests hold no request row.
-    req.kv.holds_kv = holds_kv
+    if holds_kv:
+        req.kv.req_pool_idx = 0
     return req
 
 
@@ -111,6 +114,22 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
 
         self.assertFalse(scheduler.flush_cache())
         scheduler.tree_cache.reset.assert_not_called()
+
+    def test_paused_flush_protects_rowless_continuation_with_empty_tail(self):
+        scheduler = self._new_scheduler()
+        req = _make_req(is_retracted=False)
+        scheduler.waiting_queue = [req]
+        for consumed in (128, 0):
+            state = AttentionEvictionState(physical_tokens=consumed)
+            req.eviction_request = state.prepare(
+                [1], [[consumed]] * 3, evict_to=None, prefill_only=False
+            )
+            self.assertEqual(req.eviction_request.previous_committed_len, 0)
+            self.assertFalse(req.kv.holds_kv)
+            self.assertEqual(scheduler.flush_cache(empty_cache=False), consumed == 0)
+            if consumed:
+                scheduler.tree_cache.reset.assert_not_called()
+        scheduler.tree_cache.reset.assert_called_once()
 
     def test_flush_refuses_dllm_block_between_overlap_steps(self):
         scheduler = self._new_scheduler()
