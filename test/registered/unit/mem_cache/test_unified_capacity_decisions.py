@@ -3,16 +3,16 @@ a violation, and the prefill budget's token-count questions price demands instea
 
 import unittest
 from array import array
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_prefill_memory_budget import (
     _cache,
+    _dllm_admission,
     _shared_allocator,
 )
 
 from sglang.srt.environ import InvariantCheckLevel, envs
-from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
 )
@@ -167,21 +167,25 @@ class TestDllmBlockWaitsWhenNoneFits(CustomTestCase):
     so the request waits instead of being staged."""
 
     def test_a_full_pool_leaves_no_block(self):
-        allocator = _shared_allocator()
-        budget = create_prefill_budget(allocator, _cache())
+        allocator = _shared_allocator(pool_tokens=64)
+        adder = _dllm_admission(allocator, _cache(), block_size=64).adder
+        req = SimpleNamespace(
+            prefix_len=0,
+            full_untruncated_fill_ids=[0] * 64,
+            kv=SimpleNamespace(req_pool_idx=None),
+        )
+
+        def limit(*, reuses_kv=False):
+            return adder.memory_budget.block_limit(
+                req, compute_tokens=128, width=64, aligned=True, reuses_kv=reuses_kv
+            )
+
+        self.assertEqual(limit(), 64)
         while allocator.alloc(4) is not None:
             pass
-        self.assertEqual(budget.largest_chunk_tokens(64), 0)
-        adder = SimpleNamespace(
-            memory_budget=budget,
-            dllm_config=SimpleNamespace(requires_separate_context_encoding=False),
-            rem_dllm_tokens=64,
-            dllm_block_size=64,
-        )
-        adder._get_dllm_remain_tokens_by_demand = MethodType(
-            PrefillAdder._get_dllm_remain_tokens_by_demand, adder
-        )
-        self.assertEqual(PrefillAdder._get_dllm_remain_tokens(adder), 0)
+        self.assertEqual(adder.memory_budget.largest_chunk_tokens(64), 0)
+        self.assertEqual(limit(), 0)
+        self.assertEqual(limit(reuses_kv=True), 64)
 
 
 class TestPlainTreeReclaimsADemand(CustomTestCase):

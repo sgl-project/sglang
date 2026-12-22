@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from array import array
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Optional
@@ -129,26 +130,22 @@ class StreamingSession:
 
         req = params.req
 
-        # [NPU] Below one aligned page, drop the slot's KV and fully prefill.
-        if is_npu() and self.cache.page_size > 1:
-            expected_prefix_len = min(slot.kv.kv_committed_len, len(params.key))
-            aligned_prefix_len = (
-                expected_prefix_len // self.cache.page_size
-            ) * self.cache.page_size
-            if (
-                aligned_prefix_len < slot.kv.cache_protected_len
-                or aligned_prefix_len == 0
-            ):
-                # Release KV to avoid leak and fallback to full prefill.
-                # req remains unassigned, so alloc_for_extend treats it as new.
-                self.release_session(req.session.session_id)
-                return None
+        # A turn can end inside a block even when the next key is aligned.
+        # Check logical history before the NPU page rewind. A partial
+        # bidirectional block, unlike a partial page, is not a valid hit.
+        hit = min(slot.kv.kv_committed_len, len(params.key))
+        block = req.prefix_match_alignment
+        page = self.cache.page_size if is_npu() else 1
+        alignment = math.lcm(block, page)
+        prefix_len = hit // alignment * alignment
+        if alignment > 1 and (
+            prefix_len == 0 or prefix_len < slot.kv.cache_protected_len
+        ):
+            self.release_session(req.session.session_id)
+            return None
+        history_len = prefix_len if block > 1 else hit
 
-        # token_ids = get_fill_ids()[:input_len-1] (1-token logit reserve
-        # already applied). min handles retract retry where committed_len
-        # can exceed len(token_ids) by 1.
-        prefix_len = min(slot.kv.kv_committed_len, len(params.key))
-        if req.eviction_request is not None and prefix_len != slot.kv.kv_committed_len:
+        if req.eviction_request is not None and history_len != slot.kv.kv_committed_len:
             raise RuntimeError(
                 "Attention eviction cannot rewind consumed recurrent history."
             )
@@ -156,7 +153,7 @@ class StreamingSession:
         resumes_from_checkpoint = (
             req.eviction_request is None and self._resumes_from_checkpoint(slot.kv)
         )
-        if resumes_from_checkpoint and slot.kv.mamba_last_track_seqlen != prefix_len:
+        if resumes_from_checkpoint and slot.kv.mamba_last_track_seqlen != history_len:
             # No checkpoint where the record ends: match the tree like a
             # first turn.
             self.release_session(req.session.session_id)
@@ -185,11 +182,10 @@ class StreamingSession:
             f"{slot.kv.cache_protected_len=}"
         )
 
-        # NPU requires page-aligned KV reuse; a rewind below the SWA eviction
-        # cursor must also land on a page boundary -- free_kv_row_segments
-        # splits dead/alive at the cursor, and a mid-page cut frees a page twice.
+        # A rewind below the SWA eviction cursor must land on a page boundary.
+        # A mid-page cut would free a page twice across the two segments.
         if self.cache.page_size > 1 and (
-            is_npu() or req.kv.max_evicted_seqlen > prefix_len
+            page > 1 or req.kv.max_evicted_seqlen > prefix_len
         ):
             prefix_len = (prefix_len // self.cache.page_size) * self.cache.page_size
             req.kv.truncate_committed(prefix_len)
