@@ -35,7 +35,7 @@ import msgspec
 import torch
 from torch import nn
 
-from sglang.srt.configs.mamba_utils import Mamba2CacheParams
+from sglang.srt.configs.mamba_utils import Mamba2CacheParams, SnapshotGrid
 from sglang.srt.layers.attention.mamba import mamba as mamba_layer
 from sglang.srt.layers.attention.mamba.mamba2_metadata import Mamba2Metadata
 
@@ -157,11 +157,6 @@ def precompile_mamba2_prefill_conv_for_cache(
     return cases
 
 
-def mamba2_chunk_size(model_config) -> int:
-    """The SSD chunk size the Mamba2 backend serves with."""
-    return getattr(model_config.hf_text_config, "mamba_chunk_size", 64)
-
-
 def _mamba2_precompile_plan(model_runner):
     """The model's Mamba2 prefill conv choice and the sweep's token limit, or None
     when this runner serves no Mamba2 prefill to precompile for."""
@@ -205,7 +200,7 @@ def precompile_mamba2_prefill_for_serving(model_runner) -> int:
     if plan is None:
         return 0
     use_triton_causal_conv, max_tokens = plan
-    chunk_size = mamba2_chunk_size(model_runner.model_config)
+    chunk_size = SnapshotGrid.for_model(model_runner.model_config).chunk_size
     cache_params = _mamba2_cache_params(model_runner)
     logger.info("Precompiling Mamba2 prefill kernels before serving")
     start = time.perf_counter()
