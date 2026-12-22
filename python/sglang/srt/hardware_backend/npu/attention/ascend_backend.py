@@ -55,6 +55,7 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
 )
 from sglang.srt.hardware_backend.npu.kv_capability import DSA_KV_QUANT_BLOCK_SIZE
 from sglang.srt.hardware_backend.npu.ring_swa import (
+    attn_len,
     ring_regions_of,
     ring_swa_requested,
     ring_write_slots,
@@ -520,6 +521,15 @@ class AscendAttnBackend(AttentionBackend):
             self.reference_lens = torch.zeros(
                 model_runner.req_to_token_pool.size + 1, dtype=torch.int32
             )
+            num_rows = model_runner.req_to_token_pool.size + 1
+            self.reference_lens_dev = torch.zeros(
+                num_rows, dtype=torch.int64, device=self.device
+            )
+            # -1 marks a row that has not been synced from an extend yet;
+            # _ring_graph_locs treats such rows as padding.
+            self.base_dev = torch.full_like(self.reference_lens_dev, -1)
+            # Shared by the layers of one captured forward.
+            self._ring_loc_cache = None
         self.graph_mode = False
         self.use_fa = get_bool_env_var("ASCEND_USE_FA", "False")
         offload_mode = get_sparse_kv_offload_mode(
@@ -895,6 +905,7 @@ class AscendAttnBackend(AttentionBackend):
             prompt_lens = forward_batch.reference_lens_cpu
             rows = forward_batch.req_pool_indices[: len(prompt_lens)].cpu().long()
             self.reference_lens[rows] = torch.tensor(prompt_lens, dtype=torch.int32)
+            self._sync_ring_rows(rows, prompt_lens)
         layout = self._get_ragged_verify_layout(forward_batch)
         if layout is not None:
             # A selected graph tier survives a later graph-admission failure.
@@ -1610,6 +1621,57 @@ class AscendAttnBackend(AttentionBackend):
         self.graph_metadata[bs] = metadata
         return metadata
 
+    def _sync_ring_rows(self, rows, prompt_lens):
+        """Mirror the per-row region base and prompt length onto the device."""
+        if not self.ring_swa:
+            return
+        row_dev = rows.to(self.device)
+        self.reference_lens_dev[row_dev] = torch.tensor(
+            prompt_lens, dtype=torch.int64, device=self.device
+        )
+        regions = ring_regions_of(self.token_to_kv_pool)
+        if regions is None:
+            return
+        bases = [int(regions.base_by_row.get(int(row), -1)) for row in rows.tolist()]
+        self.base_dev[row_dev] = torch.tensor(
+            bases, dtype=torch.int64, device=self.device
+        )
+
+    def _ring_graph_locs(self, forward_batch: ForwardBatch):
+        """Ring write slot and visible KV length, from the graph's static buffers."""
+        n = forward_batch.out_cache_loc.shape[0]
+        key = (
+            id(forward_batch),
+            n,
+            forward_batch.out_cache_loc.data_ptr(),
+            forward_batch.seq_lens.data_ptr(),
+            forward_batch.req_pool_indices.data_ptr(),
+        )
+        if self._ring_loc_cache is not None and self._ring_loc_cache[0] == key:
+            return self._ring_loc_cache[1], self._ring_loc_cache[2]
+        rows = forward_batch.req_pool_indices[:n]
+        lens = forward_batch.seq_lens[:n]
+        prompt = self.reference_lens_dev[rows]
+        base = self.base_dev[rows]
+        slots = ring_write_slots(
+            cache_loc=forward_batch.out_cache_loc[:n],
+            region_base=base,
+            prompt_lens=prompt,
+            window=self.sliding_window_size,
+        )
+        valid = (lens > 0) & (prompt > 0) & (base >= 0)
+        slots = torch.where(valid, slots, torch.zeros_like(slots))
+        visible = attn_len(
+            prompt_lens=prompt, seq_lens=lens, window=self.sliding_window_size
+        )
+        visible = torch.where(valid, visible, torch.zeros_like(visible))
+        self._ring_loc_cache = (key, slots, visible)
+        return slots, visible
+
+    def reset_decode_graph_cache(self) -> None:
+        """Drop tensors cached across the layers of one captured forward."""
+        self._ring_loc_cache = None
+
     def _ring_block_table_valid(self, bs, ring_rows, pages):
         """Ring regions are fixed, so the table only changes with the batch."""
         if ring_rows is None:
@@ -1711,16 +1773,17 @@ class AscendAttnBackend(AttentionBackend):
         if ring_swa and forward_mode.is_decode_or_idle():
             ring_rows = req_pool_indices[:bs].cpu().tolist()
 
-        # refill the captured SWA write-target buffer in place from the live loc
-        if self.use_sliding_window_kv_pool and out_cache_loc is not None:
+        # refill the captured SWA write-target buffer in place from the live loc.
+        # The in-graph ring path derives its own write slot, so it skips this.
+        if (
+            self.use_sliding_window_kv_pool
+            and out_cache_loc is not None
+            and not ring_swa
+        ):
             n = out_cache_loc.shape[0]
-            swa_loc = None
-            if ring_swa:
-                swa_loc = self._ring_write_slots(ring_rows, seq_lens_cpu, n)
-            if swa_loc is None:
-                swa_loc = self.token_to_kv_pool.translate_loc_from_full_to_swa(
-                    out_cache_loc
-                )
+            swa_loc = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                out_cache_loc
+            )
             if n < self.cuda_graph_swa_out_cache_loc.numel():
                 self.cuda_graph_swa_out_cache_loc[n:].zero_()
             self.cuda_graph_swa_out_cache_loc[:n].copy_(swa_loc)
@@ -1981,18 +2044,9 @@ class AscendAttnBackend(AttentionBackend):
             metadata.seq_lens_cpu_list = attention_kv_lens_cpu.tolist()
 
         # The graph-bound seq_lens may alias the prefix used by the NGRAM mask.
-        if not self.dense_mla_dcp_target:
-            if ring_swa:
-                references = self.reference_lens[req_pool_indices[:bs].cpu().long()].to(
-                    self.device
-                )
-                visible = torch.minimum(
-                    device_kv_lens[:bs],
-                    references.to(device_kv_lens.dtype) + self.sliding_window_size,
-                )
-                metadata.seq_lens[:bs].copy_(visible)
-            else:
-                metadata.seq_lens[:bs].copy_(device_kv_lens[:bs])
+        # The in-graph ring path bounds its own lengths, so it skips this copy.
+        if not self.dense_mla_dcp_target and not ring_swa:
+            metadata.seq_lens[:bs].copy_(device_kv_lens[:bs])
 
         self.forward_metadata = metadata
 
@@ -4576,6 +4630,8 @@ class AscendAttnBackend(AttentionBackend):
         modelslim_kv_scheme = getattr(layer, "scheme", None)
 
         ring_slots = ring_lens = None
+        if self.ring_swa and forward_batch.out_cache_loc is not None:
+            ring_slots, ring_lens = self._ring_graph_locs(forward_batch)
 
         if save_kv_cache:
             if self.use_mla:

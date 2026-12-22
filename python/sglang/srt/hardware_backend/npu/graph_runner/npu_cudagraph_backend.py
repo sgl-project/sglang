@@ -445,6 +445,13 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             if post_warmup_hook is not None:
                 post_warmup_hook()
 
+        runner = self._decode_runner
+        attn_backend = getattr(runner, "attn_backend", None)
+        if getattr(attn_backend, "ring_swa", False):
+            # The warmups just ran the ring path eagerly; drop what it cached
+            # so capture records fresh tensors instead of reusing eager ones.
+            attn_backend.reset_decode_graph_cache()
+
         graph = torch.npu.NPUGraph()
 
         graph_ctx: Callable[..., AbstractContextManager]
@@ -521,6 +528,9 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             attn_backend = getattr(runner, "attn_backend", None)
             full_attn_backend = getattr(attn_backend, "full_attn_backend", attn_backend)
             needs_cpu_seq_lens = getattr(attn_backend, "needs_cpu_seq_lens", True)
+            if getattr(attn_backend, "ring_swa", False):
+                # No host-bound attention op in the captured graph; nothing to rebind.
+                needs_cpu_seq_lens = False
             # QFA needs no FIA host rebinding even when GDN needs CPU lengths.
             if getattr(full_attn_backend, "use_quant_flash_attn", False):
                 needs_cpu_seq_lens = False
