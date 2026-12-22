@@ -4222,6 +4222,12 @@ class TestInt8KvCacheCompatibility(CustomTestCase):
 
 class TestMluInt8KvCacheCompatibility(CustomTestCase):
     @override_platform(is_mlu=True)
+    def test_mlu_int8_rejects_cpu_device(self):
+        args = ServerArgs(model_path="dummy", device="cpu", kv_cache_dtype="int8")
+        with self.assertRaisesRegex(ValueError, "Ascend NPU or Cambricon MLU"):
+            handle_int8_kv_cache_compatibility(args)
+
+    @override_platform(is_mlu=True)
     def test_mlu_int8_requires_mlu_attention(self):
         args = dict(model_path="dummy", device="mlu", kv_cache_dtype="int8")
         mlu = ServerArgs(**args, attention_backend="mlu")

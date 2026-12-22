@@ -205,12 +205,12 @@ def handle_int8_kv_cache_compatibility(server_args: Any) -> None:
     if cfg.kv_cache_dtype != "int8":
         return
     platform = get_platform()
-    if not (platform.is_npu or platform.is_mlu):
+    if platform.is_mlu and cfg.device == "mlu":
+        return
+    if not platform.is_npu:
         raise ValueError(
             "--kv-cache-dtype int8 requires an Ascend NPU or Cambricon MLU."
         )
-    if platform.is_mlu:
-        return
 
     import torch
 
