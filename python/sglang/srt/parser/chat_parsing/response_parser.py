@@ -372,7 +372,7 @@ class ResponseParser:
                 m = pattern.search(self._buffer, m.start() + 1, partial=not eos)
             if m is None:
                 continue
-            if not eos and (m.partial or self._can_grow(kind, field, m)):
+            if not eos and (m.partial or self._can_grow(kind, field, m) or self._depends_on_stream_end(m)):
                 # Pending: can't commit, and blocks emitting from its start onward.
                 hold_start = min(hold_start, m.start())
                 continue
@@ -384,6 +384,16 @@ class ResponseParser:
         if best is not None and best[2].start() >= hold_start:
             best = None
         return best, hold_start
+
+    def _depends_on_stream_end(self, m: Any) -> bool:
+        r"""An end assertion can match before the buffer edge, e.g. `$` before a final newline."""
+        pattern = m.re.pattern
+        if "$" not in pattern and r"\Z" not in pattern and r"\z" not in pattern:
+            return False
+        # Adapted from https://github.com/huggingface/transformers/pull/50655.
+        # Extend the input to distinguish a temporary end from a stable match such as (?m)$.
+        extended = m.re.match(self._buffer + "\x00", m.start())
+        return extended is None or extended.span() != m.span() or extended.groupdict() != m.groupdict()
 
     def _inside_content(self, field: ResponseTemplateField, end: int) -> bool:
         """Scan incrementally to distinguish call closers from JSON strings and parameter heads."""

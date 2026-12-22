@@ -1086,6 +1086,21 @@ class TestResponseTemplateAdapters(CustomTestCase):
         )
         self.assertEqual(streaming.detector.incomplete_tool_call_indices, set())
 
+    def test_end_anchor_keeps_tool_arguments_after_a_chunk_final_newline(self):
+        template = copy.deepcopy(XML_TOOL_TEMPLATE)
+        field = template["fields"]["tool_calls"]
+        del field["close"]
+        field["close_pattern"] = "$"
+        chunks = [
+            "<call:get_weather><arg:location>Paris</arg>\n",
+            "<arg:days>3</arg>",
+        ]
+
+        text, calls = _collect_tool_stream(_assistant_detector(template), chunks)
+
+        self.assertEqual(text, "")
+        self.assertEqual(calls, [("get_weather", {"location": "Paris", "days": 3})])
+
     def test_streamed_call_without_closer_stays_incomplete(self):
         for template, first_call, cut_call in (
             (
