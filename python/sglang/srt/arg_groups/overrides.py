@@ -40,6 +40,7 @@ from sglang.srt.arg_groups.model_override_base import (
     _invoke_provider,
     _register_for,
     attention_backends_of,
+    decode_state_free_radix_of,
     ep_offset_joiner_of,
     flashinfer_fa2_serves_head_dims,
     get_default_attn_backend,
@@ -1974,7 +1975,8 @@ def _intel_xpu_pages_by_default(view: Any) -> bool:
 
 
 def _intel_xpu_mamba_no_buffer(view: Any) -> bool:
-    if view.page_size is not None:
+    # State-free decode caches only KV, so no_buffer's page limit does not apply.
+    if view.page_size is not None or decode_state_free_radix_of(view):
         return False
     # Mamba resolves after this snap, so predict its pick from the unsnapped view.
     resolved = _mamba_radix_cache_resolution(view)

@@ -8,6 +8,7 @@ from sglang.srt.arg_groups.overrides import (
     _intel_xpu_page_constraint,
     _mamba_radix_cache_resolution,
 )
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -82,6 +83,38 @@ class TestIntelXpuMambaPageSize(CustomTestCase):
         self.assertEqual(
             self._page(arch="Qwen3_5ForConditionalGeneration"), {"page_size": 128}
         )
+
+    def test_state_free_decode_keeps_default_page_size(self):
+        """KV-only decode must neither force page size 1 nor reject MLA."""
+        for arch, mla, strategy in (
+            ("Lfm2ForCausalLM", False, "auto"),
+            ("KimiLinearForCausalLM", True, "no_buffer"),
+        ):
+            with (
+                self.subTest(arch=arch),
+                envs.SGLANG_DECODE_STATE_FREE_RADIX.override(True),
+            ):
+                self.assertEqual(
+                    self._page(
+                        arch=arch,
+                        mla=mla,
+                        mamba_radix_cache_strategy=strategy,
+                        disaggregation_mode="decode",
+                        disaggregation_decode_enable_radix_cache=True,
+                    ),
+                    {"page_size": 128},
+                )
+
+    def test_stateful_decode_still_needs_page_size_one(self):
+        with envs.SGLANG_DECODE_STATE_FREE_RADIX.override(False):
+            self.assertEqual(
+                self._page(
+                    arch="Lfm2ForCausalLM",
+                    disaggregation_mode="decode",
+                    disaggregation_decode_enable_radix_cache=True,
+                ),
+                {"page_size": 1},
+            )
 
     def test_extra_buffer_when_intel_xpu_will_page(self):
         for arch in (
