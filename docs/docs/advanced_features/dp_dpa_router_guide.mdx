@@ -32,32 +32,24 @@ The most common parallelism strategy for inference is **Tensor Parallelism (TP)*
 
 DPA addresses these limitations by applying **data parallelism specifically to the attention component**.
 
-<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
-  <colgroup>
-    <col style={{width: "50%"}} />
-    <col style={{width: "50%"}} />
-  </colgroup>
-  <tbody>
-    <tr>
-      <td style={{padding: "9px 12px", verticalAlign: "top", backgroundColor: "rgba(255,255,255,0.02)"}}>
-        <img src="/images/dpa.png" alt="DPA + EP Architecture" style={{width: "100%", height: "auto"}} />
-      </td>
-      <td style={{padding: "9px 12px", verticalAlign: "top", backgroundColor: "rgba(255,255,255,0.05)"}}>
-        <p><strong>Each DP replica:</strong></p>
-        <ul>
-          <li>Processes different batches independently (can be in different forward modes: prefill, decode, or idle)</li>
-          <li>Maintains its own KV cache (no duplication)</li>
-          <li>Enables significantly larger batch sizes due to memory savings</li>
-        </ul>
-        <p><strong>Communication patterns in DPA + EP:</strong></p>
-        <ul>
-          <li><strong>All2All (Dispatch)</strong>: Routes tokens to expert sub-groups based on gating decisions</li>
-          <li><strong>All2All (Combine)</strong>: Gathers computed results from experts back to original token positions</li>
-        </ul>
-      </td>
-    </tr>
-  </tbody>
-</table>
+<div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 260px), 1fr))", gap: "1.25rem", alignItems: "start", margin: "1rem 0" }}>
+  <div>
+    <img src="/images/dpa.png" alt="DPA + EP Architecture" style={{ width: "100%", height: "auto", borderRadius: "8px" }} />
+  </div>
+  <div>
+    <p style={{ marginTop: 0 }}><strong>Each DP replica:</strong></p>
+    <ul>
+      <li>Processes different batches independently (can be in different forward modes: prefill, decode, or idle)</li>
+      <li>Maintains its own KV cache (no duplication)</li>
+      <li>Enables significantly larger batch sizes due to memory savings</li>
+    </ul>
+    <p><strong>Communication patterns in DPA + EP:</strong></p>
+    <ul>
+      <li><strong>All2All (Dispatch)</strong>: Routes tokens to expert sub-groups based on gating decisions</li>
+      <li><strong>All2All (Combine)</strong>: Gathers computed results from experts back to original token positions</li>
+    </ul>
+  </div>
+</div>
 
 ### Key benefits of DPA
 
@@ -171,7 +163,9 @@ python -m sglang.launch_server \
 - No fault tolerance or circuit breakers
 - Not suitable for production workloads
 
-⚠️ Native DP is **highly not recommended for use right now**. It is only used in some ancient/outdated RL frameworks. You can use `sgl-router` to power up your data parallelism in any use case.
+<Warning>
+Native DP is **not recommended for production use**. It is kept only for legacy RL frameworks. Use `sgl-router` for data parallelism in all new deployments.
+</Warning>
 
 ### sgl-router-Based DP (Recommended)
 
@@ -202,8 +196,8 @@ python -m sglang.launch_server \
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>Cache Awareness</strong></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌ No</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>✅ Yes - significantly higher cache hit rate</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" aria-hidden="true" /> No</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-ok" aria-hidden="true" /> Yes - significantly higher cache hit rate</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>Throughput</strong></td>
@@ -213,27 +207,27 @@ python -m sglang.launch_server \
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>Multi-Node Support</strong></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Limited</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>✅ Full support</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-ok" aria-hidden="true" /> Full support</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>Worker Health Monitoring</strong></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Basic</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>✅ Circuit breakers</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-ok" aria-hidden="true" /> Circuit breakers</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>Reliability</strong></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Basic</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>✅ Retries, admission limits</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-ok" aria-hidden="true" /> Retries, admission limits</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>Observability</strong></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Basic metrics</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>✅ Prometheus metrics</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-ok" aria-hidden="true" /> Prometheus metrics</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>Hot Worker Add/Remove</strong></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌ No</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>✅ Yes (Kubernetes service discovery)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><span className="sg-st sg-st-no" aria-hidden="true" /> No</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><span className="sg-st sg-st-ok" aria-hidden="true" /> Yes (Kubernetes service discovery)</td>
     </tr>
   </tbody>
 </table>
@@ -428,6 +422,48 @@ sgl-router \
 2. Routes requests to the worker with the longest cached prefix of the prompt, if it matches at least `--cache-affinity-min-matched-tokens` tokens
 3. Falls back to `power_of_two` when no worker has such a prefix or the preferred worker is at an admission limit; with `--affinity-mode balanced`, it also switches away from the preferred worker when that worker is much more loaded than an alternative (`--affinity-load-factor`, `--affinity-load-gap`)
 
+### Tuning Balanced Affinity
+
+`--affinity-mode balanced` lets the router move a request off the worker that holds its cached prefix when that worker is much more loaded than an alternative. Both of these must hold before the request is moved:
+
+```text
+owner_load - alternative_load  >  --affinity-load-gap
+owner_load                     >  --affinity-load-factor * alternative_load
+```
+
+With the default `--affinity-balanced-by prefill-tokens`, each side is that worker's reported waiting uncached tokens **plus the tokens this request would make it prefill**. That second term is what makes the factor workload-dependent:
+
+- on the prefix owner it is only the uncached tail of the prompt,
+- on the alternative it is the **whole prompt**, because the alternative has to prefill from scratch.
+
+So `alternative_load` can never be smaller than the prompt, and the ratio test reads roughly:
+
+```text
+owner_waiting_tokens  >  --affinity-load-factor * (alternative_waiting_tokens + prompt_tokens)
+```
+
+Two consequences:
+
+1. **The trigger scales with prompt length, and so does the price of being wrong.** Every move costs one full re-prefill of the prompt: a few hundred tokens on short prompts, but tens of thousands on the long, highly reusable prompts typical of agentic and multi-turn traffic.
+2. **The alternative is already biased low.** It comes from `power_of_two`, which samples two admissible workers and keeps the lighter one, so a small factor compares the owner against a deliberately light worker and fires on ordinary load variance rather than on a real hotspot.
+
+Setting the factor too low is self-reinforcing: each move adds a full prefill to the fleet, which raises waiting tokens everywhere, which pushes more requests over the threshold. It shows up as prefill token throughput and prefix cache misses rising together while the request rate is flat or falling.
+
+**Choosing a value**
+
+| Workload | Suggested `--affinity-load-factor` |
+|---|---|
+| Short prompts, little prefix reuse | `2` - `4` |
+| Mixed chat, prompts of a few thousand tokens | `4` (default) |
+| Agentic, multi-turn, long system prompts or documents: tens of thousands of tokens with high reuse | `6` - `10` |
+| Prefix reuse matters more than balancing tail latency | raise until moves are rare, or use `--affinity-mode prefer`, which never moves |
+
+Tune against what you can measure rather than by feel. Raise the factor until the workers' reported prefix cache hit rate stops sagging as the request rate climbs, and until total prefill token throughput stops growing faster than prompt token demand. For a budget: a move costs about one prompt of extra prefill, so a move rate of `d` on `R` requests/s with mean prompt length `L` adds roughly `R * d * L` tokens/s of prefill work. Keep that small against the fleet's measured prefill capacity: a few percent, not tens of percent.
+
+If you are unsure, start with `--affinity-mode prefer` (the default), note the cache hit rate it gives you, then switch to `balanced` and raise the factor until the hit rate comes back.
+
+`--affinity-load-gap` is a deadband in the same unit (default 1024 tokens, or 4 requests with `--affinity-balanced-by running-requests`). It only suppresses moves between workers that are nearly equal and is not a substitute for the factor.
+
 ### Best Practices
 
 1. **Start with `cache_aware` policy** - It provides the best balance between cache locality and load distribution for most workloads
@@ -492,7 +528,7 @@ For detailed metrics and monitoring setup, see the [sgl-router monitoring guide]
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>Native DP</strong> (<code>--dp-size</code>)</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>Native DP</strong> (<code>{"--dp-size"}</code>)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Never</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Easy to understand, not rust based</td>
     </tr>
@@ -502,7 +538,7 @@ For detailed metrics and monitoring setup, see the [sgl-router monitoring guide]
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Cache-aware routing, high availability</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>DPA</strong> (<code>--attn-dp-size N</code>)</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>DPA</strong> (<code>{"--attn-dp-size N"}</code>)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DeepSeek/MLA models</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Eliminates KV cache duplication, improved throughput</td>
     </tr>

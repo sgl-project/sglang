@@ -50,9 +50,9 @@ def _require_flydsl():
     return fx, _run_compiled
 
 
-# Widest BF16 batch that keeps the verify tile. Above it the prefill tile stays: at 136-512 rows the verify tile is
-# 1.04-2.05x slower when routing concentrates on 0-20 experts per EP4 rank (MI355X), though faster on spread routing.
-_BF16_VERIFY_MAX_M = 128
+# Widest BF16 batch that keeps the verify tile: the most rows a verify step reached in an hour of AgentX TP4 c40 on
+# MI355X, where routing hit a median 42-54 of 64 experts per EP4 rank and the verify tile took 0.68-0.86x the time.
+_BF16_VERIFY_MAX_M = 320
 
 
 def _pick_flydsl_config(M: int, topk: int, E: int, mxfp4: bool) -> dict:
@@ -112,6 +112,8 @@ def _pick_flydsl_config(M: int, topk: int, E: int, mxfp4: bool) -> dict:
         cfg["BLOCK_M"] = 32 if mxfp4 and M <= 1024 else (128 if use_wide_bf16_m else 64)
         cfg["FLYDSL_K_UNROLL"] = (2 if M >= 4096 else 4) if mxfp4 else 1
         if use_wide_bf16_m:
+            # Prefill widths: the wider N tile halves the workgroups that re-read each row block; same output bits.
+            cfg["BLOCK_N"] = 256
             # Halves the intermediate re-reads of the down projection: 9-11% at 4k-16k prefill rows on MI355X EP4,
             # bitwise equal. With the 64-row tile (640..2047 rows) it measured 1-10% slower.
             cfg["GEMM2_BLOCK_N"] = 256
