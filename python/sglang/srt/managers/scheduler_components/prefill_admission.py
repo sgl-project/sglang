@@ -521,7 +521,7 @@ class PrefillAdder:
                 if is_chunked
                 else 0,
                 commit_unfinished=commit_unfinished,
-                check_decode_tokens=0
+                decode_check_override=0
                 if is_chunked
                 else self._remaining_decode_tokens(req),
                 checked_input_tokens=(
@@ -662,8 +662,8 @@ class PrefillAdder:
         if not reuses_kv or self.memory_budget.prices_by_demand:
             cost = self.memory_budget.price(
                 PrefillWrite(
-                    0 if reuses_kv else extend_len,
-                    max_new_tokens,
+                    extend_input_len=0 if reuses_kv else extend_len,
+                    max_new_tokens=max_new_tokens,
                     storage_tokens=(
                         self._storage_tokens(extend_len, prefix_tokens=0)
                         if not reuses_kv and is_cp_sharded_padded()
