@@ -43,7 +43,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.capture_mode import (
     get_capture_attention_variant,
 )
-from sglang.srt.runtime_context import get_disagg, get_exec, get_memory
+from sglang.srt.runtime_context import get_exec, get_memory
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -126,23 +126,6 @@ def _warn_triton_fallback() -> None:
     )
 
 
-def create_sparse_mqa_backend(runner: ModelRunner):
-    _check_supported_deployment()
-    return SparseMqaAttnBackend(runner)
-
-
-def _check_supported_deployment() -> None:
-    # Neither PD transfer nor HiCache offload carries the index-key cache.
-    if get_disagg().disaggregation_mode != "null":
-        raise NotImplementedError(
-            "Sparse MQA attention does not support PD disaggregation yet."
-        )
-    if get_memory().enable_hierarchical_cache:
-        raise NotImplementedError(
-            "Sparse MQA attention does not support --enable-hierarchical-cache."
-        )
-
-
 class SparseMqaAttnBackend(AttentionBackend):
     """Indexer-selected top-k sparse MQA over one ``[K | V]`` KV head."""
 
@@ -179,7 +162,12 @@ class SparseMqaAttnBackend(AttentionBackend):
 
         self.num_sms = resolve_num_sms()
         self.deterministic = get_exec().deterministic.enable_deterministic_inference
-        self.ordered = self.deterministic or _paged_topk_exceeds_limit(self.score_width)
+        # A restored prefix can occupy different physical pages.
+        self.ordered = (
+            self.deterministic
+            or get_memory().enable_hierarchical_cache
+            or _paged_topk_exceeds_limit(self.score_width)
+        )
         self.kernels = "triton" if self.deterministic else _select_kernels()
         self._triton = _attention_kernel(kernels="triton", fp8=pool.is_fp8)
         if self.deterministic:
@@ -705,7 +693,6 @@ class SparseMqaMultiStepDraftBackend:
             raise NotImplementedError(
                 "Mistral 5 MTP supports chain drafts only (--speculative-eagle-topk 1)."
             )
-        _check_supported_deployment()
         self.attn_backends = [
             SparseMqaAttnBackend(model_runner) for _ in range(speculative_num_steps - 1)
         ]
