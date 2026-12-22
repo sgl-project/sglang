@@ -1,7 +1,7 @@
 # sglang-api-types crate
 
 Rust bindings for SGLang's `sglang.api.v1` API: the prost messages, the tonic
-clients and servers for `SglangService` and `EncoderService`, and the JSON serde
+clients and servers for every service in `service.proto`, and the JSON serde
 used by SGLang's HTTP API. `cargo gen-api` generates checked-in bindings from
 `proto/sglang/api/v1`, so building the crate needs no `protoc` or build script.
 SGLang's own Rust server uses this same crate.
