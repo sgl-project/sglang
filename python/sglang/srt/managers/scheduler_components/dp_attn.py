@@ -181,6 +181,8 @@ class MLPSyncBatchInfo:
     last_step_id: int = 0
     # This rank's interpreter is due a full collection (see DPFullGCVote).
     full_gc_vote: bool = False
+    # This rank holds the start of a profiler decode window (see DPProfilerDecodeHold).
+    profiler_decode_hold: bool = False
     # Number of requests in this rank's local batch (0 when idle/prebuilt).
     # Used by draft-extend passes that always prune to 1 row per request
     # (return_logprob=False), even when target computed prompt logprobs.
@@ -191,6 +193,7 @@ class MLPSyncBatchInfo:
     any_health_check: bool = False
     any_shutting_down: bool = False
     any_full_gc_vote: bool = False
+    any_profiler_decode_hold: bool = False
     sync_wait_seconds: float = 0.0
     global_num_tokens: list[int] = None
     global_num_tokens_for_logprob: list[int] = None
@@ -220,6 +223,7 @@ class MLPSyncBatchInfo:
                 self.drain_state,
                 self.last_step_id,
                 int(self.full_gc_vote),
+                int(self.profiler_decode_hold),
                 self.batch_size,
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
@@ -246,6 +250,7 @@ class MLPSyncBatchInfo:
                 DRAIN_STATE_NO_LISTENER,  # drain_state
                 0,  # last_step_id
                 0,  # full_gc_vote
+                1,  # profiler_decode_hold: an absent slot holds the start.
                 0,  # batch_size
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
@@ -343,7 +348,7 @@ class MLPSyncBatchInfo:
         departure_observe(int(tp0_info_cpu[:, -1].sum()) == 0)
         self.global_num_tokens = tp0_info_cpu[:, 0].tolist()
         self.global_num_tokens_for_logprob = tp0_info_cpu[:, 1].tolist()
-        self.global_batch_sizes = tp0_info_cpu[:, 15].tolist()
+        self.global_batch_sizes = tp0_info_cpu[:, 16].tolist()
         if use_all_reduce:
             # Retiree slots can carry all-reduce garbage across a mask flip.
             (
@@ -368,6 +373,7 @@ class MLPSyncBatchInfo:
         self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
         # Every rank's vote, not only each DP group's leading rank's.
         self.any_full_gc_vote = bool(global_info_cpu[..., 14].max())
+        self.any_profiler_decode_hold = bool(global_info_cpu[..., 15].max())
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
@@ -671,6 +677,19 @@ class DPFullGCVote:
         self.any = local
 
 
+class DPProfilerDecodeHold:
+    """Carries whether a rank holds the start of a by-stage decode profiler
+    window through the MLP-sync gather. ``any`` is set on gathers that number
+    their step (see DPStepCounter), so every rank starts the window on the
+    same step instead of stalling the others' captured steps."""
+
+    __slots__ = ("local", "any")
+
+    def __init__(self, local: bool) -> None:
+        self.local = local
+        self.any: Optional[bool] = None
+
+
 class DPShutdownVoteSent:
     """Whether a gather has carried this rank's own shutdown vote (the adapter is frozen)."""
 
@@ -724,6 +743,7 @@ def prepare_mlp_sync_batch_raw(
     drain_column: Optional[DPDrainColumn] = None,
     step_counter: Optional[DPStepCounter] = None,
     full_gc_vote: Optional[DPFullGCVote] = None,
+    profiler_decode_hold: Optional[DPProfilerDecodeHold] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -851,6 +871,9 @@ def prepare_mlp_sync_batch_raw(
         drain_state=drain_column.local if drain_column is not None else 0,
         last_step_id=step_counter.last if step_counter is not None else 0,
         full_gc_vote=full_gc_vote is not None and full_gc_vote.local,
+        profiler_decode_hold=(
+            profiler_decode_hold is not None and profiler_decode_hold.local
+        ),
         batch_size=batch_size,
     )
 
@@ -907,6 +930,8 @@ def prepare_mlp_sync_batch_raw(
     ):
         dp_step_id = int(mlp_sync_info.tp0_info_cpu[:, 13].max()) + 1
         step_counter.last = dp_step_id
+        if profiler_decode_hold is not None:
+            profiler_decode_hold.any = mlp_sync_info.any_profiler_decode_hold
     # On `local_batch`, as `recv_skipper_forward_mode` below. Rebound at every
     # gather: a running batch object outlives its step.
     if local_batch is not None:
@@ -979,6 +1004,12 @@ class SchedulerDPAttnAdapter:
     # after a gather in which any rank voted (see DPFullGCVote).
     get_full_gc_vote: Callable[[], bool] = lambda: False
     on_full_gc_vote: Optional[Callable[[], object]] = None
+    # Whether this rank holds a profiler decode window's start, and what to do
+    # with the step id and every rank's hold on numbered steps.
+    get_profiler_decode_hold: Callable[[Optional[ScheduleBatch]], bool] = lambda batch: (
+        False
+    )
+    on_profiler_decode_hold: Optional[Callable[[int, bool], None]] = None
     # Set once a gather carried this rank's own shutdown vote.
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
@@ -1017,6 +1048,7 @@ class SchedulerDPAttnAdapter:
         shutdown_vote = DPShutdownVote(self.get_shutting_down())
         drain_column = DPDrainColumn(self.get_drain_state())
         full_gc_vote = DPFullGCVote(self.get_full_gc_vote())
+        decode_hold = DPProfilerDecodeHold(self.get_profiler_decode_hold(local_batch))
         batch = prepare_mlp_sync_batch_raw(
             local_batch,
             model_runner=self.model_runner,
@@ -1031,7 +1063,10 @@ class SchedulerDPAttnAdapter:
             drain_column=drain_column,
             step_counter=self.step_counter,
             full_gc_vote=full_gc_vote,
+            profiler_decode_hold=decode_hold,
         )
+        if decode_hold.any is not None and self.on_profiler_decode_hold is not None:
+            self.on_profiler_decode_hold(batch.dp_step_id, decode_hold.any)
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)
         if full_gc_vote.any and self.on_full_gc_vote is not None:

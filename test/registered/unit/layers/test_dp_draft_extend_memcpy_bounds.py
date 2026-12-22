@@ -2,6 +2,7 @@
 and ``memcpy_triton`` buffer bounds."""
 
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -9,6 +10,7 @@ import torch
 
 from sglang.kernels.ops.memory.memcpy_triton import memcpy_triton
 from sglang.srt.layers.dp_attention import memcpy_cpu
+from sglang.srt.managers.scheduler_components import dp_attn
 from sglang.srt.managers.scheduler_components.dp_attn import (
     MLPSyncBatchInfo,
     _update_gather_batch,
@@ -107,18 +109,34 @@ class TestDPDraftExtendLogprobCounts(unittest.TestCase):
             is_extend_in_batch=True,
             local_can_run_tbo=False,
             local_forward_mode=ForwardMode.EXTEND.value,
-            batch_size=1,
+            batch_size=2,
         )
-        local_tensor = info._get_local_tensor(device="cpu")
-        fallback_tensor = info._get_fallback_tensor(device="cpu")
-        self.assertEqual(local_tensor.numel(), fallback_tensor.numel())
-        self.assertEqual(int(local_tensor[15].item()), 1)
-        self.assertEqual(int(fallback_tensor[15].item()), 0)
+        local = info._get_local_tensor(device="cpu")
+        fallback = info._get_fallback_tensor(device="cpu")
+        self.assertEqual(local.numel(), fallback.numel())
+        # The profiler hold flag and the request count must use separate slots.
+        peer = replace(info, batch_size=1, num_tokens_for_logprob=1)
+        rows = torch.stack([local, peer._get_local_tensor(device="cpu")])
+        parallel = SimpleNamespace(
+            tp_group=SimpleNamespace(active_ranks_cpu=torch.ones(2, dtype=torch.int64))
+        )
+        with (
+            patch.object(dp_attn, "get_parallel", return_value=parallel),
+            patch.object(
+                dp_attn,
+                "exchange_sync_rows",
+                side_effect=lambda output, local, group: output.copy_(rows.flatten()),
+            ),
+        ):
+            parallel.tp_group.active_ranks_cpu[1] = 0
+            info.all_gather(device="cpu", group=object())
+            self.assertEqual(info.global_batch_sizes, [2, 0])
+            self.assertTrue(info.any_profiler_decode_hold)
 
-        info.global_num_tokens = [1024, 1024]
-        info.global_num_tokens_for_logprob = [1, 1024]
-        info.global_batch_sizes = [1, 1]
-        info.tp0_info_cpu = torch.stack([local_tensor, local_tensor], dim=0)
+            parallel.tp_group.active_ranks_cpu[1] = 1
+            info.all_gather(device="cpu", group=object())
+            self.assertFalse(info.any_profiler_decode_hold)
+            self.assertEqual(info.global_batch_sizes, [2, 1])
 
         batch = SimpleNamespace(
             global_num_tokens=None,
@@ -130,9 +148,9 @@ class TestDPDraftExtendLogprobCounts(unittest.TestCase):
         _update_gather_batch(
             batch, info, require_mlp_tp_gather=True, draft_require_mlp_tp_gather=True
         )
-        self.assertEqual(batch.global_num_tokens_for_logprob, [1, 1024])
-        self.assertEqual(batch.global_num_tokens_for_draft_logprob, [1, 1])
-        self.assertEqual(batch.draft_global_num_tokens_for_logprob, [1, 1])
+        self.assertEqual(batch.global_num_tokens_for_logprob, [1024, 1])
+        self.assertEqual(batch.global_num_tokens_for_draft_logprob, [2, 1])
+        self.assertEqual(batch.draft_global_num_tokens_for_logprob, [2, 1])
 
     def test_coordination_plan_uses_draft_logprob_counts_for_draft_extend(self):
         plan = DPSpecPrefillCoordinationPlan(
@@ -209,12 +227,8 @@ class TestDPDraftExtendLogprobCounts(unittest.TestCase):
                 return_value=SimpleNamespace(speculative_use_rejection_sampling=False),
             ),
             patch(
-                "sglang.srt.speculative.eagle_worker_v2.select_top_k_tokens",
-                return_value=(
-                    torch.zeros((1, 1)),
-                    torch.zeros((1, 1), dtype=torch.int64),
-                    torch.zeros((1, 1)),
-                ),
+                "sglang.srt.speculative.eagle_worker_v2.renorm_draft_probs",
+                return_value=torch.full((1, 16), 1 / 16),
             ),
             patch(
                 "sglang.srt.speculative.eagle_worker_v2.EagleDraftInput",
