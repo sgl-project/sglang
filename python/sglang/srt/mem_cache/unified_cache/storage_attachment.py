@@ -498,5 +498,7 @@ class StorageAttachment:
         cache.prefetch_loaded_storage_start_by_reqid.clear()
         if cache._heals_storage_swa_gap:
             cache._storage_swa_gap_end_by_reqid.clear()
+        if cache._heals_storage_mamba_gap:
+            cache._storage_mamba_gap_end_by_reqid.clear()
         cache.storage_prefetch_retries.clear()
         cache._storage_prefetch_wait.clear()

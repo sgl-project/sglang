@@ -754,5 +754,249 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
         self.assertEqual(states, [(8, 8)])
 
 
+class TestStorageMambaGapHealing(CustomTestCase):
+    def test_storage_full_kv_gap_heals_mamba_branch_and_splits_prefill(self):
+        from unittest.mock import create_autospec
+
+        from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+        from sglang.srt.mem_cache.common import match_kv_cache
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+        from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
+
+        cache, allocator, pool = _build(2, page_size=4)
+        cache._heals_storage_mamba_gap = True
+        mock_pipeline = create_autospec(BufferModePipeline, instance=True)
+        mock_pipeline.staged_prefix_end.return_value = 0
+        mock_pipeline.ongoing_write_through = {}
+        cache.buffer_pipeline = mock_pipeline
+
+        shared_prefix = list(range(100, 112))  # 12 tokens = 3 pages
+        tail_a = list(range(200, 206))  # total 18 tokens (leaf @ 16)
+        tail_b = list(range(300, 306))
+        sp = SamplingParams(temperature=0, max_new_tokens=1)
+        sp.normalize(None)
+
+        req_a = Req(
+            rid="req-a",
+            origin_input_text="",
+            origin_input_ids=array("q", shared_prefix + tail_a),
+            sampling_params=sp,
+            vocab_size=1024,
+        )
+        req_a.refresh_fill_ids()
+
+        # L3 holds 3 pages (12 tokens) of Full KV, 0 restorable Mamba pages.
+        fake_op = SimpleNamespace(
+            handle=req_a.cache_request_handle,
+            deadline_expired=False,
+            query_pool_hit_pages={PoolName.KV: 3},
+            prefetch_kv_page_offset=0,
+            storage_start=0,
+            storage_hit_count=0,
+        )
+        cache._record_storage_mamba_gap(fake_op)
+        self.assertEqual(
+            cache._storage_mamba_gap_end_by_reqid[req_a.cache_request_handle], 12
+        )
+
+        with (
+            get_context().override_server_args(
+                mamba_radix_cache_strategy="extra_buffer",
+                _mamba_cache_chunk_size=4,
+                mamba_track_interval=32,
+                hybrid_cache_checkpoints_level=2,
+            ),
+            get_disagg().override(disaggregation_mode="prefill"),
+        ):
+            acquire_rows(pool, pool.state, [req_a])
+            match_a = match_kv_cache(
+                req_a, cache, match_mode=PrefixMatchMode.PREFILL
+            )
+            self.assertEqual(match_a.device_prefix_len, 0)
+            self.assertEqual(match_a.mamba_branching_seqlen, 12)
+            self.assertEqual(req_a.mamba_branching_seqlen, 12)
+
+            req_a.kv.kv_allocated_len = len(req_a.origin_input_ids)
+            pool.write(
+                (req_a.kv.req_pool_idx, slice(0, len(req_a.origin_input_ids))),
+                allocator.alloc(len(req_a.origin_input_ids)),
+            )
+            req_a.last_node = match_a.last_device_node
+
+            chunks = []
+            continued = False
+            for _ in range(4):
+                adder = PrefillAdder(
+                    page_size=4,
+                    tree_cache=cache,
+                    token_to_kv_pool_allocator=allocator,
+                    running_batch=None,
+                    new_token_ratio=1.0,
+                    rem_input_tokens=64,
+                    rem_chunk_tokens=64,
+                )
+                if continued:
+                    adder.add_chunked_req(req_a, adder.chunk_budget(req_a))
+                else:
+                    adder.add_one_req(
+                        req_a,
+                        has_chunked_req=False,
+                        truncation_align_size=None,
+                    )
+                self.assertIn(req_a, adder.can_run_list)
+                prepare_checkpoint(
+                    req_a,
+                    tree_page=cache.page_size,
+                    snapshots=SnapshotGrid(4),
+                    pool=pool,
+                    allocator=allocator,
+                )
+                req_a.kv.kv_committed_len = req_a.extend_end
+                cache.checkpoint(req_a, up_to=req_a.extend_end)
+                chunks.append(req_a.extend_end)
+                req_a.prefix_len = req_a.extend_end
+                if req_a.extend_end == len(req_a.origin_input_ids):
+                    break
+                continued = True
+
+            self.assertEqual(chunks, [12, 18])
+            req_a.finished_reason = FINISH_LENGTH(length=0)
+            cache.claim_kv_row(req_a)
+            self.assertNotIn(
+                req_a.cache_request_handle, cache._storage_mamba_gap_end_by_reqid
+            )
+            if req_a.lock is not None:
+                cache.unlock(req_a.lock)
+            pool.state.release(pool, req_a)
+
+            # A sibling sharing the 12-token prefix hits the donated branch checkpoint.
+            req_b = Req(
+                rid="req-b",
+                origin_input_text="",
+                origin_input_ids=array("q", shared_prefix + tail_b),
+                sampling_params=sp,
+                vocab_size=1024,
+            )
+            req_b.refresh_fill_ids()
+            acquire_rows(pool, pool.state, [req_b])
+            match_b = match_kv_cache(
+                req_b, cache, match_mode=PrefixMatchMode.PREFILL
+            )
+            self.assertEqual(match_b.device_prefix_len, 12)
+            self.assertIsNone(match_b.mamba_branching_seqlen)
+            pool.state.release(pool, req_b)
+
+            # An exact resend hits all the way to the donated leaf checkpoint (16).
+            req_exact = Req(
+                rid="req-exact",
+                origin_input_text="",
+                origin_input_ids=array("q", shared_prefix + tail_a),
+                sampling_params=sp,
+                vocab_size=1024,
+            )
+            req_exact.refresh_fill_ids()
+            acquire_rows(pool, pool.state, [req_exact])
+            match_exact = match_kv_cache(
+                req_exact, cache, match_mode=PrefixMatchMode.PREFILL
+            )
+            self.assertEqual(match_exact.device_prefix_len, 16)
+            self.assertIsNone(match_exact.mamba_branching_seqlen)
+            pool.state.release(pool, req_exact)
+            cache.sanity_check()
+
+    def test_storage_mamba_gap_edge_cases_and_cleanup(self):
+        from unittest.mock import create_autospec
+
+        from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+
+        cache, allocator, pool = _build(2, page_size=4)
+        cache._heals_storage_mamba_gap = True
+        mock_pipeline = create_autospec(BufferModePipeline, instance=True)
+        mock_pipeline.staged_prefix_end.return_value = 0
+        mock_pipeline.ongoing_write_through = {}
+        cache.buffer_pipeline = mock_pipeline
+
+        tokens = list(range(1, 21))
+        sp = SamplingParams(temperature=0, max_new_tokens=1)
+        sp.normalize(None)
+        req = Req(
+            rid="edge-req",
+            origin_input_text="",
+            origin_input_ids=array("q", tokens),
+            sampling_params=sp,
+            vocab_size=1024,
+        )
+        req.refresh_fill_ids()
+        handle = req.cache_request_handle
+
+        # Record a valid gap (3 pages = 12 tokens).
+        cache._record_storage_mamba_gap(
+            SimpleNamespace(
+                handle=handle,
+                deadline_expired=False,
+                query_pool_hit_pages={PoolName.KV: 3},
+                prefetch_kv_page_offset=0,
+                storage_start=0,
+                storage_hit_count=0,
+            )
+        )
+        self.assertEqual(cache._storage_mamba_gap_end_by_reqid[handle], 12)
+
+        # Bidirectional prompt must not be split at a storage gap.
+        req.bidir_prefix_len = 8
+        match_bidir = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", tokens)), req=req)
+        )
+        self.assertIsNone(match_bidir.mamba_branching_seqlen)
+        req.bidir_prefix_len = -1
+
+        # Already-staged prefix covering the gap needs no branch.
+        mock_pipeline.staged_prefix_end.return_value = 12
+        match_staged = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", tokens)), req=req)
+        )
+        self.assertIsNone(match_staged.mamba_branching_seqlen)
+        mock_pipeline.staged_prefix_end.return_value = 0
+
+        # A deadline-expired retry clears any previously recorded gap.
+        cache._record_storage_mamba_gap(
+            SimpleNamespace(
+                handle=handle,
+                deadline_expired=True,
+                query_pool_hit_pages={PoolName.KV: 3},
+                prefetch_kv_page_offset=0,
+                storage_start=0,
+                storage_hit_count=0,
+            )
+        )
+        self.assertNotIn(handle, cache._storage_mamba_gap_end_by_reqid)
+
+        # Fully restorable query (kv_end == restorable_end) records nothing.
+        cache._record_storage_mamba_gap(
+            SimpleNamespace(
+                handle=handle,
+                deadline_expired=False,
+                query_pool_hit_pages={PoolName.KV: 3},
+                prefetch_kv_page_offset=0,
+                storage_start=0,
+                storage_hit_count=12,
+            )
+        )
+        self.assertNotIn(handle, cache._storage_mamba_gap_end_by_reqid)
+
+        # Retraction (claim_kv_row with req.finished() == False) also clears the gap.
+        cache._storage_mamba_gap_end_by_reqid[handle] = 12
+        retracted = _running_req(
+            cache, allocator, pool, up_to=0, prompt=tokens, rid="ret"
+        )
+        cache._storage_mamba_gap_end_by_reqid[retracted.cache_request_handle] = 12
+        self.assertFalse(retracted.finished())
+        cache.claim_kv_row(retracted)
+        self.assertNotIn(
+            retracted.cache_request_handle, cache._storage_mamba_gap_end_by_reqid
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

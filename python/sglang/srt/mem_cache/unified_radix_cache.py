@@ -115,6 +115,9 @@ from sglang.srt.mem_cache.unified_cache.components import (
     SWAComponent,
     TreeComponent,
 )
+from sglang.srt.mem_cache.unified_cache.components.mamba import (
+    branching_checkpoint_depth,
+)
 from sglang.srt.mem_cache.unified_cache.linker_attachment import LinkerAttachment
 from sglang.srt.mem_cache.unified_cache.session_ref_tracker import (
     UnifiedSessionRefTracker,
@@ -312,6 +315,9 @@ class UnifiedRadixCache(BasePrefixCache):
     # Whether storage can hold Full KV past its last SWA window, a gap the cache
     # then heals: a buffer-mode Full + SWA cache, resolved in init_hicache.
     _heals_storage_swa_gap: bool = False
+    # Whether storage can hold Full KV past its last restorable Mamba checkpoint,
+    # a gap the cache heals by branching at the L3 Full-KV end.
+    _heals_storage_mamba_gap: bool = False
     # Set by defer_device_frees: device frees collect here instead.
     _deferred_free_sink: Optional[list] = None
     # Joins the per-shard residency of a backend that publishes KV events;
@@ -641,6 +647,9 @@ class UnifiedRadixCache(BasePrefixCache):
         # Where storage's Full KV ends for the request, when that is past the
         # last restorable SWA window (see _record_storage_swa_gap).
         self._storage_swa_gap_end_by_reqid: dict[CacheRequestHandle, int] = {}
+        # Where storage's Full KV ends for the request, when that is past the
+        # last restorable Mamba checkpoint (see _record_storage_mamba_gap).
+        self._storage_mamba_gap_end_by_reqid: dict[CacheRequestHandle, int] = {}
         self.ongoing_prefetch: dict[CacheRequestHandle, _OngoingPrefetch] = {}
         self._storage_prefetch_wait: dict[CacheRequestHandle, _StoragePrefetchWait] = {}
         # Rank-agreed L3-hit tokens not yet resolved as usable or unfulfilled.
@@ -677,6 +686,9 @@ class UnifiedRadixCache(BasePrefixCache):
             and self.is_swa_enabled
             and not self.is_mamba_enabled
             and len(self.window_slots()) == 1
+        )
+        self._heals_storage_mamba_gap = (
+            self.is_mamba_enabled and self.enable_mamba_extra_buffer
         )
         if self.host_memory_mode == "buffer_only":
             supported = {ComponentType.FULL, ComponentType.MAMBA, *self.window_slots()}
@@ -886,6 +898,8 @@ class UnifiedRadixCache(BasePrefixCache):
             result = self.linker.match(params.key, params.req, result)
         if self._heals_storage_swa_gap:
             result = self._branch_at_storage_swa_gap(params, result)
+        if self._heals_storage_mamba_gap:
+            result = self._branch_at_storage_mamba_gap(params, result)
         return result
 
     def _linker_offload_skip_prefix(self, req: Req, token_ids):
@@ -1840,6 +1854,9 @@ class UnifiedRadixCache(BasePrefixCache):
         if self._heals_storage_swa_gap:
             # The request already carries its branch point; a retracted one re-queries.
             self._storage_swa_gap_end_by_reqid.pop(req.cache_request_handle, None)
+        if self._heals_storage_mamba_gap:
+            # The request already carries its branch point; a retracted one re-queries.
+            self._storage_mamba_gap_end_by_reqid.pop(req.cache_request_handle, None)
         return self.session.try_cache_finished_req(req)
 
     @rank_consensus(same_params=["req.rid", "checkpointed"])
@@ -3706,6 +3723,7 @@ class UnifiedRadixCache(BasePrefixCache):
             )
 
         operation = state.operation
+        self._record_storage_mamba_gap(operation)
         if operation.host_indices is None or operation.completed_tokens == 0:
             self.prefetch_loaded_tokens_by_reqid[request] = 0
             return
@@ -4212,6 +4230,8 @@ class UnifiedRadixCache(BasePrefixCache):
         self.prefetch_loaded_storage_start_by_reqid.pop(request, None)
         if self._heals_storage_swa_gap:
             self._storage_swa_gap_end_by_reqid.pop(request, None)
+        if self._heals_storage_mamba_gap:
+            self._storage_mamba_gap_end_by_reqid.pop(request, None)
         self.storage_prefetch_retries.cancel(rid)
         if (
             self.buffer_pipeline is not None
@@ -4356,6 +4376,87 @@ class UnifiedRadixCache(BasePrefixCache):
         ):
             return result
         return result._replace(swa_branching_seqlen=branch)
+
+    def _record_storage_mamba_gap(self, operation) -> None:
+        """Remember where storage's Full KV ends when the rank-agreed hit stops
+        short of it for want of a Mamba checkpoint: splitting prefill at that
+        fork donates a branch Mamba state so subsequent requests hit L3."""
+        if not self._heals_storage_mamba_gap:
+            return
+        if operation.deadline_expired:
+            self._storage_mamba_gap_end_by_reqid.pop(operation.handle, None)
+            return
+        kv_pages = operation.query_pool_hit_pages.get(PoolName.KV)
+        if kv_pages is None:
+            return
+        if kv_pages <= operation.prefetch_kv_page_offset:
+            self._storage_mamba_gap_end_by_reqid.pop(operation.handle, None)
+            return
+        kv_end = (
+            operation.storage_start
+            + (kv_pages - operation.prefetch_kv_page_offset) * self.page_size
+        )
+        assert kv_end % self.page_size == 0, (operation.storage_start, kv_pages)
+        restorable_end = operation.storage_start + operation.storage_hit_count
+        mamba = self.components.get(ComponentType.MAMBA)
+        if (
+            mamba is not None
+            and branching_checkpoint_depth(
+                kv_end, restorable_end, mamba.mamba_checkpoint_grid
+            )
+            is not None
+        ):
+            self._storage_mamba_gap_end_by_reqid[operation.handle] = kv_end
+        else:
+            self._storage_mamba_gap_end_by_reqid.pop(operation.handle, None)
+
+    def _branch_at_storage_mamba_gap(
+        self, params: MatchPrefixParams, result: MatchResult
+    ) -> MatchResult:
+        """Report the deeper of the local tree's Full-KV fork and the recorded
+        L3 Full-KV end as the Mamba branch point when the matched Mamba boundary
+        has not yet reached it."""
+        req = params.req
+        if (
+            not self._heals_storage_mamba_gap
+            or req is None
+            or req.bidir_prefix_len >= 0
+        ):
+            return result
+        storage_kv_end = self._storage_mamba_gap_end_by_reqid.get(
+            req.cache_request_handle
+        )
+        if storage_kv_end is None:
+            return result
+        mamba = self.components.get(ComponentType.MAMBA)
+        if mamba is None:
+            return result
+        staged_end = (
+            self.buffer_pipeline.staged_prefix_end(req.cache_request_handle)
+            if self.buffer_pipeline is not None
+            else 0
+        )
+        mamba_boundary_len = max(
+            result.device_prefix_len + result.host_hit_length, staged_end
+        )
+        effective_kv_hit_len = min(
+            max(result.full_kv_hit_length, storage_kv_end),
+            len(req.origin_input_ids),
+            len(params.key),
+        )
+        branch = branching_checkpoint_depth(
+            effective_kv_hit_len,
+            mamba_boundary_len,
+            mamba.mamba_checkpoint_grid,
+        )
+        if branch is None:
+            return result
+        if (
+            result.mamba_branching_seqlen is not None
+            and result.mamba_branching_seqlen >= branch
+        ):
+            return result
+        return result._replace(mamba_branching_seqlen=branch)
 
     def _account_prefetch_outcome(self, operation, revoked: bool) -> None:
         """Feed the cumulative prefetch-outcome counters at the (rank-synced)
@@ -4686,6 +4787,7 @@ class UnifiedRadixCache(BasePrefixCache):
                         self.discard_storage_prefetch_accounting(request)
                     continue
                 self._record_storage_swa_gap(operation)
+                self._record_storage_mamba_gap(operation)
                 if hit_tokens > 0:
                     self._record_storage_prefetch_hit(request, hit_tokens)
                 if operation.is_terminated():
