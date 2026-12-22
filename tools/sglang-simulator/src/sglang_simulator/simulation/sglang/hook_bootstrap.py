@@ -62,6 +62,7 @@ def install_simulator_hooks() -> None:
             mem_pool_host.C_MHATokenToKVPoolHostHook,
             mem_pool_host.C_HostKVCacheHook,
             mem_pool_host.C_GenericHostKVCacheSubclassHook,
+            mem_pool_host.C_L2TransferEngineHook,
         ]
     )
     from sglang_simulator.compat import is_cpu_engine_enabled
@@ -101,7 +102,7 @@ def install_simulator_runtime_hooks() -> None:
 def run_simulator_data_parallel_controller_process(*args, **kwargs):
     # Import the native controller after installing CPU simulation hooks. Its
     # request types import KV-cache kernels even before it launches a scheduler.
-    install_simulator_hooks()
+    install_simulator_runtime_hooks()
     from sglang.srt.managers.data_parallel_controller import (
         run_data_parallel_controller_process,
     )
@@ -112,7 +113,7 @@ def run_simulator_data_parallel_controller_process(*args, **kwargs):
 def run_simulator_scheduler_with_init_pipe(callback, pipe):
     # The native pipe target imports Scheduler when unpickled. Install hooks
     # first, then delegate the entire rank handshake and pipe lifecycle.
-    install_simulator_hooks()
+    install_simulator_runtime_hooks()
     from sglang.srt.managers.data_parallel_controller import (
         run_scheduler_process_with_init_pipe,
     )
