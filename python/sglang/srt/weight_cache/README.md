@@ -95,6 +95,15 @@ a hit. Multi-rank clients require daemons that advertise a publication ID and
 check that ID again on the fetch connection. Restart older daemons before
 attaching a multi-rank client.
 
+The load spec also pins the worker's multimodal layout (`skip_vision_tower`):
+a pure PD decode server (`--disaggregation-mode decode` without
+`--enable-pd-role-switch`) skips its vision tower, so its spec never matches a
+snapshot published under a prefill, unified, or role-switching configuration of
+the same VLM — and vice versa. Launch a standalone daemon with the same
+disaggregation role flags as the engines it serves; a spec mismatch is not a
+miss, so mismatched engines refuse to start rather than silently reloading
+from disk.
+
 A snapshot source can veto a raw fallback before any weight transfer. Once a
 fetch starts, a failure stops the load. Errors inside a raw loader or NCCL
 teardown propagate immediately because peers may already be waiting in those
