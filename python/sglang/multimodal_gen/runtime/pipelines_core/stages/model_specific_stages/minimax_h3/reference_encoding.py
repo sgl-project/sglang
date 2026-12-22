@@ -49,6 +49,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     minimax_h3_scoped_encode_rng,
 )
 from sglang.multimodal_gen.runtime.utils.process import local_media_subprocess_env
+from sglang.srt.multimodal.media_budget import MAX_DECODED_BYTES, check_decoded_bytes
 
 MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE = 2048
 MINIMAX_H3_REFERENCE_IMAGE_MULTIPLE = 32
@@ -141,8 +142,9 @@ def minimax_h3_resolve_reference_image_shape(
     All modes preserve the reference display ratio and round both dimensions
     independently to the nearest 32px grid. ``match`` follows the target canvas
     pixel area without upscaling a smaller reference, ``max`` only downsizes a
-    reference whose short edge exceeds 2048px (the default), and ``diffusers``
-    always targets a 2048px short edge, including by upscaling.
+    reference whose short edge exceeds 2048px (the default), ``diffusers``
+    always targets a 2048px short edge, including by upscaling, and ``canvas``
+    targets the canvas short edge, including by upscaling.
     """
 
     try:
@@ -192,6 +194,8 @@ def minimax_h3_resolve_reference_image_shape(
         )
     elif mode == "max":
         scale = min(1.0, MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE / short_edge)
+    elif mode == "canvas":
+        scale = min(canvas_width, canvas_height) / short_edge
     else:  # diffusers
         scale = MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE / short_edge
 
@@ -205,6 +209,7 @@ def minimax_h3_resolve_reference_image_shape(
         "match": "target_area",
         "max": "short_edge_cap",
         "diffusers": "short_edge",
+        "canvas": "canvas_short_edge",
     }[mode]
     return {
         "geometry": "reference_image_resolved",
@@ -221,7 +226,7 @@ def minimax_h3_resolve_reference_image_shape(
         "size_mode": size_mode,
         "multiple": MINIMAX_H3_REFERENCE_IMAGE_MULTIPLE,
         "rounding": "nearest",
-        "allow_upscale": mode == "diffusers",
+        "allow_upscale": mode in ("diffusers", "canvas"),
         "width": resolved_width,
         "height": resolved_height,
     }
@@ -356,10 +361,12 @@ def _load_waveform(
         "-ac",
         str(MINIMAX_H3_AUDIO_CHANNELS),
     ]
-    if material_chain != "audio":
-        command += ["-ar", str(source_rate)]
-    if max_duration_seconds is not None:
-        command += ["-t", f"{max_duration_seconds:.9g}"]
+    frame_bytes = MINIMAX_H3_AUDIO_CHANNELS * torch.float32.itemsize
+    # Decode one extra frame so an over-budget reference is rejected, not shortened.
+    duration_limit = (MAX_DECODED_BYTES // frame_bytes + 1) / source_rate
+    duration = min(max_duration_seconds or duration_limit, duration_limit)
+    command += ["-ar", str(source_rate)]
+    command += ["-t", str(duration)]
     command += ["-f", "f32le", "pipe:1"]
     decoded = subprocess.run(
         command, env=local_media_subprocess_env(), check=True, capture_output=True
@@ -367,7 +374,7 @@ def _load_waveform(
     payload = decoded.stdout
     if not isinstance(payload, bytes):
         raise TypeError("ffmpeg float PCM output must be bytes")
-    frame_bytes = MINIMAX_H3_AUDIO_CHANNELS * torch.float32.itemsize
+    check_decoded_bytes(len(payload))
     if len(payload) % frame_bytes:
         raise ValueError(
             "ffmpeg returned a partial reference-audio sample frame: "
@@ -416,6 +423,10 @@ def minimax_h3_encode_reference_audio_rows(
     if waveform.numel() == 0:
         raise ValueError(f"reference audio is empty: {audio_path}")
     if int(source_rate) != MINIMAX_H3_AUDIO_SAMPLE_RATE:
+        samples = (
+            waveform.shape[-1] * MINIMAX_H3_AUDIO_SAMPLE_RATE + source_rate - 1
+        ) // source_rate
+        check_decoded_bytes(samples * waveform.shape[0] * waveform.element_size())
         waveform = _audio_resampler(int(source_rate))(waveform)
     waveform = waveform.to(device)
 
@@ -517,6 +528,7 @@ def minimax_h3_decode_reference_video_frames(
         "rgb24",
     ]
     frame_bytes = target_width * target_height * 3
+    check_decoded_bytes(frame_bytes * target_frame_count)
     if share_across_replicas:
         payload, payload_size = _decode_reference_video_shared(command)
     else:

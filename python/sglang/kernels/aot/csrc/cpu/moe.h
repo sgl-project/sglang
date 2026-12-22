@@ -1,4 +1,5 @@
 #pragma once
+#include "gemm.h"
 #include "vec.h"
 
 template <typename scalar_t>
@@ -20,23 +21,6 @@ inline void copy_stub(scalar_t* __restrict__ out, const scalar_t* __restrict__ i
   }
   for (; d < size; ++d) {
     out[d] = input[d];
-  }
-}
-
-template <typename scalar_t>
-inline void copy_stub(scalar_t* __restrict__ out, const float* __restrict__ input, int64_t size) {
-  using bVec = at::vec::Vectorized<scalar_t>;
-  using fVec = at::vec::Vectorized<float>;
-  constexpr int kVecSize = bVec::size();
-  int64_t d;
-#pragma GCC unroll 4
-  for (d = 0; d <= size - kVecSize; d += kVecSize) {
-    auto [x0, x1] = load_float_vec2(input + d);
-    bVec out_vec = convert_from_float_ext<scalar_t>(x0, x1);
-    out_vec.store(out + d);
-  }
-  for (; d < size; ++d) {
-    out[d] = static_cast<scalar_t>(input[d]);
   }
 }
 
@@ -204,55 +188,41 @@ inline void clamp_sigmoid_and_mul_stub(
   }
 }
 
-template <typename scalar_t>
-inline void copy_mul_stub(scalar_t* __restrict__ out, const float* __restrict__ input, float weight, int64_t size) {
-  using bVec = at::vec::Vectorized<scalar_t>;
-  using fVec = at::vec::Vectorized<float>;
-  constexpr int kVecSize = bVec::size();
-  const fVec weight_vec = fVec(weight);
-  int64_t d;
-#pragma GCC unroll 4
-  for (d = 0; d <= size - kVecSize; d += kVecSize) {
-    auto [x0, x1] = load_float_vec2(input + d);
-    bVec out_vec = convert_from_float_ext<scalar_t>(x0 * weight_vec, x1 * weight_vec);
-    out_vec.store(out + d);
-  }
-  for (; d < size; ++d) {
-    out[d] = static_cast<scalar_t>(input[d] * weight);
-  }
+// Per-thread B_tmp element count covering paired Stage 1 (2 * BLOCK_N * K) and Stage 2 (BLOCK_N * N).
+template <typename T>
+inline int64_t moe_btmp_elems_per_thread(int64_t N, int64_t K) {
+  constexpr int64_t BLOCK_N = block_size_n();
+  return std::max(
+      int64_t(get_cache_blocks<T>(2 * BLOCK_N * K)) * 2 * BLOCK_N * K,
+      int64_t(get_cache_blocks<T>(BLOCK_N * N)) * BLOCK_N * N);
 }
 
-// input = input + input2
-inline void add_bias_stub(float* __restrict__ input, const float* __restrict__ input2, int64_t size) {
-  using fVec = at::vec::Vectorized<float>;
-  constexpr int kVecSize = fVec::size();
-  int64_t d;
-#pragma GCC unroll 4
-  for (d = 0; d <= size - kVecSize; d += kVecSize) {
-    fVec x_fvec = fVec::loadu(input + d);
-    fVec y_fvec = fVec::loadu(input2 + d);
-    x_fvec = x_fvec + y_fvec;
-    x_fvec.store(input + d);
-  }
-  for (; d < size; ++d) {
-    input[d] = input[d] + input2[d];
-  }
-}
-
-template <typename scalar_t>
-inline void copy_mul_stub(scalar_t* __restrict__ out, const scalar_t* __restrict__ input, float weight, int64_t size) {
-  using bVec = at::vec::Vectorized<scalar_t>;
-  using fVec = at::vec::Vectorized<float>;
-  constexpr int kVecSize = bVec::size();
-  const fVec weight_vec = fVec(weight);
-  int64_t d;
-#pragma GCC unroll 4
-  for (d = 0; d <= size - kVecSize; d += kVecSize) {
-    auto [x0, x1] = load_float_vec2(input + d);
-    bVec out_vec = convert_from_float_ext<scalar_t>(x0 * weight_vec, x1 * weight_vec);
-    out_vec.store(out + d);
-  }
-  for (; d < size; ++d) {
-    out[d] = static_cast<scalar_t>(input[d] * weight);
+// Applies gated activation on paired Stage 1 output tiles (C0, C1) and writes into ic1_base [m_size, N].
+template <typename scalar_t, typename input_t>
+inline void apply_moe_activation_tile(
+    scalar_t* __restrict__ ic1_base,
+    const input_t* __restrict__ C0,
+    const input_t* __restrict__ C1,
+    int64_t m_size,
+    int64_t N,
+    int64_t nb,
+    int64_t block_n,
+    CPUActMethod act_func,
+    float alpha = 0.f,
+    float limit = 0.f) {
+  if (act_func == CPUActMethod::silu_and_mul) {
+    for (int64_t m = 0; m < m_size; ++m) {
+      silu_and_mul_stub(ic1_base + m * N + nb * block_n, C0 + m * block_n, C1 + m * block_n, block_n);
+    }
+  } else if (act_func == CPUActMethod::gelu_and_mul) {
+    for (int64_t m = 0; m < m_size; ++m) {
+      gelu_and_mul_stub(ic1_base + m * N + nb * block_n, C0 + m * block_n, C1 + m * block_n, block_n);
+    }
+  } else if (act_func == CPUActMethod::swiglu) {
+    for (int64_t m = 0; m < m_size; ++m) {
+      scalar_t* __restrict__ ic1_row = ic1_base + m * N;
+      clamp_sigmoid_and_mul_stub(ic1_row + nb * block_n / 2, C0 + m * block_n, block_n / 2, alpha, limit);
+      clamp_sigmoid_and_mul_stub(ic1_row + N / 2 + nb * block_n / 2, C1 + m * block_n, block_n / 2, alpha, limit);
+    }
   }
 }

@@ -160,11 +160,30 @@ sgl-eval run gsm8k \\
             disableReason: "Not yet run on TPU7x; the TPU7x recipes keep one KV cache per pass." },
         ],
       },
+      {
+        // The tool-call header past tool calls render with: the tool's name
+        // (Inkling-2-Mini), empty with assistant names dropped
+        // (TML-d24-varloop-research), or the assistant's own name. Pick the one the
+        // checkpoint writes. Prompt rendering is the same on every GPU backend.
+        id: "toolCallHeader", title: "Tool-Call Header",
+        stripPrefixes: ["--inkling2-tool-call-author-name-mode"],
+        options: [
+          { id: "toolName", label: "Tool name (Inkling-2-Mini, default)", flags: [] },
+          { id: "dropName", label: "Empty, names dropped (TML-d24-varloop-research)",
+            flags: ["--inkling2-tool-call-author-name-mode drop_name"],
+            disable: { hw: ["tpu7x"] },
+            disableReason: "Not yet run on TPU7x." },
+          { id: "independent", label: "Assistant's own name",
+            flags: ["--inkling2-tool-call-author-name-mode independent"],
+            disable: { hw: ["tpu7x"] },
+            disableReason: "Not yet run on TPU7x." },
+        ],
+      },
     ],
 
     // ----- Card: "PD Disaggregation" -----
     // Validated as 1P1D at TP2 / EP2 per role on one 4-GPU GB300 tray (Mooncake
-    // over NVLink) and on one MI350X node (NiXL). H200 and TPU7x have not been
+    // over NVLink) and on one MI350X node (NIXL). H200 and TPU7x have not been
     // run with PD roles.
     pdDisagg: {
       modes: [
@@ -182,9 +201,9 @@ sgl-eval run gsm8k \\
           ],
           envWhen: { hw: ["gb300"] },
           // Over TCP on ROCm, Mooncake changed decode log-probabilities against a
-          // colocated server; NiXL matched it token for token.
+          // colocated server; NIXL matched it token for token.
           hide: { hw: ["mi350x", "mi355x"] } },
-        { id: "nixl", label: "NiXL",
+        { id: "nixl", label: "NIXL",
           hide: { hw: ["h200", "gb300", "rtxpro6000", "rtx5090", "dgx-spark", "tpu7x"] } },
       ],
       router: {
@@ -207,7 +226,7 @@ sgl-eval run gsm8k \\
         { id: null,       label: "Auto" },
         { id: "file",     label: "File" },
         { id: "mooncake", label: "Mooncake" },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       writePolicies: [
         { id: "auto",          label: "Auto" },
