@@ -24,6 +24,7 @@ from sglang.kernels.ops.diffusion import (
     FLUX2_NVFP4_SWIGLU_QUANT,
     FUSED_GATE_RMSNORM,
     FUSED_LINEAR_GELU,
+    FUSED_LINEAR_SWIGLU,
     FUSED_LN_MODULATE,
     HELIOS_GATED_RESIDUAL,
     HUNYUAN_QKNORM,
@@ -208,6 +209,7 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     # quantizes FC2's input before the reference BF16 intermediate exists
     ("high", FLUX2_NVFP4_SWIGLU_QUANT),
     ("lossless", FUSED_LINEAR_GELU),
+    ("lossless", FUSED_LINEAR_SWIGLU),
     ("lossless", NVFP4_BIAS_GELU),
     ("lossless", QWEN_IMAGE_ADDED_QKV),
     ("lossless", FUSED_LN_MODULATE),

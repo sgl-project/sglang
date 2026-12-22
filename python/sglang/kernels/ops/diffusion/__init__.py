@@ -305,6 +305,9 @@ _EXPORTS: dict[str, str] = {
     "FUSED_LINEAR_GELU": "sites.fused_linear_gelu_site",
     "can_use_linear_gelu": "sites.fused_linear_gelu_site",
     "fused_linear_gelu_tanh": "sites.fused_linear_gelu_site",
+    "FUSED_LINEAR_SWIGLU": "sites.fused_linear_swiglu_site",
+    "can_use_linear_swiglu": "sites.fused_linear_swiglu_site",
+    "fused_linear_swiglu": "sites.fused_linear_swiglu_site",
     "FUSED_LN_MODULATE": "sites.fused_ln_modulate_site",
     "can_use_ln_modulate": "sites.fused_ln_modulate_site",
     "fused_ln_modulate": "sites.fused_ln_modulate_site",
@@ -551,6 +554,12 @@ _register(
 _register("fused_bias_silu", KernelBackend.TRITON, op="bias_silu")
 _register("fused_bias_glu", KernelBackend.TRITON, op="bias_glu")
 _register("fused_linear_gelu_tanh", KernelBackend.AOT, op="linear_gelu_tanh")
+_register(
+    "fused_linear_swiglu",
+    KernelBackend.CUTE_DSL,
+    spec.CUDA_SM10X,
+    op="linear_swiglu",
+)
 _register("_attn_fwd", KernelBackend.TRITON, op="sparse_linear_attn_fwd")
 _register("fused_bigdn_func", KernelBackend.TRITON, op="bigdn")
 for _symbol in (
