@@ -208,24 +208,26 @@ class TestPrimeAndLookup(CustomTestCase):
         r.Dsv4NpuRoPE._instances.clear()
         self.freqs = _freqs(8, 4)
         _bump_position(self.freqs, 0)
+        self.freqs[1] = 1j
         # Pre-build the bf16 tables so the no-build paths can find them.
         r.Dsv4NpuRoPE.for_freqs(self.freqs, None).ensure_tables(torch.bfloat16)
 
     def tearDown(self):
         r.Dsv4NpuRoPE._instances.clear()
 
-    def test_prime_populates_memo(self):
+    def test_prime_forward_and_inverse(self):
         attn = [SimpleNamespace(freqs_cis=self.freqs, rotary_emb=None)]
         fb = SimpleNamespace()
-        positions = torch.tensor([0])
+        positions = torch.tensor([1, 0])
         r.prime_rope_cos_sin(attn, fb, positions)
-        memo = getattr(fb, r._ROPE_MEMO_ATTR)
-        key_fwd = (id(self.freqs), torch.bfloat16, False)
-        key_inv = (id(self.freqs), torch.bfloat16, True)
-        self.assertIn(key_fwd, memo)
-        self.assertIn(key_inv, memo)
-        # inverse entry negates sin
-        self.assertTrue(torch.equal(memo[key_inv][2], -memo[key_fwd][2]))
+        args = (self.freqs, None, fb, positions, torch.bfloat16)
+        cos, sin = r.rope_cos_sin(*args)
+        inv_cos, inv_sin = r.rope_cos_sin(*args, inverse=True)
+        expected = torch.tensor([0, 1], dtype=torch.bfloat16).view(2, 1, 1, 1)
+        torch.testing.assert_close(cos, expected.expand(2, 1, 1, 8))
+        torch.testing.assert_close(sin, cos.flip(0))
+        torch.testing.assert_close(inv_cos, cos)
+        torch.testing.assert_close(inv_sin, -sin)
 
     def test_prime_dedups_by_freqs(self):
         attn = [
@@ -234,10 +236,14 @@ class TestPrimeAndLookup(CustomTestCase):
         ]
         fb = SimpleNamespace()
         inst = r.Dsv4NpuRoPE.for_freqs(self.freqs, None)
+        positions = torch.tensor([0, 1])
         with patch.object(inst, "get_cos_sin", wraps=inst.get_cos_sin) as getter:
-            r.prime_rope_cos_sin(attn, fb, torch.tensor([0]))
+            r.prime_rope_cos_sin(attn, fb, positions)
+            for inverse in (False, True):
+                r.rope_cos_sin(
+                    self.freqs, None, fb, positions, torch.bfloat16, inverse=inverse
+                )
         getter.assert_called_once()
-        self.assertEqual(len(getattr(fb, r._ROPE_MEMO_ATTR)), 2)
 
     def test_lookup_hits_memo(self):
         attn = [SimpleNamespace(freqs_cis=self.freqs, rotary_emb=None)]

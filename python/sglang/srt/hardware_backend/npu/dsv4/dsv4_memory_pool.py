@@ -28,6 +28,7 @@ from sgl_kernel_npu.operators.mem_cache import (
 from sgl_kernel_npu.operators.norm import rms_norm
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.hardware_backend.npu.dsv4.decoder_replay import ReplaySwaWrite
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
     get_a3_c2_state_bank_count,
@@ -111,17 +112,21 @@ class NPUDeepSeekV4SingleKVPool(DeepSeekV4SingleKVPool):
         )
 
 
-def _write_dsv41_bf16_rows(buf, loc, cache):
+def _write_dsv41_bf16_rows(buf, loc, cache, replay_write: ReplaySwaWrite | None = None):
     """Fixed-shape A3 scatter; page zero is reserved for padding, never live KV."""
     rows = buf.view(-1, 1, buf.shape[-1])
-    slots = loc.reshape(-1).long()
+    if replay_write is None:
+        slots = loc.reshape(-1).long()
+        valid = (slots > 0).view(-1, 1, 1)
+        slots = slots.clamp_min(0)
+        zero = 0
+    else:
+        slots, valid, zero = replay_write.slots, replay_write.valid, replay_write.zero
     values = cache.reshape(-1, 1, buf.shape[-1]).to(rows.dtype)
     if values.shape[0] != slots.shape[0]:
         raise ValueError("DeepSeek-V4.1 cache write requires one slot per token")
     # Keep replay shapes fixed. Duplicate padding writers all store zero.
-    valid = slots > 0
-    values = torch.where(valid[:, None, None], values, 0)
-    rows.index_copy_(0, slots.clamp_min(0), values)
+    rows.index_copy_(0, slots, torch.where(valid, values, zero))
 
 
 class DSV41NPUSingleKVPool(NPUDeepSeekV4SingleKVPool):
@@ -928,6 +933,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         loc: torch.Tensor,
         cache: torch.Tensor,
         cp_gathered_full: bool = False,
+        replay_write: ReplaySwaWrite | None = None,
     ) -> None:
         """Write ``cache`` into the SWA pool at flat token positions ``loc``.
 
@@ -941,7 +947,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         buf = pool.kv_buffer[self._swa_local_layer_id(layer_id)]
         if isinstance(pool, DSV41NPUSingleKVPool):
             if pool.layout is NPUDSV4KVLayout.V41_BF16:
-                _write_dsv41_bf16_rows(buf, loc, cache)
+                _write_dsv41_bf16_rows(buf, loc, cache, replay_write)
                 return
             # A V4.1 window row is FP8 E4M3 group 32 (544 B), not the V4 584-byte
             # arch35 row: the ds41 attention op reads ori_kv with all head_dim values

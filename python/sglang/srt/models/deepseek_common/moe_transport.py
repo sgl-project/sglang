@@ -305,7 +305,13 @@ class MoeRowTransport(ComputeTransport):
             and get_moe_ascend_ops_config().prefill == "allgather"
         ):
             row_layout = get_forward().scoped(
-                ascend_allgather_row_sizes=self._ascend_allgather_row_sizes()
+                ascend_allgather_row_sizes=self._ascend_allgather_row_sizes(),
+                ascend_pack_tail_moe=(
+                    getattr(self.batch, "global_late_layer_num_tokens_cpu", None)
+                    is not None
+                    and self.batch.global_num_tokens_cpu
+                    is self.batch.global_late_layer_num_tokens_cpu
+                ),
             )
         with (
             get_forward().scoped(
