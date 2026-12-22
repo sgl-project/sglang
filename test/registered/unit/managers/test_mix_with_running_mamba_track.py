@@ -288,6 +288,9 @@ class TestLazyFinishBeforeBoundary(unittest.TestCase):
                 release=lambda req, checkpoint: released.append(checkpoint)
             ),
         )
+        processor._update_decode_tracking = partial(
+            brp.SchedulerBatchResultProcessor._update_decode_tracking, processor
+        )
         processor._release_finished_req = partial(
             brp.SchedulerBatchResultProcessor._release_finished_req, processor
         )

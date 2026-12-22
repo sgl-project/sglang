@@ -95,6 +95,7 @@ def _finished_turn(storage, session_id):
         cache_salt=None,
         _user_cache_salt=None,
         media_prefix_identity=None,
+        eviction_request=None,
     )
     turn.detach_kv = lambda: setattr(turn, "kv", ReqKvInfo())
     assert storage.acquire([turn]) is not None

@@ -557,7 +557,7 @@ const run = async () => {
 
       // Check prose Markdown table header wrapping & Light-mode striping
       const mdTableCheck = await page.evaluate(() => {
-        const tbl = document.querySelector(".prose table:not(.sg-bench-table)");
+        const tbl = document.querySelector(".prose table:not(.sg-bench-table):has(tr > :nth-child(6))");
         if (!tbl) return null;
         const th = tbl.querySelector("thead th");
         const csTbl = getComputedStyle(tbl);
@@ -1262,6 +1262,428 @@ const run = async () => {
         "SpecBundle (Round-3): universal .sg-checkbox-row and Copy failure fallback state",
         sbR3.hasCheckboxRow && sbFailedAttr === "true",
         JSON.stringify({ ...sbR3, copyFailedAttr: sbFailedAttr }),
+      );
+
+      // =========================================================================
+      // 11. ROUND-4 SITE-WIDE GATES (Copy page parity, Playground crash, descenders,
+      //     Base-UI scrollbar display, raw tables, KaTeX, Home page, Gemma4 TOC, mobile prose)
+      // =========================================================================
+      // Home page: zero hydration/runtime errors, Copy page split height parity (34px), clean GitHub buttons, zero nested blog img buttons
+      const homeErrors = [];
+      const onHomeError = (err) => homeErrors.push(err.message);
+      page.on("pageerror", onHomeError);
+      await gotoPage(page, "/", false, "#content-area");
+      const homeR4 = await page.evaluate(() => {
+        const copyBtn = document.querySelector("#page-context-menu > #page-context-menu-button");
+        const moreBtn = document.querySelector('#page-context-menu > button:not(#page-context-menu-button)');
+        const cr = copyBtn && copyBtn.getBoundingClientRect();
+        const mr = moreBtn && moreBtn.getBoundingClientRect();
+        const ccs = copyBtn && getComputedStyle(copyBtn);
+        const mcs = moreBtn && getComputedStyle(moreBtn);
+        const copySvg = copyBtn && copyBtn.querySelector("svg");
+        const moreSvg = moreBtn && moreBtn.querySelector("svg");
+        const mid = (el) => {
+          const r = el.getBoundingClientRect();
+          return r.top + r.height / 2;
+        };
+        const iconMidDelta = copySvg && moreSvg ? +Math.abs(mid(copySvg) - mid(moreSvg)).toFixed(2) : 99;
+        const ghBtns = [...document.querySelectorAll(".sg-home-gh-btn")];
+        const ghSvgs = ghBtns.map((b) => {
+          const svg = b.querySelector("svg");
+          const p = svg && svg.querySelector("path");
+          return {
+            sw: svg ? svg.getAttribute("stroke-width") : null,
+            hasPath: Boolean(p && (p.getAttribute("d") || "").length > 20),
+          };
+        });
+        const popCarousel = document.querySelector('.sg-popular-models[role="region"]');
+        const nestedBlogBtns = [...document.querySelectorAll("#content-area a button")].length;
+        return {
+          copyH: cr ? +cr.height.toFixed(1) : 0,
+          moreH: mr ? +mr.height.toFixed(1) : 0,
+          copyRadius: ccs ? ccs.borderTopLeftRadius : null,
+          moreRadius: mcs ? mcs.borderTopRightRadius : null,
+          iconMidDelta,
+          ghBtns: ghBtns.length,
+          ghSvgs,
+          hasCarouselRegion: Boolean(popCarousel),
+          nestedBlogBtns,
+        };
+      });
+      page.off("pageerror", onHomeError);
+      record(
+        "Home & Global Chrome (Round-4/5): Copy page split parity, V5 GitHub buttons, carousel region, zero nested blog buttons",
+        homeErrors.length === 0 &&
+          Math.abs(homeR4.copyH - homeR4.moreH) <= 0.5 &&
+          homeR4.copyRadius === homeR4.moreRadius &&
+          homeR4.iconMidDelta <= 0.5 &&
+          homeR4.ghBtns === 2 &&
+          homeR4.ghSvgs.every((s) => s.sw === "1.15" && s.hasPath) &&
+          homeR4.hasCarouselRegion &&
+          homeR4.nestedBlogBtns === 0,
+        JSON.stringify({ ...homeR4, pageErrors: homeErrors.length }),
+      );
+
+      // Qwen3.8-27B: Mamba code avoids descender clip on default TP1, and Intel XEON/BMG switch keeps Playground mounted
+      await gotoPage(page, "/cookbook/autoregressive/Qwen/Qwen3.8-27B", false, ".sg-pg-controls");
+      const mambaBefore = await page.evaluate(() => {
+        const code = document.querySelector(".sg-mamba-calc code");
+        const cs = code ? getComputedStyle(code) : null;
+        return { mambaCodeH: code ? Math.round(code.getBoundingClientRect().height) : 0, mambaTrim: cs ? cs.textBoxTrim : null };
+      });
+      const xeonBtn = page.locator('#deployment-configurator [role="radio"]').filter({ hasText: /XEON/ }).first();
+      await xeonBtn.click();
+      await page.waitForTimeout(160);
+      const pgAfterXeon = await page.evaluate(() => document.querySelectorAll(".sg-pg-controls").length);
+      const bmgBtn = page.locator('#deployment-configurator [role="radio"]').filter({ hasText: /BMG/ }).first();
+      await bmgBtn.click();
+      await page.waitForTimeout(160);
+      const pgAfterBmg = await page.evaluate(() => document.querySelectorAll(".sg-pg-controls").length);
+      record(
+        "Qwen3.8-27B (Round-4): Intel XEON/BMG switch preserves Playground & Mamba code avoids descender clip",
+        pgAfterXeon === 1 && pgAfterBmg === 1 && mambaBefore.mambaCodeH >= 15 && mambaBefore.mambaTrim !== "trim-both",
+        JSON.stringify({ pgAfterXeon, pgAfterBmg, ...mambaBefore }),
+      );
+
+      // SpecBundle Supported Models + Speculative Decoding KaTeX + Base-UI scrollbar display:block
+      await gotoPage(page, "/cookbook/specbundle/supported_models", false, ".prose table");
+      const sbTablesR4 = await page.evaluate(async () => {
+        const pw = document.querySelector("#content-area .prose").getBoundingClientRect().width;
+        const tbl = document.querySelector(".prose table");
+        const tr = tbl && tbl.querySelector("tbody tr");
+        const tofuEmojiCount = ([...document.querySelectorAll(".prose table a")]
+          .filter((a) => (a.textContent || "").includes("\u{1F917}")).length);
+        const hfLinks = [...document.querySelectorAll(".prose table a.sg-hf-link")];
+        const nestedButtons = hfLinks.filter((a) => a.querySelector("button")).length;
+        const beforeBg = hfLinks[0] ? getComputedStyle(hfLinks[0], "::before").backgroundImage : "";
+        const svgResp = await fetch("/images/huggingface-logo.svg");
+        return {
+          pw: Math.round(pw),
+          trW: tr ? Math.round(tr.getBoundingClientRect().width) : 0,
+          trH: tr ? Math.round(tr.getBoundingClientRect().height) : 0,
+          tofuEmojiCount,
+          hfCount: hfLinks.length,
+          nestedButtons,
+          hasBeforeLogo: beforeBg.includes("huggingface-logo.svg"),
+          svgStatus: svgResp.status,
+        };
+      });
+      record(
+        "SpecBundle Supported Models (Round-4): full-width compact tables, zero tofu emoji, official HF logos loaded",
+        sbTablesR4.trW >= sbTablesR4.pw - 2 &&
+          sbTablesR4.trH > 0 &&
+          sbTablesR4.trH <= 52 &&
+          sbTablesR4.tofuEmojiCount === 0 &&
+          sbTablesR4.hfCount === 15 &&
+          sbTablesR4.nestedButtons === 0 &&
+          sbTablesR4.hasBeforeLogo &&
+          sbTablesR4.svgStatus === 200,
+        JSON.stringify(sbTablesR4),
+      );
+
+      await gotoPage(page, "/docs/advanced_features/speculative_decoding", false, "#content-area");
+      const specDecR4 = await page.evaluate(() => {
+        const katexErrs = document.querySelectorAll(".katex-error").length;
+        const sb = document.querySelector(".code-block .base-ui-disable-scrollbar");
+        const wkDisp = sb ? getComputedStyle(sb, "::-webkit-scrollbar").display : null;
+        const emFlags = [...document.querySelectorAll(".prose table td code")].filter((c) => /—[a-z]/.test(c.textContent || "")).length;
+        return { katexErrs, wkDisp, emFlags };
+      });
+      record(
+        "Advanced Features (Round-4): zero KaTeX errors, Base-UI scrollbar display:block, zero Smartypants --flag corruption",
+        specDecR4.katexErrs === 0 && specDecR4.wkDisp === "block" && specDecR4.emFlags === 0,
+        JSON.stringify(specDecR4),
+      );
+
+      // Gemma4 TOC anchors unhidden + msprobe Accordion JSON docs restored
+      await gotoPage(page, "/cookbook/autoregressive/Google/Gemma4", false, "#content-area");
+      const gemmaTocR4 = await page.evaluate(() => ({
+        asr: Boolean(document.getElementById("asr")),
+        fleur: Boolean(document.getElementById("fleur-en_us")),
+        logits: Boolean(document.getElementById("5-3-logits-correctness-validation")),
+      }));
+      record(
+        "Gemma4 (Round-4): misplaced </details> fixed so ASR, FLEUR, and Logits headings mount in DOM",
+        gemmaTocR4.asr && gemmaTocR4.fleur && gemmaTocR4.logits,
+        JSON.stringify(gemmaTocR4),
+      );
+
+      await gotoPage(page, "/docs/developer_guide/msprobe_debugging_guide", false, "#content-area");
+      const msprobeR4 = await page.evaluate(() => {
+        const txt = document.getElementById("content-area")?.innerText || "";
+        return { hasL0: txt.includes("L0 dump.json"), hasL1: txt.includes("L1 dump.json") };
+      });
+      record(
+        "msprobe Debugging Guide (Round-4): L0 and L1 dump.json Accordion blocks render",
+        msprobeR4.hasL0 && msprobeR4.hasL1,
+        JSON.stringify(msprobeR4),
+      );
+
+      // Deployment Agentic Long-Context link: single continuous underline across space, descender clearance, zero orphan arrow
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await gotoPage(page, "/cookbook/autoregressive/GLM/GLM-5.3-Flash", true, "#deployment-configurator");
+      const underlineR4 = await page.evaluate(() => {
+        const btn = [...document.querySelectorAll("button")].find((el) =>
+          (el.textContent || "").includes("Jump to the Agentic Long-Context"),
+        );
+        if (!btn) return { found: false };
+        const outer = btn.children[0];
+        const nowrap = outer && outer.querySelector("span");
+        const svg = btn.querySelector("svg");
+        const csOuter = getComputedStyle(outer);
+        const underlinedSpanCount = [...btn.querySelectorAll("span")].filter(
+          (sp) => getComputedStyle(sp).textDecorationLine.includes("underline"),
+        ).length;
+        const row = btn.closest("div");
+        const origW = row.style.width;
+        let orphanCount = 0;
+        for (let w = 320; w >= 180; w -= 4) {
+          row.style.width = `${w}px`;
+          if (nowrap && svg && svg.getBoundingClientRect().top > nowrap.getBoundingClientRect().bottom - 2) {
+            orphanCount += 1;
+          }
+        }
+        row.style.width = origW;
+        return {
+          found: true,
+          offsetPx: parseFloat(csOuter.textUnderlineOffset),
+          skipInk: csOuter.textDecorationSkipInk,
+          underlinedSpanCount,
+          orphanCount,
+        };
+      });
+      record(
+        "Deployment Footer Link (Round-4): single unbroken underline, descender clearance, zero orphan arrow",
+        underlineR4.found &&
+          underlineR4.offsetPx >= 3.5 &&
+          underlineR4.skipInk === "none" &&
+          underlineR4.underlinedSpanCount === 1 &&
+          underlineR4.orphanCount === 0,
+        JSON.stringify(underlineR4),
+      );
+
+      // Mobile 320px zero horizontal page overflow across previously overflowing docs pages
+      await page.setViewportSize({ width: 320, height: 800 });
+      const mobOverflows = {};
+      for (const route of [
+        "/docs/hardware-platforms/cpu_server",
+        "/docs/references/production_request_trace",
+        "/docs/advanced_features/attention_backend",
+        "/docs/advanced_features/lora",
+        "/cookbook/autoregressive/MiniMax/MiniMax-M2",
+      ]) {
+        await gotoPage(page, route, false, "#content-area");
+        mobOverflows[route] = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+      }
+      record(
+        "Mobile 320px Prose Wrapping (Round-4): zero page overflow across cpu_server, req_trace, attention_backend, lora, MiniMax-M2",
+        Object.values(mobOverflows).every((ov) => ov <= 0),
+        JSON.stringify(mobOverflows),
+      );
+
+      // =========================================================================
+      // 12. ROUND-5 CROSS-DOMAIN GATES (Server Arguments col width, zoom 1.5 TOC
+      //     clearance, Diffusion heading wrap, SpecBundle table & mobile nowrap,
+      //     Kimi-K3.1-Pro PD Unified/Decode & unique tabpanel ID, Mamba padding)
+      // =========================================================================
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await gotoPage(page, "/docs/advanced_features/server_arguments", false, ".prose table");
+      const saR5 = await page.evaluate(() => {
+        const firstCell = document.querySelector(".prose table tbody td:first-child");
+        const emFlags = [...document.querySelectorAll(".prose table td code")].filter((c) => /—[a-z]/.test(c.textContent || "")).length;
+        return { col0W: firstCell ? Math.round(firstCell.getBoundingClientRect().width) : 0, emFlags };
+      });
+      record(
+        "Server Arguments (Round-5): desktop Col 0 >= 200px (zero mid-word wrap) and zero Smartypants flags",
+        saR5.col0W >= 200 && saR5.emFlags === 0,
+        JSON.stringify(saR5),
+      );
+
+      await gotoPage(page, "/docs/advanced_features/attention_backend", false, ".prose table");
+      const statusIconsLight = await page.evaluate(() => {
+        const ok = document.querySelector(".sg-st-ok");
+        const no = document.querySelector(".sg-st-no");
+        const warn = document.querySelector(".sg-st-warn");
+        const rawEmojis = ([...document.querySelectorAll(".prose table td")]
+          .filter((td) => /[✅❌🚧⚠]/.test(td.textContent || "")).length);
+        const maskOk = ok ? getComputedStyle(ok, "::before").maskImage : "";
+        return {
+          okCount: document.querySelectorAll(".sg-st-ok").length,
+          noCount: document.querySelectorAll(".sg-st-no").length,
+          warnCount: document.querySelectorAll(".sg-st-warn").length,
+          okW: ok ? Math.round(ok.getBoundingClientRect().width) : 0,
+          okColor: ok ? getComputedStyle(ok).color : null,
+          hasMask: maskOk.includes("data:image/svg+xml"),
+          rawEmojis,
+        };
+      });
+      await gotoPage(page, "/docs/advanced_features/attention_backend", true, ".prose table");
+      const statusIconsDarkColor = await page.evaluate(() => {
+        const ok = document.querySelector(".sg-st-ok");
+        return ok ? getComputedStyle(ok).color : null;
+      });
+      record(
+        "Support Matrix Status Icons (Round-5): custom theme-aware SVG icons render in Light/Dark with zero raw emoji",
+        statusIconsLight.okCount > 50 &&
+          statusIconsLight.noCount > 50 &&
+          statusIconsLight.warnCount === 2 &&
+          statusIconsLight.okW === 16 &&
+          statusIconsLight.hasMask &&
+          statusIconsLight.rawEmojis === 0 &&
+          statusIconsLight.okColor !== statusIconsDarkColor,
+        JSON.stringify({ ...statusIconsLight, darkOkColor: statusIconsDarkColor }),
+      );
+      await gotoPage(page, "/docs/advanced_features/attention_backend", false, ".prose table");
+      await page.evaluate(() => {
+        document.documentElement.style.zoom = "1.5";
+      });
+      await page.waitForTimeout(100);
+      const attnZoomR5 = await page.evaluate(() => {
+        const side = document.querySelector("#content-side-layout");
+        const ca = document.querySelector("#content-area");
+        const tocHidden = !side || getComputedStyle(side).display === "none";
+        const caW = ca ? Math.round(ca.getBoundingClientRect().width) : 0;
+        const overflowX = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+        document.documentElement.style.zoom = "";
+        return { tocHidden, caW, overflowX };
+      });
+      record(
+        "Attention Backend zoom 1.5 (Round-5): right TOC hides so main content expands without overflow",
+        attnZoomR5.tocHidden && attnZoomR5.caW >= 600 && attnZoomR5.overflowX <= 0,
+        JSON.stringify(attnZoomR5),
+      );
+
+      await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3", false, ".sgd-command-builder");
+      await page.evaluate(() => {
+        document.documentElement.style.zoom = "1.5";
+      });
+      await page.waitForTimeout(100);
+      const diffZoomR5 = await page.evaluate(() => {
+        const side = document.querySelector("#content-side-layout");
+        const ca = document.querySelector("#content-area");
+        const tocHidden = !side || getComputedStyle(side).display === "none";
+        const caW = ca ? Math.round(ca.getBoundingClientRect().width) : 0;
+        const heading = document.querySelector(".sgd-builder-section-heading");
+        const overflow = heading ? heading.scrollWidth - heading.clientWidth : 99;
+        const navTablists = document.querySelectorAll('nav[role="tablist"]').length;
+        const activeOutTab = document.querySelector('.sgd-builder-output-tabs button[data-selected="true"]');
+        const tabRadius = activeOutTab ? getComputedStyle(activeOutTab).borderBottomLeftRadius : null;
+        document.documentElement.style.zoom = "";
+        return { tocHidden, caW, overflow, navTablists, tabRadius };
+      });
+      record(
+        "Diffusion Builder zoom 1.5 (Round-5): right TOC hides, wide main content, flat tab underline, zero heading clip and zero <nav role=tablist>",
+        diffZoomR5.tocHidden && diffZoomR5.caW >= 600 && diffZoomR5.overflow <= 1 && diffZoomR5.navTablists === 0 && diffZoomR5.tabRadius === "0px",
+        JSON.stringify(diffZoomR5),
+      );
+
+      await gotoPage(page, "/cookbook/specbundle/supported_models", false, ".prose table");
+      const sbAlignR5 = await page.evaluate(() => {
+        const col2Xs = [...document.querySelectorAll(".prose table thead th:nth-child(2)")].map((th) => th.getBoundingClientRect().left);
+        const drift = col2Xs.length >= 2 ? +(Math.max(...col2Xs) - Math.min(...col2Xs)).toFixed(2) : 99;
+        return { tableCount: col2Xs.length, col2Drift: drift };
+      });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForTimeout(100);
+      const sbMobR5 = await page.evaluate(() => {
+        const links = [...document.querySelectorAll(".prose a.sg-hf-link")];
+        const maxH = Math.max(0, ...links.map((a) => a.getBoundingClientRect().height));
+        const maxRects = Math.max(0, ...links.map((a) => a.getClientRects().length));
+        return { count: links.length, maxH: +maxH.toFixed(1), maxRects };
+      });
+      record(
+        "SpecBundle Supported Models (Round-5): 7 tables column-aligned (<=1px) and 390px single-line HF links",
+        sbAlignR5.tableCount === 7 && sbAlignR5.col2Drift <= 1 && sbMobR5.count === 15 && sbMobR5.maxH <= 28 && sbMobR5.maxRects <= 1,
+        JSON.stringify({ ...sbAlignR5, ...sbMobR5 }),
+      );
+
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await gotoPage(page, "/cookbook/autoregressive/Qwen/Qwen3.8-27B", false, ".sg-mamba-calc");
+      const mambaPadR5 = await page.evaluate(() => {
+        const code = document.querySelector(".sg-mamba-calc code");
+        return { padTop: code ? parseFloat(getComputedStyle(code).paddingTop) : 0 };
+      });
+      record(
+        "Qwen3.8-27B Mamba Calculator 1280px (Round-5): inline padding:0 overridden for scrollbar clearance",
+        mambaPadR5.padTop >= 2.5,
+        JSON.stringify(mambaPadR5),
+      );
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await gotoPage(page, "/cookbook/autoregressive/Moonshotai/Kimi-K3.1-Pro", false, "#deployment-configurator");
+      const kimiUnifiedR5 = await page.evaluate(() => {
+        const panelIds = document.querySelectorAll("#deployment-configurator-pg-panel").length;
+        const routerCards = [...document.querySelectorAll("#deployment-configurator .sg-command-card-header")]
+          .filter((el) => /PD Router/i.test(el.textContent || "")).length;
+        return { panelIds, routerCards };
+      });
+      const decodeRadio = page.locator('#deployment-configurator [role="radio"]').filter({ hasText: /^Decode$/ }).first();
+      await decodeRadio.click();
+      await page.waitForTimeout(160);
+      const kimiDecodeR5 = await page.evaluate(() => {
+        const panelIds = document.querySelectorAll("#deployment-configurator-pg-panel").length;
+        const pg = document.querySelector("[data-sg-playground]");
+        const panel = document.querySelector("#deployment-configurator-pg-panel");
+        const preText = panel?.textContent || "";
+        const highlightedDiffs = panel
+          ? [...panel.querySelectorAll("span, div")].filter((e) => e.style.background || e.style.borderLeft).length
+          : 99;
+        const hasVerified = Boolean(pg && /\bVerified\b/.test(pg.innerText || ""));
+        return {
+          panelIds,
+          hasPort30100: preText.includes("--port 30100"),
+          highlightedDiffs,
+          hasVerified,
+        };
+      });
+      record(
+        "Kimi-K3.1-Pro Playground PD (Round-5): unique tabpanel ID, Unified hides PD Router, Decode has --port 30100 with zero phantom diff",
+        kimiUnifiedR5.panelIds === 1 &&
+          kimiUnifiedR5.routerCards === 0 &&
+          kimiDecodeR5.panelIds === 1 &&
+          kimiDecodeR5.hasPort30100 &&
+          kimiDecodeR5.highlightedDiffs === 0 &&
+          kimiDecodeR5.hasVerified,
+        JSON.stringify({ unified: kimiUnifiedR5, decode: kimiDecodeR5 }),
+      );
+
+      await gotoPage(page, "/cookbook/specbundle/specbundle_usage", false, ".sg-specbundle");
+      const sbA11yR5 = await page.evaluate(() => {
+        const cb = document.querySelector('.sg-specbundle label.sg-checkbox-row > input[type="checkbox"]');
+        const rg = document.querySelector('.sg-specbundle [role="radiogroup"]');
+        const lblId = rg ? rg.getAttribute("aria-labelledby") : null;
+        const trimmedInputs = [...document.querySelectorAll('.sg-specbundle input:not([type="checkbox"]):not([type="radio"])')]
+          .filter((el) => getComputedStyle(el).textBoxTrim === "trim-both").length;
+        return {
+          cbMarginTop: cb ? parseFloat(getComputedStyle(cb).marginTop) : 0,
+          hasRadiogroupLabel: Boolean(lblId && document.getElementById(lblId)),
+          trimmedInputs,
+        };
+      });
+      record(
+        "SpecBundle Usage (Round-5): checkbox optical margin, radiogroup label, and unclipped input descenders/commas",
+        sbA11yR5.cbMarginTop >= 1.0 && sbA11yR5.cbMarginTop <= 1.6 && sbA11yR5.hasRadiogroupLabel && sbA11yR5.trimmedInputs === 0,
+        JSON.stringify(sbA11yR5),
+      );
+
+      await page.setViewportSize({ width: 520, height: 900 });
+      await gotoPage(page, "/cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next", false, ".sg-pg-cmd-title");
+      const pgStackTitleR5 = await page.evaluate(() => {
+        const title = document.querySelector(".sg-pg-cmd-title");
+        const span = title && title.querySelector("span");
+        const card = title && title.closest(".sg-pg-cmd-card");
+        const cmdHead = card && card.querySelector(".sg-cmd-head");
+        const cs = title ? getComputedStyle(title) : null;
+        return {
+          jc: cs ? cs.justifyContent : null,
+          minH: cs ? cs.minHeight : null,
+          leftDelta: span && cmdHead ? +Math.abs(span.getBoundingClientRect().left - cmdHead.getBoundingClientRect().left).toFixed(2) : 99,
+        };
+      });
+      record(
+        "Playground Stacked Command Header (Round-5): left-aligned with card content and zero excess min-height",
+        pgStackTitleR5.jc === "flex-start" && pgStackTitleR5.minH === "0px" && pgStackTitleR5.leftDelta <= 2,
+        JSON.stringify(pgStackTitleR5),
       );
 
       await ctx.close();
