@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::config::Config;
+use crate::config::{Config, DiscoveryBackend};
 use crate::discovery::{DiscoveryEvent, ModelId, WorkerId, WorkerMode, WorkerSpec};
 use crate::health::circuit_breaker::CircuitBreakerConfig;
 use crate::state::kv_events::KvEventIndex;
@@ -901,6 +901,18 @@ async fn register_one(
             spec.bootstrap_port = new_port;
         }
     }
+    // Static discovery uses the URL as the worker ID and only seeds Plain as
+    // a default. Keep unresolved entries outside model pools so reconciliation
+    // can retry them without rejecting a correctly identified PD peer.
+    let awaiting_static_role = info.role_unresolved
+        && spec.id.0 == worker_url
+        && cfg
+            .as_ref()
+            .is_some_and(|c| matches!(&c.discovery, DiscoveryBackend::StaticUrls(_)));
+    if awaiting_static_role {
+        spec.model_ids.clear();
+    }
+
     // `--decode-dispatch-limit` sends a request to decode only once earlier
     // KV has arrived, and a default prefill engine computes only once decode
     // has bootstrapped, so the two would wait on each other: at most N
@@ -966,6 +978,9 @@ async fn register_one(
             "worker manager: refused to register worker due to mixed PD/plain configuration",
         );
         return Err(e.into());
+    }
+    if awaiting_static_role {
+        return Ok(());
     }
     // After the insert, so the log describes a worker that is actually taking
     // traffic — a spec refused above never reaches the wire at all.
@@ -1746,6 +1761,109 @@ mod tests {
 
         drop(tx);
         let _ = manager_handle.await;
+    }
+
+    #[tokio::test]
+    async fn static_prefill_stays_out_of_model_pool_until_role_is_resolved() {
+        use axum::{http::StatusCode, response::IntoResponse};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::time::timeout;
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let (prefill, _prefill_shutdown) = serve(
+            Router::new()
+                .route(
+                    "/model_info",
+                    get(|| async {
+                        Json(json!({"served_model_name": "m", "disaggregation_mode": "prefill"}))
+                    }),
+                )
+                .route(
+                    "/server_info",
+                    get({
+                        let ready = ready.clone();
+                        move || {
+                            let ready = ready.clone();
+                            async move {
+                                if ready.load(Ordering::SeqCst) {
+                                    Json(json!({
+                                        "disaggregation_mode": "prefill",
+                                        "disaggregation_bootstrap_port": 8998,
+                                    }))
+                                    .into_response()
+                                } else {
+                                    StatusCode::SERVICE_UNAVAILABLE.into_response()
+                                }
+                            }
+                        }
+                    }),
+                ),
+        )
+        .await;
+        let (decode, _decode_shutdown) = spawn_fake_server_info_worker(json!({
+            "served_model_name": "m", "disaggregation_mode": "decode",
+        }))
+        .await;
+        let registry = Arc::new(WorkerRegistry::default());
+        let model = ModelId("m".into());
+        let mut cfg = cfg_with_model_cb("m", 5, 60);
+        cfg.discovery = DiscoveryBackend::StaticUrls(StaticUrlsDiscoveryConfig {
+            urls: vec![prefill.clone(), decode.clone()],
+        });
+        let (tx, rx) = mpsc::channel(8);
+        let manager = tokio::spawn(run_with_introspector_and_reconcile(
+            rx,
+            registry.clone(),
+            Some(Arc::new(cfg)),
+            None,
+            None,
+            fast_introspector(),
+            Duration::from_millis(100),
+        ));
+        let added = |url: &str| {
+            DiscoveryEvent::Added(WorkerSpec {
+                id: WorkerId(url.into()),
+                url: url.into(),
+                ..Default::default()
+            })
+        };
+        let prefill_id = WorkerId(prefill.clone());
+        tx.send(added(&prefill)).await.unwrap();
+        timeout(Duration::from_secs(3), async {
+            while registry.get(&prefill_id).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(registry.workers_for(&model).is_empty());
+
+        let decode_id = WorkerId(decode.clone());
+        tx.send(added(&decode)).await.unwrap();
+        timeout(Duration::from_secs(3), async {
+            while registry.get(&decode_id).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let workers = registry.workers_for(&model);
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0].mode(), WorkerMode::Decode);
+
+        ready.store(true, Ordering::SeqCst);
+        timeout(Duration::from_secs(3), async {
+            while registry.workers_for(&model).len() != 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let prefill = registry.get(&prefill_id).unwrap();
+        assert_eq!(prefill.mode(), WorkerMode::Prefill);
+        assert_eq!(prefill.bootstrap_port(), Some(8998));
+        drop(tx);
+        manager.await.unwrap();
     }
 
     #[tokio::test]

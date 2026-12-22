@@ -91,6 +91,9 @@ pub struct ServerInfo {
     pub prefill_answers_alone: bool,
     pub media_url_policy: Option<crate::workers::worker::MediaUrlPolicy>,
     pub server_info_missing: bool,
+    /// The role is still unknown; a successful legacy reply without role fields
+    /// is distinct from a failed probe or an incomplete PD reply.
+    pub role_unresolved: bool,
 }
 
 /// PD classification derived from a worker's `/server_info` response.
@@ -157,24 +160,27 @@ impl WorkerIntrospector {
             Self::fetch_with_retry::<serde_json::Value>(&self.client, &server_info_url, worker_url),
             Self::fetch_with_retry::<ModelInfoBody>(&self.client, &model_info_url, worker_url),
         );
-        // A worker that answers one endpoint and not the other still gets
-        // registered with whatever did answer.
         // Parsed apart, so an engine that reports them oddly loses only OpenAI lowering.
-        let server_info_missing = parsed.is_none();
         let openai = parsed
             .as_ref()
             .filter(|info| info.get("incremental_streaming_output").is_some())
             .and_then(|info| OpenAiSettings::deserialize(info).ok());
-        let parsed: ServerInfoBody = parsed
-            .and_then(|info| {
-                serde_json::from_value(info)
-                    .map_err(|e| {
-                        warn!(worker_url = %worker_url, error = %e,
+        let parsed = parsed.and_then(|info| {
+            serde_json::from_value(info)
+                .map_err(|e| {
+                    warn!(worker_url = %worker_url, error = %e,
                         "introspect: /server_info fields did not parse; treating it as absent")
-                    })
-                    .ok()
-            })
-            .unwrap_or_default();
+                })
+                .ok()
+        });
+        let server_info_missing = parsed.is_none();
+        let parsed: ServerInfoBody = parsed.unwrap_or_default();
+        let model_reports_pd = model_info.as_ref().is_some_and(|info| {
+            matches!(
+                info.disaggregation_mode.as_deref(),
+                Some("prefill" | "decode")
+            )
+        });
 
         // `/model_info` is the effective identity; `/server_info` is the launch
         // record, kept as the fallback for workers that predate the field
@@ -207,6 +213,9 @@ impl WorkerIntrospector {
             worker_url,
         );
 
+        let role_unresolved = disaggregation_role.is_none()
+            && (server_info_missing || parsed.disaggregation_mode.is_some() || model_reports_pd);
+
         ServerInfo {
             served_model_name,
             event_config,
@@ -236,6 +245,7 @@ impl WorkerIntrospector {
                 }
             }),
             server_info_missing,
+            role_unresolved,
         }
     }
 
@@ -319,8 +329,8 @@ impl WorkerIntrospector {
 /// |------------------------------|----------------------------------|-------------------------------------|
 /// | `None` (older SGLang)        | _any_                            | `None` — defer to backend           |
 /// | `Some("null")`               | _any_                            | `Some(Plain)`                       |
-/// | `Some("prefill")`            | `Some(p)`                        | `Some(Prefill { bootstrap_port: p })` |
-/// | `Some("prefill")`            | `None`                           | warn + `None` — defer to backend    |
+/// | `Some("prefill")`            | `Some(p)` with `p > 0`           | `Some(Prefill { bootstrap_port: p })` |
+/// | `Some("prefill")`            | `None` or `Some(0)`              | warn + `None` — defer to backend    |
 /// | `Some("decode")`             | _any_                            | `Some(Decode)`                      |
 /// | `Some(other)`                | _any_                            | warn + `None`                       |
 fn resolve_disaggregation_role(
@@ -331,13 +341,13 @@ fn resolve_disaggregation_role(
     match mode {
         None => None,
         Some("null") => Some(DisaggregationRole::Plain),
-        Some("prefill") => match bootstrap_port {
+        Some("prefill") => match bootstrap_port.filter(|&port| port != 0) {
             Some(p) => Some(DisaggregationRole::Prefill { bootstrap_port: p }),
             None => {
                 warn!(
                     worker_url = %worker_url,
                     "introspect: /server_info reports disaggregation_mode=\"prefill\" but \
-                     disaggregation_bootstrap_port is missing; deferring to the discovery \
+                     disaggregation_bootstrap_port is missing or zero; deferring to the discovery \
                      backend's classification"
                 );
                 None
@@ -527,6 +537,8 @@ fn validate_concrete_tcp_endpoint(raw: &str, allow_loopback: bool) -> Option<Str
 struct ModelInfoBody {
     #[serde(default)]
     served_model_name: Option<String>,
+    #[serde(default)]
+    disaggregation_mode: Option<String>,
 }
 
 /// Projection of `/server_info` used by the introspector. Every field is
@@ -1113,6 +1125,27 @@ mod tests {
         let info = fast_introspector().fetch(&url).await;
         assert!(info.server_info_missing);
         assert_eq!(info.media_url_policy, None);
+    }
+
+    #[tokio::test]
+    async fn incomplete_pd_metadata_is_distinct_from_legacy_plain() {
+        for (body, unresolved) in [
+            (json!({"served_model_name": "m"}), false),
+            (json!({"disaggregation_mode": "null"}), false),
+            (json!({"disaggregation_mode": "prefill"}), true),
+            (
+                json!({"disaggregation_mode": "prefill", "disaggregation_bootstrap_port": 0}),
+                true,
+            ),
+            (
+                json!({"disaggregation_mode": "prefill", "disaggregation_bootstrap_port": "bad"}),
+                true,
+            ),
+        ] {
+            let (url, _shutdown) = spawn_fake_worker(body.clone()).await;
+            let info = fast_introspector().fetch(&url).await;
+            assert_eq!(info.role_unresolved, unresolved, "{body}");
+        }
     }
 
     /// An engine that predates the field keeps every request on prefill and decode.

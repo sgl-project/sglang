@@ -15,11 +15,9 @@
 //! decode, and plain workers can all appear in the same `urls` list and
 //! end up classified correctly.
 //!
-//! Requires modern SGLang that exposes `disaggregation_mode` in
-//! `/server_info`. Workers on older SGLang versions that predate that
-//! field stay seeded as `Plain` because the manager has no signal to
-//! override with — operators running PD with such a worker should use
-//! the K8s backend (which can still classify via pod labels).
+//! A failed or incomplete PD probe keeps the worker outside model pools
+//! until reconciliation resolves its role. A successful legacy response
+//! with no PD role metadata still uses `Plain`.
 
 use crate::config::StaticUrlsDiscoveryConfig;
 use crate::discovery::{DiscoveryEvent, WorkerId, WorkerMode, WorkerSpec};
