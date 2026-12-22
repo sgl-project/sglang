@@ -355,9 +355,8 @@ def plan_scanned_backends(
     it before any torchrun starts. With ``raw_results_dir`` it also writes why each class that was left out is not in
     the plan to the notes of the raw results (see ``add_note``).
     """
-    methods = tuple(callable_methods) or CALLABLE_METHODS
-    scan = scan_aiter(aiter_dir, callable_methods=methods)
-    sglang_scan = scan_sglang(sglang_dir, callable_methods=methods)
+    scan = scan_aiter(aiter_dir, callable_methods=callable_methods)
+    sglang_scan = scan_sglang(sglang_dir, callable_methods=callable_methods)
     plan, skipped, defaulted, left_out = backend_plan(
         scan,
         sglang_scan,

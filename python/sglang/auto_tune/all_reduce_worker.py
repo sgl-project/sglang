@@ -372,7 +372,6 @@ def run_backend(
     device: torch.device,
     size: int,
     barrier: Callable[[], None],
-    group: ProcessGroup,
 ) -> List[Dict[str, object]]:
     """The rows of one rank for one backend at one size (``round`` is added by the caller).
 
@@ -483,7 +482,6 @@ def time_size(
             device=device,
             size=size,
             barrier=barrier,
-            group=group,
         )
     except Exception as error:
         failure = f"timing raised {type(error).__name__}: {error}"

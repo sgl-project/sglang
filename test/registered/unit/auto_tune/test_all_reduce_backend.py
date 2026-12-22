@@ -135,7 +135,6 @@ class RunBackendTest(CustomTestCase):
                 device=torch.device("cpu"),
                 size=8,
                 barrier=lambda: events.append("barrier"),
-                group=None,
             )
         return rows, report, bursts
 
