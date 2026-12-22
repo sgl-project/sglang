@@ -113,6 +113,12 @@ def collect_executed_cases(reports: list[dict]) -> dict[str, set[str]]:
         elif report["is_standalone"]:
             standalone_file = report["standalone_file"]
             executed[suite].add(f"standalone:{standalone_file}")
+        # A case skipped by its pytest marks ran through collection on purpose.
+        executed[suite].update(
+            case_id
+            for case_id, status in report.get("case_results", {}).items()
+            if status == "skip"
+        )
 
     return executed
 
@@ -224,10 +230,13 @@ def print_results_summary(
     failed_count = 0
     error_count = 0
     failed_cases: dict[str, list[str]] = {}
+    skipped_cases: dict[str, list[str]] = {}
 
     for suite, results in case_results.items():
         for case_id, status in results.items():
-            if status == "pass":
+            if status == "skip":
+                skipped_cases.setdefault(suite, []).append(case_id)
+            elif status == "pass":
                 passed_count += 1
             elif status == "fail":
                 failed_count += 1
@@ -250,6 +259,12 @@ def print_results_summary(
     print(f"  ❌ Failed: {failed_count}")
     if error_count > 0:
         print(f"  ⚠️  Errors: {error_count}")
+    if skipped_cases:
+        print(f"  ⏭️  Skipped: {sum(len(cases) for cases in skipped_cases.values())}")
+        for suite, cases in sorted(skipped_cases.items()):
+            print(f"  {suite}:")
+            for case_id in sorted(cases):
+                print(f"    - {case_id}")
 
     # Print failed cases if any
     if failed_cases:

@@ -24,7 +24,11 @@ from sglang.multimodal_gen.test.runner.diffusion_suite_runner import (
     PartitionAssignment,
     build_local_partition_assignment,
 )
-from sglang.multimodal_gen.test.runner.pytest_runner import _server_log_chunks
+from sglang.multimodal_gen.test.runner.pytest_runner import (
+    _server_log_chunks,
+    parse_junit_xml_for_case_results,
+    parse_junit_xml_for_executed_cases,
+)
 from sglang.multimodal_gen.test.server.gpu_cases import (
     CUDA_STANDALONE_FILES,
     PARAMETRIZED_CASE_GROUPS,
@@ -512,6 +516,44 @@ def test_coverage_uses_latest_partition_report(
     )
     assert not complete
     assert missing == {"1-gpu": {"old-only"}}
+
+
+def test_coverage_counts_cases_skipped_by_pytest_marks(tmp_path, monkeypatch):
+    """A case skipped by its pytest marks is covered, not missing."""
+    junit_xml = tmp_path / "junit.xml"
+    junit_xml.write_text(
+        textwrap.dedent("""\
+            <testsuites><testsuite>
+              <testcase name="test_diffusion_generation[ran]"/>
+              <testcase name="test_diffusion_generation[marked]">
+                <skipped message="skip on this runner"/>
+              </testcase>
+            </testsuite></testsuites>
+            """)
+    )
+    executed = parse_junit_xml_for_executed_cases(str(junit_xml))
+    results = parse_junit_xml_for_case_results(str(junit_xml))
+    assert results == {"ran": "pass", "marked": "skip"}
+
+    report_dir = tmp_path / "reports/sglang/multimodal_gen/test"
+    report_dir.mkdir(parents=True)
+    monkeypatch.setattr(
+        run_suite, "__file__", str(report_dir / "runner/diffusion_suite_runner.py")
+    )
+    run_suite.write_execution_report(
+        "1-gpu", 0, 1, executed_cases=executed, case_results=results
+    )
+
+    monkeypatch.syspath_prepend(str(_PLANNER_DIR))
+    namespace = runpy.run_path(str(_PLANNER_DIR / "verify_diffusion_coverage.py"))
+    reports = namespace["load_execution_reports"](tmp_path / "reports")
+    complete, missing = namespace["verify_coverage"](
+        {"1-gpu": {"ran", "marked"}}, namespace["collect_executed_cases"](reports)
+    )
+    assert complete, missing
+    assert namespace["print_results_summary"](
+        namespace["collect_case_results"](reports)
+    ) == (1, 0, 0)
 
 
 def test_two_gpu_cases_have_h100_full_test_time_estimates():
