@@ -30,10 +30,13 @@ def ring_page_table(
     ring_pages: int,
     *,
     pattern: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Fixed [bs, ring_pages] page table mapping ring page p to slot * ring_pages + p."""
     req = slots.reshape(-1).to(torch.int32)
     width = int(ring_pages)
     if pattern is None:
         pattern = torch.arange(width, dtype=torch.int32, device=req.device)
+    if out is not None:
+        return torch.add(pattern[None, :], req[:, None], alpha=width, out=out)
     return req[:, None] * width + pattern[None, :]

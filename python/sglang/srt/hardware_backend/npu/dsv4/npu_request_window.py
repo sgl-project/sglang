@@ -1,5 +1,6 @@
 """Row-style request-window storage and metadata for Ascend 950 bounded replay."""
 
+from types import SimpleNamespace
 from typing import Optional
 
 import msgspec
@@ -71,8 +72,14 @@ class NPURequestWindow(RequestWindow):
     @override
     def __init__(self, spec: RequestWindowSpec, *, state, tags, workspace):
         super().__init__(spec, state=state, tags=tags, workspace=workspace)
-        # Gather/scatter uses bytes. Attention consumes typed rows of the same pages.
+        # Commit sees one byte row per logical page, with no separate scale plane.
         width = state.kv_cache_total_dim
+        self._commit_layout = SimpleNamespace(
+            data_bytes=width,
+            scale_bytes=0,
+            bytes_per_token=width,
+            row_addressing=lambda _: (width, width, width),
+        )
         self._state_bytes = tuple(buf.view(-1, width) for buf in state.kv_buffer)
         self._workspace_bytes = workspace.kv_buffer[0].view(-1, width)
         self._state_buffers = tuple(buf.view(state.dtype) for buf in self._state_bytes)
@@ -81,18 +88,6 @@ class NPURequestWindow(RequestWindow):
             self.capacity // self.page_size, dtype=torch.int32, device=tags.device
         )
         self._lookback_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
-        self._cap_mask = (
-            spec.capacity - 1 if (spec.capacity & (spec.capacity - 1)) == 0 else None
-        )
-
-    def _mod_capacity(self, pos: torch.Tensor) -> torch.Tensor:
-        return (
-            pos & self._cap_mask if self._cap_mask is not None else pos % self.capacity
-        )
-
-    @override
-    def row_loc(self, slots, positions):
-        return slots * self.capacity + self._mod_capacity(positions)
 
     def build_extend_layout(
         self,
@@ -168,6 +163,7 @@ class NPURequestWindow(RequestWindow):
         max_rows_per_req: Optional[int] = None,
         live=None,
         raw_bs: Optional[int] = None,
+        out: Optional[NPUWindowLayout] = None,
     ) -> NPUWindowLayout:
         pos = positions.reshape(-1).to(torch.int64)
         rows = int(pos.numel())
@@ -219,16 +215,11 @@ class NPURequestWindow(RequestWindow):
                     f"request-window lengths describe {bs * width} rows "
                     f"for {rows} positions"
                 )
-            row_req = (
-                slots
-                if width == 1
-                else slots.repeat_interleave(width, output_size=rows)
-            )
-            live_req = (
-                live_rows.reshape(bs, width).any(dim=1)
-                if live_rows is not None
-                else None
-            )
+            row_req, live_req = slots, live_rows
+            if width != 1:
+                row_req = slots.repeat_interleave(width, output_size=rows)
+                if live_rows is not None:
+                    live_req = live_rows.reshape(bs, width).any(dim=1)
             req_max = width if max_rows_per_req is None else int(max_rows_per_req)
         else:
             raise ValueError(
@@ -242,49 +233,65 @@ class NPURequestWindow(RequestWindow):
                 f"window {window} and {req_max} rows per request"
             )
 
-        # A5 resolves request-local sparse indices directly through the ring page table.
+        pattern = self._ring_page_pattern
+        if live_rows is None:
+            live_rows = torch.ones(rows, dtype=torch.bool, device=device)
+        if out is None:
+            empty = pos.new_empty(0)
+            out = NPUWindowLayout(
+                req=row_req,
+                pos=pos,
+                write_loc=pattern.new_empty(rows),
+                indices=pattern.new_empty((rows, window)),
+                lengths=pattern.new_empty(rows),
+                history_req=empty,
+                history_pos=empty,
+                history_loc=empty,
+                history_valid=live_rows.new_empty(0),
+                history_src=empty,
+                commit_mask=live_rows,
+                size=0,
+                direct=True,
+                page_table=pattern.new_empty((bs, pattern.numel())),
+            )
+        else:
+            if (
+                not out.direct
+                or out.indices.shape != (rows, window)
+                or out.page_table.shape != (bs, pattern.numel())
+            ):
+                raise ValueError("request-window graph geometry must stay fixed")
+            # The graph owns the input addresses and all four output buffers.
+            out.req.copy_(row_req)
+            out.pos.copy_(pos)
+            out.commit_mask.copy_(live_rows)
+
+        # A5 resolves request-local sparse indices through the ring page table.
         lookback = self._lookback_cache.get((window, device))
         if lookback is None:
             lookback = torch.arange(window, dtype=torch.int64, device=device)
             self._lookback_cache[(window, device)] = lookback
         seen_pos = pos[:, None] - lookback[None, :]
-        valid = seen_pos >= 0
-        if live_rows is not None:
-            valid &= live_rows[:, None]
-        indices = torch.where(valid, self._mod_capacity(seen_pos), -1).to(torch.int32)
-        lengths = valid.sum(-1).to(torch.int32)
-
-        safe_row_req = row_req.clamp(0, self.num_slots - 1)
-        write_loc = self.row_loc(safe_row_req, pos)
-        if live_rows is not None:
-            write_loc = torch.where(live_rows, write_loc, self.sink_row)
-
-        safe_slots = (
-            torch.where(live_req, slots, 0) if live_req is not None else slots
-        ).clamp(0, self.num_slots - 1)
-        pattern = self._ring_page_pattern
-
-        empty = torch.empty(0, dtype=torch.int64, device=device)
-        return NPUWindowLayout(
-            req=row_req,
-            pos=pos,
-            write_loc=write_loc.to(torch.int32),
-            indices=indices,
-            lengths=lengths,
-            history_req=empty,
-            history_pos=empty,
-            history_loc=empty,
-            history_valid=torch.empty(0, dtype=torch.bool, device=device),
-            history_src=empty,
-            commit_mask=(
-                live_rows
-                if live_rows is not None
-                else torch.ones(rows, dtype=torch.bool, device=device)
-            ),
-            size=0,
-            direct=True,
-            page_table=ring_page_table(safe_slots, pattern.numel(), pattern=pattern),
+        valid = (seen_pos >= 0) & live_rows[:, None]
+        torch.remainder(seen_pos, self.capacity, out=out.indices)
+        out.indices.masked_fill_(~valid, -1)
+        torch.sum(valid, dim=-1, dtype=torch.int32, out=out.lengths)
+        torch.add(
+            pos % self.capacity,
+            row_req.clamp(0, self.num_slots - 1),
+            alpha=self.capacity,
+            out=out.write_loc,
         )
+        out.write_loc.masked_fill_(~live_rows, self.sink_row)
+        if live_req is not None:
+            slots = torch.where(live_req, slots, 0)
+        ring_page_table(
+            slots.clamp(0, self.num_slots - 1),
+            pattern.numel(),
+            pattern=pattern,
+            out=out.page_table,
+        )
+        return out
 
     @override
     def _copy_history(self, layer: int, layout: WindowLayout) -> None:
@@ -318,13 +325,13 @@ class NPURequestWindow(RequestWindow):
             self.tags[layer].index_copy_(0, dst, pos)
         else:
             commit_packed_rows(
-                self.workspace.kv_buffer[0],
-                self.state.kv_buffer[layer],
+                self._workspace_bytes,
+                self._state_bytes[layer],
                 self.tags[layer],
                 layout,
-                page_size=self.page_size,
+                page_size=1,
                 capacity=self.capacity,
-                layout=None,
+                layout=self._commit_layout,
             )
         self.prepared = None
 
@@ -380,6 +387,7 @@ class NPURequestWindowController(msgspec.Struct, kw_only=True, frozen=True):
         width: int,
         ragged_layout,
         is_idle: bool = False,
+        out: Optional[NPUWindowLayout] = None,
     ) -> NPUWindowLayout:
         if is_idle or raw_bs <= 0 or forward_batch.positions.numel() < rows:
             req = torch.zeros(bs, dtype=torch.int64, device=self.device)
@@ -400,6 +408,7 @@ class NPURequestWindowController(msgspec.Struct, kw_only=True, frozen=True):
             window=self.sliding_window,
             live=live,
             raw_bs=raw_bs,
+            out=out,
         )
 
     def init_forward(
@@ -452,19 +461,18 @@ class NPURequestWindowController(msgspec.Struct, kw_only=True, frozen=True):
         is_idle=False,
         ragged_layout=None,
     ) -> None:
-        """Refresh captured buffers; eager fallback also supplies live request bounds."""
+        """Refresh captured buffers with live request bounds from the eager fallback."""
         bs, rows = layout.page_table.shape[0], layout.pos.numel()
-        layout.copy_(
-            self._step_layout(
-                forward_batch,
-                bs=bs,
-                rows=rows,
-                raw_bs=bs if raw_bs is None else raw_bs,
-                width=self.graph_tokens_per_req
-                if ragged_layout is not None
-                else rows // bs,
-                ragged_layout=ragged_layout,
-                is_idle=is_idle,
-            )
+        self._step_layout(
+            forward_batch,
+            bs=bs,
+            rows=rows,
+            raw_bs=bs if raw_bs is None else raw_bs,
+            width=self.graph_tokens_per_req
+            if ragged_layout is not None
+            else rows // bs,
+            ragged_layout=ragged_layout,
+            is_idle=is_idle,
+            out=layout,
         )
         self.window.prepared = None

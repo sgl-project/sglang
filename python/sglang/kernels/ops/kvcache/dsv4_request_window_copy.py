@@ -5,13 +5,9 @@ import triton.language as tl
 
 
 @triton.jit
-def _row_offset(
-    loc, col, PAGE, DATA, DATA_STRIDE, SCALE_BASE: tl.constexpr, SCALE_STRIDE
-):
+def _row_offset(loc, col, PAGE, DATA, DATA_STRIDE, SCALE_BASE, SCALE_STRIDE):
     # Byte `col` of token `loc`'s data-then-scales, from its page start; padding is untouched.
     slot = loc % PAGE
-    if SCALE_BASE == 0:
-        return slot * DATA_STRIDE + col
     return tl.where(
         col < DATA,
         slot * DATA_STRIDE + col,
@@ -59,19 +55,6 @@ def _copy_packed_rows(
     )
 
 
-def _row_args(src, page_size, layout):
-    if layout is None:
-        # Flat pages keep data and scales together in a single byte row.
-        width = src.shape[1] // page_size
-        return width, 0, width, 0, 0, triton.next_power_of_2(width)
-    return (
-        layout.data_bytes,
-        layout.scale_bytes,
-        *layout.row_addressing(page_size),
-        triton.next_power_of_2(layout.bytes_per_token),
-    )
-
-
 def copy_packed_rows(src, dst, src_loc, dst_loc, *, page_size, layout):
     _copy_packed_rows[(src_loc.numel(),)](
         src,
@@ -83,7 +66,10 @@ def copy_packed_rows(src, dst, src_loc, dst_loc, *, page_size, layout):
         src_loc.stride(0),
         dst_loc.stride(0),
         page_size,
-        *_row_args(src, page_size, layout),
+        layout.data_bytes,
+        layout.scale_bytes,
+        *layout.row_addressing(page_size),
+        triton.next_power_of_2(layout.bytes_per_token),
         num_warps=4,
     )
 
@@ -147,6 +133,9 @@ def commit_packed_rows(src, dst, tags, window, *, page_size, capacity, layout):
         dst.stride(0),
         page_size,
         capacity,
-        *_row_args(src, page_size, layout),
+        layout.data_bytes,
+        layout.scale_bytes,
+        *layout.row_addressing(page_size),
+        triton.next_power_of_2(layout.bytes_per_token),
         num_warps=4,
     )
