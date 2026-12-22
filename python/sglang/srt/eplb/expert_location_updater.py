@@ -281,6 +281,18 @@ def update_expert_weights_single_layer(
 
     output_logs = [] if debug else None
 
+    # Both ends of each transfer must plan against the same fault snapshot.
+    state = ElasticEPStateManager.instance()
+    is_active = None
+    if (
+        state is not None
+        and state.active_ranks_cpu is not None
+        and missing_logical_experts_info is not None
+    ):
+        is_active = state.active_ranks_cpu.tolist()
+        if not is_active[rank]:
+            return output_logs
+
     num_physical_experts = len(old_physical_to_logical_map)
     num_tensors = len(routed_experts_weights)
     # Sends need each expert's slice dense; stage tensors whose slices are not
@@ -507,6 +519,11 @@ def update_expert_weights_single_layer(
                 if old_physical_to_logical_map[x] == logical_expert_id
             ]
         )
+        if is_active is not None:
+            # A retired same-node replica must not hide a live remote one.
+            # If all replicas are gone, keep the original assignment so
+            # _filter_p2p_ops marks the expert missing and protects its slots.
+            all_src_ranks = [r for r in all_src_ranks if is_active[r]] or all_src_ranks
         all_src_nodes = [x // num_gpu_per_node for x in all_src_ranks]
         self_node_src_ranks = [
             x for x in all_src_ranks if x // num_gpu_per_node == self_node_id
@@ -544,10 +561,8 @@ def update_expert_weights_single_layer(
         return same_node_mapping, cross_node_mapping, need_comm_self_node_dst_ranks
 
     def _filter_p2p_ops(p2p_op_infos, buffer2weight_copy_infos):
-        elastic_ep_state = ElasticEPStateManager.instance()
-        if elastic_ep_state is not None and missing_logical_experts_info is not None:
+        if is_active is not None:
             # Filter out inactive P2P ops and record missing expert IDs in missing_logical_experts_info
-            is_active = elastic_ep_state.active_ranks_cpu
             unreceived_slots = set()
             for i, (logical_expert_id, ops) in enumerate(p2p_op_infos):
                 has_isend = any(op.op == torch.distributed.isend for op in ops)
