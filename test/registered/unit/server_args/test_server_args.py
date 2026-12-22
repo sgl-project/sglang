@@ -719,6 +719,23 @@ class TestPrepareServerArgs(CustomTestCase):
                     chunked_prefill_size=-1,
                 ).check_server_args()
 
+    def test_gc_freeze_batch_trigger_rejects_invalid_values(self):
+        for kwargs, message in (
+            (dict(gc_freeze_after_batches=-1), "must be >= 0"),
+            (dict(gc_freeze_every_batches=-1), "must be >= 0"),
+            (dict(gc_freeze_every_batches=70), "requires --gc-freeze-after-batches"),
+        ):
+            with (
+                self.subTest(**kwargs),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                ServerArgs(
+                    model_path="dummy",
+                    served_model_name="dummy",
+                    chunked_prefill_size=-1,
+                    **kwargs,
+                ).check_server_args()
+
     def test_disable_multimodal_rejects_enable_multimodal(self):
         with self.assertRaisesRegex(
             ValueError, "--disable-multimodal cannot be combined"
@@ -1032,6 +1049,22 @@ class TestPrepareServerArgs(CustomTestCase):
                 moe_a2a_backend="megamoe",
                 disaggregation_mode="decode",
             )
+
+        # A Hopper MXFP4 worker can verify 64 requests eagerly even when its
+        # largest graph captures only 32. Each request contributes six rows.
+        with (
+            override_platform(is_hip=False, is_sm90=True),
+            patch(
+                "sglang.srt.arg_groups.mega_moe_hook.resolving_view",
+                return_value=view(8, 8, 512, 32),
+            ),
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(256),
+        ):
+            validate_mega_moe_token_budget(None, "DeepseekV4ForCausalLM")
+            with self.assertRaisesRegex(ValueError, "384"):
+                validate_mega_moe_token_budget(
+                    None, "DeepseekV4ForCausalLM", sm90_mxfp4=True
+                )
 
         self.assertEqual(
             mega_moe_decode_tokens_per_rank(view(16, 16, 4096, 4096)), 1536
@@ -1460,6 +1493,25 @@ class TestTokenSpaceProcessorArgs(CustomTestCase):
 
                 with self.assertRaisesRegex(ValueError, "encoder disaggregation"):
                     pd_disaggregation_hook.handle_encoder_disaggregation(server_args)
+
+
+class TestLanguageModelOnlyArchitectures(CustomTestCase):
+    @staticmethod
+    def _handle(architecture):
+        from sglang.srt.arg_groups.model_hook import handle_language_model_only
+
+        server_args = ServerArgs(model_path="dummy", language_model_only=True)
+        server_args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[architecture])
+        )
+        handle_language_model_only(server_args)
+
+    def test_accepts_qwen4_exp(self):
+        self._handle("Qwen4ExpForConditionalGeneration")
+
+    def test_rejects_an_unlisted_architecture(self):
+        with self.assertRaisesRegex(ValueError, "does not support"):
+            self._handle("LlamaForCausalLM")
 
 
 class TestMultimodalFeatureTransport(CustomTestCase):
@@ -6470,7 +6522,7 @@ class TestDcpCommBackendDefault(CustomTestCase):
         with patch(
             "sglang.srt.arg_groups.overrides.is_fi_a2a_supported", return_value=False
         ):
-            self.assertEqual(self._resolved(dcp_size=2), "ag_rs")
+            self.assertEqual(self._resolved(dcp_size=2), "a2a")
 
     @override_platform(is_cuda=True, is_hip=False)
     def test_fi_a2a_where_supported(self):
@@ -6486,7 +6538,7 @@ class TestDcpCommBackendDefault(CustomTestCase):
         ):
             self.assertEqual(self._resolved(dcp_size=4), "a2a")
 
-    @override_platform(is_cuda=False, is_hip=False, is_xpu=False)
+    @override_platform(is_cuda=False, is_hip=False, is_xpu=False, is_npu=False)
     def test_ag_rs_off_cuda(self):
         with patch(
             "sglang.srt.arg_groups.overrides.is_fi_a2a_supported", return_value=False
@@ -6609,6 +6661,7 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         "checkpoint_prepare_on_startup": ["--checkpoint-prepare-on-startup"],
         "return_input_ids": ["--return-input-ids"],
         "return_output_ids": ["--return-output-ids"],
+        "speculative_token_map_record": ["--speculative-token-map-record"],
     }
 
     @staticmethod
