@@ -574,12 +574,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # The expansion emits token_topk + ratio - 1 columns (top-k blocks
         # plus the uncompressed tail of the capture position).
         expanded_width = pool.qsa_token_topk + pool.qsa_compress_ratio - 1
-        state = QSAMTPSharedSparseIndices(
+        state_cls = QSAMTPSharedSparseIndices
+        state_kwargs = {}
+        if _is_npu and self.draft_extend_attn_backend.use_npu_qsa_block_path:
+            from sglang.srt.hardware_backend.npu.attention.qsa import DraftBlockIndices
+
+            # [NPU QSA block path] Save draft-extend block IDs for later draft steps.
+            state_cls = DraftBlockIndices
+            state_kwargs["compress_ratio"] = pool.qsa_compress_ratio
+        state = state_cls(
             layer_ids=layer_ids,
             num_requests=self.draft_runner.req_to_token_pool.req_to_token.shape[0],
             token_topk=expanded_width,
             tail_width=get_spec().speculative_num_steps + 1,
             device=self.draft_runner.device,
+            **state_kwargs,
         )
         for backend in (self.draft_attn_backend, self.draft_extend_attn_backend):
             backend.set_mtp_shared_sparse_indices(state)
@@ -1783,6 +1792,14 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     else get_exec().graph.cuda_graph_bs_decode
                 ),
             )
+
+    def cuda_graph_runners(self) -> list:
+        runners = super().cuda_graph_runners()
+        if self.adaptive_controller is not None:
+            # Every step state keeps its own draft, verify and draft-extend
+            # runners; the workers hold only the active state's.
+            runners += self.adaptive_controller.cuda_graph_runners()
+        return runners
 
     def forward_batch_generation(
         self,

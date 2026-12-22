@@ -106,6 +106,8 @@ def _apply_token_bitmask(logits: torch.Tensor, vocab_mask: torch.Tensor) -> None
 
 
 class XGrammarGrammar(BaseGrammarObject):
+    copy_is_independent = True
+
     def __init__(
         self,
         matcher: GrammarMatcher,

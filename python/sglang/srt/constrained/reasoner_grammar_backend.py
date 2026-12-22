@@ -296,13 +296,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
             self.maybe_init_reasoning(True)
 
     def accept_token(self, token: int):
-        # Track the last accepted token on the wrapper itself (mirroring
-        # XGrammarGrammar.accept_token). Disaggregation's process_prebuilt uses
-        # `grammar.current_token is None` to detect a retracted request whose
-        # token was already accepted and must not be re-accepted. Without this,
-        # a ReasonerGrammarObject's current_token stays None forever (the inner
-        # grammar's is updated, not the wrapper's), so the guard never fires and
-        # the token is accepted twice -> "Tokens not accepted" -> FINISH_ABORT.
+        # Thinking tokens also start decoding, even when the inner grammar is idle.
         self.current_token = token
         if self._awaits_opener:
             self._awaits_opener = False
@@ -468,6 +462,15 @@ class ReasonerGrammarObject(BaseGrammarObject):
         if self.grammar is not None:
             return self.grammar.apply_vocab_mask
         return self.apply_vocab_mask_fn
+
+    @property
+    def copy_is_independent(self) -> bool:
+        return self.grammar is None or self.grammar.copy_is_independent
+
+    def restore_after_rollback(self, snapshot):
+        # Keep the configured reasoning boundary around the rewound matcher.
+        snapshot.grammar = self.grammar.restore_after_rollback(snapshot.grammar)
+        return snapshot
 
     def copy(self):
         new_obj = type(self)(
