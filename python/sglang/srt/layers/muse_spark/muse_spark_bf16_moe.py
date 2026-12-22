@@ -10,8 +10,9 @@ finalize combines the un-permuted output.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Mapping, Optional
 
+import msgspec
 import torch
 import torch.nn.functional as F
 import triton
@@ -29,6 +30,7 @@ from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (
     finalize_expert_tp,
     finalize_with_post_expert_norm,
+    relocate_local_expert_parameters,
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -65,6 +67,28 @@ _TRITON_ROUTE_ELEMS = 256 << 20
 _GROUPED_MIN_TOKENS = 4096
 _GROUPED_WS_TOKENS = 17408
 _GROUPED_DG = dict(use_psum_layout=True, expected_m_for_psum_layout=512)
+
+
+class TrtllmExpertWindow(msgspec.Struct, frozen=True, kw_only=True):
+    """Expert weights a TRT-LLM BF16 call runs over instead of the rank's own:
+    shuffled like the parameters; row ``i`` serves expert id
+    ``local_expert_offset + i`` of the packed top-k ids."""
+
+    gate_up_proj: torch.Tensor
+    down_proj: torch.Tensor
+    local_expert_offset: int
+    num_local_experts: int
+
+    def __post_init__(self):
+        # The kernel checks every weight dim except the expert one.
+        rows = min(self.gate_up_proj.shape[0], self.down_proj.shape[0])
+        if rows < self.num_local_experts:
+            raise ValueError(
+                f"An expert window of {self.num_local_experts} experts needs at "
+                f"least that many rows, got gate_up_proj "
+                f"{tuple(self.gate_up_proj.shape)} and down_proj "
+                f"{tuple(self.down_proj.shape)}"
+            )
 
 
 @triton.jit
@@ -245,6 +269,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         self._triton_runner_config = None
         self._triton_interleaved = False
         self._direct_weight_update_error = None
+        self._megamoe_weights_built = False
         self._finalize_op: Optional[FusedPostExpertNormWeightedSumTRTLLM] = None
         self.register_buffer("_post_expert_norm_weight", None, persistent=False)
         self.gate_up_proj = nn.Parameter(
@@ -438,6 +463,12 @@ class MuseSpark1xBf16Experts(nn.Module):
             weight_first=isinstance(post_expert_norm, MuseSpark1xRMSNormWithInputScale),
         )
 
+    def relocate_local_experts(self, stacks: Mapping[str, torch.Tensor]) -> None:
+        """Move ``gate_up_proj`` / ``down_proj`` onto the leading
+        ``num_local_experts`` rows of caller-owned stacks, keeping values.
+        Call before CUDA graph capture: captured graphs keep the old addresses."""
+        relocate_local_expert_parameters(self, stacks)
+
     def forward_dispatched(
         self,
         dispatch_output: FlashinferDispatchOutput,
@@ -531,6 +562,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         packed_topk_ids: Optional[torch.Tensor] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        window: Optional[TrtllmExpertWindow] = None,
     ) -> torch.Tensor:
         if self.use_trtllm:
             return self._forward_trtllm(
@@ -540,7 +572,10 @@ class MuseSpark1xBf16Experts(nn.Module):
                 post_expert_norm,
                 packed_topk_ids,
                 ar_workspace=ar_workspace,
+                window=window,
             )
+        if window is not None:
+            raise RuntimeError("An expert window needs the TRT-LLM BF16 MoE backend")
         if self.expert_tp_size > 1:
             raise RuntimeError("Muse BF16 expert TP needs the TRT-LLM MoE backend")
         if self.use_triton:
@@ -583,9 +618,20 @@ class MuseSpark1xBf16Experts(nn.Module):
         packed_topk_ids: Optional[torch.Tensor] = None,
         *,
         ar_workspace: FinalizePushWorkspace | None = None,
+        window: Optional[TrtllmExpertWindow] = None,
     ) -> torch.Tensor:
         from flashinfer.fused_moe import trtllm_bf16_routed_moe
 
+        if window is None:
+            gemm1_weights, gemm2_weights = self.gate_up_proj, self.down_proj
+            local_expert_offset = self.local_expert_offset
+            local_num_experts = self.num_local_experts
+        else:
+            if self.expert_tp_size > 1:
+                raise RuntimeError("An expert window does not support expert TP")
+            gemm1_weights, gemm2_weights = window.gate_up_proj, window.down_proj
+            local_expert_offset = window.local_expert_offset
+            local_num_experts = window.num_local_experts
         num_tokens = hidden_states.shape[0]
         top_k = topk_ids.shape[1]
         # Preserve Muse's packed fast path; the upstream FlashInfer API also
@@ -601,15 +647,15 @@ class MuseSpark1xBf16Experts(nn.Module):
             trtllm_bf16_routed_moe(
                 topk_ids=routing,
                 hidden_states=hidden_states,
-                gemm1_weights=self.gate_up_proj,
-                gemm2_weights=self.down_proj,
+                gemm1_weights=gemm1_weights,
+                gemm2_weights=gemm2_weights,
                 num_experts=self.num_experts,
                 top_k=top_k,
                 n_group=None,
                 topk_group=None,
                 intermediate_size=self.intermediate_size,
-                local_expert_offset=self.local_expert_offset,
-                local_num_experts=self.num_local_experts,
+                local_expert_offset=local_expert_offset,
+                local_num_experts=local_num_experts,
                 # Muse folds its route_scale into the top-k weights, so the
                 # kernel applies none of its own -- but it wants 1.0, not None.
                 routed_scaling_factor=1.0,
