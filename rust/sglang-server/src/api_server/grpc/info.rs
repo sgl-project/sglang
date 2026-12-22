@@ -85,6 +85,7 @@ pub(super) fn server_info(info: ServerInfo) -> Result<api::GetServerInfoResponse
         max_total_num_tokens: Some(max_total_num_tokens),
         num_reserved_tokens,
         version,
+        proto_version: sglang_api_types::VERSION.to_string(),
         instance_id,
         internal_states,
         supported_generate_fields: SUPPORTED_GENERATE_FIELDS
@@ -133,6 +134,10 @@ pub(super) fn server_info(info: ServerInfo) -> Result<api::GetServerInfoResponse
                     format: source.format,
                 })
                 .collect(),
+            grpc_kv_events_block_size: deployment_info
+                .kv_event_relay
+                .as_ref()
+                .map(|relay| relay.block_size),
             node_listeners: deployment_info
                 .node_listeners
                 .into_iter()
@@ -150,6 +155,7 @@ pub(super) fn server_info(info: ServerInfo) -> Result<api::GetServerInfoResponse
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::config::{DeploymentInfo, DisaggregationMode};
 
     /// A listed name must be a `GenerateRequest` field, or clients would
     /// detect a capability no request can use.
@@ -168,5 +174,55 @@ mod tests {
         }
         let error = serde_json::from_str::<api::GenerateRequest>(r#"{"nope": 1, "nope": 1}"#);
         assert!(error.is_ok(), "an unknown key is skipped, even twice");
+    }
+
+    fn server_info_with(deployment_info: DeploymentInfo) -> api::DeploymentInfo {
+        let info = ServerInfo {
+            launch_fields: Default::default(),
+            model_path: String::new(),
+            served_model_name: String::new(),
+            tokenizer_path: String::new(),
+            max_context_length: 0,
+            max_total_num_tokens: 0,
+            num_reserved_tokens: 0,
+            version: String::new(),
+            instance_id: String::new(),
+            frontend: "rust",
+            startup_time: None,
+            internal_states: Vec::new(),
+            host: String::new(),
+            port: 0,
+            incremental_streaming_output: false,
+            disaggregation_mode: DisaggregationMode::Null,
+            allow_auto_truncate: false,
+            skip_tokenizer_init: false,
+            deployment_info,
+            dp_listeners: Vec::new(),
+        };
+        server_info(info).unwrap().deployment_info.unwrap()
+    }
+
+    /// The relay's block size comes from Python next to its private endpoint,
+    /// which the listener never reports.
+    #[test]
+    fn the_relayed_stream_reports_the_block_size_python_sent() {
+        let relayed: DeploymentInfo = serde_json::from_value(serde_json::json!({
+            "dp_rank": 2,
+            "page_size": 1,
+            "kv_event_relay": {"endpoint": "ipc:///tmp/relay", "block_size": 32},
+        }))
+        .unwrap();
+        assert!(
+            serde_json::to_value(&relayed)
+                .unwrap()
+                .get("kv_event_relay")
+                .is_none()
+        );
+        let reported = server_info_with(relayed);
+        assert_eq!(reported.grpc_kv_events_block_size, Some(32));
+        assert_eq!(reported.dp_rank, Some(2));
+
+        let reported = server_info_with(DeploymentInfo::default());
+        assert_eq!(reported.grpc_kv_events_block_size, None);
     }
 }

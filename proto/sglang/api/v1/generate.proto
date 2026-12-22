@@ -53,7 +53,7 @@ message GenerateRequest {
   // an input unlabeled. Echoed as `mm_routing_spans` on "dynamo"-format KV events,
   // never part of cache identity. A batch takes one entry per request: a list, one
   // label, or null for none. For `encoder_handoff`, counts come from its parts.
-  optional MmRoutingLabelsList mm_routing_labels = 42;
+  optional MmRoutingLabelsList mm_routing_labels = 43;
   optional MediaInput video_data = 21;
   optional MediaInput audio_data = 22;
   // Prefix-cache namespace: requests share cached prefixes only under the same
@@ -96,6 +96,9 @@ message GenerateRequest {
   // already asked to encode this request's media, so the worker only registers
   // its receive address there. Requires unexpanded input_ids and a rid.
   optional string encoder_handoff = 41 [(sglang.json.v1.field_json).raw_json = true];
+  // Single-source initial reasoning boundary ("closed" | "open" | "self_opened")
+  // kept separate from `require_reasoning` (grammar gate).
+  optional string initial_reasoning_state = 42;
 }
 
 // Per-request Unlimited-OCR options. The processor owns mode validation and

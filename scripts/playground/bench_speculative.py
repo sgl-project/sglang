@@ -80,22 +80,17 @@ def send_one_batch(base_url, num_prompts, batch_size, processor, is_multimodal):
     # Run benchmark
     results = asyncio.run(
         benchmark(
-            backend=backend,
             api_url=api_url,
             base_url=base_url,
             model_id="default",
             tokenizer=tokenizer,
             input_requests=input_requests,
-            request_rate=float("inf"),
-            max_concurrency=batch_size,
-            disable_tqdm=False,
-            lora_names=None,
-            lora_request_distribution=None,
-            lora_zipf_alpha=None,
             extra_request_body={},
-            profile=None,
             args=TrafficArgs(
-                backend=backend, dataset_name="custom", num_prompts=num_prompts
+                backend=backend,
+                dataset_name="custom",
+                num_prompts=num_prompts,
+                max_concurrency=batch_size,
             ),
         )
     )

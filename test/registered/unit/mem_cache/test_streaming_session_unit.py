@@ -10,6 +10,9 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     MatchResult,
 )
+from sglang.srt.mem_cache.common import drop_inflight_sampled_tail
+from sglang.srt.runtime_context import get_context, publish, reset_context
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -56,7 +59,17 @@ class _FakeInnerCache:
 
     free_kv_row = BasePrefixCache.free_kv_row
 
-    def __init__(self, req_to_token_pool, allocator, page_size, match_results=None):
+    def __init__(
+        self,
+        req_to_token_pool,
+        allocator,
+        page_size,
+        match_results=None,
+        mamba=False,
+        fences_loads=True,
+    ):
+        self.mamba = mamba
+        self.fences_loads_behind_forward = fences_loads
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = allocator
         self.logical_page_size = allocator.page_size
@@ -66,6 +79,9 @@ class _FakeInnerCache:
 
     def checkpoint(self, req, *, up_to):
         pass
+
+    def supports_mamba(self):
+        return self.mamba
 
     def maybe_hand_to_session(self, req):
         self.session.take(req)
@@ -88,13 +104,15 @@ class _FakeReq:
     def __init__(
         self, session_id: str, req_pool_idx: int, committed: int, allocated: int
     ):
+        self.rid = f"{session_id}-{req_pool_idx}"
         self.session = SimpleNamespace(
             session_id=session_id,
             streaming=True,
             finish_req=lambda req: None,
-            abort_req=lambda: None,
+            abort_req=lambda req=None: None,
             _inflight=False,
         )
+        self.eviction_request = None
         self.kv = ReqKvInfo(
             req_pool_idx=req_pool_idx,
             kv_committed_len=committed,
@@ -151,6 +169,114 @@ def test_finished_turn_leaves_its_record_in_the_slot():
     assert slot.kv.window_evicted_seqlens == {"swa": 2}
     assert req.kv is not record
     assert req.swa_branching_seqlen is None
+
+
+@pytest.mark.parametrize(
+    "forwarded, outputs, finished, kept, freed, page_size, mamba, spec",
+    [
+        # The overlap scheduler's next decode row forwarded the last token.
+        (38, 12, 12, 37, [[37]], 1, False, None),
+        # Without overlap the last token's KV was never computed.
+        (37, 12, 12, 37, [], 1, False, None),
+        # A stop before the last sampled token.
+        (37, 12, 11, 37, [], 1, False, None),
+        # Paged: a partial page stays allocated until release_session; a page
+        # that held only the forwarded token goes back.
+        (38, 12, 12, 37, [], 4, False, None),
+        (41, 15, 15, 40, [[40, 41, 42, 43]], 4, False, None),
+        # A mamba cache keeps its state's token.
+        (38, 12, 12, 38, [], 1, True, None),
+        # Spec decoding commits whole verified runs.
+        (38, 12, 12, 38, [], 1, False, "EAGLE"),
+        # Spec v2 overshot finished_len: KV up to the finish is the run's own.
+        (38, 13, 12, 38, [], 1, False, None),
+    ],
+)
+def test_finish_leaves_the_last_sampled_token_to_the_next_turn(
+    forwarded, outputs, finished, kept, freed, page_size, mamba, spec
+):
+    """26 prompt tokens, a finish on the last sampled one: the slot keeps the
+    KV a non-overlap run computes, so the next turn prefills that token under
+    either scheduler."""
+    reset_context()
+    publish(ServerArgs(model_path="dummy"), role="scheduler")
+    try:
+        req_to_token = torch.arange(128, dtype=torch.int32).reshape(1, 128)
+        tree_cache = _FakeInnerCache(
+            _FakeReqToTokenPool(req_to_token),
+            _FakeAllocator(page_size=page_size),
+            page_size=page_size,
+            mamba=mamba,
+        )
+        allocated = -(-forwarded // page_size) * page_size
+        req = _FakeReq(
+            "session-a", req_pool_idx=0, committed=forwarded, allocated=allocated
+        )
+        req.origin_input_ids = list(range(26))
+        req.output_ids = list(range(outputs))
+        req.finished_len = finished
+
+        with get_context().override_server_args(speculative_algorithm=spec):
+            slot = _finished_turn(tree_cache, req)
+
+        assert slot.kv.kv_committed_len == kept
+        freed_now = [t.tolist() for t in tree_cache.token_to_kv_pool_allocator.freed]
+        assert freed_now == freed
+    finally:
+        reset_context()
+
+
+def test_unfenced_loads_keep_the_forwarded_token_in_the_slot():
+    """A cache whose loads can write a freed slot before the in-flight forward
+    finishes with it (FlexKV) keeps the forwarded token: nothing is freed."""
+    reset_context()
+    publish(ServerArgs(model_path="dummy"), role="scheduler")
+    try:
+        req_to_token = torch.arange(128, dtype=torch.int32).reshape(1, 128)
+        tree_cache = _FakeInnerCache(
+            _FakeReqToTokenPool(req_to_token),
+            _FakeAllocator(page_size=1),
+            page_size=1,
+            fences_loads=False,
+        )
+        req = _FakeReq("session-a", req_pool_idx=0, committed=38, allocated=38)
+        req.origin_input_ids = list(range(26))
+        req.output_ids = list(range(12))
+        req.finished_len = 12
+
+        slot = _finished_turn(tree_cache, req)
+
+        assert slot.kv.kv_committed_len == 38
+        assert tree_cache.token_to_kv_pool_allocator.freed == []
+    finally:
+        reset_context()
+
+
+@pytest.mark.parametrize(
+    "finished_len, outputs, kv_len, spec, expected",
+    [
+        (12, 12, 38, None, 37),
+        (12, 12, 37, None, 37),
+        (None, 12, 38, None, 38),
+        (12, 13, 38, None, 38),
+        (12, 12, 38, "EAGLE", 38),
+    ],
+)
+def test_drop_inflight_sampled_tail_guards(
+    finished_len, outputs, kv_len, spec, expected
+):
+    reset_context()
+    publish(ServerArgs(model_path="dummy"), role="scheduler")
+    try:
+        req = SimpleNamespace(
+            finished_len=finished_len,
+            output_ids=list(range(outputs)),
+            origin_input_ids=list(range(26)),
+        )
+        with get_context().override_server_args(speculative_algorithm=spec):
+            assert drop_inflight_sampled_tail(req, kv_len) == expected
+    finally:
+        reset_context()
 
 
 def test_a_turn_shares_only_under_its_sessions_tree_namespace():

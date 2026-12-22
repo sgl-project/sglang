@@ -16,7 +16,7 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_loader import 
     Magi2TurboVAELoader,
     Magi2VideoVAELoader,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     ComponentResidencyStrategy,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (

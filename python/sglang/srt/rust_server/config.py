@@ -97,6 +97,7 @@ def _build_server_args(
         "prefill": ext.DisaggregationMode.Prefill,
         "decode": ext.DisaggregationMode.Decode,
     }[get_disagg().disaggregation_mode]
+    kv_event_block_size = scheduler.page_size * get_parallel().dcp_size
     deployment_info = {
         "disaggregation_bootstrap_port": get_disagg().disaggregation_bootstrap_port,
         "node_rank": get_parallel().node_rank,
@@ -132,6 +133,10 @@ def _build_server_args(
         # initialized KV publisher directly instead of calling get_init_info()
         # on a partially initialized scheduler.
         "kv_event_sources": _kv_event_sources(scheduler),
+        # Private to this process: the listener reports only the gRPC stream.
+        "kv_event_relay": scheduler.kv_events_publisher.local_kv_event_relay(
+            kv_event_block_size
+        ),
         # Every Rust listener of the deployment (`RustServer.gather_server_endpoints`).
         "rust_server_endpoints": scheduler.rust_server_endpoints,
         "node_listeners": _node_listeners(grpc_port=get_serving().grpc_port),
@@ -182,6 +187,7 @@ def _build_server_args(
         enable_cache_report=get_serving().enable_cache_report,
         tokenizer_worker_num=get_serving().tokenizer_worker_num,
         detokenizer_worker_num=get_serving().detokenizer_worker_num,
+        tokenizer_backend=get_serving().tokenizer_backend,
         skip_tokenizer_init=get_serving().skip_tokenizer_init,
         skip_server_warmup=get_serving().skip_server_warmup,
         vlm_warmup_image_base64=vlm_warmup_image_base64,
@@ -196,6 +202,9 @@ def _build_server_args(
         ),
         enable_request_header_overrides=envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get(),
         enable_request_decompression=envs.SGLANG_ENABLE_REQUEST_DECOMPRESSION.get(),
+        mm_family_admission_high_water=envs.SGLANG_MM_FAMILY_ADMISSION_HIGH_WATER.get(),
+        mm_queue_capacity=envs.SGLANG_MM_QUEUE_CAPACITY.get(),
+        mm_queue_full_shed=envs.SGLANG_MM_QUEUE_FULL_SHED.get(),
         incremental_streaming_output=get_serving().incremental_streaming_output,
         disaggregation_mode=disaggregation_mode,
         model_config=ext.ModelConfig(
@@ -467,6 +476,7 @@ def _build_metrics_config(ext: ModuleType):
         bucket_e2e_request_latency=obs.bucket_e2e_request_latency,
         bucket_prompt_tokens=token_buckets(obs.prompt_tokens_buckets),
         bucket_generation_tokens=token_buckets(obs.generation_tokens_buckets),
+        mount_metrics_route=obs.metrics_server_port is None,
     )
 
 
