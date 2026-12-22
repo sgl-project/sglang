@@ -152,13 +152,13 @@ class SchedulePlanner:
             elif p == SchedulePolicy.LOF:
                 return LofRanker(priority_sign)
             elif p == SchedulePolicy.RANDOM:
-                return RandomRanker()
+                return RandomRanker(priority_sign)
             elif p == SchedulePolicy.ROUTING_KEY:
-                return RoutingKeyRanker()
+                return RoutingKeyRanker(priority_sign)
             elif p == SchedulePolicy.LPM:
                 return LpmRanker(priority_sign)
             elif p == SchedulePolicy.DFS_WEIGHT:
-                return DfsWeightRanker(tree_cache)
+                return DfsWeightRanker(tree_cache, priority_sign)
             elif p == SchedulePolicy.HRRN:
                 return HrrnRanker()
             elif p == SchedulePolicy.SHORTEST_PREFILL_FIRST:
@@ -424,7 +424,7 @@ class SchedulePlanner:
             prefix_ids = r.origin_input_ids + r.output_ids
             self._match_for_ranking(r, prefix_ids)
             if (
-                r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
+                r.num_matched_prefix_tokens <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
                 and len(prefix_ids) >= min_defer_prefix_len
             ):
                 candidates.append((r, prefix_ids[:min_defer_prefix_len]))

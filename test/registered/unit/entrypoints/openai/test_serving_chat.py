@@ -814,6 +814,47 @@ class ServingChatTestCase(CustomTestCase):
                 )
                 normalizer.assert_not_called()
 
+    def test_dsv32_tool_results_follow_call_order(self):
+        """DSML pairs results by position, even when parallel calls finish in reverse."""
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        _use_chat_encoding(self.chat, "dsv32")
+        self.tm.tokenizer.encode.side_effect = lambda text: list(text.encode())
+        calls = [
+            {
+                "id": call_id,
+                "function": {"name": "weather", "arguments": {"city": city}},
+            }
+            for call_id, city in [("b", "Oslo"), ("a", "Lima")]
+        ]
+        oslo = {"role": "tool", "tool_call_id": "b", "content": "2 C"}
+        lima = {"role": "tool", "tool_call_id": "a", "content": "25 C"}
+
+        def render(first, second, thinking=False):
+            request = ChatCompletionRequest(
+                model="x",
+                messages=[
+                    {"role": "user", "content": "Compare temperatures."},
+                    {"role": "assistant", "tool_calls": calls},
+                    first,
+                    second,
+                ],
+                chat_template_kwargs={"thinking": thinking},
+            )
+            result = self.chat._process_messages(request, is_multimodal=False)
+            return bytes(result.prompt_ids).decode()
+
+        for thinking in (False, True):
+            with self.subTest(thinking=thinking):
+                prompt = render(lima, oslo, thinking=thinking)
+                self.assertIn("<result>2 C</result>\n<result>25 C</result>", prompt)
+                self.assertEqual(prompt, render(oslo, lima, thinking=thinking))
+
+        for call_id in (None, "a", "unknown"):
+            with self.subTest(call_id=call_id):
+                prompt = render(lima, {**oslo, "tool_call_id": call_id})
+                self.assertIn("<result>25 C</result>\n<result>2 C</result>", prompt)
+
     def test_jinja_text_tool_result_order_follows_model_not_parser(self):
         self.template_manager.chat_template_name = None
         self.template_manager.jinja_template_content_format = "string"
@@ -2642,6 +2683,19 @@ class ServingChatTestCase(CustomTestCase):
                     "Tool names must be unique across request and message tools.",
                 )
 
+    def test_dsv32_continues_a_lone_assistant_message(self):
+        """Continuing a request whose only message is the assistant one leaves
+        the dsv32 encoder an empty history; inserting the leading system
+        message indexed into it (IndexError, a 500)."""
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.chat.chat_encoding_spec = "dsv32"
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "assistant", "content": "Sure,", "prefix": True}],
+        )
+        self.chat._process_messages(request, is_multimodal=False)
+
     def test_history_tool_call_arguments_must_be_a_json_object(self):
         """History tool call arguments must parse to a JSON object, for Jinja
         templates and the DeepSeek encoders alike; an object-shaped OpenAI JSON
@@ -2736,38 +2790,22 @@ class ServingChatTestCase(CustomTestCase):
             self.assertNotIn("CUSTOM_STOP", result2.stop)
             self.assertEqual(conv_ins.stop_str, initial_stop_str)
 
-    def test_unstreamed_tool_args_completion(self):
-        """Test that remaining tool call arguments are sent when generation finishes."""
-
-        # Mock FunctionCallParser with detector that has partial tool call data
+    def _remaining_weather_args(self, arguments):
         mock_parser = Mock()
         mock_detector = Mock(incomplete_tool_call_indices=set())
-
-        # Simulate a tool call that was partially streamed
         mock_detector.prev_tool_call_arr = [
-            {
-                "name": "get_weather",
-                "arguments": {"location": "San Francisco", "unit": "celsius"},
-            }
+            {"name": "get_weather", "arguments": arguments}
         ]
         mock_detector.streamed_args_for_tool = [
             '{"location": "San Francisco"'  # Partial arguments streamed so far
         ]
         mock_parser.detector = mock_detector
-
-        content = {
-            "meta_info": {
-                "id": "chatcmpl-test123",
-            }
-        }
-
+        content = {"meta_info": {"id": "chatcmpl-test123"}}
         request = ChatCompletionRequest(
             model="test",
             messages=[{"role": "user", "content": "What's the weather?"}],
             tools=[{"type": "function", "function": {"name": "get_weather"}}],
         )
-
-        # Test the completion method
         result = self.chat._check_for_unstreamed_tool_args(
             parser=mock_parser,
             content=content,
@@ -2775,9 +2813,15 @@ class ServingChatTestCase(CustomTestCase):
             index=0,
             created=123,
         )
-
-        # Should return a chunk with remaining arguments
         self.assertIsNotNone(result, "Should return chunk with remaining arguments")
+        return result
+
+    def test_unstreamed_tool_args_completion(self):
+        """Test that remaining tool call arguments are sent when generation finishes."""
+
+        result = self._remaining_weather_args(
+            {"location": "San Francisco", "unit": "celsius"}
+        )
 
         # Parse the result to verify content
         self.assertTrue(result.startswith("data: "))
@@ -2825,38 +2869,9 @@ class ServingChatTestCase(CustomTestCase):
     def test_unstreamed_tool_args_raw_string_completion(self):
         """Test remaining raw JSON string arguments are sent at finish."""
 
-        mock_parser = Mock()
-        mock_detector = Mock(incomplete_tool_call_indices=set())
-        mock_detector.prev_tool_call_arr = [
-            {
-                "name": "get_weather",
-                "arguments": '{"location": "San Francisco", "unit": "celsius"}',
-            }
-        ]
-        mock_detector.streamed_args_for_tool = ['{"location": "San Francisco"']
-        mock_parser.detector = mock_detector
-
-        content = {
-            "meta_info": {
-                "id": "chatcmpl-test123",
-            }
-        }
-
-        request = ChatCompletionRequest(
-            model="test",
-            messages=[{"role": "user", "content": "What's the weather?"}],
-            tools=[{"type": "function", "function": {"name": "get_weather"}}],
+        result = self._remaining_weather_args(
+            '{"location": "San Francisco", "unit": "celsius"}'
         )
-
-        result = self.chat._check_for_unstreamed_tool_args(
-            parser=mock_parser,
-            content=content,
-            request=request,
-            index=0,
-            created=123,
-        )
-
-        self.assertIsNotNone(result, "Should return chunk with remaining arguments")
         chunk = json.loads(result[6:])
         tool_calls = chunk["choices"][0]["delta"]["tool_calls"]
         self.assertEqual(tool_calls[0]["function"]["arguments"], ', "unit": "celsius"}')
@@ -3429,6 +3444,12 @@ class ServingChatTestCase(CustomTestCase):
 
     # ------------- dsv4 task -------------
 
+    def _adapt_with_mock_prompt(self, req, conv_mock):
+        conv_ins = Mock()
+        conv_ins.get_prompt.return_value = "Test prompt"
+        conv_mock.return_value = conv_ins
+        return self.chat._convert_to_internal_request(req, self.fastapi_request)
+
     def test_streaming_abort_yields_error(self):
         """Test that an abort finish reason during streaming correctly yields an error and stops."""
         err_msg = "Aborted by scheduler"
@@ -3463,14 +3484,7 @@ class ServingChatTestCase(CustomTestCase):
         with patch(
             "sglang.srt.entrypoints.openai.serving_chat.generate_chat_conv"
         ) as conv_mock:
-            # Create a mock conversation object
-            conv_ins = Mock()
-            conv_ins.get_prompt.return_value = "Test prompt"
-            conv_mock.return_value = conv_ins
-
-            adapted_request, _ = self.chat._convert_to_internal_request(
-                req, self.fastapi_request
-            )
+            adapted_request, _ = self._adapt_with_mock_prompt(req, conv_mock)
 
             async def run_stream():
                 chunks = []
@@ -3633,13 +3647,7 @@ class ServingChatTestCase(CustomTestCase):
         with patch(
             "sglang.srt.entrypoints.openai.serving_chat.generate_chat_conv"
         ) as conv_mock:
-            conv_ins = Mock()
-            conv_ins.get_prompt.return_value = "Test prompt"
-            conv_mock.return_value = conv_ins
-
-            adapted_request, _ = self.chat._convert_to_internal_request(
-                req, self.fastapi_request
-            )
+            adapted_request, _ = self._adapt_with_mock_prompt(req, conv_mock)
             return self._run_chat_stream(adapted_request, req)
 
     def _run_chat_stream(self, adapted_request, req):
@@ -4054,13 +4062,7 @@ class ServingChatTestCase(CustomTestCase):
         with patch(
             "sglang.srt.entrypoints.openai.serving_chat.generate_chat_conv"
         ) as conv_mock:
-            conv_ins = Mock()
-            conv_ins.get_prompt.return_value = "Test prompt"
-            conv_mock.return_value = conv_ins
-
-            adapted_request, _ = self.chat._convert_to_internal_request(
-                req, self.fastapi_request
-            )
+            adapted_request, _ = self._adapt_with_mock_prompt(req, conv_mock)
 
         chunks = self._run_chat_stream(adapted_request, req)
 
@@ -4489,13 +4491,7 @@ class ServingChatTestCase(CustomTestCase):
         with patch(
             "sglang.srt.entrypoints.openai.serving_chat.generate_chat_conv"
         ) as conv_mock:
-            conv_ins = Mock()
-            conv_ins.get_prompt.return_value = "Test prompt"
-            conv_mock.return_value = conv_ins
-
-            adapted_request, _ = self.chat._convert_to_internal_request(
-                req, self.fastapi_request
-            )
+            adapted_request, _ = self._adapt_with_mock_prompt(req, conv_mock)
 
         chunks = self._run_chat_stream(adapted_request, req)
 

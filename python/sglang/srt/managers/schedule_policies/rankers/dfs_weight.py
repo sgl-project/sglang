@@ -14,8 +14,11 @@ if TYPE_CHECKING:
 class DfsWeightRanker(BaseRanker):
     match_plan = QueueMatch(deduplicate=False)
 
-    def __init__(self, tree_cache: BasePrefixCache):
+    def __init__(
+        self, tree_cache: BasePrefixCache, priority_sign: Optional[int] = None
+    ):
         self.tree_cache = tree_cache
+        self.priority_sign = priority_sign
 
     def sort(
         self,
@@ -29,3 +32,5 @@ class DfsWeightRanker(BaseRanker):
             [req.last_node for req in waiting_queue]
         )
         waiting_queue[:] = [waiting_queue[index] for index in order]
+        if self.priority_sign is not None:
+            waiting_queue.sort(key=lambda r: r.priority * self.priority_sign)
