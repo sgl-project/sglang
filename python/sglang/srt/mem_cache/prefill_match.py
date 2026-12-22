@@ -57,6 +57,9 @@ class PrefillScan(msgspec.Struct, frozen=True, kw_only=True):
         try:
             if slot is not None:
                 req.kv = previous_kv.for_admission()
+                # A host load can bind a temporary working slot in this
+                # record even when the original session matched no prefix.
+                scope.previous_kv = req.kv
             # A tree miss can still reuse the parked working destination.
             mode = (
                 PrefixMatchMode.PREFILL_DEFERRED_SLOT if slot is not None else self.mode
@@ -71,10 +74,15 @@ class PrefillScan(msgspec.Struct, frozen=True, kw_only=True):
                 self.budget.replacement = None
                 if not scope.retained:
                     req.shares_history = scope.offer.shares_history
-            if slot is not None and not scope.retained:
-                req.kv = previous_kv
-            if slot is None and self.track_state and not scope.retained:
-                self.cache.discard_prefill_match(req, scope)
+            if not scope.retained:
+                try:
+                    if self.track_state and not (
+                        scope.offer and scope.offer.retained_state
+                    ):
+                        self.cache.discard_prefill_match(req, scope)
+                finally:
+                    if slot is not None:
+                        req.kv = previous_kv
 
 
 class PendingStateInit(msgspec.Struct, frozen=True, kw_only=True):

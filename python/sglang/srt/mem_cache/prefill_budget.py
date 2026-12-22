@@ -185,6 +185,36 @@ class PrefillBudget:
     def valid_match(self) -> bool:
         return self.replacement is None or self.replacement.valid()
 
+    def _replacement_pages(self, tokens: int) -> int | None:
+        """New token slots beyond the retained last page, including rounding.
+
+        Every admission check and reservation uses the same delta. A transfer
+        or distributed placement keeps its own conservative sizing rule.
+        """
+        offer = self.replacement
+        if (
+            offer is None
+            or offer.req.needs_host_load_back()
+            or is_cp_sharded_padded()
+            or page_interleave_shard_size(self.allocator) > 1
+        ):
+            return None
+        prefix = offer.req.prefix_len
+        return self.ceil_paged_tokens(prefix + tokens) - self.ceil_paged_tokens(prefix)
+
+    def _prompt_charge(self, tokens: int, paged: int) -> int:
+        pages = self._replacement_pages(tokens)
+        if pages is None:
+            return paged
+        return paged - self.ceil_paged_tokens(tokens) - self.page_size + pages
+
+    def _projected_input(self, projection: DecodeProjection) -> int:
+        if self.replacement is None:
+            return projection.paged_input
+        req = self.replacement.req
+        tokens = len(req.full_untruncated_fill_ids) - req.prefix_len
+        return self._prompt_charge(tokens, projection.paged_input)
+
     def _returned_tokens(self, window: str | None = None) -> int:
         if self.replacement is None:
             return 0
@@ -429,27 +459,6 @@ class PrefillBudget:
         which ``total_tokens`` charges and ``extend_input_len`` leaves out.
         ``decode_projection`` is given, under `projects_decodes`, for a
         request that decodes an exact length (`_future_fits`)."""
-        if (
-            self.replacement is not None
-            and decode_projection is None
-            and not host_hit_tokens
-            and not is_cp_sharded_padded()
-            and page_interleave_shard_size(self.allocator) == 1
-        ):
-            # The prefix ends at a known offset in its last page. Charge the
-            # actual page delta instead of reserving an extra alignment page.
-            start = input_tokens - extend_input_len
-            extra = total_tokens - extend_input_len - max_new_tokens - self.page_size
-            pages = self.ceil_paged_tokens(
-                input_tokens + max_new_tokens
-            ) - self.ceil_paged_tokens(start)
-            need = pages + extra + state_slots * self.state_slot_cost
-            return (
-                (True, chunk_limit)
-                if need <= min(self.remaining_current, self.remaining_total)
-                and self.state_slots_fit(state_slots)
-                else (False, None)
-            )
         return (
             (True, chunk_limit)
             if self._future_fits(total_tokens, state_slots, decode_projection)
@@ -465,6 +474,18 @@ class PrefillBudget:
     ) -> bool:
         """Whether ``total_tokens`` fit beside every decode: all charged at
         once, or, with ``decode_projection``, finishing one after another."""
+        if self.replacement is not None:
+            if decode_projection is not None:
+                return (
+                    self._projected_input(decode_projection)
+                    + decode_projection.peak_tokens()
+                    <= self.remaining_current
+                )
+            pages = self._replacement_pages(total_tokens - self.page_size)
+            if pages is not None:
+                return pages + state_slots * self.state_slot_cost <= min(
+                    self.remaining_current, self.remaining_total
+                )
         if decode_projection is None:
             return (
                 total_tokens + state_slots * self.state_slot_cost < self.remaining_total
@@ -491,6 +512,7 @@ class PrefillBudget:
         """Whether the selected shape fits. ``admitted_chunk_limit`` (the
         chunk limit admission chose) and ``cached_tokens`` are for budgets
         that price a request's chunking; a fixed pool charges tokens."""
+        paged_input = self._prompt_charge(extend_input_len, paged_input)
         return paged_input + state_slots * self.state_slot_cost <= min(
             self.remaining_current, self.remaining_total
         ) and self.state_slots_fit(state_slots)
@@ -550,6 +572,8 @@ class PrefillBudget:
             + extra_tokens
             + state_slots * self.state_slot_cost
         )
+        if raw_extend_input_len is not None:
+            immediate = self._prompt_charge(raw_extend_input_len, immediate)
         self.total_offset += immediate + max_new_tokens
         self.current_offset += immediate
         self.pending_state_slots += state_slots
@@ -716,6 +740,7 @@ class SWAPrefillBudget(PrefillBudget):
             extend_input_len = get_cp_sharded_padded_allocation_tokens(
                 extend_input_len, prefix_tokens=prefix_tokens
             )
+        pages = self._replacement_pages(extend_input_len + max_new_tokens)
         extend_input_len = self.ceil_paged_tokens(extend_input_len)
         needed = self.swa_tokens(
             extend_input_len,
@@ -723,9 +748,11 @@ class SWAPrefillBudget(PrefillBudget):
             chunk_limit=chunk_limit,
             window_host_hit_lengths=window_host_hit_lengths,
         )
+        if pages is not None and not self.req_ring:
+            needed = min(needed, pages)
         fits = (
             needed <= self.remaining_window_tokens
-            if self.req_ring
+            if self.req_ring or pages is not None
             else needed < self.remaining_window_tokens
         )
         if fits:
@@ -806,6 +833,15 @@ class SWAPrefillBudget(PrefillBudget):
     ) -> bool:
         # The window estimate reads the limit only through min(extend, limit),
         # and the extend is already cut to the admitted limit: keep ``chunk_limit``.
+        window = self.swa_tokens(
+            extend_input_len,
+            max_new_tokens,
+            chunk_limit=chunk_limit,
+            window_host_hit_lengths=window_host_hit_lengths,
+        )
+        pages = self._replacement_pages(extend_input_len + max_new_tokens)
+        if pages is not None and not self.req_ring:
+            window = min(window, pages)
         return (
             super().can_allocate_prefill(
                 paged_input=paged_input,
@@ -814,13 +850,7 @@ class SWAPrefillBudget(PrefillBudget):
                 chunk_limit=chunk_limit,
                 state_slots=state_slots,
             )
-            and self.swa_tokens(
-                extend_input_len,
-                max_new_tokens,
-                chunk_limit=chunk_limit,
-                window_host_hit_lengths=window_host_hit_lengths,
-            )
-            <= self.remaining_window_tokens
+            and window <= self.remaining_window_tokens
         )
 
     def reserve(
@@ -853,14 +883,20 @@ class SWAPrefillBudget(PrefillBudget):
             unfinished_input_len=unfinished_input_len,
             deferred_max_new_tokens=deferred_max_new_tokens,
             commit_unfinished=commit_unfinished and not self.all_swa,
+            raw_extend_input_len=raw_extend_input_len,
         )
         # A continuation already owns its ring slot.
         if not (self.req_ring and is_chunked_continuation):
-            self.swa_offset += self.swa_tokens(
+            window = self.swa_tokens(
                 self.ceil_paged_tokens(extend_input_len),
                 max_new_tokens,
                 chunk_limit=chunk_limit,
             )
+            if raw_extend_input_len is not None and not self.req_ring:
+                pages = self._replacement_pages(raw_extend_input_len + max_new_tokens)
+                if pages is not None:
+                    window = min(window, pages)
+            self.swa_offset += window
         if commit_unfinished and not self.req_ring:
             window_rest = self.swa_tokens(
                 self.ceil_paged_tokens(unfinished_input_len),
@@ -1011,6 +1047,27 @@ class ChainPrefillBudget(PrefillBudget):
                 demand, window_tokens=MappingProxyType(demand.window_tokens)
             )
             self._demands[key] = demand
+        # The memoized demand also serves fresh requests. Apply a private
+        # replacement only to this quote, preserving decode-ahead and extras.
+        if (
+            self.replacement is not None
+            and purpose is DemandPurpose.ADMIT
+            and cached_tokens == self.replacement.req.prefix_len
+        ):
+            growth = (
+                demand.full_tokens
+                - self.ceil_paged_tokens(extend_input_len)
+                - self.page_size
+                - extra_tokens
+            )
+            pages = self._replacement_pages(extend_input_len + growth)
+            if pages is not None:
+                return KVDemand(
+                    pages + extra_tokens,
+                    {n: min(v, pages) for n, v in demand.window_tokens.items()},
+                    demand.state_slots,
+                    demand.request_rows,
+                )
         return demand
 
     def window_tokens(
@@ -1139,6 +1196,17 @@ class ChainPrefillBudget(PrefillBudget):
             window_pending = self.window_offsets
             state_pending = self.pending_state_slots
             rows_pending = self.pending_request_rows
+        # A miss releases the parked row before the new binding. Reserve
+        # the fresh unit in full afterwards, when the release is visible.
+        if (
+            request_rows
+            and not empty_pool
+            and self.replacement is not None
+            and self.replacement.point is None
+            and not self.replacement.req.needs_host_load_back()
+            and not self.block_release_pending()
+        ):
+            request_rows -= 1
         demand = KVDemand(
             full_tokens + full_pending,
             {
@@ -1282,7 +1350,7 @@ class ChainPrefillBudget(PrefillBudget):
             credited_window_tokens=credited_window_tokens,
         )
         return self._fits(
-            decode_projection.paged_input + decode_projection.peak_tokens(),
+            self._projected_input(decode_projection) + decode_projection.peak_tokens(),
             request.window_tokens,
             request.state_slots,
             request.request_rows,
@@ -1611,10 +1679,11 @@ class ChainPrefillBudget(PrefillBudget):
             credited_window_tokens=credited_window_tokens,
         )
         now = self.request_demand(
-            extend_input_len,
+            raw_extend_input_len if self.replacement is not None else extend_input_len,
             0,
             chunk_limit=chunk_limit,
             extra_tokens=extra_tokens,
+            cached_tokens=cached_tokens if self.replacement is not None else 0,
         )
         self.total_offset += committed.full_tokens
         self.current_offset += now.full_tokens

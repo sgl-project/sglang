@@ -63,6 +63,11 @@ register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 RETIRE_AT_ONCE = dict(prefill_retire_lag=0, eviction_interval=1)
 
 
+def tearDownModule():
+    # pytest runs module teardown but omits unittest's module cleanup stack.
+    unittest.doModuleCleanups()
+
+
 def setUpModule():
     for target in (
         "sglang.srt.mem_cache.prefill_budget.window_retirement",
@@ -1764,6 +1769,73 @@ class TestPrefillAdder(CustomTestCase):
         )
         self.assertEqual(alone.can_run_list, [continuation])
         self.assertGreater(continuation.extend_end, 4)
+
+    def test_replacement_credits_one_quiescent_request_unit_only_until_commit(self):
+        adder = self._build_window_bound_admission(interval=1, window_rows=512)
+        budget = adder.memory_budget
+        allocator = adder.token_to_kv_pool_allocator
+        budget.has_request_rows = True
+        allocator.admits.side_effect = lambda demand, **_: demand.request_rows == 0
+        req = self.create_shared_req("replacement", max_new_tokens=0)
+        req.session = SimpleNamespace(streaming=True, session_id="replace")
+        req.to_finish = None
+        req.shares_history = False
+        session = StreamingSession(self.mock_tree_cache)
+        slot = SessionSlot(
+            kv=ReqKvInfo(req_pool_idx=1, kv_allocated_len=64, kv_committed_len=64)
+        )
+        session.slots["replace"] = slot
+        budget.replacement = session.offer(req, slot)
+        rows = budget.request_rows(req)
+        self.assertEqual(rows, 1)
+        allocator.forward_steps.in_flight.return_value = True
+        self.assertFalse(budget._fits(64, {"swa": 64}, request_rows=rows))
+        allocator.forward_steps.in_flight.return_value = False
+        self.assertTrue(budget._fits(64, {"swa": 64}, request_rows=rows))
+        budget.reserve(64, 0, request_rows=rows)
+        budget.replacement = None
+        self.assertEqual(budget.pending_request_rows, 1)
+        self.assertFalse(budget._fits(0, {"swa": 0}))
+
+    def test_shared_admission_reuses_the_last_page_of_a_parked_row(self):
+        """No additional page is available. Selection, the final check and
+        the pending reservation all price the same one-page replacement."""
+        adder = self.create_shared_adder(total_bytes=8192)
+        budget = adder.memory_budget
+        allocator = adder.token_to_kv_pool_allocator
+        storage = kv_storage_of(None, allocator)
+        req = self.create_shared_req("last", max_new_tokens=0)
+        req.session = SimpleNamespace(streaming=True, session_id="last")
+        req.to_finish = None
+        req.shares_history = False
+        req.prefix_match_alignment = 1
+        req.prefix_len = 8
+        cache = self.mock_tree_cache
+        cache.page_size = 4
+        cache.req_to_token_pool = storage.requests
+        cache.session_windows_cover.return_value = True
+        session = cache.session = StreamingSession(cache)
+        slot = SessionSlot(kv=ReqKvInfo(kv_allocated_len=12, kv_committed_len=12))
+        session.slots["last"] = slot
+        (row,) = storage.requests.alloc([slot])
+        storage.park_row(slot)
+        held = largest_take(allocator)
+        pages = allocator.alloc(held)
+        self.assertEqual(largest_take(allocator), 0)
+        req.last_node = slot.virtual_node
+        cache.free_kv_row.side_effect = lambda kv, spans: allocator.free(pages[8:12])
+        offer = budget.replacement = session.offer(req, slot)
+        outcome = adder.add_one_req(
+            req, has_chunked_req=False, truncation_align_size=None
+        )
+        self.assertTrue(outcome.admitted)
+        self.assertEqual(budget.current_offset, 4)
+        self.assertEqual(budget.total_offset, 4)
+        self.assertEqual(largest_take(allocator), 0)
+        offer.accept()
+        budget.replacement = None
+        self.assertIsNotNone(allocator.alloc(4))
+        self.assertEqual(largest_take(allocator), 0)
 
     def test_an_idle_session_row_does_not_hold_back_a_continuation(self):
         """An idle streaming session's parked row gives no memory back, so a

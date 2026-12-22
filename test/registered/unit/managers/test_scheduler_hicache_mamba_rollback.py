@@ -558,6 +558,74 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         )
         self._run_admission_defer_case("staged_shrunk", session=session)
 
+    def test_force_miss_preserves_non_replayable_continuations(self):
+        from sglang.srt.environ import envs
+
+        for retained in (0, 128):
+            session = Session(
+                capacity_of_str_len=1024, session_id="evicted", streaming=True
+            )
+            slot = SessionSlot(
+                kv=ReqKvInfo(
+                    req_pool_idx=1,
+                    kv_allocated_len=retained,
+                    kv_committed_len=retained,
+                    mamba_pool_idx=torch.tensor(99),
+                )
+            )
+            sched, req, _, _ = self._build_fixture(
+                trigger="no_token",
+                session=session,
+                active_session_slot=slot,
+            )
+            req.eviction_request = SimpleNamespace(previous_committed_len=retained)
+            with (
+                envs.SGLANG_RADIX_FORCE_MISS.override(True),
+                sched.tree_cache.prefill_scan(
+                    self.adder.memory_budget, num_candidates=1
+                ) as scan,
+            ):
+                with scan.match(req) as scope:
+                    self.assertIs(req.last_node, slot.virtual_node)
+                    self.assertEqual(req.prefix_len, retained)
+                    scope.keep()
+            self.assertIs(req.kv, slot.kv)
+
+    def test_failed_host_load_after_private_miss_releases_temporary_slot(self):
+        session = Session(capacity_of_str_len=1024, session_id="host", streaming=True)
+        slot = SessionSlot(
+            kv=ReqKvInfo(
+                req_pool_idx=1,
+                kv_allocated_len=128,
+                kv_committed_len=128,
+                mamba_pool_idx=torch.tensor(99),
+            )
+        )
+        sched, req, free, _ = self._build_fixture(
+            trigger="no_token",
+            session=session,
+            active_session_slot=slot,
+        )
+        cache = sched.tree_cache
+        match = cache.match_prefix
+        cache.match_prefix = lambda params: match(params)._replace(
+            mamba_host_hit_length=1
+        )
+        previous = req.kv
+        with cache.prefill_scan(self.adder.memory_budget, num_candidates=1) as scan:
+            with scan.match(req):
+                # A refused load may leave the allocated working slot for a
+                # deferred copy from the device anchor. Repricing then fails.
+                self.assertFalse(req.kv.holds_mamba)
+                req.kv.mamba_pool_idx = (
+                    cache.token_to_kv_pool_allocator.state_slots.alloc(1)[0]
+                )
+                req.kv.mamba_cow_src_index = torch.tensor([7])
+        self.assertIs(req.kv, previous)
+        self.assertIsNone(req.kv.mamba_cow_src_index)
+        self.assertEqual(slot.kv.mamba_pool_idx.item(), 99)
+        self.assertEqual(sorted(free), [10, 11, 12])
+
     def test_streaming_session_borrowed_slot_preserved_on_rejection(self):
         session = Session(
             capacity_of_str_len=1024, session_id="sess-stream-turn2", streaming=True

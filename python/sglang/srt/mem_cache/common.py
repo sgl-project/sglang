@@ -238,11 +238,16 @@ def match_kv_cache(
             probe_external=probe_external,
         )
     )
-    if envs.SGLANG_RADIX_FORCE_MISS.get():
+    # Explicit attention eviction has discarded input. Its continuation
+    # cannot be replaced by a shared-cache miss, even for diagnostics.
+    if envs.SGLANG_RADIX_FORCE_MISS.get() and req.eviction_request is None:
         match_result = zero_match_result(
             tree_cache, match_result, extra_key=req.extra_key
         )
-        if match_result.device_prefix_len == 0:
+        if (
+            match_result.device_prefix_len == 0
+            and match_mode is not PrefixMatchMode.PROBE
+        ):
             match_result = match_result._replace(cache_protected_len=None)
             req.kv.mamba_cow_src_index = None
             if req.kv.holds_mamba:
