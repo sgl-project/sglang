@@ -221,6 +221,54 @@ class TestDecodePreallocCap(unittest.TestCase):
         self.assertEqual(longs[1]._prealloc_aging_skips, 1)
         self.assertEqual(getattr(longs[2], "_prealloc_aging_skips", 0), 0)
 
+    def test_aged_head_waits_for_delayed_kv_release_then_admits_head_and_followers(self):
+        total = 1_000_000
+        # Physical KV is tight: 550K prealloc + 350K running = 900K used (only 100K free).
+        # long_0 (300K) cannot physically fit until running KV releases, while short_late (8K) would.
+        long_0 = _FakeDecodeReq("long_0", 300_000)
+        long_1 = _FakeDecodeReq("long_1", 300_000)
+        short_early = _FakeDecodeReq("short_early", 8_000)
+        q, _, _, prealloc_used = _make_prealloc_queue(
+            total, 550_000, 4, [long_0, long_1, short_early], enable_radix=False
+        )
+        running_used = [350_000]
+        q._allocatable_token_budgets = (
+            lambda **_kw: total - prealloc_used[0] - running_used[0]
+        )
+        dst = q.transfer_queue.queue
+
+        # Tick 1: before aging out, short_early bypasses both longs while physical KV is tight.
+        admitted, _ = self._run_pop(q, dst, enable_radix=False)
+        self.assertEqual([r.req.rid for r in admitted], ["short_early"])
+        self.assertEqual(long_0._prealloc_aging_skips, 1)
+
+        # Advance long_0 to 256 skips.
+        for _ in range(255):
+            adm, _ = self._run_pop(q, dst, enable_radix=False)
+            self.assertEqual(adm, [])
+        self.assertEqual(long_0._prealloc_aging_skips, 256)
+
+        # Now short_late arrives while only 92K physical KV is free (< 300K for long_0).
+        short_late = _FakeDecodeReq("short_late", 8_000)
+        q.queue.extend([short_late])
+
+        # For 5 delayed-release ticks, aged long_0 holds priority (breaks before short_late)
+        # so short followers cannot steal freed slices and starve long_0 indefinitely.
+        wait_ticks = 0
+        for _ in range(5):
+            adm, _ = self._run_pop(q, dst, enable_radix=False)
+            self.assertEqual(adm, [])
+            wait_ticks += 1
+        self.assertEqual(wait_ticks, 5)
+
+        # Delayed KV release: running requests free 250K -> 342K free (>= 300K + 8K).
+        running_used[0] -= 250_000
+        adm, _ = self._run_pop(q, dst, enable_radix=False)
+        # On the exact release tick, aged long_0 admits, long_1 skips under cap (ages to 1),
+        # and short_late bypasses long_1 and admits in the SAME tick!
+        self.assertEqual([r.req.rid for r in adm], ["long_0", "short_late"])
+        self.assertEqual(long_1._prealloc_aging_skips, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
