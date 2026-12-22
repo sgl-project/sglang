@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
-from sglang.kernels.registry import _register_op, register_kernel
+from sglang.kernels import spec
+from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import CUDA_ONLY, HIP_ONLY, KernelBackend, KernelSpec
+from sglang.kernels.spec import KernelBackend
 
 if TYPE_CHECKING:
     import torch
@@ -17,53 +18,34 @@ if TYPE_CHECKING:
 # the Triton fallback is picked by the serving wrapper's `_HAS_CONV1D_KERNEL`
 # branch, not by the registry.
 for _op in ("mamba.causal_conv1d_fwd", "mamba.causal_conv1d_update"):
-    _register_op(_op, KernelBackend.JIT, module="causal_conv1d", capabilities=CUDA_ONLY)
+    register_op(_op, KernelBackend.JIT, spec.CUDA_ONLY, module="causal_conv1d")
 del _op
-register_kernel(
-    KernelSpec(
-        op="mamba.mamba2_replayssm_verify",
-        backend=KernelBackend.FLASHINFER,
-        target=(
-            "sglang.kernels.ops.mamba.mamba2_replayssm_spec:"
-            "verify_mamba2_replayssm_spec"
-        ),
-        capabilities=CUDA_ONLY,
+
+for _op, _fn in (
+    ("mamba.mamba2_replayssm_verify", "verify_mamba2_replayssm_spec"),
+    ("mamba.mamba2_replayssm_commit", "commit_mamba2_replayssm_after_verify"),
+):
+    register_op(
+        _op,
+        KernelBackend.FLASHINFER,
+        spec.CUDA_ONLY,
+        target=f"sglang.kernels.ops.mamba.mamba2_replayssm_spec:{_fn}",
     )
-)
-register_kernel(
-    KernelSpec(
-        op="mamba.mamba2_replayssm_commit",
-        backend=KernelBackend.FLASHINFER,
-        target=(
-            "sglang.kernels.ops.mamba.mamba2_replayssm_spec:"
-            "commit_mamba2_replayssm_after_verify"
-        ),
-        capabilities=CUDA_ONLY,
-    )
-)
-register_kernel(
-    KernelSpec(
-        op="mamba.causal_conv1d_fn",
-        backend=KernelBackend.TRITON,
-        target=(
-            "sglang.kernels.ops.mamba.causal_conv1d_triton:"
-            "_CAUSAL_CONV1D_OP.forward_triton"
-        ),
-    )
-)
+del _op, _fn
+
 # AITER FlyDSL on gfx950 under SGLANG_USE_AITER; CausalConv1dOp falls back to
 # Triton where it is unavailable or declines the batch.
-register_kernel(
-    KernelSpec(
-        op="mamba.causal_conv1d_fn",
-        backend=KernelBackend.FLYDSL,
-        target=(
-            "sglang.kernels.ops.mamba.causal_conv1d_triton:"
-            "_CAUSAL_CONV1D_OP.forward_flydsl"
-        ),
-        capabilities=HIP_ONLY,
+for _backend, _caps, _method in (
+    (KernelBackend.TRITON, frozenset(), "forward_triton"),
+    (KernelBackend.FLYDSL, spec.HIP_ONLY, "forward_flydsl"),
+):
+    register_op(
+        "mamba.causal_conv1d_fn",
+        _backend,
+        _caps,
+        target=f"sglang.kernels.ops.mamba.causal_conv1d_triton:_CAUSAL_CONV1D_OP.{_method}",
     )
-)
+del _backend, _caps, _method
 
 
 def causal_conv1d_fwd(
@@ -123,7 +105,7 @@ for _mod, _fn in [
     ("triton_ops.mamba_ssm", "selective_state_update"),
     ("mamba_state_scatter_triton", "fused_mamba_state_scatter_with_mask"),
 ]:
-    _register_op(f"mamba.{_fn}", KernelBackend.TRITON, module=_mod)
+    register_op(f"mamba.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
 
@@ -133,26 +115,19 @@ for _op in (
     "mamba.fused_qwen4_varlen_conv",
     "mamba.fused_qwen4_verify_conv",
 ):
-    _register_op(
-        _op, KernelBackend.TRITON, module="qwen4_short_conv", capabilities=CUDA_ONLY
-    )
+    register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="qwen4_short_conv")
 del _op
 for _op in ("mamba.fused_lfm_short_conv_prefill", "mamba.fused_lfm_short_conv_decode"):
-    _register_op(
-        _op, KernelBackend.TRITON, module="lfm_short_conv", capabilities=CUDA_ONLY
-    )
+    register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="lfm_short_conv")
 del _op
-_register_op(
+register_op(
     "mamba.fill_track_conv_indices",
     KernelBackend.TRITON,
+    spec.CUDA_ONLY,
     module="sconv_tracking",
-    capabilities=CUDA_ONLY,
 )
 for _fn in ("kda_track_conv_window", "kda_track_ssm_state"):
-    _register_op(
-        f"mamba.{_fn}",
-        KernelBackend.TRITON,
-        module="kda_prefill_track",
-        capabilities=CUDA_ONLY,
+    register_op(
+        f"mamba.{_fn}", KernelBackend.TRITON, spec.CUDA_ONLY, module="kda_prefill_track"
     )
 del _fn
