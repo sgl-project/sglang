@@ -74,6 +74,335 @@ from sglang.srt.utils.device import get_compiler_backend
 logger = logging.getLogger(__name__)
 
 _is_cuda = get_platform().is_cuda
+_is_npu = get_platform().is_npu
+
+
+def _compile_if_supported(fn):
+    if _is_npu:
+        return fn
+    return torch.compile(dynamic=True, backend=get_compiler_backend())(fn)
+
+
+_use_triton_npu_conv = False
+if _is_npu:
+    try:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _lfm3_conv_decode_npu_kernel(
+            proj_ptr,
+            conv_state_ptr,
+            weight_ptr,
+            bias_ptr,
+            mamba_indices_ptr,
+            out_ptr,
+            stride_p_b,
+            stride_cs_slot,
+            stride_cs_w,
+            stride_cs_d,
+            stride_w_d,
+            stride_w_k,
+            stride_o_b,
+            D: tl.constexpr,
+            K: tl.constexpr,
+            HAS_BIAS: tl.constexpr,
+            BLOCK_D: tl.constexpr,
+        ):
+            pid_b = tl.program_id(0).to(tl.int64)
+            pid_d = tl.program_id(1).to(tl.int64)
+            d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+            d_mask = d_offs < D
+
+            slot = tl.load(mamba_indices_ptr + pid_b).to(tl.int64)
+            valid = slot >= 0
+            state_mask = valid & d_mask
+
+            p_row = proj_ptr + pid_b * stride_p_b
+            b_gate = tl.load(p_row + d_offs, mask=d_mask, other=0.0)
+            c_gate = tl.load(p_row + D + d_offs, mask=d_mask, other=0.0)
+            x_val = tl.load(p_row + 2 * D + d_offs, mask=d_mask, other=0.0)
+            bx = (b_gate.to(tl.float32) * x_val.to(tl.float32)).to(
+                out_ptr.dtype.element_ty
+            )
+
+            acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+            cs_base = conv_state_ptr + slot * stride_cs_slot
+            w_base = weight_ptr + d_offs * stride_w_d
+
+            if K > 1:
+                s0 = tl.load(cs_base + d_offs * stride_cs_d, mask=state_mask, other=0.0)
+                w0 = tl.load(w_base, mask=d_mask, other=0.0).to(tl.float32)
+                acc += s0.to(tl.float32) * w0
+                for k in tl.static_range(1, K - 1):
+                    sk = tl.load(
+                        cs_base + k * stride_cs_w + d_offs * stride_cs_d,
+                        mask=state_mask,
+                        other=0.0,
+                    )
+                    wk = tl.load(w_base + k * stride_w_k, mask=d_mask, other=0.0).to(
+                        tl.float32
+                    )
+                    acc += sk.to(tl.float32) * wk
+                    tl.store(
+                        cs_base + (k - 1) * stride_cs_w + d_offs * stride_cs_d,
+                        sk,
+                        mask=state_mask,
+                    )
+                tl.store(
+                    cs_base + (K - 2) * stride_cs_w + d_offs * stride_cs_d,
+                    bx.to(conv_state_ptr.dtype.element_ty),
+                    mask=state_mask,
+                )
+
+            w_last = tl.load(w_base + (K - 1) * stride_w_k, mask=d_mask, other=0.0).to(
+                tl.float32
+            )
+            acc += bx.to(tl.float32) * w_last
+            if HAS_BIAS:
+                acc += tl.load(bias_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            y = c_gate.to(tl.float32) * acc.to(out_ptr.dtype.element_ty).to(tl.float32)
+            tl.store(
+                out_ptr + pid_b * stride_o_b + d_offs,
+                y.to(out_ptr.dtype.element_ty),
+                mask=d_mask,
+            )
+
+        @triton.jit
+        def _lfm3_track_conv_state_npu_kernel(
+            conv_state_ptr,
+            src_indices_ptr,
+            track_mask_ptr,
+            dst_indices_ptr,
+            stride_slot,
+            elem_per_slot: tl.constexpr,
+            BLOCK_SIZE: tl.constexpr,
+        ):
+            pid_b = tl.program_id(0).to(tl.int64)
+            pid_c = tl.program_id(1).to(tl.int64)
+            do_track = tl.load(track_mask_ptr + pid_b)
+            if do_track == 0:
+                return
+            src_idx = tl.load(src_indices_ptr + pid_b).to(tl.int64)
+            dst_idx = tl.load(dst_indices_ptr + pid_b).to(tl.int64)
+            if (src_idx < 0) | (dst_idx < 0):
+                return
+            offs = pid_c * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offs < elem_per_slot
+            vals = tl.load(conv_state_ptr + src_idx * stride_slot + offs, mask=mask)
+            tl.store(conv_state_ptr + dst_idx * stride_slot + offs, vals, mask=mask)
+
+        @triton.jit
+        def _lfm3_conv_prefill_boundary_and_state_npu_kernel(
+            bx_ptr,
+            c_gate_ptr,
+            conv_state_ptr,
+            weight_ptr,
+            bias_ptr,
+            mamba_indices_ptr,
+            query_start_loc_ptr,
+            out_ptr,
+            stride_bx_t,
+            stride_c_t,
+            stride_cs_slot,
+            stride_cs_w,
+            stride_cs_d,
+            stride_w_d,
+            stride_w_k,
+            stride_o_t,
+            D: tl.constexpr,
+            K: tl.constexpr,
+            HAS_BIAS: tl.constexpr,
+            BLOCK_D: tl.constexpr,
+        ):
+            pid_seq = tl.program_id(0).to(tl.int64)
+            pid_d = tl.program_id(1).to(tl.int64)
+            d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+            d_mask = d_offs < D
+
+            seq_start = tl.load(query_start_loc_ptr + pid_seq).to(tl.int64)
+            seq_end = tl.load(query_start_loc_ptr + pid_seq + 1).to(tl.int64)
+            seq_len = seq_end - seq_start
+            if seq_len <= 0:
+                return
+
+            slot = tl.load(mamba_indices_ptr + pid_seq).to(tl.int64)
+            valid_slot = slot >= 0
+            cs_base = conv_state_ptr + slot * stride_cs_slot
+            w_base = weight_ptr + d_offs * stride_w_d
+            if HAS_BIAS:
+                b_vec = tl.load(bias_ptr + d_offs, mask=d_mask, other=0.0).to(
+                    tl.float32
+                )
+
+            # 1. Fix up the first min(seq_len, K - 1) tokens of each sequence
+            # where the batched F.conv1d saw padding or the previous sequence.
+            n_fix = tl.minimum(seq_len, K - 1)
+            t = tl.full((), 0, tl.int64)
+            while t < n_fix:
+                acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+                for k in range(K):
+                    w_k = tl.load(w_base + k * stride_w_k, mask=d_mask, other=0.0).to(
+                        tl.float32
+                    )
+                    pos = t - (K - 1 - k)
+                    if pos >= 0:
+                        tap = tl.load(
+                            bx_ptr + (seq_start + pos) * stride_bx_t + d_offs,
+                            mask=d_mask,
+                            other=0.0,
+                        ).to(tl.float32)
+                    elif valid_slot:
+                        tap = tl.load(
+                            cs_base
+                            + ((K - 1) + pos) * stride_cs_w
+                            + d_offs * stride_cs_d,
+                            mask=d_mask,
+                            other=0.0,
+                        ).to(tl.float32)
+                    else:
+                        tap = tl.zeros((BLOCK_D,), dtype=tl.float32)
+                    acc += tap * w_k
+                if HAS_BIAS:
+                    acc += b_vec
+                c_row = tl.load(
+                    c_gate_ptr + (seq_start + t) * stride_c_t + d_offs,
+                    mask=d_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                y_row = c_row * acc.to(out_ptr.dtype.element_ty).to(tl.float32)
+                tl.store(
+                    out_ptr + (seq_start + t) * stride_o_t + d_offs,
+                    y_row.to(out_ptr.dtype.element_ty),
+                    mask=d_mask,
+                )
+                t += 1
+
+            # 2. Update conv_state[slot] in place (safe because j increases
+            # while old state reads at j + seq_len > j).
+            if valid_slot:
+                for j in tl.static_range(0, K - 1):
+                    pos = seq_len - (K - 1) + j
+                    if pos >= 0:
+                        val = tl.load(
+                            bx_ptr + (seq_start + pos) * stride_bx_t + d_offs,
+                            mask=d_mask,
+                            other=0.0,
+                        )
+                    else:
+                        val = tl.load(
+                            cs_base
+                            + ((K - 1) + pos) * stride_cs_w
+                            + d_offs * stride_cs_d,
+                            mask=d_mask,
+                            other=0.0,
+                        )
+                    tl.store(
+                        cs_base + j * stride_cs_w + d_offs * stride_cs_d,
+                        val.to(conv_state_ptr.dtype.element_ty),
+                        mask=d_mask,
+                    )
+
+        _use_triton_npu_conv = True
+    except ImportError:
+        _use_triton_npu_conv = False
+
+
+def _lfm3_conv_decode_npu(
+    proj: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    mamba_indices: torch.Tensor,
+) -> torch.Tensor:
+    B = proj.shape[0]
+    D = weight.shape[0]
+    K = weight.shape[1]
+    if B == 0:
+        return proj.new_zeros(0, D)
+    if _use_triton_npu_conv:
+        proj_c = proj.contiguous()
+        w_c = weight.contiguous()
+        bias_c = bias.contiguous() if bias is not None else w_c
+        out = torch.empty((B, D), dtype=proj_c.dtype, device=proj_c.device)
+        BLOCK_D = 256
+        grid = (B, triton.cdiv(D, BLOCK_D))
+        _lfm3_conv_decode_npu_kernel[grid](
+            proj_c,
+            conv_state,
+            w_c,
+            bias_c,
+            mamba_indices,
+            out,
+            proj_c.stride(0),
+            conv_state.stride(0),
+            conv_state.stride(1),
+            conv_state.stride(2),
+            w_c.stride(0),
+            w_c.stride(1),
+            out.stride(0),
+            D=D,
+            K=K,
+            HAS_BIAS=bias is not None,
+            BLOCK_D=BLOCK_D,
+        )
+        return out
+    B_gate, C_gate, x = proj.chunk(3, dim=-1)
+    Bx = B_gate * x
+    valid = mamba_indices >= 0
+    safe_idx = mamba_indices.clamp_min(0)
+    sel = conv_state.index_select(0, safe_idx).to(Bx.dtype)
+    sel = sel * valid.view(-1, 1, 1).to(Bx.dtype)
+    window = torch.cat([sel, Bx.unsqueeze(1)], dim=1)
+    w_t = weight.transpose(0, 1).unsqueeze(0).to(torch.float32)
+    out = (window.to(torch.float32) * w_t).sum(dim=1).to(Bx.dtype)
+    if bias is not None:
+        out = out + bias.to(out.dtype)
+    new_cand = window[:, 1:, :].to(conv_state.dtype)
+    slot0_hit = mamba_indices == 0
+    slot0_new = (new_cand * slot0_hit.view(-1, 1, 1).to(conv_state.dtype)).sum(dim=0)
+    slot0_final = torch.where(slot0_hit.any(), slot0_new, conv_state[0])
+    updates = torch.where(valid.view(-1, 1, 1), new_cand, slot0_final.unsqueeze(0))
+    conv_state.index_copy_(0, safe_idx, updates)
+    return C_gate * out
+
+
+def _track_conv_state_decode_npu(
+    conv_state: torch.Tensor,
+    cache_indices: torch.Tensor,
+    mamba_track_mask: torch.Tensor,
+    mamba_track_indices: torch.Tensor,
+    batch_size: int,
+) -> None:
+    if batch_size == 0:
+        return
+    if _use_triton_npu_conv and conv_state[0].is_contiguous():
+        elem_per_slot = conv_state[0].numel()
+        BLOCK_SIZE = 1024
+        grid = (batch_size, triton.cdiv(elem_per_slot, BLOCK_SIZE))
+        _lfm3_track_conv_state_npu_kernel[grid](
+            conv_state,
+            cache_indices,
+            mamba_track_mask,
+            mamba_track_indices,
+            conv_state.stride(0),
+            elem_per_slot=elem_per_slot,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+        return
+    mask = mamba_track_mask[:batch_size].bool()
+    src = cache_indices[:batch_size]
+    dst = mamba_track_indices[:batch_size]
+    valid = mask & (src >= 0) & (dst >= 0)
+    safe_src = torch.where(valid, src, torch.zeros_like(src))
+    safe_dst = torch.where(valid, dst, torch.zeros_like(dst))
+    src_vals = conv_state.index_select(0, safe_src)
+    dst0_hit = valid & (dst == 0)
+    dst0_new = (src_vals * dst0_hit.view(-1, 1, 1).to(conv_state.dtype)).sum(dim=0)
+    dst0_final = torch.where(dst0_hit.any(), dst0_new, conv_state[0])
+    updates = torch.where(valid.view(-1, 1, 1), src_vals, dst0_final.unsqueeze(0))
+    conv_state.index_copy_(0, safe_dst, updates)
+
 
 # The SIMT kernel needs PDL, available on Hopper and Blackwell.
 # Gate on CUDA before probing SM support so ROCm/CPU keep the torch fallback.
@@ -95,7 +424,7 @@ _ATTENTION_TYPES = frozenset({"full_attention", "sliding_attention"})
 _ROPE_RESERVED_KEYS = frozenset({"rope_theta", "rope_type", "partial_rotary_factor"})
 
 
-@torch.compile(dynamic=True, backend=get_compiler_backend())
+@_compile_if_supported
 def _lfm3_apply_headwise_gate(
     gate_logits: torch.Tensor,
     attn_out: torch.Tensor,
@@ -114,7 +443,7 @@ def _lfm3_apply_headwise_gate(
     return (gate * attn_out.view(T, num_heads, head_dim)).reshape(T, -1)
 
 
-@torch.compile(dynamic=True, backend=get_compiler_backend())
+@_compile_if_supported
 def _lfm3_conv_input_gate(
     proj: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -127,7 +456,7 @@ def _lfm3_conv_input_gate(
     return B_gate * x, C_gate
 
 
-@torch.compile(dynamic=True, backend=get_compiler_backend())
+@_compile_if_supported
 def _lfm3_conv_decode_torch(
     proj: torch.Tensor,
     conv_state: torch.Tensor,
@@ -503,6 +832,10 @@ class Lfm3ShortConv(nn.Module):
         D = self.hidden_size_per_partition
         if proj.shape[0] == 0:
             return proj.new_zeros(0, D)
+        if _is_npu:
+            return self._conv_prefill_npu(
+                proj, conv_state, mamba_indices, query_start_loc
+            )
         if not _use_cute_conv:
             # Torch fallback: form Bx, run the channel-major F.conv1d
             # path on the transpose, then apply the C gate and return token-major.
@@ -532,6 +865,92 @@ class Lfm3ShortConv(nn.Module):
             has_initial_state,
             max_seq_len=max_seq_len,
         )
+
+    def _conv_prefill_npu(
+        self,
+        proj: torch.Tensor,
+        conv_state: torch.Tensor,
+        mamba_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+    ) -> torch.Tensor:
+        """NPU prefill handling [slots, K-1, D] conv_state layout and PAD_SLOT_ID=-1."""
+        K = self.conv_kernel
+        D = self.hidden_size_per_partition
+        Bx, C_gate = _lfm3_conv_input_gate(proj)
+        if _use_triton_npu_conv:
+            num_seqs = mamba_indices.shape[0]
+            if num_seqs == 0:
+                return Bx.new_zeros(0, D)
+            # Single batched CANN F.conv1d over all packed tokens (zero D2H sync,
+            # zero per-sequence Python loop); exact for all tokens t >= K - 1.
+            w = self.conv_weight.to(Bx.dtype).unsqueeze(1)
+            bias = self.conv_bias.to(Bx.dtype) if self.conv_bias is not None else None
+            bx_pad = F.pad(Bx.transpose(0, 1).unsqueeze(0), (K - 1, 0))
+            out = (
+                C_gate * F.conv1d(bx_pad, w, bias=bias, groups=D)[0].transpose(0, 1)
+            ).contiguous()
+            if K > 1:
+                bx_c = Bx.contiguous()
+                c_c = C_gate.contiguous()
+                w_c = self.conv_weight.contiguous()
+                bias_c = (
+                    self.conv_bias.contiguous() if self.conv_bias is not None else w_c
+                )
+                BLOCK_D = 256
+                grid = (num_seqs, triton.cdiv(D, BLOCK_D))
+                _lfm3_conv_prefill_boundary_and_state_npu_kernel[grid](
+                    bx_c,
+                    c_c,
+                    conv_state,
+                    w_c,
+                    bias_c,
+                    mamba_indices,
+                    query_start_loc,
+                    out,
+                    bx_c.stride(0),
+                    c_c.stride(0),
+                    conv_state.stride(0),
+                    conv_state.stride(1),
+                    conv_state.stride(2),
+                    w_c.stride(0),
+                    w_c.stride(1),
+                    out.stride(0),
+                    D=D,
+                    K=K,
+                    HAS_BIAS=self.conv_bias is not None,
+                    BLOCK_D=BLOCK_D,
+                )
+            return out
+
+        w = self.conv_weight.to(Bx.dtype).unsqueeze(1)
+        bias = self.conv_bias.to(Bx.dtype) if self.conv_bias is not None else None
+
+        starts = query_start_loc.tolist()
+        idxs = mamba_indices.tolist()
+        out_chunks: list[torch.Tensor] = []
+        for i, slot in enumerate(idxs):
+            s, e = starts[i], starts[i + 1]
+            if s == e:
+                continue
+            seg = Bx[s:e]
+            if slot < 0:
+                state_i = Bx.new_zeros(K - 1, D)
+            else:
+                state_i = conv_state[slot].to(Bx.dtype)
+            cat = torch.cat([state_i, seg], dim=0)
+            y = F.conv1d(cat.transpose(0, 1).unsqueeze(0), w, bias=bias, groups=D)[
+                0
+            ].transpose(0, 1)
+            out_chunks.append(y)
+            if slot >= 0:
+                new_state = cat[-(K - 1) :]
+                if new_state.shape[0] < K - 1:
+                    new_state = F.pad(new_state, (0, 0, K - 1 - new_state.shape[0], 0))
+                conv_state[slot] = new_state.to(conv_state.dtype)
+
+        if not out_chunks:
+            return Bx.new_zeros(0, D)
+        return C_gate * torch.cat(out_chunks, dim=0)
 
     def _conv_prefill_torch(
         self,
@@ -586,9 +1005,8 @@ class Lfm3ShortConv(nn.Module):
         D = self.hidden_size_per_partition
         sel = proj[metadata.track_conv_indices]  # [n_track, K-1, 3D]
         bx = sel[..., :D] * sel[..., 2 * D : 3 * D]
-        conv_state[metadata.conv_states_mask_indices] = bx.transpose(1, 2).to(
-            conv_state.dtype
-        )
+        target = bx if _is_npu else bx.transpose(1, 2)
+        conv_state[metadata.conv_states_mask_indices] = target.to(conv_state.dtype)
 
     def _conv_decode(
         self,
@@ -609,6 +1027,10 @@ class Lfm3ShortConv(nn.Module):
         `C_gate`, writes the output, and advances `conv_state` to the last K-1 Bx
         values of that window in place. Other devices use the compiled torch fallback.
         """
+        if _is_npu:
+            return _lfm3_conv_decode_npu(
+                proj, conv_state, self.conv_weight, self.conv_bias, mamba_indices
+            )
         if not _use_cute_conv:
             return _lfm3_conv_decode_torch(
                 proj, conv_state, self.conv_weight, self.conv_bias, mamba_indices
@@ -646,14 +1068,23 @@ class Lfm3ShortConv(nn.Module):
                 # Same graph-safe triton helper Mamba2AttnBackend.forward uses;
                 # `temporal` is the zero-sized SSM tensor for ShortConv, the
                 # kernel copies 0 elements for it.
-                track_mamba_states_if_needed(
-                    conv_state,
-                    layer_cache.temporal,
-                    mamba_indices,
-                    forward_batch.mamba_track_mask,
-                    metadata.mamba_track_indices,
-                    forward_batch.batch_size,
-                )
+                if _is_npu:
+                    _track_conv_state_decode_npu(
+                        conv_state,
+                        mamba_indices,
+                        forward_batch.mamba_track_mask,
+                        metadata.mamba_track_indices,
+                        forward_batch.batch_size,
+                    )
+                else:
+                    track_mamba_states_if_needed(
+                        conv_state,
+                        layer_cache.temporal,
+                        mamba_indices,
+                        forward_batch.mamba_track_mask,
+                        metadata.mamba_track_indices,
+                        forward_batch.batch_size,
+                    )
         else:
             self._maybe_track_conv_prefill(proj, conv_state, metadata)
             conv_out = self._conv_prefill(

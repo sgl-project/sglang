@@ -687,7 +687,14 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                     full_attn_backend = import_backend_class(
                         spec.full_attn_backend_factory_name
                     )(runner, full_attn_backend)
-                BackendClass = import_backend_class(spec.backend_class_name)
+                if (
+                    is_npu()
+                    and spec.backend_class_name
+                    == "sglang.srt.layers.attention.hybrid_linear_attn_backend.Mamba2AttnBackend"
+                ):
+                    BackendClass = Mamba2AttnBackend
+                else:
+                    BackendClass = import_backend_class(spec.backend_class_name)
                 linear_attn_backend = _create_linear_attention_backend(
                     runner, BackendClass
                 )
