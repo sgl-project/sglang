@@ -15,7 +15,7 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
-from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING
+from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING, WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.glm4_moe import Glm4MoeModel
 from sglang.srt.models.glm4v import Glm4vForConditionalGeneration, Glm4vVisionModel
@@ -33,6 +33,17 @@ logger = logging.getLogger(__name__)
 
 
 class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
+    # As in Glm4vForConditionalGeneration, but the text model is built under
+    # `language_model`.
+    hf_to_sglang_mapper = WeightsMapper(
+        orig_to_new_prefix={
+            "model.language_model.": "language_model.",
+            "model.visual.": "visual.",
+            "model.": "language_model.",
+        },
+        orig_to_new_suffix={"attn.qkv": "attn.qkv_proj"},
+    )
+
     def __init__(
         self,
         config: Glm4vMoeConfig,
