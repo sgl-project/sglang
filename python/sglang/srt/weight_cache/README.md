@@ -6,19 +6,47 @@ A **snapshot** captures the already post-processed state of one rank after raw c
 
 ## Snapshot sources, publishers and transports
 
-[`SnapshotLoader`](snapshot_loader.py) coordinates rank agreement, checkpoint
-loading, installation and validation. Supply a source, a publisher, or both.
+[`SnapshotLoader`](snapshot_loader.py) tries snapshot sources in order and
+coordinates the choice across ranks. For example, given a peer source and
+a persistent backend that implements both source and publisher interfaces:
 
-- A `SnapshotSource` reads the commit marker on the leader. Each rank then
-  looks up its manifest and transport for the selected version. A source can
-  veto a raw fallback if a second copy would exhaust device memory.
-- A `SnapshotPublisher` creates the export transport, stages each rank's
-  manifest and announces the version after every rank succeeds. A publisher
-  without a source starts directly from a checkpoint.
-- A [`WeightTransport`](transport.py) moves the backing storages.
-  [`VmmTransport`](vmm_transport.py) uses file descriptors for read-only
-  shared CUDA allocations and sends private bytes separately for each reader.
-  The load diff describes the tensor views over those storages.
+```python
+loader = SnapshotLoader(load_config, sources=[peer, store], publisher=store)
+model = loader.load_model(model_config=model_config, device_config=device_config)
+# Before any mutation, persist the validated weights if needed.
+manifest = loader.publish_snapshot()
+```
+
+The first source supplies the requested checkpoint identity for the entire
+load. Use an immutable revision for mutable checkpoint paths. All ranks agree
+on the ordered source IDs and which source, if any, is also the publisher.
+Use distinct, rank-independent `backend_id` values for multiple instances of
+the same backend.
+
+1. The leader calls `get_committed_version()` on the current source. Each
+   rank calls `lookup()` for its shard at that exact version. A
+   `SnapshotLookupResult` includes a manifest, a reader transport and an
+   optional `agreement_key` for group-wide requirements such as transfer
+   mode. Rank-local addresses and handles stay out of that key.
+2. A clean miss on any rank releases all partial hits. The rejected source
+   can veto fallback before the next source or checkpoint loader runs.
+   `Pending` triggers bounded retries. Errors stop the load on every rank.
+3. After a collective hit, ranks prepare the skeleton, fetch, install and
+   validate. If all sources miss, the configured raw checkpoint loader runs
+   its normal weight processing. A publisher with no sources starts there.
+4. A hit from the publisher object itself needs no new publication. On a
+   hit elsewhere, `publish_snapshot()` reuses the validated bytes, load-diff
+   and attestation. The destination supplies its own transport metadata and
+   receives a fresh version. Each rank stages its manifest before the leader
+   commits. A failed publication discards only the attempted version.
+
+[`WeightTransport.fetch()`](transport.py) receives caller-owned
+`VmmWeightStorage`. Closing the reader session leaves installed mappings
+alive. [`VmmTransport`](vmm_transport.py) imports read-only shared CUDA
+allocations by file descriptor and receives private bytes separately.
+On the owner, `get_export_transport()` provides the transport that prepares
+the weights for later pulls. Drop the model before publishing when the
+export transport consumes and repacks its storages.
 
 ## Core Load-Diff Pipeline (Part D1)
 

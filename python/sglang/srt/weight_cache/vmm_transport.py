@@ -61,16 +61,20 @@ class VmmTransport(WeightTransport):
 
     def __init__(
         self,
-        storage: VmmWeightStorage,
+        storage: Optional[VmmWeightStorage] = None,
         *,
         connect: Optional[Callable[[], Optional[socket.socket]]] = None,
     ):
-        self.storage = storage
+        if (storage is None) == (connect is None):
+            raise TypeError("Pass either export storage or a reader connection factory")
+        self.storage = storage  # Publisher-owned exports only.
         self._connect = connect
         self._copies: dict[str, torch.Tensor] = {}
         self._mapped_bytes = 0
 
     def publish(self, *, storages, storages_meta):
+        if self.storage is None:
+            raise RuntimeError("A VMM reader cannot publish weights")
         if storages.keys() != storages_meta.keys():
             raise ValueError("VMM storage keys do not match metadata")
         shared = {}
@@ -99,6 +103,8 @@ class VmmTransport(WeightTransport):
         return source
 
     def send(self, conn: socket.socket) -> None:
+        if self.storage is None:
+            raise RuntimeError("A VMM reader cannot serve weights")
         self.storage.send_fds(conn)
         # Stable wire order independent of dictionary insertion order.
         for key in sorted(self._copies):
@@ -117,7 +123,13 @@ class VmmTransport(WeightTransport):
             current_platform.get_device_uuid(torch.cuda.current_device()),
         )
 
-    def fetch(self, *, manifest, device):
+    def fetch(
+        self,
+        *,
+        manifest: SnapshotManifest,
+        device: torch.device,
+        storage: VmmWeightStorage,
+    ) -> dict[str, torch.Tensor]:
         self.check_manifest(manifest, device)
         if self._connect is None or (sock := self._connect()) is None:
             raise RuntimeError("VMM daemon disappeared after snapshot selection")
@@ -140,9 +152,9 @@ class VmmTransport(WeightTransport):
             if reply.get("status") != "ok" or reply.get("version") != manifest.version:
                 raise RuntimeError("VMM daemon rejected the selected snapshot")
             sizes = manifest.source["allocation_sizes"]
-            self.storage.receive_fds(sock, sizes)
+            storage.receive_fds(sock, sizes)
             result = {
-                key: self.storage.import_tensor(entry)
+                key: storage.import_tensor(entry)
                 for key, entry in manifest.source["entries"].items()
             }
             for key, meta in sorted(manifest.storages.items()):
@@ -174,5 +186,6 @@ class VmmTransport(WeightTransport):
 
     def close(self):
         self._copies.clear()
-        self.storage.close()
+        if self.storage is not None:
+            self.storage.close()
         self._mapped_bytes = 0

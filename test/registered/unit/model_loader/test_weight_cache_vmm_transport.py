@@ -40,9 +40,13 @@ class TestVmmTransport(CustomTestCase):
             VmmWeightStorage(device=torch.device("cuda", 0), granularity=GRANULARITY)
         )
         self.addCleanup(self.owner.close)
-        self.storage = VmmWeightStorage()
         self.meta = StorageMeta(nbytes=4, device="cpu")
         self.data = torch.arange(4, dtype=torch.uint8)
+
+    def new_storage(self):
+        storage = VmmWeightStorage()
+        self.addCleanup(storage.close)
+        return storage
 
     def publish(self, shared=None):
         storages = {"0": self.data}
@@ -89,9 +93,9 @@ class TestVmmTransport(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "unique"):
             _check_layout(source, {"a": shared}, "gpu")
 
-    def fetch(self, *, version="v1", truncate=False):
+    def fetch(self, storage, *, version="v1", truncate=False):
         client, server = socket.socketpair()
-        reader = VmmTransport(self.storage, connect=lambda: client)
+        reader = VmmTransport(connect=lambda: client)
         self.addCleanup(reader.close)
         with client, server:
             send_msg(
@@ -108,7 +112,11 @@ class TestVmmTransport(CustomTestCase):
                 if not truncate:
                     self.owner.send(server)
             server.shutdown(socket.SHUT_WR)
-            result = reader.fetch(manifest=self.manifest, device=torch.device("cuda"))
+            result = reader.fetch(
+                manifest=self.manifest,
+                device=torch.device("cuda"),
+                storage=storage,
+            )
             self.assertEqual(recv_msg(server)["type"], "handshake")
             req = recv_msg(server)
             self.assertEqual((req["version"], req["spec_digest"]), ("v1", "rank0"))
@@ -117,68 +125,122 @@ class TestVmmTransport(CustomTestCase):
     def test_private_bytes_are_frozen_and_independent(self):
         self.publish()
         self.data.zero_()
-        reader, first = self.fetch()
+        reader, first = self.fetch(self.new_storage())
         self.assertFalse(reader.zero_copy)
         first["0"].zero_()
-        _, second = self.fetch()
+        _, second = self.fetch(self.new_storage())
         self.assertEqual(second["0"].tolist(), [0, 1, 2, 3])
 
-    def test_shared_fd_then_private_bytes(self):
+    def publish_shared(self):
         # Report a CUDA device to publish, keeping the underlying storage on CPU.
         class CudaBytes(torch.Tensor):
             device = torch.device("cuda", 0)
 
         self.enterContext(_host_vmm())
+        self.enterContext(
+            mock.patch.object(
+                cuda_vmm_utils, "_get_cuda_driver", return_value=_FdExportDriver()
+            )
+        )
         self.publish((self.data + 10).as_subclass(CudaBytes))
+
+    def test_shared_mapping_outlives_reader(self):
+        self.publish_shared()
         self.assertEqual(set(self.manifest.source["entries"]), {"1"})
         packed = self.owner.storage._reservation
         mapping = mock.Mock(base=packed.base)
+        storage = self.new_storage()
 
         def map_imported(fds, sizes):
             (fd,) = fds
             self.assertEqual(os.pread(fd, 32, 0), b"handle@0")
             self.assertEqual(sizes, [GRANULARITY])
-            self.storage._reservation = mapping
-            self.storage._device = CPU
-            self.storage._alloc_sizes = list(sizes)
-            self.storage._alloc_offsets = [0]
+            storage._reservation = mapping
+            storage._device = CPU
+            storage._alloc_sizes = list(sizes)
+            storage._alloc_offsets = [0]
 
         before = _open_fd_count()
-        with (
-            mock.patch.object(
-                cuda_vmm_utils, "_get_cuda_driver", return_value=_FdExportDriver()
-            ),
-            mock.patch.object(self.storage, "_map_imported", side_effect=map_imported),
-        ):
-            reader, result = self.fetch()
+        with mock.patch.object(storage, "_map_imported", side_effect=map_imported):
+            reader, result = self.fetch(storage)
         self.assertEqual(_open_fd_count(), before)
         self.assertTrue(reader.zero_copy)
         self.assertEqual(reader.preloaded_weights_bytes, GRANULARITY)
+        reader.close()
+        reader.close()
+        mapping.close.assert_not_called()
+        self.assertFalse(reader.zero_copy)
+        self.assertEqual(reader.preloaded_weights_bytes, 0)
         self.assertEqual(result["1"].data_ptr(), packed.base)
         self.assertEqual(result["1"].tolist(), [10, 11, 12, 13])
         self.assertEqual(result["0"].tolist(), [0, 1, 2, 3])
         del result
-        reader.close()
-        reader.close()
+        storage.close()
         mapping.close.assert_called_once_with()
-        self.assertFalse(reader.zero_copy)
-        self.assertEqual(reader.preloaded_weights_bytes, 0)
+        self.assertEqual(packed.close_calls, 0)
         self.owner.close()
         self.assertEqual(packed.close_calls, 1)
 
+    def test_partial_import_releases_previous_handle(self):
+        storage = self.new_storage()
+        with mock.patch.object(storage, "_driver") as driver:
+            driver.import_fd.side_effect = ["first", RuntimeError("import failed")]
+            with self.assertRaisesRegex(RuntimeError, "import failed"):
+                storage._map_imported([10, 11], [GRANULARITY, GRANULARITY])
+            driver.release.assert_called_once_with("first")
+            driver.reserve.assert_not_called()
+
+    def test_map_failure_releases_imported_handle_and_fds(self):
+        self.publish_shared()
+        storage = self.new_storage()
+        before = _open_fd_count()
+        with mock.patch.object(storage, "_driver") as driver:
+            driver.granularity.return_value = GRANULARITY
+            mapping = driver.reserve.return_value
+            mapping.map_existing.side_effect = RuntimeError("map failed")
+            with self.assertRaisesRegex(RuntimeError, "map failed"):
+                self.fetch(storage)
+            driver.release.assert_called_once_with(driver.import_fd.return_value)
+            storage.close()
+            mapping.close.assert_called_once_with()
+        self.assertEqual(_open_fd_count(), before)
+        self.assertEqual(self.owner.storage._reservation.close_calls, 0)
+
+    def test_failure_after_mapping_leaves_cleanup_to_caller(self):
+        self.publish_shared()
+        storage = self.new_storage()
+        before = _open_fd_count()
+        with (
+            mock.patch.object(storage, "_driver") as driver,
+            mock.patch.object(
+                storage, "import_tensor", side_effect=RuntimeError("view failed")
+            ),
+        ):
+            driver.granularity.return_value = GRANULARITY
+            mapping = driver.reserve.return_value
+            mapping.base = 0x1000
+            with self.assertRaisesRegex(RuntimeError, "view failed"):
+                self.fetch(storage)
+            driver.release.assert_called_once_with(driver.import_fd.return_value)
+            mapping.close.assert_not_called()
+            storage.close()
+            mapping.close.assert_called_once_with()
+        self.assertEqual(_open_fd_count(), before)
+
     def test_replacement_precedes_fd_import(self):
         self.publish()
+        storage = self.new_storage()
         with (
-            mock.patch.object(self.storage, "receive_fds") as receive_fds,
+            mock.patch.object(storage, "receive_fds") as receive_fds,
             self.assertRaisesRegex(RuntimeError, "changed"),
         ):
-            self.fetch(version="v2")
+            self.fetch(storage, version="v2")
         receive_fds.assert_not_called()
 
     def test_truncated_private_bytes(self):
         self.publish()
         with self.assertRaisesRegex(ConnectionError, "Truncated"):
-            self.fetch(truncate=True)
+            self.fetch(self.new_storage(), truncate=True)
 
 
 if __name__ == "__main__":
