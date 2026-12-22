@@ -528,14 +528,32 @@ class UnifiedRadixCache(BasePrefixCache):
             f"Tree Core: {type(self.tree_core).__name__}"
         )
 
+    def _has_attn_collective_groups(self) -> bool:
+        if not (
+            torch.distributed.is_available() and torch.distributed.is_initialized()
+        ):
+            return False
+        for group in (
+            getattr(self, "attn_cp_group", None),
+            getattr(self, "attn_tp_group", None),
+        ):
+            if group is not None and torch.distributed.get_world_size(group=group) > 1:
+                return True
+        return getattr(self, "tp_world_size", 1) > 1
+
     def _all_reduce_attn_groups(self, tensor: torch.Tensor, op):
         reduced = False
-        for group in (self.attn_cp_group, self.attn_tp_group):
+        for group in (
+            getattr(self, "attn_cp_group", None),
+            getattr(self, "attn_tp_group", None),
+        ):
             if group is not None and torch.distributed.get_world_size(group=group) > 1:
                 torch.distributed.all_reduce(tensor, op=op, group=group)
                 reduced = True
-        if not reduced and self.tp_world_size > 1:
-            torch.distributed.all_reduce(tensor, op=op, group=self.tp_group)
+        if not reduced and getattr(self, "tp_world_size", 1) > 1:
+            torch.distributed.all_reduce(
+                tensor, op=op, group=getattr(self, "tp_group", None)
+            )
 
     def _bound_async_work(self) -> None:
         self.work_rounds.append([])
@@ -2963,6 +2981,8 @@ class UnifiedRadixCache(BasePrefixCache):
         node_id: NodeId,
         mem_quota: Optional[int] = None,
         req=None,
+        *,
+        ignore_threshold: bool = False,
     ) -> bool:
         """Load evicted KV data from host back to device (H→D)."""
         if self.cache_controller is None:
@@ -2989,6 +3009,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 result=result,
                 ancestor_lock_params=ancestor_lock_params,
                 host_anchor_params=host_anchor_params,
+                ignore_threshold=ignore_threshold,
             )
             return success
         finally:
@@ -3004,6 +3025,7 @@ class UnifiedRadixCache(BasePrefixCache):
         result: IncLockRefResult,
         ancestor_lock_params: DecLockRefParams,
         host_anchor_params: DecLockRefParams,
+        ignore_threshold: bool = False,
     ) -> bool:
         # Build the KV + per-component aux transfers.
         kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(node_id, req=req)
@@ -3017,7 +3039,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # when the Full-KV load is skipped by thresholding. max(1, ...): an
         # entirely empty spec (e.g. foreign-pin rejection) must never report
         # success, even at load_back_threshold <= 0.
-        if (kv_tokens < max(1, self.load_back_threshold) and not comp_xfers) or (
+        min_kv_tokens = 1 if ignore_threshold else max(1, self.load_back_threshold)
+        if (kv_tokens < min_kv_tokens and not comp_xfers) or (
             mem_quota is not None and kv_tokens + result.delta > mem_quota
         ):
             self.dec_lock_ref(node_id, ancestor_lock_params)
@@ -3285,11 +3308,7 @@ class UnifiedRadixCache(BasePrefixCache):
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
     ) -> int:
         """Probe L3 with the request namespace."""
-        if (
-            not self.enable_storage
-            or self.cache_controller is None
-            or self.cache_controller.prefetch_rate_limited()
-        ):
+        if not self.enable_storage or self.cache_controller is None:
             return 0
 
         prefetch_key = RadixKey(
@@ -3305,16 +3324,32 @@ class UnifiedRadixCache(BasePrefixCache):
         if len(prefetch_key) < self.prefetch_threshold:
             return 0
 
-        operation = PrefetchOperation(
-            CacheRequestHandle("__storage_hit_query__", 0),
-            prefetch_key,
-            last_hash,
-            prefix_keys,
-            storage_read_metadata=self._storage_read_metadata(
-                kv_hints, prefetch_key, matched_prefix_tokens, last_hash, media_identity
-            ),
-        )
-        _, storage_hit_count = self.cache_controller._storage_hit_query(operation)
+        try:
+            if self.cache_controller.prefetch_rate_limited():
+                storage_hit_count = 0
+            else:
+                operation = PrefetchOperation(
+                    CacheRequestHandle("__storage_hit_query__", 0),
+                    prefetch_key,
+                    last_hash,
+                    prefix_keys,
+                    storage_read_metadata=self._storage_read_metadata(
+                        kv_hints,
+                        prefetch_key,
+                        matched_prefix_tokens,
+                        last_hash,
+                        media_identity,
+                    ),
+                )
+                _, storage_hit_count = self.cache_controller._storage_hit_query(
+                    operation
+                )
+        except Exception as e:
+            logger.warning(
+                "HiCache storage hit query failed locally: %s; answering 0 for rank reduction",
+                e,
+            )
+            storage_hit_count = 0
         storage_hit_count_tensor = torch.tensor(storage_hit_count, dtype=torch.int)
         self._all_reduce_attn_groups(
             storage_hit_count_tensor, torch.distributed.ReduceOp.MIN
@@ -3343,134 +3378,195 @@ class UnifiedRadixCache(BasePrefixCache):
         if not self.enable_storage or self.cache_controller is None:
             return
 
+        has_collective = self._has_attn_collective_groups()
         req_id = request.rid
         self.storage_prefetch_retries.cancel(req_id)
+
+        can_submit = 1
+        early_return_value: Optional[bool] = None
+        has_early_decision = False
+        anchor_lock_params = None
+        comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
+        aux_xfers: list[PoolTransfer] = []
+        prefetch_key: Optional[RadixKey] = None
+        prefetch_length = 0
+        storage_start = len(matched_prefix_tokens or [])
+        assume_stored = False
+        buffer_mode = False
+        stats = None
+
         wait = self._storage_prefetch_wait.get(request)
         if wait is not None and wait.expired:
-            return
-        submission = self.cache_controller.get_prefetch_submission(req_id)
-        if submission is not None:
-            return submission.decision
+            if not has_collective:
+                return
+            can_submit = 0
 
-        buffer_mode = self.host_memory_mode == "buffer_only"
-        if request in self.ongoing_prefetch or (
-            self.buffer_pipeline is not None
-            and (
-                self.buffer_pipeline.has_staged(request)
-                or self.buffer_pipeline.has_active_stream(request)
-            )
-        ):
-            return
-        # Prefix-covered writes justify extending a known hit to the left,
-        # never beyond its confirmed right endpoint (including the SWA window).
-        storage_start = len(matched_prefix_tokens or [])
-        boundary_tokens = int(self.tree_core.is_eagle)
-        assume_stored = (
-            storage_hit_end is not None
-            and storage_start
-            < storage_hit_end
-            <= storage_start + len(new_input_tokens) - boundary_tokens
-        )
-        if assume_stored:
-            new_input_tokens = new_input_tokens[
-                : storage_hit_end - storage_start + boundary_tokens
-            ]
-        # Key the span by the request's namespace, not the anchor's (a root
-        # anchor has none): a span published under the wrong namespace gets
-        # re-owned by the request's own insert (double free).
-        anchor_extra_key, anchor_cache_salt = self.tree_core.prefetch_anchor_info(
-            last_host_node_id
-        )
-        assert (anchor_extra_key is None or anchor_extra_key == extra_key) and (
-            anchor_cache_salt is None or anchor_cache_salt == cache_salt
-        ), (
-            f"prefetch anchor namespace {(anchor_extra_key, anchor_cache_salt)} "
-            f"!= request namespace {(extra_key, cache_salt)}"
-        )
-        prefetch_key = RadixKey(
-            new_input_tokens,
-            extra_key=extra_key,
-            is_bigram=self.tree_core.is_eagle,
-            cache_salt=cache_salt,
-            media_identity=media_identity.slice(
-                storage_start, storage_start + len(new_input_tokens)
-            ),
-            request_cache_salt=request_cache_salt,
-        ).page_aligned(self.page_size)
-        assume_stored = (
-            assume_stored and storage_start + len(prefetch_key) == storage_hit_end
-        )
-        prefetch_length = len(prefetch_key)
-        stats = self._prefetch_outcome_stats
-        if prefetch_length > 0:
-            stats["attempts"] += 1
-        if prefetch_length < self.prefetch_threshold:
-            if prefetch_length > 0:
-                stats["declined_too_short"] += 1
-            # No lookup was issued, so no retry is armed: polling here would
-            # spend the re-issue budget the admission-time device-hit-loss
-            # re-query needs once the device match evicts while queued.
-            return
-        if not buffer_mode and self.cache_controller.prefetch_rate_limited():
-            stats["declined_rate_limited"] += 1
-            # Paced: the limiter clears as transfers finish, not on the next pass.
-            self.storage_prefetch_retries.poll_miss(req_id, storage_hit_end)
-            return
+        if can_submit:
+            submission = self.cache_controller.get_prefetch_submission(req_id)
+            if submission is not None:
+                if not has_collective:
+                    return submission.decision
+                can_submit = 0
+                early_return_value = submission.decision
+                has_early_decision = True
 
-        # Buffer mode holds no tree state during the fetch: buffers are
-        # operation-owned, so the anchor needs no pin.
-        anchor_lock_params = (
-            None
-            if buffer_mode
-            else self.inc_host_lock_ref(last_host_node_id).to_dec_params()
-        )
-        comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
-        for ct in self.tree_components:
-            if ct == BASE_COMPONENT_TYPE:
-                continue
-            # Size the component's staging now; it is allocated at hit time,
-            # next to the KV staging, so the query holds no host memory.
-            prep = self.components[ct].prepare_prefetch(
-                last_host_node_id, prefetch_tokens=len(prefetch_key)
-            )
-            if prep.staging_tokens == 0:
-                continue
-            transfers = self.tree_core.build_hicache_transfers(
-                ct,
-                last_host_node_id,
-                CacheTransferPhase.PREFETCH,
-                token_ids=prefetch_key.token_ids,
-                prefetch_tokens=len(prefetch_key),
-                staging_tokens=prep.staging_tokens,
-                last_hash=last_hash,
-            )
-            if transfers:
-                comp_xfers[ct] = transfers
-        if buffer_mode and self.slot_id(TREE_TOKEN) is not None:
-            transfers = self.component_of(TREE_TOKEN).build_hicache_transfers(
-                None,
-                CacheTransferPhase.PREFETCH,
-                prefix_key=RadixKey(
-                    array("q", matched_prefix_tokens or ()),
+        if can_submit:
+            buffer_mode = getattr(self, "host_memory_mode", None) == "buffer_only"
+            stats = getattr(self, "_prefetch_outcome_stats", None)
+            if request in self.ongoing_prefetch or (
+                self.buffer_pipeline is not None
+                and (
+                    self.buffer_pipeline.has_staged(request)
+                    or self.buffer_pipeline.has_active_stream(request)
+                )
+            ):
+                can_submit = 0
+
+        if can_submit:
+            try:
+                # Prefix-covered writes justify extending a known hit to the left,
+                # never beyond its confirmed right endpoint (including the SWA window).
+                boundary_tokens = int(self.tree_core.is_eagle)
+                assume_stored = (
+                    storage_hit_end is not None
+                    and storage_start
+                    < storage_hit_end
+                    <= storage_start + len(new_input_tokens) - boundary_tokens
+                )
+                effective_tokens = (
+                    new_input_tokens[
+                        : storage_hit_end - storage_start + boundary_tokens
+                    ]
+                    if assume_stored
+                    else new_input_tokens
+                )
+                # Key the span by the request's namespace, not the anchor's (a root
+                # anchor has none): a span published under the wrong namespace gets
+                # re-owned by the request's own insert (double free).
+                anchor_extra_key, anchor_cache_salt = (
+                    self.tree_core.prefetch_anchor_info(last_host_node_id)
+                )
+                assert (anchor_extra_key is None or anchor_extra_key == extra_key) and (
+                    anchor_cache_salt is None or anchor_cache_salt == cache_salt
+                ), (
+                    f"prefetch anchor namespace {(anchor_extra_key, anchor_cache_salt)} "
+                    f"!= request namespace {(extra_key, cache_salt)}"
+                )
+                prefetch_key = RadixKey(
+                    effective_tokens,
                     extra_key=extra_key,
                     is_bigram=self.tree_core.is_eagle,
                     cache_salt=cache_salt,
-                    media_identity=media_identity.slice(0, storage_start),
-                ),
-            )
-            if transfers:
-                comp_xfers[self.slot_id(TREE_TOKEN)] = transfers
-        kv_xfer = PoolTransfer(name=PoolName.KV, host_indices=None)
-        sidecar_xfers = self._build_sidecar_transfers(
-            CacheTransferPhase.PREFETCH, kv_xfer, comp_xfers
-        )
+                    media_identity=media_identity.slice(
+                        storage_start, storage_start + len(effective_tokens)
+                    ),
+                    request_cache_salt=request_cache_salt,
+                ).page_aligned(self.page_size)
+                assume_stored = (
+                    assume_stored
+                    and storage_start + len(prefetch_key) == storage_hit_end
+                )
+                prefetch_length = len(prefetch_key)
+                if prefetch_length > 0 and stats is not None:
+                    stats["attempts"] += 1
+                if prefetch_length < self.prefetch_threshold:
+                    if prefetch_length > 0 and stats is not None:
+                        stats["declined_too_short"] += 1
+                    # No lookup was issued, so no retry is armed: polling here would
+                    # spend the re-issue budget the admission-time device-hit-loss
+                    # re-query needs once the device match evicts while queued.
+                    can_submit = 0
+                elif not buffer_mode and self.cache_controller.prefetch_rate_limited():
+                    if stats is not None:
+                        stats["declined_rate_limited"] += 1
+                    # Paced: the limiter clears as transfers finish, not on the next pass.
+                    self.storage_prefetch_retries.poll_miss(req_id, storage_hit_end)
+                    can_submit = 0
+                else:
+                    # Buffer mode holds no tree state during the fetch: buffers are
+                    # operation-owned, so the anchor needs no pin.
+                    anchor_lock_params = (
+                        None
+                        if buffer_mode
+                        else self.inc_host_lock_ref(last_host_node_id).to_dec_params()
+                    )
+                    for ct in self.tree_components:
+                        if ct == BASE_COMPONENT_TYPE:
+                            continue
+                        # Size the component's staging now; it is allocated at hit time,
+                        # next to the KV staging, so the query holds no host memory.
+                        prep = self.components[ct].prepare_prefetch(
+                            last_host_node_id, prefetch_tokens=len(prefetch_key)
+                        )
+                        if prep.staging_tokens == 0:
+                            continue
+                        transfers = self.tree_core.build_hicache_transfers(
+                            ct,
+                            last_host_node_id,
+                            CacheTransferPhase.PREFETCH,
+                            token_ids=prefetch_key.token_ids,
+                            prefetch_tokens=len(prefetch_key),
+                            staging_tokens=prep.staging_tokens,
+                            last_hash=last_hash,
+                        )
+                        if transfers:
+                            comp_xfers[ct] = transfers
+                    if buffer_mode and self.slot_id(TREE_TOKEN) is not None:
+                        transfers = self.component_of(
+                            TREE_TOKEN
+                        ).build_hicache_transfers(
+                            None,
+                            CacheTransferPhase.PREFETCH,
+                            prefix_key=RadixKey(
+                                array("q", matched_prefix_tokens or ()),
+                                extra_key=extra_key,
+                                is_bigram=self.tree_core.is_eagle,
+                                cache_salt=cache_salt,
+                                media_identity=media_identity.slice(0, storage_start),
+                            ),
+                        )
+                        if transfers:
+                            comp_xfers[self.slot_id(TREE_TOKEN)] = transfers
+                    kv_xfer = PoolTransfer(name=PoolName.KV, host_indices=None)
+                    sidecar_xfers = self._build_sidecar_transfers(
+                        CacheTransferPhase.PREFETCH, kv_xfer, comp_xfers
+                    )
+                    aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
+                    aux_xfers.extend(sidecar_xfers)
+            except Exception as e:
+                if not has_collective:
+                    if anchor_lock_params is not None:
+                        self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
+                    raise
+                logger.warning(
+                    "HiCache prefetch preparation failed locally for rid=%s: %s; "
+                    "declining across ranks before submit",
+                    req_id,
+                    e,
+                )
+                can_submit = 0
 
-        aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
-        aux_xfers.extend(sidecar_xfers)
+        if has_collective:
+            ready = torch.tensor([can_submit], dtype=torch.int)
+            self._all_reduce_attn_groups(ready, torch.distributed.ReduceOp.MIN)
+            if ready.item() == 0:
+                if anchor_lock_params is not None:
+                    self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
+                if any(
+                    x.host_indices is not None and x.host_indices.numel() > 0
+                    for x in aux_xfers
+                ):
+                    self.cache_controller.append_host_mem_release(extra_pools=aux_xfers)
+                return early_return_value if has_early_decision else None
+        elif can_submit == 0:
+            if anchor_lock_params is not None:
+                self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
+            return early_return_value if has_early_decision else None
+
         # Built after the hit query, from its hit page keys; passed only when
         # this shard publishes, keeping every other call shape.
         event_kwargs = {}
-        if self.builds_storage_kv_event_metadata:
+        if getattr(self, "builds_storage_kv_event_metadata", False):
             recorder, page_size = self.tree_core.kv_events, self.page_size
             event_kwargs["kv_event_metadata_builder"] = lambda keys: (
                 recorder.prefetch_storage_metadata(
@@ -3501,9 +3597,10 @@ class UnifiedRadixCache(BasePrefixCache):
             self.cache_controller.append_host_mem_release(extra_pools=aux_xfers or None)
             return submission.decision
 
-        stats["issued"] += 1
-        if operation.assume_stored:
-            stats["issued_assumed_stored"] += 1
+        if stats is not None:
+            stats["issued"] += 1
+            if operation.assume_stored:
+                stats["issued_assumed_stored"] += 1
         # Keep the requested span stable for the wait budget and miss accounting;
         # the hit hash chain can shrink as device coverage changes.
         operation.stats_requested_tokens = prefetch_length
@@ -5589,7 +5686,12 @@ class UnifiedRadixCache(BasePrefixCache):
                 and not self.tree_core.is_full_device_evicted(best_match_node_id)
             ):
                 return None
-            if self.load_back(best_match_node_id, mem_quota, req=req):
+            if self.load_back(
+                best_match_node_id,
+                mem_quota,
+                req=req,
+                ignore_threshold=params.ignore_threshold,
+            ):
                 req.load_back_refusals = 0
                 new_indices = self.tree_core.collect_full_device_indices(
                     best_match_node_id, last_best_match_device_node_id

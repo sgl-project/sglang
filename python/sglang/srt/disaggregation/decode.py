@@ -543,6 +543,11 @@ class DecodeRequest:
     hicache_restore_lock: Optional[TreeLock] = None
     hicache_load_consumer_index: int = -1
     hicache_restore_status: HiCacheRestoreResult = HiCacheRestoreResult.PENDING
+    hicache_restore_start_time: Optional[float] = None
+    direct_transfer_start_time: Optional[float] = None
+    direct_transfer_active_start_time: Optional[float] = None
+    direct_transfer_done_time: Optional[float] = None
+    direct_transfer_done: bool = False
 
 
 class _PendingPublish(msgspec.Struct, frozen=True):
@@ -618,6 +623,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.scheduler = scheduler
         self.request_retirer = request_retirer
         self.transfer_queue = transfer_queue
+        self._attach_kv_source_selector(transfer_queue)
         self.tree_cache = tree_cache
         self.host_pool = None
         self.host_reserved_tokens = 0
@@ -1406,8 +1412,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             max_prefix_len=max_prefix_len,
         )
         req.lock = self.tree_cache.lock(result.last_device_node)
+        # token_to_kv_pool_allocator.page_size already incorporates DCP scaling
+        # (see kv_cache_builder.py), so pass it directly without re-multiplying.
+        align_size = self.token_to_kv_pool_allocator.page_size
         return self._build_decode_prefix_match(
-            req, result, max_prefix_len=max_prefix_len
+            req,
+            result,
+            max_prefix_len=max_prefix_len,
+            align_size=align_size,
         )
 
     def _resolve_prefill_dp_rank(self, req: Req) -> Optional[int]:
@@ -1958,273 +1970,289 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # Then, preallocate the remaining requests if possible
         self.host_pool_blocked = False
         budget = None
-        for i, decode_req in enumerate(queue):
-            if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
-                continue
-
-            if i in indices_to_remove:
-                continue
-
-            if not decode_req.waiting_for_input:
-                continue
-
-            if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
-                break
-
-            if self.scheduler.enable_lora and not self.scheduler.can_schedule_lora_req(
-                decode_req.req, running_loras
-            ):
-                continue
-
-            if (
-                get_disagg().disaggregation_decode_host_receive_threshold < 1
-                and not decode_req.is_rebootstrap
-                and not _is_fake_transfer(decode_req.req)
-                and decode_req.kv_receiver.supports_host_destination
-                and self.scheduler.pool_stats_observer.get_pool_stats().full_token_usage
-                >= get_disagg().disaggregation_decode_host_receive_threshold
-            ):
-                if not self._pre_alloc_host(decode_req):
-                    self.host_pool_blocked = True
-                    break
-                preallocated_reqs.append(decode_req)
-                indices_to_remove.add(i)
-                if self.scheduler.enable_lora:
-                    running_loras.add(decode_req.req.lora_id)
-                continue
-
-            if self.req_to_token_pool.available_size() <= 0:
-                break
-
-            use_decode_radix_cache = (
-                get_disagg().disaggregation_decode_enable_radix_cache
-                and not decode_req.is_rebootstrap
-            )
-            # Price separate pools and SWA tails after locking the prefix.
-            # Other shared pools read live eviction credit at admission.
-            if use_decode_radix_cache and (
-                uses_swa_tail_prealloc or not self._admits_on_prefill_budget()
-            ):
-                budget = None
-            elif budget is None:
-                budget = admission_budget()
-
-            # Reserve enough Mamba capacity for radix COW and tracking buffers
-            # before prefix matching can bind state or lock cached entries.
-            if not ensure_mamba_capacity(
-                self.req_to_token_pool,
-                self.token_to_kv_pool_allocator.state,
-                [decode_req.req],
-                self.tree_cache,
-            ):
-                break
-
-            if hisparse_req_budget <= 0:
-                break
-
-            # Memory estimation: don't add if the projected memory cannot be met
-            # TODO: add new_token ratio
-            fill_len = pre_alloc_fill_len(decode_req.req)
-            prefix_match: Optional[DecodePrefixMatch] = None
-            if use_decode_radix_cache:
-                # Match prefix against decode's radix cache.
-                prefix_match = self._match_prefix_and_lock(decode_req.req)
-                prefix_indices = prefix_match.prefix_indices
-                # prefix_len: tokens already on device (L1 hit).
-                # total_prefix_len: full prefix promised to prefill
-                # (L1 + L2 host hit + L3 storage hit), sent as PD
-                # protocol's `decode_prefix_len`. The [prefix_len, total)
-                # gap is filled by HiCache loadback later.
-                prefix_len = prefix_match.l1_prefix_len
-                total_prefix_len = prefix_match.decode_prefix_len
-
-                # Decode transfers the SWA tail fresh, so retain only the
-                # full-attention prefix lock needed for reuse.
+        with self._track_admission_batch_load():
+            for i, decode_req in enumerate(queue):
                 if (
-                    uses_swa_tail_prealloc
-                    and prefix_match.l1_prefix_len > 0
-                    and hasattr(self.tree_cache, "release_swa")
+                    rids_to_check is not None
+                    and decode_req.req.rid not in rids_to_check
                 ):
-                    self.tree_cache.release_swa(decode_req.req.lock)
+                    continue
 
-                required_alloc_tokens = self._required_alloc_tokens(
-                    fill_len=fill_len, prefix_len=prefix_len
-                )
-            else:
-                prefix_indices = None
-                prefix_len = 0
-                total_prefix_len = 0
-                required_alloc_tokens = self._required_alloc_tokens(
-                    fill_len=fill_len, prefix_len=0
-                )
+                if i in indices_to_remove:
+                    continue
 
-            if budget is None:
-                budget = admission_budget()
-            full_required_for_admission = self._required_admission_tokens(
-                decode_req.req, required_alloc_tokens, prefix_len, retractable_tokens
-            )
-            window_admission_tokens = None
-            if uses_swa_tail_prealloc:
-                _, window_required = self._prealloc_required(decode_req.req)
-                window_lens = self._window_tails(pre_alloc_fill_len(decode_req.req))
-                max_new_tokens = min(
-                    decode_req.req.sampling_params.max_new_tokens,
-                    CLIP_MAX_NEW_TOKEN,
-                )
-                # Each window grows by the request's decode until it is full,
-                # as the scheduler's window budgets price it.
-                window_admission_tokens = {
-                    name: max(
-                        required,
-                        window_lens[name]
-                        + max_new_tokens
-                        - (retractable_window_tokens or {}).get(name, 0),
+                if not decode_req.waiting_for_input:
+                    continue
+
+                if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
+                    break
+
+                if (
+                    self.scheduler.enable_lora
+                    and not self.scheduler.can_schedule_lora_req(
+                        decode_req.req, running_loras
                     )
-                    for name, required in window_required.items()
-                }
+                ):
+                    continue
 
-            state_slots = self._pending_state_slots(decode_req.req)
-            if not self._prealloc_reservation_fits(
-                self._prealloc_demand(
+                if (
+                    get_disagg().disaggregation_decode_host_receive_threshold < 1
+                    and not decode_req.is_rebootstrap
+                    and not _is_fake_transfer(decode_req.req)
+                    and decode_req.kv_receiver.supports_host_destination
+                    and self.scheduler.pool_stats_observer.get_pool_stats().full_token_usage
+                    >= get_disagg().disaggregation_decode_host_receive_threshold
+                ):
+                    if not self._pre_alloc_host(decode_req):
+                        self.host_pool_blocked = True
+                        break
+                    self._note_batch_admitted_load(
+                        None, len(decode_req.req.origin_input_ids)
+                    )
+                    preallocated_reqs.append(decode_req)
+                    indices_to_remove.add(i)
+                    if self.scheduler.enable_lora:
+                        running_loras.add(decode_req.req.lora_id)
+                    continue
+
+                if self.req_to_token_pool.available_size() <= 0:
+                    break
+
+                use_decode_radix_cache = (
+                    get_disagg().disaggregation_decode_enable_radix_cache
+                    and not decode_req.is_rebootstrap
+                )
+                # Price separate pools and SWA tails after locking the prefix.
+                # Other shared pools read live eviction credit at admission.
+                if use_decode_radix_cache and (
+                    uses_swa_tail_prealloc or not self._admits_on_prefill_budget()
+                ):
+                    budget = None
+                elif budget is None:
+                    budget = admission_budget()
+
+                # Reserve enough Mamba capacity for radix COW and tracking buffers
+                # before prefix matching can bind state or lock cached entries.
+                if not ensure_mamba_capacity(
+                    self.req_to_token_pool,
+                    self.token_to_kv_pool_allocator.state,
+                    [decode_req.req],
+                    self.tree_cache,
+                ):
+                    break
+
+                if hisparse_req_budget <= 0:
+                    break
+
+                # Memory estimation: don't add if the projected memory cannot be met
+                # TODO: add new_token ratio
+                fill_len = pre_alloc_fill_len(decode_req.req)
+                prefix_match: Optional[DecodePrefixMatch] = None
+                if use_decode_radix_cache:
+                    # Match prefix against decode's radix cache.
+                    prefix_match = self._match_prefix_and_lock(decode_req.req)
+                    prefix_indices = prefix_match.prefix_indices
+                    # prefix_len: tokens already on device (L1 hit).
+                    # total_prefix_len: full prefix promised to prefill
+                    # (L1 + L2 host hit + L3 storage hit), sent as PD
+                    # protocol's `decode_prefix_len`. The [prefix_len, total)
+                    # gap is filled by HiCache loadback later.
+                    prefix_len = prefix_match.l1_prefix_len
+                    total_prefix_len = prefix_match.decode_prefix_len
+
+                    # Decode transfers the SWA tail fresh, so retain only the
+                    # full-attention prefix lock needed for reuse.
+                    if (
+                        uses_swa_tail_prealloc
+                        and prefix_match.l1_prefix_len > 0
+                        and hasattr(self.tree_cache, "release_swa")
+                    ):
+                        self.tree_cache.release_swa(decode_req.req.lock)
+
+                    required_alloc_tokens = self._required_alloc_tokens(
+                        fill_len=fill_len, prefix_len=prefix_len
+                    )
+                else:
+                    prefix_indices = None
+                    prefix_len = 0
+                    total_prefix_len = 0
+                    required_alloc_tokens = self._required_alloc_tokens(
+                        fill_len=fill_len, prefix_len=0
+                    )
+
+                if budget is None:
+                    budget = admission_budget()
+                full_required_for_admission = self._required_admission_tokens(
                     decode_req.req,
-                    full_required_for_admission,
-                    reserved=True,
-                    state_slots=state_slots,
-                    window_tokens=window_admission_tokens,
-                ),
-                budget=budget,
-            ):
-                if prefix_match is not None and prefix_match.l1_prefix_len > 0:
-                    self.tree_cache.unlock(decode_req.req.lock)
-                    decode_req.req.lock = None
-                break
+                    required_alloc_tokens,
+                    prefix_len,
+                    retractable_tokens,
+                )
+                window_admission_tokens = None
+                if uses_swa_tail_prealloc:
+                    _, window_required = self._prealloc_required(decode_req.req)
+                    window_lens = self._window_tails(pre_alloc_fill_len(decode_req.req))
+                    max_new_tokens = min(
+                        decode_req.req.sampling_params.max_new_tokens,
+                        CLIP_MAX_NEW_TOKEN,
+                    )
+                    # Each window grows by the request's decode until it is full,
+                    # as the scheduler's window budgets price it.
+                    window_admission_tokens = {
+                        name: max(
+                            required,
+                            window_lens[name]
+                            + max_new_tokens
+                            - (retractable_window_tokens or {}).get(name, 0),
+                        )
+                        for name, required in window_required.items()
+                    }
 
-            # Admission includes evictable pages; allocation needs them physically
-            # free. A decode radix cache reclaims full-attention pages too.
-            if uses_swa_reservation or (
-                get_disagg().disaggregation_decode_enable_radix_cache
-                and not self.scheduler.enable_hisparse
-            ):
-                reclaim_error = self._reclaim_prealloc_capacity(
+                state_slots = self._pending_state_slots(decode_req.req)
+                if not self._prealloc_reservation_fits(
                     self._prealloc_demand(
                         decode_req.req,
-                        ceil_align(
-                            required_alloc_tokens,
-                            self.token_to_kv_pool_allocator.page_size,
-                        ),
-                        reserved=False,
+                        full_required_for_admission,
+                        reserved=True,
                         state_slots=state_slots,
+                        window_tokens=window_admission_tokens,
                     ),
-                    decode_req.req.rid,
-                )
-                if reclaim_error is not None:
+                    budget=budget,
+                ):
                     if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                         self.tree_cache.unlock(decode_req.req.lock)
                         decode_req.req.lock = None
-                    logger.error(reclaim_error)
-                    prepare_abort(
-                        decode_req.req,
-                        reclaim_error,
-                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
-                    )
-                    self.scheduler.output_streamer.stream_output(
-                        [decode_req.req], decode_req.req.return_logprob
-                    )
-                    # Tell prefill before dropping the receiver.
-                    decode_req.kv_receiver.abort()
-                    decode_req.kv_receiver.clear()
-                    decode_req.kv_receiver = None
-                    failed_reqs.append(decode_req)
-                    indices_to_remove.add(i)
-                    continue
-            if self.scheduler.enable_decode_hicache:
-                # Prefill is promised only the L3 span the prefetch took.
-                self._start_hicache_prefetch(decode_req.req, prefix_match)
-                if prefix_match is not None:
-                    total_prefix_len = prefix_match.decode_prefix_len
-            # Prefill is responsible for storing this prefix; no persistence ACK is required.
-            prefill_info = getattr(decode_req.kv_receiver, "prefill_info", None)
-            decode_req.req.linker_offload_skip_prefix_len = (
-                pre_alloc_fill_len(decode_req.req)
-                if prefill_info is not None and prefill_info.stores_to_linker
-                else 0
-            )
-            dst_kv_indices = self._pre_alloc(
-                decode_req.req,
-                prefix_indices,
-                prefix_len,
-                total_prefix_len,
-            )
-            if (
-                self.draft_kv_ring is not None or self.corrector_context is not None
-            ) and _is_fake_transfer(decode_req.req):
-                # No prefill sends this request's floors.
-                self._reset_window_floors(decode_req.req)
-            decode_req.prefix_match = prefix_match
-            hisparse_req_budget -= 1
-            # The next candidate must account for page rounding and pending restores.
-            budget = None
-            if prefix_match is not None:
-                reserved_restore_tokens += prefix_match.restore_token_count
-            decode_req.req.kv.protect_prefix(total_prefix_len)
+                    break
 
-            if self._defer_publish:
-                decode_req.metadata_buffer_index = (
-                    self.req_to_metadata_buffer_idx_allocator.alloc()
+                # Admission includes evictable pages; allocation needs them physically
+                # free. A decode radix cache reclaims full-attention pages too.
+                if uses_swa_reservation or (
+                    get_disagg().disaggregation_decode_enable_radix_cache
+                    and not self.scheduler.enable_hisparse
+                ):
+                    reclaim_error = self._reclaim_prealloc_capacity(
+                        self._prealloc_demand(
+                            decode_req.req,
+                            ceil_align(
+                                required_alloc_tokens,
+                                self.token_to_kv_pool_allocator.page_size,
+                            ),
+                            reserved=False,
+                            state_slots=state_slots,
+                        ),
+                        decode_req.req.rid,
+                    )
+                    if reclaim_error is not None:
+                        if prefix_match is not None and prefix_match.l1_prefix_len > 0:
+                            self.tree_cache.unlock(decode_req.req.lock)
+                            decode_req.req.lock = None
+                        logger.error(reclaim_error)
+                        prepare_abort(
+                            decode_req.req,
+                            reclaim_error,
+                            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                        )
+                        self.scheduler.output_streamer.stream_output(
+                            [decode_req.req], decode_req.req.return_logprob
+                        )
+                        # Tell prefill before dropping the receiver.
+                        decode_req.kv_receiver.abort()
+                        decode_req.kv_receiver.clear()
+                        decode_req.kv_receiver = None
+                        failed_reqs.append(decode_req)
+                        indices_to_remove.add(i)
+                        continue
+                if self.scheduler.enable_decode_hicache:
+                    # Prefill is promised only the L3 span the prefetch took.
+                    self._start_hicache_prefetch(decode_req.req, prefix_match)
+                    if prefix_match is not None:
+                        total_prefix_len = prefix_match.decode_prefix_len
+                # Prefill is responsible for storing this prefix; no persistence ACK is required.
+                prefill_info = getattr(decode_req.kv_receiver, "prefill_info", None)
+                decode_req.req.linker_offload_skip_prefix_len = (
+                    pre_alloc_fill_len(decode_req.req)
+                    if prefill_info is not None and prefill_info.stores_to_linker
+                    else 0
                 )
-                assert decode_req.metadata_buffer_index is not None
-                decode_req.awaiting_publish = True
-                decode_req.req.time_stats.set_decode_transfer_queue_entry_time()
-                # Counted as published until moved to the transfer queue.
-                self._num_published_destinations += 1
-                # A take of pages a forward may still use (freed while it ran)
-                # queued its wait for that forward on this stream first, so this
-                # event, and the readback the publish gates on it, follow it.
-                allocated = torch.cuda.Event()
-                allocated.record()
-                storage = self._storage()
-                # The publish reads these rows' ids back later, off the
-                # schedule stream; a move since orders it after (`move_epoch`).
-                storage.hold_receive_rows(
+                dst_kv_indices = self._pre_alloc(
                     decode_req.req,
-                    token_start=total_prefix_len,
-                    token_end=fill_len,
-                    signal=allocated,
+                    prefix_indices,
+                    prefix_len,
+                    total_prefix_len,
                 )
-                move_epoch = storage.move_epoch()
-                self._pending_publish.append(
-                    _PendingPublish(
-                        allocated=allocated,
+                if (
+                    self.draft_kv_ring is not None or self.corrector_context is not None
+                ) and _is_fake_transfer(decode_req.req):
+                    # No prefill sends this request's floors.
+                    self._reset_window_floors(decode_req.req)
+                decode_req.prefix_match = prefix_match
+                if prefix_match is not None and prefix_match.needs_local_restore:
+                    decode_req.hicache_restore_start_time = time.monotonic()
+                hisparse_req_budget -= 1
+                # The next candidate must account for page rounding and pending restores.
+                budget = None
+                if prefix_match is not None:
+                    reserved_restore_tokens += prefix_match.restore_token_count
+                decode_req.req.kv.protect_prefix(total_prefix_len)
+
+                if self._defer_publish:
+                    decode_req.metadata_buffer_index = (
+                        self.req_to_metadata_buffer_idx_allocator.alloc()
+                    )
+                    assert decode_req.metadata_buffer_index is not None
+                    decode_req.awaiting_publish = True
+                    decode_req.req.time_stats.set_decode_transfer_queue_entry_time()
+                    # Counted as published until moved to the transfer queue.
+                    self._num_published_destinations += 1
+                    # A take of pages a forward may still use (freed while it ran)
+                    # queued its wait for that forward on this stream first, so this
+                    # event, and the readback the publish gates on it, follow it.
+                    allocated = torch.cuda.Event()
+                    allocated.record()
+                    storage = self._storage()
+                    # The publish reads these rows' ids back later, off the
+                    # schedule stream; a move since orders it after (`move_epoch`).
+                    storage.hold_receive_rows(
+                        decode_req.req,
+                        token_start=total_prefix_len,
+                        token_end=fill_len,
+                        signal=allocated,
+                    )
+                    move_epoch = storage.move_epoch()
+                    self._pending_publish.append(
+                        _PendingPublish(
+                            allocated=allocated,
+                            decode_req=decode_req,
+                            dst_kv_indices=dst_kv_indices,
+                            prefix_len=prefix_len,
+                            total_prefix_len=total_prefix_len,
+                            fill_len=fill_len,
+                            move_epoch=move_epoch,
+                        )
+                    )
+                else:
+                    self._publish_destination(
                         decode_req=decode_req,
                         dst_kv_indices=dst_kv_indices,
                         prefix_len=prefix_len,
                         total_prefix_len=total_prefix_len,
                         fill_len=fill_len,
-                        move_epoch=move_epoch,
                     )
-                )
-            else:
-                self._publish_destination(
-                    decode_req=decode_req,
-                    dst_kv_indices=dst_kv_indices,
-                    prefix_len=prefix_len,
-                    total_prefix_len=total_prefix_len,
-                    fill_len=fill_len,
-                )
-            num_device_preallocated += 1
-            preallocated_reqs.append(decode_req)
-            indices_to_remove.add(i)
-            if self.scheduler.enable_lora:
-                running_loras.add(decode_req.req.lora_id)
+                num_device_preallocated += 1
+                self._note_batch_admitted_load(prefix_match, fill_len)
+                preallocated_reqs.append(decode_req)
+                indices_to_remove.add(i)
+                if self.scheduler.enable_lora:
+                    running_loras.add(decode_req.req.lora_id)
 
-        for decode_req in failed_reqs:
-            self.request_retirer.release(decode_req.req, checkpoint=False)
-            if self.kv_manager.enable_deferred_decode_kv_release:
-                self.kv_manager.clear_deferred_abort_state(
-                    decode_req.req.bootstrap_room
-                )
+            for decode_req in failed_reqs:
+                self.request_retirer.release(decode_req.req, checkpoint=False)
+                if self.kv_manager.enable_deferred_decode_kv_release:
+                    self.kv_manager.clear_deferred_abort_state(
+                        decode_req.req.bootstrap_room
+                    )
 
-        move(preallocated_reqs, dst)
+            move(preallocated_reqs, dst)
         self.note_destinations_queued(len(preallocated_reqs))
 
         return preallocated_reqs, failed_reqs
@@ -2727,6 +2755,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if ready is not None:
             decode_req.pending_metadata = (ready, args, metadata_kwargs)
         else:
+            decode_req.direct_transfer_start_time = time.monotonic()
             decode_req.kv_receiver.send_metadata(*args, **metadata_kwargs)
         if (
             decode_req.is_rebootstrap
@@ -3630,6 +3659,13 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             return
 
         self._commit_hicache_local_restore_to_req(decode_req)
+        if (
+            not _is_fake_transfer(decode_req.req)
+            and getattr(decode_req.req, "origin_input_ids", None) is not None
+        ):
+            self._observe_direct_transfer_done(
+                decode_req, pre_alloc_fill_len(decode_req.req)
+            )
 
         # Case 3: Success - commit the transfer
         # A rebootstrap resumes from its last output id, already committed; the
@@ -3791,6 +3827,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                             decode_req, args
                         )
                     )
+                decode_req.direct_transfer_start_time = time.monotonic()
                 decode_req.kv_receiver.send_metadata(*args, **kwargs)
                 if (
                     decode_req.is_rebootstrap
