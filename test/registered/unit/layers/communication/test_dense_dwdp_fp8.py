@@ -1,5 +1,6 @@
 import contextlib
 import functools
+import inspect
 import types
 import unittest
 from unittest.mock import patch
@@ -114,36 +115,238 @@ class _FakeMergedColLinear(_FakeLinear, MergedColumnParallelLinear):
         self.output_partition_sizes = list(output_sizes)
 
 
+class _RecordingPrefetch:
+    def __init__(self):
+        self.waits = []
+        self.issues = []
+        self.releases = []
+        self.wait_issued_calls = 0
+        self.drop_issued_calls = 0
+
+    def wait(self, unit: int) -> None:
+        self.waits.append(unit)
+
+    def issue(self, unit: int) -> None:
+        self.issues.append(unit)
+
+    def release(self, unit: int) -> None:
+        self.releases.append(unit)
+
+    def wait_issued(self) -> None:
+        self.wait_issued_calls += 1
+
+    def drop_issued(self) -> None:
+        self.drop_issued_calls += 1
+
+
+@contextlib.contextmanager
+def _fp8_env(*, fnuz: bool = False, requant: bool = False):
+    with (
+        patch(
+            "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
+            return_value=fnuz,
+        ),
+        patch(
+            "sglang.srt.model_loader.utils.should_deepgemm_weight_requant_ue8m0",
+            return_value=requant,
+        ),
+    ):
+        yield
+
+
+@contextlib.contextmanager
+def _cpu_dwdp_env(*, fp8: bool = False, group_rank_size: bool = False):
+    fake_tp = types.SimpleNamespace(ranks=[0, 1, 2, 3], rank_in_group=0, world_size=4)
+    fake_par = types.SimpleNamespace(tp_group=fake_tp, attn_tp_size=1)
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(
+            patch(
+                "sglang.srt.layers.communication.dense_dwdp.manager.get_parallel",
+                return_value=fake_par,
+            )
+        )
+        stack.enter_context(
+            patch("torch.distributed.new_group", return_value="fake_group")
+        )
+        stack.enter_context(patch("torch.cuda.current_device", return_value=0))
+        stack.enter_context(
+            patch(
+                "sglang.srt.layers.communication.dense_dwdp.manager.torch.device",
+                return_value=torch.device("cpu"),
+            )
+        )
+        if group_rank_size:
+            stack.enter_context(
+                patch(
+                    "sglang.srt.layers.communication.dense_dwdp.manager.get_group_rank_size",
+                    return_value=(0, 1),
+                )
+            )
+        if fp8:
+            stack.enter_context(_fp8_env())
+        yield
+
+
+@contextlib.contextmanager
+def _validate_dwdp_env(
+    hf_config,
+    *,
+    attn_dp_size: int = 8,
+    patch_connector: bool = False,
+    **cfg_overrides,
+):
+    fake_cfg = types.SimpleNamespace(
+        disaggregation_mode="prefill",
+        tp_size=8,
+        pp_size=1,
+        load_format="auto",
+        weight_cache_mode="off",
+        model_path="/tmp/fake-model",
+        attn_dp_size=attn_dp_size,
+        enable_two_batch_overlap=False,
+        cuda_graph_config=None,
+        **cfg_overrides,
+    )
+    fake_view = types.SimpleNamespace(attn_cp_size=1, attn_dp_size=attn_dp_size)
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(
+            patch(
+                "sglang.srt.arg_groups.parallel_hook.resolving_view",
+                return_value=fake_cfg,
+            )
+        )
+        stack.enter_context(
+            patch(
+                "sglang.srt.arg_groups.parallel_hook.resolved_view",
+                return_value=fake_view,
+            )
+        )
+        if patch_connector:
+            stack.enter_context(
+                patch(
+                    "sglang.srt.arg_groups.parallel_hook.parse_connector_type",
+                    return_value=None,
+                )
+            )
+        stack.enter_context(
+            patch(
+                "sglang.srt.arg_groups.parallel_hook.model_config_of",
+                return_value=types.SimpleNamespace(hf_config=hf_config),
+            )
+        )
+        yield
+
+
+def _make_weights(
+    name: str,
+    layers,
+    *,
+    group_rank: int = 0,
+    group_size: int = 4,
+    dummy_load: bool = False,
+) -> DwdpWeights:
+    return DwdpWeights(
+        name,
+        layers,
+        group=None,
+        group_rank=group_rank,
+        group_size=group_size,
+        device=torch.device("cpu"),
+        dummy_load=dummy_load,
+    )
+
+
+def _init_cpu_shard(store: ShardStore, group_rank: int = 0) -> None:
+    store.group = None
+    store.group_rank = group_rank
+    store._unit_offset = []
+    off = 0
+    for lay in store.layouts:
+        store._unit_offset.append(off)
+        off += lay.shard_numel
+    store.shard = torch.zeros(off, dtype=store.dtype)
+
+
+def _make_fp8_store(
+    layout: UnitLayout, *, group_rank: int = 0, dummy_load: bool = False
+) -> ShardStore:
+    store = ShardStore(
+        unit_layers=[0],
+        slot_numel=layout.slot_numel,
+        num_slots=2,
+        dtype=torch.float8_e4m3fn,
+        device=torch.device("cpu"),
+        dummy_load=dummy_load,
+    )
+    store.add_unit(0, layout)
+    _init_cpu_shard(store, group_rank=group_rank)
+    return store
+
+
+def _fp8_linear(
+    rows: int, cols: int, *, quant_method=None, with_scale: bool = True, **kwargs
+) -> _FakeLinear:
+    return _FakeLinear(
+        rows,
+        cols,
+        dtype=torch.float8_e4m3fn,
+        quant_method=quant_method or _FakeFp8Method(),
+        with_scale=with_scale,
+        **kwargs,
+    )
+
+
+def _make_model_weight_proj(
+    rows: int,
+    cols: int,
+    *,
+    weight_loader,
+    merged: bool = False,
+    meta: bool = False,
+    scale_meta: bool = False,
+    with_scale: bool = True,
+) -> _FakeLinear:
+    dev = "meta" if meta else "cpu"
+    cls = _FakeMergedColLinear if merged else _FakeLinear
+    args = ([rows // 2, rows // 2], cols) if merged else (rows, cols)
+    proj = cls(
+        *args,
+        dtype=torch.float8_e4m3fn,
+        quant_method=_FakeFp8Method(),
+        with_scale=False,
+    )
+    proj.weight = ModelWeightParameter(
+        data=torch.empty((rows, cols), dtype=torch.float8_e4m3fn, device=dev),
+        input_dim=1,
+        output_dim=0,
+        weight_loader=weight_loader,
+    )
+    if with_scale:
+        scale_dev = "meta" if scale_meta else "cpu"
+        scale_data = (
+            torch.empty((rows // 128, cols // 128), dtype=torch.float32, device="meta")
+            if scale_meta
+            else torch.ones(
+                (rows // 128, cols // 128), dtype=torch.float32, device=scale_dev
+            )
+        )
+        proj.weight_scale_inv = BlockQuantScaleParameter(
+            data=scale_data,
+            input_dim=1,
+            output_dim=0,
+            weight_loader=weight_loader,
+        )
+        proj.weight_scale_inv.format_ue8m0 = False
+    return proj
+
+
 class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
     def test_block_fp8_eligibility_and_alignment_checks(self):
-        weights = DwdpWeights(
-            "MLA",
-            [0, 1],
-            group=None,
-            group_rank=0,
-            group_size=4,
-            device=torch.device("cpu"),
-            dummy_load=False,
-        )
+        weights = _make_weights("MLA", [0, 1])
 
-        with (
-            patch(
-                "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.model_loader.utils.should_deepgemm_weight_requant_ue8m0",
-                return_value=False,
-            ),
-        ):
+        with _fp8_env():
             # Valid 128-aligned [128, 128] block-FP8 projections.
-            fp8_col = _FakeLinear(
-                1024,
-                512,
-                dtype=torch.float8_e4m3fn,
-                quant_method=_FakeFp8Method(),
-                with_scale=True,
-            )
+            fp8_col = _fp8_linear(1024, 512)
             self.assertEqual(_block_fp8_block_size(fp8_col), (128, 128))
             self.assertEqual(weights._proj_blocks(fp8_col, "col"), 1)
 
@@ -158,33 +361,13 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
             self.assertEqual(weights._proj_blocks(fp8_merged, "col"), 2)
 
             # Row projection whose rows do not divide group_size * 128 falls back to col-sharding (0).
-            fp8_row_col_split = _FakeLinear(
-                256,
-                1024,
-                dtype=torch.float8_e4m3fn,
-                quant_method=_FakeFp8Method(),
-                with_scale=True,
-            )
-            self.assertEqual(weights._proj_blocks(fp8_row_col_split, "row"), 0)
+            self.assertEqual(weights._proj_blocks(_fp8_linear(256, 1024), "row"), 0)
 
             # Row projection divisible by group_size * 128 uses 1D row-sharding (1).
-            fp8_row_1d = _FakeLinear(
-                1024,
-                512,
-                dtype=torch.float8_e4m3fn,
-                quant_method=_FakeFp8Method(),
-                with_scale=True,
-            )
-            self.assertEqual(weights._proj_blocks(fp8_row_1d, "row"), 1)
+            self.assertEqual(weights._proj_blocks(_fp8_linear(1024, 512), "row"), 1)
 
             # Misaligned shape (not divisible by group_size * 128 = 512) must be rejected.
-            fp8_misaligned = _FakeLinear(
-                384,
-                384,
-                dtype=torch.float8_e4m3fn,
-                quant_method=_FakeFp8Method(),
-                with_scale=True,
-            )
+            fp8_misaligned = _fp8_linear(384, 384)
             self.assertIsNone(weights._proj_blocks(fp8_misaligned, "col"))
             self.assertIsNone(weights._proj_blocks(fp8_misaligned, "row"))
 
@@ -197,86 +380,50 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
                 dict(use_marlin=True),
                 dict(use_npu_block_fp8=True),
             ):
-                bad_proj = _FakeLinear(
-                    1024,
-                    512,
-                    dtype=torch.float8_e4m3fn,
-                    quant_method=_FakeFp8Method(**bad_kwargs),
-                    with_scale=True,
+                bad_proj = _fp8_linear(
+                    1024, 512, quant_method=_FakeFp8Method(**bad_kwargs)
                 )
                 self.assertIsNone(_block_fp8_block_size(bad_proj), msg=str(bad_kwargs))
                 self.assertIsNone(weights._proj_blocks(bad_proj, "col"))
 
         # Must skip when SM100 DeepGEMM would requantize non-UE8M0 scales in place,
         # but allow sharding when the active runner is Triton (not DeepGEMM).
-        with (
-            patch(
-                "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.model_loader.utils.should_deepgemm_weight_requant_ue8m0",
-                return_value=True,
-            ),
-        ):
-            fp8_non_ue8m0_deepgemm = _FakeLinear(
+        with _fp8_env(requant=True):
+            fp8_non_ue8m0_deepgemm = _fp8_linear(
                 1024,
                 512,
-                dtype=torch.float8_e4m3fn,
                 quant_method=_FakeFp8Method(
                     w8a8_block_fp8_linear=functools.partial(
                         deepgemm_w8a8_block_fp8_linear_with_fallback
                     )
                 ),
-                with_scale=True,
                 scale_ue8m0=False,
             )
             self.assertIsNone(_block_fp8_block_size(fp8_non_ue8m0_deepgemm))
 
             # --fp8-gemm-backend triton keeps weights in checkpoint layout even on B200.
-            def _fake_triton_linear(*args, **kwargs):
-                return None
-
-            fp8_non_ue8m0_triton = _FakeLinear(
+            fp8_non_ue8m0_triton = _fp8_linear(
                 1024,
                 512,
-                dtype=torch.float8_e4m3fn,
-                quant_method=_FakeFp8Method(w8a8_block_fp8_linear=_fake_triton_linear),
-                with_scale=True,
+                quant_method=_FakeFp8Method(
+                    w8a8_block_fp8_linear=lambda *a, **kw: None
+                ),
                 scale_ue8m0=False,
             )
             self.assertEqual(_block_fp8_block_size(fp8_non_ue8m0_triton), (128, 128))
 
             # Already-UE8M0 scales need no in-place weight mutation -> eligible.
-            fp8_ue8m0 = _FakeLinear(
-                1024,
-                512,
-                dtype=torch.float8_e4m3fn,
-                quant_method=_FakeFp8Method(),
-                with_scale=True,
-                scale_ue8m0=True,
-            )
+            fp8_ue8m0 = _fp8_linear(1024, 512, scale_ue8m0=True)
             self.assertEqual(_block_fp8_block_size(fp8_ue8m0), (128, 128))
 
         # Must skip on ROCm FNUZ normalization platforms.
-        with patch(
-            "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
-            return_value=True,
-        ):
-            fp8_proj = _FakeLinear(
-                1024,
-                512,
-                dtype=torch.float8_e4m3fn,
-                quant_method=_FakeFp8Method(),
-                with_scale=True,
-            )
-            self.assertIsNone(_block_fp8_block_size(fp8_proj))
+        with _fp8_env(fnuz=True):
+            self.assertIsNone(_block_fp8_block_size(_fp8_linear(1024, 512)))
 
     def test_fp8_shard_store_load_and_rotated_gather_bit_exact(self):
         group_size = 4
         # Parameter 0: 2-block merged column [1024, 256]; Param 1: col-split row [256, 512].
-        params = [((1024, 256), 2), ((256, 512), 0)]
-        layout = UnitLayout(params, group_size=group_size)
+        layout = UnitLayout([((1024, 256), 2), ((256, 512), 0)], group_size=group_size)
 
         rng = torch.Generator().manual_seed(2026)
         ref_w0 = (torch.randn(1024, 256, generator=rng) * 0.5).to(torch.float8_e4m3fn)
@@ -285,19 +432,7 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         # Simulate each rank's ShardStore loading its own shard slice.
         shards = []
         for rank in range(group_size):
-            store = ShardStore(
-                unit_layers=[0],
-                slot_numel=layout.slot_numel,
-                num_slots=2,
-                dtype=torch.float8_e4m3fn,
-                device=torch.device("cpu"),
-                dummy_load=False,
-            )
-            store.add_unit(0, layout)
-            store.group_rank = rank
-            store._unit_offset = [0]
-            store.shard = torch.zeros(layout.shard_numel, dtype=torch.float8_e4m3fn)
-
+            store = _make_fp8_store(layout, group_rank=rank)
             # Load merged param 0 in two halves (matching MergedColumnParallelLinear loader).
             store.load(0, 0, ref_w0[:512], row_offset=0)
             store.load(0, 0, ref_w0[512:], row_offset=512)
@@ -326,24 +461,9 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
 
     def test_fp8_shard_store_dummy_load_does_not_crash_on_uniform(self):
         layout = UnitLayout([((512, 256), 1)], group_size=4)
-        store = ShardStore(
-            unit_layers=[0],
-            slot_numel=layout.slot_numel,
-            num_slots=2,
-            dtype=torch.float8_e4m3fn,
-            device=torch.device("cpu"),
-            dummy_load=True,
-        )
-        store.add_unit(0, layout)
-        store.group = None
-        store.group_rank = 0
-        store._unit_offset = [0]
-        store.shard = torch.zeros(layout.shard_numel, dtype=torch.float8_e4m3fn)
+        store = _make_fp8_store(layout, group_rank=0, dummy_load=True)
 
-        with (
-            patch("torch.cuda.synchronize"),
-            patch("torch.distributed.barrier"),
-        ):
+        with patch("torch.cuda.synchronize"), patch("torch.distributed.barrier"):
             store.finish_load()
 
         vals = store.shard.float()
@@ -351,11 +471,8 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         self.assertGreater(vals.abs().max().item(), 0.0)
 
     def test_process_weights_after_loading_skips_dwdp_managed_fp8_slot(self):
-        qm = _FakeFp8Method()
-        qm.w8a8_block_fp8_linear = lambda *a, **kw: None
-        layer = _FakeLinear(
-            512, 256, dtype=torch.float8_e4m3fn, quant_method=qm, with_scale=True
-        )
+        qm = _FakeFp8Method(w8a8_block_fp8_linear=lambda *a, **kw: None)
+        layer = _fp8_linear(512, 256, quant_method=qm)
         layer._dwdp_managed_weight = True
         layer._block_fp8_bf16_weight = torch.empty(1)
         orig_weight_ptr = layer.weight.data_ptr()
@@ -369,31 +486,7 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         self.assertTrue(torch.equal(layer.weight_scale_inv, orig_scale))
 
     def test_dense_dwdp_generic_family_registry_and_commit_marks_fp8_layers(self):
-        fake_tp = types.SimpleNamespace(
-            ranks=[0, 1, 2, 3], rank_in_group=0, world_size=4
-        )
-        fake_par = types.SimpleNamespace(tp_group=fake_tp, attn_tp_size=1)
-
-        with (
-            patch(
-                "sglang.srt.layers.communication.dense_dwdp.manager.get_parallel",
-                return_value=fake_par,
-            ),
-            patch("torch.distributed.new_group", return_value="fake_group"),
-            patch("torch.cuda.current_device", return_value=0),
-            patch(
-                "sglang.srt.layers.communication.dense_dwdp.manager.torch.device",
-                return_value=torch.device("cpu"),
-            ),
-            patch(
-                "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.model_loader.utils.should_deepgemm_weight_requant_ue8m0",
-                return_value=False,
-            ),
-        ):
+        with _cpu_dwdp_env(fp8=True):
             dwdp = DenseDwdp(
                 group_size=4,
                 mla_layers=[0, 1],
@@ -410,16 +503,9 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
                 dwdp.register_family("dense_mlp", [0])
 
             # Register a block-FP8 projection on dense_mlp and commit_registered().
-            proj = _FakeLinear(
-                512,
-                512,
-                dtype=torch.float8_e4m3fn,
-                quant_method=_FakeFp8Method(),
-                with_scale=True,
-            )
-            owner = nn.Module()
+            proj = _fp8_linear(512, 512)
             dense_mlp.register(
-                0, owner=owner, projs=[("gate_up_proj", "replicated", proj)]
+                0, owner=nn.Module(), projs=[("gate_up_proj", "replicated", proj)]
             )
             dense_mlp.commit_registered()
 
@@ -445,19 +531,6 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         self.assertFalse(_supports_dense_dwdp(unsupported, flag="--dense-dwdp-size"))
 
     def test_validate_dwdp_missing_or_empty_architectures_raises_value_error(self):
-        fake_cfg = types.SimpleNamespace(
-            disaggregation_mode="prefill",
-            tp_size=8,
-            pp_size=1,
-            load_format="auto",
-            weight_cache_mode="off",
-            model_path="/tmp/fake-model",
-            attn_dp_size=8,
-            enable_two_batch_overlap=False,
-            cuda_graph_config=None,
-        )
-        fake_view = types.SimpleNamespace(attn_cp_size=1, attn_dp_size=8)
-
         for hf_config in (
             types.SimpleNamespace(architectures=[], model_type="llama"),
             types.SimpleNamespace(architectures=None, model_type="llama"),
@@ -465,55 +538,13 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         ):
             with (
                 self.subTest(hf_config=hf_config),
-                patch(
-                    "sglang.srt.arg_groups.parallel_hook.resolving_view",
-                    return_value=fake_cfg,
-                ),
-                patch(
-                    "sglang.srt.arg_groups.parallel_hook.resolved_view",
-                    return_value=fake_view,
-                ),
-                patch(
-                    "sglang.srt.arg_groups.parallel_hook.parse_connector_type",
-                    return_value=None,
-                ),
-                patch(
-                    "sglang.srt.arg_groups.parallel_hook.model_config_of",
-                    return_value=types.SimpleNamespace(hf_config=hf_config),
-                ),
+                _validate_dwdp_env(hf_config, attn_dp_size=8, patch_connector=True),
+                self.assertRaisesRegex(ValueError, r"got None"),
             ):
-                with self.assertRaisesRegex(ValueError, r"got None"):
-                    _validate_dwdp(object(), flag="--dense-dwdp-size", size=4)
+                _validate_dwdp(object(), flag="--dense-dwdp-size", size=4)
 
     def test_on_attn_end_releases_mla_and_gates_wait_issued_by_num_tokens(self):
-        fake_tp = types.SimpleNamespace(
-            ranks=[0, 1, 2, 3], rank_in_group=0, world_size=4
-        )
-        fake_par = types.SimpleNamespace(tp_group=fake_tp, attn_tp_size=1)
-
-        class _FakePrefetch:
-            def __init__(self):
-                self.released = []
-                self.wait_issued_calls = 0
-
-            def release(self, unit: int) -> None:
-                self.released.append(unit)
-
-            def wait_issued(self) -> None:
-                self.wait_issued_calls += 1
-
-        with (
-            patch(
-                "sglang.srt.layers.communication.dense_dwdp.manager.get_parallel",
-                return_value=fake_par,
-            ),
-            patch("torch.distributed.new_group", return_value="fake_group"),
-            patch("torch.cuda.current_device", return_value=0),
-            patch(
-                "sglang.srt.layers.communication.dense_dwdp.manager.torch.device",
-                return_value=torch.device("cpu"),
-            ),
-        ):
+        with _cpu_dwdp_env():
             dwdp = DenseDwdp(
                 group_size=4,
                 mla_layers=[0, 1],
@@ -521,8 +552,8 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
                 dummy_load=True,
             )
 
-        mla_prefetch = _FakePrefetch()
-        shared_prefetch = _FakePrefetch()
+        mla_prefetch = _RecordingPrefetch()
+        shared_prefetch = _RecordingPrefetch()
         dwdp.mla._prefetch = mla_prefetch
         dwdp.shared._prefetch = shared_prefetch
         dwdp._wait_min_tokens = 8193
@@ -531,9 +562,9 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         dwdp.mla._running = 0
         dwdp.shared._running = 0
         dwdp.on_attn_end(0, num_tokens=64)
-        self.assertEqual(mla_prefetch.released, [0])
+        self.assertEqual(mla_prefetch.releases, [0])
         self.assertIsNone(dwdp.mla._running)
-        self.assertEqual(shared_prefetch.released, [])
+        self.assertEqual(shared_prefetch.releases, [])
         self.assertEqual(dwdp.shared._running, 0)
         self.assertEqual(mla_prefetch.wait_issued_calls, 0)
         self.assertEqual(shared_prefetch.wait_issued_calls, 0)
@@ -541,7 +572,7 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         # Large batch: MLA slot releases and wait_issued runs across all families.
         dwdp.mla._running = 1
         dwdp.on_attn_end(1, num_tokens=8193)
-        self.assertEqual(mla_prefetch.released, [0, 1])
+        self.assertEqual(mla_prefetch.releases, [0, 1])
         self.assertIsNone(dwdp.mla._running)
         self.assertEqual(mla_prefetch.wait_issued_calls, 1)
         self.assertEqual(shared_prefetch.wait_issued_calls, 1)
@@ -549,7 +580,7 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         # Default num_tokens=None keeps backwards-compatible wait_issued behavior.
         dwdp.mla._running = 0
         dwdp.on_attn_end(0)
-        self.assertEqual(mla_prefetch.released, [0, 1, 0])
+        self.assertEqual(mla_prefetch.releases, [0, 1, 0])
         self.assertEqual(mla_prefetch.wait_issued_calls, 2)
         self.assertEqual(shared_prefetch.wait_issued_calls, 2)
 
@@ -567,66 +598,31 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         def _orig_loader(param, loaded_weight):
             raise AssertionError("original loader should have been overridden")
 
-        def _make_model_weight_proj(rows, cols, *, merged=False, meta=False):
-            dev = "meta" if meta else "cpu"
-            cls = _FakeMergedColLinear if merged else _FakeLinear
-            args = ([rows // 2, rows // 2], cols) if merged else (rows, cols)
-            proj = cls(
-                *args,
-                dtype=torch.float8_e4m3fn,
-                quant_method=_FakeFp8Method(),
-                with_scale=True,
-            )
-            proj.weight = ModelWeightParameter(
-                data=torch.empty((rows, cols), dtype=torch.float8_e4m3fn, device=dev),
-                input_dim=1,
-                output_dim=0,
-                weight_loader=_orig_loader,
-            )
-            proj.weight_scale_inv = BlockQuantScaleParameter(
-                data=torch.ones((rows // 128, cols // 128), dtype=torch.float32),
-                input_dim=1,
-                output_dim=0,
-                weight_loader=_orig_loader,
-            )
-            proj.weight_scale_inv.format_ue8m0 = False
-            return proj
-
         for use_meta in (False, True):
             with (
                 self.subTest(use_meta=use_meta),
-                patch(
-                    "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
-                    return_value=False,
-                ),
-                patch(
-                    "sglang.srt.model_loader.utils.should_deepgemm_weight_requant_ue8m0",
-                    return_value=False,
-                ),
+                _fp8_env(),
                 patch(
                     "sglang.srt.layers.communication.dense_dwdp.manager.get_group_rank_size",
                     return_value=(0, 1),
                 ),
             ):
-                weights = DwdpWeights(
-                    "MLA",
-                    [0],
-                    group=None,
-                    group_rank=0,
-                    group_size=4,
-                    device=torch.device("cpu"),
-                    dummy_load=False,
-                )
+                weights = _make_weights("MLA", [0])
                 merged_col = _make_model_weight_proj(
-                    1024, 512, merged=True, meta=use_meta
+                    1024, 512, weight_loader=_orig_loader, merged=True, meta=use_meta
                 )
-                col_proj = _make_model_weight_proj(512, 512, meta=use_meta)
-                row_proj = _make_model_weight_proj(512, 512, meta=use_meta)
-                rep_proj = _make_model_weight_proj(512, 512, meta=use_meta)
-                owner = nn.Module()
+                col_proj = _make_model_weight_proj(
+                    512, 512, weight_loader=_orig_loader, meta=use_meta
+                )
+                row_proj = _make_model_weight_proj(
+                    512, 512, weight_loader=_orig_loader, meta=use_meta
+                )
+                rep_proj = _make_model_weight_proj(
+                    512, 512, weight_loader=_orig_loader, meta=use_meta
+                )
                 weights.register(
                     0,
-                    owner=owner,
+                    owner=nn.Module(),
                     projs=[
                         ("gate_up", "col", merged_col),
                         ("q_b", "col", col_proj),
@@ -638,11 +634,7 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
 
                 # Prepare CPU shard storage and verify overridden loaders actually populate it.
                 store = weights._store
-                store.group_rank = 0
-                store._unit_offset = [0]
-                store.shard = torch.zeros(
-                    store.layouts[0].shard_numel, dtype=torch.float8_e4m3fn
-                )
+                _init_cpu_shard(store, group_rank=0)
 
                 for proj in (merged_col, col_proj, row_proj, rep_proj):
                     self.assertIsInstance(proj.weight, ModelWeightParameter)
@@ -660,31 +652,7 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
     def test_defer_weights_keeps_scales_materialized_and_materializes_skipped_fallbacks(
         self,
     ):
-        fake_tp = types.SimpleNamespace(
-            ranks=[0, 1, 2, 3], rank_in_group=0, world_size=4
-        )
-        fake_par = types.SimpleNamespace(tp_group=fake_tp, attn_tp_size=1)
-
-        with (
-            patch(
-                "sglang.srt.layers.communication.dense_dwdp.manager.get_parallel",
-                return_value=fake_par,
-            ),
-            patch("torch.distributed.new_group", return_value="fake_group"),
-            patch("torch.cuda.current_device", return_value=0),
-            patch(
-                "sglang.srt.layers.communication.dense_dwdp.manager.torch.device",
-                return_value=torch.device("cpu"),
-            ),
-            patch(
-                "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.model_loader.utils.should_deepgemm_weight_requant_ue8m0",
-                return_value=False,
-            ),
-        ):
+        with _cpu_dwdp_env(fp8=True):
             dwdp = DenseDwdp(
                 group_size=4,
                 mla_layers=[0],
@@ -697,65 +665,16 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
 
             # Construct eligible + ineligible projections on meta (0 weight allocation).
             with dwdp.defer_weights(True):
-                good_proj = _FakeLinear(
-                    512,
-                    512,
-                    dtype=torch.float8_e4m3fn,
-                    quant_method=_FakeFp8Method(),
+                good_proj = _make_model_weight_proj(
+                    512, 512, weight_loader=_dummy_loader, meta=True, scale_meta=True
                 )
-                good_proj.weight = ModelWeightParameter(
-                    data=torch.empty(
-                        (512, 512), dtype=torch.float8_e4m3fn, device="meta"
-                    ),
-                    input_dim=1,
-                    output_dim=0,
-                    weight_loader=_dummy_loader,
-                )
-                good_proj.weight_scale_inv = BlockQuantScaleParameter(
-                    data=torch.empty((4, 4), dtype=torch.float32, device="meta"),
-                    input_dim=1,
-                    output_dim=0,
-                    weight_loader=_dummy_loader,
-                )
-                good_proj.weight_scale_inv.format_ue8m0 = False
-
                 # Misaligned (384 not divisible by 4 * 128) -> will be skipped at commit time.
-                skipped_proj = _FakeLinear(
-                    384,
-                    384,
-                    dtype=torch.float8_e4m3fn,
-                    quant_method=_FakeFp8Method(),
+                skipped_proj = _make_model_weight_proj(
+                    384, 384, weight_loader=_dummy_loader, meta=True, scale_meta=True
                 )
-                skipped_proj.weight = ModelWeightParameter(
-                    data=torch.empty(
-                        (384, 384), dtype=torch.float8_e4m3fn, device="meta"
-                    ),
-                    input_dim=1,
-                    output_dim=0,
-                    weight_loader=_dummy_loader,
-                )
-                skipped_proj.weight_scale_inv = BlockQuantScaleParameter(
-                    data=torch.empty((3, 3), dtype=torch.float32, device="meta"),
-                    input_dim=1,
-                    output_dim=0,
-                    weight_loader=_dummy_loader,
-                )
-                skipped_proj.weight_scale_inv.format_ue8m0 = False
-
                 # Family missing layer 1 -> entire shared family will be skipped.
-                incomplete_proj = _FakeLinear(
-                    512,
-                    512,
-                    dtype=torch.float8_e4m3fn,
-                    quant_method=_FakeFp8Method(),
-                )
-                incomplete_proj.weight = ModelWeightParameter(
-                    data=torch.empty(
-                        (512, 512), dtype=torch.float8_e4m3fn, device="meta"
-                    ),
-                    input_dim=1,
-                    output_dim=0,
-                    weight_loader=_dummy_loader,
+                incomplete_proj = _make_model_weight_proj(
+                    512, 512, weight_loader=_dummy_loader, meta=True, with_scale=False
                 )
 
             dwdp.materialize_non_weights(good_proj, skipped_proj, incomplete_proj)
@@ -797,46 +716,7 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
             self.assertIsInstance(incomplete_proj.weight, ModelWeightParameter)
 
     def test_idle_dp_rank_skips_mla_gather_and_wait_while_preserving_ffn_sync(self):
-        fake_tp = types.SimpleNamespace(
-            ranks=[0, 1, 2, 3], rank_in_group=0, world_size=4
-        )
-        fake_par = types.SimpleNamespace(tp_group=fake_tp, attn_tp_size=1)
-
-        class _RecordingPrefetch:
-            def __init__(self):
-                self.waits = []
-                self.issues = []
-                self.releases = []
-                self.wait_issued_calls = 0
-                self.drop_issued_calls = 0
-
-            def wait(self, unit: int) -> None:
-                self.waits.append(unit)
-
-            def issue(self, unit: int) -> None:
-                self.issues.append(unit)
-
-            def release(self, unit: int) -> None:
-                self.releases.append(unit)
-
-            def wait_issued(self) -> None:
-                self.wait_issued_calls += 1
-
-            def drop_issued(self) -> None:
-                self.drop_issued_calls += 1
-
-        with (
-            patch(
-                "sglang.srt.layers.communication.dense_dwdp.manager.get_parallel",
-                return_value=fake_par,
-            ),
-            patch("torch.distributed.new_group", return_value="fake_group"),
-            patch("torch.cuda.current_device", return_value=0),
-            patch(
-                "sglang.srt.layers.communication.dense_dwdp.manager.torch.device",
-                return_value=torch.device("cpu"),
-            ),
-        ):
+        with _cpu_dwdp_env():
             dwdp = DenseDwdp(
                 group_size=4,
                 mla_layers=[0, 1],
@@ -874,15 +754,7 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
     def test_heterogeneous_layers_precheck_slot_sizing_and_memory_savings(self):
         # 1. Non-saving 2-layer heterogeneous family (Layer 0=[128,128], Layer 1=[256,128],
         # group_size=2): must skip cleanly with zero partial binding and materialize meta weights.
-        w_small = DwdpWeights(
-            "hetero_small",
-            [0, 1],
-            group=None,
-            group_rank=0,
-            group_size=2,
-            device=torch.device("cpu"),
-            dummy_load=False,
-        )
+        w_small = _make_weights("hetero_small", [0, 1], group_size=2)
         p0 = _FakeLinear(
             128, 128, dtype=torch.bfloat16, quant_method=_FakeUnquantMethod()
         )
@@ -898,18 +770,13 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
             requires_grad=False,
         )
         on_bind_calls = []
-        w_small.register(
-            0,
-            owner=nn.Module(),
-            projs=[("proj", "replicated", p0)],
-            on_bind=on_bind_calls.append,
-        )
-        w_small.register(
-            1,
-            owner=nn.Module(),
-            projs=[("proj", "replicated", p1)],
-            on_bind=on_bind_calls.append,
-        )
+        for li, proj in enumerate((p0, p1)):
+            w_small.register(
+                li,
+                owner=nn.Module(),
+                projs=[("proj", "replicated", proj)],
+                on_bind=on_bind_calls.append,
+            )
         w_small.commit_registered()
         self.assertFalse(w_small.is_bound)
         self.assertEqual(on_bind_calls, [])
@@ -919,15 +786,7 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         # 2. Outlier heterogeneous family where count-based saves_memory(10, 2) is True,
         # yet actual max-slot HBM exceeds replication -> must also skip cleanly.
         self.assertTrue(DenseDwdp.saves_memory(10, 2))
-        w_outlier = DwdpWeights(
-            "hetero_outlier",
-            list(range(10)),
-            group=None,
-            group_rank=0,
-            group_size=2,
-            device=torch.device("cpu"),
-            dummy_load=False,
-        )
+        w_outlier = _make_weights("hetero_outlier", list(range(10)), group_size=2)
         for li in range(10):
             rows = 2048 if li == 9 else 128
             proj = _FakeLinear(
@@ -942,20 +801,10 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         # 3. Heterogeneous FP8 family that DOES save HBM (Layer 0=[256,256],
         # Layers 1..5=[512,256], group_size=2): slots sized to max(slot_numel)=512*256,
         # all 6 layers bind, load, and gather bit-exact with scales preserved.
-        with (
-            patch(
-                "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.model_loader.utils.should_deepgemm_weight_requant_ue8m0",
-                return_value=False,
-            ),
-        ):
+        with _fp8_env():
             layers = list(range(6))
             shapes = [(256, 256)] + [(512, 256)] * 5
             rank_stores = []
-            rank_projs = []
             rng = torch.Generator().manual_seed(99)
             refs = [
                 (torch.randn(r, c, generator=rng) * 0.5).to(torch.float8_e4m3fn)
@@ -965,24 +814,12 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
                 torch.rand((r // 128, c // 128), generator=rng) + 0.1 for r, c in shapes
             ]
             for rank in range(2):
-                w_fp8 = DwdpWeights(
-                    "hetero_fp8",
-                    layers,
-                    group=None,
-                    group_rank=rank,
-                    group_size=2,
-                    device=torch.device("cpu"),
-                    dummy_load=False,
+                w_fp8 = _make_weights(
+                    "hetero_fp8", layers, group_rank=rank, group_size=2
                 )
                 projs = []
                 for li, (r, c) in enumerate(shapes):
-                    proj = _FakeLinear(
-                        r,
-                        c,
-                        dtype=torch.float8_e4m3fn,
-                        quant_method=_FakeFp8Method(),
-                        with_scale=True,
-                    )
+                    proj = _fp8_linear(r, c)
                     proj.weight_scale_inv.data.copy_(ref_scales[li])
                     w_fp8.register(
                         li, owner=nn.Module(), projs=[("proj", "replicated", proj)]
@@ -992,19 +829,12 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
                 self.assertTrue(w_fp8.is_bound)
                 store = w_fp8._store
                 self.assertEqual(store.slots.shape[1], 512 * 256)
-                store.group_rank = rank
-                store._unit_offset = []
-                off = 0
-                for lay in store.layouts:
-                    store._unit_offset.append(off)
-                    off += lay.shard_numel
-                store.shard = torch.zeros(off, dtype=torch.float8_e4m3fn)
+                _init_cpu_shard(store, group_rank=rank)
                 for li, proj in enumerate(projs):
                     proj.weight.weight_loader(proj.weight, refs[li])
                     self.assertTrue(torch.equal(proj.weight_scale_inv, ref_scales[li]))
                 store.check_loaded()
                 rank_stores.append(store)
-                rank_projs.append(projs)
 
             # Verify bit-exact rotated gather for BOTH small layer 0 and large layer 3.
             for u in (0, 3):
@@ -1027,41 +857,10 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
                 )
 
     def test_commit_registered_is_atomic_when_later_layer_scale_is_meta(self):
-        with (
-            patch(
-                "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.model_loader.utils.should_deepgemm_weight_requant_ue8m0",
-                return_value=False,
-            ),
-        ):
-            w = DwdpWeights(
-                "atomic_test",
-                [0, 1],
-                group=None,
-                group_rank=0,
-                group_size=2,
-                device=torch.device("cpu"),
-                dummy_load=False,
-            )
-            p0 = _FakeLinear(
-                256,
-                256,
-                dtype=torch.float8_e4m3fn,
-                quant_method=_FakeFp8Method(),
-                with_scale=True,
-                scale_meta=False,
-            )
-            p1 = _FakeLinear(
-                256,
-                256,
-                dtype=torch.float8_e4m3fn,
-                quant_method=_FakeFp8Method(),
-                with_scale=True,
-                scale_meta=True,
-            )
+        with _fp8_env():
+            w = _make_weights("atomic_test", [0, 1], group_size=2)
+            p0 = _fp8_linear(256, 256, scale_meta=False)
+            p1 = _fp8_linear(256, 256, scale_meta=True)
             orig_ptr0 = p0.weight.data_ptr()
             w.register(0, owner=nn.Module(), projs=[("proj", "replicated", p0)])
             w.register(1, owner=nn.Module(), projs=[("proj", "replicated", p1)])
@@ -1075,15 +874,7 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
     def test_bind_pair_heterogeneous_layers_prevalidated_atomically(self):
         # Case 1: Codex heterogeneous non-saving 2-layer family via bind_pair()
         # must NOT bind layer 0 and crash on layer 1; it skips atomically.
-        w_nosave = DwdpWeights(
-            "pair_nosave",
-            [0, 1],
-            group=None,
-            group_rank=0,
-            group_size=2,
-            device=torch.device("cpu"),
-            dummy_load=False,
-        )
+        w_nosave = _make_weights("pair_nosave", [0, 1], group_size=2)
         qm = UnquantizedLinearMethod()
         in0 = _FakeLinear(128, 128, dtype=torch.bfloat16, quant_method=qm)
         out0 = _FakeLinear(128, 128, dtype=torch.bfloat16, quant_method=qm)
@@ -1119,15 +910,7 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
 
         # Case 2: Heterogeneous saving 6-layer family via bind_pair() sizes
         # ShardStore slots to the largest layer across the whole family.
-        w_save = DwdpWeights(
-            "pair_save",
-            list(range(6)),
-            group=None,
-            group_rank=0,
-            group_size=4,
-            device=torch.device("cpu"),
-            dummy_load=False,
-        )
+        w_save = _make_weights("pair_save", list(range(6)), group_size=4)
         with patch(
             "sglang.srt.layers.communication.dense_dwdp.manager.get_group_rank_size",
             return_value=(0, 1),
@@ -1158,34 +941,6 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
             OwedOutput,
         )
         from sglang.srt.models.deepseek_v2 import DeepseekV2DecoderLayer
-
-        fake_tp = types.SimpleNamespace(
-            ranks=[0, 1, 2, 3], rank_in_group=0, world_size=4
-        )
-        fake_par = types.SimpleNamespace(tp_group=fake_tp, attn_tp_size=1)
-
-        class _RecordingPrefetch:
-            def __init__(self):
-                self.waits = []
-                self.issues = []
-                self.releases = []
-                self.wait_issued_calls = 0
-                self.drop_issued_calls = 0
-
-            def wait(self, unit: int) -> None:
-                self.waits.append(unit)
-
-            def issue(self, unit: int) -> None:
-                self.issues.append(unit)
-
-            def release(self, unit: int) -> None:
-                self.releases.append(unit)
-
-            def wait_issued(self) -> None:
-                self.wait_issued_calls += 1
-
-            def drop_issued(self) -> None:
-                self.drop_issued_calls += 1
 
         class _StubAttn(nn.Module):
             def __init__(self):
@@ -1246,18 +1001,7 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
             def _resolve_gfx95_quant_format(self) -> str:
                 return ""
 
-        with (
-            patch(
-                "sglang.srt.layers.communication.dense_dwdp.manager.get_parallel",
-                return_value=fake_par,
-            ),
-            patch("torch.distributed.new_group", return_value="fake_group"),
-            patch("torch.cuda.current_device", return_value=0),
-            patch(
-                "sglang.srt.layers.communication.dense_dwdp.manager.torch.device",
-                return_value=torch.device("cpu"),
-            ),
-        ):
+        with _cpu_dwdp_env():
             dwdp = DenseDwdp(
                 group_size=4,
                 mla_layers=[0, 1],
@@ -1306,56 +1050,37 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
                 forward_batch=types.SimpleNamespace(),
                 zero_allocator=None,
             )
+            # MLA must be skipped on the idle rank while shared_experts keeps FFN sync.
+            self.assertEqual(layer.self_attn.seen_rows, [0])
+            self.assertEqual(mla_pf.waits, [])
+            self.assertEqual(mla_pf.issues, [])
+            self.assertEqual(mla_pf.wait_issued_calls, 0)
+            self.assertEqual(shared_pf.waits, [1])
+            self.assertEqual(shared_pf.issues, [0])
+            self.assertEqual(shared_pf.wait_issued_calls, 1)
 
-        # MLA must be skipped on the idle rank while shared_experts keeps FFN sync.
-        self.assertEqual(layer.self_attn.seen_rows, [0])
-        self.assertEqual(mla_pf.waits, [])
-        self.assertEqual(mla_pf.issues, [])
-        self.assertEqual(mla_pf.wait_issued_calls, 0)
-        self.assertEqual(shared_pf.waits, [1])
-        self.assertEqual(shared_pf.issues, [0])
-        self.assertEqual(shared_pf.wait_issued_calls, 1)
-
-        # When input_scattered=True (or local tokens > 0), MLA must NOT be skipped.
-        fake_ctx.input_scattered = True
-        with (
-            patch(
-                "sglang.srt.models.deepseek_v2.get_attn_tp_context",
-                return_value=fake_ctx,
-            ),
-            patch(
-                "sglang.srt.models.deepseek_v2.maybe_prefetch_next_full_attention_kv"
-            ),
-        ):
+            # When input_scattered=True (or local tokens > 0), MLA must NOT be skipped.
+            fake_ctx.input_scattered = True
             layer.forward(
                 positions=torch.empty((0,), dtype=torch.int64),
                 hidden_states=torch.empty((0, 16), dtype=torch.bfloat16),
                 forward_batch=types.SimpleNamespace(),
                 zero_allocator=None,
             )
-        self.assertEqual(mla_pf.waits, [1])
-        self.assertEqual(mla_pf.issues, [0])
-        self.assertEqual(mla_pf.wait_issued_calls, 1)
+            self.assertEqual(mla_pf.waits, [1])
+            self.assertEqual(mla_pf.issues, [0])
+            self.assertEqual(mla_pf.wait_issued_calls, 1)
 
-        # Active / MAX_LEN-padded rank (positions.shape[0] > 0) also gathers MLA.
-        fake_ctx.input_scattered = False
-        with (
-            patch(
-                "sglang.srt.models.deepseek_v2.get_attn_tp_context",
-                return_value=fake_ctx,
-            ),
-            patch(
-                "sglang.srt.models.deepseek_v2.maybe_prefetch_next_full_attention_kv"
-            ),
-        ):
+            # Active / MAX_LEN-padded rank (positions.shape[0] > 0) also gathers MLA.
+            fake_ctx.input_scattered = False
             layer.forward(
                 positions=torch.arange(4, dtype=torch.int64),
                 hidden_states=torch.ones((4, 16), dtype=torch.bfloat16),
                 forward_batch=types.SimpleNamespace(),
                 zero_allocator=None,
             )
-        self.assertEqual(mla_pf.waits, [1, 1])
-        self.assertEqual(mla_pf.wait_issued_calls, 2)
+            self.assertEqual(mla_pf.waits, [1, 1])
+            self.assertEqual(mla_pf.wait_issued_calls, 2)
 
         # When DWDP is disabled (_dense_dwdp is None), eager DeepSeek layers
         # must not read positions.shape at all on the non-DWDP path.
@@ -1385,24 +1110,16 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         # block_fp8_as_mxfp8 converts weight_scale_inv into a separate MXFP8 view
         # during process_weights_after_loading_block_quant; Dense DWDP must skip
         # it rather than leaving layer.block_fp8_mxfp8_ready uninitialized.
-        mxfp8_view_proj = _FakeLinear(
-            512,
-            512,
-            dtype=torch.float8_e4m3fn,
-            quant_method=_FakeFp8Method(block_fp8_as_mxfp8=True),
-            with_scale=True,
+        mxfp8_view_proj = _fp8_linear(
+            512, 512, quant_method=_FakeFp8Method(block_fp8_as_mxfp8=True)
         )
         self.assertIsNone(_block_fp8_block_size(mxfp8_view_proj))
 
         # Defensively, process_weights_after_loading_block_quant must still
         # initialize layer.block_fp8_mxfp8_ready = False on _dwdp_managed_weight
         # layers so apply() never raises AttributeError.
-        managed = _FakeLinear(
-            512,
-            512,
-            dtype=torch.float8_e4m3fn,
-            quant_method=_FakeFp8Method(block_fp8_as_mxfp8=True),
-            with_scale=True,
+        managed = _fp8_linear(
+            512, 512, quant_method=_FakeFp8Method(block_fp8_as_mxfp8=True)
         )
         managed._dwdp_managed_weight = True
         managed.quant_method.process_weights_after_loading_block_quant(managed)
@@ -1410,54 +1127,34 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         self.assertFalse(managed.block_fp8_mxfp8_ready)
 
     def test_validate_dwdp_rejects_cpu_offload_flags_upfront(self):
-        hf_cfg = types.SimpleNamespace(
+        deepseek_cfg = types.SimpleNamespace(
             architectures=["DeepseekV3ForCausalLM"], model_type="deepseek_v3"
         )
-        fake_view = types.SimpleNamespace(attn_cp_size=1, attn_dp_size=4)
-        for flag, offload_kwargs in (
-            ("--dense-dwdp-size", {"cpu_offload_gb": 1.0, "offload_group_size": -1}),
-            ("--dense-dwdp-size", {"cpu_offload_gb": 0.0, "offload_group_size": 2}),
+        kimi_cfg = types.SimpleNamespace(
+            architectures=["KimiK3ForConditionalGeneration"], model_type="kimi_k3"
+        )
+        for flag, hf_cfg, offload_kwargs in (
+            (
+                "--dense-dwdp-size",
+                deepseek_cfg,
+                {"cpu_offload_gb": 1.0, "offload_group_size": -1},
+            ),
+            (
+                "--dense-dwdp-size",
+                deepseek_cfg,
+                {"cpu_offload_gb": 0.0, "offload_group_size": 2},
+            ),
             (
                 "--shared-experts-dwdp-size",
+                kimi_cfg,
                 {"cpu_offload_gb": 1.0, "offload_group_size": -1},
             ),
         ):
-            cfg_arch = (
-                types.SimpleNamespace(
-                    architectures=["KimiK3ForConditionalGeneration"],
-                    model_type="kimi_k3",
-                )
-                if flag == "--shared-experts-dwdp-size"
-                else hf_cfg
-            )
-            fake_cfg = types.SimpleNamespace(
-                disaggregation_mode="prefill",
-                tp_size=8,
-                pp_size=1,
-                load_format="auto",
-                weight_cache_mode="off",
-                model_path="/tmp/fake-model",
-                attn_dp_size=4,
-                enable_two_batch_overlap=False,
-                cuda_graph_config=None,
-                **offload_kwargs,
-            )
             with (
-                patch(
-                    "sglang.srt.arg_groups.parallel_hook.resolving_view",
-                    return_value=fake_cfg,
-                ),
-                patch(
-                    "sglang.srt.arg_groups.parallel_hook.resolved_view",
-                    return_value=fake_view,
-                ),
-                patch(
-                    "sglang.srt.arg_groups.parallel_hook.model_config_of",
-                    return_value=types.SimpleNamespace(hf_config=cfg_arch),
-                ),
+                _validate_dwdp_env(hf_cfg, attn_dp_size=4, **offload_kwargs),
+                self.assertRaisesRegex(ValueError, "CPU weight offloading"),
             ):
-                with self.assertRaisesRegex(ValueError, "CPU weight offloading"):
-                    _validate_dwdp(object(), flag=flag, size=4)
+                _validate_dwdp(object(), flag=flag, size=4)
 
     def test_deferral_restricted_to_supported_methods_and_preserves_defaults(self):
         # Unquantized (None) without bias can defer; bias=True cannot.
@@ -1478,45 +1175,26 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
             )
         )
 
+        def _init_fake_fp8(method, qcfg):
+            method.quant_config = qcfg
+            method.block_quant = qcfg.weight_block_size is not None
+            method.is_checkpoint_fp8_serialized = qcfg.is_checkpoint_fp8_serialized
+            method.use_mxfp8 = qcfg.use_mxfp8
+            method.block_fp8_as_mxfp8 = False
+            method.convert_mxfp8_to_block = False
+            method.use_marlin = False
+            method.use_npu_block_fp8 = False
+            method.use_xpu_w8a16 = False
+            method.weight_block_size = qcfg.weight_block_size
+            method.w8a8_block_fp8_linear = deepgemm_w8a8_block_fp8_linear_with_fallback
+
         # Block-FP8 Fp8Config defers; per-tensor FP8 and MXFP8 do not, unless the
         # layer prefix is in ignored_layers (which resolves to UnquantizedLinearMethod).
         with (
-            patch(
-                "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
-                return_value=False,
-            ),
+            _fp8_env(),
             patch(
                 "sglang.srt.layers.quantization.fp8.Fp8LinearMethod.__init__",
-                lambda self, qcfg: (
-                    (
-                        setattr(self, "quant_config", qcfg),
-                        setattr(
-                            self, "block_quant", qcfg.weight_block_size is not None
-                        ),
-                        setattr(
-                            self,
-                            "is_checkpoint_fp8_serialized",
-                            qcfg.is_checkpoint_fp8_serialized,
-                        ),
-                        setattr(self, "use_mxfp8", qcfg.use_mxfp8),
-                        setattr(self, "block_fp8_as_mxfp8", False),
-                        setattr(self, "convert_mxfp8_to_block", False),
-                        setattr(self, "use_marlin", False),
-                        setattr(self, "use_npu_block_fp8", False),
-                        setattr(self, "use_xpu_w8a16", False),
-                        setattr(
-                            self,
-                            "weight_block_size",
-                            qcfg.weight_block_size,
-                        ),
-                        setattr(
-                            self,
-                            "w8a8_block_fp8_linear",
-                            deepgemm_w8a8_block_fp8_linear_with_fallback,
-                        ),
-                    )[-1]
-                    and None
-                ),
+                _init_fake_fp8,
             ),
         ):
             block_cfg = Fp8Config(
@@ -1559,41 +1237,29 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
             mod_with_param.bias = nn.Parameter(
                 torch.zeros(64, dtype=torch.bfloat16), requires_grad=False
             )
-        with self.assertRaisesRegex(RuntimeError, "deferred buffer 'weight_shape'"):
-            _materialize_deferred_scales(mod_with_buf, torch.device("cpu"))
-        with self.assertRaisesRegex(RuntimeError, "deferred parameter 'bias'"):
-            _materialize_deferred_scales(mod_with_param, torch.device("cpu"))
-        with self.assertRaisesRegex(RuntimeError, "deferred buffer 'weight_shape'"):
-            _materialize_deferred_weight(mod_with_buf, torch.device("cpu"))
-        with self.assertRaisesRegex(RuntimeError, "deferred parameter 'bias'"):
-            _materialize_deferred_weight(mod_with_param, torch.device("cpu"))
+        for fn in (_materialize_deferred_scales, _materialize_deferred_weight):
+            with self.assertRaisesRegex(RuntimeError, "deferred buffer 'weight_shape'"):
+                fn(mod_with_buf, torch.device("cpu"))
+            with self.assertRaisesRegex(RuntimeError, "deferred parameter 'bias'"):
+                fn(mod_with_param, torch.device("cpu"))
 
     def test_fp8_shard_store_enforces_copy_with_check_dtype_rules(self):
         # Mismatched BF16 checkpoint weights must NOT silently downcast into an
         # FP8 ShardStore on any rank or any loader path (merged col, col, row 1D,
         # row 2D col-split, replicated), and must leave _loaded/shard untouched.
-        params = [((1024, 256), 2), ((256, 512), 0), ((512, 256), 1)]
-        layout = UnitLayout(params, group_size=4)
+        layout = UnitLayout(
+            [((1024, 256), 2), ((256, 512), 0), ((512, 256), 1)], group_size=4
+        )
         for rank in (0, 3):
             with self.subTest(rank=rank):
-                store = ShardStore(
-                    unit_layers=[0],
-                    slot_numel=layout.slot_numel,
-                    num_slots=2,
-                    dtype=torch.float8_e4m3fn,
-                    device=torch.device("cpu"),
-                    dummy_load=False,
-                )
-                store.add_unit(0, layout)
-                store.group_rank = rank
-                store._unit_offset = [0]
-                store.shard = torch.zeros(layout.shard_numel, dtype=torch.float8_e4m3fn)
+                store = _make_fp8_store(layout, group_rank=rank)
 
                 # Even when rank 3 owns none of [0, 128) on param 0, BF16 -> FP8
                 # must still raise ValueError before mutating _loaded or shard.
-                bad_bf16_slice = torch.ones((128, 256), dtype=torch.bfloat16)
                 with self.assertRaisesRegex(ValueError, "Downcasting not allowed"):
-                    store.load(0, 0, bad_bf16_slice, row_offset=0)
+                    store.load(
+                        0, 0, torch.ones((128, 256), dtype=torch.bfloat16), row_offset=0
+                    )
                 with self.assertRaisesRegex(ValueError, "Downcasting not allowed"):
                     store.load(0, 1, torch.ones((256, 512), dtype=torch.bfloat16))
                 with self.assertRaisesRegex(ValueError, "Downcasting not allowed"):
@@ -1608,27 +1274,14 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
 
                 # Subsequent valid FP8 loads succeed cleanly.
                 fp8_w0 = torch.ones((512, 256), dtype=torch.float8_e4m3fn)
-                fp8_w1 = torch.ones((256, 512), dtype=torch.float8_e4m3fn)
-                fp8_w2 = torch.ones((512, 256), dtype=torch.float8_e4m3fn)
                 store.load(0, 0, fp8_w0, row_offset=0)
                 store.load(0, 0, fp8_w0, row_offset=512)
-                store.load(0, 1, fp8_w1)
-                store.load(0, 2, fp8_w2)
+                store.load(0, 1, torch.ones((256, 512), dtype=torch.float8_e4m3fn))
+                store.load(0, 2, torch.ones((512, 256), dtype=torch.float8_e4m3fn))
                 store.check_loaded()
 
         # Respect SGLANG_QUANT_ALLOW_DOWNCASTING opt-in via copy_with_check.
-        store_opt = ShardStore(
-            unit_layers=[0],
-            slot_numel=layout.slot_numel,
-            num_slots=2,
-            dtype=torch.float8_e4m3fn,
-            device=torch.device("cpu"),
-            dummy_load=False,
-        )
-        store_opt.add_unit(0, layout)
-        store_opt.group_rank = 0
-        store_opt._unit_offset = [0]
-        store_opt.shard = torch.zeros(layout.shard_numel, dtype=torch.float8_e4m3fn)
+        store_opt = _make_fp8_store(layout, group_rank=0)
         with patch(
             "sglang.srt.layers.parameter.envs.SGLANG_QUANT_ALLOW_DOWNCASTING.get",
             return_value=True,
@@ -1647,50 +1300,13 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
             _model_load_weights_direct,
         )
 
-        fake_tp = types.SimpleNamespace(
-            ranks=[0, 1, 2, 3], rank_in_group=0, world_size=4
-        )
-        fake_par = types.SimpleNamespace(tp_group=fake_tp, attn_tp_size=1)
-        with (
-            patch(
-                "sglang.srt.layers.communication.dense_dwdp.manager.get_parallel",
-                return_value=fake_par,
-            ),
-            patch("torch.distributed.new_group", return_value="fake_group"),
-            patch("torch.cuda.current_device", return_value=0),
-            patch(
-                "sglang.srt.layers.communication.dense_dwdp.manager.torch.device",
-                return_value=torch.device("cpu"),
-            ),
-            patch(
-                "sglang.srt.layers.communication.dense_dwdp.manager.get_group_rank_size",
-                return_value=(0, 1),
-            ),
-            patch(
-                "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.model_loader.utils.should_deepgemm_weight_requant_ue8m0",
-                return_value=False,
-            ),
-        ):
-            dwdp = DenseDwdp(
-                group_size=4,
-                mla_layers=[0],
-                dummy_load=False,
-            )
+        with _cpu_dwdp_env(fp8=True, group_rank_size=True):
+            dwdp = DenseDwdp(group_size=4, mla_layers=[0], dummy_load=False)
             model = nn.Module()
             model.sibling = nn.Linear(8, 8, bias=False)
             model.sibling.weight.data.fill_(3.0)
             model.owner = nn.Module()
-            model.owner.proj = _FakeLinear(
-                512,
-                256,
-                dtype=torch.float8_e4m3fn,
-                quant_method=_FakeFp8Method(),
-                with_scale=True,
-            )
+            model.owner.proj = _fp8_linear(512, 256)
             dwdp.mla.register(
                 0,
                 owner=model.owner,
@@ -1701,16 +1317,10 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
 
             # Complete initial startup load on the backing shard store.
             store = dwdp.mla._store
-            store.group = None
-            store.group_rank = 0
-            store._unit_offset = [0]
-            store.shard = torch.zeros(store.layouts[0].shard_numel, dtype=store.dtype)
+            _init_cpu_shard(store, group_rank=0)
             init_w = torch.ones((512, 256), dtype=torch.float8_e4m3fn)
             model.owner.proj.weight.weight_loader(model.owner.proj.weight, init_w)
-            with (
-                patch("torch.cuda.synchronize"),
-                patch("torch.distributed.barrier"),
-            ):
+            with patch("torch.cuda.synchronize"), patch("torch.distributed.barrier"):
                 dwdp.finish_load()
             self.assertTrue(dwdp.load_complete)
 
@@ -1721,6 +1331,11 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         sibling_before = model.sibling.weight.detach().clone()
         slot_before = store.slots.detach().clone()
         shard_before = store.shard.detach().clone()
+        zero_sibling = ("sibling.weight", torch.zeros_like(sibling_before))
+        zero_proj = (
+            "owner.proj.weight",
+            torch.zeros((512, 256), dtype=torch.float8_e4m3fn),
+        )
 
         updater = WeightUpdater(
             tp_rank=0,
@@ -1740,26 +1355,15 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
             self.assertEqual(
                 updater.load_rejection("begin_weight_update"), _ONLINE_UPDATE_ERROR
             )
-            # Direct online update via WeightUpdater must reject before mutation.
+            # Direct, standard tensor, disk, distributed, and IPC updates must reject before mutation.
             self.assertEqual(
                 updater.update_weights_from_tensor(
-                    [
-                        ("sibling.weight", torch.zeros_like(sibling_before)),
-                        (
-                            "owner.proj.weight",
-                            torch.zeros((512, 256), dtype=torch.float8_e4m3fn),
-                        ),
-                    ],
-                    load_format="direct",
+                    [zero_sibling, zero_proj], load_format="direct"
                 ),
                 (False, _ONLINE_UPDATE_ERROR),
             )
-            # Standard tensor / disk / distributed / IPC updates must reject before mutation.
             self.assertEqual(
-                updater.update_weights_from_tensor(
-                    [("sibling.weight", torch.zeros_like(sibling_before))],
-                    load_format=None,
-                ),
+                updater.update_weights_from_tensor([zero_sibling], load_format=None),
                 (False, _ONLINE_UPDATE_ERROR),
             )
             self.assertEqual(
@@ -1767,9 +1371,7 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
                 (False, _ONLINE_UPDATE_ERROR),
             )
             self.assertEqual(
-                updater.load_weights_from_distributed(
-                    [("sibling.weight", torch.zeros_like(sibling_before))]
-                ),
+                updater.load_weights_from_distributed([zero_sibling]),
                 (False, _ONLINE_UPDATE_ERROR),
             )
             self.assertEqual(
@@ -1780,16 +1382,7 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         # Direct bypass of WeightUpdater via _model_load_weights_direct must also
         # reject before mutating sibling or rotating slot storage.
         with self.assertRaisesRegex(RuntimeError, "Online weight updates"):
-            _model_load_weights_direct(
-                model,
-                [
-                    ("sibling.weight", torch.zeros_like(sibling_before)),
-                    (
-                        "owner.proj.weight",
-                        torch.zeros((512, 256), dtype=torch.float8_e4m3fn),
-                    ),
-                ],
-            )
+            _model_load_weights_direct(model, [zero_sibling, zero_proj])
 
         # Post-startup reload via DenseDwdp.check_can_load() or ShardStore.load()
         # must reject cleanly with _ONLINE_UPDATE_ERROR rather than mutating or
@@ -1797,10 +1390,7 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "Online weight updates"):
             dwdp.check_can_load()
         with self.assertRaisesRegex(RuntimeError, "Online weight updates"):
-            model.owner.proj.weight.weight_loader(
-                model.owner.proj.weight,
-                torch.zeros((512, 256), dtype=torch.float8_e4m3fn),
-            )
+            model.owner.proj.weight.weight_loader(model.owner.proj.weight, zero_proj[1])
 
         self.assertTrue(torch.equal(model.sibling.weight, sibling_before))
         self.assertTrue(
@@ -1816,20 +1406,9 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
 
         # Fp8LinearMethod.dense_dwdp_block_size() is the single source of truth
         # for block-FP8 DWDP compatibility (both config-level and layer-level).
-        with (
-            patch(
-                "sglang.kernels.ops.quantization.fp8_kernel.is_fp8_fnuz",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.model_loader.utils.should_deepgemm_weight_requant_ue8m0",
-                return_value=False,
-            ),
-        ):
+        with _fp8_env():
             qm_ok = _FakeFp8Method()
-            proj_ok = _FakeLinear(
-                512, 512, dtype=torch.float8_e4m3fn, quant_method=qm_ok, with_scale=True
-            )
+            proj_ok = _fp8_linear(512, 512, quant_method=qm_ok)
             self.assertEqual(qm_ok.dense_dwdp_block_size(None), (128, 128))
             self.assertEqual(qm_ok.dense_dwdp_block_size(proj_ok), (128, 128))
             self.assertEqual(_block_fp8_block_size(proj_ok), (128, 128))
@@ -1837,13 +1416,7 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
             # Static activation scheme (creates input_scale) must be rejected.
             qm_static = _FakeFp8Method()
             qm_static.quant_config = types.SimpleNamespace(activation_scheme="static")
-            proj_static = _FakeLinear(
-                512,
-                512,
-                dtype=torch.float8_e4m3fn,
-                quant_method=qm_static,
-                with_scale=True,
-            )
+            proj_static = _fp8_linear(512, 512, quant_method=qm_static)
             self.assertIsNone(qm_static.dense_dwdp_block_size(None))
             self.assertIsNone(_block_fp8_block_size(proj_static))
 
@@ -1853,17 +1426,15 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
             self.assertIsNone(qm_xpu.dense_dwdp_block_size(None))
 
     def test_deepseek_v3_dense_dwdp_excludes_first_k_dense_mlp_family(self):
-        import inspect
-
         from sglang.srt.models.deepseek_v2 import (
             DeepseekV2DecoderLayer,
             DeepseekV2Model,
         )
 
-        model_src = inspect.getsource(DeepseekV2Model.__init__)
-        layer_src = inspect.getsource(DeepseekV2DecoderLayer.__init__)
-        self.assertNotIn("dense_mlp", model_src)
-        self.assertNotIn("dense_mlp", layer_src)
+        self.assertNotIn("dense_mlp", inspect.getsource(DeepseekV2Model.__init__))
+        self.assertNotIn(
+            "dense_mlp", inspect.getsource(DeepseekV2DecoderLayer.__init__)
+        )
 
     def test_dwdp_managed_block32_fp8_sets_power_of_two_on_b200_deepgemm(self):
         # On B200 with DeepGEMM UE8M0 enabled, [32, 32] block-FP8 scales must
@@ -1872,12 +1443,10 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
 
         for scale_val, expected_pot in ((0.5, True), (0.75, False)):
             with self.subTest(scale_val=scale_val):
-                proj = _FakeLinear(
+                proj = _fp8_linear(
                     256,
                     256,
-                    dtype=torch.float8_e4m3fn,
                     quant_method=_FakeFp8Method(weight_block_size=(32, 32)),
-                    with_scale=True,
                     scale_block=(32, 32),
                 )
                 proj.weight_scale_inv.data.fill_(scale_val)
