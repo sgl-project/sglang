@@ -25,16 +25,33 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 logger = logging.getLogger(__name__)
 
-VALIDATED_ARCHITECTURES = frozenset(
-    {
-        "GptOssForCausalLM",  # gpt-oss-120b, B300 TP1: KV +12.4%, GSM8K unchanged
-        "Qwen3NextForCausalLM",  # Qwen3-Next-80B, B300 TP1: KV +30.2%, GSM8K unchanged
-        "GlmMoeDsaForCausalLM",  # GLM-5 FP8, GB300 TP4: KV +6.6% vs the default fraction
-        "KimiK31ForConditionalGeneration",  # K3.1-Pro + DFlash, B300 TP8: KV 2.0x vs mf 0.85
-        "DeepseekV3ForCausalLM",  # DeepSeek-V3, B300 TP4, breakable prefill graphs: KV +17%
-        "MuseSparkForConditionalGeneration",  # GB300 TP4/EP4 + DFlash2: KV 1.75x vs mf 0.8
-    }
-)
+
+class ValidatedModelParallelism(msgspec.Struct, frozen=True):
+    """Parallelism dimensions validated for a model architecture beyond TP + EP in (1, TP)."""
+
+    attn_dp: bool = False
+    dcp: bool = False
+    arbitrary_ep: bool = False
+
+
+VALIDATED_MODELS: dict[str, ValidatedModelParallelism] = {
+    # gpt-oss-120b, B300 TP1: KV +12.4%, GSM8K unchanged
+    "GptOssForCausalLM": ValidatedModelParallelism(),
+    # Qwen3-Next-80B, B300 TP1 (+ DP attention): KV +30.2%, GSM8K unchanged
+    "Qwen3NextForCausalLM": ValidatedModelParallelism(attn_dp=True),
+    # GLM-5 FP8, GB300 TP4: KV +6.6% vs the default fraction
+    "GlmMoeDsaForCausalLM": ValidatedModelParallelism(),
+    # K3.1-Pro + DFlash, B300 TP8 (+ DCP, DP attention, arbitrary EP): KV 2.0x vs mf 0.85
+    "KimiK31ForConditionalGeneration": ValidatedModelParallelism(
+        attn_dp=True, dcp=True, arbitrary_ep=True
+    ),
+    # DeepSeek-V3, B300 TP4, breakable prefill graphs: KV +17%
+    "DeepseekV3ForCausalLM": ValidatedModelParallelism(),
+    # GB300 TP4/EP4 + DFlash2: KV 1.75x vs mf 0.8
+    "MuseSparkForConditionalGeneration": ValidatedModelParallelism(),
+}
+
+VALIDATED_ARCHITECTURES = frozenset(VALIDATED_MODELS)
 
 VALIDATED_SPECULATIVE_ALGORITHMS = frozenset(
     {
@@ -135,22 +152,28 @@ def _inputs_from(server_args: Any) -> AutoKVSizingInputs:
 def _allowlist_miss(inputs: AutoKVSizingInputs) -> Optional[str]:
     if not inputs.is_datacenter_blackwell:
         return "the GPU is not a datacenter Blackwell (SM 10.x)"
-    if inputs.attn_dp_size != 1:
-        return "DP attention is not validated"
     if inputs.pp_size != 1:
         return "pipeline parallelism is not validated"
-    if inputs.dcp_size != 1:
-        return "decode context parallelism is not validated"
-    if inputs.ep_size not in (1, inputs.tp_size):
-        return "expert parallelism different from TP is not validated"
     if inputs.disaggregation_mode != "null":
         return "PD disaggregation is not validated"
     if inputs.nnodes != 1:
         return "multi-node serving is not validated"
     if inputs.enable_unified_memory:
         return "unified memory is not validated"
-    if not any(a in VALIDATED_ARCHITECTURES for a in inputs.architectures):
+    architecture = next(
+        (a for a in inputs.architectures if a in VALIDATED_MODELS), None
+    )
+    if architecture is None:
         return f"architecture {'/'.join(inputs.architectures) or '?'} is not validated"
+    allowed = VALIDATED_MODELS[architecture]
+    if inputs.attn_dp_size != 1 and not allowed.attn_dp:
+        return f"DP attention is not validated for {architecture}"
+    if inputs.dcp_size != 1 and not allowed.dcp:
+        return f"decode context parallelism is not validated for {architecture}"
+    if inputs.ep_size not in (1, inputs.tp_size) and not allowed.arbitrary_ep:
+        return (
+            f"expert parallelism different from TP is not validated for {architecture}"
+        )
     if inputs.speculative_algorithm not in VALIDATED_SPECULATIVE_ALGORITHMS:
         return f"speculative algorithm {inputs.speculative_algorithm} is not validated"
     return None
