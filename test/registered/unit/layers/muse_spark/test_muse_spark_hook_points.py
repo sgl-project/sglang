@@ -243,6 +243,7 @@ class TestMoESteps(CustomTestCase):
             router_input=Mock(return_value=(False, "router_in")),
             expert_input=Mock(return_value=expert_in),
             route=Mock(return_value=("logits", "scores", "ids", "packed")),
+            _routing_metadata=Mock(return_value="meta"),
             _run_local_experts=Mock(return_value="out"),
         )
         with (
@@ -261,12 +262,14 @@ class TestMoESteps(CustomTestCase):
         moe.route.assert_called_once_with(
             hidden, "router_in", use_split2=False, router_logits=None
         )
+        moe._routing_metadata.assert_called_once_with("packed")
         moe._run_local_experts.assert_called_once_with(
             expert_in,
             "scores",
             "ids",
             prepared_input=None,
             packed_topk_ids="packed",
+            routing_metadata="meta",
             ar_workspace="ws",
             pre_normed=False,
         )
