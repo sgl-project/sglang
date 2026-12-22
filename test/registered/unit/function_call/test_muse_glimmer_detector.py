@@ -189,6 +189,34 @@ class TestMuseGlimmerDetector(CustomTestCase):
                     )
                     self.assert_streaming_matches(text)
 
+    def test_suffix_on_a_bare_tool_name(self):
+        """Muse can append a parameter, a verb or nothing to a bare name."""
+        sibling = [Tool(type="function", function=Function(name="get_weather.daily"))]
+        for emitted, extra, expected in (
+            ("get_weather.city", [], ["get_weather"]),
+            ("get_weather.fetch", [], ["get_weather"]),
+            ("get_weather.", [], ["get_weather"]),
+            ("get_weather.daily", sibling, ["get_weather.daily"]),
+            # This may mean a sibling that does not exist, not the bare tool.
+            ("get_weather.weekly", sibling, []),
+            ("get_weather.get_weather", sibling, ["get_weather"]),
+        ):
+            with self.subTest(emitted=emitted, siblings=len(extra)):
+                tools = self.tools + extra
+                text = f" to={emitted}<|message|>{atem(emitted, city='Paris')}"
+                for choice in ("auto", ToolChoice(function={"name": "get_weather"})):
+                    named = choice != "auto"
+                    want = [n for n in expected if not named or n == "get_weather"]
+                    parser = FunctionCallParser(tools, "muse", tool_choice=choice)
+                    calls = parser.parse_non_stream(text)[1]
+                    self.assertEqual([c.name for c in calls], want)
+                    parser = FunctionCallParser(tools, "muse", tool_choice=choice)
+                    streamed = [
+                        c for ch in text for c in parser.parse_stream_chunk(ch)[1]
+                    ]
+                    streamed.extend(parser.parse_stream_end()[1])
+                    self.assertEqual(streamed, calls)
+
     def test_parameter_value_typing(self):
         """``allow_non_json: True`` — JSON literals decode, bare strings do not."""
         invoke = (

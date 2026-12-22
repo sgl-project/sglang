@@ -54,13 +54,19 @@ def _decode_value(raw: str):
 
 
 def _normalize_name(emitted: str, registered: Set[str]) -> str:
-    """Strip the chat template's doubled namespace."""
+    """Map ``Bash.Bash``, ``Bash.command`` or ``Bash.`` to a declared ``Bash``.
+
+    Muse can treat a bare tool name as a namespace and add a suffix of its own.
+    Next to a declared ``Bash.run``, only the doubled form is unambiguous.
+    """
     if not registered or emitted in registered:
         return emitted
-    if "." not in emitted:
-        return emitted
-    head, _, tail = emitted.partition(".")
-    if head == tail and head in registered:
+    head, dot, tail = emitted.partition(".")
+    if (
+        dot
+        and head in registered
+        and (head == tail or not any(n.startswith(f"{head}.") for n in registered))
+    ):
         return head
     # Matching the last component alone can route a call to another namespace.
     return emitted
