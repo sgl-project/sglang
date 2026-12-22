@@ -78,6 +78,7 @@ from sglang.srt.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
     narrow_padded_param_and_loaded_weight,
 )
+from sglang.srt.models.utils import configure_eagle3_capture
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -202,7 +203,8 @@ def rmsnorm_apply_kernel_serial(
 
 @debug_kernel_api
 def rms_sumsq_serial(x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
-    assert x1.is_cuda and x2.is_cuda
+    # Triton kernels: CUDA/ROCm tensors report is_cuda; triton-xpu runs them on XPU.
+    assert all(t.is_cuda or t.is_xpu for t in (x1, x2))
     B, D1 = x1.shape
     B2, D2 = x2.shape
     assert B == B2
@@ -249,7 +251,7 @@ def rms_apply_serial(
     tp_world: int = 1,
     eps: float = 1e-5,
 ) -> torch.Tensor:
-    assert x1.is_cuda and x2.is_cuda and w1.is_cuda and w2.is_cuda and sum_sq.is_cuda
+    assert all(t.is_cuda or t.is_xpu for t in (x1, x2, w1, w2, sum_sq))
     B, D1 = x1.shape
     B2, D2 = x2.shape
     assert B == B2
@@ -1064,16 +1066,7 @@ class MiniMaxM2ForCausalLM(nn.Module):
         if not get_parallel().pp_group.is_last_rank:
             return
 
-        self.capture_aux_hidden_states = True
-        if layer_ids is None:
-            num_layers = self.config.num_hidden_layers
-            self.model.layers_to_capture = [
-                2,
-                num_layers // 2,
-                num_layers - 3,
-            ]  # Specific layers for EAGLE3 support
-        else:
-            self.model.layers_to_capture = [val + 1 for val in layer_ids]
+        configure_eagle3_capture(self, layer_ids)
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight

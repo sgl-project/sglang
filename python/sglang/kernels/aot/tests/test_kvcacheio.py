@@ -15,12 +15,12 @@ from sgl_kernel.kvcacheio import (
     transfer_kv_per_layer_mla,
 )
 
-from sglang.srt.utils import get_cuda_version, is_hip
+from sglang.srt.utils import get_cuda_version, is_hip, is_sail
 
-# Skip entire module on CUDA 13.x — segfaults in transfer_kv kernel.
+# The CUDA 13 transfer_kv crash does not affect the SAIL backend.
 # Reference failure: https://github.com/sgl-project/sglang/actions/runs/24600433057/job/71938317621?pr=23119
 pytestmark = pytest.mark.skipif(
-    get_cuda_version()[0] >= 13,
+    get_cuda_version()[0] >= 13 and not is_sail(),
     reason="test_kvcacheio segfaults on CUDA 13.x (sgl-kernel bug)",
 )
 
