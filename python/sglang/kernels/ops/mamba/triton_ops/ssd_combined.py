@@ -10,7 +10,6 @@
 
 import torch
 import triton
-from einops import rearrange
 from packaging import version
 
 from .ssd_bmm import _bmm_chunk_fwd
@@ -144,12 +143,10 @@ def _mamba_chunk_scan_combined_fwd(
     #   of the previous chunk. This implies that the first chunk of states is either 0
     #   or equal to init_states of the first example.
     states, final_states = _state_passing_fwd(
-        rearrange(states, "... p n -> ... (p n)"),
+        states.flatten(-2),
         dA_cumsum,
         initial_states=(
-            rearrange(initial_states, "... p n -> ... (p n)")
-            if initial_states is not None
-            else None
+            initial_states.flatten(-2) if initial_states is not None else None
         ),
         seq_idx=seq_idx,
         chunk_size=chunk_size,
@@ -157,9 +154,8 @@ def _mamba_chunk_scan_combined_fwd(
         is_cont_batched=cu_seqlens is not None,
         chunk_offsets=chunk_offsets,
     )
-    states, final_states = (
-        rearrange(t, "... (p n) -> ... p n", n=dstate) for t in [states, final_states]
-    )
+    states = states.unflatten(-1, (headdim, dstate))
+    final_states = final_states.unflatten(-1, (headdim, dstate))
 
     # 4. Compute batched matrix multiply for C_j^T B_i terms
     CB = _bmm_chunk_fwd(C, B, chunk_size, seq_idx=seq_idx, output_dtype=torch.float32)

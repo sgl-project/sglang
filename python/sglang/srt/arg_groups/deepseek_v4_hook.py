@@ -30,7 +30,7 @@ from sglang.srt.runtime_context import (
     derive_attn_tp_size,
     get_platform,
 )
-from sglang.srt.utils.device import is_gfx95_supported, is_npu
+from sglang.srt.utils.device import is_gfx95_supported, is_gfx1250_supported, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -494,13 +494,20 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             and not (
                 cfg.attn_dp_size == cfg.tp_size
                 and cfg.attn_cp_size == 1
+                and (get_platform().is_cuda or get_platform().is_hip)
                 and (
-                    (get_platform().is_hip and cfg.moe_a2a_backend == "none")
+                    cfg.moe_a2a_backend == "none"
                     or (
                         get_platform().is_cuda
                         # Both MegaMoE backends route each rank's own tail rows.
-                        and cfg.moe_a2a_backend
-                        in ("none", "megamoe", "flashinfer_megamoe")
+                        and cfg.moe_a2a_backend in ("megamoe", "flashinfer_megamoe")
+                    )
+                    # On ROCm aiter MegaMoEv2 gathers every DP count; MegaMoEGfx1250
+                    # does not.
+                    or (
+                        get_platform().is_hip
+                        and cfg.moe_a2a_backend == "megamoe"
+                        and not is_gfx1250_supported()
                     )
                 )
             ),
