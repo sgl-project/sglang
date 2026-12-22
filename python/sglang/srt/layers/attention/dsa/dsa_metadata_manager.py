@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
-from functools import partial
+from functools import cache, partial
 from typing import TYPE_CHECKING
 
+from sglang.kernels.jit import warmup
 from sglang.kernels.ops.attention.dsa.metadata import (
     fused_dsa_decode_metadata,
     fused_dsa_draft_extend_metadata,
@@ -32,6 +33,100 @@ def kpool_metadata_fusion_supported(kpool, page_size, topk):
     return (
         kpool > 1 and page_size == 64 and page_size % kpool == 0 and topk % kpool == 0
     )
+
+
+def select_dsa_metadata_copy_keys(
+    num_steps: int,
+    *,
+    draft_chain: bool,
+    kpool_fusion: bool,
+    shares_step_metadata: bool,
+    has_real_page_table: bool,
+    has_flashmla: bool,
+) -> tuple[tuple, ...]:
+    """Return the multi and single DECODE keys for normal replay."""
+    if num_steps < 2:
+        return ()
+    flags = (has_real_page_table, has_flashmla)
+    if (
+        num_steps > 3
+        and not draft_chain
+        and not kpool_fusion
+        and not shares_step_metadata
+    ):
+        return (flags, (0, *flags)) if num_steps > 4 else (flags,)
+    return ((0, *flags),)
+
+
+@cache
+def _metadata_copy_warmup_builder(key: tuple):
+    from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (
+        _jit_fused_metadata_copy_module,
+        _jit_fused_metadata_copy_multi_module,
+    )
+
+    return partial(
+        _jit_fused_metadata_copy_multi_module
+        if len(key) == 2
+        else _jit_fused_metadata_copy_module,
+        *key,
+    )
+
+
+def prewarm_dsa_metadata_copy(model_runner) -> None:
+    """Queue the DSA fused metadata copy JIT modules this runner will replay."""
+    from sglang.srt.configs.model_config import (
+        get_dsa_index_kpool,
+        get_dsa_index_topk,
+        is_deepseek_dsa,
+    )
+    from sglang.srt.runtime_context import (
+        attention_backends,
+        get_exec,
+        get_schedule,
+        get_spec,
+    )
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    if not is_cuda() or model_runner.device != "cuda":
+        return
+    hf_config = model_runner.model_config.hf_config
+    spec = get_spec()
+    draft_backends = (
+        {spec.speculative_draft_attention_backend}
+        if spec.speculative_draft_attention_backend is not None
+        else set(attention_backends())
+    )
+    num_steps = spec.speculative_num_steps or 0
+    if (
+        not SpeculativeAlgorithm.from_string(spec.speculative_algorithm).is_eagle()
+        or not is_deepseek_dsa(hf_config)
+        or "dsa" not in draft_backends
+        or get_exec().graph.disable_cuda_graph
+        or num_steps < 2
+    ):
+        return
+
+    index_kpool = get_dsa_index_kpool(hf_config)
+    page_size = get_schedule().page_size // index_kpool
+    draft_chain = (
+        bool(hf_config.dsa_draft_attends_to_own_chain)
+        if hasattr(hf_config, "dsa_draft_attends_to_own_chain")
+        else False
+    )
+    kpool_fusion = kpool_metadata_fusion_supported(
+        index_kpool, page_size, get_dsa_index_topk(hf_config)
+    )
+    keys = select_dsa_metadata_copy_keys(
+        num_steps,
+        draft_chain=draft_chain,
+        kpool_fusion=kpool_fusion,
+        shares_step_metadata=num_steps >= 3 and not draft_chain and not kpool_fusion,
+        has_real_page_table=page_size > 1,
+        has_flashmla=get_exec().kernel.dsa_decode_backend == "flashmla_kv",
+    )
+    for key in keys:
+        warmup.submit(_metadata_copy_warmup_builder(key))
 
 
 class DSAMetadataManagementMixin:

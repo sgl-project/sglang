@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import cache, partial
 from typing import Optional
 
 import torch
@@ -91,6 +92,15 @@ def _jit_topk_v2_module(
     )
 
 
+@cache
+def topk_v2_warmup_builder(
+    deterministic: bool = False,
+    bf16_scores: bool = False,
+    trigger_at_entry: bool = False,
+):
+    return partial(_jit_topk_v2_module, deterministic, bf16_scores, trigger_at_entry)
+
+
 @cache_once
 def _jit_topk_bf16_small_module():
     args = make_cpp_args(is_arch_support_pdl())
@@ -167,7 +177,7 @@ def plan_topk_v2(
                              prefer the cluster implementation.
                              Negative number means internal heuristic.
     """
-    module = _jit_topk_v2_module()
+    module = _jit_topk_v2_module(False, False, False)
     bs = seq_lens.shape[0]
     metadata = (
         seq_lens.new_empty(bs + 1, _PLAN_METADATA_INTS_PER_BATCH)
@@ -187,7 +197,7 @@ def topk_v2_plan_is_written(seq_lens: torch.Tensor) -> bool:
         dtype=torch.int32,
         device=seq_lens.device,
     )
-    _jit_topk_v2_module().topk_plan(seq_lens, probe, -1)
+    _jit_topk_v2_module(False, False, False).topk_plan(seq_lens, probe, -1)
     return probe[0, 1].item() != -1
 
 
@@ -225,7 +235,7 @@ def topk_transform_ragged_v2(
             row_starts,
         )
         return
-    module = _jit_topk_v2_module(deterministic, scores.dtype == torch.bfloat16)
+    module = _jit_topk_v2_module(deterministic, scores.dtype == torch.bfloat16, False)
     module.topk_transform_ragged(scores, seq_lens, row_starts, out_offsets, out_indices)
 
 
@@ -281,7 +291,7 @@ def topk_transform_candidates_v2(
     if cluster_size is None:
         rows = seq_lens.shape[0]
         cluster_size = 0 if row_starts is not None else _candidates_cluster_size(rows)
-    _jit_topk_v2_module(deterministic).topk_transform_candidates(
+    _jit_topk_v2_module(deterministic, False, False).topk_transform_candidates(
         scores,
         seq_lens,
         row_starts,
@@ -318,7 +328,7 @@ def topk_transform_paged_candidates_v2(
 
     NOTE: ``scores`` is written in place as for the ragged entry point.
     """
-    _jit_topk_v2_module(deterministic).topk_transform_candidates_paged(
+    _jit_topk_v2_module(deterministic, False, False).topk_transform_candidates_paged(
         scores,
         seq_lens,
         row_starts,
@@ -396,7 +406,7 @@ def topk_transform_paged_v2(
             metadata,
         )
         return
-    module = _jit_topk_v2_module(deterministic, trigger_at_entry=trigger_at_entry)
+    module = _jit_topk_v2_module(deterministic, False, trigger_at_entry)
     module.topk_transform_paged(
         scores,
         seq_lens,
@@ -426,7 +436,7 @@ def topk_transform_kpool_v2(
     ``metadata`` is :func:`plan_topk_v2` over ``pool_lens``. The kernel reads it
     before its PDL wait, so plan before launching the kernel that writes ``scores``.
     """
-    _jit_topk_v2_module().topk_transform_kpool(
+    _jit_topk_v2_module(False, False, False).topk_transform_kpool(
         scores,
         pool_lens,
         token_seq_lens,
@@ -458,7 +468,7 @@ def topk_transform_kpool_ragged_v2(
 
     NOTE: ``scores`` is written in place, as in :func:`topk_transform_ragged_v2`.
     """
-    _jit_topk_v2_module().topk_transform_kpool_ragged(
+    _jit_topk_v2_module(False, False, False).topk_transform_kpool_ragged(
         scores,
         pool_lens,
         row_starts,
@@ -503,7 +513,7 @@ def topk_transform_packed_v2(
     pass a view with overlapping rows.
     ``seq_lens`` entries must be NON-NEGATIVE, as for the paged entry point.
     """
-    module = _jit_topk_v2_module(deterministic)
+    module = _jit_topk_v2_module(deterministic, False, False)
     module.topk_transform_packed(
         scores,
         seq_lens,
