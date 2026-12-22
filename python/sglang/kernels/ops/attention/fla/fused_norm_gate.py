@@ -344,8 +344,9 @@ class LayerNormGatedFunction(torch.autograd.Function):
     ):
         x_shape_og = x.shape
         g_shape_og = g.shape
-        # reshape input data into 2D tensor
-        x = x.reshape(-1, x.shape[-1])
+        # The Triton kernels index x, residual, and the aliased output with a
+        # packed row stride. Materialize non-contiguous views before launch.
+        x = x.reshape(-1, x.shape[-1]).contiguous()
         # A column slice of a fused projection can't be viewed as [rows, D];
         # pass its strides instead of copying.
         g_strided = None
@@ -363,7 +364,7 @@ class LayerNormGatedFunction(torch.autograd.Function):
             g = g.reshape(-1, g.shape[-1]).contiguous()
         if residual is not None:
             assert residual.shape == x_shape_og
-            residual = residual.reshape(-1, residual.shape[-1])
+            residual = residual.reshape(-1, residual.shape[-1]).contiguous()
         residual_dtype = (
             residual.dtype
             if residual is not None

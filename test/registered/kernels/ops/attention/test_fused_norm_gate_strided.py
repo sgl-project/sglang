@@ -134,6 +134,66 @@ def test_strided_gate_launches_no_copy():
     assert kernels and not any("copy" in k for k in kernels), kernels
 
 
+@pytest.mark.parametrize("hidden_size", [128, 1024])
+@torch.inference_mode()
+def test_strided_x_matches_contiguous_without_touching_siblings(hidden_size):
+    torch.manual_seed(hidden_size)
+    tokens = 8
+    parent = torch.randn(tokens, 2 * hidden_size, device="cuda", dtype=torch.bfloat16)
+    sibling_before = parent[:, hidden_size:].clone()
+    x = parent[:, :hidden_size]
+    gate = torch.randn(tokens, hidden_size, device="cuda", dtype=torch.bfloat16)
+    norm = FusedRMSNormGated(
+        hidden_size,
+        eps=1e-6,
+        activation="swish",
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    torch.nn.init.normal_(norm.weight, 1.0, 0.1)
+
+    expected = norm(x.contiguous().clone(), gate.clone())
+    actual = norm(x, gate)
+    torch.cuda.synchronize()
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(parent[:, hidden_size:], sibling_before, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("hidden_size", [128, 1024])
+@torch.inference_mode()
+def test_strided_residual_matches_contiguous(hidden_size):
+    torch.manual_seed(hidden_size + 1)
+    tokens = 8
+    x = torch.randn(tokens, hidden_size, device="cuda", dtype=torch.bfloat16)
+    gate = torch.randn(tokens, hidden_size, device="cuda", dtype=torch.bfloat16)
+    residual_parent = torch.randn(
+        tokens, 2 * hidden_size, device="cuda", dtype=torch.bfloat16
+    )
+    sibling_before = residual_parent[:, hidden_size:].clone()
+    residual = residual_parent[:, :hidden_size]
+    norm = FusedRMSNormGated(
+        hidden_size,
+        eps=1e-6,
+        activation="swish",
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    torch.nn.init.normal_(norm.weight, 1.0, 0.1)
+
+    expected = norm(
+        x.clone(), gate.clone(), residual=residual.contiguous().clone(), prenorm=True
+    )
+    actual = norm(x.clone(), gate.clone(), residual=residual, prenorm=True)
+    torch.cuda.synchronize()
+
+    for actual_tensor, expected_tensor in zip(actual, expected):
+        torch.testing.assert_close(actual_tensor, expected_tensor, rtol=0, atol=0)
+    torch.testing.assert_close(
+        residual_parent[:, hidden_size:], sibling_before, rtol=0, atol=0
+    )
+
+
 if __name__ == "__main__":
     import sys
 
