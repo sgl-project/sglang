@@ -28,18 +28,20 @@ from sglang.srt.live_update.cuda_graph.recording import (
     OpSite,
     RegionDispatch,
     TensorMeta,
-    _freeze_value,
-    _Unfreezable,
-    materialize_value,
-    region_dispatch,
-    scratch_value,
-    stage_signature,
 )
 from sglang.srt.live_update.cuda_graph.recording import (
     _argument_signature as _argument_signature,
 )
 from sglang.srt.live_update.cuda_graph.recording import (
-    _map_argument as _map_argument,
+    _freeze_value,
+)
+from sglang.srt.live_update.cuda_graph.recording import _map_argument as _map_argument
+from sglang.srt.live_update.cuda_graph.recording import (
+    _Unfreezable,
+    materialize_value,
+    region_dispatch,
+    scratch_value,
+    stage_signature,
 )
 from sglang.srt.live_update.cuda_graph.region_record import (
     _SEGMENTS,
@@ -210,6 +212,7 @@ class GraphRegistry:
                                 region_calls,
                                 begin=self._begin_unary,
                                 observe_gate=self._observe_gate,
+                                observe_link=self._observe_link,
                             ),
                         )
                     )
@@ -226,23 +229,46 @@ class GraphRegistry:
 
     def _begin_unary(self, key, method, count, fn, arg):
         """Observe the original call without wrapping it or retaining its input."""
+        from sglang.srt.live_update.cuda_graph.forward import return_op
+        from sglang.srt.live_update.cuda_graph.forward_region import region_name
+
+        self._observe_link(region_name(key), method, count, fn, arg, return_op(key))
+
+    def _observe_link(self, name, method, count, fn, arg, slot=None):
         if (
-            fn is not method
-            or self._suspended
+            self._suspended
             or _GLOBAL_SUSPENDED
-            or self._record_depth
             or not torch.cuda.is_current_stream_capturing()
-            or not self._supported_activation(arg)
         ):
             return
         graph = driver.capturing_graph(torch.cuda.current_stream().cuda_stream)
         if graph is None:
             return
-        from sglang.srt.live_update.cuda_graph.forward import return_op
-        from sglang.srt.live_update.cuda_graph.forward_region import region_name
-
-        self._unary_starts[int(graph), return_op(key)] = (
-            region_name(key),
+        gid = int(graph)
+        index = gid, slot or name
+        if (
+            self._record_depth
+            or not self._supported_activation(arg)
+            or fn is not method
+        ):
+            self._pending_errors.setdefault(gid, {})[name] = (
+                "unsupported unary boundary"
+            )
+            return
+        if not count:
+            start = self._unary_starts.pop(index, None)
+            if start is None:
+                self._pending_errors.setdefault(gid, {})[name] = (
+                    "missing unary producer"
+                )
+            else:
+                self._finish_region(graph, start, arg)
+            return
+        if index in self._unary_starts:
+            self._pending_errors.setdefault(gid, {})[name] = "ambiguous unary producer"
+            return
+        self._unary_starts[index] = (
+            name,
             count,
             (_freeze_value(arg),),
             {int(n) for n in driver.nodes(graph)},

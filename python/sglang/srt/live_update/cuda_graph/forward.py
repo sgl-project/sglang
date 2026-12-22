@@ -7,6 +7,7 @@ buffer. No model forward, staged Python code or collective runs in the probe.
 from __future__ import annotations
 
 import ast
+import copy
 import dis
 import math
 from collections import Counter
@@ -332,9 +333,55 @@ def forward_swaps(key, old, new, entries):
         return [post_logits_swap(old, new, entries)]
     if not return_candidate(key):
         raise GraphUpdateRefused("unsupported forward source")
+    return _map_method(key, ast.parse(old), ast.parse(new), entries)
+
+
+def source_swaps(keys, old, new, entries):
+    """Map one file atomically. Never hide a change to an unselected method."""
+    keys = tuple(keys)
+    if len(keys) == 1:
+        return forward_swaps(keys[0], old, new, entries)
+    if (
+        not keys
+        or len(set(keys)) != len(keys)
+        or len({k.partition("::")[0] for k in keys}) != 1
+        or not all(return_candidate(k) for k in keys)
+    ):
+        raise GraphUpdateRefused("ambiguous forward source group")
+    before, after = ast.parse(old), ast.parse(new)
+    # Substitute only the requested method bodies. Signatures, decorators,
+    # module state and unselected methods must be identical across versions.
+    bodies = {}
+    for key in keys:
+        fn = _forward_body(after, key)
+        bodies[key] = fn.body
+        fn.body = _forward_body(before, key).body
+    if ast.dump(before) != ast.dump(after):
+        raise GraphUpdateRefused("uncovered edit in forward source group")
+    mappings = []
+    for key in keys:
+        # Per-method matchers remove recognized statements in place. Work on
+        # isolated pairs so a successful probe cannot mask a sibling edit.
+        left = _forward_body(before, key)
+        right = copy.copy(left)
+        right.body = bodies[key]
+        trees = []
+        for method in (left, right):
+            cls = ast.ClassDef(
+                name=key.split("::")[1].split(".")[0],
+                bases=[],
+                keywords=[],
+                body=[method],
+                decorator_list=[],
+            )
+            trees.append(ast.Module(body=[cls], type_ignores=[]))
+        mappings.extend(_map_method(key, *trees, entries))
+    return mappings
+
+
+def _map_method(key, before, after, entries):
     from sglang.srt.live_update.cuda_graph.forward_region import forward_region_swaps
 
-    before, after = ast.parse(old), ast.parse(new)
     regions = forward_region_swaps(
         key,
         before,

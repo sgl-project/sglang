@@ -100,8 +100,33 @@ def _gate_window(code):
 _INPLACE = {name + "_" for name in _UNARY}
 
 
-def region_calls(key, code, begin, observe_gate):
-    handlers = unary_calls(key, code, begin)
+def unary_calls(key, code, begin, observe_link=None):
+    windows = _unary_windows(code)
+    terminal = next(windows, None)
+    if terminal is None:
+        return {}
+    consumer, receiver, count = terminal
+    handlers = {consumer: functools.partial(begin, key, receiver, count)}
+    if observe_link is not None:
+        # A consumer's receiver closes the preceding region and starts the
+        # next one. Identify each link by distance from the return, not by
+        # source line or instruction offsets (both change on subsequent edits).
+        for depth, (offset, method, count) in enumerate(windows, 1):
+            name = link_name(key, depth)
+            previous = handlers[consumer]
+
+            def close(fn, arg, name=name, receiver=receiver, previous=previous):
+                observe_link(name, receiver, 0, fn, arg)
+                previous(fn, arg)
+
+            handlers[consumer] = close
+            handlers[offset] = functools.partial(observe_link, name, method, count)
+            consumer, receiver = offset, method
+    return handlers
+
+
+def region_calls(key, code, begin, observe_gate, observe_link=None):
+    handlers = unary_calls(key, code, begin, observe_link)
     window = _gate_window(code)
     if window is None:
         return handlers
@@ -120,10 +145,14 @@ def region_calls(key, code, begin, observe_gate):
     return handlers
 
 
-def unary_calls(key, code, begin):
-    """Arm only y = x.unary(); [y.unary_(); ...]; return y."""
+def link_name(key, depth):
+    return f"sglang.link:{key}:{depth}"
+
+
+def _unary_windows(code):
+    """Walk consecutive allocating calls backwards along the returned value."""
     if not _UNARY.keys() & set(code.co_names):
-        return {}
+        return
     ops = list(dis.get_instructions(code))
     if (
         len(ops) < 6
@@ -131,12 +160,11 @@ def unary_calls(key, code, begin):
         or ops[-2].opname != "LOAD_FAST"
         or sum(op.opname.startswith("RETURN_") for op in ops) != 1
     ):
-        return {}
+        return
     target = ops[-2].argval
     end = len(ops) - 2
-    for count in range(1, _LIMIT + 1):
-        if end < 4:
-            break
+    count = 1
+    while end >= 4 and count <= _LIMIT:
         load, attr, call, store = ops[end - 4 : end]
         if (
             load.opname != "LOAD_FAST"
@@ -150,8 +178,9 @@ def unary_calls(key, code, begin):
                 op.is_jump_target for op in ops[end - 3 :]
             ):
                 break
-            method = getattr(torch.Tensor, attr.argval)
-            return {call.offset: functools.partial(begin, key, method, count)}
+            yield call.offset, getattr(torch.Tensor, attr.argval), count
+            target, end, count = load.argval, end - 4, 1
+            continue
         if (
             store.opname != "POP_TOP"
             or load.argval != target
@@ -160,7 +189,7 @@ def unary_calls(key, code, begin):
         ):
             break
         end -= 4
-    return {}
+        count += 1
 
 
 def _tail(fn):
@@ -173,9 +202,12 @@ def _tail(fn):
         or sum(isinstance(n, ast.Return) for n in ast.walk(fn)) != 1
     ):
         return None
-    target = ret.value.id
+    return _segment(body, len(body) - 1, ret.value.id)
+
+
+def _segment(body, end, target):
     suffix = []
-    for i in range(len(body) - 2, max(-1, len(body) - 2 - _LIMIT), -1):
+    for i in range(end - 1, max(-1, end - 1 - _LIMIT), -1):
         stmt = body[i]
         if not isinstance(stmt, (ast.Assign, ast.Expr)):
             break
@@ -202,6 +234,15 @@ def _tail(fn):
             break
         suffix.append(name[:-1])
     return None
+
+
+def _linear(fn):
+    parts = []
+    current = _tail(fn)
+    while current:
+        parts.append(current)
+        current = _segment(fn.body, current[0], current[1])
+    return parts
 
 
 def _gate_body(fn):
@@ -289,6 +330,40 @@ def _launchers(names):
 
 def forward_region_swaps(key, before, after, old_fn, new_fn, entries, parent):
     """Remove only proven edits, then compare everything else before probing."""
+    left, right = _linear(old_fn), _linear(new_fn)
+    if len(left) == len(right) and any(
+        a[3] != b[3] for a, b in zip(left[1:], right[1:])
+    ):
+        # The links are ordered from the return towards the input. Deleting
+        # from the end keeps both sets of source offsets valid.
+        names = [region_name(key)] + [link_name(key, i) for i in range(1, len(left))]
+        changes = []
+        for name, old, new in zip(names, left, right):
+            if old[1:3] != new[1:3]:
+                raise GraphUpdateRefused("changed linear region boundaries")
+            if old[3] != new[3]:
+                changes.append((name, old[3], new[3]))
+                del old_fn.body[old[0] : old[0] + len(old[3])]
+                del new_fn.body[new[0] : new[0] + len(new[3])]
+        if ast.dump(before) != ast.dump(after):
+            raise GraphUpdateRefused("edit outside linear regions")
+        for entry in entries:
+            count = (entry.forward_returns or {}).get(parent, 0)
+            if entry.forward_returns is None or any(
+                name in entry.record_errors
+                or sum(s.op == name for s in entry.sites) != count
+                for name in names
+            ):
+                raise GraphUpdateRefused("incomplete linear region coverage")
+            nodes = [int(n) for s in entry.sites if s.op in names for n in s.nodes]
+            if len(nodes) != len(set(nodes)):
+                raise GraphUpdateRefused("overlapping linear regions")
+        for i in range(1, len(names)):
+            _check_pairs(entries, names[i], names[i - 1])
+        return [
+            _verified_region(key, parent, entries, name, 1, old, new)
+            for name, old, new in reversed(changes)
+        ]
     changes = []
     for match, name, arity in (
         (_gate_body, gate_name(key), 2),

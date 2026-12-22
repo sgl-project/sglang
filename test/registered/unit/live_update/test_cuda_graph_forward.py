@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import msgspec
 import torch
+
 from sglang.srt.live_update import recorder
 from sglang.srt.live_update.cuda_graph import forward, forward_region, observer
 from sglang.srt.live_update.cuda_graph.planner import plan_graph_update
@@ -175,6 +176,67 @@ FFN_OP = forward.prepare_op(KEY, "ffn_boundary")
 
 
 class TestAutomaticReturns(CustomTestCase):
+    def test_group_changed_methods_only_with_complete_file_coverage(self):
+        other = KEY.replace("Layer.forward", "Other.forward")
+        old = BODY + "\n" + BODY.replace("class Layer:", "class Other:")
+        new = old.replace("return y", "y.add_(2)\n        return y")
+        with patch.object(forward, "_boundary_swap", side_effect=lambda k, *args: k):
+            self.assertEqual(
+                forward.source_swaps([KEY, other], old, new, []), [KEY, other]
+            )
+            for keys, candidate in (
+                ([KEY], new),
+                ([KEY, KEY], new),
+                ([KEY, other], new + "\nflag = True"),
+                ([KEY, other], new.replace("x.clone()", "x.square()", 1)),
+                ([KEY, other], new.replace("self, x", "self, x, extra=None", 1)),
+            ):
+                with (
+                    self.subTest(keys=keys, candidate=candidate),
+                    self.assertRaises(GraphUpdateRefused),
+                ):
+                    forward.source_swaps(keys, old, candidate, [])
+
+    def test_linear_region_requires_complete_disjoint_buffer_chain(self):
+        old = BODY.replace(
+            "y = x.clone()", "a = x.neg()\n        b = a.abs()\n        y = b.neg()"
+        )
+        new = old.replace("x.neg()", "x.tanh()\n        a.neg_()").replace(
+            "b.neg()", "b.abs()"
+        )
+        names = [forward_region.link_name(KEY, i) for i in (2, 1)] + [
+            forward_region.region_name(KEY)
+        ]
+        x = site().args[0]
+        buffers = [replace(x, ptr=i * 128) for i in range(1, 5)]
+        sites = [
+            OpSite(name, (i + 1,), (buffers[i],), {"out": (buffers[i + 1],)})
+            for i, name in enumerate(names)
+        ]
+        entry = SimpleNamespace(
+            sites=sites, record_errors={}, forward_returns={forward.return_op(KEY): 1}
+        )
+        with patch.object(
+            forward_region,
+            "_verified_region",
+            side_effect=lambda k, p, e, name, *a: name,
+        ):
+            self.assertEqual(forward.forward_swaps(KEY, old, new, [entry]), names[::2])
+            for bad in (
+                sites[1:],
+                [sites[0], replace(sites[1], args=(buffers[0],)), sites[2]],
+                [sites[0], sites[1], replace(sites[2], nodes=(1,))],
+            ):
+                with (
+                    patch.object(entry, "sites", bad),
+                    self.assertRaises(GraphUpdateRefused),
+                ):
+                    forward.forward_swaps(KEY, old, new, [entry])
+            with self.assertRaises(GraphUpdateRefused):
+                forward.forward_swaps(
+                    KEY, old, new.replace("a.abs()", "x.abs()"), [entry]
+                )
+
     @unittest.skipUnless(sys.version_info[:2] == (3, 12), "CPython 3.12 CALL layout")
     def test_direct_prepare_calls_distinguished_with_kwargs_and_nested_calls(self):
         root = observer._ROOT

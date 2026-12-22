@@ -351,6 +351,12 @@ the source plan, eager bindings, rank agreement and rollback. Do not catch
 a refusal and continue with only some of the edits. This API does not start
 an HTTP server or execute a recapture.
 
+For edits to multiple `forward` methods in one file, use
+`source_swaps(keys, old_source, new_source, entries)` with all affected keys.
+The adapter rejects changes outside those bodies. Adjacent unary regions
+can change together only if the captured sites form a complete chain with
+matching buffers and disjoint nodes.
+
 Use only mutable, contiguous 2-D FP16, BF16 or FP32 activations. Recognized
 sites include post-logits, direct `StageBoundary.prepare` results and short
 unary or two-input gate chains. A covered local JIT kernel and a region can

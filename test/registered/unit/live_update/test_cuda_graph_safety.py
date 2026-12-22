@@ -615,8 +615,15 @@ class TestGraphSafety(CustomTestCase):
             interior=False, region=True, gate=True, paired=True
         )
 
+    def test_automatic_linear_region_replay_and_undo(self):
+        import sys
+
+        if sys.version_info[:2] != (3, 12):
+            self.skipTest("requires the reviewed CPython 3.12 CALL layout")
+        self._exercise_forward_boundary(interior=False, region=True, linear=True)
+
     def _exercise_forward_boundary(
-        self, *, interior, region=False, gate=False, paired=False
+        self, *, interior, region=False, gate=False, paired=False, linear=False
     ):
         import sys
 
@@ -643,6 +650,13 @@ class TestGraphSafety(CustomTestCase):
         new = old.replace("return y", "y.add_(3)\n        return y")
         if region:
             new = old.replace("x.neg()", "x.tanh()\n        y.neg_()")
+        if linear:
+            old = old.replace(
+                "y = x.neg()", "a = x.neg()\n        b = a.abs()\n        y = b.neg()"
+            )
+            new = old.replace("x.neg()", "x.tanh()\n        a.neg_()").replace(
+                "b.neg()", "b.sigmoid()"
+            )
         if gate:
             old = old.replace(
                 "y = x.neg()",
@@ -706,7 +720,7 @@ class TestGraphSafety(CustomTestCase):
         gp = self.step.decide(plan=plan, swaps=[swap for swap, _ in mappings])
         if region:
             self.assertIs(gp.action, GraphAction.REINSTANTIATE, gp.reasons)
-            self.assertEqual(len(mappings), 2 if paired else 1)
+            self.assertEqual(len(mappings), 2 if paired or linear else 1)
             impls = {swap.region: launch for swap, launch in mappings}
             for name in impls:
                 self.assertEqual(sum(s.op == name for s in entry.sites), 2)
@@ -722,6 +736,8 @@ class TestGraphSafety(CustomTestCase):
             expected = -2 * (x.sigmoid() - x).tanh() if gate else -2 * x.tanh()
             if paired:
                 expected = -expected.abs()
+            if linear:
+                expected = 2 * x.tanh().neg().abs().sigmoid()
         else:
             self.assertIs(gp.action, GraphAction.PATCH, gp.reasons)
             self.step.rebuild(op_impls={swap.op: launch for swap, launch in mappings})
