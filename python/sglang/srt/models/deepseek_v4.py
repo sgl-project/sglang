@@ -1383,7 +1383,17 @@ class MqaAttentionBase(nn.Module):
         projections = [(self.wq_b, self.n_local_heads * self.head_dim)]
         indexer = getattr(self, "indexer", None)
         if indexer is not None:
-            projections.append((indexer.wq_b, getattr(indexer.wq_b, "output_size_per_partition", indexer.wq_b.output_size)))
+            indexer_wq_b = indexer.wq_b
+            projections.append(
+                (
+                    indexer_wq_b,
+                    getattr(
+                        indexer_wq_b,
+                        "output_size_per_partition",
+                        indexer_wq_b.output_size,
+                    ),
+                )
+            )
         for linear, width in projections:
             linear._npu_deepgemm_weight = (
                 prepare_fp8_projection(

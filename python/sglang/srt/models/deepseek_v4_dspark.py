@@ -891,6 +891,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                     layer.output_size,
                     layer.input_size,
                 )
+
     def write_target_hidden_kv(
         self,
         *,
