@@ -162,7 +162,7 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
   </thead>
   <tbody>
     <tr>
-      <td>`--tp-size` (`--tp` in published scripts)</td>
+      <td>`--tp-size`</td>
       <td>Shards the model's weights across devices, which communicate via HCCL all-reduce. The primary way to fit
       models larger than a single device.</td>
       <td><strong>Discrete.</strong> Up: less weight per device, at more all-reduce per step. Down: less
@@ -324,7 +324,7 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
       <td><strong>Range.</strong> Up (more passes, a higher `--prefill-delayer-max-delay-ms`, a lower
       `--prefill-delayer-queue-min-ratio`): buys decode TPOT and pays TTFT. Down: shorter TTFT, at more decode stalls
       behind prefill bursts. Not for dedicated prefill or pure-decode roles.</td>
-      <td>off in V3.2 · `--prefill-delayer-max-delay-passes` `50`–`500` on Kimi K2.6, MiniMax M2.5, Qwen3.6</td>
+      <td>off in V3.2</td>
     </tr>
     <tr>
       <td>`--disable-radix-cache`</td>
