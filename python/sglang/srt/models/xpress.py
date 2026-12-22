@@ -50,6 +50,9 @@ class XPressRefinerHead(nn.Module):
 
     @torch.no_grad()
     def fold_from_raw_(self, raw: torch.Tensor) -> None:
+        self.mix_L.copy_(self.folded_mixer(raw))
+
+    def folded_mixer(self, raw: torch.Tensor) -> torch.Tensor:
         if tuple(raw.shape) != tuple(self.mix_L.shape):
             raise ValueError(
                 f"XPress mixer shape {tuple(raw.shape)} does not match "
@@ -58,7 +61,7 @@ class XPressRefinerHead(nn.Module):
         b = self.block_size
         tril = torch.tril(torch.ones(b, b, dtype=raw.dtype, device=raw.device))
         eye = torch.eye(b, dtype=raw.dtype, device=raw.device)
-        self.mix_L.copy_((raw * tril + eye).to(self.mix_L))
+        return raw * tril + eye
 
     def hidden_cache(self, hidden: torch.Tensor) -> torch.Tensor:
         global_hidden = hidden.mean(dim=1, keepdim=True).expand_as(hidden)
@@ -235,8 +238,6 @@ class Qwen3XPressModel(DFlashDraftModel):
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         mapped = []
-        seen = set()
-        raw_mix = None
         for name, weight in weights:
             stripped = name.removeprefix("model.")
             if stripped.startswith("lm_head."):
@@ -246,23 +247,32 @@ class Qwen3XPressModel(DFlashDraftModel):
             if stripped.startswith("xpress_head."):
                 suffix = stripped[len("xpress_head.") :]
                 if suffix == "mix.L":
-                    raw_mix = weight
+                    folded = self.xpress_head.folded_mixer(weight)
+                    mapped.append(("xpress_head.mix_L", folded))
                     continue
                 if suffix not in _HEAD_NAMES:
                     raise ValueError(f"Unknown XPress head weight {name!r}.")
                 mapped_name = "xpress_head." + _HEAD_NAMES[suffix]
-                seen.add(mapped_name)
                 mapped.append((mapped_name, weight))
             else:
                 mapped.append((name, weight))
-        missing = {"xpress_head." + name for name in _HEAD_NAMES.values()} - seen
-        if raw_mix is None or missing:
+        if not self._checkpoint_loaded:
+            self._validate_xpress_weights({name for name, _ in mapped})
+        super().load_weights(mapped)
+
+    def _validate_xpress_weights(self, loaded: set[str]) -> None:
+        required = {
+            "xpress_head." + name for name, _ in self.xpress_head.named_parameters()
+        }
+        missing = required - loaded
+        if missing:
             raise ValueError(
                 f"XPress checkpoint is missing mixer or head weights: {sorted(missing)}."
             )
-        # The base loader dispatches to post_load_weights after copying mapped weights.
-        self.xpress_head.fold_from_raw_(raw_mix)
-        super().load_weights(mapped)
+
+    def validate_loaded_weights(self) -> None:
+        super().validate_loaded_weights()
+        self._validate_xpress_weights(self._last_loaded_params)
 
     def post_load_weights(self) -> None:
         super().post_load_weights()

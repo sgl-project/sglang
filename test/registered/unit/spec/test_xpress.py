@@ -161,6 +161,10 @@ def test_xpress_checkpoint_load_folds_mixer(monkeypatch):
         ("xpress_head.mix.L", raw),
     ]
 
+    model.use_hc = True
+    with pytest.raises(ValueError, match="mix_L"):
+        model.load_weights(weights[:-1])
+
     build_buffers = Mock(wraps=head.build_fused_buffers)
     monkeypatch.setattr(head, "build_fused_buffers", build_buffers)
     model.load_weights(weights)
@@ -170,6 +174,17 @@ def test_xpress_checkpoint_load_folds_mixer(monkeypatch):
     torch.testing.assert_close(
         head._fused_buf["w2_t"], dict(weights)["xpress_head.w2.weight"].T
     )
+
+    model.validate_loaded_weights()
+    mixer = head.mix_L.clone()
+    updated = torch.randn_like(head.w2.weight)
+    model.load_weights([("xpress_head.w2.weight", updated)])
+    torch.testing.assert_close(head.mix_L, mixer)
+    torch.testing.assert_close(head._fused_buf["w2_t"], updated.T)
+    model.begin_full_weight_load()
+    model.load_weights(weights[:-1])
+    with pytest.raises(ValueError, match="mix_L"):
+        model.validate_loaded_weights()
 
 
 def test_xpress_post_load_refreshes_fused_mixer():
