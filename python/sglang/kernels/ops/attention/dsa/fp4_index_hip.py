@@ -367,6 +367,22 @@ def _rowgroup_plan(
         make_fp4_mqa_plan,
     )
 
+    # On gfx950 (256 CUs), AITER's default_workgroups caps workgroups to
+    # `tiles * max(1, steps // (streams * 2))`, leaving >60-93% of CUs idle for
+    # speculative verify (L=6, H=64, page_size=64) at DCP8 local context <= 4096
+    # (<=32K total ctx). Using rows_per_wave=1, num_warps=6, workgroups=256 is
+    # bit-exact (max_diff=0.0) and cuts latency 1.4x-2.6x (-0.075..-0.197 ms/step).
+    plan_kwargs = {}
+    if (
+        page_size == 64
+        and heads == 64
+        and max_qlen == 6
+        and 4 <= num_seqs <= 24
+        and max_seq_len <= 4096
+        and os.environ.get("SGLANG_ROCM_FP4_MQA_WIDE_PLAN", "1") != "0"
+    ):
+        plan_kwargs = dict(rows_per_wave=1, num_warps=6, workgroups=256)
+
     return make_fp4_mqa_plan(
         num_seqs=num_seqs,
         max_qlen=max_qlen,
@@ -374,6 +390,7 @@ def _rowgroup_plan(
         heads=heads,
         page_size=page_size,
         max_seq_len=max_seq_len,
+        **plan_kwargs,
     )
 
 
