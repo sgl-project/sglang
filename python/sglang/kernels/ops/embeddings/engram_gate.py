@@ -71,6 +71,9 @@ def fused_engram_gate(
     assert all(
         a.dtype in (torch.bfloat16, torch.float32) for a in (x, kv, q_weight, k_weight)
     )
+    if input_ids is not None:
+        # The kernel loads IDS with unit stride.
+        input_ids = input_ids.contiguous()
     out = torch.empty_like(x)
     if t:
         _engram_gate_kernel[(t * hc,)](
