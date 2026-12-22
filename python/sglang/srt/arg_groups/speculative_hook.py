@@ -26,7 +26,6 @@ from sglang.srt.arg_groups.overrides import (
 )
 from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.nvidia.settings import nvidia_megakernel_requested
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
@@ -1372,7 +1371,7 @@ def _resolve_dflash_mla_draft_window(server_args: ServerArgs) -> None:
         window_size=window_size,
         dcp_size=cfg.dcp_size,
         page_size=cfg.page_size,
-        megakernel=nvidia_megakernel_requested(cfg),
+        megakernel=cfg.enable_megakernel and current_platform.is_cuda(),
     )
     if kept is None:
         logger.warning(

@@ -24,13 +24,21 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _fakes import ARCH, ISA, REPLICATION, SPEC, server_args  # noqa: E402
+from _fakes import (  # noqa: E402
+    ARCH,
+    ISA,
+    REPLICATION,
+    SPEC,
+    server_args,
+    use_cuda_binding,
+)
 
 register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 
 
 class TestMegakernelGuards(CustomTestCase):
     def setUp(self):
+        use_cuda_binding(self)
         registry_patch = patch.dict(registry._REGISTRY, clear=True)
         registry_patch.start()
         self.addCleanup(registry_patch.stop)
@@ -128,6 +136,7 @@ class TestFlagSetsEnv(CustomTestCase):
     the user left unset is set to the spec's value; a set value is kept."""
 
     def setUp(self):
+        use_cuda_binding(self)
         for patcher in (
             patch.dict(registry._REGISTRY, clear=True),
             patch.dict(os.environ),

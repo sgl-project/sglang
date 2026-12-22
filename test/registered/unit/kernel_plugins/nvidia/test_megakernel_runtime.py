@@ -34,6 +34,7 @@ from _fakes import (  # noqa: E402
     Lm,
     batch,
     server_args,
+    use_cuda_binding,
 )
 
 register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
@@ -81,6 +82,7 @@ def install(
 
 class TestMegakernelRuntime(CustomTestCase):
     def setUp(self):
+        use_cuda_binding(self)
         registry_patch = patch.dict(registry._REGISTRY, clear=True)
         registry_patch.start()
         self.addCleanup(registry_patch.stop)
@@ -331,6 +333,7 @@ class TestDFlashBinding(CustomTestCase):
     """bind_dflash_runtime: the runtime a target build names, checked by the guard."""
 
     def setUp(self):
+        use_cuda_binding(self)
         publish(server_args(enable_megakernel=True), role="test")
         self.addCleanup(reset_context)
         rank = get_parallel().override(tp_rank=0)
@@ -606,6 +609,7 @@ class TestDSparkBinding(CustomTestCase):
     """bind_dspark_runtime: the runtime a target build names."""
 
     def setUp(self):
+        use_cuda_binding(self)
         publish(server_args(enable_megakernel=True), role="test")
         self.addCleanup(reset_context)
         rank = get_parallel().override(tp_rank=0)

@@ -60,7 +60,6 @@ from sglang.srt.kernel_plugins.nvidia.settings import (
     ENTRY_POINT,
     FLAG,
     FLAG_SETS_ENV,
-    nvidia_megakernel_requested,
 )
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
@@ -68,6 +67,7 @@ from sglang.srt.layers.attention.linear.utils import (
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import GENERAL_PLUGINS_GROUP
 from sglang.srt.plugins.hook_registry import HookRegistry, HookSource
 from sglang.srt.runtime_context import (
@@ -1285,7 +1285,7 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
     listing every reason. The model processes, started after it, inherit what it sets
     for the spec (FLAG_SETS_ENV)."""
     cfg = resolving_view(server_args)
-    if not nvidia_megakernel_requested(cfg):
+    if not (cfg.enable_megakernel and current_platform.is_cuda()):
         return
     archs = model_config_of(server_args).hf_config.architectures
     if msa_serves(archs) and not cfg.enable_amd_monokernel:
@@ -1394,7 +1394,7 @@ def megakernel_enabled() -> bool:
     # the model loader also runs without a server's config (tools, unit tests)
     if not get_context().is_config_namespace_published("exec"):
         return False
-    return nvidia_megakernel_requested(get_exec().kernel)
+    return get_exec().kernel.enable_megakernel and current_platform.is_cuda()
 
 
 def _kimi_build_widths(

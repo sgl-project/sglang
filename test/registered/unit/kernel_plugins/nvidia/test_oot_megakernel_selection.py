@@ -152,6 +152,14 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         self.assertIsNone(megakernel.get_oot_megakernel_selection(args))
         self.assertTrue(resolving_view(args).enable_megakernel)
 
+    def test_non_cuda_in_tree_platform_rejects_an_explicit_flag(self):
+        for platform in (PlatformEnum.CPU, PlatformEnum.ROCM):
+            with self.subTest(platform=platform):
+                self.platform._enum = platform
+                self.select(enabled=False)
+                with self.assertRaisesRegex(ValueError, "unsupported on fake"):
+                    self.select()
+
     def test_invalid_match_refuses_with_the_registry_reason(self):
         self.register_provider("provider_does_not_exist:SPEC")
         with self.assertRaisesRegex(

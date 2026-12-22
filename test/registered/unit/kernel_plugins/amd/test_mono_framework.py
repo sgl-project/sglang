@@ -586,6 +586,11 @@ class TestMonokernelFramework(CustomTestCase):
         )
 
     def test_the_nvidia_megakernel_flag_selects_the_msa_backend(self):
+        self.enterContext(
+            patch.object(
+                binding, "current_platform", SimpleNamespace(is_cuda=lambda: True)
+            )
+        )
         for field, backend in (
             ("enable_amd_monokernel", BACKEND),
             ("enable_megakernel", binding.MSA_BACKEND),

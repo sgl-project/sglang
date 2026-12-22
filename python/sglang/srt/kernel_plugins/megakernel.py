@@ -33,13 +33,16 @@ def get_oot_megakernel_selection(server_args: ServerArgs) -> MegakernelSelection
 
 
 def select_oot_megakernel(server_args: ServerArgs) -> None:
-    """Resolve the exact registration from metadata before other settings use it."""
+    """Validate platform support and resolve an exact OOT registration."""
     from sglang.srt.platforms import current_platform
 
     cfg = resolving_view(server_args)
-    if not cfg.enable_megakernel or not current_platform.is_out_of_tree():
+    if not cfg.enable_megakernel or current_platform.is_cuda():
         return
-    if not current_platform.capabilities.supports_megakernel:
+    if not (
+        current_platform.is_out_of_tree()
+        and current_platform.capabilities.supports_megakernel
+    ):
         raise ValueError(
             f"--enable-megakernel is unsupported on {current_platform.device_name}"
         )

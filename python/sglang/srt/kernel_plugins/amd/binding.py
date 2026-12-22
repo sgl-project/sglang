@@ -39,9 +39,9 @@ from sglang.srt.arg_groups.model_override_base import (
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.settings import FLAG as NVIDIA_FLAG
-from sglang.srt.kernel_plugins.nvidia.settings import nvidia_megakernel_requested
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     attention_backends,
     get_context,
@@ -79,7 +79,7 @@ def selected_monokernel(cfg: Any) -> Optional[tuple[str, str]]:
         return BACKEND, FLAG
     if getattr(cfg, "enable_xpu_monokernel", False):
         return XPU_BACKEND, XPU_FLAG
-    if nvidia_megakernel_requested(cfg):
+    if cfg.enable_megakernel and current_platform.is_cuda():
         return MSA_BACKEND, NVIDIA_FLAG
     return None
 
