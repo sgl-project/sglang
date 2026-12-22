@@ -93,6 +93,8 @@ fn context(
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            media_url_policy: None,
+            server_info_missing: false,
         };
         registry.add_with_cb(spec, None, profile).unwrap();
     }
@@ -345,6 +347,7 @@ async fn decode_dp_rank_policy_is_separate_from_the_prefill_policy() {
             num_tokens,
             max_total_num_tokens: 1_000,
             native_cache: None,
+            telemetry: None,
         };
         load.set(&decode.url, rank, stat, Instant::now());
     }
@@ -393,6 +396,7 @@ async fn least_tokens_sends_decode_to_the_rank_expected_to_hold_the_fewest_kv_to
             num_tokens,
             max_total_num_tokens: 1_000,
             native_cache: None,
+            telemetry: None,
         };
         load.set(&decode.url, rank, stat, Instant::now());
     };
@@ -439,6 +443,7 @@ async fn least_tokens_charges_in_flight_requests_to_their_rank() {
             num_tokens,
             max_total_num_tokens: 1_000,
             native_cache: None,
+            telemetry: None,
         };
         load.set(&decode.url, rank, stat, Instant::now());
     }

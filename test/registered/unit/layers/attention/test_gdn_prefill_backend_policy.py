@@ -450,8 +450,10 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
         flydsl = LinearAttnKernelBackend.FLYDSL
         triton = LinearAttnKernelBackend.TRITON
         backends = SimpleNamespace(decode=triton, prefill=flydsl, verify=None)
-        with patch.object(gdn_backend, "GDNKernelDispatcher") as dispatcher:
-            backend._create_kernel_dispatcher(backends)
+        with patch.object(GDNAttnBackend, "_kernel_dispatcher_cls") as dispatcher:
+            result = backend._create_kernel_dispatcher(backends)
+        dispatcher.assert_called_once()
+        self.assertIs(result, dispatcher.return_value)
         self.assertIs(dispatcher.call_args.kwargs["ssm_state_dtype"], torch.bfloat16)
 
     def test_flydsl_fused_writes_the_track_snapshot_in_kernel(self):

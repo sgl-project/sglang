@@ -93,6 +93,31 @@ def _make_decode_runner(raw_bs=2, bs=2):
 
 
 class TestNPUCudaGraphBackend(CustomTestCase):
+    def test_only_first_replay_of_each_graph_waits_for_update(self):
+        backend, _ = _make_backend()
+        self.addCleanup(backend.cleanup)
+        order = mock.Mock()
+        first, second = ShapeKey(size=1), ShapeKey(size=2)
+        for key in (first, second):
+            backend._graphs[key] = mock.Mock(replay=order.replay)
+            backend._outputs[key] = None
+
+        with mock.patch.object(backend._update_executor, "submit", return_value=order):
+            for key in (first, first, second):
+                backend.replay_with_input_update(key, [1] * key.size, "seq_lens")
+
+        self.assertEqual(
+            order.mock_calls,
+            [
+                mock.call.result(),
+                mock.call.replay(),  # first graph
+                mock.call.replay(),
+                mock.call.result(),  # same graph
+                mock.call.result(),
+                mock.call.replay(),  # new graph
+            ],
+        )
+
     def test_rebind_waits_on_the_next_graphs_update_stream(self):
         for dp_attention in (False, True):
             with self.subTest(dp_attention=dp_attention):
@@ -152,6 +177,58 @@ class TestNPUCudaGraphBackend(CustomTestCase):
             cpu_update_input=[{"actual_seq_lengths_kv": [257]}]
         )
         graph.replay.assert_called_once_with()
+
+    def test_first_replay_and_stream_fence_across_graph_buckets(self):
+        backend, runner = _make_backend()
+        self.addCleanup(backend.cleanup)
+        first, second = ShapeKey(size=1), ShapeKey(size=2)
+        order = mock.Mock()
+        first_graph, second_graph = mock.Mock(), mock.Mock()
+        backend._graphs.update({first: first_graph, second: second_graph})
+        backend._outputs.update({first: "first", second: "second"})
+        first_done, second_done, third_done = mock.Mock(), mock.Mock(), mock.Mock()
+        runner.device_module.Event.side_effect = [first_done, second_done, third_done]
+        order.attach_mock(
+            first_graph.graph_dispatch_mode.update_stream.wait_event, "wait_first"
+        )
+        order.attach_mock(
+            second_graph.graph_dispatch_mode.update_stream.wait_event, "wait_second"
+        )
+        order.attach_mock(first_graph.update, "update_first")
+        order.attach_mock(second_graph.update, "update_second")
+        order.attach_mock(first_graph.replay, "replay_first")
+        order.attach_mock(second_graph.replay, "replay_second")
+
+        # Run the worker function synchronously to make the ordering of
+        # graph submission and joining the host update deterministic.
+        def submit(fn):
+            fn()
+            return SimpleNamespace(result=order.join)
+
+        with mock.patch.object(backend._update_executor, "submit", side_effect=submit):
+            backend.replay_with_input_update(first, [1], "seq_lens")
+            backend.replay_with_input_update(second, [1, 2], "seq_lens")
+            backend.replay_with_input_update(first, [3], "seq_lens")
+
+        self.assertEqual(
+            order.mock_calls,
+            [
+                mock.call.update_first(cpu_update_input=[{"seq_lens": [1]}]),
+                mock.call.join(),
+                mock.call.replay_first(),
+                mock.call.wait_second(first_done),
+                mock.call.update_second(cpu_update_input=[{"seq_lens": [1, 2]}]),
+                mock.call.join(),
+                mock.call.replay_second(),
+                mock.call.wait_first(second_done),
+                mock.call.update_first(cpu_update_input=[{"seq_lens": [3]}]),
+                mock.call.replay_first(),
+                mock.call.join(),
+            ],
+        )
+        first_done.synchronize.assert_not_called()
+        second_done.synchronize.assert_not_called()
+        self.assertIs(backend._rebind_fence, third_done)
 
     def test_replay_update_converts_legacy_sequence_lengths_to_int32_tensor(self):
         backend, runner = _make_backend()

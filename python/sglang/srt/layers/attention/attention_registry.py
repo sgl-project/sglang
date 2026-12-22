@@ -118,16 +118,27 @@ def oot_linear_attention_backend_factory(backend_class_name):
     ).get(backend_class_name)
 
 
-def _create_linear_attention_backend(runner, fallback):
-    factory = (
-        oot_linear_attention_backend_factory(
-            f"{fallback.__module__}.{fallback.__qualname__}"
-        )
-        or fallback
+def linear_attention_backend_factory(fallback):
+    """Resolve the backend for construction and pre-capture model preparation."""
+    factory = oot_linear_attention_backend_factory(
+        f"{fallback.__module__}.{fallback.__qualname__}"
     )
+    if factory is not None:
+        return factory
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.attention.kda_backend import (
+            get_linear_attention_backend,
+        )
+
+        return get_linear_attention_backend(fallback)
+    return fallback
+
+
+def _create_linear_attention_backend(runner, fallback):
+    factory = linear_attention_backend_factory(fallback)
     backend = factory(runner)
     if factory is not fallback:
-        logger.info("Using OOT linear attention backend: %s", type(backend).__name__)
+        logger.info("Using linear attention backend: %s", type(backend).__name__)
     return backend
 
 
@@ -639,26 +650,19 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                     ShortConvAttnBackend,
                 )
 
-                linear_attn_backend = ShortConvAttnBackend(runner)
+                linear_attn_backend = ShortConvAttnBackend(
+                    runner,
+                    torch_indexing=isinstance(
+                        mamba2_config(runner.model_config), ZayaConfig
+                    ),
+                )
                 hybrid_backend_cls = ShortConvHybridAttnBackend
             else:
                 linear_attn_backend = Mamba2AttnBackend(runner)
-        elif kimi_linear_config(runner.model_config) is not None:
-            if _is_npu:
-                from sglang.srt.hardware_backend.npu.attention.ascend_kda_backend import (
-                    AscendKDAAttnBackend,
-                    AscendKDAHybridLinearAttnBackend,
-                )
-
-                linear_attn_backend = _create_linear_attention_backend(
-                    runner, AscendKDAAttnBackend
-                )
-                hybrid_backend_cls = AscendKDAHybridLinearAttnBackend
-            else:
-                linear_attn_backend = _create_linear_attention_backend(
-                    runner, KDAAttnBackend
-                )
-        elif glm5_next_config(runner.model_config) is not None:
+        elif (
+            kimi_linear_config(runner.model_config) is not None
+            or glm5_next_config(runner.model_config) is not None
+        ):
             if _is_npu:
                 from sglang.srt.hardware_backend.npu.attention.ascend_kda_backend import (
                     AscendKDAAttnBackend,
