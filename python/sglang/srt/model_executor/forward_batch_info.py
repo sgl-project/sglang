@@ -1362,9 +1362,16 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 ret.extend_prefix_lens = extend_prefix_lens
             ret.extend_num_tokens = batch.extend_num_tokens
             if extend_position_info is None:
-                if ret.extend_seq_lens_cpu is not None and not (
-                    support_triton(model_runner.prefill_attention_backend_str)
-                    or _kernel_writes_metadata(device)
+                if (
+                    ret.extend_seq_lens_cpu is not None
+                    and not (
+                        support_triton(model_runner.prefill_attention_backend_str)
+                        or _kernel_writes_metadata(device)
+                    )
+                    and (
+                        torch.device(device).type == "cpu"
+                        or is_pin_memory_available(device)
+                    )
                 ):
                     positions, ret.extend_start_loc = compute_position_host(
                         ret.extend_prefix_lens_cpu, ret.extend_seq_lens_cpu, device
@@ -2712,23 +2719,24 @@ def compute_position_host(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """``compute_position`` from the host copies of the lengths. Building the
     positions on the host takes no device ops, and the pinned non-blocking copies
-    do not wait for the forward in flight."""
-    extend_start_loc = list(accumulate(extend_seq_lens, initial=0))[:-1]
-    positions = np.repeat(
-        np.array(
-            [p - s for p, s in zip(extend_prefix_lens, extend_start_loc)],
-            dtype=np.int64,
+    do not wait for the forward in flight. Callers on a non-CPU device must have
+    pinned memory; otherwise the copies are synchronous."""
+    pin_memory = is_pin_memory_available(device)
+    start_loc = list(accumulate(extend_seq_lens, initial=0))
+    num_tokens = start_loc.pop()
+    extend_start_loc = torch.tensor(start_loc, dtype=torch.int32, pin_memory=pin_memory)
+    positions = torch.empty(num_tokens, dtype=torch.int64, pin_memory=pin_memory)
+    np.add(
+        np.repeat(
+            np.array(
+                [p - s for p, s in zip(extend_prefix_lens, start_loc)],
+                dtype=np.int64,
+            ),
+            extend_seq_lens,
         ),
-        extend_seq_lens,
+        np.arange(num_tokens, dtype=np.int64),
+        out=positions.numpy(),
     )
-    positions += np.arange(len(positions), dtype=np.int64)
-    positions = torch.from_numpy(positions)
-    extend_start_loc = torch.tensor(extend_start_loc, dtype=torch.int32)
-    if is_pin_memory_available(device):
-        positions, extend_start_loc = (
-            positions.pin_memory(),
-            extend_start_loc.pin_memory(),
-        )
     return (
         positions.to(device, non_blocking=True),
         extend_start_loc.to(device, non_blocking=True),
