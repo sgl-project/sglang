@@ -176,6 +176,7 @@ def _qwen4_varlen_state_writeback_kernel(
     state_ptr,
     state_indices_ptr,
     query_start_loc_ptr,
+    track_state_ptr,
     track_indices_ptr,
     track_offsets_ptr,
     CHANNELS: tl.constexpr,
@@ -236,7 +237,7 @@ def _qwen4_varlen_state_writeback_kernel(
             )
             value = tl.where(source_col >= 0, token_value, old_value)
             tl.store(
-                state_ptr + track_base + channel_1d * STATE_LEN + output_col,
+                track_state_ptr + track_base + channel_1d * STATE_LEN + output_col,
                 value,
                 mask=channel_mask_1d & (length > 0) & (track_index != 0),
             )
@@ -305,6 +306,7 @@ def fused_qwen4_varlen_conv(
     *,
     track_indices=None,
     track_offsets=None,
+    track_state=None,
 ):
     """Compute packed PLE convolution and update main/radix state slots.
 
@@ -318,7 +320,7 @@ def fused_qwen4_varlen_conv(
 
     The caller must also guarantee that nonzero main slots in
     ``state_indices`` are unique, nonzero radix slots in ``track_indices`` are
-    unique, and the two sets of nonzero slots are disjoint. Slot zero is
+    unique, and the sets disjoint when using the same storage. Slot zero is
     reserved for dummy or empty rows and is never written. These value-level
     contracts are not checked here because doing so would introduce host
     synchronization.
@@ -335,6 +337,15 @@ def fused_qwen4_varlen_conv(
         dilation,
     ):
         raise ValueError("unsupported input for Qwen4 packed-varlen convolution")
+    if track_state is None:
+        track_state = state
+    elif (
+        track_state.device != state.device
+        or track_state.dtype != state.dtype
+        or track_state.shape[1:] != state.shape[1:]
+        or not track_state.is_contiguous()
+    ):
+        raise ValueError("invalid Qwen4 packed-varlen tracking state")
     has_track = track_indices is not None or track_offsets is not None
     if has_track and (
         track_indices is None
@@ -382,6 +393,7 @@ def fused_qwen4_varlen_conv(
             state,
             state_indices,
             query_start_loc,
+            track_state,
             track_indices if has_track else state_indices,
             track_offsets if has_track else state_indices,
             CHANNELS=x.shape[1],

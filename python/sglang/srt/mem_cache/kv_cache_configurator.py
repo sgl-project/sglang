@@ -440,10 +440,15 @@ def host_only_mamba_checkpoint() -> bool:
             "--enable-hierarchical-cache: the checkpoint is stored in the "
             "host mamba pool."
         )
-    if get_exec().mamba.enable_int8_mamba_checkpoint:
+    from sglang.srt.mem_cache.mamba_checkpoint_pool import (
+        resolve_mamba_checkpoint_format,
+    )
+
+    ckpt_fmt = resolve_mamba_checkpoint_format(get_exec().mamba)
+    if ckpt_fmt is not None:
         raise ValueError(
             "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT is not supported together "
-            "with --enable-int8-mamba-checkpoint."
+            f"with --mamba-checkpoint-format={ckpt_fmt}."
         )
     return True
 
@@ -2084,10 +2089,64 @@ class KVCacheConfigurator:
                 host_only_mamba_checkpoint() and self.hybrid_kda_config is not None
             ),
             allocate_intermediate_ssm=self.allocate_intermediate_ssm,
+            enable_nvfp4_direct_tracking=self._uses_nvfp4_direct_tracking(),
             mamba_post_capture=self.post_capture_mamba_active,
             mamba_min_slots=self._post_capture_mamba_min_slots(max_num_reqs),
         )
         return req_to_token_pool
+
+    def _uses_nvfp4_direct_tracking(
+        self, *, active_slots: Optional[int] = None
+    ) -> bool:
+        import os
+
+        from sglang.srt.mem_cache.mamba_checkpoint_pool import (
+            resolve_mamba_checkpoint_format,
+            resolve_mamba_checkpoint_size,
+        )
+
+        mamba = get_exec().mamba
+        memory = get_memory()
+        disagg = get_disagg()
+        if (
+            not mamba.enable_mamba_extra_buffer
+            or memory.disable_radix_cache
+            or memory.enable_unified_memory
+            or disagg.disaggregation_mode == "decode"
+            or disagg.enable_pd_role_switch
+            or self.is_draft_worker
+            or self.hybrid_gdn_config is None
+            or mamba.enable_linear_replayssm
+            or mamba.enable_linear_replayssm_spec
+            or resolve_mamba_checkpoint_format(mamba) != "nvfp4"
+            or os.getenv("SGLANG_DISABLE_NVFP4_DIRECT_TRACK") == "1"
+        ):
+            return False
+        # Verify commits (including DFlash) scatter to active BF16 slots.
+        if not self.spec_algorithm.is_none():
+            return False
+        schedule = get_schedule()
+        if active_slots is None:
+            active_slots = schedule.max_mamba_cache_size
+        checkpoint_size = resolve_mamba_checkpoint_size(mamba, active_slots)
+        initial_tracking_slots = get_mamba_tracking_slots(
+            extra_buffer=True,
+            overlap=not schedule.disable_overlap_schedule,
+            lazy=mamba.enable_mamba_extra_buffer_lazy,
+        )
+        return checkpoint_size is None or checkpoint_size > initial_tracking_slots
+
+    def _cap_nvfp4_direct_slots(self, slots: int) -> int:
+        # Direct tracking keeps one active row per request. Apply this bound
+        # to both eager allocations and the post-capture VA reservation.
+        requested = get_schedule().max_running_requests
+        if requested is not None:
+            per_worker = max(1, requested // self.attn_dp_size)
+            if per_worker < slots and self._uses_nvfp4_direct_tracking(
+                active_slots=per_worker
+            ):
+                return per_worker
+        return slots
 
     def _build_default_req_pool(
         self,
@@ -3949,7 +4008,19 @@ class KVCacheConfigurator:
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
             )
 
-        skip_decode_lock = envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get()
+        from sglang.srt.mem_cache.mamba_checkpoint_pool import (
+            resolve_mamba_checkpoint_format,
+        )
+
+        ckpt_fmt = resolve_mamba_checkpoint_format(get_exec().mamba)
+        if ckpt_fmt == "nvfp4" and self._uses_nvfp4_direct_tracking():
+            # Active BF16 pool holds only the 1 live slot per running request;
+            # radix checkpoints and ping-pong tracking slots live in ckpt_pool.
+            return 1
+
+        skip_decode_lock = (
+            envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get() or ckpt_fmt is not None
+        )
         base = MAMBA_CACHE_SIZE_MAX_RUNNING_REQUESTS_RATIO - (
             MAMBA_CACHE_BASE_RATIO_DROP_ON_SKIP if skip_decode_lock else 0
         )
@@ -4373,6 +4444,14 @@ class KVCacheConfigurator:
         return low * alignment
 
     def _handle_max_mamba_cache(self, total_rest_memory):
+        from sglang.srt.mem_cache.mamba_checkpoint_pool import (
+            MambaCheckpointPool,
+            resolve_mamba_checkpoint_format,
+            resolve_mamba_checkpoint_size,
+        )
+
+        mamba = get_exec().mamba
+        ckpt_fmt = resolve_mamba_checkpoint_format(mamba)
         config = self.mambaish_config
         assert config is not None
 
@@ -4404,6 +4483,32 @@ class KVCacheConfigurator:
             else fused_state_entry
         )
         stage_per_req = int(per_req * pp_layer_scale)
+
+        # PLE is replicated across TP ranks. Both pools need a complete
+        # ShortConv window per PLE layer and one shared int64 token history.
+        ple_bytes = 0
+        if ckpt_fmt is not None and getattr(config, "short_conv_layer_ids", None):
+            if ckpt_fmt != "nvfp4":
+                raise ValueError(
+                    "INT8 Mamba checkpoints are incompatible with Qwen4 PLE side states"
+                )
+            if (
+                not self.spec_algorithm.is_none()
+                or self.pp_size != 1
+                or get_disagg().disaggregation_mode != "null"
+                or get_disagg().enable_pd_role_switch
+            ):
+                raise ValueError(
+                    "Qwen4 PLE NVFP4 checkpoints require non-speculative, non-disaggregated serving with PP=1"
+                )
+            channels, width = config.short_conv_state_shape
+            ple_bytes = (
+                len(config.short_conv_layer_ids)
+                * channels
+                * width
+                * config.mamba2_cache_params.dtype.conv.itemsize
+                + config.ngram_context_len * torch.long.itemsize
+            )
 
         has_spec_dec = not self.spec_algorithm.is_none()
         # ReplaySSM drops the per-step intermediate_ssm scratch, so its mamba budget
@@ -4473,8 +4578,10 @@ class KVCacheConfigurator:
             attn_dp_size=self.attn_dp_size,
             pre_alloc_rows=decode_pre_alloc_size,
         )
-        extra_per_slot = replayssm_ring_per_slot + int(
-            self.extra_mamba_cache_bytes_per_req * pp_layer_scale
+        extra_per_slot = (
+            replayssm_ring_per_slot
+            + int(self.extra_mamba_cache_bytes_per_req * pp_layer_scale)
+            + ple_bytes
         )
         fixed_state_bytes = replayssm_fixed_bytes
         if self.extra_mamba_cache_bytes_per_request_row:
@@ -4573,6 +4680,8 @@ class KVCacheConfigurator:
                 int((total_rest_memory * (1 << 30) - fixed_state_bytes) // per_slot)
                 - 1,
             )
+            if ckpt_fmt == "nvfp4":
+                reserved_slots = self._cap_nvfp4_direct_slots(reserved_slots)
             get_context().override(
                 "mamba_pool.post_capture_reservation",
                 max_mamba_cache_size=reserved_slots,
@@ -4672,6 +4781,15 @@ class KVCacheConfigurator:
                     ),
                 )
 
+            if ckpt_fmt == "nvfp4":
+                slots = get_schedule().max_mamba_cache_size
+                capped = self._cap_nvfp4_direct_slots(slots)
+                if capped < slots:
+                    get_context().override(
+                        "mamba_pool.nvfp4_direct_tracking",
+                        max_mamba_cache_size=capped,
+                    )
+
         # Validate: max_mamba_cache_size must be positive after memory allocation.
         # A non-positive value means GPU memory is insufficient for the requested
         # configuration. Fail fast with actionable advice instead of silently
@@ -4707,8 +4825,44 @@ class KVCacheConfigurator:
                 (max(1, decode_req_bound) + decode_pre_alloc_size)
                 * decode_slots_per_req,
             )
+        ckpt_pool_bytes = 0
+        from sglang.srt.mem_cache.pool_host.mamba_state_codec import (
+            MambaStateCodec,
+        )
+
+        if ckpt_fmt is not None:
+            cache_params = config.mamba2_cache_params
+            H, d_v, d_k = cache_params.shape.temporal
+            ckpt_slots = resolve_mamba_checkpoint_size(
+                mamba, get_schedule().max_mamba_cache_size
+            )
+            assert ckpt_slots is not None
+            num_layers = int(round(len(cache_params.layers) * pp_layer_scale))
+            codec = (
+                MambaStateCodec("nvfp4", (H, d_v, d_k), cache_params.dtype.temporal)
+                if ckpt_fmt == "nvfp4"
+                else None
+            )
+            ckpt_pool_bytes = MambaCheckpointPool.estimate_mem_usage_bytes(
+                num_layers=num_layers,
+                num_slots=ckpt_slots,
+                num_heads=H,
+                head_v_dim=d_v,
+                head_k_dim=d_k,
+                conv_shapes=list(cache_params.shape.conv),
+                conv_dtype=cache_params.dtype.conv,
+                temporal_dtype=cache_params.dtype.temporal,
+                codec=codec,
+                ple_bytes_per_slot=ple_bytes,
+            )["total"]
+            logger.info(
+                f"Reserving {ckpt_pool_bytes / (1 << 30):.2f}GB inside --mem-fraction-static "
+                f"for {ckpt_fmt} mamba checkpoint pool ({ckpt_slots} slots)."
+            )
         mamba_state_memory = (
-            (main_slots + 1) * (stage_per_req + extra_per_slot) + fixed_state_bytes
+            (main_slots + 1) * (stage_per_req + extra_per_slot)
+            + fixed_state_bytes
+            + ckpt_pool_bytes
         ) / (1 << 30)
         return total_rest_memory - mamba_state_memory
 

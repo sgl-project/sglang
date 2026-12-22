@@ -1156,6 +1156,8 @@ class PrefillAdder:
                 ):
                     return _REJECTED[AddReqResult.OTHER]
 
+            if not self.memory_budget.reserve_checkpoint_tracking(req):
+                return _REJECTED[AddReqResult.NO_TOKEN]
             self._commit_prefill_admission(req, admission, state_slots)
 
         return _ADMITTED[self.budget_state()]

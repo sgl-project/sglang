@@ -1186,7 +1186,7 @@ class TestFixedPoolStateSlotBudget(CustomTestCase):
             schedulable_available_size=lambda: state_free["value"],
             slots_fit=lambda needed: state_free["value"] >= needed,
         )
-        state = object.__new__(StateStorage)
+        state = StateStorage.empty("mamba")
         state.slots = slots
         state.pending_request_slots = lambda req_pool, req: 1
 

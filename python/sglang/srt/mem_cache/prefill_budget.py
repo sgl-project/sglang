@@ -43,7 +43,7 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
-from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams, evictable_by_sub_pool
 from sglang.srt.mem_cache.capacity import reclaim_for_load_back
 from sglang.srt.mem_cache.kv.alloc.demand import (
     DemandPurpose,
@@ -221,6 +221,10 @@ class PrefillBudget:
             and tree_cache.has_pinned_device_slots
         )
         self.pending_state_slots = 0
+        self.pending_checkpoint_slots = 0
+        self._direct_tracking = (
+            isinstance(self._state, StateStorage) and self._state.tracks_in_ckpt_pool
+        )
         # Logical token alignment width: one allocator page, or a full CP group.
         self.page_size = allocator.page_size
         if is_cp_sharded_padded():
@@ -371,6 +375,25 @@ class PrefillBudget:
         if self.tree_cache.supports_mamba() and not self.tree_cache.request_mamba_only:
             available += self.tree_cache.mamba_evictable_size(include_pinned=False)
         return self.pending_state_slots + state_slots <= available
+
+    def reserve_checkpoint_tracking(self, req) -> bool:
+        """Reserve direct tracking slots for this pass after the other checks pass."""
+        if not self._direct_tracking:
+            return True
+        count = self._state.pending_checkpoint_tracking_slots(
+            self.tree_cache.req_to_token_pool, req
+        )
+        if not count:
+            return True
+        pool = self._state.ckpt_pool
+        needed = self.pending_checkpoint_slots + count
+        missing = needed - pool.available_size()
+        if missing > 0:
+            self.tree_cache.evict(EvictParams(mamba_num=missing))
+            if pool.available_size() < needed:
+                return False
+        self.pending_checkpoint_slots = needed
+        return True
 
     def prepare_state_slots(self, state_slots: int) -> bool:
         """Make fixed-pool state budget available before committing admission."""

@@ -41,6 +41,7 @@ class StateStorage:
         short_conv_pool,
         ngram_pool,
         ckpt_pool=None,
+        enable_nvfp4_direct_tracking: bool = False,
     ):
         self.sub_pool = sub_pool
         self.pool = pool
@@ -51,6 +52,32 @@ class StateStorage:
         self.short_conv_pool = short_conv_pool
         self.ngram_pool = ngram_pool
         self.ckpt_pool = ckpt_pool
+        self.enable_nvfp4_direct_tracking = enable_nvfp4_direct_tracking
+        self._ckpt_evict_fn = None
+
+    @property
+    def tracks_in_ckpt_pool(self) -> bool:
+        if not self.enable_nvfp4_direct_tracking or self.ckpt_pool is None:
+            return False
+        from sglang.srt.mem_cache.mamba_checkpoint_pool import Nvfp4CheckpointStore
+
+        return isinstance(self.ckpt_pool.temporal, Nvfp4CheckpointStore)
+
+    @property
+    def track_allocator(self):
+        return self.ckpt_pool if self.tracks_in_ckpt_pool else self.slots
+
+    def _alloc_tracking_slots(self, count: int) -> Optional[torch.Tensor]:
+        alloc = self.track_allocator
+        slots = alloc.alloc(count)
+        if (
+            slots is None
+            and self.tracks_in_ckpt_pool
+            and self._ckpt_evict_fn is not None
+        ):
+            self._ckpt_evict_fn(count)
+            slots = alloc.alloc(count)
+        return slots
 
     @classmethod
     def empty(cls, sub_pool: str) -> StateStorage:
@@ -100,15 +127,28 @@ class StateStorage:
 
     # -- slot lifecycle --
 
+    def pending_checkpoint_tracking_slots(self, table, req: Req) -> int:
+        """Tracking slots acquire will allocate in ``ckpt_pool`` for ``req``."""
+        if (
+            self.tracks_in_ckpt_pool
+            and table.enable_mamba_extra_buffer
+            and req.kv.mamba_ping_pong_track_buffer is None
+        ):
+            return table.mamba_initial_tracking_slots
+        return 0
+
     def fresh_request_slots(self, table) -> int:
-        """Slots acquire allocates for a request that holds no state yet: its
-        working slot and, with extra buffers, its initial tracking slots."""
+        """Slots acquire allocates in the active BF16 pool for a fresh request."""
+        if self.tracks_in_ckpt_pool:
+            return 1
         return 1 + (
             table.mamba_initial_tracking_slots if table.enable_mamba_extra_buffer else 0
         )
 
     def pending_request_slots(self, table, req: Req) -> int:
-        """Slots acquire will allocate for this request's working/tracking state."""
+        """Slots acquire will allocate in the active BF16 pool for ``req``."""
+        if self.tracks_in_ckpt_pool:
+            return int(not req.kv.holds_mamba)
         return int(not req.kv.holds_mamba) + (
             table.mamba_initial_tracking_slots
             if table.enable_mamba_extra_buffer
@@ -117,19 +157,23 @@ class StateStorage:
         )
 
     def held_request_slots(self, table, req: Req) -> int:
-        """Slots the request holds before acquire: its working and tracking
-        slots once taken, and the cached checkpoint its working copy is made
-        from; with `pending_request_slots`, every slot it occupies once acquired."""
-        return (
-            int(req.kv.holds_mamba)
-            + (
+        """Slots the request holds in the active BF16 pool before acquire."""
+        active_tracking = (
+            0
+            if self.tracks_in_ckpt_pool
+            else (
                 table.mamba_initial_tracking_slots
                 if table.enable_mamba_extra_buffer
                 and req.kv.mamba_ping_pong_track_buffer is not None
                 else 0
             )
-            + int(req.kv.mamba_cow_src_index is not None)
         )
+        cow_in_active = (
+            0
+            if self.ckpt_pool is not None
+            else int(req.kv.mamba_cow_src_index is not None)
+        )
+        return int(req.kv.holds_mamba) + active_tracking + cow_in_active
 
     def acquire(self, table, reqs: List[Req], rows: List[int]) -> None:
         """Gives each request of newly bound ``rows`` its state slot and, with
@@ -148,37 +192,74 @@ class StateStorage:
             else []
         )
         per_request = table.mamba_initial_tracking_slots if untracked else 0
-        count = len(needing) + per_request * len(untracked)
         mids = buffers = None
-        if count:
-            slots = self.slots.alloc(count)
-            if slots is None:
-                raise StateSlotsExhausted(
-                    "Not enough space for mamba cache or its ping pong idx, try to "
-                    "increase --mamba-full-memory-ratio or --max-mamba-cache-size. "
-                    f"{self.pool.size=}, {self.slots.available_size()=}, "
-                    f"{len(needing)=}, {len(untracked)=}, {per_request=}"
-                )
-            mids = slots[: len(needing)]
-            for req, mid in zip(needing, mids):
-                req.kv.mamba_pool_idx = mid
-                req.kv.mamba_needs_clear = True
-            # A zero write_pos empties the ReplaySSM ring;
-            # decode then reads only the checkpoint written by prefill.
-            if needing and self.pool.replayssm_write_pos is not None:
-                self.pool.replayssm_write_pos.index_fill_(
-                    0, self.slots.translate(mids).to(torch.int64), 0
-                )
-            # A PD decode slot runs no extend before its first verify.
-            if needing and self.own_state is not None:
-                self.own_state.reset_state_slots(
-                    self.slots.translate(mids).to(torch.int64),
-                    async_h2d(needing_rows, dtype=torch.int64, device=table.device),
-                )
+        if self.tracks_in_ckpt_pool:
+            track_count = per_request * len(untracked)
+            track_slots = None
+            if track_count:
+                track_slots = self._alloc_tracking_slots(track_count)
+                if track_slots is None:
+                    raise StateSlotsExhausted(
+                        "Not enough space for NVFP4 mamba checkpoint tracking slots, "
+                        "try to increase --mamba-checkpoint-size. "
+                        f"{self.ckpt_pool.available_size()=}, {track_count=}"
+                    )
+            if needing:
+                mids = self.slots.alloc(len(needing))
+                if mids is None:
+                    if track_slots is not None:
+                        self.ckpt_pool.free(track_slots)
+                    raise StateSlotsExhausted(
+                        "Not enough space for active mamba cache, try to "
+                        "increase --mamba-full-memory-ratio or --max-mamba-cache-size. "
+                        f"{self.pool.size=}, {self.slots.available_size()=}, "
+                        f"{len(needing)=}"
+                    )
+                for req, mid in zip(needing, mids):
+                    req.kv.mamba_pool_idx = mid
+                    req.kv.mamba_needs_clear = True
+                if self.pool.replayssm_write_pos is not None:
+                    self.pool.replayssm_write_pos.index_fill_(
+                        0, self.slots.translate(mids).to(torch.int64), 0
+                    )
+                if self.own_state is not None:
+                    self.own_state.reset_state_slots(
+                        self.slots.translate(mids).to(torch.int64),
+                        async_h2d(needing_rows, dtype=torch.int64, device=table.device),
+                    )
             if untracked:
-                buffers = self._hand_out_tracking(
-                    table, untracked, slots[len(needing) :]
-                )
+                buffers = self._hand_out_tracking(table, untracked, track_slots)
+        else:
+            count = len(needing) + per_request * len(untracked)
+            if count:
+                slots = self.slots.alloc(count)
+                if slots is None:
+                    raise StateSlotsExhausted(
+                        "Not enough space for mamba cache or its ping pong idx, try to "
+                        "increase --mamba-full-memory-ratio or --max-mamba-cache-size. "
+                        f"{self.pool.size=}, {self.slots.available_size()=}, "
+                        f"{len(needing)=}, {len(untracked)=}, {per_request=}"
+                    )
+                mids = slots[: len(needing)]
+                for req, mid in zip(needing, mids):
+                    req.kv.mamba_pool_idx = mid
+                    req.kv.mamba_needs_clear = True
+                # A zero write_pos empties the ReplaySSM ring;
+                # decode then reads only the checkpoint written by prefill.
+                if needing and self.pool.replayssm_write_pos is not None:
+                    self.pool.replayssm_write_pos.index_fill_(
+                        0, self.slots.translate(mids).to(torch.int64), 0
+                    )
+                # A PD decode slot runs no extend before its first verify.
+                if needing and self.own_state is not None:
+                    self.own_state.reset_state_slots(
+                        self.slots.translate(mids).to(torch.int64),
+                        async_h2d(needing_rows, dtype=torch.int64, device=table.device),
+                    )
+                if untracked:
+                    buffers = self._hand_out_tracking(
+                        table, untracked, slots[len(needing) :]
+                    )
         # Device rows: indexing a device tensor with a Python list syncs the host.
         row_ids = async_h2d(rows, dtype=torch.int64, device=table.device)
         mamba_index_tensor = (
@@ -221,7 +302,7 @@ class StateStorage:
         """Return False if slots are exhausted. Lazy mode starts with one slot
         and a -1 sentinel for the second; normal mode allocates all slots.
         """
-        slots = self.slots.alloc(table.mamba_initial_tracking_slots)
+        slots = self._alloc_tracking_slots(table.mamba_initial_tracking_slots)
         if slots is None:
             return False
         self._hand_out_tracking(table, [req], slots)
@@ -276,7 +357,13 @@ class StateStorage:
             positions = [p for p in range(size) if p != keep and not empty[p]]
             # The request's buffer, which its table row mirrors.
             buffer = req.kv.mamba_ping_pong_track_buffer
-            if len(positions) == size:
+            if self.tracks_in_ckpt_pool:
+                if len(positions) == size:
+                    self.ckpt_pool.free(buffer)
+                else:
+                    for p in positions:
+                        self.ckpt_pool.free(buffer[p : p + 1])
+            elif len(positions) == size:
                 self.slots.free(buffer, owned=True)
             else:
                 for p in positions:

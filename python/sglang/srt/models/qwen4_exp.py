@@ -478,6 +478,7 @@ def _commit_ple_batch(batch: Optional[_PLEBatch], forward_batch: ForwardBatch) -
         return
 
     ngram = get_token_to_kv_pool().layer_router.part_view(NGRAM_PART)
+    track_ngram = getattr(ngram, "track_pool", None) or ngram
     context = batch.ngram_context
     context_len = context.shape[1] - batch.tokens_per_seq
     if batch.mode.is_target_verify():
@@ -504,7 +505,7 @@ def _commit_ple_batch(batch: Optional[_PLEBatch], forward_batch: ForwardBatch) -
         track = _ple_track_targets(forward_batch, batch)
         if track is not None:
             track_indices, _ = track
-            ngram.set_context(track_indices, next_context)
+            track_ngram.set_context(track_indices, next_context)
         return
 
     context_cols = torch.arange(context_len, device=context.device, dtype=torch.long)
@@ -516,7 +517,7 @@ def _commit_ple_batch(batch: Optional[_PLEBatch], forward_batch: ForwardBatch) -
     track = _ple_track_targets(forward_batch, batch)
     if track is not None:
         track_indices, track_offsets = track
-        ngram.set_context(
+        track_ngram.set_context(
             track_indices,
             context.gather(1, track_offsets.unsqueeze(1) + context_cols.unsqueeze(0)),
         )
@@ -1362,6 +1363,12 @@ class Qwen4ExpPLELayer(nn.Module):
             self.layer_id, SHORT_CONV_PART
         )
         conv_state = short_conv.view.layer_cache(short_conv.view_layer_id)
+        track_pool = getattr(short_conv.view, "track_pool", None)
+        track_state = (
+            track_pool.layer_cache(short_conv.view_layer_id)
+            if track_pool is not None
+            else conv_state
+        )
 
         if _use_qwen4_varlen_prefill(
             batch.mode,
@@ -1391,6 +1398,7 @@ class Qwen4ExpPLELayer(nn.Module):
                 self.short_conv_dilation,
                 track_indices=track_indices,
                 track_offsets=track_offsets,
+                track_state=track_state,
             )
             return F.silu(conv_output)
 
@@ -1437,7 +1445,7 @@ class Qwen4ExpPLELayer(nn.Module):
             track = _ple_track_targets(forward_batch, batch)
             if track is not None:
                 track_indices, _ = track
-                conv_state[track_indices] = next_state.to(dtype=conv_state.dtype)
+                track_state[track_indices] = next_state.to(dtype=conv_state.dtype)
             return F.silu(conv_output)
 
         state = conv_state.index_select(0, batch.state_indices).to(dtype=x.dtype)
@@ -1525,7 +1533,7 @@ class Qwen4ExpPLELayer(nn.Module):
             track = _ple_track_targets(forward_batch, batch)
             if track is not None:
                 track_indices, track_offsets = track
-                conv_state[track_indices] = _gather_at(track_offsets).to(
+                track_state[track_indices] = _gather_at(track_offsets).to(
                     dtype=conv_state.dtype
                 )
 
