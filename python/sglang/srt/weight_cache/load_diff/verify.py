@@ -27,13 +27,18 @@ from .format import (
     path_str,
     resolve_path,
     storage_digests,
+    vars_of,
     walk_model,
 )
 from .memory import _localize
 
 
 def _verify_install(
-    model: nn.Module, m: Manifest, tensors: Sequence[torch.Tensor], device
+    model: nn.Module,
+    m: Manifest,
+    tensors: Sequence[torch.Tensor],
+    device,
+    built: Sequence[Any] = (),
 ) -> Dict[str, Any]:
     """The self-test: walk the installed model as the owner walked it, and
     require, from the tensors actually there, every place to hold the
@@ -80,7 +85,16 @@ def _verify_install(
         if owner is not None and (owner.nbytes, owner.where) != (nbytes, where):
             problems.append(f"storage {sids[sid]}: {nbytes} bytes on {where} here")
     problems += _registration_problems(walk, m, tensors)
-    ctx = DecodeContext(modules, tensors, device)
+    for new in m.new_modules:
+        held = [modules.get(name) for name in new.names]
+        cls = type(held[0])
+        if not (
+            all(module is held[0] for module in held)
+            and (cls.__module__, cls.__qualname__) == (new.module, new.qualname)
+            and vars_of(held[0]).get("training") is new.training
+        ):
+            problems.append(f"{new.names[0]}: not the module the owner added")
+    ctx = DecodeContext(modules, tensors, device, built)
     for op in m.ops:
         path = decode_path(op[1])
         try:
@@ -126,6 +140,8 @@ def _holds(want: Any, value: Any, ctx: DecodeContext) -> bool:
             return value is resolve_path(ctx.modules, decode_path(args[0]))
         except (KeyError, IndexError, TypeError):
             return False
+    if tag == "built":
+        return value is ctx.built[args[0]]
     if tag in ("tuple", "list"):
         kind = tuple if tag == "tuple" else list
         return (

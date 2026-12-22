@@ -6,7 +6,7 @@ from __future__ import annotations
 import sys
 import types
 from collections import OrderedDict, defaultdict
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 import torch
 
@@ -14,6 +14,7 @@ from .construction import Baseline
 from .format import (
     MUTABLE_CONTAINERS,
     EncodeContext,
+    NewModule,
     StorageTable,
     Unencodable,
     Walk,
@@ -23,6 +24,7 @@ from .format import (
     first_paths,
     is_data_leaf,
     leaf_key,
+    object_state,
     path_str,
 )
 
@@ -52,7 +54,14 @@ def _encode_context(
             and baseline.same(path, after.objects[path])
         ):
             paths[desc[2]] = path
+    built_paths: Dict[int, tuple] = {}
+    for path, desc in baseline.values.items():
+        ref = baseline.refs.get(path)
+        if desc[0] == "o" and ref is not None and ref() is not None:
+            built_paths.setdefault(id(ref()), path)
     return EncodeContext(
+        built_paths=built_paths,
+        moved={},
         tensor_ids=tensor_ids,
         first_paths=paths,
         module_names={id(m): name for name, m in reversed(after.modules)},
@@ -132,6 +141,7 @@ def _diff(
     after: Walk,
     ctx: EncodeContext,
     modules_now: Dict[str, int],
+    new_modules: Sequence[NewModule],
     problems: List[str],
 ) -> List[list]:
     """The operations that turn a model as built into ``after``: set a value
@@ -151,6 +161,9 @@ def _diff(
     registered = {
         (name, key) for name, registry in after.registries for key, *_ in registry
     }
+    registered.update(
+        tuple(name.rpartition(".")[::2]) for new in new_modules for name in new.names
+    )
 
     def shadowed(path):
         if path in apart:
@@ -236,3 +249,49 @@ def _keep_paths(encoded: Any, path: tuple, out: Set[tuple]) -> Set[tuple]:
             for key, item in encoded[-1]:
                 _keep_paths(item, path + (("k", decode_key(key)),), out)
     return out
+
+
+def _moved_problems(baseline: Baseline, after: Walk, ctx: EncodeContext) -> List[str]:
+    """An object the model was built with that loading moved is the reader's
+    own, as built: one that loading also changed is a problem."""
+    roots = {new: built for built, (_, new) in ctx.moved.items()}
+    lengths = sorted({len(root) for root in roots})
+    changed: Dict[tuple, tuple] = {}
+    for path, desc in after.values.items():
+        if desc[0] != "o":
+            continue
+        for n in lengths:
+            root = path[:n]
+            if root in roots and root not in changed:
+                held = after.objects[path]
+                state = baseline.states.get(ctx.built_paths.get(id(held)))
+                if state is None or state != object_state(held):
+                    changed[root] = path
+    problems = [
+        f"{path_str(path)}: loading moved the object built at "
+        f"{path_str(roots[root])} to {path_str(root)} and changed it; a reader "
+        "cannot get it"
+        for root, path in changed.items()
+    ]
+
+    def moved_root(path: tuple) -> Optional[tuple]:
+        return next((path[:n] for n in lengths if path[:n] in roots), None)
+
+    inside: Dict[int, tuple] = {}
+    outside: List[tuple] = []
+    for path, desc in after.values.items():
+        if desc[0] != "c" or desc[1] not in MUTABLE_CONTAINERS:
+            continue
+        if moved_root(path) is not None:
+            inside.setdefault(desc[2], path)
+        elif not baseline.same(path, after.objects[path]):
+            outside.append(path)
+    for path in outside:
+        held = inside.get(after.values[path][2])
+        if held is not None:
+            problems.append(
+                f"{path_str(path)}: loading put here what the moved object at "
+                f"{path_str(moved_root(held))} holds at {path_str(held)}; a "
+                "reader cannot get it"
+            )
+    return problems

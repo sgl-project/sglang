@@ -34,13 +34,14 @@ def _apply_changes(
     device: torch.device,
     is_global: Callable[[Any], bool],
     protected: Optional[Set[int]] = None,
+    built: Sequence[Any] = (),
 ) -> None:
     """The places whose holder exists already (so that the operations on a
     tensor's attributes find the tensor), the operations in the owner's walk
     order (each one's holder comes before it), then the places in what the
     operations made. A process-local tensor is the reader's own, zeroed."""
     boundaries = {decode_path(path) for path in m.boundaries}
-    ctx = DecodeContext(modules, tensors, device)
+    ctx = DecodeContext(modules, tensors, device, built)
     local = [
         torch.zeros(
             e.shape,

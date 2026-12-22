@@ -4,15 +4,18 @@
 from __future__ import annotations
 
 import weakref
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import msgspec
 from torch import nn
 
 from .format import (
     ModuleLevel,
+    NewModule,
     Walk,
     items_of,
+    object_state,
+    rebuildable_module,
     structure_digest,
     vars_of,
     walk_model,
@@ -38,7 +41,13 @@ def record_construction(model: nn.Module) -> Any:
         name: tuple(k for k, v in m._modules.items() if v is not None)
         for name, m in walk.modules
     }
+    states = {
+        path: object_state(walk.objects[path])
+        for path, desc in walk.values.items()
+        if desc[0] == "o" and path in refs
+    }
     return Baseline(
+        states=states,
         model=weakref.ref(model),
         structure=structure_digest(model),
         modules={name: (type(m), _weak(m)) for name, m in walk.modules},
@@ -95,6 +104,7 @@ class Baseline(msgspec.Struct):
     hooks: Dict[str, tuple]
     values: Dict[tuple, tuple]
     refs: Dict[tuple, Any]
+    states: Dict[tuple, Optional[tuple]]
     module_level: ModuleLevel
     problems: List[str]
 
@@ -110,24 +120,45 @@ class Baseline(msgspec.Struct):
 
 def _module_changes(
     baseline: Baseline, after: Walk, model: nn.Module
-) -> Tuple[Dict[str, int], List[str], List[str]]:
-    """The modules now (name -> id), the names loading removed, and the
-    problems: modules added, replaced or re-classed, hooks changed, and what
-    the walks could not read."""
+) -> Tuple[Dict[str, int], List[str], List[NewModule], List[str]]:
+    """The modules now (name -> id), the names loading removed, the allowlisted
+    modules loading added, and the problems: modules replaced, re-classed,
+    reordered, set to None, added outside REBUILDABLE_CLASSES, or hooks changed."""
     problems = list(after.problems) + list(baseline.problems)
+    built_ids = {
+        id(ref())
+        for _, ref in baseline.modules.values()
+        if ref is not None and ref() is not None
+    }
+    # Also a module the model held outside its module tree (e.g. in a list).
+    built_ids.update(
+        id(ref()) for ref in baseline.refs.values() if isinstance(ref(), nn.Module)
+    )
     modules_now: Dict[str, int] = {}
+    added: Dict[int, Tuple[nn.Module, List[str]]] = {}
     for name, module in after.modules:
         modules_now[name] = id(module)
         built = baseline.modules.get(name)
-        if built is None or built[1] is None or built[1]() is not module:
-            what = "added" if built is None else "replaced"
-        elif built[0] is not type(module):
+        cls = type(module)
+        if built is not None and built[1] is not None and built[1]() is module:
+            if built[0] is cls:
+                continue
             what = "re-classed"
+        elif built is not None:
+            what = "replaced"
+        elif id(module) in built_ids:
+            what = "put under another name"
         else:
-            continue
+            try:
+                known = rebuildable_module(cls.__module__, cls.__qualname__)
+            except KeyError:
+                known = None
+            if known is cls:
+                added.setdefault(id(module), (module, []))[1].append(name)
+                continue
+            what = "added"
         problems.append(
-            f"{name or '<model>'}: a {type(module).__qualname__} module that "
-            f"loading {what}"
+            f"{name or '<model>'}: a {cls.__qualname__} module that loading {what}"
         )
     removed = [name for name in baseline.modules if name not in modules_now]
     modules_by_name = dict(after.modules)
@@ -159,4 +190,55 @@ def _module_changes(
             problems.append(
                 f"{name or '<model>'}: loading added, removed or reordered hooks"
             )
-    return modules_now, removed, problems
+    new_modules = [
+        NewModule(
+            names,
+            type(module).__module__,
+            type(module).__qualname__,
+            bool(vars_of(module).get("training", True)),
+        )
+        for module, names in added.values()
+    ]
+    problems += _replay_problems(baseline, after, modules_now, new_modules)
+    return modules_now, removed, new_modules, problems
+
+
+def _replay_problems(
+    baseline: Baseline,
+    after: Walk,
+    modules_now: Dict[str, int],
+    new_modules: Sequence[NewModule],
+) -> List[str]:
+    """Verify added modules append after existing children in replay order and
+    contain no empty (None) child slots."""
+    by_name = dict(after.modules)
+    children: Dict[str, List[str]] = {}
+    for new in new_modules:
+        for name in new.names:
+            parent, _, leaf = name.rpartition(".")
+            children.setdefault(parent, []).append(leaf)
+    problems = []
+    for parent, leaves in children.items():
+        prefix = parent + "." if parent else ""
+        built = [
+            name[len(prefix) :]
+            for name in baseline.modules
+            if name
+            and name.startswith(prefix)
+            and "." not in name[len(prefix) :]
+            and name in modules_now
+        ]
+        held = vars_of(by_name[parent])["_modules"]
+        if built + leaves != [key for key, child in held.items() if child is not None]:
+            problems.append(
+                f"{parent or '<model>'}: loading added modules among its children "
+                "in an order a reader would not repeat"
+            )
+    for new in new_modules:
+        slots = vars_of(by_name[new.names[0]])["_modules"]
+        if any(child is None for child in slots.values()):
+            problems.append(
+                f"{new.names[0]}: a {new.qualname} module that loading added, "
+                "with an empty child slot"
+            )
+    return problems

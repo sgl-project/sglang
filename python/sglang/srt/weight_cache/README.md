@@ -64,6 +64,13 @@ The [model walk and manifest format](load_diff/format.py) are shared by the owne
 5. **Self-test vs. independent validation.**
    `_verify_install()` re-walks the installed model to verify that `install()` faithfully replayed `export()` (exact view geometry, registrations, replayed values, and per-storage BLAKE3 digests). It is a self-test, not independent validation; independent raw-vs-snapshot verification is designed for `validator.py` (Part E1, currently a stub), which shares no code with `load_diff`.
 
+## Added Modules & Moved Built Objects (Part D1 Extension — `FORMAT_VERSION = 2`)
+
+Some models construct allowlisted helper submodules (e.g. MiniMax-M3 `_FusedQKVIndexProj`, Muse-Spark `FusedPostExpertNormWeightedSumTRTLLM`) or relocate unchanged construction-time objects (e.g. a layer's `quant_method`) during weight loading/post-processing:
+
+- **Added modules (`NewModule`)**: Export records newly added allowlisted `nn.Module` instances (still refusing replaced, re-classed, or relocated built modules) with their alias names, class identity, and `training` flag. `validate_manifest()` and `_validate_new_modules()` reject duplicate names, reserved `MODULE_FIELDS` segments, collisions with existing skeleton modules, and cyclic parent/alias graphs across module identities before mutation. `_add_modules()` uses two-phase replay: instantiate each allowlisted `nn.Module` via `object.__new__` (never running `__init__`), then attach all alias names in topological parent-before-child order.
+- **Moved construction-time objects (`["built", n]`)**: `record_construction()` snapshots `object_state()` (including internal mutable-container aliasing) for plain objects on the skeleton. If loading moves an unchanged construction-time object to another attribute, export emits `["built", n]` pointing to its original skeleton path and `_moved_problems()` refuses any mutated object or leaked internal container. `_built_objects()` resolves these before mutation, rejecting `None`, tensors, modules, protected/global paths, and non-dict objects.
+
 ## Coordinating weight loads (Part C)
 
 ### Motivation
