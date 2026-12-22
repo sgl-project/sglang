@@ -192,7 +192,6 @@ jobs:
             // GitHub's "skipped" mark, for every row whose tests the gate skipped.
             const skipMark = '\u2298 **Skipped**';
             const missingCIText = `${skipMark} -- a maintainer comments \`/tag-and-rerun-ci\` to run CI tests.`;
-            const stalePushText = ':warning: **Not run on latest push** -- push again to dispatch.';
             const draftText = `${skipMark} -- the PR is a draft; marking it ready starts a new run (AMD: then \`/rerun-failed-ci\`).`;
             const noTestsText = (run) => `${skipMark} in [Run #${run.id}](${run.html_url}) -- it predates the labels or the PR leaving draft; \`/rerun-failed-ci\` reruns it.`;
             const unapprovedText = (run) => `${skipMark} in [Run #${run.id}](${run.html_url}) -- its commit has no run-ci approval, or the run predates the labels; a maintainer's \`/approve-ci\` approves this commit and reruns it, or \`/rerun-failed-ci\` reruns an approved one.`;
@@ -216,19 +215,18 @@ jobs:
             }
             const runLink = (run) => `${runIcon(run)} [Run #${run.id}](${run.html_url})`;
             // A row without a tested run says why, in the order the gate checks.
-            function rowText(run, skipped, optInLabel, noRunText, skippedText = noTestsText) {
+            function rowText(run, skipped, noRunText, skippedText = noTestsText) {
               if (tested(run, skipped)) return runLink(run);
               if (pr.draft) return draftText;
               if (!hasCI) return missingCIText;
-              if (optInLabel && !labels.includes(optInLabel)) {
-                return `${skipMark} -- add the \`${optInLabel}\` label to opt in.`;
-              }
               return skipped ? skippedText(run) : noRunText;
             }
-            const ptText = rowText(ptRun, ptSkipped, null, '_Not run yet_', unapprovedText);
-            const peText = rowText(peRun, peSkipped, 'run-ci-nv-extra', stalePushText, unapprovedText);
+            const ptText = rowText(ptRun, ptSkipped, '_Not run yet_', unapprovedText);
+            const peStatus = peSkipped ? skipMark : isReal(peRun) ? runLink(peRun) : '_Not run yet_';
+            const peText = peStatus
+              + ' -- `run-ci-nv-extra` is deprecated. Use `/rerun-test <test-file>` for the affected tests.';
             // No AMD run usually means its paths filter excluded the PR, not a label.
-            const amdText = amdRun ? rowText(amdRun, amdSkipped, null, amdNotTriggeredText) : amdNotTriggeredText;
+            const amdText = amdRun ? rowText(amdRun, amdSkipped, amdNotTriggeredText) : amdNotTriggeredText;
 
             const outerStart = '<!-- pr-states:start -->';
             const outerEnd   = '<!-- pr-states:end -->';
