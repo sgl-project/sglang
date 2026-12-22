@@ -10,6 +10,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.utils import is_musa
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -18,6 +19,12 @@ if TYPE_CHECKING:
 
 @cache_once
 def activation_module(dtype: torch.dtype, *, fast_math: bool) -> Module:
+    if is_musa():
+        from sglang.srt.hardware_backend.musa.kernels.activation import (
+            load_torch_native,
+        )
+
+        return load_torch_native(dtype, fast_math=fast_math)
     args = make_cpp_args(dtype, is_arch_support_pdl(), fast_math)
     return load_jit(
         "activation",
@@ -103,10 +110,10 @@ SUPPORTED_UNARY_ACTIVATIONS = {"relu2"}
 
 @register_custom_op(mutates_args=["out"])
 def _run_activation_inplace(
-    op_name: str, input: torch.Tensor, out: torch.Tensor
+    op_name: str, input: torch.Tensor, out: torch.Tensor, fast_math: bool = True
 ) -> None:
     hidden_size = input.shape[-1] // 2
-    module = activation_module(input.dtype, fast_math=True)
+    module = activation_module(input.dtype, fast_math=fast_math)
     input_2d = input.view(-1, hidden_size * 2)
     out_2d = out.view(-1, hidden_size)
     module.run_activation(input_2d, out_2d, op_name)
@@ -300,6 +307,13 @@ def silu_and_mul(
         num_tokens_post_padded=num_tokens_post_padded,
         num_valid_tokens=num_valid_tokens,
     )
+
+
+def silu_and_mul_with_fp32_gate(input: torch.Tensor) -> torch.Tensor:
+    """Evaluate SiLU and multiplication in FP32, rounding only the final product."""
+    out = input.new_empty((*input.shape[:-1], input.shape[-1] // 2))
+    _run_activation_inplace("silu", input, out, fast_math=False)
+    return out
 
 
 def silu_and_mul_with_activation_rounding(

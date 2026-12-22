@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in HTTP regression tests for both public Ming checkpoints.
+"""Opt-in HTTP regression tests for the public Ming checkpoints.
 
 Set SGLANG_TEST_MING_IMAGE=1 on a GPU host with sufficient device/host memory.
 """
@@ -30,12 +30,14 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(
     params=[
-        ("Design", False, "off", False),
-        ("Design-Layer", False, "off", False),
-        ("Design-Layer", True, "off", False),
-        ("Design", False, "request", False),
-        ("Design-Layer", False, "request", False),
-        ("Design-Layer", False, "off", True),
+        ("0.1-Design", False, "off", False),
+        ("0.1-Design-Layer", False, "off", False),
+        ("0.1-Design-Layer", True, "off", False),
+        ("0.1-Design", False, "request", False),
+        ("0.1-Design-Layer", False, "request", False),
+        ("0.1-Design-Layer", False, "off", True),
+        ("0.2-Design-Layer", False, "off", False),
+        ("0.2-Design-Layer", False, "request", False),
     ],
     ids=[
         "design-cold",
@@ -44,6 +46,8 @@ pytestmark = pytest.mark.skipif(
         "design-warm",
         "layer-warm",
         "layer-offload",
+        "layer-0.2-cold",
+        "layer-0.2-warm",
     ],
 )
 def case(request):
@@ -58,9 +62,9 @@ def case(request):
             "--component-residency text_encoder=layerwise-offload transformer=layerwise-offload"
         )
     return DiffusionTestCase(
-        f"ming_image_{checkpoint.lower()}_{'offload' if offload else 'tiled' if tiled else 'full'}_{warmup}",
+        f"ming_image_{checkpoint.lower().replace('.', '')}_{'offload' if offload else 'tiled' if tiled else 'full'}_{warmup}",
         DiffusionServerArgs(
-            model_path=f"inclusionAI/Ming-Image-0.1-{checkpoint}",
+            model_path=f"inclusionAI/Ming-Image-{checkpoint}",
             modality="image",
             extras=extras,
         ),

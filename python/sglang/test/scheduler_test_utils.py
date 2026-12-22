@@ -6,9 +6,12 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Iterable
 from unittest.mock import MagicMock
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
+)
+from sglang.srt.managers.scheduler_components.inflight_steps import (
+    InflightStep,
+    InflightSteps,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -17,6 +20,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
+from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 from sglang.srt.sampling.penalties import PenaltyStatePool
 
 if TYPE_CHECKING:
@@ -31,10 +35,29 @@ class FakeReq(SimpleNamespace):
     __hash__ = object.__hash__
 
     owner_list = None
+    inflight_steps = 0
+    media_prefix_identity = EMPTY_MEDIA_PREFIX
+    spec_target_only_ct = 0
     # Req's exit_ledger fields.
     exit_via = None
     send_via = None
     kv_sent_on_transfer_info = False
+    finished_len = None
+    sampling_params = SimpleNamespace(custom_params=None)
+    # Req's reasoning boundary & token-accounting fields.
+    initial_reasoning_state = None
+    _is_reasoning_over = False
+    _reasoning_end_idx = None
+    reasoning_tokens = 0
+    _think_end_matcher = None
+    _think_end_match_len = 0
+    _think_implicit_end_matchers = None
+    _think_implicit_end_match_lens = None
+    _think_start_match_len = 0
+
+    def mark_reasoning_over(self, end_idx: int) -> None:
+        self._is_reasoning_over = True
+        self._reasoning_end_idx = max(end_idx, 0)
 
 
 def idle_penalty_state_pool() -> PenaltyStatePool:
@@ -91,6 +114,14 @@ def decode_queue(kind: ListKind, decode_reqs: Iterable = ()) -> IndexedReqList:
     return queue
 
 
+def make_inflight_steps(*pairs) -> InflightSteps:
+    """In-flight steps holding the given (batch, result) pairs, oldest first."""
+    steps = InflightSteps()
+    for batch, result in pairs:
+        steps.push(InflightStep(batch, result))
+    return steps
+
+
 def empty_request_lists(scheduler: Scheduler) -> None:
     """Give a scheduler built with `Scheduler.__new__` every request list, empty;
     the test then fills the ones it needs."""
@@ -113,7 +144,6 @@ def empty_request_lists(scheduler: Scheduler) -> None:
     scheduler.hisparse_coordinator = None
     scheduler.uocr_runtime = None
     scheduler.deferred_responses = DeferredResponses(
-        disaggregation_mode=DisaggregationMode.NULL,
         output_streamer=None,
         request_retirer=None,
         send_abort=None,
