@@ -50,7 +50,6 @@ from typing import (
 )
 
 import aiohttp
-import meteorjson
 import numpy as np
 import requests
 import setproctitle
@@ -241,6 +240,7 @@ from sglang.srt.utils.json_response import (
     ORJSONResponse,
     SGLangORJSONResponse,
     dumps_json,
+    loads_json,
     model_json_response,
     orjson_response,
 )
@@ -520,15 +520,11 @@ async def lifespan(fast_api_app: FastAPI):
 
 # Fast API
 class ORJSONRequest(Request):
-    """Request whose ``json()`` uses meteorjson, for the tens-of-MB multimodal
-    bodies FastAPI would otherwise hand to stdlib json. Stricter than stdlib
-    on bare NaN/Infinity and on numbers past the float64 range: those now 400
-    instead of parsing. Integers past 64 bits decode as floats, not ints.
-    """
+    """Decode requests without rounding large JSON integers to floats."""
 
     async def json(self) -> Any:
         if not hasattr(self, "_json"):
-            self._json = meteorjson.loads(await self.body())
+            self._json = loads_json(await self.body())
         return self._json
 
 
@@ -2513,7 +2509,7 @@ async def vertex_generate(
     )
     ret = await generate_request(req, raw_request)
     if isinstance(ret, Response) and ret.status_code == 200 and hasattr(ret, "body"):
-        return ORJSONResponse({"predictions": meteorjson.loads(ret.body)})
+        return ORJSONResponse({"predictions": loads_json(ret.body)})
     return ret
 
 
