@@ -173,6 +173,8 @@ class PrepareLoadBackResult:
 
     # Freshly allocated device mamba slot, recovered on failure.
     allocated_mamba_slot: Optional[torch.Tensor] = None
+    # Anchor node whose restored checkpoint is handed to deferred CoW in int8 mode.
+    node_id: Optional[NodeId] = None
 
 
 class BufferLoadBackContext:

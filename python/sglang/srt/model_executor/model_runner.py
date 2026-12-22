@@ -2452,7 +2452,10 @@ class ModelRunner:
         ):
             state = self.token_to_kv_pool_allocator.state
             if state.ckpt_pool is not None:
-                # int8 checkpoints: dequantize src int8 ckpt slot into the active bf16 dst.
+                # The codec reads every state layer, including slots just
+                # restored from HiCache on the transfer stream.
+                self.token_to_kv_pool.layer_router.wait_for_part(STATE_PART)
+                # int8 checkpoints: dequantize src int8 ckpt slot into the active dst.
                 state.ckpt_pool.load_to_active(
                     state.pool,
                     forward_batch.mamba_cow_src_indices,

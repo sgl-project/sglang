@@ -10,6 +10,7 @@ import torch
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyLayout,
+    MambaStateBufferInfo,
     MHABufferInfo,
     MLABufferInfo,
     PageRowBufferInfo,
@@ -91,8 +92,16 @@ def _evict_swa_for_device_alloc(cache: UnifiedRadixCache, required_size: int) ->
 
 
 def _evict_mamba_for_device_alloc(cache: UnifiedRadixCache, required_size: int) -> None:
+    from sglang.srt.mem_cache.base_prefix_cache import EvictParams
     from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 
+    state = getattr(cache.token_to_kv_pool_allocator, "state", None)
+    ckpt_pool = getattr(state, "ckpt_pool", None)
+    if ckpt_pool is not None:
+        shortfall = max(0, required_size - ckpt_pool.available_size())
+        if shortfall > 0:
+            cache.evict(EvictParams(mamba_num=shortfall))
+        return
     cache.evict_for_alloc(KVDemand(state_slots=required_size))
 
 
@@ -226,17 +235,42 @@ def build_kv_host_pool(
     return host_pool
 
 
+def _pool_host_weight_bytes(
+    kv_pool: Any,
+    *,
+    mamba_dtype: str = "auto",
+    mamba_ckpt_pool: Any = None,
+) -> float:
+    size_bytes = kv_pool.host_capacity_bytes
+    if size_bytes is None:
+        size_bytes = kv_pool.get_kv_size_bytes()
+    total = float(sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes)
+    if mamba_ckpt_pool is not None or mamba_dtype == "int8":
+        infos = kv_pool.get_device_pool_infos()
+        if (
+            len(infos) == 1
+            and infos[0].pool_name == PoolName.MAMBA
+            and isinstance(infos[0].buffer_info, MambaStateBufferInfo)
+        ):
+            if mamba_ckpt_pool is not None:
+                return float(mamba_ckpt_pool.mem_usage_bytes())
+            total *= MambaPoolHost.int8_host_size_ratio(infos[0].buffer_info)
+    return total
+
+
 def _split_hicache_size(
-    hicache_size: int, kv_pools: tuple[Any, ...]
+    hicache_size: int,
+    kv_pools: tuple[Any, ...],
+    *,
+    mamba_dtype: str = "auto",
+    mamba_ckpt_pool: Any = None,
 ) -> tuple[float, ...]:
-    device_pool_sizes = []
-    for kv_pool in kv_pools:
-        size_bytes = kv_pool.host_capacity_bytes
-        if size_bytes is None:
-            size_bytes = kv_pool.get_kv_size_bytes()
-        device_pool_sizes.append(
-            sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
+    device_pool_sizes = [
+        _pool_host_weight_bytes(
+            kv_pool, mamba_dtype=mamba_dtype, mamba_ckpt_pool=mamba_ckpt_pool
         )
+        for kv_pool in kv_pools
+    ]
     total_device_pool_size = sum(device_pool_sizes)
     return tuple(
         hicache_size * size_bytes / total_device_pool_size
@@ -1445,6 +1479,7 @@ def build_mamba_host_pool(
     host_size: float,
     layout: str,
     mtp_draft_device_pools=(),
+    checkpoint_pool: Any = None,
 ):
     draft_buffer_infos = []
     for draft_pool in mtp_draft_device_pools:
@@ -1453,14 +1488,30 @@ def build_mamba_host_pool(
         draft_buffer_infos.append(draft_info.buffer_info)
     from sglang.srt.mem_cache.pool_host.rocm_budget import mamba_host_ratio
 
+    mamba_dtype = get_memory().hicache_mamba_dtype
+    # When L1 checkpoints are already INT8, default L2/L3 to the same packed
+    # INT8 format so D2H/H2D transfers avoid pointless FP32 inflation and
+    # requantization while staying bit-compatible with --hicache-mamba-dtype int8.
+    temporal_quant = (
+        "int8"
+        if checkpoint_pool is not None
+        else (None if mamba_dtype == "auto" else mamba_dtype)
+    )
+    device_capacity = (
+        checkpoint_pool.num_slots
+        if checkpoint_pool is not None
+        else _device_capacity_tokens(mamba_pool)
+    )
     return MambaPoolHost(
         pool_info.buffer_info,
         mamba_host_ratio(get_memory().hicache_ratio),
         host_size,
-        device_capacity=_device_capacity_tokens(mamba_pool),
+        device_capacity=device_capacity,
         mtp_draft_buffer_infos=draft_buffer_infos,
         allocator_type=_get_allocator_type(),
         layout=layout,
+        temporal_quant=temporal_quant,
+        checkpoint_pool=checkpoint_pool,
     )
 
 
@@ -1487,15 +1538,26 @@ def _mamba_entry(
     device_evict_fn: Optional[Callable[[int], Any]],
 ) -> PoolEntry:
     drafts = params.mtp_draft_mamba_pools
-    allocator = params.token_to_kv_pool_allocator.state_slots
+    state = getattr(params.token_to_kv_pool_allocator, "state", None)
+    ckpt_pool = getattr(state, "ckpt_pool", None)
+    allocator = (
+        ckpt_pool
+        if ckpt_pool is not None
+        else params.token_to_kv_pool_allocator.state_slots
+    )
+    host_pool_kwargs = {
+        "host_size": host_size,
+        "layout": _state_host_layout(),
+        "mtp_draft_device_pools": drafts,
+    }
+    if ckpt_pool is not None:
+        host_pool_kwargs["checkpoint_pool"] = ckpt_pool
     return build_pool_entry(
         name=PoolName.MAMBA,
         host_pool=build_mamba_host_pool(
             mamba_pool,
             info,
-            host_size=host_size,
-            layout=_state_host_layout(),
-            mtp_draft_device_pools=drafts,
+            **host_pool_kwargs,
         ),
         device_pool=mamba_pool,
         layer_mapping=with_packed_draft_layer_mapping(
@@ -1547,9 +1609,15 @@ def build_hybrid_mamba_stack(
     )
     kv_pool = config.root
     kv_host_size, mamba_host_size = None, 0
-    if get_memory().hicache_size > 0:
+    memory = get_memory()
+    state = getattr(params.token_to_kv_pool_allocator, "state", None)
+    mamba_ckpt_pool = getattr(state, "ckpt_pool", None)
+    if memory.hicache_size > 0:
         kv_host_size, mamba_host_size = _split_hicache_size(
-            get_memory().hicache_size, (kv_pool, mamba_pool)
+            memory.hicache_size,
+            (kv_pool, mamba_pool),
+            mamba_dtype=memory.hicache_mamba_dtype,
+            mamba_ckpt_pool=mamba_ckpt_pool,
         )
     index_bytes = _kv_budget_index_bytes(config)
     if index_bytes and kv_host_size is not None:
@@ -1620,9 +1688,15 @@ def build_hybrid_mamba_swa_stack(
     )
     swa_attn_allocator = params.token_to_kv_pool_allocator.swa_attn_allocator
     kv_host_size, swa_host_size, mamba_host_size = None, None, 0
-    if get_memory().hicache_size > 0:
+    memory = get_memory()
+    state = getattr(params.token_to_kv_pool_allocator, "state", None)
+    mamba_ckpt_pool = getattr(state, "ckpt_pool", None)
+    if memory.hicache_size > 0:
         kv_host_size, swa_host_size, mamba_host_size = _split_hicache_size(
-            get_memory().hicache_size, (full_kv_pool, swa_kv_pool, mamba_pool)
+            memory.hicache_size,
+            (full_kv_pool, swa_kv_pool, mamba_pool),
+            mamba_dtype=memory.hicache_mamba_dtype,
+            mamba_ckpt_pool=mamba_ckpt_pool,
         )
     host_pool_group = build_hybrid_swa_group(
         page_size=params.page_size,
@@ -1760,6 +1834,7 @@ def build_unified_host_stack(
                 _split_hicache_size(
                     memory.hicache_size,
                     tuple(storage.view(s.name) for s in sub_pools),
+                    mamba_dtype=memory.hicache_mamba_dtype,
                 ),
             )
         )
@@ -1784,6 +1859,7 @@ def build_unified_host_stack(
             dcp_size=parallel.attn_dcp_size if parallel.dcp_enabled else 1,
             dcp_rank=parallel.attn_dcp_rank if parallel.dcp_enabled else 0,
             io_backend=memory.hicache_io_backend,
+            mamba_host_dtype=memory.hicache_mamba_dtype,
         )
         return layout.build(
             options,
