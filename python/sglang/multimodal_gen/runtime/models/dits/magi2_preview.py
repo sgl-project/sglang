@@ -251,7 +251,40 @@ class Magi2DenseMLP(nn.Module):
         self.down_proj = Magi2ModalityLinear(inter, hidden, num_modality=modality)
 
     def forward(self, x: torch.Tensor, *, modality_ids: torch.Tensor) -> torch.Tensor:
+        from sglang.multimodal_gen.runtime.models.dits.magi2_layers import modality_runs
+        from sglang.multimodal_gen.runtime.models.dits.magi2_sm120_tma_gemm import (
+            is_sm120_tma_gemm_enabled,
+            persistent_bf16_swiglu7_linear,
+        )
+
         h = self.pre_norm(x, modality_ids)
+        if (
+            is_sm120_tma_gemm_enabled()
+            and not torch.is_grad_enabled()
+            and h.is_cuda
+            and h.dtype == torch.bfloat16
+        ):
+            proj = self.up_gate_proj
+            if proj.num_modality == 1:
+                act = persistent_bf16_swiglu7_linear(h, proj.weight)
+            else:
+                w3d = proj.weight.view(
+                    proj.num_modality, proj.out_features, proj.in_features
+                )
+                if modality_ids.numel() == 1:
+                    act = persistent_bf16_swiglu7_linear(
+                        h, w3d[int(modality_ids.item())]
+                    )
+                else:
+                    inter = proj.out_features // 2
+                    act = torch.empty(
+                        (h.shape[0], inter), dtype=h.dtype, device=h.device
+                    )
+                    for start, count, mod_id in modality_runs(modality_ids):
+                        act[start : start + count] = persistent_bf16_swiglu7_linear(
+                            h.narrow(0, start, count), w3d[mod_id]
+                        )
+            return self.down_proj(act, modality_ids)
         h = swiglu7_interleaved(self.up_gate_proj(h, modality_ids))
         return self.down_proj(h, modality_ids)
 
