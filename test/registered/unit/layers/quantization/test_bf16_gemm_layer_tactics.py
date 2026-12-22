@@ -30,8 +30,8 @@ class _FakeCudaTensor(torch.Tensor):
 class TestBf16AutoAndCustomTactic(CustomTestCase):
     def setUp(self):
         self.mm_bf16 = mock.Mock(
-            side_effect=lambda a, b, bias, **kw: torch.zeros(
-                a.shape[0], b.shape[1], dtype=a.dtype
+            side_effect=lambda a, b, bias, **kw: (
+                a.as_subclass(torch.Tensor) @ b.as_subclass(torch.Tensor)
             )
         )
         patches = (
