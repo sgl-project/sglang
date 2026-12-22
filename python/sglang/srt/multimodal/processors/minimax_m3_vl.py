@@ -2,10 +2,12 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 """HF processor classes live in sglang.srt.configs.minimax_vl_processor to avoid circular imports with model classes."""
 
+import asyncio
 import itertools
 import math
 from collections.abc import Sequence
-from functools import cached_property
+from contextlib import nullcontext
+from functools import cached_property, partial
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -205,28 +207,6 @@ def _compute_sampled_frame_indices(
             indices = [indices[int(i * step)] for i in range(max_frames - 1)]
             indices.append(last)
     return indices
-
-
-async def get_video_tensor(
-    vr,
-    image_factor: int,
-    max_size: Tuple[int, int],
-    fps: Optional[float] = None,
-    frame_max_size: Optional[int] = None,
-    max_frames: Optional[int] = None,
-    resize_fn=None,
-    max_long_side_pixel: Optional[int] = None,
-) -> Tuple[torch.Tensor, dict]:
-    return sample_video_frames(
-        vr,
-        image_factor=image_factor,
-        max_size=max_size,
-        fps=fps,
-        frame_max_size=frame_max_size,
-        max_frames=max_frames,
-        resize_fn=resize_fn,
-        max_long_side_pixel=max_long_side_pixel,
-    )
 
 
 def sample_video_frames(
@@ -516,6 +496,56 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
             max_pixels=self.image_config.get("max_pixels"),
         )
 
+    def _resize_loaded_media(
+        self, *, images: list, videos: list, image_data: list, video_data: list
+    ) -> Tuple[list, bool, list, Optional[list]]:
+        # Precomputed inputs keep their own processing unless they ask for a resize.
+        images_resized = bool(images) and (
+            all(isinstance(image, Image.Image) for image in images)
+            or any(_max_long_side_pixel(item) is not None for item in image_data or [])
+        )
+        if images_resized:
+            images = self._resize_images_for_request(images, image_data)
+        video_metadata = None
+        if videos:
+            videos, video_metadata = self._sample_videos(videos, video_data)
+        return images, images_resized, videos, video_metadata
+
+    def _sample_videos(self, videos: list, video_data: list) -> Tuple[list, list]:
+        image_factor, max_size = self._video_resize_config()
+        video_items = video_data or []
+        if len(video_items) != len(videos):
+            if any(
+                _video_fps(item) is not None or _max_long_side_pixel(item) is not None
+                for item in video_items
+            ):
+                raise ValueError(
+                    f"per-video options need one loaded video per video item, "
+                    f"got {len(videos)} videos for {len(video_items)} items"
+                )
+            video_items = [None] * len(videos)
+        sampled = []
+        for video, item in zip(videos, video_items):
+            fps = _check_video_fps(_video_fps(item))
+            sampled.append(
+                sample_video_frames(
+                    video,
+                    image_factor=image_factor,
+                    max_size=max_size,
+                    fps=self.video_fps if fps is None else fps,
+                    frame_max_size=self.video_frame_max_size,
+                    max_frames=self.video_max_frames,
+                    resize_fn=getattr(
+                        self._processor.video_processor, "resize_frames", None
+                    ),
+                    max_long_side_pixel=_check_max_long_side_pixel(
+                        _max_long_side_pixel(item), image_factor
+                    ),
+                )
+            )
+        frames, metadata = map(list, zip(*sampled))
+        return frames, metadata
+
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
 
@@ -530,6 +560,7 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
         self.video_fps = self.video_config.pop("fps", None)
         self.video_frame_max_size = self.video_config.pop("frame_max_size", None)
         self.video_max_frames = self.video_config.pop("max_frames", None)
+        self._requests_in_flight = 0
 
         self.mm_tokens = MultimodalSpecialTokens(
             image_token=self.IMAGE_TOKEN,
@@ -537,6 +568,7 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
             video_token=self.VIDEO_TOKEN,
             video_token_id=self.VIDEO_TOKEN_ID,
         ).build(_processor)
+        self._init_media_decode_slots()
 
     preserve_processor_input_ids = True
 
@@ -639,7 +671,10 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
         for item in mm_items:
             if isinstance(item.feature, torch.Tensor):
                 item.feature = self._cast_feature_dtype(item.feature)
-        if hasattr(self, "processor_fingerprint"):
+        if (
+            hasattr(self, "processor_fingerprint")
+            and getattr(self, "hf_config", None) is not None
+        ):
             self._bind_cache_namespaces(mm_items)
         return mm_items
 
@@ -744,40 +779,39 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
         request_obj,
         **kwargs,
     ) -> MultimodalProcessorOutput:
-        cache = getattr(self, "mm_preprocess_cache", None)
-        if (
-            cache is not None
-            and cache.enabled
-            and image_data
-            and not request_obj.video_data
-            and not audio_data
-            and not any(self._is_preprocessed_input(item) for item in image_data)
-        ):
-            input_ids = self.tokenize_image_prompt(input_text)
-            if self.IM_START_TOKEN_ID not in input_ids:
-                placeholder_count = input_ids.count(self.IM_TOKEN_ID)
-                if placeholder_count != len(image_data):
-                    raise ValueError(
-                        "More media placeholders than supplied media"
-                        if placeholder_count > len(image_data)
-                        else "Supplied media is missing a matching placeholder"
+        self._requests_in_flight += 1
+        try:
+            cache = getattr(self, "mm_preprocess_cache", None)
+            if (
+                cache is not None
+                and cache.enabled
+                and image_data
+                and not request_obj.video_data
+                and not audio_data
+                and not any(self._is_preprocessed_input(item) for item in image_data)
+            ):
+                input_ids = self.tokenize_image_prompt(input_text)
+                if self.IM_START_TOKEN_ID not in input_ids:
+                    placeholder_count = input_ids.count(self.IM_TOKEN_ID)
+                    if placeholder_count != len(image_data):
+                        raise ValueError(
+                            "More media placeholders than supplied media"
+                            if placeholder_count > len(image_data)
+                            else "Supplied media is missing a matching placeholder"
+                        )
+                    artifacts = await self.prepare_media_artifacts(
+                        image_data,
+                        content_hashes=getattr(request_obj, "mm_content_hashes", None),
                     )
-            artifacts = await self.prepare_media_artifacts(
-                image_data,
-                content_hashes=getattr(request_obj, "mm_content_hashes", None),
+                    return self.compose_image_artifacts(input_ids, artifacts)
+            return await self._process_request(
+                image_data=image_data, input_text=input_text, request_obj=request_obj
             )
-            return self.compose_image_artifacts(input_ids, artifacts)
-        return await self._process_mm_data_uncached(
-            image_data, audio_data, input_text, request_obj, **kwargs
-        )
+        finally:
+            self._requests_in_flight -= 1
 
-    async def _process_mm_data_uncached(
-        self,
-        image_data: Optional[list],
-        audio_data: Optional[list],
-        input_text: str | list[int],
-        request_obj,
-        **kwargs,
+    async def _process_request(
+        self, *, image_data: Optional[list], input_text: str | list[int], request_obj
     ) -> MultimodalProcessorOutput:
         video_data = request_obj.video_data
         base_output = await self.load_mm_data(
@@ -787,61 +821,49 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
             multimodal_tokens=self.mm_tokens,
         )
 
-        images_resized = False
-        # Precomputed inputs keep their own processing unless they ask for a resize.
-        if base_output.images and (
-            all(isinstance(image, Image.Image) for image in base_output.images)
-            or any(_max_long_side_pixel(item) is not None for item in image_data or [])
+        images_resized, video_metadata = False, None
+        decodes_videos = bool(base_output.videos)
+        # decided before the decode slot: a request that waited for it was not alone
+        offload = self._requests_in_flight > 1
+        async with (
+            self._hold_decode_slot(base_output) if decodes_videos else nullcontext()
         ):
-            base_output.images = self._resize_images_for_request(
-                base_output.images, image_data
-            )
-            images_resized = True
-
-        video_metadata = None
-        if base_output.videos:
-            image_factor, max_size = self._video_resize_config()
-            video_items = video_data or []
-            if len(video_items) != len(base_output.videos):
-                if any(
-                    _video_fps(item) is not None
-                    or _max_long_side_pixel(item) is not None
-                    for item in video_items
-                ):
-                    raise ValueError(
-                        f"per-video options need one loaded video per video item, "
-                        f"got {len(base_output.videos)} videos for "
-                        f"{len(video_items)} items"
-                    )
-                video_items = [None] * len(base_output.videos)
-            videos_processed = []
-            for video, item in zip(base_output.videos, video_items):
-                fps = _check_video_fps(_video_fps(item))
-                videos_processed.append(
-                    await get_video_tensor(
-                        video,
-                        image_factor=image_factor,
-                        max_size=max_size,
-                        fps=self.video_fps if fps is None else fps,
-                        frame_max_size=self.video_frame_max_size,
-                        max_frames=self.video_max_frames,
-                        resize_fn=getattr(
-                            self._processor.video_processor, "resize_frames", None
-                        ),
-                        max_long_side_pixel=_check_max_long_side_pixel(
-                            _max_long_side_pixel(item), image_factor
-                        ),
-                    )
+            if base_output.images or base_output.videos:
+                resize = partial(
+                    self._resize_loaded_media,
+                    images=base_output.images,
+                    videos=base_output.videos,
+                    image_data=image_data,
+                    video_data=video_data,
                 )
-            base_output.videos, video_metadata = map(list, zip(*videos_processed))
+                # On the event loop this per-image work stalls the other requests;
+                # a lone request skips the worker round trip, which costs it latency.
+                if offload and decodes_videos:
+                    # one video request decodes at a time, as on the event loop
+                    resized = await self.video_preprocess_executor.run_to_completion(
+                        resize
+                    )
+                elif offload:
+                    resized = await asyncio.get_running_loop().run_in_executor(
+                        self.io_executor, resize
+                    )
+                else:
+                    resized = resize()
+                (
+                    base_output.images,
+                    images_resized,
+                    base_output.videos,
+                    video_metadata,
+                ) = resized
+                del resize, resized
 
-        mm_items, input_ids, ret = await self.process_and_combine_mm_data_async(
-            base_output=base_output,
-            mm_tokens=self.mm_tokens,
-            video_metadata=video_metadata,
-            **({"images_resized": True} if images_resized else {}),
-            **({"input_ids": input_text} if isinstance(input_text, list) else {}),
-        )
+            mm_items, input_ids, ret = await self.process_and_combine_mm_data_async(
+                base_output=base_output,
+                mm_tokens=self.mm_tokens,
+                video_metadata=video_metadata,
+                **({"images_resized": True} if images_resized else {}),
+                **({"input_ids": input_text} if isinstance(input_text, list) else {}),
+            )
 
         return MultimodalProcessorOutput(
             input_ids=input_ids.tolist() if hasattr(input_ids, "tolist") else input_ids,

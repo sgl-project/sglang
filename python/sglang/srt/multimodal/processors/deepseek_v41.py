@@ -93,6 +93,16 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             metadata[GPU_PLAN_KEY] = plan
         return patches, metadata, num_image_tokens(lh, lw)
 
+    def _patchify_images(self, images: list) -> list:
+        return [self._patchify_image(image) for image in images]
+
+    def _patchify_image(self, image):
+        patches, metadata, num_tokens = self._preprocess_single_image(image)
+        if self.keep_mm_features_on_device:
+            # Before the next image is prepared, so one host copy is live at a time.
+            patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
+        return patches, metadata, num_tokens
+
     def prepare_artifact_batch(
         self,
         entries: Sequence[MediaArtifactInput],
@@ -174,18 +184,18 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             )
         if num_placeholders != len(base.images):
             raise ValueError("Image placeholders and images must match")
-        images = iter(base.images)
+        # One worker call per request; each await resumes after every ready request.
+        patchified = iter(
+            await asyncio.to_thread(self._patchify_images, base.images)
+            if base.images
+            else []
+        )
         tokens, items = [], []
         for token in ids:
             if token != self.image_token_id:
                 tokens.append(token)
                 continue
-            image = next(images)
-            patches, metadata, count = await asyncio.to_thread(
-                self._preprocess_single_image, image
-            )
-            if self.keep_mm_features_on_device:
-                patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
+            patches, metadata, count = next(patchified)
             start = len(tokens)
             tokens.extend([self.image_token_id] * count)
             items.append(
