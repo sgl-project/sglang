@@ -1909,6 +1909,13 @@ class Envs:
     SGLANG_DEEPEP_LL_COMBINE_SEND_NUM_SMS = EnvInt(32)
     SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO = EnvBool(False)
     SGLANG_ENABLE_QWEN_DEEPEP_SHARED_OVERLAP = EnvBool(True)
+
+    # MSCCL++ EP
+    # Use direct-send combine instead of the default rank-local reduction.
+    SGLANG_MSCCLPP_ENABLE_DIRECT_SEND = EnvBool(False)
+    # Retain SM capacity for shared-expert work by reducing the rank-major
+    # combine grid while keeping the full dispatch grid.
+    SGLANG_MSCCLPP_ENABLE_SHARED_EXPERTS_OVERLAP = EnvBool(False)
     # Force dynamic Waterfill with runtime EP all-reduce instead of the default
     # static local-batch path.
     SGLANG_DISABLE_STATIC_WATERFILL = EnvBool(False)
@@ -2035,8 +2042,8 @@ class Envs:
     # the MXFP8 activation quantizer and the dense MXFP8, per-tensor FP8 and
     # NVFP4 GEMMs. False returns to the previous kernels (DeepGEMM/Triton for
     # BF16 GEMM, Triton for BF16 MoE; the previous quantizer and the pinned GEMM
-    # tactic for MXFP8; cuBLAS for per-tensor FP8; the --fp4-gemm-backend kernel
-    # for NVFP4).
+    # tactic for MXFP8; the fixed-schedule Triton GEMM for per-tensor FP8; the
+    # --fp4-gemm-backend kernel for NVFP4).
     SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS = EnvBool(True)
     # ROCm: only an explicit value is read; unset means on only for single-node
     # gfx1250 SPX TP2/TP4 (_use_custom_all_reduce_v2 in custom_all_reduce.py).
