@@ -332,16 +332,6 @@ class NPURequestWindow(RequestWindow):
             page_table=ring_page_table(safe_slots, pattern.numel(), pattern=pattern),
         )
 
-    def initialize_dummy_history(self) -> None:
-        layout = self.layout
-        self.tags.fill_(-1)
-        for buf in self.state.kv_buffer:
-            buf.zero_()
-        # Empty groups must write the zero row, not overwrite live tags in slot 0.
-        if layout.history_src.numel():
-            self.tags[:, layout.history_src.to(torch.int64)] = layout.history_pos
-        self.prepared = None
-
     def _copy_history(self, layer: int, layout: WindowLayout) -> None:
         self._workspace_bytes.index_copy_(
             0,

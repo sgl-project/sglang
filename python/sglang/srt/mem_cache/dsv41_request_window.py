@@ -444,10 +444,11 @@ class RequestWindow:
     def initialize_dummy_history(self):
         layout = self.layout
         self.tags.fill_(-1)
-        loc = self.row_loc(layout.history_req, layout.history_pos)
         for buf in self.state.kv_buffer:
             buf.zero_()
-        self.tags[:, loc] = layout.history_pos
+        # Empty groups must write the zero row, not overwrite live tags in slot 0.
+        if layout.history_src.numel():
+            self.tags[:, layout.history_src.to(torch.int64)] = layout.history_pos
         self.prepared = None
 
     def buffer(self, layer):
