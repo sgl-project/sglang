@@ -317,6 +317,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     _draft_metadata_glue = False
     _target_metadata_glue = False
     _padded_glue = False
+    # Set in __init__: the glue graph serves an NPU target-verify replay.
+    _npu_target_metadata_glue = False
     # Set in __init__: a speculative verify's checkpoint ids for its replay prep.
     _verify_checkpoint_ids: Optional[torch.Tensor] = None
     # Set in __init__: prepares the target verify metadata beside the draft graph.
@@ -687,6 +689,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 "the metadata glue graph."
             )
             enable_metadata_glue = False
+        on_npu = torch.device(model_runner.device).type == "npu"
+        if (
+            enable_metadata_glue
+            and on_npu
+            and (
+                model_runner.is_draft_worker
+                or self.capture_forward_mode != ForwardMode.TARGET_VERIFY
+            )
+        ):
+            # Only the NPU target-verify replay is validated for the glue graph.
+            enable_metadata_glue = False
+        self._npu_target_metadata_glue = enable_metadata_glue and on_npu
         self._metadata_glue = (
             MetadataGlueGraph(self.device) if enable_metadata_glue else None
         )
@@ -713,11 +727,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self.device, strict=envs.SGLANG_IS_IN_CI.get()
             )
         self._skip_glued_replay_view = envs.SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW.get()
+        # A padded NPU target-verify replay carries raw_bs in its glue key (see
+        # _replay_glue_key), so it may reuse a captured prep too.
         self._padded_glue = (
             (self._draft_metadata_glue or self._target_metadata_glue)
             and not self.ragged_verify_mode
             and self.attn_backend.supports_padded_metadata_preparation_under_graph()
-        )
+        ) or self._npu_target_metadata_glue
         self.verify_metadata_runner = (
             VerifyMetadataRunner(self, self._metadata_glue)
             if self._prepares_verify_metadata_ahead()
@@ -1734,6 +1750,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         glue_key = self._glue_key(
             bs, str(forward_batch.forward_mode), attention_variant
         )
+        # The pre-captured graph serves the unpadded replays of this batch size.
+        glue_key = self._replay_glue_key(glue_key, raw_bs=bs)
         if self._metadata_glue.is_captured(glue_key):
             return
         fb_view = build_replay_fb_view(
@@ -1918,6 +1936,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         glue_key = self._glue_key(
             bs, str(forward_batch.forward_mode), attention_variant
         )
+        glue_key = self._replay_glue_key(glue_key, raw_bs=raw_bs)
         staged_slots = self._take_staged_inputs(
             forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, glue_key=glue_key
         )
@@ -2060,6 +2079,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         glue_route = (
             self._metadata_glue is not None
             and not self._metadata_glue.disabled
+            and not (self._npu_target_metadata_glue and self.ragged_verify_mode)
             and (raw_bs == bs or (self._padded_glue and 0 < raw_bs < bs))
             and not self.enable_two_batch_overlap
             and self.model_runner.lora_manager is None
@@ -2181,6 +2201,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if self.verify_metadata_runner is None:
             return contextlib.nullcontext()
         return _attention_variant_during_prep(attention_variant)
+
+    def _replay_glue_key(self, glue_key: tuple, *, raw_bs: int) -> tuple:
+        """The replay key; pre-capture and load_batch must build it alike."""
+        if self._npu_target_metadata_glue:
+            # Padding changes host branches; ragged tiers may share a slot count.
+            return glue_key + (raw_bs,)
+        return glue_key
 
     def _take_staged_inputs(
         self,
