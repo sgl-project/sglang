@@ -32,6 +32,7 @@ import msgspec
 from sglang.auto_tune.all_reduce_backends import (
     CALLABLE_METHODS,
     COMM_NAME,
+    FLY_MODULE_PREFIX,
     FLY_QUANTIZATIONS_VAR,
     HIP_QR_METHOD,
     LAMPORT_METHOD,
@@ -531,14 +532,15 @@ def _read_source(
     env = _env_name(tree, QR_ENV)
     cast_env = _env_name(tree, QR_CAST_ENV)
     regimes.extend(module_regimes)
+    is_fly = module == FLY_MODULE_PREFIX or module.startswith(f"{FLY_MODULE_PREFIX}.")
     classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
-            matched = QUANT_CLASS.search(node.name)
+            matched = QUANT_CLASS.search(node.name) if is_fly else None
             quant = matched.group(1).upper() if matched else ""
             if quant:
                 fly.append(quant)
-            if _is_communicator(node, callable_methods, classes):
+            if _is_communicator(node, callable_methods, classes, is_fly):
                 methods = _class_methods(node, classes, callable_methods)
                 hip = HIP_QR_METHOD in methods
                 found.append(
@@ -552,7 +554,7 @@ def _read_source(
                         cast_env=cast_env if hip else "",
                     )
                 )
-        elif isinstance(node, ast.Assign):
+        elif is_fly and isinstance(node, ast.Assign):
             fly.extend(_fly_quantizations(node))
 
 
@@ -658,12 +660,15 @@ def _is_communicator(
     node: ast.ClassDef,
     callable_methods: Sequence[str],
     classes: Dict[str, ast.ClassDef],
+    is_fly: bool = False,
 ) -> bool:
     if node.name.startswith("_") or node.name in SKIP_CLASSES:
         return False
     if _class_methods(node, classes, callable_methods):
         return True
-    return bool(COMM_NAME.search(node.name) or QUANT_CLASS.search(node.name))
+    return bool(
+        COMM_NAME.search(node.name) or (is_fly and QUANT_CLASS.search(node.name))
+    )
 
 
 def _enum_members(node: ast.ClassDef) -> Sequence[str]:
