@@ -49,6 +49,38 @@ test("every diffusion model uses one shared builder before model capabilities", 
   assert.ok(!walk(join(docs, "src/snippets/diffusion")).some((path) => path.endsWith("-deployment.jsx")));
 });
 
+test("action quick starts pair checkpoints with matching observations", () => {
+  const pi = get("OpenPI/Pi0.5.mdx");
+  const flux = get("FLUX/FLUX-3-Action.mdx");
+  const praxis = get("Runway/Praxis-1.mdx");
+  for (const [config, weights, model, cameras, state] of [
+    [pi, "base", "lerobot/pi05_base", ["base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb"], "[0.0] * 32"],
+    [pi, "libero", "lerobot/pi05_libero_base", ["image", "image2"], "[0.0] * 8"],
+    [flux, "base", "black-forest-labs/flux-3-action-droid", ["wrist", "left", "right"], "[0.0] * 8"],
+    [praxis, "droid", "runwayml/praxis-1-droid-lerobot", ["exterior", "wrist"], "[arm]"],
+    [praxis, "yam", "runwayml/praxis-1-yam-lerobot", ["exterior", "wrist_left", "wrist_right"], "[arm + arm]"],
+  ]) {
+    const result = resolve(config, { weights });
+    assert.ok(result.flags.includes(`--model-path ${model}`));
+    assert.ok(result.flags.includes("--model-type diffusion"));
+    assert.deepEqual(result.builder.errors, []);
+    assert.deepEqual(result.builder.verification, { serve: "unverified", request: "unverified" });
+    assert.ok(resolve(config, { weights, gpus_per_node: 2 }).builder.errors.length);
+    const request = curl(config, { weights });
+    assert.match(request, /\/v1\/actions\/generations/);
+    assert.deepEqual(JSON.parse(request.match(/^cameras = (.+)$/m)[1]), cameras);
+    assert.ok(request.includes(`state = ${state}\n`));
+    const metadata = { weights, request_type: "metadata" };
+    assert.match(curl(config, metadata), /\/v1\/actions\/metadata$/);
+    assert.deepEqual(resolve(config, metadata).flags, result.flags);
+  }
+  for (const weights of ["base", "fp8r", "gd", "gd-fp8r", "sd", "sd-fp8r"]) {
+    const flags = resolve(flux, { weights }).flags.filter((flag) => flag.startsWith("--model-variant"));
+    assert.deepEqual(flags, weights === "base" ? [] : [`--model-variant ${weights}`]);
+    assert.equal(curl(flux, { weights }), curl(flux));
+  }
+});
+
 test("server builder has a footer link to the CLI reference", () => {
   const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
   assert.match(shared, /builderScope === "serve" && \(\s*<p className="sgd-builder-docs-tip">/);
@@ -531,28 +563,58 @@ test("H3-Image AMD recipes use AITER Auto placement and their measured 4K scope"
 });
 
 test("Wan preserves standard, multi-GPU, Ascend and LoRA recipes", () => {
-  for (const version of ["1", "2"]) {
-    const config = get(`/Wan/Wan2.${version}.mdx`);
-    assert.equal(config.overlayDims.find((dim) => dim.id === "variant").options.length, 3);
-    for (const hw of config.supportedHardware.filter((id) => !["a2", "a3", "xeon"].includes(id))) {
-      const gpus = version === "2" && hw === "b300" ? 8 : 4;
-      const result = resolve(config, { hw, gpus_per_node: gpus });
-      assert.deepEqual(result.builder.errors, []);
-      for (const flag of [
-        "--dit-layerwise-offload true",
-        `--num-gpus ${gpus}`,
-        "--ulysses-degree 2",
-        "--enable-cfg-parallel",
-      ])
-        assert.ok(result.flags.includes(flag));
-    }
-    const ascend = resolve(config, { hw: "a3", gpus_per_node: 8 });
-    for (const flag of ["--tp-size 2", "--sp-degree 4", "--num-gpus 8", "--attention-backend laser_attn"])
-      assert.ok(ascend.flags.includes(flag));
-    assert.equal(body(config, { variant: "i2v-14b" }).input_reference, "{{INPUT_IMAGE}}");
+  const wan21 = get("/Wan/Wan2.1.mdx");
+  assert.equal(wan21.overlayDims.find((dim) => dim.id === "variant").options.length, 3);
+  for (const hw of wan21.supportedHardware.filter((id) => !["a2", "a3", "xeon"].includes(id))) {
+    const result = resolve(wan21, { hw, gpus_per_node: 4 });
+    assert.deepEqual(result.builder.errors, []);
+    for (const flag of [
+      "--dit-layerwise-offload true",
+      "--num-gpus 4",
+      "--ulysses-degree 2",
+      "--enable-cfg-parallel",
+    ])
+      assert.ok(result.flags.includes(flag));
   }
-  assert.ok(resolve(get("/Wan/Wan2.1.mdx")).flags.includes("--lora-path NIVEDAN/wan2.1-lora"));
-  assert.ok(!resolve(get("/Wan/Wan2.2.mdx")).flags.some((flag) => flag.startsWith("--lora-path")));
+  const ascend21 = resolve(wan21, { hw: "a3", gpus_per_node: 8 });
+  for (const flag of ["--tp-size 2", "--sp-degree 4", "--num-gpus 8", "--attention-backend laser_attn"])
+    assert.ok(ascend21.flags.includes(flag));
+  assert.equal(body(wan21, { variant: "i2v-14b" }).input_reference, "{{INPUT_IMAGE}}");
+  assert.ok(resolve(wan21).flags.includes("--lora-path NIVEDAN/wan2.1-lora"));
+
+  const wan22 = get("/Wan/Wan2.2.mdx");
+  assert.equal(wan22.overlayDims.find((dim) => dim.id === "variant").options.length, 3);
+  for (const hw of ["b200", "b300", "h200"]) {
+    for (const [gpus, cfg, ulysses] of [[1, 1, 1], [2, 2, 1], [4, 2, 2], [8, 2, 4]]) {
+      const result = resolve(wan22, { hw, gpus_per_node: gpus });
+      assert.deepEqual(result.builder.errors, []);
+      assert.ok(result.flags.includes("--performance-mode speed"));
+      assert.ok(!result.flags.some((flag) => flag.startsWith("--flow-shift")));
+      assert.ok(result.flags.includes("--warmup-resolutions 1280x720"));
+      if (gpus > 1) assert.ok(result.flags.includes(`--num-gpus ${gpus}`));
+      if (cfg > 1) assert.ok(result.flags.includes(`--cfg-parallel-size ${cfg}`));
+      if (ulysses > 1) assert.ok(result.flags.includes(`--ulysses-degree ${ulysses}`));
+    }
+  }
+  const h100g4 = resolve(wan22, { hw: "h100", gpus_per_node: 4 });
+  assert.deepEqual(h100g4.builder.errors, []);
+  for (const flag of ["--num-gpus 4", "--cfg-parallel-size 1", "--ulysses-degree 4", "--performance-mode speed"])
+    assert.ok(h100g4.flags.includes(flag));
+  const h100g8 = resolve(wan22, { hw: "h100", gpus_per_node: 8 });
+  assert.deepEqual(h100g8.builder.errors, []);
+  for (const flag of ["--num-gpus 8", "--cfg-parallel-size 2", "--ulysses-degree 4", "--warmup-num-frames 21", "--performance-mode speed"])
+    assert.ok(h100g8.flags.includes(flag));
+  for (const hw of ["mi300x", "mi325x", "mi355x"]) {
+    const result = resolve(wan22, { hw, gpus_per_node: 4 });
+    assert.deepEqual(result.builder.errors, []);
+    for (const flag of ["--dit-layerwise-offload true", "--num-gpus 4", "--ulysses-degree 2", "--enable-cfg-parallel"])
+      assert.ok(result.flags.includes(flag));
+  }
+  const ascend22 = resolve(wan22, { hw: "a3", gpus_per_node: 8 });
+  for (const flag of ["--tp-size 2", "--sp-degree 4", "--num-gpus 8", "--attention-backend laser_attn"])
+    assert.ok(ascend22.flags.includes(flag));
+  assert.equal(body(wan22, { variant: "i2v-14b" }).input_reference, "{{INPUT_IMAGE}}");
+  assert.ok(!resolve(wan22).flags.some((flag) => flag.startsWith("--lora-path")));
 });
 
 test("LTX request controls do not leak into startup and decoder loading is explicit", () => {
@@ -734,7 +796,7 @@ test("diffusion builder uses unified single-flow rows, dimension help, resolved 
 
   const headerStart = builderSrc.indexOf("<header>");
   const headerEnd = builderSrc.indexOf("</header>", headerStart);
-  const codeStart = builderSrc.indexOf('<div className="sgd-builder-code">', headerEnd);
+  const codeStart = builderSrc.indexOf('className="sgd-builder-code"', headerEnd);
   assert.ok(headerStart >= 0 && headerEnd > headerStart && codeStart > headerEnd);
   const headerSrc = builderSrc.slice(headerStart, headerEnd);
   assert.match(headerSrc, /className="sgd-builder-output-actions"/);
@@ -756,10 +818,10 @@ test("diffusion builder and bare bash blocks enforce neutral palette, edge align
   assert.match(builderCss, /--sgdb-brand:\s*#D45D44;/);
   assert.match(builderCss, /\.sgd-builder-hardware\s*\{[^}]*align-items:\s*center;[^}]*justify-content:\s*center;/);
   assert.match(builderCss, /\.sgd-builder-hw-line\s*\{[^}]*align-items:\s*baseline;/);
-  assert.match(builderCss, /\.sgd-builder-output-title\s*\{[^}]*align-items:\s*baseline;/);
-  assert.match(builderCss, /\.sgd-builder-output-title strong\s*\{[^}]*flex-shrink:\s*0;[^}]*line-height:\s*1\.35;/);
-  assert.match(builderCss, /\.sgd-builder-output-title span\s*\{[^}]*line-height:\s*1\.35;/);
-  assert.match(builderCss, /\.sgd-builder-status\s*\{[^}]*line-height:\s*1\.35;/);
+  assert.match(builderCss, /\.sgd-builder-output-title\s*\{[^}]*align-items:\s*center;/);
+  assert.match(builderCss, /\.sgd-builder-output-title strong\s*\{[^}]*flex-shrink:\s*0;[^}]*line-height:\s*1;/);
+  assert.match(builderCss, /\.sgd-builder-output-title span\s*\{[^}]*line-height:\s*1;/);
+  assert.match(builderCss, /\.sgd-builder-status\s*\{[^}]*line-height:\s*1;/);
   assert.doesNotMatch(builderCss, /\.sgd-builder-status > span\s*\{[^}]*transform:\s*translateY\(-1px\);/);
   assert.match(builderCss, /\.sgd-builder-output\s*\{[^}]*width:\s*100%;[^}]*margin:\s*0;[^}]*border:\s*1px solid var\(--sgdb-line\);/);
   assert.match(builderCss, /\.sgd-builder-code > pre\s*\{[^}]*white-space:\s*pre;/);

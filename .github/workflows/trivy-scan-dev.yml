@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "lmsysorg/sglang-nightly tag to scan (e.g., dev, dev-cu13, nightly-dev-<date>-<sha>)"
+        description: "lmsysorg/sglang-nightly tag to scan (e.g., dev, nightly-dev-<date>-<sha>)"
         required: false
         default: ""
 
@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tag: ${{ inputs.tag && fromJSON(format('["{0}"]', inputs.tag)) || fromJSON('["dev", "dev-cu13"]') }}
+        tag: ["${{ inputs.tag || 'dev' }}"]
     steps:
       - name: Cleanup workspace (remove root-owned files from prior runs)
         run: sudo rm -rf "$GITHUB_WORKSPACE"/* || true
