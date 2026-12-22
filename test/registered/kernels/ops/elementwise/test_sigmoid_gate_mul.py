@@ -132,5 +132,23 @@ def test_sigmoid_gate_mul_fp8_attn_output_writes_gate_dtype():
     torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
 
 
+def test_sigmoid_gate_mul_rejects_strided_attn_output():
+    from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+
+    parent = torch.randn(4, 8192, dtype=torch.bfloat16, device=DEVICE)
+    gate = torch.randn(4, 4096, dtype=torch.bfloat16, device=DEVICE)
+    with pytest.raises(AssertionError, match="attn_output must be contiguous"):
+        fused_sigmoid_mul(parent[:, :4096], gate, inplace=True)
+
+
+def test_sigmoid_gate_mul_rejects_strided_flat_3d_gate():
+    from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+
+    x = torch.randn(4, 2, 128, dtype=torch.bfloat16, device=DEVICE)
+    gate_parent = torch.randn(4, 4, 128, dtype=torch.bfloat16, device=DEVICE)
+    with pytest.raises(AssertionError, match="non-2D gate must be contiguous"):
+        fused_sigmoid_mul(x, gate_parent[:, ::2, :])
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

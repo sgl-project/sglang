@@ -80,6 +80,8 @@ def fused_sigmoid_mul(
     ``round_sigmoid`` rounds the sigmoid to the gate dtype before the multiply,
     matching the two-op torch spelling bit for bit.
     """
+    # The kernel indexes attn_output/output with packed row stride.
+    assert attn_output.is_contiguous(), "attn_output must be contiguous"
     if gate.ndim == 3 and attn_output.ndim == 2:
         # Strided gate path: gate is 3D (num_tokens, num_heads, head_dim)
         num_tokens, num_heads, head_dim = gate.shape
@@ -100,6 +102,7 @@ def fused_sigmoid_mul(
             assert gate.stride(1) == 1, "a 2D gate must have inner stride 1"
             gate_stride_row = gate.stride(0)
         else:
+            assert gate.is_contiguous(), "a non-2D gate must be contiguous"
             gate_stride_row = hidden_dim
         gate_stride_head = hidden_dim
 
