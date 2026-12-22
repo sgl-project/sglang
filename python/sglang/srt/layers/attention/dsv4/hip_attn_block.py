@@ -65,6 +65,8 @@ class _Plan(msgspec.Struct):
         return self.q_front is not None or self.wo_b_tiles or self.wq_b_16k
 
 
+# Set only by _scope's try/finally around one MQALayer call on the forward thread; every
+# reader takes None as "run stock".
 _ACTIVE: Optional[_Plan] = None
 
 

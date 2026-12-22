@@ -2259,7 +2259,8 @@ def fp8_input_quant_format(weight: torch.Tensor, num_tokens: int) -> str:
 
 # Scoped replacement of the gfx950 bpreshuffle block-fp8 GEMM below, armed for one
 # DeepSeek-V4 attention block by layers/attention/dsv4/hip_attn_block.py; returns None
-# for every GEMM it does not take.
+# for every GEMM it does not take. Module state: set only by bpreshuffle_gemm_override's
+# try/finally on the forward thread, so it is None for any call outside that block.
 _bpreshuffle_gemm_override: Optional[Callable[..., Optional[torch.Tensor]]] = None
 # (weight, rows) -> True for a GEMM the armed override takes; a load-bound
 # _attn_proj_gemm on that weight steps aside so the override sees it.

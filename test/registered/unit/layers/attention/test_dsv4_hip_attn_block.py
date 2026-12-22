@@ -183,6 +183,45 @@ class TestGemmAndQNorm(_Gfx950):
             self.assertIsNone(fp8_utils._bpreshuffle_gemm_override)
             self.assertIsNone(fp8_utils._bpreshuffle_gemm_claims)
 
+    def test_scope_disarms_when_the_body_raises(self):
+        """The override and plan are module state: an exception inside the attention
+        call must not leave them armed for a later linear outside the block."""
+        stock = Mock(return_value=torch.ones(3, 2048, dtype=torch.bfloat16))
+        override = Mock(return_value=None)
+        claims = Mock(return_value=False)
+        attn = _attn()
+
+        def linear():
+            return fp8_utils.aiter_w8a8_block_fp8_linear(
+                torch.zeros(3, 7168),
+                torch.zeros(2048, 7168),
+                [128, 128],
+                torch.ones(16, 56),
+                input_scale=torch.ones(3, 56),
+            )
+
+        with (
+            patch.object(
+                fp8_utils, "gemm_a8w8_blockscale_bpreshuffle", stock, create=True
+            ),
+            patch.object(fp8_utils, "triton_gemm_a8w8_blockscale", Mock(), create=True),
+            patch.object(fp8_utils, "ck_gemm_a8w8_blockscale", Mock(), create=True),
+            patch.object(hab, "_gemm_override", override),
+            patch.object(hab, "_claims_gemm", claims),
+        ):
+            with self.assertRaises(RuntimeError):
+                with hab.attn_block_scope(attn, _x(28), _batch(VERIFY)):
+                    linear()
+                    self.assertEqual(override.call_count, 1)
+                    raise RuntimeError("attention failed")
+            self.assertIsNone(hab._ACTIVE)
+            self.assertIsNone(fp8_utils._bpreshuffle_gemm_override)
+            self.assertIsNone(fp8_utils._bpreshuffle_gemm_claims)
+            stock.reset_mock()
+            linear()
+        self.assertEqual(override.call_count, 1)
+        stock.assert_called_once()
+
     def test_claims_cover_q_front_and_prefill_tiles_only(self):
         wqkv_a = torch.zeros(2048, 7168)
         qf = hab._QFront(
