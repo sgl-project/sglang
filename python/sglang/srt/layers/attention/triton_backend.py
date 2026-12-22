@@ -861,6 +861,9 @@ class TritonAttnBackend(AttentionBackend):
         req_pool_indices: torch.Tensor,
     ):
         """Fill all cuda-graph buffers for target_verify mode."""
+        # window verify reads req_to_token and positions; DCP extend has no custom mask
+        if self.mla_dcp_window_verify is not None:
+            return None, None, None, None
         num_tokens_per_req = self._target_verify_num_tokens_per_req(spec_info)
         windows = self.window_lengths
         if (
