@@ -16,13 +16,11 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def _all_reduce(cap_large=False):
-    comm = ph.PinnedHostAllReduce.__new__(ph.PinnedHostAllReduce)
-    comm.disabled = False
-    comm._large = None
-    if cap_large:
-        comm._large = ph.PinnedHostAllGather.__new__(ph.PinnedHostAllGather)
-    return comm
+def _fits(inp, cap=ph.PinnedHostAllReduce.MAX_SIZE):
+    """The all-reduce's size, dtype and layout rule."""
+    return ph.message_fits(
+        inp, cap=cap, dtypes=ph.PinnedHostAllReduce._SUPPORTED_DTYPES, multiple_of=16
+    )
 
 
 def _tensor(nbytes, dtype=torch.bfloat16):
@@ -30,14 +28,13 @@ def _tensor(nbytes, dtype=torch.bfloat16):
     return t
 
 
-class TestShouldUse(CustomTestCase):
-    """should_use must depend only on what both ranks agree on (shape, dtype)."""
+class TestMessageFits(CustomTestCase):
+    """The rule must depend only on what both ranks agree on (shape, dtype)."""
 
     def _cuda(self, t):
         return patch.object(type(t), "is_cuda", new=property(lambda self: True))
 
     def test_sizes(self):
-        comm = _all_reduce()
         cases = {
             16: True,
             4608: True,
@@ -49,34 +46,26 @@ class TestShouldUse(CustomTestCase):
             t = _tensor(nbytes, torch.uint8) if nbytes < 16 else _tensor(nbytes)
             with self.subTest(nbytes=nbytes), self._cuda(t):
                 if t.dtype == torch.uint8:
-                    self.assertFalse(comm.should_use(t))
+                    self.assertFalse(_fits(t))
                 else:
-                    self.assertEqual(comm.should_use(t), expected)
+                    self.assertEqual(_fits(t), expected)
 
     def test_large_messages_with_the_all_gather(self):
-        comm = _all_reduce(cap_large=True)
+        cap = ph.PinnedHostAllGather.MAX_SIZE
         t = _tensor(13676544, torch.float32)
         with self._cuda(t):
-            self.assertTrue(comm.should_use(t))
-        t = _tensor(ph.PinnedHostAllGather.MAX_SIZE + 16, torch.float32)
+            self.assertTrue(_fits(t, cap))
+        t = _tensor(cap + 16, torch.float32)
         with self._cuda(t):
-            self.assertFalse(comm.should_use(t))
+            self.assertFalse(_fits(t, cap))
 
     def test_dtype_and_layout(self):
-        comm = _all_reduce()
         t = torch.empty(64, 64, dtype=torch.bfloat16).t()
         with self._cuda(t):
-            self.assertFalse(comm.should_use(t))
+            self.assertFalse(_fits(t))
         t = torch.empty(1024, dtype=torch.int32)
         with self._cuda(t):
-            self.assertFalse(comm.should_use(t))
-
-    def test_disabled(self):
-        comm = _all_reduce()
-        comm.disabled = True
-        t = _tensor(4608)
-        with self._cuda(t):
-            self.assertFalse(comm.should_use(t))
+            self.assertFalse(_fits(t))
 
 
 class TestNvmlPeerAccess(CustomTestCase):

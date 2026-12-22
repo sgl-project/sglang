@@ -150,6 +150,21 @@ def _prepare(what: str, fn):
         return None
 
 
+def message_fits(
+    inp: torch.Tensor, *, cap: int, dtypes: Optional[tuple] = None, multiple_of: int = 1
+) -> bool:
+    """Whether the kernels take this message. Depends only on its size, dtype and
+    layout, never on the address: both ranks have to take the same path."""
+    nbytes = inp.numel() * inp.element_size()
+    return (
+        (dtypes is None or inp.dtype in dtypes)
+        and inp.is_cuda
+        and inp.is_contiguous()
+        and 0 < nbytes <= cap
+        and nbytes % multiple_of == 0
+    )
+
+
 class _PinnedSegment:
     """One shared-memory segment of ``size`` bytes, mapped by both ranks and
     registered as mapped pinned memory for ``device``. ``ok`` is the same on both.
@@ -245,14 +260,7 @@ class PinnedHostAllGather:
         self.disabled = not self._segment.ok
 
     def should_use(self, inp: torch.Tensor) -> bool:
-        # Must not depend on the address: both ranks have to take the same path.
-        nbytes = inp.numel() * inp.element_size()
-        return (
-            not self.disabled
-            and inp.is_cuda
-            and inp.is_contiguous()
-            and 0 < nbytes <= self.MAX_SIZE
-        )
+        return not self.disabled and message_fits(inp, cap=self.MAX_SIZE)
 
     def all_gather_into(self, out: torch.Tensor, inp: torch.Tensor) -> None:
         """``out`` (contiguous, 2 x ``inp.numel()`` elements) = rank 0's then rank 1's ``inp``."""
@@ -310,17 +318,9 @@ class PinnedHostAllReduce:
         self._large = None if large.disabled else large
 
     def should_use(self, inp: torch.Tensor) -> bool:
-        # Must not depend on the address: both ranks have to take the same path.
-        if self.disabled:
-            return False
-        nbytes = inp.numel() * inp.element_size()
         cap = self.MAX_SIZE if self._large is None else self._large.MAX_SIZE
-        return (
-            inp.dtype in self._SUPPORTED_DTYPES
-            and inp.is_cuda
-            and inp.is_contiguous()
-            and 0 < nbytes <= cap
-            and nbytes % 16 == 0
+        return not self.disabled and message_fits(
+            inp, cap=cap, dtypes=self._SUPPORTED_DTYPES, multiple_of=16
         )
 
     def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:

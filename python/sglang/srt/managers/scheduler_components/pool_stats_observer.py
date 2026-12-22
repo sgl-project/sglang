@@ -16,7 +16,7 @@ from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import ReqKvInfo
+    from sglang.srt.managers.req import ReqKvInfo
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.mem_cache.kv.storage import KVStorage, SubPoolUsage
@@ -117,6 +117,10 @@ class PoolStats:
         usage = max([self.full_token_usage, *(w.token_usage for w in self.windows)])
         if self.is_hybrid_ssm:
             usage = max(usage, self.mamba_usage)
+        if self.is_hisparse:
+            usage = max(
+                usage, self.hisparse_device_token_usage, self.hisparse_host_token_usage
+            )
         assert usage is not None and usage >= 0, f"{usage=} is not valid"
         return usage
 
