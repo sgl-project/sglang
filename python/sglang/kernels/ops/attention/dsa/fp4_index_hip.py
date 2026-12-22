@@ -367,26 +367,26 @@ def _rowgroup_plan(
         make_fp4_mqa_plan,
     )
 
-    # On gfx950 (256 CUs), for speculative verify (L=6, page_size=64, B=4..24):
-    # - H=32 with static graph max_seq_len <= 131072 (Kimi-K3.1 DCP8): AITER's
-    #   default picks rows_per_wave=6, num_warps=8 (all 6 tokens serialized in
-    #   one wave). Using rows_per_wave=1, num_warps=6, workgroups=256 is 100%
-    #   bit-exact (max_diff=0.0 across B=4..24 ragged) and cuts 3K/7K/24K latency
-    #   by -0.043..-0.068 ms/step on MI355X.
+    # On gfx950 (256 CUs), for speculative verify (L=6, page_size=64):
+    # - H=32 with static graph max_seq_len <= 131072 (Kimi-K3.1 DCP8): at real
+    #   AgentX C48 contexts (128K..673K global / 16K..84K local, run 2004884),
+    #   rows_per_wave=1 re-reads KV pages 6x and regresses +0.09..+0.13 ms/step,
+    #   while default rows_per_wave=6, num_warps=8, workgroups=256 with out_nt=True
+    #   (non-temporal streaming stores for the 44+ MiB/layer logits buffer) is
+    #   bit-exact and beats both default (-0.02..-0.04 ms) and r1w6 (-0.12..-0.17 ms)
+    #   across B=16..40 while preserving L2 for KV/weights.
     # - H=64 with max_seq_len <= 4096: avoids default_workgroups capping CTAs to B,
     #   bit-exact (max_diff=0.0), -0.075..-0.197 ms/step on MI355X.
     plan_kwargs = {}
     if (
         page_size == 64
         and max_qlen == 6
-        and 4 <= num_seqs <= 24
-        and (
-            (heads == 32 and max_seq_len <= 131072)
-            or (heads == 64 and max_seq_len <= 4096)
-        )
         and os.environ.get("SGLANG_ROCM_FP4_MQA_WIDE_PLAN", "1") != "0"
     ):
-        plan_kwargs = dict(rows_per_wave=1, num_warps=6, workgroups=256)
+        if heads == 32 and max_seq_len <= 131072 and 4 <= num_seqs <= 48:
+            plan_kwargs = dict(out_nt=True)
+        elif heads == 64 and max_seq_len <= 4096 and 4 <= num_seqs <= 24:
+            plan_kwargs = dict(rows_per_wave=1, num_warps=6, workgroups=256)
 
     return make_fp4_mqa_plan(
         num_seqs=num_seqs,

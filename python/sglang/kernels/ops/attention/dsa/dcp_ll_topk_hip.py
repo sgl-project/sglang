@@ -25,13 +25,12 @@ if TYPE_CHECKING:
 
 TOPK = 2048
 _SINGLE_PER_THREAD = 32
-# 262,144 local (2M global @ world=8) + 64-col alignment headroom so static
-# CUDA graph buffers (e.g. Kimi-K3.1 block_tables.shape[1]*64 = 131,072+) stay
-# on the single-launch path (run_single holds the first 16,384 local keys =
-# 131K global ctx in registers and streams any tail cleanly). Eliminates the
-# wasted 24x dcp_ll_local_chunk_kernel launches (~0.87 ms/step on 8x MI355X)
-# and per-graph chunk_keys/chunk_pos staging allocations.
-_SINGLE_MAX_LOCAL = 262144 + 64
+# 32,768 local (262k global @ world=8) + 64-col alignment headroom so static
+# 16-col padded graph buffers (e.g. width=32,784 on K3.1 262k) stay on the
+# single-launch path while wider static buffers (e.g. 131k local / 1M global
+# with 507K-673K skewed C48 streams) use run_chunked (-1.04 ms/step on 8x MI355X
+# B22 skewed 53K..673K vs run_single, run 2004881).
+_SINGLE_MAX_LOCAL = _SINGLE_PER_THREAD * 512 * 2 + 64
 _LOCAL_PER_THREAD = 20
 _LOCAL_MIN_CHUNKS = 2
 _FLAG_LINES = 16
