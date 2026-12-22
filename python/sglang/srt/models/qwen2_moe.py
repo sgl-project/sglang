@@ -779,6 +779,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             intermediate_size=self._mega_intermediate_size,
             top_k=self._mega_top_k,
             num_tokens=num_tokens,
+            forward_batch=forward_batch,
         )
         if shared_output is not None:
             final_hidden_states.add_(shared_output)

@@ -1,11 +1,12 @@
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0.
-"""Aiter MegaMoEV2 (gfx95) and MegaMoEGfx1250 adapters for the SGLang MegaMoE hooks."""
+"""Aiter MegaMoEV2 (gfx95), MegaMoEGfx1250 and MegaMoEGfx942Fp8 adapters for the SGLang MegaMoE hooks."""
 
 from __future__ import annotations
 
 import functools
 import logging
+import os
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -22,7 +23,7 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.runtime_context import get_flags, get_parallel
-from sglang.srt.utils import is_gfx1250_supported
+from sglang.srt.utils import is_gfx942_supported, is_gfx1250_supported
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -33,6 +34,7 @@ logger = logging.getLogger(__name__)
 _MORI_SHMEM_READY = False
 _MEGA_MOE_INSTANCE: dict = {}
 _is_gfx1250 = is_gfx1250_supported()
+_is_gfx942 = is_gfx942_supported()
 
 
 def _import_aiter_megamoe():
@@ -146,6 +148,9 @@ def _ensure_mori_shmem() -> None:
 
 def build_mega_moe_experts_weights(layer) -> None:
     if getattr(layer, "_mega_moe_weights_built", False):
+        return
+    if _is_gfx942:
+        _build_gfx942_weights(layer)
         return
     if _is_gfx1250:
         # MegaMoEGfx1250 fixes gate_mode=INTERLEAVE; other layouts run silently wrong.
@@ -502,3 +507,194 @@ def _run_mega_routed(
     if not moe.routed_scaling_factor_fused_in_topk:
         output.mul_(moe.routed_scaling_factor)
     return output
+
+
+# ----------------------------------------------------------------------------- gfx942: aiter MegaMoEGfx942Fp8
+# Block-FP8 (128x128) routed experts, SiLU, EP 2 / 4 / 8, up to 512 tokens per rank and call (Qwen3 / Qwen3.5 /
+# Qwen3-Next). Those MoE blocks have no non-mega fallback, so a forward with more rows than the capacity runs in
+# chunks (every EP rank takes the same number).
+_GFX942_MAX_TOK = 512
+# Per geometry: None (each capacity takes its fastest kernel) or "ag35" (every capacity runs the generic kernel, so
+# they share one prepared-weight layout). Decided at weight build time from shapes only: every rank agrees.
+_GFX942_KERNEL: dict = {}
+
+
+def _gfx942_capacities() -> tuple[int, ...]:
+    return tuple(sorted({min(c, _GFX942_MAX_TOK) for c in _capacities()}))
+
+
+def _gfx942_select_capacity(forward_batch: ForwardBatch | None) -> int:
+    return min(_select_mtpr(forward_batch), _GFX942_MAX_TOK)
+
+
+def _model_num_layers() -> int:
+    """Layers of the served model (bounds its MoE layers), from its config.json."""
+    import json
+
+    from sglang.srt.runtime_context import get_server_args
+
+    try:
+        with open(os.path.join(get_server_args().model_path, "config.json")) as f:
+            cfg = json.load(f)
+        return int(cfg.get("text_config", cfg)["num_hidden_layers"])
+    except Exception:  # remote or unusual checkpoints: assume a large model
+        return 96
+
+
+def _gfx942_kernel_choice(hidden, inter, experts, topk, world):
+    """The tuned EP8 decode kernels use another weight layout than the larger capacity: keep both layouts only when
+    the extra copy of this rank's experts fits SGLANG_AMD_GFX942_MEGA_MOE_DUAL_LAYOUT_GB."""
+    from aiter.ops.flydsl import mega_moe_gfx942_fp8 as g
+
+    key = (hidden, inter, experts, topk, world)
+    if key not in _GFX942_KERNEL:
+        caps = _gfx942_capacities()
+        layouts = {
+            g.weight_layout(hidden, inter, experts, topk, world, c) for c in caps
+        }
+        choice = None
+        if len(layouts) > 1:
+            per_layer = (
+                3 * (experts // world) * hidden * inter
+            )  # fp8 bytes of one layout
+            extra_gb = (len(layouts) - 1) * per_layer * _model_num_layers() / (1 << 30)
+            budget = float(envs.SGLANG_AMD_GFX942_MEGA_MOE_DUAL_LAYOUT_GB.get())
+            choice = "ag35" if extra_gb > budget else None
+            logger.info(
+                "Aiter MegaMoEGfx942Fp8: capacities %s use layouts %s (+%.1f GB per GPU, budget %.0f GB): %s",
+                caps,
+                sorted(layouts),
+                extra_gb,
+                budget,
+                "one ag35 layout" if choice else "both kept",
+            )
+        _GFX942_KERNEL[key] = choice
+    return _GFX942_KERNEL[key]
+
+
+def _build_gfx942_weights(layer) -> None:
+    """Pack this layer's local experts once per weight layout the capacities use; free the checkpoint layout."""
+    from aiter.ops.flydsl import mega_moe_gfx942_fp8 as g
+
+    if getattr(layer, "num_fused_shared_experts", 0):
+        raise ValueError(
+            "gfx942 aiter MegaMoE runs routed experts only; disable shared-expert fusion"
+        )
+    w13, w2 = layer.w13_weight.data, layer.w2_weight.data
+    s13, s2 = layer.w13_weight_scale_inv.data, layer.w2_weight_scale_inv.data
+    nl, n2, hidden = w13.shape
+    experts, topk, inter = layer.num_experts, layer.top_k, n2 // 2
+    kernel = _gfx942_kernel_choice(hidden, inter, experts, topk, experts // nl)
+    packs = {}
+    for cap in _gfx942_capacities():
+        key = g.weight_layout(
+            hidden, inter, experts, topk, experts // nl, cap, None, kernel
+        )
+        if key not in packs:
+            packs[key] = g.prepare_weights(
+                w13,
+                s13,
+                w2,
+                s2,
+                experts=experts,
+                topk=topk,
+                max_tok_per_rank=cap,
+                kernel=kernel,
+            )
+    layer._mega_gfx942_packs = packs
+    layer.w13_weight.data = w13.new_empty((0,))
+    layer.w2_weight.data = w2.new_empty((0,))
+    layer._mega_moe_weights_built = True
+
+
+def _get_or_build_gfx942(*, hidden: int, inter: int, experts: int, topk: int, cap: int):
+    from aiter.ops.flydsl.mega_moe_gfx942_fp8 import MegaMoEGfx942Fp8
+
+    rank, world = _ep_rank_world()
+    shape_key = ("gfx942", rank, world, hidden, inter, experts, topk)
+    mega = _MEGA_MOE_INSTANCE.get((*shape_key, cap))
+    if mega is not None:
+        return mega
+    _ensure_mori_shmem()
+    # every capacity on the first (eager) call, in the same order on every rank: construction is collective
+    for capacity in _gfx942_capacities():
+        key = (*shape_key, capacity)
+        if key not in _MEGA_MOE_INSTANCE:
+            _MEGA_MOE_INSTANCE[key] = MegaMoEGfx942Fp8(
+                rank=rank,
+                world_size=world,
+                model_dim=hidden,
+                inter_dim=inter,
+                experts=experts,
+                topk=topk,
+                max_tok_per_rank=capacity,
+                kernel=_gfx942_kernel_choice(hidden, inter, experts, topk, world),
+            )
+            logger.info(
+                "Aiter MegaMoEGfx942Fp8: built capacity max_tok_per_rank=%d (%s kernel)",
+                capacity,
+                _MEGA_MOE_INSTANCE[key].config.kernel,
+            )
+    return _MEGA_MOE_INSTANCE[(*shape_key, cap)]
+
+
+def _gfx942_chunks(num_tokens: int, cap: int) -> int:
+    """Launches this forward takes; every EP rank must take the same number."""
+    if get_is_capture_mode():
+        return 1  # decode graph buckets fit the decode capacity
+    global_num_tokens = get_dp_global_num_tokens()
+    if isinstance(global_num_tokens, (list, tuple)) and global_num_tokens:
+        num_tokens = max(int(n) for n in global_num_tokens)
+    return max(1, -(-num_tokens // cap))
+
+
+def run_mega_routed_gfx942(
+    experts,
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor | None,
+    topk_weights: torch.Tensor | None,
+    *,
+    hidden_size: int,
+    intermediate_size: int,
+    top_k: int,
+    num_tokens: int,
+    forward_batch: ForwardBatch | None = None,
+) -> torch.Tensor:
+    """Routed experts of this rank's rows, fully combined (bf16 [num_tokens, hidden_size])."""
+    from sglang.srt.layers.moe.topk import resolve_routing_inputs
+
+    cap = _gfx942_select_capacity(forward_batch)
+    mega = _get_or_build_gfx942(
+        hidden=hidden_size,
+        inter=intermediate_size,
+        experts=experts.num_experts,
+        topk=top_k,
+        cap=cap,
+    )
+    mega.bind_layer(experts.layer_id, *experts._mega_gfx942_packs[mega.config.kernel])
+    if num_tokens:
+        x = hidden_states.contiguous()
+        ids = topk_ids.to(torch.int32).contiguous()
+        wts = topk_weights.to(torch.float32).contiguous()
+        # graph-padded rows carry stale routing: mask them (an id >= experts contributes nothing) so they cost no
+        # expert work
+        num_token_non_padded, _ = resolve_routing_inputs(
+            layer_id=experts.layer_id, is_draft=False
+        )
+        if num_token_non_padded is not None:
+            if ids.data_ptr() == topk_ids.data_ptr():
+                ids = ids.clone()
+            _fill_padded_rows(ids, num_token_non_padded, experts.num_experts)
+    else:
+        x = hidden_states.new_empty((0, hidden_size))
+        ids = hidden_states.new_empty((0, top_k), dtype=torch.int32)
+        wts = hidden_states.new_empty((0, top_k), dtype=torch.float32)
+    chunks = _gfx942_chunks(num_tokens, cap)
+    if chunks == 1:
+        # a view of the operator's output buffer, consumed before the next MoE layer runs
+        return mega(x, wts, ids)
+    out = hidden_states.new_empty((num_tokens, hidden_size))
+    for c in range(chunks):
+        a, b = min(c * cap, num_tokens), min((c + 1) * cap, num_tokens)
+        out[a:b] = mega(x[a:b], wts[a:b], ids[a:b])
+    return out

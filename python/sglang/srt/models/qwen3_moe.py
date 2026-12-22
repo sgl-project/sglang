@@ -405,6 +405,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             intermediate_size=self._mega_intermediate_size,
             top_k=self._mega_top_k,
             num_tokens=num_tokens,
+            forward_batch=forward_batch,
         )
 
     def op_gate(self, state):

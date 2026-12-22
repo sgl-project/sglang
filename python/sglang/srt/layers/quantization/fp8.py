@@ -2761,6 +2761,14 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 w2_weight_scale, requires_grad=False
             )
             layer.w2_input_scale = None
+            if get_moe_a2a_backend().is_megamoe() and is_gfx942_supported():
+                # aiter MegaMoEGfx942Fp8 packs the e4m3fnuz block-FP8 experts into its own layout
+                from sglang.srt.layers.moe.mega_moe import (
+                    build_mega_moe_experts_weights,
+                )
+
+                build_mega_moe_experts_weights(layer)
+                return
             if _use_aiter and runner_is_aiter:
                 layer.w13_weight.data = shuffle_weight(
                     layer.w13_weight.contiguous(), (16, 16)
