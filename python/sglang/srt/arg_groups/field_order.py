@@ -622,6 +622,8 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_token_map_size",
     "speculative_token_map_record",
     "speculative_token_map_record_path",
+    "mscclpp_mode",
+    "mscclpp_ep_layout",
     "disaggregation_decode_admission_cap",
     "disaggregation_decode_admission_max_wait_ms",
 )
