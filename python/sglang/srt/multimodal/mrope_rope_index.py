@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 from typing import Any, List, Optional, Tuple, Union
 
+import numpy as np
 import torch
 
 
@@ -44,6 +45,51 @@ def _get_llm_pos_ids_for_vision(
     return llm_pos_ids
 
 
+def get_image_mrope_positions(
+    input_len: int,
+    spans: list[tuple[int, int]],
+    grids: list[list[int]],
+    spatial_merge_size: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    """Qwen image positions from ordered [start, end) spans, or None for fallback."""
+    if not spans or len(spans) != len(grids):
+        return None
+
+    # A large torch operation here would enter the intra-op thread pool on
+    # the tokenizer event loop. Fill the three axes directly in NumPy.
+    positions = np.empty((3, input_len), dtype=np.int64)
+    st = next_pos = 0
+    for (start, end), grid in zip(spans, grids):
+        if not st <= start < end <= input_len:
+            return None
+        t, h, w = (int(x) for x in grid)
+        h //= spatial_merge_size
+        w //= spatial_merge_size
+        if min(t, h, w) <= 0 or t * h * w != end - start:
+            return None
+
+        if start > st:
+            positions[:, st:start] = np.arange(next_pos, next_pos + start - st)
+            next_pos += start - st
+        image = positions[:, start:end].reshape(3, t, h, w)
+        image[0] = np.arange(next_pos, next_pos + t)[:, None, None]
+        image[1] = np.arange(next_pos, next_pos + h)[None, :, None]
+        image[2] = np.arange(next_pos, next_pos + w)
+        next_pos += max(t, h, w)
+        st = end
+
+    if st < input_len:
+        positions[:, st:] = np.arange(next_pos, next_pos + input_len - st)
+    mrope_positions = (
+        torch.from_numpy(positions).to(dtype=dtype, device=device).unsqueeze(1)
+    )
+    # Trailing text advances the position and token index equally.
+    delta = torch.tensor([[next_pos - st]], dtype=dtype, device=device)
+    return mrope_positions, delta
+
+
 def get_rope_index(
     spatial_merge_size: int,
     image_token_id: int,
@@ -71,15 +117,9 @@ def get_rope_index(
             **kwargs,
         )
     if (
-        model_type.startswith("qwen3_vl")
-        or model_type.startswith("qwen3_vl_moe")
-        or model_type.startswith("qwen3_5")
-        or model_type == "qwen4_exp"
-        or model_type.startswith("interns2_mobius")
-        or model_type.startswith("cosmos3_omni")
-        or model_type.startswith("cosmos3_edge")
-        or model_type == "bailing_moe_v3_vl"
-    ) and video_grid_thw is not None:
+        model_type not in ("qwen2_vl", "qwen2_5_vl", "paddleocr_vl")
+        and video_grid_thw is not None
+    ):
         video_grid_thw = torch.repeat_interleave(
             video_grid_thw, video_grid_thw[:, 0], dim=0
         )

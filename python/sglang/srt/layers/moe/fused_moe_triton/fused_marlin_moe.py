@@ -289,7 +289,64 @@ def swiglu_limit_func(
     output.copy_(F.silu(gate) * up)
 
 
-@register_custom_op(out_shape="hidden_states")
+def _use_nvfp4_moe_lowm_sm120(hidden_states: torch.Tensor) -> bool:
+    """Qwen models on SM120 serving one request: its 2..8 speculative verify tokens."""
+    from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
+
+    m = hidden_states.shape[0]
+    return (
+        2 <= m <= min(8, sm120_qwen_request_rows())
+        and hidden_states.is_cuda
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+        and torch.cuda.get_device_capability(hidden_states.device) == (12, 0)
+        and not torch.compiler.is_compiling()
+    )
+
+
+def _fake_fused_marlin_moe(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    gating_output: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    global_num_experts: int = -1,
+    expert_map: Optional[torch.Tensor] = None,
+    g_idx1: Optional[torch.Tensor] = None,
+    g_idx2: Optional[torch.Tensor] = None,
+    sort_indices1: Optional[torch.Tensor] = None,
+    sort_indices2: Optional[torch.Tensor] = None,
+    w1_zeros: Optional[torch.Tensor] = None,
+    w2_zeros: Optional[torch.Tensor] = None,
+    w1_global_scale: Optional[torch.Tensor] = None,
+    w2_global_scale: Optional[torch.Tensor] = None,
+    w1_bias: Optional[torch.Tensor] = None,
+    w2_bias: Optional[torch.Tensor] = None,
+    workspace: Optional[torch.Tensor] = None,
+    num_bits: int = 8,
+    quant_type_id: Optional[int] = None,
+    is_k_full: bool = True,
+    inplace: bool = False,
+    routed_scaling_factor: Optional[float] = None,
+    clamp_limit: Optional[float] = None,
+    gemm1_alpha: Optional[float] = None,
+    activation: str = "silu",
+    is_gated: bool = True,
+    no_combine: bool = False,
+    no_combine_keep_router_weight: bool = True,
+    apply_router_weight_on_input: bool = False,
+) -> torch.Tensor:
+    if no_combine:
+        return hidden_states.new_empty(
+            (hidden_states.shape[0], topk_ids.shape[1], hidden_states.shape[1])
+        )
+    return torch.empty_like(hidden_states)
+
+
+@register_custom_op(fake_impl=_fake_fused_marlin_moe)
 def fused_marlin_moe(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -324,6 +381,7 @@ def fused_marlin_moe(
     no_combine: bool = False,
     no_combine_keep_router_weight: bool = True,
     apply_router_weight_on_input: bool = False,
+    paged_expert_info: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     This function computes a Mixture of Experts (MoE) layer using two sets of
@@ -431,6 +489,42 @@ def fused_marlin_moe(
             output = hidden_states if inplace else torch.empty_like(hidden_states)
         return output
 
+    if (
+        is_nvfp4_marlin
+        and _use_nvfp4_moe_lowm_sm120(hidden_states)
+        and (K, N, topk) == (2048, 512, 8)
+        and topk_ids.dtype == torch.int32
+        and topk_weights.dtype == torch.float32
+        and expert_map is None
+        and w1_bias is None
+        and w2_bias is None
+        and g_idx1 is None
+        and g_idx2 is None
+        and activation == "silu"
+        and is_gated
+        and gemm1_alpha is None
+        and clamp_limit is None
+        and not no_combine
+        and routed_scaling_factor in (None, 1.0)
+    ):
+        from sglang.kernels.ops.moe.nvfp4_moe_lowm_sm120 import nvfp4_moe_lowm_sm120
+
+        output = zero_copy_context.get_moe_output(hidden_states)
+        if output is None and inplace:
+            output = hidden_states
+        return nvfp4_moe_lowm_sm120(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            w1,
+            w1_scale,
+            w1_global_scale,
+            w2,
+            w2_scale,
+            w2_global_scale,
+            out=output,
+        )
+
     is_cuda_device = _is_cuda and hidden_states.is_cuda
     is_sm90 = is_cuda_device and get_platform().is_sm90
     use_global_experts_for_tile = is_sm90 and is_mxfp4_marlin and expert_map is not None
@@ -446,6 +540,13 @@ def fused_marlin_moe(
 
     if global_num_experts == -1:
         global_num_experts = E
+    # Paged experts, fused host copy: ids past w1's slots are experts in host memory.
+    w1_info, w2_info = (
+        paged_expert_info.info if paged_expert_info is not None else (None, None)
+    )
+    host_ids = w1_info["expert_slot"].numel() if w1_info else 0
+    if host_ids:
+        global_num_experts = max(global_num_experts, E + host_ids)
 
     has_act_order = g_idx1 is not None or g_idx2 is not None
     skip_inactive_ep = _should_skip_inactive_ep(
@@ -574,6 +675,7 @@ def fused_marlin_moe(
         use_atomic_add=use_atomic_add,
         use_fp32_reduce=True,
         is_zp_float=False,
+        paged_expert_info=w1_info,
     )
 
     if activation == "silu" and is_gated and gemm1_alpha is not None:
@@ -656,6 +758,7 @@ def fused_marlin_moe(
         use_atomic_add=use_atomic_add,
         use_fp32_reduce=True,
         is_zp_float=False,
+        paged_expert_info=w2_info,
     ).view(-1, topk, K)
 
     if no_combine:
