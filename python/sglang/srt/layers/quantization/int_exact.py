@@ -420,6 +420,10 @@ def pin_exact_forward(op: torch.nn.Module, forward) -> None:
 # --- sampling ---
 
 
+# Arbitrary; about 20 MB per float64 temporary at a 150k vocabulary.
+_SAMPLER_ROWS = 16
+
+
 def sampler_forward(
     sampler: torch.nn.Module,
     logits_output,
@@ -431,25 +435,31 @@ def sampler_forward(
 ) -> torch.Tensor:
     """Sampler.forward with the device-independent sampler and log-softmax."""
     logits = logits_output.next_token_logits
-    if logits.shape[0] == 0:
-        return torch.empty((0,), dtype=torch.int64, device=logits.device)
-    if sampling_info.facts.all_greedy:
-        ids = int_exact_argmax(logits)
-    else:
-        ids = int_exact_sample(
-            logits,
-            sampling_info.temperatures,
-            sampling_info.top_ks,
-            sampling_info.top_ps,
-            sampling_info.min_ps,
-            sampling_info.sampling_seeds,
-            positions,
-        )
+    B = logits.shape[0]
+    ids = torch.empty((B,), dtype=torch.int64, device=logits.device)
+    greedy = sampling_info.facts.all_greedy
+    seeds = sampling_info.sampling_seeds
+    # Row blocks keep the float64 / int64 temporaries small; rows are independent.
+    for i in range(0, B, _SAMPLER_ROWS):
+        rows = slice(i, i + _SAMPLER_ROWS)
+        if greedy:
+            ids[rows] = int_exact_argmax(logits[rows])
+        else:
+            ids[rows] = int_exact_sample(
+                logits[rows],
+                sampling_info.temperatures[rows],
+                sampling_info.top_ks[rows],
+                sampling_info.top_ps[rows],
+                sampling_info.min_ps[rows],
+                seeds if seeds is None else seeds[rows],
+                positions[rows],
+            )
     if return_logprob:
-        temperatures = (
-            None if sampling_info.facts.all_greedy else sampling_info.temperatures
-        )
-        logprobs = int_exact_log_softmax(logits, temperatures)
+        logprobs = torch.empty(logits.shape, dtype=torch.float32, device=logits.device)
+        for i in range(0, B, _SAMPLER_ROWS):
+            rows = slice(i, i + _SAMPLER_ROWS)
+            temperatures = None if greedy else sampling_info.temperatures[rows]
+            logprobs[rows] = int_exact_log_softmax(logits[rows], temperatures)
         sampler.output_logprob_processor.compute_logprobs(
             logprobs, top_logprobs_nums, token_ids_logprobs, ids
         ).write_output_to(logits_output)

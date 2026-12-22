@@ -87,7 +87,9 @@ def int_exact_log_softmax(logits, temperatures=None):
 
 
 def int_exact_argmax(logits):
-    """[B, V] -> [B] int64: the lowest index among the maxima."""
+    """[B, V] -> [B] int64: the lowest index among the maxima (NaN counts as the largest
+    value, so a row with NaN still returns an in-vocabulary id)."""
+    logits = torch.where(torch.isnan(logits), torch.inf, logits)
     m = logits.amax(-1, keepdim=True)
     idx = torch.arange(logits.shape[-1], device=logits.device).expand_as(logits)
     return torch.where(logits == m, idx, logits.shape[-1]).amin(-1)
