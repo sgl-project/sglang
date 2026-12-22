@@ -150,7 +150,7 @@ def sparse_mla_decode_splits(rows: int) -> int:
     rows (tuned on MI355X, top-2048, 12 heads)."""
     if rows <= 8:
         return 16
-    if rows <= 128:
+    if rows <= 96:
         return 8
     if rows <= 512:
         return 4
