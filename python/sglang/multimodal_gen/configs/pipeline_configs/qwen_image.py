@@ -324,7 +324,9 @@ class QwenImagePipelineConfig(ImagePipelineConfig):
         return (img_cos_sin_cache, txt_cos_sin_cache), (img_freqs, txt_freqs)
 
     def prepare_rollout_cond_kwargs(self, batch, cond_kwargs, rotary_emb):
-        if cond_kwargs.get("freqs_cis") is None:
+        if cond_kwargs.get("freqs_cis") is None or (
+            batch is not None and not getattr(batch, "did_sp_shard_latents", True)
+        ):
             return cond_kwargs
         # Edit models shard noisy and reference images separately. Rebuild both
         # cache formats in their original order, without SP padding or collectives.

@@ -51,9 +51,57 @@ def _cat_per_output(tensors: list[torch.Tensor | None]) -> torch.Tensor | None:
 
 
 # Conditioning entries that are NOT [B, ...] tensors. RoPE caches (Qwen-Image's
-# ``freqs_cis``/``freqs_complex``) are [seq, channels] tables shared by the whole
-# batch, so they must never be sliced or concatenated along dim 0.
+# ``freqs_cis``/``freqs_complex``) are normally [seq, channels] tuple tables
+# shared by the whole batch; ragged Z-Image batches store one tuple per row in
+# a list so slicing and selection keep each sample's own offsets.
 _SHARED_COND_KEYS = frozenset({"freqs_cis", "freqs_complex"})
+
+
+def _freqs_cis_equal(a: Any, b: Any) -> bool:
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, torch.Tensor):
+        return a.shape == b.shape and torch.equal(a, b)
+    if isinstance(a, (tuple, list)):
+        return len(a) == len(b) and all(_freqs_cis_equal(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _collapse_freqs_cis(tables: list[Any]) -> Any:
+    """Return a shared tuple when every selected row uses the same RoPE table."""
+    if not tables:
+        return tables
+    first = tables[0]
+    if len(tables) == 1 or all(_freqs_cis_equal(entry, first) for entry in tables[1:]):
+        return first
+    return tables
+
+
+def _cat_shared_cond(values: list[dict[str, Any]], key: str) -> Any:
+    column = [v[key] for v in values]
+    has_per_row = any(isinstance(item, list) for item in column)
+    differs = (
+        key == "freqs_cis"
+        and "caption_valid_lens" in values[0]
+        and any(not _freqs_cis_equal(item, column[0]) for item in column[1:])
+    )
+    if not has_per_row and not differs:
+        return column[0]
+    rows = []
+    for entry, item in zip(values, column):
+        if isinstance(item, list):
+            rows.extend(item)
+        else:
+            valid_lens = entry.get("caption_valid_lens")
+            count = (
+                int(valid_lens.shape[0])
+                if isinstance(valid_lens, torch.Tensor) and valid_lens.ndim == 1
+                else 1
+            )
+            rows.extend([item] * count)
+    return _collapse_freqs_cis(rows)
 
 
 def _is_row_list(kwargs: dict, key: str) -> bool:
@@ -75,13 +123,12 @@ def _tensor_tree_cat(values: list[Any]) -> Any:
     if isinstance(first, dict):
         out = {}
         for k in first:
-            column = [v[k] for v in values]
             if k in _SHARED_COND_KEYS:
-                out[k] = column[0]
+                out[k] = _cat_shared_cond(values, k)
             elif _is_row_list(first, k):
-                out[k] = [row for entry in column for row in entry]
+                out[k] = [row for v in values for row in v[k]]
             else:
-                out[k] = _tensor_tree_cat(column)
+                out[k] = _tensor_tree_cat([v[k] for v in values])
         return out
     if isinstance(first, (list, tuple)):
         items = [_tensor_tree_cat([v[i] for v in values]) for i in range(len(first))]
@@ -103,7 +150,16 @@ def _slice_rows(value: Any, rows: slice, sample_batch_size: int | None) -> Any:
         out = {}
         for key, item in value.items():
             if key in _SHARED_COND_KEYS:
-                out[key] = item
+                if isinstance(item, list):
+                    if sample_batch_size is not None:
+                        out[key] = (
+                            item[rows.start] if rows.start < len(item) else item[0]
+                        )
+                    else:
+                        sliced = item[rows] if rows.start < len(item) else item
+                        out[key] = _collapse_freqs_cis(sliced)
+                else:
+                    out[key] = item
             elif _is_row_list(value, key):
                 # Keep one entry per selected sample, even for the HTTP response.
                 out[key] = item[rows] if rows.start < len(item) else item

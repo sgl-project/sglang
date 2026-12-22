@@ -179,7 +179,7 @@ def finalize_rollout_if_enabled(
     if env is not None:
 
         def replay_kwargs(kwargs):
-            if kwargs is not None and batch.did_sp_shard_latents:
+            if kwargs is not None:
                 kwargs = pipeline_config.prepare_rollout_cond_kwargs(
                     batch, kwargs, rotary_emb
                 )

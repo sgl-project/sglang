@@ -92,6 +92,71 @@ class TestReplayConditioning(unittest.TestCase):
         self.assertIsNotNone(local["image_seq_len_target"])
         torch.testing.assert_close(actual, full)
 
+    def test_zimage_ragged_dynamic_batch_preserves_per_sample_rope_offsets(self):
+        from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
+            RolloutDenoisingEnv,
+            RolloutTrajectoryData,
+            slice_rollout_trajectory_range,
+        )
+
+        config = zimage.ZImagePipelineConfig()
+        config.vae_config.post_init()
+
+        def rope(ids):
+            return ids, -ids
+
+        def make_batch(seq_lens):
+            max_len = max(seq_lens)
+            return SimpleNamespace(
+                height=208,
+                width=272,
+                did_sp_shard_latents=False,
+                prompt_embeds=[torch.zeros(len(seq_lens), max_len, 4)],
+                prompt_seq_lens=[list(seq_lens)],
+            )
+
+        with patch.object(zimage, "get_sp_world_size", return_value=1):
+            # Captions of 113 and 177 tokens pad to 128 and 192 -> image offsets 129 and 193.
+            merged_batch = make_batch([113, 177])
+            merged_cond = config.prepare_pos_cond_kwargs(
+                merged_batch, "cpu", rope, None
+            )
+            merged_cond["encoder_hidden_states"] = config.get_pos_prompt_embeds(
+                merged_batch
+            )
+            replay_cond = config.prepare_rollout_cond_kwargs(
+                merged_batch, merged_cond, rope
+            )
+            self.assertIsInstance(replay_cond["freqs_cis"], list)
+
+            merged_rtd = RolloutTrajectoryData(
+                denoising_env=RolloutDenoisingEnv(pos_cond_kwargs=replay_cond)
+            )
+            for idx, (seq_len, expected_offset) in enumerate(((113, 129), (177, 193))):
+                standalone_batch = make_batch([seq_len])
+                expected = config.prepare_pos_cond_kwargs(
+                    standalone_batch, "cpu", rope, None
+                )
+                expected["encoder_hidden_states"] = config.get_pos_prompt_embeds(
+                    standalone_batch
+                )
+                sliced = slice_rollout_trajectory_range(merged_rtd, idx, idx + 1)
+                actual = sliced.denoising_env.pos_cond_kwargs
+                self.assertIsInstance(actual["freqs_cis"], tuple)
+                self.assertEqual(int(actual["freqs_cis"][1][0][0, 0]), expected_offset)
+                torch.testing.assert_close(actual, expected)
+
+            # Same 32-token bucket keeps the shared-table shortcut.
+            same_bucket_batch = make_batch([113, 120])
+            same_cond = config.prepare_pos_cond_kwargs(
+                same_bucket_batch, "cpu", rope, None
+            )
+            same_replay = config.prepare_rollout_cond_kwargs(
+                same_bucket_batch, same_cond, rope
+            )
+            self.assertIs(same_replay, same_cond)
+            self.assertIsInstance(same_replay["freqs_cis"], tuple)
+
     def test_qwen_edit_restores_both_caches_including_reference_tokens(self):
         config = QwenImageEditPlusPipelineConfig()
         shapes = [[(1, 2, 2), (1, 1, 2)]]

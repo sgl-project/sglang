@@ -348,26 +348,87 @@ class TestBuildResponse(unittest.TestCase):
             self.assertEqual(out["img_shapes"], [[list(cond["img_shapes"][i][0])]])
 
     def test_ragged_captions_round_trip_as_one_list_entry_per_output(self):
-        captions = [torch.full((n, 4), n) for n in (2, 5)]
-        entries = [
-            RolloutTrajectoryData(
-                denoising_env=RolloutDenoisingEnv(
-                    pos_cond_kwargs={
-                        "encoder_hidden_states": [caption],
-                        "caption_valid_lens": torch.tensor([len(caption)]),
-                    }
-                )
+        from unittest.mock import patch
+
+        from sglang.multimodal_gen.configs.pipeline_configs import zimage
+
+        config = zimage.ZImagePipelineConfig()
+        config.vae_config.post_init()
+
+        def rope(ids):
+            return ids, -ids
+
+        def standalone_cond(seq_len):
+            batch = types.SimpleNamespace(
+                height=208,
+                width=272,
+                did_sp_shard_latents=False,
+                prompt_embeds=[torch.full((1, seq_len, 4), float(seq_len))],
+                prompt_seq_lens=[[seq_len]],
             )
-            for caption in captions
-        ]
-        batch = OutputBatch(
-            output=torch.randn(2, 3, 4, 4),
-            rollout_trajectory_data=concat_rollout_trajectory_data(entries),
-        )
-        for i, response in enumerate(_build_response("r", "p", 0, True, batch)):
-            out = _maybe_deserialize(response.denoising_env["pos_cond_kwargs"])
-            torch.testing.assert_close(out["encoder_hidden_states"], [captions[i]])
-            self.assertEqual(out["caption_valid_lens"].item(), len(captions[i]))
+            cond = config.prepare_pos_cond_kwargs(batch, "cpu", rope, None)
+            cond["encoder_hidden_states"] = config.get_pos_prompt_embeds(batch)
+            return cond
+
+        with patch.object(zimage, "get_sp_world_size", return_value=1):
+            standalone = [standalone_cond(113), standalone_cond(177)]
+            merged_batch = types.SimpleNamespace(
+                height=208,
+                width=272,
+                did_sp_shard_latents=False,
+                prompt_embeds=[torch.zeros(2, 177, 4)],
+                prompt_seq_lens=[[113, 177]],
+            )
+            merged_batch.prompt_embeds[0][0, :113] = 113.0
+            merged_batch.prompt_embeds[0][1, :177] = 177.0
+            merged_cond = config.prepare_pos_cond_kwargs(
+                merged_batch, "cpu", rope, None
+            )
+            merged_cond["encoder_hidden_states"] = config.get_pos_prompt_embeds(
+                merged_batch
+            )
+            replay_cond = config.prepare_rollout_cond_kwargs(
+                merged_batch, merged_cond, rope
+            )
+
+        # Verify both dynamic-batch splitting and concat_rollout_trajectory_data
+        # preserve per-sample RoPE offsets (129 vs 193) across the 32-token boundary.
+        for rtd in (
+            RolloutTrajectoryData(
+                denoising_env=RolloutDenoisingEnv(pos_cond_kwargs=replay_cond)
+            ),
+            concat_rollout_trajectory_data(
+                [
+                    RolloutTrajectoryData(
+                        denoising_env=RolloutDenoisingEnv(pos_cond_kwargs=cond)
+                    )
+                    for cond in standalone
+                ]
+            ),
+        ):
+            batch = OutputBatch(
+                output=torch.randn(2, 3, 4, 4),
+                rollout_trajectory_data=rtd,
+            )
+            for i, (response, expected_offset) in enumerate(
+                zip(_build_response("r", "p", 0, True, batch), (129, 193))
+            ):
+                out = _maybe_deserialize(response.denoising_env["pos_cond_kwargs"])
+                expected = standalone[i]
+                torch.testing.assert_close(
+                    out["encoder_hidden_states"], expected["encoder_hidden_states"]
+                )
+                self.assertEqual(
+                    out["caption_valid_lens"].item(),
+                    expected["caption_valid_lens"].item(),
+                )
+                self.assertEqual(int(out["freqs_cis"][1][0][0, 0]), expected_offset)
+                torch.testing.assert_close(
+                    out["freqs_cis"][0][0], expected["freqs_cis"][0][0]
+                )
+                torch.testing.assert_close(
+                    out["freqs_cis"][1][0], expected["freqs_cis"][1][0]
+                )
 
     def test_batch_dit_timesteps_on_each_row_one_serialize(self):
         B, T, D = 2, 4, 3

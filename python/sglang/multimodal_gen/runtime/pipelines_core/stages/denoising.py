@@ -2252,7 +2252,7 @@ class DenoisingStage(PipelineStage):
             env=rollout_env,
             rotary_emb=(
                 self._get_transformer_attr("rotary_emb")
-                if rollout_env is not None and batch.did_sp_shard_latents
+                if rollout_env is not None
                 else None
             ),
             latents=ctx.latents,
