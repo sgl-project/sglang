@@ -182,7 +182,6 @@ class TestNVFP4KVCacheEdgeCases(CustomTestCase):
 
         # Negative src/tgt sentinels in move_nvfp4_native_scales
         ks_before = ks_nat.clone()
-        vs_before = vs_nat.clone()
         move_nvfp4_native_scales(
             ks_nat,
             vs_nat,
@@ -282,7 +281,7 @@ class TestNVFP4KVCacheEdgeCases(CustomTestCase):
             v_strided,
             ks_strided,
             vs_strided,
-            loc,
+            loc.view(2, 4),
             k_dst_strided,
             v_dst_strided,
             None,
