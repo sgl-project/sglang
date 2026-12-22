@@ -1,13 +1,9 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 
-from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
-    HybridLinearAttnBackend,
-    MambaAttnBackendBase,
-)
 from sglang.srt.layers.attention.linear import gdn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_hip
@@ -20,6 +16,10 @@ from sglang.test.kits.attention_unittest.attention_methods.gdn_attention import 
     make_gdn_split_op_cases,
     make_gdn_verify_cases,
     run_gdn_attention_case,
+)
+from sglang.test.kits.attention_unittest.hybrid_dispatch import (
+    check_eager_dispatch,
+    check_graph_dispatch,
 )
 from sglang.test.kits.attention_unittest.runner_modes.cuda_graph_decode_runner import (
     run_gdn_cuda_graph_decode_case,
@@ -185,63 +185,8 @@ class TestTritonGDNBackendCorrectness(CustomTestCase):
                     self, case, topk=topk, spec_kind=spec_kind
                 )
 
-    # Spy directly on each sub-backend's `init_forward_metadata*` so
-    # dispatch-layer slice mutations show up as a missing call, which
-    # forward-output assertions can miss when the fixture happens to
-    # use identical capture/replay metadata.
-
-    def _make_dispatch_spy_backend(self):
-        full_attn_backend = MagicMock(name="full_attn_backend")
-        # `HybridLinearAttnBackend.__init__` aliases these buffer refs.
-        full_attn_backend.token_to_kv_pool = object()
-        full_attn_backend.req_to_token_pool = object()
-
-        linear_attn_backend = MagicMock(
-            spec=MambaAttnBackendBase, name="linear_attn_backend"
-        )
-
-        backend = HybridLinearAttnBackend(
-            full_attn_backend,
-            linear_attn_backend,
-            full_attn_layers=[],
-        )
-        return backend, full_attn_backend, linear_attn_backend
-
-    @staticmethod
-    def _assert_fanout_forwarded(method_mock, *sentinels):
-        """Assert `method_mock` was called exactly once and that each sentinel
-        object identity is present in the call's positional or keyword args.
-        Tolerates production switching between positional / keyword arg
-        forwarding (the previous `assert_called_once_with(*positional)` form
-        would silently break on such a refactor)."""
-        method_mock.assert_called_once()
-        call = method_mock.call_args
-        forwarded = list(call.args) + list(call.kwargs.values())
-        for sentinel in sentinels:
-            if not any(v is sentinel for v in forwarded):
-                raise AssertionError(
-                    f"sentinel {sentinel!r} not forwarded by "
-                    f"{method_mock._mock_name or method_mock}; call_args={call}"
-                )
-
     def test_hybrid_dispatch_eager_init_forward_metadata_fan_out(self):
-        backend, full_attn_backend, linear_attn_backend = (
-            self._make_dispatch_spy_backend()
-        )
-        # Sentinel exposes the attribute production reads at the dispatch
-        # gate (`forward_mode.is_draft_extend_v2()`); returns False so the
-        # fan-out path that delegates to both children is exercised, which
-        # is what these spy tests assert.
-        sentinel_forward_batch = SimpleNamespace(
-            forward_mode=SimpleNamespace(is_draft_extend_v2=lambda: False)
-        )
-        backend.init_forward_metadata(sentinel_forward_batch)
-        self._assert_fanout_forwarded(
-            full_attn_backend.init_forward_metadata, sentinel_forward_batch
-        )
-        self._assert_fanout_forwarded(
-            linear_attn_backend.init_forward_metadata, sentinel_forward_batch
-        )
+        check_eager_dispatch()
 
     def _make_sentinel_fb(self):
         return SimpleNamespace(
@@ -259,34 +204,10 @@ class TestTritonGDNBackendCorrectness(CustomTestCase):
         )
 
     def test_hybrid_dispatch_replay_init_forward_metadata_fan_out(self):
-        backend, full_attn_backend, linear_attn_backend = (
-            self._make_dispatch_spy_backend()
-        )
-
-        fb = self._make_sentinel_fb()
-        backend.init_forward_metadata_out_graph(fb)
-
-        # We assert sentinel identity rather than exact (args, kwargs) shape
-        # so a positional↔keyword refactor inside `HybridLinearAttnBackend`
-        # doesn't trip the test as long as the fb still flows through.
-        for sub_backend in (full_attn_backend, linear_attn_backend):
-            self._assert_fanout_forwarded(
-                sub_backend.init_forward_metadata_out_graph, fb
-            )
+        check_graph_dispatch(self._make_sentinel_fb())
 
     def test_hybrid_dispatch_capture_init_forward_metadata_fan_out(self):
-        # Capture mirrors the eager/replay loop shape; a slice mutation
-        # there would silently miss without a spy.
-        backend, full_attn_backend, linear_attn_backend = (
-            self._make_dispatch_spy_backend()
-        )
-        fb = self._make_sentinel_fb()
-        backend.init_forward_metadata_out_graph(fb, in_capture=True)
-
-        for sub_backend in (full_attn_backend, linear_attn_backend):
-            self._assert_fanout_forwarded(
-                sub_backend.init_forward_metadata_out_graph, fb
-            )
+        check_graph_dispatch(self._make_sentinel_fb(), in_capture=True)
 
 
 if __name__ == "__main__":
