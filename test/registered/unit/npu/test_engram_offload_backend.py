@@ -25,6 +25,7 @@ from sglang.srt.arg_groups.engram_config import (
     EngramPoolConfig,
     EngramReplication,
 )
+from sglang.srt.hardware_backend.npu import offload_backend
 from sglang.srt.hardware_backend.npu.modules import engram_offload
 from sglang.srt.layers import engram as engram_mod
 from sglang.srt.layers.engram import EngramEmbedding, EngramLayout
@@ -653,6 +654,16 @@ class TestBackendLifecycle(CustomTestCase):
             backend = _make_backend(holder)
             with self.assertRaises(AssertionError):
                 backend.gather(torch.zeros(2, _N_HASH_COLS, dtype=torch.int64))
+
+    def test_offload_error_hooks_noop(self):
+        self.addCleanup(offload_backend.set_active_backend, None)
+        with _OffloadHarness(joined_rank=1):
+            holder = nn.Module()
+            backend = _make_backend(holder)
+            self.assertIs(offload_backend.get_active_backend(), backend)
+            with backend.error_scope() as checks:
+                self.assertEqual(checks, [])
+            self.assertIsNone(backend.check_errors())
 
 
 class TestGatherEquivalence(CustomTestCase):

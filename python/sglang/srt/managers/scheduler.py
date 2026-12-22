@@ -6188,14 +6188,13 @@ class Scheduler(
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
         if _is_npu:
-            from sglang.srt.hardware_backend.npu.modules import engram_ssd
+            from sglang.srt.hardware_backend.npu import offload_backend
 
-            if engram_ssd.has_ssd_session():
-                with engram_ssd.ssd_error_scope() as checks:
-                    result = self._run_batch(batch, pp_proxy_tensors)
-                if checks:
-                    result.ssd_error_checks = (result.ssd_error_checks or []) + checks
-                return result
+            with offload_backend.error_scope() as checks:
+                result = self._run_batch(batch, pp_proxy_tensors)
+            if checks:
+                result.offload_checks = (result.offload_checks or []) + checks
+            return result
         return self._run_batch(batch, pp_proxy_tensors)
 
     def _run_batch(
@@ -6669,8 +6668,8 @@ class Scheduler(
     ):
         # Validate this batch before any output is published; the next forward
         # may already be in flight, so only wait for this batch's status event.
-        if _is_npu and result.ssd_error_checks:
-            for check in result.ssd_error_checks:
+        if result.offload_checks:
+            for check in result.offload_checks:
                 check.check()
         self.deferred_responses.stream_released()
         # Flush async trace ops here: in overlap mode this CPU work runs while

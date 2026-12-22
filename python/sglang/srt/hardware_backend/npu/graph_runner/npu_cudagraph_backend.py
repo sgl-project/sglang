@@ -30,8 +30,8 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.hardware_backend.npu import offload_backend
 from sglang.srt.hardware_backend.npu.attention.dcp import get_mla_dcp_backend
-from sglang.srt.hardware_backend.npu.modules.engram_ssd import check_ssd_errors
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend.base_graph_backend import (
@@ -553,7 +553,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                     attr_type=[],
                 )
         self._graphs[shape_key].replay()
-        check_ssd_errors()
+        offload_backend.check_errors()
         return self._outputs[shape_key]
 
     def _eagle_draft_extend_update_lengths(self, runner, forward_batch):
@@ -610,7 +610,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         )
         graph.replay()
         update_future.result()
-        check_ssd_errors()
+        offload_backend.check_errors()
 
         fence = self._device_module.Event()
         fence.record()

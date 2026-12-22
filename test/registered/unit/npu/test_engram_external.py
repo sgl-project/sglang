@@ -1,3 +1,4 @@
+import contextlib
 import json
 import tempfile
 import unittest
@@ -12,6 +13,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 from sglang.srt.arg_groups.engram_config import EngramConfig
+from sglang.srt.hardware_backend.npu import offload_backend
 from sglang.srt.hardware_backend.npu.modules import engram_ssd
 from sglang.test.test_utils import CustomTestCase
 
@@ -80,6 +82,7 @@ class ExternalConfigTest(CustomTestCase):
 
 class ExternalBackendTest(CustomTestCase):
     def backend(self, scales_loaded, dim=64):
+        self.addCleanup(offload_backend.set_active_backend, None)
         table = Mock(
             total_rows=3,
             row_start=0,
@@ -180,6 +183,50 @@ class ExternalBackendTest(CustomTestCase):
             engram_ssd.close_ssd_session()
         offload.check_errors.assert_called_once()
         offload.close_session.assert_called_once()
+
+    def test_helpers_noop_without_memfabric(self):
+        failures = (
+            ModuleNotFoundError("No module named 'memfabric_hybrid'"),
+            ImportError("cannot import name 'ssd_offload' from 'memfabric_hybrid'"),
+        )
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__):
+                with patch.object(engram_ssd, "_offload", side_effect=failure):
+                    self.assertFalse(engram_ssd.has_ssd_session())
+                    engram_ssd.check_ssd_errors()
+                    with engram_ssd.ssd_error_scope() as checks:
+                        self.assertEqual(checks, [])
+                    engram_ssd.close_ssd_session()
+
+    def test_error_scope_helpers_forward_checks(self):
+        checks = [Mock(), Mock()]
+        offload = SimpleNamespace(
+            has_session=Mock(return_value=True),
+            error_scope=Mock(return_value=contextlib.nullcontext(checks)),
+            check_errors=Mock(),
+        )
+        with patch.object(engram_ssd, "_offload", return_value=offload):
+            self.assertTrue(engram_ssd.has_ssd_session())
+            with engram_ssd.ssd_error_scope() as collected:
+                self.assertIs(collected, checks)
+            engram_ssd.check_ssd_errors()
+        offload.error_scope.assert_called_once()
+        offload.check_errors.assert_called_once()
+
+    def test_backend_registers_generic_offload_hooks(self):
+        backend, _, _ = self.backend(scales_loaded=True)
+        self.assertIs(offload_backend.get_active_backend(), backend)
+        check = Mock()
+        offload = SimpleNamespace(
+            error_scope=Mock(return_value=contextlib.nullcontext([check])),
+            check_errors=Mock(),
+        )
+        with patch.object(engram_ssd, "_offload", return_value=offload):
+            with offload_backend.error_scope() as checks:
+                self.assertEqual(checks, [check])
+            offload_backend.check_errors()
+        offload.error_scope.assert_called_once()
+        offload.check_errors.assert_called_once()
 
 
 if __name__ == "__main__":

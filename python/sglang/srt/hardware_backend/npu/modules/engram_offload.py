@@ -19,6 +19,8 @@ from torch import nn
 
 from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
 from sglang.srt.arg_groups.engram_config import EngramPoolConfig
+from sglang.srt.hardware_backend.npu import offload_backend
+from sglang.srt.hardware_backend.npu.offload_backend import OffloadErrorBackend
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 from sglang.srt.layers.engram import EngramLayout, _e8m0_to_float
 from sglang.srt.runtime_context import (
@@ -327,7 +329,7 @@ class _OffloadForwardBuffers:
         self.staging = self._backing[-self._backing.data_ptr() % entry_bytes :]
 
 
-class NpuEngramOffloadBackend:
+class NpuEngramOffloadBackend(OffloadErrorBackend):
     """Full-table A3/A5 lookup through the process-wide MemFabric pool."""
 
     def __init__(
@@ -389,6 +391,7 @@ class NpuEngramOffloadBackend:
             self._packed,
             self._code_dtype,
         )
+        offload_backend.set_active_backend(self)
 
     def _init_mapped_bases(self, device: torch.device) -> None:
         query = getattr(self._manager._entity, "get_mapped_pool", None)

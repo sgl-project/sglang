@@ -6,6 +6,7 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
+from sglang.srt.hardware_backend.npu import offload_backend
 
 
 def _offload():
@@ -24,12 +25,21 @@ def has_ssd_session() -> bool:
 @contextmanager
 def ssd_error_scope():
     """Collect graph status events for this batch, including multiple replays."""
-    with _offload().error_scope() as checks:
+    try:
+        offload = _offload()
+    except ImportError:
+        yield []
+        return
+    with offload.error_scope() as checks:
         yield checks
 
 
 def check_ssd_errors():
-    _offload().check_errors()
+    try:
+        offload = _offload()
+    except ImportError:
+        return
+    offload.check_errors()
 
 
 def close_ssd_session():
@@ -39,7 +49,7 @@ def close_ssd_session():
         pass
 
 
-class NpuEngramExternalBackend:
+class NpuEngramExternalBackend(offload_backend.OffloadErrorBackend):
     def __init__(self, layout, dim, layer_id, storage=None):
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
         from sglang.srt.runtime_context import get_exec, get_parallel
@@ -79,6 +89,13 @@ class NpuEngramExternalBackend:
         self._codes_loaded = self._finalized = False
         self._scales_preloaded = self._table.scales_loaded
         self._scales_loaded = self._scales_preloaded
+        offload_backend.set_active_backend(self)
+
+    def error_scope(self):
+        return ssd_error_scope()
+
+    def check_errors(self):
+        check_ssd_errors()
 
     @property
     def scales_preloaded(self) -> bool:
