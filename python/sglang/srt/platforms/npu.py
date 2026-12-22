@@ -93,17 +93,3 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
         )
 
         destroy_mega_moe_buffers()
-
-    def supports_encoder_swa_bounded_replay(self) -> bool:
-        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
-        return is_npu_arch35()
-
-    def supports_decoder_swa_bounded_replay(self, cfg) -> bool:
-        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
-        return is_npu_arch35() and cfg.moe_a2a_backend in (
-            "none",
-            "deepep",
-            "ascend_ops",
-        )

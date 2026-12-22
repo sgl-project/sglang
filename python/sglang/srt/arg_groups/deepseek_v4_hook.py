@@ -25,7 +25,6 @@ from sglang.srt.arg_groups.overrides import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend
-from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
     derive_attn_tp_size,
@@ -37,6 +36,14 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
+
+
+def _is_npu_arch35() -> bool:
+    if not get_platform().is_npu:
+        return False
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    return is_npu_arch35()
 
 
 def _attention_is_tensor_parallel(cfg) -> bool:
@@ -378,11 +385,11 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
     if cfg.enable_encoder_swa_bounded_replay:
         incompatible = (
             (
-                "unsupported hardware",
+                "hardware other than CUDA, gfx950, or Ascend 950",
                 not (
                     get_platform().is_cuda
                     or (get_platform().is_hip and is_gfx95_supported())
-                    or current_platform.supports_encoder_swa_bounded_replay()
+                    or _is_npu_arch35()
                 ),
             ),
             (
@@ -497,25 +504,25 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 cfg.attn_dp_size == cfg.tp_size
                 and cfg.attn_cp_size == 1
                 and (
-                    current_platform.supports_decoder_swa_bounded_replay(cfg)
+                    get_platform().is_cuda or get_platform().is_hip or _is_npu_arch35()
+                )
+                and (
+                    cfg.moe_a2a_backend == "none"
                     or (
-                        (get_platform().is_cuda or get_platform().is_hip)
-                        and (
-                            cfg.moe_a2a_backend == "none"
-                            or (
-                                get_platform().is_cuda
-                                # Both MegaMoE backends route each rank's own tail rows.
-                                and cfg.moe_a2a_backend
-                                in ("megamoe", "flashinfer_megamoe")
-                            )
-                            # On ROCm aiter MegaMoEv2 gathers every DP count; MegaMoEGfx1250
-                            # does not.
-                            or (
-                                get_platform().is_hip
-                                and cfg.moe_a2a_backend == "megamoe"
-                                and not is_gfx1250_supported()
-                            )
-                        )
+                        get_platform().is_cuda
+                        # Both MegaMoE backends route each rank's own tail rows.
+                        and cfg.moe_a2a_backend in ("megamoe", "flashinfer_megamoe")
+                    )
+                    # On ROCm aiter MegaMoEv2 gathers every DP count; MegaMoEGfx1250
+                    # does not.
+                    or (
+                        get_platform().is_hip
+                        and cfg.moe_a2a_backend == "megamoe"
+                        and not is_gfx1250_supported()
+                    )
+                    or (
+                        _is_npu_arch35()
+                        and cfg.moe_a2a_backend in ("deepep", "ascend_ops")
                     )
                 )
             ),
