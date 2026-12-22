@@ -3565,12 +3565,15 @@ class DeepseekV4HipRadixBackend(
         inv_rope: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         wo_a_quant_freqs: Optional[torch.Tensor] = None,
         q_rope_freqs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        wo_a_rope: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
         **_,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """inv_rope=(freqs_real, positions) has the kernel apply the inverse RoPE
         to the last freqs_real.shape[-1] dims of every output head. q_rope_freqs, the same
         pair: q arrives unroped; the V4.1 interleaved aiter_sparse route ropes it inside its
-        q quant, any other route ropes it in place first."""
+        q quant, any other route ropes it in place first. wo_a_rope=(cos, sin, positions):
+        where the V4.1 interleaved route can, return the inverse-RoPE'd block32 wo_a
+        mxfp8 (codes, scales) from one fused aiter launch instead of the bf16 output."""
         if self.mtp_enabled and forward_batch.forward_mode.is_idle():
             return q.new_empty(q.shape[0], q.shape[1], layer.v_head_dim)
 
@@ -3698,6 +3701,37 @@ class DeepseekV4HipRadixBackend(
                 )
 
             backend = resolve_hip_flashmla_backend()
+            if (
+                wo_a_rope is not None
+                and backend == "aiter_sparse"
+                and hip_kv_layout_interleaved()
+            ):
+                from sglang.kernels.ops.attention.dsv4.opus_v41_attention_hip import (
+                    opus_v41_fused_attention_rope_cast,
+                    opus_v41_fused_attention_supported,
+                )
+
+                b, s, h, d = q.shape
+                q3 = q.reshape(b * s, h, d)
+                if opus_v41_fused_attention_supported(q3, swa_k_cache, extra_k_cache):
+                    if core_attn_metadata._aiter_sparse_masked_indices is None:
+                        core_attn_metadata._aiter_sparse_masked_indices = {}
+                    return opus_v41_fused_attention_rope_cast(
+                        q3,
+                        swa_k_cache,
+                        swa_page_indices,
+                        swa_topk_lengths,
+                        attn_sink,
+                        self.softmax_scale,
+                        *wo_a_rope,
+                        extra_k_cache=extra_k_cache,
+                        extra_indices=extra_indices,
+                        extra_topk_length=(
+                            extra_topk_lengths if extra_k_cache is not None else None
+                        ),
+                        csr_cache=core_attn_metadata._aiter_sparse_masked_indices,
+                        q_is_rotated=q_rope_freqs is None,
+                    )
             if (
                 backend == "aiter_sparse"
                 and q_rope_freqs is None
