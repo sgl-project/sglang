@@ -717,6 +717,13 @@ def validate_mm_preprocessing_device(cfg: Any) -> None:
         )
 
 
+def validate_load_queue_age_threshold(server_args: Any) -> None:
+    threshold = resolving_view(server_args).load_queue_age_threshold_ms
+    # Published as an unsigned MessagePack integer.
+    if threshold is not None and not (type(threshold) is int and 0 < threshold < 2**64):
+        raise ValueError("--load-queue-age-threshold-ms must be a positive uint64")
+
+
 def validate_metrics_server_port(server_args: Any) -> None:
     """Validate ``--metrics-server-port`` before model loading or dummy short-circuit."""
     cfg = resolving_view(server_args)

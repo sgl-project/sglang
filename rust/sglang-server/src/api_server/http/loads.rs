@@ -164,6 +164,19 @@ const SECTIONS: &[Section] = &[
             ("prealloc_ready", None),
         ],
     },
+    Section {
+        field: "queue_age",
+        include: "queues",
+        prometheus_prefix: "queue_age",
+        fields: &[
+            ("threshold_ms", None),
+            ("measured", None),
+            ("unknown", None),
+            ("overdue", None),
+            ("overdue_retracted", None),
+            ("oldest_ms", None),
+        ],
+    },
 ];
 
 const VALID_INCLUDES: &[&str] = &["all", "core", "disagg", "lora", "memory", "queues", "spec"];

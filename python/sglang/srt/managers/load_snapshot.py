@@ -204,6 +204,17 @@ class QueueMetrics(msgspec.Struct, array_like=True):
     prealloc_ready: int
 
 
+class QueueAgeMetrics(msgspec.Struct, array_like=True):
+    """Age of the current stay in the local waiting queue, at publication."""
+
+    threshold_ms: int
+    measured: int
+    unknown: int
+    overdue: int
+    overdue_retracted: int
+    oldest_ms: Optional[float]
+
+
 class PrefetchLoadStats(msgspec.Struct, frozen=True):
     """L3 prefetch queue depth and cumulative transfer counters."""
 
@@ -216,7 +227,7 @@ class PrefetchLoadStats(msgspec.Struct, frozen=True):
 # LoadSnapshot's nested sub-struct fields; every other struct field is a flat
 # scalar returned under "core".
 _SECTION_FIELDS = frozenset(
-    {"memory", "speculative", "lora", "disaggregation", "queues"}
+    {"memory", "speculative", "lora", "disaggregation", "queues", "queue_age"}
 )
 
 
@@ -287,6 +298,7 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     lora: Optional[LoRAMetrics] = None
     disaggregation: Optional[DisaggregationMetrics] = None
     queues: Optional[QueueMetrics] = None
+    queue_age: Optional[QueueAgeMetrics] = None
 
     VALID_SECTIONS = frozenset(
         {"core", "memory", "spec", "lora", "disagg", "queues", "all"}
@@ -313,6 +325,7 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
             ("lora", "lora", self.lora),
             ("disaggregation", "disagg", self.disaggregation),
             ("queues", "queues", self.queues),
+            ("queue_age", "queues", self.queue_age),
         ):
             if section is None or (not include_all and include_name not in include):
                 continue

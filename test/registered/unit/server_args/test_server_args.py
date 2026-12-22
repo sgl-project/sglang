@@ -1126,6 +1126,17 @@ class TestPrepareServerArgs(CustomTestCase):
                 model_path="dummy", prefill_decode_interval_min_bs=-1
             ).resolve_once()
 
+    def test_load_queue_age_threshold(self):
+        # A value too large for the snapshot must fail before the first publish.
+        for value in (0, -1, 2**64):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValueError, "--load-queue-age-threshold-ms"),
+            ):
+                ServerArgs(
+                    model_path="dummy", load_queue_age_threshold_ms=value
+                ).resolve_once()
+
     def test_sampling_mask_max_tokens(self):
         self.assertEqual(ServerArgs(model_path="dummy").sampling_mask_max_tokens, 4096)
         self.assertEqual(
