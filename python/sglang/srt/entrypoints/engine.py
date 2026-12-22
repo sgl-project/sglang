@@ -1671,6 +1671,7 @@ class Engine(EngineScoreMixin, EngineBase):
         session_id: Optional[str] = None,
         streaming: bool = False,
         timeout: Optional[float] = None,
+        attention_eviction: bool = False,
     ) -> str:
         """Open a session for multi-turn conversation with shared context.
 
@@ -1681,6 +1682,8 @@ class Engine(EngineScoreMixin, EngineBase):
             timeout: If set, the session is automatically closed after being inactive
                 for this many seconds. Inactivity is measured from session open or the
                 most recent request submission.
+            attention_eviction: Enable selective full-attention KV eviction while
+                retaining linear-attention recurrent state (requires streaming=True).
 
         Returns:
             The session ID (either the provided one or a newly generated UUID).
@@ -1690,6 +1693,7 @@ class Engine(EngineScoreMixin, EngineBase):
             session_id=session_id,
             streaming=streaming,
             timeout=timeout,
+            attention_eviction=attention_eviction,
         )
         return self.loop.run_until_complete(
             self.tokenizer_manager.open_session(obj, None)
