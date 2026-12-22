@@ -683,9 +683,10 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
                 return grouped_gemma_rmsnorm(x, self.weight, self.group_size, self.eps)
         if (
             not _is_npu
-            and x.is_cuda
             and self._jit_group_size is not None
+            and (x.is_cuda or x.is_xpu)
             and x.dtype in (torch.bfloat16, torch.float16)
+            and (not x.is_xpu or self.weight.dtype == x.dtype)
         ):
             from sglang.kernels.ops.layernorm.grouped_gemma_rmsnorm import (
                 grouped_gemma_rmsnorm,
@@ -2361,7 +2362,7 @@ class Qwen4ExpAttentionDecoderLayer(
                 attn_output = npu_fused_sigmoid_mul(
                     attn_output, gate.reshape_as(attn_output)
                 )
-            elif attn_output.is_cuda:
+            elif attn_output.is_cuda or attn_output.is_xpu:
                 # The strided 3D gate view feeds the kernel directly, so the
                 # gate reshape copy disappears along with the sigmoid + mul.
                 attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
