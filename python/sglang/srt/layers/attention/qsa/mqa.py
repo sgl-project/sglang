@@ -971,6 +971,8 @@ def qsa_mqa_decode(
         from sgl_kernel_npu.operators.indexer import qsa_mqa_paged
 
         return qsa_mqa_paged(q, k_cache, page_table, context_lens, max_model_len)
+    # Same logits as TileLang, but the batch's tiles are split evenly over the SMs;
+    # TileLang covers every other GPU, dtype and layout.
     if _use_cuda_decode(q, k_cache, num_query_heads):
         return cuda_qsa_mqa_decode(
             q,

@@ -122,6 +122,7 @@ def test_cuda_decode_scoring_equals_tilelang(requests, rows_per_request, monkeyp
         )
         assert torch.equal(got[scored[:part]], ref[:part][scored[:part]])
         assert (got[~scored[:part]] == 0x7FBADBAD).all()
+    assert spy.call_count == 2
     # The last pass scored rows past 512 keys only, as the decode path does. The
     # ragged top-k breaks ties either way, so compare the picked scores.
     long = lens > 512
