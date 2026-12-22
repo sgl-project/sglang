@@ -141,6 +141,14 @@ if _is_npu:
     )
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
 
+    try:
+        from sgl_kernel_npu.operators.quant import (
+            fake_quant_compressed_kv as npu_fake_quant_compressed_kv,
+        )
+    except ImportError:
+        # Older sgl-kernel-npu wheels lack compressed KV fake quantization.
+        npu_fake_quant_compressed_kv = None
+
 # Decode/verify-sized batches only: at prefill sizes both chains are compute
 # bound and serializing them on one stream is faster than contending.
 _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD = 1024
@@ -2327,8 +2335,12 @@ class Qwen4ExpAttentionDecoderLayer(
             output, _ = self.o_proj(q.new_zeros(q.shape[0], self.q_size))
             return output
         if self.kv_fp4_quant:
-            k = _kv_fp4_round_trip(k, self.head_dim)
-            v = _kv_fp4_round_trip(v, self.head_dim)
+            if _is_npu and npu_fake_quant_compressed_kv is not None:
+                # One launch, with independent E4M3 scales for K and V.
+                k, v = npu_fake_quant_compressed_kv(k, v)
+            else:
+                k = _kv_fp4_round_trip(k, self.head_dim)
+                v = _kv_fp4_round_trip(v, self.head_dim)
 
         if overlap_indexer:
             with torch.cuda.stream(self.alt_stream):

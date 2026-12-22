@@ -1136,6 +1136,15 @@ class UnquantizedEmbeddingMethod(_UnquantizedWeightMixin, QuantizeMethodBase):
         return F.linear(x, layer.weight, bias)
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        if (
+            _is_npu
+            and layer.weight.device.type == "npu"
+            and layer.weight.dtype == torch.float8_e4m3fn
+        ):
+            # aclnnEmbedding cannot gather FP8 PLE rows directly. Preserve the
+            # E4M3 payload until the caller converts the lookup result to BF16.
+            rows = F.embedding(input_, layer.weight.view(torch.uint8))
+            return rows.view(layer.weight.dtype)
         return F.embedding(input_, layer.weight)
 
 
