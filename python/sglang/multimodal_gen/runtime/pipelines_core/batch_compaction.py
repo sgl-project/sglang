@@ -880,11 +880,17 @@ def compact_denoising_batch(
 ) -> BatchCompactionResult:
     """Drop cancelled members from a running dynamic batch at a step boundary.
 
-    All ranks of a replica agree on both eligibility and the surviving request
-    IDs/order before changing batch shape. When every active member is
-    cancelled, raises ``RequestCancelledError``. When compaction is unsafe for
-    the current pipeline, graph, or scheduler, falls back to the existing
-    behavior (keep running until all members are cancelled).
+    Resolves the per-member cancellation mask across the replica first so the
+    common no-cancellation path pays only a single CPU broadcast (skipping
+    compaction eligibility checks and the replica-wide compaction vote). When
+    every active member is cancelled, raises ``RequestCancelledError``. Only
+    when a subset of active members is cancelled do all ranks agree on
+    compaction eligibility before changing batch shape; when compaction is
+    unsafe for the current pipeline, graph, or scheduler, falls back to keeping
+    the full batch running until all members are cancelled (or until a later
+    substep becomes compactable, e.g. 2nd-order predictor-corrector schedulers).
+    ``check_all_cancelled_on_fallback`` gates the fallback ``check_cancelled``
+    call for non-dynamic (``layout is None``) batches.
     """
     if not is_request_cancel_enabled() or getattr(batch, "is_warmup", False):
         return BatchCompactionResult()
@@ -917,13 +923,12 @@ def compact_denoising_batch(
             new_output_count=old_output_count,
         )
 
-    local_can_compact = can_compact_denoising_batch(
-        stage, ctx, batch, server_args, layout=layout
+    keep_prompt_indices = resolve_surviving_indices(
+        layout.active_request_ids,
+        cancellable=layout.active_cancellable,
+        is_warmup=batch.is_warmup,
     )
-    can_compact = _agree_can_compact_across_replica(local_can_compact)
-    if not can_compact:
-        if check_all_cancelled_on_fallback:
-            stage.check_cancelled(batch)
+    if keep_prompt_indices is None:
         return BatchCompactionResult(
             old_request_count=old_prompt_count,
             new_request_count=old_prompt_count,
@@ -931,12 +936,11 @@ def compact_denoising_batch(
             new_output_count=old_output_count,
         )
 
-    keep_prompt_indices = resolve_surviving_indices(
-        layout.active_request_ids,
-        cancellable=layout.active_cancellable,
-        is_warmup=batch.is_warmup,
+    local_can_compact = can_compact_denoising_batch(
+        stage, ctx, batch, server_args, layout=layout
     )
-    if keep_prompt_indices is None:
+    can_compact = _agree_can_compact_across_replica(local_can_compact)
+    if not can_compact:
         return BatchCompactionResult(
             old_request_count=old_prompt_count,
             new_request_count=old_prompt_count,

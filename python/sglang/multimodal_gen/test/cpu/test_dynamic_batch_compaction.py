@@ -1273,7 +1273,7 @@ def test_fallback_keeps_running_on_partial_cancel_and_stops_on_full_cancel(
         assert ctx.cfg_policy.branches[0].kwargs.get("fuse_qkv") is True
         assert "prepared_conditioning" in ctx.cfg_policy.branches[0].kwargs
 
-    # Full cancel: still stops cleanly with RequestCancelledError.
+    # Full cancel before step 0: aborts immediately without wasting a step.
     dit.recorded_batch_sizes.clear()
     cancel_state("jobA", "jobB")
     ctx_full = stage._prepare_denoising_loop(merged, server_args)
@@ -1287,6 +1287,27 @@ def test_fallback_keeps_running_on_partial_cancel_and_stops_on_full_cancel(
         )
     with pytest.raises(RequestCancelledError):
         stage._run_denoising_loop(ctx_full, merged, server_args)
+    assert dit.recorded_batch_sizes == []
+
+    # Mid-loop full cancel after an earlier partial-cancel fallback still stops
+    # cleanly right after the step where the last member is cancelled.
+    dit.recorded_batch_sizes.clear()
+    dit._step_counter = 0
+    cancel_state("jobA")
+    dit.on_step = lambda step_idx, _bsz: (
+        cancel_state("jobA", "jobB") if step_idx == 0 else None
+    )
+    ctx_mid_full = stage._prepare_denoising_loop(merged, server_args)
+    if reason == "unknown_cond_kwarg":
+        ctx_mid_full.pos_cond_kwargs["custom_per_sample_feat"] = torch.randn(2, 3)
+        ctx_mid_full.cfg_policy = CFGPolicy().build(
+            merged,
+            ctx_mid_full.image_kwargs,
+            ctx_mid_full.pos_cond_kwargs,
+            ctx_mid_full.neg_cond_kwargs,
+        )
+    with pytest.raises(RequestCancelledError):
+        stage._run_denoising_loop(ctx_mid_full, merged, server_args)
     assert dit.recorded_batch_sizes == [2]
 
 
@@ -1306,6 +1327,18 @@ def _gloo_denoise_compaction_worker(rank, init_file, result_dir):
         request_cancel._listener = listener if rank == 0 else None
         request_cancel.model_parallel_is_initialized = lambda: True
         request_cancel.get_replica_group = lambda: group
+        batch_compaction.model_parallel_is_initialized = lambda: True
+        batch_compaction.get_replica_group = lambda: group
+
+        vote_calls = 0
+        orig_vote = batch_compaction._agree_can_compact_across_replica
+
+        def counting_vote(local_can_compact: bool) -> bool:
+            nonlocal vote_calls
+            vote_calls += 1
+            return orig_vote(local_can_compact)
+
+        batch_compaction._agree_can_compact_across_replica = counting_vote
 
         # Reference run for jobB alone (with same multi-rank collective).
         pos_b, _, lat_b, seeds_b, gens_b = _make_sample_inputs(1, base_seed=202)
@@ -1358,6 +1391,7 @@ def _gloo_denoise_compaction_worker(rank, init_file, result_dir):
                         "dynamic_batch_active_request_indices"
                     ],
                     "max_diff": max_diff,
+                    "vote_calls": vote_calls,
                 },
                 f,
             )
@@ -1380,6 +1414,9 @@ def test_multi_rank_denoising_compaction_gloo(tmp_path):
     assert results[1]["active_indices"] == [1]
     assert results[0]["max_diff"] < 1e-6
     assert results[1]["max_diff"] < 1e-6
+    # Compaction eligibility vote runs only on the 2 steps with a partial cancel.
+    assert results[0]["vote_calls"] == 2
+    assert results[1]["vote_calls"] == 2
 
 
 def test_end_to_end_scheduler_worker_partial_post_decode_and_error(
@@ -1480,6 +1517,16 @@ def _gloo_rank_local_fallback_worker(rank, init_file, result_dir):
         batch_compaction.model_parallel_is_initialized = lambda: True
         batch_compaction.get_replica_group = lambda: group
 
+        vote_calls = 0
+        orig_vote = batch_compaction._agree_can_compact_across_replica
+
+        def counting_vote(local_can_compact: bool) -> bool:
+            nonlocal vote_calls
+            vote_calls += 1
+            return orig_vote(local_can_compact)
+
+        batch_compaction._agree_can_compact_across_replica = counting_vote
+
         reqs = [
             _make_req("jobA", seed=1, num_inference_steps=3),
             _make_req("jobB", seed=2, num_inference_steps=3),
@@ -1507,8 +1554,9 @@ def _gloo_rank_local_fallback_worker(rank, init_file, result_dir):
         # Partial cancel: both ranks must agree to fall back (zero deadlock).
         stage._run_denoising_loop(ctx, merged, server_args)
         partial_batch_sizes = list(dit.recorded_batch_sizes)
+        votes_after_partial = vote_calls
 
-        # Full cancel: both ranks must still abort cleanly.
+        # Full cancel: both ranks must abort before step 0 without voting.
         if rank == 0:
             listener.cancelled_ids.add("jobB")
         dit.recorded_batch_sizes.clear()
@@ -1523,7 +1571,13 @@ def _gloo_rank_local_fallback_worker(rank, init_file, result_dir):
         dist.barrier()
         with open(os.path.join(result_dir, f"rank-{rank}.json"), "w") as f:
             json.dump(
-                {"partial_batch_sizes": partial_batch_sizes, "aborted": aborted}, f
+                {
+                    "partial_batch_sizes": partial_batch_sizes,
+                    "aborted": aborted,
+                    "full_cancel_batch_sizes": list(dit.recorded_batch_sizes),
+                    "votes_on_full_cancel": vote_calls - votes_after_partial,
+                },
+                f,
             )
     finally:
         dist.destroy_process_group()
@@ -1541,6 +1595,163 @@ def test_multi_rank_rank_local_predicate_divergence_agrees_on_fallback_gloo(tmp_
     assert results[0] == results[1]
     assert results[0]["partial_batch_sizes"] == [2, 2, 2]
     assert results[0]["aborted"] is True
+    assert results[0]["full_cancel_batch_sizes"] == []
+    assert results[0]["votes_on_full_cancel"] == 0
+
+
+def test_heun_partial_cancel_on_first_order_substep_compacts_on_next_substep(
+    cancel_state,
+):
+    """2nd-order predictor-corrector schedulers temporarily hold batch-sized
+    substep state on odd indices and clear it on even indices; a partial cancel
+    landing on a first-order substep must still compact on the next substep."""
+    from diffusers import HeunDiscreteScheduler
+
+    num_steps = 4
+    server_args = _make_server_args()
+    sched_helper = _TestableScheduler(server_args)
+
+    def make_heun():
+        sched = HeunDiscreteScheduler()
+        sched.set_timesteps(num_steps, device="cpu")
+        return sched
+
+    pos_b, _, lat_b, seeds_b, gens_b = _make_sample_inputs(1, base_seed=202)
+    ref_req = _prepare_batch_for_denoise(
+        _make_req("jobB", seed=202, num_inference_steps=num_steps),
+        pos_embeds=pos_b,
+        neg_embeds=None,
+        latents=lat_b,
+        seeds=seeds_b,
+        generators=gens_b,
+        scheduler=make_heun(),
+    )
+    _make_stage(_TinyDiT(), ref_req.scheduler)._denoise(ref_req, server_args)
+
+    reqs = [
+        _make_req("jobA", seed=101, num_inference_steps=num_steps),
+        _make_req("jobB", seed=202, num_inference_steps=num_steps),
+    ]
+    merged = sched_helper._try_merge_generation_reqs(reqs)
+    samples = [_make_sample_inputs(i, base_seed=r.seed) for i, r in enumerate(reqs)]
+    _prepare_batch_for_denoise(
+        merged,
+        pos_embeds=torch.cat([s[0] for s in samples], dim=0),
+        neg_embeds=None,
+        latents=torch.cat([s[2] for s in samples], dim=0),
+        seeds=[seed for s in samples for seed in s[3]],
+        generators=[g for s in samples for g in s[4]],
+        scheduler=make_heun(),
+    )
+
+    def cancel_on_first_order_substep(step_idx: int, _bsz: int):
+        # Step 0 sets prev_derivative/sample (non-compactable); step 1 clears them.
+        if step_idx == 0:
+            cancel_state("jobA")
+
+    dit = _TinyDiT(on_step=cancel_on_first_order_substep)
+    _make_stage(dit, merged.scheduler)._denoise(merged, server_args)
+
+    # Heun with num_steps=4 has 7 substeps: substeps 0 and 1 run at batch 2,
+    # then compaction happens after substep 1 so substeps 2..6 run at batch 1.
+    assert dit.recorded_batch_sizes == [2, 2, 1, 1, 1, 1, 1]
+    assert merged.extra["dynamic_batch_active_request_indices"] == [1]
+    torch.testing.assert_close(merged.latents, ref_req.latents, atol=1e-6, rtol=1e-6)
+
+
+def _gloo_no_cancel_collective_worker(rank, init_file, result_dir):
+    torch.backends.mps.is_available = lambda: False
+    dist.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=2
+    )
+    try:
+        num_steps = 4
+        server_args = _make_server_args()
+        sched_helper = _TestableScheduler(server_args)
+        group = SimpleNamespace(world_size=2, ranks=[0, 1], cpu_group=dist.group.WORLD)
+        listener = _FakeListener()
+        request_cancel._enabled = True
+        request_cancel._listener = listener if rank == 0 else None
+        request_cancel.model_parallel_is_initialized = lambda: True
+        request_cancel.get_replica_group = lambda: group
+        batch_compaction.model_parallel_is_initialized = lambda: True
+        batch_compaction.get_replica_group = lambda: group
+
+        counts = {
+            "broadcast": 0,
+            "vote_calls": 0,
+            "vote_all_reduce": 0,
+            "can_compact": 0,
+        }
+        orig_broadcast = dist.broadcast
+        orig_all_reduce = dist.all_reduce
+        orig_vote = batch_compaction._agree_can_compact_across_replica
+        orig_can_compact = batch_compaction.can_compact_denoising_batch
+
+        def wrapped_broadcast(*args, **kwargs):
+            counts["broadcast"] += 1
+            return orig_broadcast(*args, **kwargs)
+
+        def wrapped_vote(local_can_compact: bool) -> bool:
+            counts["vote_calls"] += 1
+            return orig_vote(local_can_compact)
+
+        def wrapped_all_reduce(*args, **kwargs):
+            if kwargs.get("group") is group.cpu_group:
+                counts["vote_all_reduce"] += 1
+            return orig_all_reduce(*args, **kwargs)
+
+        def wrapped_can_compact(*args, **kwargs):
+            counts["can_compact"] += 1
+            return orig_can_compact(*args, **kwargs)
+
+        dist.broadcast = wrapped_broadcast
+        dist.all_reduce = wrapped_all_reduce
+        batch_compaction._agree_can_compact_across_replica = wrapped_vote
+        batch_compaction.can_compact_denoising_batch = wrapped_can_compact
+
+        reqs = [
+            _make_req("jobA", seed=1, num_inference_steps=num_steps),
+            _make_req("jobB", seed=2, num_inference_steps=num_steps),
+        ]
+        merged = sched_helper._try_merge_generation_reqs(reqs)
+        samples = [_make_sample_inputs(i, base_seed=r.seed) for i, r in enumerate(reqs)]
+        _prepare_batch_for_denoise(
+            merged,
+            pos_embeds=torch.cat([s[0] for s in samples], dim=0),
+            neg_embeds=None,
+            latents=torch.cat([s[2] for s in samples], dim=0),
+            seeds=[seed for s in samples for seed in s[3]],
+            generators=[g for s in samples for g in s[4]],
+            scheduler=_build_scheduler("flow_euler", num_steps),
+        )
+        dit = _TinyDiT(collective_all_reduce=True)
+        _make_stage(dit, merged.scheduler)._denoise(merged, server_args)
+        dist.barrier()
+        with open(os.path.join(result_dir, f"rank-{rank}.json"), "w") as f:
+            json.dump(counts, f)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_no_cancellation_path_skips_compaction_vote_gloo(tmp_path):
+    """No-cancellation steps must pay only the cancellation broadcast, never a vote."""
+    mp.spawn(
+        _gloo_no_cancel_collective_worker,
+        args=(str(tmp_path / "init"), str(tmp_path)),
+        nprocs=2,
+    )
+    results = [
+        json.loads((tmp_path / f"rank-{rank}.json").read_text()) for rank in (0, 1)
+    ]
+    assert results[0] == results[1]
+    # 1 pre-step-0 broadcast + 4 post-step broadcasts, 0 compaction votes or checks.
+    assert results[0] == {
+        "broadcast": 5,
+        "vote_calls": 0,
+        "vote_all_reduce": 0,
+        "can_compact": 0,
+    }
 
 
 def _gloo_post_decode_stale_req_worker(rank, init_file, result_dir):
