@@ -4,8 +4,10 @@ Compare a verified, explicitly recorded stage against full operator recapture
 and a fresh interpreter. This is not a measurement of automatic source support;
 use check_moe_dispatch_service.py for the server decision on these same edits.
 Add --automatic to discover calls and generate canaries from captured metadata.
+Add --stress to repeat private module turnover and ABI changes in one process.
 """
 
+import gc
 import hashlib
 import importlib.util
 import json
@@ -309,8 +311,10 @@ def main():
         base = moe
         cases = CASES
         flags = set(sys.argv[1:])
-        if flags - {"--controls", "--automatic"}:
-            raise SystemExit("expected [--controls] [--automatic]")
+        if flags - {"--controls", "--automatic", "--stress"} or (
+            "--stress" in flags and "--automatic" not in flags
+        ):
+            raise SystemExit("expected [--controls] [--automatic [--stress]]")
         if "--controls" in flags:
             cases = CONTROLS
             source = control_baseline(source)
@@ -327,6 +331,13 @@ def main():
                 check=True,
             )
             exercise(path, base, "--automatic" in flags)
+        if "--stress" in flags:
+            # Recompile after dropping all owners. CUfunction values can
+            # be recycled across modules with different parameter layouts.
+            for _ in range(5):
+                for case in cases:
+                    gc.collect()
+                    exercise(Path(tmp) / (case + ".py"), base, True)
 
 
 if __name__ == "__main__":

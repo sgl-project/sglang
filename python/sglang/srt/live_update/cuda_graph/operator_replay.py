@@ -7,6 +7,7 @@ from typing import Callable
 
 import torch
 
+from sglang.srt.live_update.cuda_graph import driver
 from sglang.srt.live_update.cuda_graph.capture import _require_local, _same_bytes
 from sglang.srt.live_update.cuda_graph.op_swap import verify_stage_swap
 from sglang.srt.live_update.cuda_graph.operators import Operator, dense_layout
@@ -124,6 +125,10 @@ def prepare_operator(
     def pin(jit, compiled, args, kwargs):
         owners[int(compiled.function)] = compiled
 
+    # Triton can unload the previous private module on Python GC, outside
+    # GraphStep's explicit unload path. A recycled CUfunction may have a
+    # different parameter count. Never copy kernelParams using a prior ABI.
+    driver.forget_functions()
     with torch.no_grad(), observe_launches(pin):
         if op.output is None:
             samples = []
