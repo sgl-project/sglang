@@ -325,15 +325,12 @@ class TestDllmCommittedTokens(unittest.TestCase):
             dllm_config=req.dllm_config,
             model_config=SimpleNamespace(is_encoder_decoder=False, vocab_size=128),
         )
-        execution = SimpleNamespace(
-            features=SimpleNamespace(enable_encoder_swa_bounded_replay=False),
-            mamba=SimpleNamespace(enable_mamba_extra_buffer=False),
-        )
         # Allocation is a collaborator; exercise the scheduler's
         # real cache accounting on two revisits of the same fixed-size block.
         with (
-            patch(
-                "sglang.srt.managers.schedule_batch.get_exec", return_value=execution
+            get_context().override_server_args(
+                mamba_radix_cache_strategy="no_buffer",
+                enable_encoder_swa_bounded_replay=False,
             ),
             patch(
                 "sglang.srt.managers.schedule_batch.alloc_for_extend",

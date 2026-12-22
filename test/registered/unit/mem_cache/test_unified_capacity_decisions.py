@@ -3,16 +3,16 @@ a violation, and the prefill budget's token-count questions price demands instea
 
 import unittest
 from array import array
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_prefill_memory_budget import (
     _cache,
+    _dllm_adder,
     _shared_allocator,
 )
 
 from sglang.srt.environ import InvariantCheckLevel, envs
-from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
 )
@@ -167,21 +167,14 @@ class TestDllmBlockWaitsWhenNoneFits(CustomTestCase):
     so the request waits instead of being staged."""
 
     def test_a_full_pool_leaves_no_block(self):
-        allocator = _shared_allocator()
-        budget = create_prefill_budget(allocator, _cache())
+        allocator = _shared_allocator(pool_tokens=64)
+        adder = _dllm_adder(allocator, _cache(), block_size=64)
+        self.assertEqual(adder._get_dllm_remain_tokens(), 64)
         while allocator.alloc(4) is not None:
             pass
-        self.assertEqual(budget.largest_chunk_tokens(64), 0)
-        adder = SimpleNamespace(
-            memory_budget=budget,
-            dllm_config=SimpleNamespace(requires_separate_context_encoding=False),
-            rem_dllm_tokens=64,
-            dllm_block_size=64,
-        )
-        adder._get_dllm_remain_tokens_by_demand = MethodType(
-            PrefillAdder._get_dllm_remain_tokens_by_demand, adder
-        )
-        self.assertEqual(PrefillAdder._get_dllm_remain_tokens(adder), 0)
+        self.assertEqual(adder.memory_budget.largest_chunk_tokens(64), 0)
+        self.assertEqual(adder._get_dllm_remain_tokens(), 0)
+        self.assertEqual(adder._get_dllm_remain_tokens(reuses_kv=True), 64)
 
 
 class TestPlainTreeReclaimsADemand(CustomTestCase):

@@ -71,7 +71,13 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     TreeLock,
 )
-from sglang.srt.mem_cache.common import RetractionBackup, match_kv_cache
+from sglang.srt.mem_cache.common import (
+    RetractionBackup,
+    backup_to_cpu,
+    match_kv_cache,
+    restore_from_cpu,
+)
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
@@ -510,11 +516,6 @@ class Req(ReqDllmMixin):
         self.media_prefix_identity = EMPTY_MEDIA_PREFIX
         self.lora_id = lora_id
         self.routing_key = routing_key
-
-        # Lazy extra buffer + spec: False when the finishing verify wrote the
-        # keep slot or had no plan, so the keep slot may not hold the state at
-        # mamba_last_track_seqlen and the radix insert is skipped.
-        self.mamba_lazy_checkpoint: bool = True
 
         # Check finish
         self.tokenizer = None
@@ -1171,9 +1172,8 @@ class Req(ReqDllmMixin):
     def init_next_round_input(
         self,
         tree_cache: Optional[BasePrefixCache] = None,
-        cow_mamba: Optional[bool] = None,
         *,
-        defer_cow_slot: bool = False,
+        match_mode: PrefixMatchMode = PrefixMatchMode.PREFILL,
     ):
         self._save_grammar_for_retry()
 
@@ -1216,18 +1216,16 @@ class Req(ReqDllmMixin):
             key_limit = None
 
         if tree_cache is not None:
-            if cow_mamba is None:
-                cow_mamba = tree_cache.supports_mamba()
-            match_result = match_kv_cache(
+            result = match_kv_cache(
                 self,
                 tree_cache,
                 token_ids_to_match,
-                cow_mamba=cow_mamba,
-                defer_cow_slot=defer_cow_slot,
                 max_prefix_len=key_limit,
+                match_mode=match_mode,
             )
-            self.mamba_branching_seqlen = match_result.mamba_branching_seqlen
-            if match_result.cache_protected_len is None:
+            # Starting a new round also resets hints a ranking probe can leave intact.
+            self.mamba_branching_seqlen = result.mamba_branching_seqlen
+            if result.cache_protected_len is None:
                 self.kv.protect_prefix(self.prefix_len)
 
             if self.is_dllm():
@@ -1817,77 +1815,11 @@ class Req(ReqDllmMixin):
         # dLLM selects its phase from the retained output length.
         self.reset_dllm_progress()
 
-    def _mamba_pool_needing_backup(self, req_to_token_pool, allocator):
-        if allocator.cpu_copy_carries_mamba:
-            return None
-        if not req_to_token_pool.holds_state_slots:
-            return None
-        return allocator.state.pool
-
     def offload_kv_cache(self, req_to_token_pool, token_to_kv_pool_allocator):
-        token_indices = req_to_token_pool.req_to_token[
-            self.kv.req_pool_idx, : self.seqlen - 1
-        ]
-        # Copies over both the kv cache and mamba state if available
-        mamba_pool = self._mamba_pool_needing_backup(
-            req_to_token_pool, token_to_kv_pool_allocator
-        )
-        self.kv.retraction_backup = RetractionBackup(
-            cpu_tensors=token_to_kv_pool_allocator.get_cpu_copy(
-                token_indices,
-                mamba_indices=self.kv.mamba_pool_idx,
-                req_pool_index=self.kv.req_pool_idx,
-                kv=self.kv,
-            ),
-            mamba_cpu=(
-                mamba_pool.get_cpu_copy(self.kv.mamba_pool_idx.unsqueeze(0))
-                if mamba_pool is not None and self.kv.holds_mamba
-                else None
-            ),
-            draft_cpu_tensors=tuple(
-                pool.get_cpu_copy(
-                    token_indices,
-                    mamba_indices=self.kv.mamba_pool_idx if owns_state else None,
-                    req_pool_index=self.kv.req_pool_idx,
-                )
-                for pool, owns_state in zip(
-                    token_to_kv_pool_allocator.cpu_retraction_draft_pools,
-                    token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
-                    strict=True,
-                )
-            ),
-        )
+        backup_to_cpu(self, req_to_token_pool, token_to_kv_pool_allocator)
 
     def load_kv_cache(self, req_to_token_pool, token_to_kv_pool_allocator):
-        assert self.kv.retraction_backup is not None
-        token_indices = req_to_token_pool.req_to_token[
-            self.kv.req_pool_idx, : self.seqlen - 1
-        ]
-        # Loads both the kv cache and mamba state if exists
-        mamba_cpu = self.kv.retraction_backup.mamba_cpu
-        if mamba_cpu is not None and self.kv.holds_mamba:
-            token_to_kv_pool_allocator.state.pool.load_cpu_copy(
-                mamba_cpu, self.kv.mamba_pool_idx.unsqueeze(0)
-            )
-        token_to_kv_pool_allocator.load_cpu_copy(
-            self.kv.retraction_backup.cpu_tensors,
-            token_indices,
-            mamba_indices=self.kv.mamba_pool_idx,
-            req_pool_index=self.kv.req_pool_idx,
-        )
-        for pool, owns_state, cpu_tensors in zip(
-            token_to_kv_pool_allocator.cpu_retraction_draft_pools,
-            token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
-            self.kv.retraction_backup.draft_cpu_tensors,
-            strict=True,
-        ):
-            pool.load_cpu_copy(
-                cpu_tensors,
-                token_indices,
-                mamba_indices=self.kv.mamba_pool_idx if owns_state else None,
-                req_pool_index=self.kv.req_pool_idx,
-            )
-        self.kv.retraction_backup = None
+        restore_from_cpu(self, req_to_token_pool, token_to_kv_pool_allocator)
 
     def build_rebootstrap_payload(self) -> dict:
         """Build the prefill ``/generate`` payload that asks the original prefill

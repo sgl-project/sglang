@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 import math
 
+import msgspec
+
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import (
@@ -10,13 +12,7 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
 from sglang.srt.runtime_context import (
-    get_context,
-    get_exec,
-    get_memory,
-    get_parallel,
     get_schedule,
-    mamba_cache_chunk_size,
-    mamba_checkpoint_grid,
 )
 from sglang.srt.utils import is_gfx95_supported, is_hip
 
@@ -61,7 +57,6 @@ from sglang.srt.managers.schedule_batch import (
     retract_victim,
     split_cached_prefix_by_tier,
 )
-from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
@@ -69,9 +64,10 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
 from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingRequest
+from sglang.srt.mem_cache.prefill_plan import PrefillCuts
 from sglang.srt.mem_cache.radix_cache import TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.model_executor import encoder_swa_replay
+from sglang.srt.model_executor.encoder_swa_replay import prefill_replay_len
 from sglang.srt.observability.req_time_stats import RequestStage
 
 if TYPE_CHECKING:
@@ -153,6 +149,29 @@ class AddReqResult(Enum):
     UNSCHEDULABLE = auto()
 
 
+class PrefillOutcome(msgspec.Struct, frozen=True, kw_only=True):
+    """A request can be admitted even when its verdict stops the scan."""
+
+    admitted: bool
+    scan_verdict: AddReqResult
+
+    def __post_init__(self) -> None:
+        if self.admitted and self.scan_verdict is AddReqResult.UNSCHEDULABLE:
+            raise ValueError("An admitted request cannot be UNSCHEDULABLE")
+
+
+# Outcomes are immutable and the same few decisions recur across the scan.
+_REJECTED = {
+    verdict: PrefillOutcome(admitted=False, scan_verdict=verdict)
+    for verdict in AddReqResult
+}
+_ADMITTED = {
+    verdict: PrefillOutcome(admitted=True, scan_verdict=verdict)
+    for verdict in AddReqResult
+    if verdict is not AddReqResult.UNSCHEDULABLE
+}
+
+
 @dataclass(frozen=True, slots=True)
 class _PrefillAdmission:
     prefix_len: int
@@ -164,65 +183,6 @@ class _PrefillAdmission:
     # check, load-back and commitment price the same chunk.
     chunk_limit: Optional[int] = None
     branch_cut: bool = False
-
-
-def mamba_prefill_chunk_grid(tree_cache: Optional[BasePrefixCache] = None) -> int:
-    """Grid a truncated prefill cut must land on, or 1 to leave the cut alone.
-
-    DCP donates a mamba checkpoint only when the cached prefix is a whole
-    number of kernel chunks from the extend start and also on the radix page.
-    A cut off that grid costs the request every later donation. Without DCP,
-    #40907 donates from a prefix-relative snapshot, so rounding the cut would
-    only drop up to one grid of prefill budget, except where windows retire
-    behind the checkpoints (`windows_retire_behind_checkpoints`): a chunk below
-    the checkpoint grid takes none, so every cut lands on that grid. Under
-    deterministic inference (`deterministic_cuts_on_grid`) every cut lands on
-    the kernel chunk grid. A PrefillAdder built before the server config is
-    published, as in unit tests, leaves the cut.
-    """
-    ctx = get_context()
-    if not (
-        ctx.is_config_namespace_published("exec")
-        and ctx.is_config_namespace_published("parallel")
-    ):
-        return 1
-    if get_exec().mamba.enable_mamba_extra_buffer:
-        if get_parallel().dcp_enabled:
-            return mamba_cache_chunk_size()
-        if windows_retire_behind_checkpoints(tree_cache):
-            return mamba_checkpoint_grid(tree_cache.page_size)
-    if deterministic_cuts_on_grid(tree_cache):
-        return mamba_cache_chunk_size()
-    return 1
-
-
-def deterministic_cuts_on_grid(tree_cache: Optional[BasePrefixCache]) -> bool:
-    """Whether deterministic inference keeps prefill cuts on the mamba kernel
-    chunk grid: the kernel chunks each extend from its start, so an off-grid
-    cut changes the result."""
-    return bool(
-        tree_cache is not None
-        and get_context().is_config_namespace_published("exec")
-        and get_exec().deterministic.enable_deterministic_inference
-        and tree_cache.supports_mamba()
-    )
-
-
-def windows_retire_behind_checkpoints(tree_cache: Optional[BasePrefixCache]) -> bool:
-    """Whether a prefill retires window rows only behind the state checkpoints
-    its chunks take, so no chunk but a prompt's last may be cut below the grid."""
-    ctx = get_context()
-    return bool(
-        tree_cache is not None
-        and ctx.is_config_namespace_published("exec")
-        and ctx.is_config_namespace_published("parallel")
-        and ctx.is_config_namespace_published("memory")
-        and get_exec().mamba.enable_mamba_extra_buffer
-        and not get_parallel().dcp_enabled
-        and get_memory().enable_unified_memory
-        and tree_cache.window_sub_pools()
-        and tree_cache.window_checkpoint_interval() > 0
-    )
 
 
 class PrefillAdder:
@@ -247,22 +207,10 @@ class PrefillAdder:
         kv_awaiting_transfer: bool = False,
     ):
         self.page_size = page_size
-        self.mamba_chunk_grid = mamba_prefill_chunk_grid(tree_cache)
-        self.mamba_branch_checkpoint_grid = (
-            mamba_checkpoint_grid(tree_cache.page_size)
-            if get_context().is_config_namespace_published("exec")
-            and get_exec().mamba.enable_mamba_extra_buffer
-            and tree_cache.supports_mamba()
-            and not tree_cache.disable
-            else 0
-        )
-        self.windows_retire_behind_checkpoints = windows_retire_behind_checkpoints(
-            tree_cache
-        )
-        # Whether every cut must land on that grid, never below it.
-        self.strict_chunk_grid = (
-            self.windows_retire_behind_checkpoints
-            or deterministic_cuts_on_grid(tree_cache)
+        self.cuts = PrefillCuts.for_cache(
+            tree_cache,
+            page_size=page_size,
+            exact_fill=_use_exact_chunk_fill() and dllm_config is None,
         )
         self.prefill_tile_block_m = prefill_tile_block_m
         self.tree_cache = tree_cache
@@ -277,17 +225,6 @@ class PrefillAdder:
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self.dllm_config = dllm_config
-        # Mamba checkpoints only land on page-aligned chunk ends.
-        # Exact fill ends a chunk off the page grid; deterministic mode keeps chunk
-        # ends on pages, which some batch-invariant kernels depend on.
-        self.exact_chunk_fill = (
-            _use_exact_chunk_fill()
-            and dllm_config is None
-            and not (
-                tree_cache.supports_mamba() and tree_cache.supports_prefix_sharing()
-            )
-            and not get_exec().deterministic.enable_deterministic_inference
-        )
 
         if self.dllm_config is not None:
             self._init_dllm_meta(dllm_config)
@@ -332,8 +269,6 @@ class PrefillAdder:
             self.memory_budget.reserve_running_windows(
                 running_batch.reqs, max_new_tokens=running_new_tokens
             )
-
-        self.is_hybrid_swa = self.token_to_kv_pool_allocator.has_window_pool
 
         self.priority_scheduling_preemption_threshold = (
             priority_scheduling_preemption_threshold
@@ -436,34 +371,11 @@ class PrefillAdder:
     def cur_rem_tokens(self):
         return self.memory_budget.remaining_current
 
-    def _credited_window_tokens(
-        self, req: Req, prefix_len: int
-    ) -> Optional[Dict[str, int]]:
-        """Of ``prefix_len``, the window rows a request holds already, by
-        window; None for all of them. A streaming turn whose checkpoints stay
-        in the session holds only its record's rows past each window's cursor:
-        the session's tree lock stays where it is."""
-        session = getattr(self.tree_cache, "session", None)
-        windows = getattr(self.memory_budget, "windows", ())
-        if (
-            not windows
-            or session is None
-            or session.borrowed_slot(req) is None
-            or session.checkpoints_into_tree(req)
-        ):
-            return None
-        kv = req.kv
-        dead_lo = kv.window_dead_lo(self.memory_budget.page_size)
-        return {
-            name: max(0, prefix_len - max(dead_lo, kv.get_evicted_seqlen(name)))
-            for name, _ in windows
-        }
-
-    def _swa_new_tokens(self, req: Req) -> int:
-        """Tokens a request may still decode, for SWA headroom sizing.
+    def _remaining_decode_tokens(self, req: Req) -> int:
+        """Tokens a request may still decode, for capacity checks.
         Remaining, then clipped: clip-then-subtract would zero out a request
         that has already generated >= CLIP tokens but still has a long decode
-        ahead, under-reserving its window."""
+        ahead, under-reserving its remaining decode."""
         return beam_decode_budget(
             req,
             min(
@@ -495,20 +407,16 @@ class PrefillAdder:
                 extend_input_len=extend_input_len,
                 total_tokens=total_tokens,
                 state_slots=state_slots,
-                request_rows=self._request_rows_for_req(req),
-                max_new_tokens=self._swa_new_tokens(req),
+                request_rows=self.memory_budget.request_rows(req),
+                max_new_tokens=self._remaining_decode_tokens(req),
                 input_tokens=len(req.full_untruncated_fill_ids),
                 chunk_limit=chunk_limit,
                 window_host_hit_lengths=window_host_hit_lengths,
                 chunk_align=chunk_align,
                 host_hit_tokens=host_hit_tokens,
-                held_state_slots=(
-                    self.memory_budget.request_held_state_slots(req)
-                    if self.memory_budget.has_state_slots
-                    else 0
-                ),
+                held_state_slots=self.memory_budget.request_held_state_slots(req),
                 decode_projection=decode_projection,
-                credited_window_tokens=self._credited_window_tokens(
+                credited_window_tokens=self.memory_budget.credited_window_tokens(
                     req, len(req.full_untruncated_fill_ids) - extend_input_len
                 ),
             )
@@ -527,36 +435,6 @@ class PrefillAdder:
             return AddReqResult.UNSCHEDULABLE
         return AddReqResult.NO_TOKEN
 
-    def _state_slots_for_req(self, req: Req, *, include_host_hit: bool = False) -> int:
-        """Number of state slots a request still needs.
-
-        Admission includes the host checkpoint before load-back binds the
-        request slot. Continuing chunks only need the request-state budget;
-        their host-hit metadata may still describe an already consumed hit.
-        The state owner includes initial tracking buffers. Future radix CoW
-        checkpoints are allocated by the cache, outside request acquisition.
-        """
-        if not self.memory_budget.has_state_slots:
-            return 0
-        slots = self.memory_budget.request_state_slots(req)
-        if include_host_hit and req.mamba_host_hit_length > 0:
-            linker = (
-                self.tree_cache.linker
-                if isinstance(self.tree_cache, UnifiedRadixCache)
-                else None
-            )
-            direct_linker_hit = linker is not None and linker.has_hit(req.rid) is True
-            if direct_linker_hit and not req.kv.holds_mamba:
-                # Direct external-linker Mamba load writes into the request's
-                # working slot directly, sharing the slot already priced above.
-                slots += max(0, req.mamba_host_hit_length - 1)
-            else:
-                slots += req.mamba_host_hit_length
-        return slots
-
-    def _request_rows_for_req(self, req: Req) -> int:
-        return self.memory_budget.request_rows(req)
-
     def _request_slot_reserve_for_req(
         self, req: Req, *, extend_input_len: Optional[int] = None
     ) -> int:
@@ -569,39 +447,6 @@ class PrefillAdder:
 
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
-
-    @staticmethod
-    def _cuts_bidir_prompt(req: Req, cut: int) -> bool:
-        # Only the prompt is indivisible;
-        # replayed output attends causally, so a later chunk may continue it.
-        return req.bidir_prefix_len >= 0 and cut < len(req.origin_input_ids)
-
-    def floor_chunked_tokens(self, trunc_len: int, remaining: int) -> int:
-        """Round a *truncated* chunk down to the mamba kernel chunk grid.
-
-        The chunk that finishes a request may stop anywhere, so only shorten
-        when `trunc_len` really is a cut. Leave the cut alone when rounding
-        would empty it: making no progress is worse than losing a donation.
-        Under `strict_chunk_grid` such a cut returns 0 and the caller waits.
-        """
-        if self.mamba_chunk_grid <= 1 or trunc_len >= remaining:
-            return trunc_len
-        floored = trunc_len // self.mamba_chunk_grid * self.mamba_chunk_grid
-        if self.strict_chunk_grid:
-            # A continuation still gets one unit: see `_fit_next_chunk` and
-            # `grid_continuation_limit`.
-            return floored
-        return floored or trunc_len
-
-    def grid_continuation_limit(self, limit: int, remaining: int) -> int:
-        """Where windows retire behind the checkpoints, a continuing request's
-        chunk limit after the pass's runtime limits: floored onto the grid but
-        at least one unit (or the prompt's rest), so it never starves.
-        Elsewhere the limit may carry the memory bound, so it stays."""
-        if not self.windows_retire_behind_checkpoints or limit >= remaining:
-            return limit
-        grid = self.mamba_chunk_grid
-        return max(limit // grid * grid, min(grid, remaining))
 
     @capacity_decision
     def budget_state(self):
@@ -657,7 +502,7 @@ class PrefillAdder:
         raw_extend_input_len = extend_input_len
         rounded_extend_input_len = self.ceil_paged_tokens(extend_input_len)
         compute_charge = (
-            raw_extend_input_len if self.exact_chunk_fill else rounded_extend_input_len
+            raw_extend_input_len if self.cuts.exact_fill else rounded_extend_input_len
         ) + replay_len
         extend_input_len = self._storage_tokens(
             raw_extend_input_len, prefix_tokens=prefix_len
@@ -707,15 +552,6 @@ class PrefillAdder:
         if retracted_stain:
             self.reprocessed_log_hit_tokens += prefix_len
             self.reprocessed_log_input_tokens += raw_extend_input_len
-
-    @staticmethod
-    def _replay_len(req: Req, prefix_len: int) -> int:
-        if (
-            get_exec().features.enable_encoder_swa_bounded_replay
-            and encoder_swa_replay.resets_swa_window(req)
-        ):
-            return encoder_swa_replay.replay_len(prefix_len)
-        return 0
 
     def _account_prefill_cache_admission(self, req: Req, prefix_len: int) -> None:
         if req.retracted_stain:
@@ -781,12 +617,7 @@ class PrefillAdder:
                 return 0
             if not reuses_kv:
                 need = self.ceil_paged_tokens(self.dllm_block_size)
-                if int(self.cur_rem_tokens) < need:
-                    return 0
-                if (
-                    self.is_hybrid_swa
-                    and int(self.memory_budget.remaining_window_tokens) < need
-                ):
+                if not self.memory_budget.can_fit_block(need):
                     return 0
             return self.dllm_block_size
         _rem_tokens = min(self.rem_dllm_tokens, int(self.rem_total_tokens))
@@ -795,13 +626,9 @@ class PrefillAdder:
         if _rem_tokens <= 0:
             _rem_tokens = self.rem_dllm_tokens
 
-        _rem_tokens = min(_rem_tokens, int(self.cur_rem_tokens) - self.page_size)
-        if self.is_hybrid_swa:
-            _rem_tokens = min(
-                _rem_tokens,
-                int(self.memory_budget.remaining_window_tokens) - self.page_size,
-            )
-        return _rem_tokens
+        return min(
+            _rem_tokens, self.memory_budget.available_block_tokens() - self.page_size
+        )
 
     def _get_dllm_remain_tokens_by_demand(
         self, req: Optional[Req] = None, *, reuses_kv: bool = False
@@ -896,15 +723,7 @@ class PrefillAdder:
         # A retained incomplete block runs on the rows it holds (the extend
         # allocation reuses them), so it is priced and charged no new rows.
         reuses_kv = bool(req.dllm_incomplete_ids) and req.kv.holds_kv
-        if (
-            self.memory_budget.prices_by_demand
-            and self.tree_cache.supports_swa()
-            and not self.tree_cache.supports_prefix_sharing()
-        ):
-            # The extend retires the window rows behind its prefix before it
-            # allocates (`ScheduleBatch.maybe_evict_swa`). Retire them first,
-            # so the block is priced on what it holds.
-            retire_window(req, req.prefix_len, self.tree_cache)
+        self.memory_budget.prepare_dllm_block_for_pricing(req)
         _rem_tokens = self._get_dllm_remain_tokens(req, reuses_kv=reuses_kv)
 
         if _rem_tokens <= 0:
@@ -961,8 +780,8 @@ class PrefillAdder:
             req.extend_len,
             max_new_tokens,
             req.retracted_stain,
-            state_slots=self._state_slots_for_req(req),
-            request_rows=self._request_rows_for_req(req),
+            state_slots=self.memory_budget.request_state_slots(req),
+            request_rows=self.memory_budget.request_rows(req),
             reuses_kv=reuses_kv,
         )
 
@@ -983,7 +802,7 @@ class PrefillAdder:
 
     def chunk_budget(self, req: Req) -> int:
         if not self.has_chunk_budget:
-            # Without chunked prefill, a mamba branch cut chunks the prompt.
+            # A reuse cut can split a prompt even without a configured chunk limit.
             return len(req.full_untruncated_fill_ids) - req.prefix_len
         return max(self.rem_chunk_tokens, 0)
 
@@ -1027,8 +846,8 @@ class PrefillAdder:
             new_len,
             0 if rest else decode,
             req.retracted_stain,
-            state_slots=self._state_slots_for_req(req),
-            request_rows=self._request_rows_for_req(req),
+            state_slots=self.memory_budget.request_state_slots(req),
+            request_rows=self.memory_budget.request_rows(req),
             request_slot_reserve=self._request_slot_reserve_for_req(
                 req, extend_input_len=new_len
             ),
@@ -1036,7 +855,9 @@ class PrefillAdder:
             # Its window rows behind the chunk are held, as its shape check
             # credits them.
             cached_tokens=req.prefix_len,
-            credited_window_tokens=self._credited_window_tokens(req, req.prefix_len),
+            credited_window_tokens=self.memory_budget.credited_window_tokens(
+                req, req.prefix_len
+            ),
             unfinished_input_len=rest,
             deferred_max_new_tokens=decode if rest else 0,
             admitted_chunk_limit=chunk_limit,
@@ -1084,38 +905,26 @@ class PrefillAdder:
                 waiting_queue_len=self.waiting_queue_len,
             )
 
-        limit = chunk_tokens
-        if self.strict_chunk_grid and not self.windows_retire_behind_checkpoints:
-            # A cut below the grid waits: the room kept for shorter
-            # requests must leave the continuation one grid unit.
-            limit = max(limit, self.mamba_chunk_grid)
-        _rem_tokens = min(_rem_tokens, limit)
-
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
-        branch_cut = self._mamba_branch_cut(
+        limit = self.cuts.continuation_limit(
             req,
-            prefix_len=req.prefix_len,
-            chunk_limit=_rem_tokens,
-            cut_alignment=math.lcm(self.mamba_chunk_grid, truncation_align_size or 1),
-        )
-        _rem_tokens = self.grid_continuation_limit(
-            branch_cut or _rem_tokens, cand_extend_input_len
+            remaining=cand_extend_input_len,
+            available=_rem_tokens,
+            requested=chunk_tokens,
+            alignment=truncation_align_size,
         )
         _rem_tokens = self.memory_budget.fit_chunk(
             req,
-            state_slots=self._state_slots_for_req(req),
+            state_slots=self.memory_budget.request_state_slots(req),
             extend_input_len=cand_extend_input_len,
-            max_new_tokens=self._swa_new_tokens(req),
-            chunk_limit=_rem_tokens,
-            # A chunk cut short of the prompt lands on the cut grid.
-            chunk_align=self.mamba_chunk_grid if self.mamba_chunk_grid > 1 else None,
+            max_new_tokens=self._remaining_decode_tokens(req),
+            chunk_limit=limit,
+            chunk_align=self.cuts.grid if self.cuts.grid > 1 else None,
         )
         if _rem_tokens is None:
             return None
         truncated = cand_extend_input_len > _rem_tokens
-        new_len = self.floor_chunked_tokens(
-            min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
-        )
+        new_len = self.cuts.continuation_length(_rem_tokens, cand_extend_input_len)
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.
             return None
@@ -1125,19 +934,21 @@ class PrefillAdder:
         # The memory budget chose this chunk (`fit_chunk`); only a request
         # slot reserve, which it does not see, is checked again.
         if request_slot_reserve and not self.memory_budget.can_allocate_prefill(
-            state_slots=self._state_slots_for_req(req),
-            request_rows=self._request_rows_for_req(req),
+            state_slots=self.memory_budget.request_state_slots(req),
+            request_rows=self.memory_budget.request_rows(req),
             paged_input=(
                 self.ceil_paged_tokens(new_len)
                 + self.per_req_token_overhead
                 + request_slot_reserve
             ),
             extend_input_len=new_len,
-            max_new_tokens=self._swa_new_tokens(req) if not truncated else 0,
+            max_new_tokens=self._remaining_decode_tokens(req) if not truncated else 0,
             chunk_limit=self.rem_chunk_tokens,
             admitted_chunk_limit=_rem_tokens,
             cached_tokens=req.prefix_len,
-            credited_window_tokens=self._credited_window_tokens(req, req.prefix_len),
+            credited_window_tokens=self.memory_budget.credited_window_tokens(
+                req, req.prefix_len
+            ),
         ):
             return None
         return new_len, _rem_tokens
@@ -1298,34 +1109,30 @@ class PrefillAdder:
         """whether admission must wait before staging cache transfers for this candidate"""
         return False
 
-    def batch_is_full_after_rejection(self, req: Req) -> bool:
+    def batch_is_full_after_no_token(self, req: Req) -> bool:
         """whether running work must finish before another admission attempt"""
         return bool(self.can_run_list) or not self.running_batch.is_empty()
 
     @capacity_decision
     def add_one_req(
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
-    ):
+    ) -> PrefillOutcome:
         if (x := self.prefill_max_requests) is not None and len(self.can_run_list) >= x:
             req.time_stats.record_admission_wait(
                 "prefill_max_requests",
                 selected_requests=len(self.can_run_list),
                 max_requests=x,
             )
-            return AddReqResult.OTHER
+            return _REJECTED[AddReqResult.OTHER]
 
         if self.chunked_req_waits:
-            return AddReqResult.NO_TOKEN
+            return _REJECTED[AddReqResult.NO_TOKEN]
 
-        max_new = self._swa_new_tokens(req)
+        max_new = self._remaining_decode_tokens(req)
         total_tokens, state_slots = self._prefill_charge(req)
         if not self.memory_budget.state_slots_fit(state_slots):
-            if (
-                isinstance(self.tree_cache, UnifiedRadixCache)
-                and self.tree_cache.buffer_pipeline is not None
-            ):
-                self.tree_cache.buffer_pipeline.defer_staged_admission(req, "mamba")
-            return AddReqResult.NO_TOKEN
+            self.memory_budget.defer_for_state_slots(req)
+            return _REJECTED[AddReqResult.NO_TOKEN]
 
         # The temporary pin excludes this prefix from the evictable budget.
         # Selection itself neither allocates slots nor materializes host hits.
@@ -1342,7 +1149,7 @@ class PrefillAdder:
             if isinstance(admission, AddReqResult):
                 if admission is AddReqResult.NO_TOKEN:
                     self._defer_staged_for_capacity_if_idle(req, pool="prefill_budget")
-                return admission
+                return _REJECTED[admission]
 
             # A rejected candidate must not report prefillable or queue H2D.
             if (self.prefill_delayer_single_pass is not None) and (
@@ -1354,10 +1161,10 @@ class PrefillAdder:
                     waiting_queue_len=self.waiting_queue_len,
                 )
             ):
-                return AddReqResult.OTHER
+                return _REJECTED[AddReqResult.OTHER]
 
             if not self.memory_budget.prepare_state_slots(state_slots):
-                return AddReqResult.NO_TOKEN
+                return _REJECTED[AddReqResult.NO_TOKEN]
 
             # Reserve sharded scratch before any load-back is queued: a load
             # must be consumed by this batch, whose prefix gather waits on it.
@@ -1370,7 +1177,7 @@ class PrefillAdder:
                 if not self._kv_shard_reserve_scratch(
                     prefix_len=admission.prefix_len, extend_len=admission.extend_len
                 ):
-                    return AddReqResult.OTHER
+                    return _REJECTED[AddReqResult.OTHER]
 
             if req.needs_host_load_back():
                 load_max_new = min(max_new, admission.max_new_tokens)
@@ -1381,22 +1188,10 @@ class PrefillAdder:
                     if isinstance(self.tree_cache, UnifiedRadixCache)
                     else nullcontext()
                 ):
-                    full_load_tokens = req.host_hit_length
-                    if (
-                        self.memory_budget.load_back_needs_full_tokens
-                        and isinstance(self.tree_cache, UnifiedRadixCache)
-                        and self.tree_cache.buffer_pipeline is None
-                        and not (
-                            self.tree_cache.linker is not None
-                            and self.tree_cache.linker.has_hit(req.rid)
-                        )
-                    ):
-                        full_load_tokens = self.tree_cache.full_load_back_tokens(
-                            req.best_match_node
-                        )
+                    full_load_tokens = self.memory_budget.full_load_back_charge(req)
                     load_budget = dict(
                         state_slots=state_slots,
-                        request_rows=self._request_rows_for_req(req),
+                        request_rows=self.memory_budget.request_rows(req),
                         full_tokens=(
                             full_load_tokens
                             + admission.extend_len
@@ -1412,7 +1207,7 @@ class PrefillAdder:
                         self._defer_staged_for_capacity_if_idle(
                             req, pool="load_back_budget"
                         )
-                        return AddReqResult.NO_TOKEN
+                        return _REJECTED[AddReqResult.NO_TOKEN]
                     promised_host_hit = req.host_hit_length
                     with self.memory_budget.load_back_scope(**load_budget):
                         loaded = self.tree_cache.init_load_back(
@@ -1423,9 +1218,9 @@ class PrefillAdder:
                             )
                         )
                 if loaded is None:
-                    return AddReqResult.OTHER
+                    return _REJECTED[AddReqResult.OTHER]
                 req.host_loaded_length, req.last_node = loaded
-                state_slots = self._state_slots_for_req(req)
+                state_slots = self.memory_budget.request_state_slots(req)
                 if 0 < req.host_loaded_length < promised_host_hit:
                     raise RuntimeError(
                         "HiCache load-back must commit all promised FULL tokens or none: "
@@ -1454,7 +1249,7 @@ class PrefillAdder:
                         extend_len,
                         max_new_tokens,
                         is_chunked,
-                        self._replay_len(req, prefix_len),
+                        prefill_replay_len(req, prefix_len),
                         admission.chunk_limit,
                         admission.branch_cut,
                     )
@@ -1470,7 +1265,7 @@ class PrefillAdder:
                         has_chunked_req=has_chunked_req,
                     )
                     if isinstance(admission, AddReqResult):
-                        return admission
+                        return _REJECTED[admission]
                 req.prefix_len += req.host_loaded_length
                 if self.tree_cache.load_back_is_cache_owned():
                     req.kv.protect_prefix(req.prefix_len)
@@ -1487,12 +1282,11 @@ class PrefillAdder:
                 if not self._kv_shard_reserve_scratch(
                     prefix_len=admission.prefix_len, extend_len=admission.extend_len
                 ):
-                    return AddReqResult.OTHER
+                    return _REJECTED[AddReqResult.OTHER]
 
             self._commit_prefill_admission(req, admission, state_slots)
 
-        # This verdict controls the next candidate, not the committed request.
-        return self.budget_state()
+        return _ADMITTED[self.budget_state()]
 
     def _prefill_charge(self, req: Req) -> tuple[int, int]:
         """The total tokens and state slots `add_one_req` prices ``req`` at."""
@@ -1502,42 +1296,13 @@ class PrefillAdder:
         total_tokens = (
             len(req.full_untruncated_fill_ids)
             - req.prefix_len
-            + self._swa_new_tokens(req)
+            + self._remaining_decode_tokens(req)
             + self.per_req_token_overhead
             + self._request_slot_reserve_for_req(req)
         )
         # Reserve request and load-back state slots before init_load_back binds
         # the request slot. Once loaded, only unallocated state remains pending.
-        return total_tokens, self._state_slots_for_req(req, include_host_hit=True)
-
-    def _mamba_branch_cut(
-        self,
-        req: Req,
-        *,
-        prefix_len: int,
-        chunk_limit: Optional[int],
-        cut_alignment: int,
-    ) -> Optional[int]:
-        grid = self.mamba_branch_checkpoint_grid
-        if not grid:
-            return None
-        branch = req.mamba_branching_seqlen
-        end = len(req.full_untruncated_fill_ids)
-        if (
-            branch is not None
-            and prefix_len < branch
-            and end - branch >= grid
-            and (branch - prefix_len) % mamba_cache_chunk_size() == 0
-            and (chunk_limit is None or end - prefix_len - chunk_limit < grid)
-        ):
-            # One extend tracks one state: leave the prompt-end snapshot to
-            # the next chunk instead of replacing it with the branch snapshot.
-            cut = -(-(branch - prefix_len) // cut_alignment) * cut_alignment
-            if end - prefix_len - cut >= grid and not self._cuts_bidir_prompt(
-                req, prefix_len + cut
-            ):
-                return cut
-        return None
+        return total_tokens, self.memory_budget.state_slots_with_load_back(req)
 
     def _select_prefill_admission(
         self,
@@ -1557,8 +1322,8 @@ class PrefillAdder:
         # Whether the request fits whole. Against the raw length under
         # exact-chunk-fill, so a request whose ceiled length would spill is
         # not needlessly split into a second chunk.
-        chunk_fit_tokens = extend_len if self.exact_chunk_fill else input_tokens
-        replay_len = self._replay_len(req, prefix_len)
+        chunk_fit_tokens = extend_len if self.cuts.exact_fill else input_tokens
+        replay_len = prefill_replay_len(req, prefix_len)
         chunk_limit = self.rem_chunk_tokens
         if chunk_limit is not None and replay_len:
             # The replay rows share the chunk with the extend.
@@ -1568,11 +1333,12 @@ class PrefillAdder:
         has_chunked_req = has_chunked_req or self.new_chunked_req is not None
         branch_cut = None
         if not has_chunked_req:
-            branch_cut = self._mamba_branch_cut(
+            branch_cut = self.cuts.preferred_cut(
                 req,
                 prefix_len=prefix_len,
-                chunk_limit=chunk_limit,
-                cut_alignment=math.lcm(self.page_size, truncation_align_size or 1),
+                remaining=extend_len,
+                limit=chunk_limit,
+                alignment=math.lcm(self.page_size, truncation_align_size or 1),
             )
             chunk_limit = branch_cut or chunk_limit
         can_admit, chunk_tokens_limit = self._check_prefill_budget(
@@ -1621,28 +1387,13 @@ class PrefillAdder:
                 # continuation cut short by memory or a branch cut, or
                 # skipped, leaves chunk budget to spare.
                 return AddReqResult.OTHER
-            if self.exact_chunk_fill:
-                # Take the remainder verbatim so the batch hits exactly
-                # chunked_prefill_size. `chunk_fit_tokens > chunk_tokens_limit`
-                # here, so this never runs past the end of the prompt. Uses the
-                # limit rather than rem_chunk_tokens so an SWA-capped chunk stays
-                # capped.
-                extend_len = chunk_tokens_limit
-                if truncation_align_size is not None:
-                    extend_len = (
-                        extend_len // truncation_align_size * truncation_align_size
-                    )
-            else:
-                extend_len = chunk_tokens_limit // self.page_size * self.page_size
-                if truncation_align_size is not None:
-                    extend_len = (
-                        extend_len // truncation_align_size * truncation_align_size
-                    )
-                end = (prefix_len + extend_len) // self.page_size * self.page_size
-                extend_len = end - prefix_len
-            if extend_len <= 0 or self._cuts_bidir_prompt(
-                req=req, cut=prefix_len + extend_len
-            ):
+            extend_len = self.cuts.first_length(
+                req,
+                prefix_len=prefix_len,
+                limit=chunk_tokens_limit,
+                alignment=truncation_align_size,
+            )
+            if not extend_len:
                 return AddReqResult.OTHER
             is_chunked = True
             max_new_tokens = 0
@@ -1660,14 +1411,16 @@ class PrefillAdder:
                     )
                 ),
                 extend_input_len=extend_len,
-                max_new_tokens=0 if is_chunked else self._swa_new_tokens(req),
+                max_new_tokens=0 if is_chunked else self._remaining_decode_tokens(req),
                 chunk_limit=chunk_limit,
                 state_slots=state_slots,
-                request_rows=self._request_rows_for_req(req),
+                request_rows=self.memory_budget.request_rows(req),
                 window_host_hit_lengths=window_host_hit_lengths,
                 admitted_chunk_limit=chunk_tokens_limit,
                 cached_tokens=prefix_len,
-                credited_window_tokens=self._credited_window_tokens(req, prefix_len),
+                credited_window_tokens=self.memory_budget.credited_window_tokens(
+                    req, prefix_len
+                ),
             )
         ):
             return AddReqResult.NO_TOKEN
@@ -1704,12 +1457,12 @@ class PrefillAdder:
             ),
             req.retracted_stain,
             state_slots=state_slots,
-            request_rows=self._request_rows_for_req(req),
+            request_rows=self.memory_budget.request_rows(req),
             request_slot_reserve=self._request_slot_reserve_for_req(
                 req, extend_input_len=admission.extend_len
             ),
             replay_len=admission.replay_len,
-            credited_window_tokens=self._credited_window_tokens(
+            credited_window_tokens=self.memory_budget.credited_window_tokens(
                 req, admission.prefix_len
             ),
             unfinished_input_len=(
