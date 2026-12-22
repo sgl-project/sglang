@@ -66,9 +66,10 @@ For general installation instructions, you can also refer to the [official SGLan
 
 **Interactive Command Generator**: Use the interactive configuration generator below to customize your deployment settings. Select your hardware platform, model size, quantization method, and other options to generate the appropriate launch command.
 
-import { GLM46VDeployment } from "/src/snippets/autoregressive/glm-46v-deployment.jsx";
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/zai-org/glm-46v.jsx";
 
-<GLM46VDeployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 - **TTFT Optimization** : Pass `--mm-feature-transport cuda_ipc` to use CUDA IPC for transferring multimodal features, which significantly improves TTFT. This consumes additional memory and may require adjusting `--mem-fraction-static` and/or `--max-running-requests`. (additional memory is proportional to image size * number of images in current running requests.)

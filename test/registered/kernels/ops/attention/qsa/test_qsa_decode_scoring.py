@@ -10,6 +10,7 @@ import torch
 from sglang.kernels.ops.attention import qsa_index_score
 from sglang.kernels.ops.attention.qsa_index_score import qsa_index_score_decode
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import topk_unfused_v2
 from sglang.srt.layers.attention.qsa import mqa
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -55,7 +56,8 @@ def test_cuda_decode_scoring_equals_tilelang(requests, rows_per_request, monkeyp
     gen = torch.Generator(device=device).manual_seed(29)
     torch.manual_seed(29)
     max_pages, page_size, pool = 4096, 16, 3000
-    max_model_len = max_pages * page_size
+    # Not a multiple of 4, so the logits need the padding the ragged top-k reads.
+    max_model_len = max_pages * page_size - 3
     # Few long requests, or over 32 groups and 640 rows of short ones (the kernel's
     # chunked group scan and its row loops).
     low, high = (600, 12000) if requests <= 32 else (16, 600)
@@ -120,6 +122,11 @@ def test_cuda_decode_scoring_equals_tilelang(requests, rows_per_request, monkeyp
         )
         assert torch.equal(got[scored[:part]], ref[:part][scored[:part]])
         assert (got[~scored[:part]] == 0x7FBADBAD).all()
+    # The last pass scored rows past 512 keys only, as the decode path does.
+    assert torch.equal(
+        topk_unfused_v2(out, lens, 512),
+        topk_unfused_v2(ref.view(torch.float32), lens, 512),
+    )
     assert spy.call_count == 2
 
 

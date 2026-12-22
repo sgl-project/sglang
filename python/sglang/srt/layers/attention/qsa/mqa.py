@@ -9,13 +9,15 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.utils.device import (
+    is_cuda,
     is_gfx95_supported,
-    is_gfx942_supported,
     is_hip,
     is_npu,
+    is_sail,
 )
 
 _is_npu = is_npu()
+_align_logits = is_cuda() or is_hip()
 
 try:
     import flashinfer.comm  # noqa: F401
@@ -31,6 +33,21 @@ except ImportError:
     tilelang = None
     T = None
     HAS_TILELANG = False
+
+
+def _qsa_decode_padded_heads(query_heads: int, *, grouped: bool = False) -> int:
+    # PPU and ungrouped ROCm need n16. The grouped kernel already combines
+    # four rows of four heads, so ROCm can use the same padding as CUDA.
+    head_alignment = 16 if is_sail() or (is_hip() and not grouped) else 8
+    return max(
+        head_alignment,
+        ((query_heads + head_alignment - 1) // head_alignment) * head_alignment,
+    )
+
+
+def qsa_logits_width(width: int) -> int:
+    """Ragged top-k v2 loads four fp32 scores at a time. Pad the storage only."""
+    return (width + 3) // 4 * 4 if _align_logits else width
 
 
 def _validate_q(q: torch.Tensor) -> None:
@@ -56,13 +73,18 @@ def torch_qsa_mqa_prefill(
     _validate_k(k)
     if q.shape[-1] != k.shape[-1]:
         raise ValueError("QSA query and key head dimensions must match")
+    keys = k.shape[0]
+    width = qsa_logits_width(keys)
+    # Pad the small key operand in the torch fallback, never the full logits.
+    if width != keys:
+        k = torch.nn.functional.pad(k, (0, 0, 0, 0, 0, width - keys))
     scores = torch.einsum("mhd,nd->mnh", q.float(), k[:, 0].float())
     logits = torch.relu(scores).sum(dim=-1) / (score_scale or math.sqrt(q.shape[-1]))
     columns = torch.arange(k.shape[0], device=q.device).unsqueeze(0)
     valid = (columns >= row_starts.to(q.device).reshape(-1, 1)) & (
         columns < row_ends.to(q.device).reshape(-1, 1)
     )
-    return logits.masked_fill(~valid, -float("inf"))
+    return logits.masked_fill_(~valid, -float("inf"))[:, :keys]
 
 
 def _validate_decode_inputs(
@@ -109,12 +131,15 @@ def torch_qsa_mqa_decode(
         positions >= context_lens.to(q.device).reshape(-1, 1), -float("inf")
     )
     logits = torch.full(
-        (batch, max_model_len), -float("inf"), dtype=torch.float32, device=q.device
+        (batch, qsa_logits_width(max_model_len)),
+        -float("inf"),
+        dtype=torch.float32,
+        device=q.device,
     )
     copy_len = min(total, max_model_len)
     if copy_len:
         logits[:, :copy_len] = scores[:, :copy_len]
-    return logits
+    return logits[:, :max_model_len]
 
 
 # TileLang dtype names of the scoring-kernel operands. The logits stay fp32.
@@ -124,24 +149,11 @@ _TILELANG_DTYPES = {
 }
 
 
-# gfx942 (MI300X/MI325X) has 64 KiB of LDS per workgroup; gfx950 has 160 KiB.
-_GFX942_LDS_BYTES = 64 * 1024
-
-
-def _prefill_num_stages(
-    block_q: int, heads: int, block_n: int, head_dim: int, dtype: torch.dtype
-) -> int:
-    """Pipeline depth for the prefill kernels. The default 3 stages need
-    (block_q * heads + 3 * block_n) * head_dim elements of shared memory, which
-    overflows gfx942's LDS for bf16 at head_dim 128; use the deepest that fits."""
-    if not is_gfx942_supported():
-        return 3
-    itemsize = torch.empty((), dtype=dtype).element_size()
-    for stages in (3, 2, 1):
-        lds_bytes = (block_q * heads + stages * block_n) * head_dim * itemsize
-        if lds_bytes <= _GFX942_LDS_BYTES:
-            return stages
-    return 1
+# Pipeline depth of the prefill kernels. On ROCm one stage: TileLang's HIP codegen
+# rejects a pipelined loop with a symbolic trip count at two or more stages
+# (tile-ai/tilelang#4424). Go back to 3 once the ROCm image ships TileLang v0.1.16+,
+# which has tile-ai/tilelang#3356 and #3547.
+_PREFILL_NUM_STAGES = 1 if is_hip() else 3
 
 
 def _scoring_dtype(q: torch.Tensor, k: torch.Tensor) -> torch.dtype:
@@ -176,12 +188,13 @@ if HAS_TILELANG:
     ):
         rows = T.dynamic("rows")
         keys = T.dynamic("keys")
+        width = T.dynamic("width")
 
         @T.prim_func
         def kernel(
             Q: T.Tensor([rows * heads, head_dim], dtype),  # type: ignore
             K: T.Tensor([keys, head_dim], dtype),  # type: ignore
-            Logits: T.Tensor([rows, keys], T.float32),  # type: ignore
+            Logits: T.Tensor([rows, width], T.float32),  # type: ignore
             Starts: T.Tensor([rows], T.int32),  # type: ignore
             Ends: T.Tensor([rows], T.int32),  # type: ignore
         ):
@@ -445,11 +458,12 @@ if HAS_TILELANG:
         min_scored_len: int = 0,
         threads: int = 128,
         dtype: str = "bfloat16",
+        page_table_grid: bool = False,
     ):
         GROUP = 64
         group_rows = 4
         score_heads = 4
-        assert heads == 8
+        assert heads >= score_heads and heads % 8 == 0
         assert GROUP % page_size == 0
         sub_pages = GROUP // page_size
         batch = T.dynamic("batch")
@@ -466,9 +480,14 @@ if HAS_TILELANG:
             Logits: T.Tensor([batch, max_model_len], T.float32),
             Scale: T.float32,
         ):
-            with T.Kernel(
-                T.ceildiv(batch, group_rows), ctas_per_row, threads=threads
-            ) as (request, cta):
+            # On gfx950 each CTA handles one group; excess CTAs exit early.
+            grid_y = (
+                T.ceildiv(max_pages, sub_pages) if page_table_grid else ctas_per_row
+            )
+            with T.Kernel(T.ceildiv(batch, group_rows), grid_y, threads=threads) as (
+                request,
+                cta,
+            ):
                 row_base = request * group_rows
                 q_shared = T.alloc_shared([group_rows, score_heads, head_dim], dtype)
                 q_gemm = T.reshape(q_shared, (group_rows * score_heads, head_dim))
@@ -492,8 +511,12 @@ if HAS_TILELANG:
                         ],
                         q_shared,
                     )
-                    for step in T.serial(T.ceildiv(num_groups - cta, ctas_per_row)):
-                        group = step * ctas_per_row + cta
+                    for step in T.serial(
+                        1
+                        if page_table_grid
+                        else T.ceildiv(num_groups - cta, ctas_per_row)
+                    ):
+                        group = cta if page_table_grid else step * ctas_per_row + cta
                         for sp in range(sub_pages):
                             if (group * sub_pages + sp) * page_size < context_len:
                                 T.copy(
@@ -548,18 +571,18 @@ def tilelang_qsa_mqa_prefill(
     _validate_q(q)
     _validate_k(k)
     rows, keys = q.shape[0], k.shape[0]
+    width = qsa_logits_width(keys)
     if not rows or not keys:
-        logits = torch.zeros((rows, keys), dtype=torch.float32, device=q.device)
-        return logits.masked_fill_(
-            torch.ones_like(logits, dtype=torch.bool), -float("inf")
-        )
+        return torch.empty((rows, width), dtype=torch.float32, device=q.device)[
+            :, :keys
+        ]
     heads, head_dim = q.shape[1:]
     block_q = max(1, 128 // heads)
     padding = (-rows) % block_q
     padded_rows = rows + padding
     # A torch.cat of the padding rows would copy the whole [rows, keys] fp32 matrix,
     # doubling the dominant prefill buffer; allocate pre-padded instead.
-    logits = torch.zeros((padded_rows, keys), dtype=torch.float32, device=q.device)
+    logits = torch.zeros((padded_rows, width), dtype=torch.float32, device=q.device)
     scoring_dtype = _scoring_dtype(q, k)
     q_padded = q.to(scoring_dtype).contiguous()
     starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
@@ -573,7 +596,7 @@ def tilelang_qsa_mqa_prefill(
         heads=heads,
         head_dim=head_dim,
         block_q=block_q,
-        num_stages=_prefill_num_stages(block_q, heads, 64, head_dim, scoring_dtype),
+        num_stages=_PREFILL_NUM_STAGES,
         dtype=_TILELANG_DTYPES[scoring_dtype],
     )(
         q_padded.reshape(-1, head_dim),
@@ -582,12 +605,11 @@ def tilelang_qsa_mqa_prefill(
         starts,
         ends,
     )
-    # A leading-dimension slice that retains every column is already
-    # contiguous, so do not copy this large matrix again when removing padding.
+    # Keep the physical width for the contiguous TileLang mask kernel.
     logits = logits[:rows]
     logits.div_(score_scale or math.sqrt(head_dim))
     _tilelang_qsa_mqa_mask_kernel()(logits, starts[:rows], ends[:rows])
-    return logits
+    return logits[:, :keys]
 
 
 # Key-split levels for the relative prefill kernel; few levels bound the
@@ -618,11 +640,11 @@ def torch_qsa_mqa_prefill_relative(
     and -inf elsewhere."""
     full = torch_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
     columns = row_starts.to(q.device).long().reshape(-1, 1) + torch.arange(
-        width, device=q.device
+        qsa_logits_width(width), device=q.device
     )
     valid = columns < row_ends.to(q.device).long().reshape(-1, 1)
     gathered = full.gather(1, columns.clamp(max=max(k.shape[0] - 1, 0)))
-    return gathered.masked_fill(~valid, -float("inf"))
+    return gathered.masked_fill_(~valid, -float("inf"))[:, :width]
 
 
 def tilelang_qsa_mqa_prefill_relative(
@@ -648,16 +670,19 @@ def tilelang_qsa_mqa_prefill_relative(
     _validate_k(k)
     rows, keys = q.shape[0], k.shape[0]
     width = max(int(width), 1)
+    padded_width = qsa_logits_width(width)
     if not rows or not keys:
         return torch.full(
-            (rows, width), -float("inf"), dtype=torch.float32, device=q.device
-        )
+            (rows, padded_width), -float("inf"), dtype=torch.float32, device=q.device
+        )[:, :width]
     heads, head_dim = q.shape[1:]
     block_q = max(1, 128 // heads)
     block_n = 64
     padding = (-rows) % block_q
     padded_rows = rows + padding
-    logits = torch.empty((padded_rows, width), dtype=torch.float32, device=q.device)
+    logits = torch.empty(
+        (padded_rows, padded_width), dtype=torch.float32, device=q.device
+    )
     scoring_dtype = _scoring_dtype(q, k)
     q_padded = q.to(scoring_dtype).contiguous()
     starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
@@ -675,9 +700,7 @@ def tilelang_qsa_mqa_prefill_relative(
         key_splits=_prefill_key_splits(
             padded_rows // block_q, width, block_n, q.device
         ),
-        num_stages=_prefill_num_stages(
-            block_q, heads, block_n, head_dim, scoring_dtype
-        ),
+        num_stages=_PREFILL_NUM_STAGES,
         dtype=_TILELANG_DTYPES[scoring_dtype],
     )(
         q_padded.reshape(-1, head_dim),
@@ -688,7 +711,7 @@ def tilelang_qsa_mqa_prefill_relative(
     )
     logits = logits[:rows]
     logits.div_(score_scale or math.sqrt(head_dim))
-    return logits
+    return logits[:, :width]
 
 
 # CTAs per decode row: few enough levels to bound the TileLang specializations, and
@@ -712,16 +735,15 @@ def _decode_ctas_per_row(rows: int, device: torch.device) -> int:
 def _decode_logits(
     q: torch.Tensor, max_model_len: int, min_scored_len: int
 ) -> torch.Tensor:
-    if min_scored_len > 0:
-        return torch.empty(
-            (q.shape[0], max_model_len), dtype=torch.float32, device=q.device
-        )
-    return torch.full(
-        (q.shape[0], max_model_len),
-        -float("inf"),
+    # Padded to qsa_logits_width; callers return the first max_model_len columns.
+    logits = torch.empty(
+        (q.shape[0], qsa_logits_width(max_model_len)),
         dtype=torch.float32,
         device=q.device,
     )
+    if min_scored_len <= 0:
+        logits.fill_(-float("inf"))
+    return logits
 
 
 def tilelang_qsa_mqa_decode(
@@ -757,9 +779,10 @@ def tilelang_qsa_mqa_decode(
     # a page-table-wide grid (bit-exact); other devices keep the kernel defaults. Two
     # groups per CTA up to 48 rows, four above: measured fastest at each row count
     # (q.shape[0] is fixed per CUDA graph; the per-row context is not known here).
+    is_gfx95 = is_gfx95_supported()
     gfx95_launch = (
         {"threads": 256, "groups_per_cta": 2 if q.shape[0] <= 48 else 4}
-        if is_gfx95_supported()
+        if is_gfx95
         else {}
     )
     # An empty page table would give the page-table-wide grid zero CTAs.
@@ -768,15 +791,28 @@ def tilelang_qsa_mqa_decode(
         or not max_model_len
         or (gfx95_launch and not page_table.shape[1])
     ):
-        return logits
-    # CUDA MMA accepts an eight-wide N dimension, while ROCm MFMA requires
-    # sixteen. Zero-padding preserves the weight-free head sum on both paths.
+        return logits[:, :max_model_len]
     query_heads, head_dim = q.shape[1:]
-    head_alignment = 16 if is_hip() else 8
-    kernel_heads = max(
-        head_alignment,
-        ((query_heads + head_alignment - 1) // head_alignment) * head_alignment,
+    use_grouped = (
+        rows_per_request == 4
+        and q.shape[0] <= 380
+        and q.shape[0] % 4 == 0
+        and (query_heads if num_query_heads is None else num_query_heads) == 4
+        and head_dim == 128
+        and page_size == 16
+        and q.is_cuda
+        and (
+            (is_gfx95 and query_heads <= 16)
+            or (
+                not is_hip()
+                and query_heads <= 8
+                and q.shape[0] >= 64
+                and torch.cuda.get_device_capability(q.device) == (10, 7)
+            )
+        )
     )
+    # Zero-padding preserves the weight-free head sum on every path.
+    kernel_heads = _qsa_decode_padded_heads(query_heads, grouped=use_grouped)
     scoring_dtype = _scoring_dtype(q, k_cache)
     q_kernel = q.to(scoring_dtype)
     if kernel_heads != query_heads:
@@ -787,39 +823,34 @@ def tilelang_qsa_mqa_decode(
             ],
             dim=1,
         )
-    use_grouped = (
-        rows_per_request == 4
-        and 64 <= q.shape[0] <= 380
-        and q.shape[0] % 4 == 0
-        and (query_heads if num_query_heads is None else num_query_heads) == 4
-        and kernel_heads == 8
-        and head_dim == 128
-        and page_size == 16
-        and not is_hip()
-        and q.is_cuda
-        and torch.cuda.get_device_capability(q.device) == (10, 7)
-    )
-    kernel = (
-        _tilelang_qsa_mqa_decode_grouped_kernel
-        if use_grouped
-        else _tilelang_qsa_mqa_decode_kernel
-    )
-    # The gfx95 launch ignores ctas_per_row (groups_per_cta sets the grid); fixed so it
-    # does not multiply the kernel specializations.
-    ctas = (
-        32
-        if use_grouped
-        else (1 if gfx95_launch else _decode_ctas_per_row(q.shape[0], q.device))
-    )
+    if use_grouped:
+        # MI355X: four wavefronts and one key group per CTA. SM107 keeps
+        # its fixed grid of 32 CTAs per request.
+        kernel = _tilelang_qsa_mqa_decode_grouped_kernel(
+            heads=kernel_heads,
+            head_dim=head_dim,
+            page_size=page_size,
+            ctas_per_row=32,
+            min_scored_len=min_scored_len,
+            threads=256 if is_gfx95 else 128,
+            dtype=_TILELANG_DTYPES[scoring_dtype],
+            page_table_grid=is_gfx95,
+        )
+    else:
+        kernel = _tilelang_qsa_mqa_decode_kernel(
+            heads=kernel_heads,
+            head_dim=head_dim,
+            page_size=page_size,
+            # The gfx95 launch ignores ctas_per_row (groups_per_cta sets the grid);
+            # fixed so it does not multiply the kernel specializations.
+            ctas_per_row=(
+                1 if gfx95_launch else _decode_ctas_per_row(q.shape[0], q.device)
+            ),
+            min_scored_len=min_scored_len,
+            dtype=_TILELANG_DTYPES[scoring_dtype],
+            **gfx95_launch,
+        )
     kernel(
-        heads=kernel_heads,
-        head_dim=head_dim,
-        page_size=page_size,
-        ctas_per_row=ctas,
-        min_scored_len=min_scored_len,
-        dtype=_TILELANG_DTYPES[scoring_dtype],
-        **gfx95_launch,
-    )(
         q_kernel.unsqueeze(1).contiguous(),
         k_cache.to(scoring_dtype).contiguous(),
         page_table.to(device=q.device, dtype=torch.int32).contiguous(),
@@ -827,7 +858,7 @@ def tilelang_qsa_mqa_decode(
         logits,
         float(score_scale or math.sqrt(head_dim)),
     )
-    return logits
+    return logits[:, :max_model_len]
 
 
 # The tcgen05 scorer keeps 3 ints per row beside 144 KiB of key stages and q tiles;
@@ -870,7 +901,7 @@ def cuda_qsa_mqa_decode(
     _validate_decode_inputs(q, k_cache, page_table, context_lens)
     logits = _decode_logits(q, max_model_len, min_scored_len)
     if not q.shape[0] or not max_model_len:
-        return logits
+        return logits[:, :max_model_len]
     grouped = 1 <= rows_per_request <= 4 and q.shape[0] % rows_per_request == 0
     group_rows = rows_per_request if grouped else 1
     qsa_index_score_decode(
@@ -883,7 +914,7 @@ def cuda_qsa_mqa_decode(
         group_rows=group_rows,
         min_scored_len=min_scored_len,
     )
-    return logits
+    return logits[:, :max_model_len]
 
 
 def qsa_mqa_prefill(
