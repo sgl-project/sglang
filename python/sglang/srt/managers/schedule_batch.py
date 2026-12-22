@@ -1406,6 +1406,23 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             elif req.kv.mamba_needs_clear:
                 clear_tensors.append(req.kv.mamba_pool_idx.unsqueeze(0))
                 req.kv.mamba_needs_clear = False
+            elif req.kv.mamba_linker_prefix_len:
+                kv = req.kv
+                restored = kv.mamba_linker_prefix_len
+                kv.mamba_linker_prefix_len = 0
+                if (
+                    not req.extend_is_final
+                    or req.skip_radix_cache_insert
+                    or kv.mamba_last_track_seqlen is not None
+                ):
+                    continue
+                # A short final extend overwrites the only copy of the prefix.
+                # The forward-stream copy waits for the state layers to land.
+                pos = kv.mamba_next_track_idx
+                cow_src_tensors.append(kv.mamba_pool_idx.unsqueeze(0))
+                cow_dst_tensors.append(kv.mamba_ping_pong_track_buffer[pos : pos + 1])
+                self._advance_state_tracking(req, boundary=restored, track_position=pos)
+                req.linker_offload_skip_prefix_len = restored
         self.mamba_cow_src_indices = (
             torch.cat(cow_src_tensors) if cow_src_tensors else None
         )
