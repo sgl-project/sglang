@@ -558,6 +558,7 @@ class TestIncrementalStopRegex(CustomTestCase):
         req.output_ids.append(0xC3)
         req.update_finish_state()
         req.input_embeds = [[0.0]]
+        req.discard_unsent_output()
         req.reset_for_retract()
         # Same prefix length, different lead byte. Only the new pair is a digit.
         req.output_ids.extend([0xD9, 0xA3])
