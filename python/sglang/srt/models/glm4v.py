@@ -52,6 +52,7 @@ from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -61,7 +62,11 @@ from sglang.srt.multimodal.mm_utils import (
     run_dp_presharded_mrope_vision_model,
     run_dp_sharded_mrope_vision_model,
 )
-from sglang.srt.runtime_context import get_mm, get_parallel
+from sglang.srt.runtime_context import (
+    get_mm,
+    get_parallel,
+    should_skip_vision_tower,
+)
 from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
@@ -426,7 +431,7 @@ class Glm4vVisionModel(nn.Module):
             [
                 Glm4vVisionBlock(
                     dim=self.hidden_size,
-                    intermediate_dim=self.out_hidden_size,
+                    intermediate_dim=vision_config.mlp_hidden_size,
                     num_heads=self.num_heads,
                     quant_config=quant_config,
                     prefix=add_prefix(f"blocks.{layer_idx}", prefix),
@@ -591,6 +596,8 @@ class Glm4vVisionModel(nn.Module):
 
 
 class Glm4vForConditionalGeneration(nn.Module):
+    vision_weight_prefixes = ("visual.",)
+
     def __init__(
         self,
         config: Glm4vConfig,
@@ -603,12 +610,16 @@ class Glm4vForConditionalGeneration(nn.Module):
         self.config = config
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
         vision_utils.update_vit_attn_dummy_heads_config(self.config)
-        self.visual = Glm4vVisionModel(
-            config.vision_config,
-            quant_config=quant_config,
-            prefix=add_prefix("visual", prefix),
-            use_data_parallel=self.use_data_parallel,
-        )
+        vision_utils.update_vit_mlp_dummy_neurons_config(self.config)
+        if should_skip_vision_tower(config):
+            self.visual = None
+        else:
+            self.visual = Glm4vVisionModel(
+                config.vision_config,
+                quant_config=quant_config,
+                prefix=add_prefix("visual", prefix),
+                use_data_parallel=self.use_data_parallel,
+            )
 
         self.model = Glm4Model(
             config,
@@ -642,6 +653,7 @@ class Glm4vForConditionalGeneration(nn.Module):
         return pad_mm_tokens(input_ids, mm_inputs)
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        require_vision_tower(self.visual, type(self).__name__)
         # in GLM-V, last dim is the same
         pixel_values = torch.cat([item.feature for item in items], dim=0).type(
             self.visual.dtype
@@ -658,6 +670,7 @@ class Glm4vForConditionalGeneration(nn.Module):
         return image_embeds
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        require_vision_tower(self.visual, type(self).__name__)
         # in GLM-V, last dim is the same
         pixel_values = torch.cat([item.feature for item in items], dim=0).type(
             self.visual.dtype
@@ -816,6 +829,8 @@ class Glm4vForConditionalGeneration(nn.Module):
         # it does not belong to this pipeline stage, thus we simply continue.
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
+                continue
+            if "visual" in name and self.visual is None:
                 continue
             if "language_model" in name:
                 name = name.replace(r"model.language_model.", r"model.")
