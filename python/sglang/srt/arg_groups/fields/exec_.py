@@ -1012,6 +1012,7 @@ class ExecMoe(msgspec.Struct):
             "megamoe",
             "deepep_v2",
             "ascend_ops",
+            "ascend_deepgemm",
             "pplx",
             "flashinfer_megamoe",
         ]
@@ -1032,6 +1033,7 @@ class ExecMoe(msgspec.Struct):
                 "deepep_v2",
                 "pplx",
                 "ascend_ops",
+                "ascend_deepgemm",
                 "flashinfer_megamoe",
             ],
             resolvable=True,
