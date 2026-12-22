@@ -5,6 +5,8 @@
 - ``SGLANG_HIP_DSV4_O_PROJ_GEMM``: shuffles every eligible fp8 ``wo_a`` weight in place
   (no persistent copy; 4 MiB scratch per 1024 rows) and sets ``attn.wo_a_preshuffled``,
   which routes ``_project_wo_a`` to the FlyDSL BMM; binds ``wo_b_gemm`` to ``wo_b``.
+  ``MQALayer._project_wo_a`` and the decode-attention-TP group slice are the only readers
+  of a shuffled weight; online weight updates and weight export are rejected.
 
 Both warm their kernels here, before graph capture. A layer outside the checked
 shapes keeps the stock path.
@@ -73,11 +75,15 @@ def _wo_b_ks(attn, decode_tp: Optional[int]) -> List[int]:
 
 def _wo_a_groups(attn, decode_tp: Optional[int]) -> List[int]:
     """Shuffle wo_a in place when every group count it runs has a FlyDSL tile."""
+    from sglang.srt.models.deepseek_v4 import MQALayer
+
     g = attn.n_local_groups
     groups = [g] if decode_tp is None else [g, g // decode_tp]
     w = attn.wo_a.weight
     if not (
-        attn.wo_a_fp8
+        # an override of _project_wo_a may read the weight row-major
+        type(attn)._project_wo_a is MQALayer._project_wo_a
+        and attn.wo_a_fp8
         and attn.wo_a_fp8_block128
         and not attn.use_mega_attention
         and not getattr(attn.wo_a, "aiter_bpreshuffled", False)
@@ -91,6 +97,15 @@ def _wo_a_groups(attn, decode_tp: Optional[int]) -> List[int]:
     if not attn.wo_a_preshuffled:
         shuffle_wo_a_(w.data)
         attn.wo_a_preshuffled = True
+        # Loaders and exporters see wo_a.weight as the row-major checkpoint tensor.
+        attn.wo_a._derived_weight_cache_error = (
+            "Online weight updates are not supported with SGLANG_HIP_DSV4_O_PROJ_GEMM: "
+            "wo_a is shuffled in place at load. Unset it and restart to update weights."
+        )
+        attn.wo_a._weight_export_error = (
+            "Weight export is not supported with SGLANG_HIP_DSV4_O_PROJ_GEMM: "
+            "wo_a is shuffled in place at load. Unset it and restart to export weights."
+        )
     return groups
 
 

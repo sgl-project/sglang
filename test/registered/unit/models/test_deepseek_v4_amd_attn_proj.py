@@ -1,8 +1,10 @@
 """CPU checks for the gfx950 DeepSeek-V4 attention projection GEMMs: the in-place wo_a
-shuffle is aiter's (16, 16) layout and survives a group slice, the route tables leave
-uncovered rows to the stock path, and the load hook binds only the checked shapes."""
+shuffle is aiter's (16, 16) layout and survives a group slice, every reader of a shuffled
+wo_a goes through wo_a_preshuffled, the route tables leave uncovered rows to the stock
+path, and the load hook binds only the checked shapes."""
 
 import unittest
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest import mock
 
@@ -11,8 +13,10 @@ import torch
 from sglang.kernels.ops.gemm import dsv4_o_proj_gfx950 as o_proj
 from sglang.kernels.ops.gemm import dsv4_wqkv_a_gfx950 as wqkv_a
 from sglang.srt.layers.quantization import fp8_utils
+from sglang.srt.models import deepseek_v4
 from sglang.srt.models.deepseek_common.amd import deepseek_v4_attn_proj_gfx950 as glue
 from sglang.srt.models.deepseek_common.amd import deepseek_v4_wo_a_fp8 as wo_a_fp8
+from sglang.srt.models.deepseek_v4 import MQALayer
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -150,9 +154,20 @@ def _linear(n, k, *, shuffled=True, scale=None):
     )
 
 
+class _Mqa(SimpleNamespace):
+    """An MQALayer's wo_a / wo_b state, read by MQALayer's own _project_wo_a."""
+
+    _project_wo_a = MQALayer._project_wo_a
+
+
+class _MqaOwnWoA(_Mqa):
+    def _project_wo_a(self, o, **kwargs):
+        return o
+
+
 def _attn(groups=16, wo_b_k=16384, *, wo_a_fp8=True, block128=True, scale=None):
     w = _random_fp8(groups * 1024, 4096, seed=groups)
-    return SimpleNamespace(
+    return _Mqa(
         fuse_wqa_wkv=True,
         wqkv_a=_linear(wqkv_a.N, wqkv_a.K),
         wo_b=_linear(o_proj.WO_B_N, wo_b_k, scale=scale),
@@ -188,13 +203,23 @@ class TestLoadHook(_NoCapture):
         self.assertTrue(torch.equal(attn.wo_a.weight.data.view(torch.uint8), ref))
         glue._wo_a_groups(attn, decode_tp=8)  # a second call must not shuffle again
         self.assertTrue(torch.equal(attn.wo_a.weight.data.view(torch.uint8), ref))
+        # weight updates and exports would treat the shuffled bytes as the checkpoint's
+        self.assertIn(
+            "SGLANG_HIP_DSV4_O_PROJ_GEMM", attn.wo_a._derived_weight_cache_error
+        )
+        self.assertIn("SGLANG_HIP_DSV4_O_PROJ_GEMM", attn.wo_a._weight_export_error)
 
     def test_wo_a_untouched_outside_tables(self):
+        mega = _attn(groups=16)
+        mega.use_mega_attention = True  # setup_mega_attention re-reads wo_a row-major
+        own_reader = _MqaOwnWoA(**vars(_attn(groups=16)))
         for attn, tp in (
             (_attn(groups=16), 4),  # G 4 slice has no tile
             (_attn(groups=8), None),
             (_attn(groups=16, block128=False), None),
             (_attn(groups=16, wo_a_fp8=False), None),
+            (mega, None),
+            (own_reader, None),
         ):
             before = attn.wo_a.weight.data.clone()
             self.assertEqual(glue._wo_a_groups(attn, decode_tp=tp), [])
@@ -283,24 +308,139 @@ class TestFp8UtilsDispatch(CustomTestCase):
         weight._attn_proj_gemm.assert_not_called()
 
 
-class TestWoAPreshuffledDispatch(CustomTestCase):
-    def test_prequant_routes_preshuffled_weight_to_flydsl_bmm(self):
-        t, g = 3, 2
-        o_fp8 = torch.zeros(t, g * 4096, dtype=FP8)
-        o_scale = torch.zeros(t, g * 32, dtype=torch.uint8)
-        weight = torch.zeros(g, 1024, 4096, dtype=FP8)
-        scale = torch.zeros(g, 8, 32, dtype=torch.uint8)
-        sentinel = torch.ones(t, g, 1024)
-        with mock.patch.object(
-            wo_a_fp8, "wo_a_bmm_preshuffled", return_value=sentinel
-        ) as bmm:
-            out = wo_a_fp8.apply_wo_a_fp8_mxscale_prequant(
-                o_fp8, o_scale, weight, scale, preshuffled=True
-            )
-        self.assertIs(out, sentinel)
-        args = bmm.call_args.args
-        self.assertEqual(tuple(args[0].shape), (t, g, 4096))
-        self.assertEqual(tuple(args[1].shape), (t, g, 32))
+def _unshuffle_wo_a(w: torch.Tensor) -> torch.Tensor:
+    """Inverse of shuffle_wo_a_ on a [rows, D] fp8 weight."""
+    n, d = w.shape
+    x = w.view(torch.uint8).view(n // 16, d // 32, 2, 16, 16)
+    return x.permute(0, 3, 1, 2, 4).contiguous().view(n, d).view(FP8)
+
+
+def _mx_bmm_reference(o_fp8, weight, o_scale, weight_scale):
+    """fp64 [T, G, D] x row-major [G, R, D] with e8m0 1x128 / 128x128 block scales."""
+    t, g, d = o_fp8.shape
+    r = weight.shape[1]
+    a = o_fp8.double().view(t, g, d // 128, 128) * torch.exp2(
+        o_scale.view(torch.uint8).double() - 127
+    ).view(t, g, d // 128, 1)
+    b = weight.double().view(g, r // 128, 128, d // 128, 128) * torch.exp2(
+        weight_scale.view(torch.uint8).double() - 127
+    ).view(g, r // 128, 1, d // 128, 1)
+    return torch.einsum("tgd,grd->tgr", a.view(t, g, d), b.view(g, r, d))
+
+
+class TestWoAReadersHonorShuffle(CustomTestCase):
+    """Every path that reads wo_a.weight after prepare_attn_proj_gemms may shuffle it.
+    The BMMs are fp64 references, so a reader that hands the shuffled bytes to the
+    row-major GEMM returns a different product."""
+
+    T, G, R, D = 3, 2, 128, 256
+
+    def setUp(self):
+        g = torch.Generator().manual_seed(0)
+        t, groups, r, d = self.T, self.G, self.R, self.D
+        self.w = (torch.randn(groups * r, d, generator=g) * 8).to(FP8)
+        self.ws = torch.randint(124, 130, (groups, r // 128, d // 128), generator=g)
+        self.ws = self.ws.to(torch.uint8)
+        self.o_fp8 = (torch.randn(t, groups, d, generator=g) * 8).to(FP8)
+        self.o_scale = torch.randint(124, 130, (t, groups, d // 128), generator=g)
+        self.o_scale = self.o_scale.to(torch.uint8)
+        self.expected = _mx_bmm_reference(
+            self.o_fp8, self.w.view(groups, r, d), self.o_scale, self.ws
+        )
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        for target, name, value in (
+            (wo_a_fp8, "_batched_gemm_a8w8_mxscale", self._row_major_bmm),
+            (wo_a_fp8, "wo_a_bmm_preshuffled", self._preshuffled_bmm),
+            (
+                wo_a_fp8,
+                "_inverse_rope_group_quant",
+                lambda *a, **k: (self.o_fp8, self.o_scale),
+            ),
+            (deepseek_v4, "_freqs_cis_to_cos_sin", lambda *a: (None, None)),
+            (deepseek_v4, "_is_npu", False),
+            (
+                deepseek_v4,
+                "_wo_a_fp8_mxscale_prequant",
+                wo_a_fp8.apply_wo_a_fp8_mxscale_prequant,
+            ),
+            (
+                deepseek_v4,
+                "_wo_a_fp8_mxscale_fused_invrope",
+                wo_a_fp8.apply_wo_a_fp8_mxscale_fused_invrope,
+            ),
+        ):
+            stack.enter_context(mock.patch.object(target, name, value))
+
+    @staticmethod
+    def _row_major_bmm(o_fp8, weight, o_scale, weight_scale, dtype):
+        return _mx_bmm_reference(o_fp8, weight, o_scale, weight_scale)
+
+    def _preshuffled_bmm(self, o_fp8, o_scale, weight, weight_scale):
+        g, r, d = weight.shape
+        row_major = _unshuffle_wo_a(weight.reshape(g * r, d)).view(g, r, d)
+        return _mx_bmm_reference(o_fp8, row_major, o_scale, weight_scale)
+
+    def _layer(self, shuffled: bool):
+        w = self.w.clone()
+        if shuffled:
+            o_proj.shuffle_wo_a_(w)
+        return SimpleNamespace(
+            n_local_groups=self.G,
+            o_lora_rank=self.R,
+            wo_a=SimpleNamespace(
+                weight=torch.nn.Parameter(w, requires_grad=False),
+                weight_scale_inv=torch.nn.Parameter(self.ws, requires_grad=False),
+                aiter_bpreshuffled=False,
+            ),
+            wo_a_fp8=True,
+            wo_a_preshuffled=shuffled,
+            freqs_cis=None,
+        )
+
+    def _project(self, layer, prequant: bool):
+        o = (
+            (self.o_fp8.view(self.T, -1), self.o_scale.view(self.T, -1))
+            if prequant
+            else torch.zeros(self.T, 4, 64, dtype=torch.bfloat16)
+        )
+        return MQALayer._project_wo_a(
+            layer,
+            o,
+            positions=None,
+            forward_batch=None,
+            inv_rope=None,
+            wo_a_quant_freqs=object() if prequant else None,
+        )
+
+    def test_project_wo_a_reads_shuffled_weight_through_flag(self):
+        for prequant in (True, False):
+            for shuffled in (False, True):
+                out = self._project(self._layer(shuffled), prequant)
+                self.assertTrue(torch.equal(out, self.expected), (prequant, shuffled))
+
+    def test_other_wo_a_routes_refuse_shuffled_weight(self):
+        with mock.patch.object(deepseek_v4, "_wo_a_fp8_mxscale_fused_invrope", None):
+            with self.assertRaises(AssertionError):
+                self._project(self._layer(shuffled=True), prequant=False)
+
+    def test_post_load_scale_convert_refuses_shuffled_weight(self):
+        """The e8m0 convert requantizes 128x128 blocks of the row-major weight; it
+        used to run on (and then re-shuffle) whatever wo_a held."""
+        layer = self._layer(shuffled=True)
+        model = SimpleNamespace(
+            model=SimpleNamespace(decoder=SimpleNamespace(self_attn=layer))
+        )
+        convert = mock.Mock(side_effect=AssertionError("convert ran"))
+        with (
+            mock.patch.object(deepseek_v4, "_wo_a_weight_scale_to_e8m0", convert),
+            mock.patch.object(deepseek_v4, "_FP8_WO_A_UE8M0", False),
+        ):
+            with self.assertRaisesRegex(AssertionError, "shuffle"):
+                deepseek_v4.DeepseekV4ForCausalLM._setup_fp8_wo_a_scales(
+                    model, is_nextn=True
+                )
+        convert.assert_not_called()
 
 
 if __name__ == "__main__":

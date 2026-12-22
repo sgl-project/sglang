@@ -5626,6 +5626,11 @@ class DeepseekV4ForCausalLM(
                     "DSV4 wo_a was B-preshuffled by the fp8 linear method; the "
                     "aiter mxscale absorb GEMM needs the row-major weight"
                 )
+                # prepare_attn_proj_gemms shuffles after this and then rejects reloads
+                assert not attn.wo_a_preshuffled, (
+                    "DSV4 wo_a holds the gfx950 (16, 16) shuffle; the e8m0 convert "
+                    "reads it row-major"
+                )
                 weight, scale = _wo_a_weight_scale_to_e8m0(
                     attn.wo_a.weight.data,
                     attn.wo_a.weight_scale_inv.data,
@@ -5635,9 +5640,6 @@ class DeepseekV4ForCausalLM(
                 attn.wo_a.weight.data = weight.view(G * R, D)
                 attn.wo_a.weight_scale_inv.data = scale
                 attn.wo_a.weight_scale_inv.format_ue8m0 = True
-                if attn.wo_a_preshuffled:
-                    # a reload wrote the row-major checkpoint weight back
-                    _hip.shuffle_wo_a_(attn.wo_a.weight.data)
                 continue
 
             raw_scale = attn.wo_a.weight_scale_inv.data.view(G, R // 128, D // 128)
