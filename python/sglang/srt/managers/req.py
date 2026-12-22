@@ -1215,6 +1215,8 @@ class Req(ReqDllmMixin):
             self.logprob_start_len = -1
 
         if tree_cache is not None:
+            # Pass the full array with a raw-token cap (limit) instead of slicing,
+            # avoiding an O(context) copy per prefill-batch build.
             token_ids_to_match = self.full_untruncated_fill_ids
             key_limit = self.prefix_match_limit(len(token_ids_to_match))
             if key_limit is None:

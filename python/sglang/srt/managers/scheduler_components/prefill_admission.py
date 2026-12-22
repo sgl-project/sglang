@@ -1018,8 +1018,6 @@ class PrefillAdder:
             self.memory_budget.defer_for_state_slots(req)
             return _REJECTED[AddReqResult.NO_TOKEN]
 
-        # The temporary pin excludes this prefix from the evictable budget.
-        # Selection itself neither allocates slots nor materializes host hits.
         if (
             req.swa_recompute_hit_length
             and not self.can_run_list
@@ -1031,6 +1029,8 @@ class PrefillAdder:
             req.swa_recompute_hit_length = 0
             req.swa_recompute_key = None
 
+        # The temporary pin excludes this prefix from the evictable budget.
+        # Selection itself neither allocates slots nor materializes host hits.
         with self._lock_node(req.last_node):
             # A replay reuses resident FULL like a host hit and needs window
             # rows for the whole replayed span.

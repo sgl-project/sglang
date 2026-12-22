@@ -417,8 +417,21 @@ class SchedulePlanner:
         # In-batch prefix caching: of the requests with almost nothing cached that
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
+        recompute = self.tree_cache.swa_recompute_len is not None
         for r in waiting_queue:
-            self._match_for_ranking(r, candidates)
+            prefix_ids = r.origin_input_ids + r.output_ids
+            key_limit = self._match_for_ranking(r, prefix_ids)
+            if recompute and key_limit is None:
+                # Nothing can share a prefix that is never cached.
+                continue
+            if r.num_matched_prefix_tokens <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+                threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+                if recompute or is_mm_page_proof_namespace(r.cache_salt):
+                    # Require an entire cache page before counting a recompute or media match.
+                    threshold = ceil_align(threshold, self.tree_cache.page_size)
+                # A request can populate a prefix even when it cannot reuse it.
+                can_follow = not recompute or key_limit >= threshold
+                candidates.append((r, prefix_ids[:threshold], threshold, can_follow))
 
         if leader_key is not None:
             # The first of a shared-prefix group runs.
@@ -438,18 +451,17 @@ class SchedulePlanner:
                     seen_in_batch_prefixes.add(in_batch_key)
         return temporary_deprioritized
 
-    def _match_for_ranking(
-        self, r: Req, candidates: Optional[list[tuple[Req, array, int, bool]]] = None
-    ) -> None:
-        """Match a waiter and optionally collect it for in-batch prefix sharing."""
-        token_ids = r.origin_input_ids + r.output_ids
+    def _match_for_ranking(self, r: Req, token_ids=None) -> Optional[int]:
+        """Return the SWA recompute match limit; None when off or uncacheable."""
         # The external store lookup is a remote call plus a collective, so ranking
         # does it once per request and reuses the hit; admission looks up afresh.
         probe = r.external_hit_end is None
-        # A full match can hide a shorter replayable prefix at admission's limit.
         key_limit = None
         if self.tree_cache.swa_recompute_len is not None:
-            key_limit = r.prefix_match_limit(len(token_ids))
+            # A full match can hide a shorter replayable prefix at admission's limit.
+            key_limit = r.prefix_match_limit(
+                len(r.origin_input_ids) + len(r.output_ids)
+            )
             if key_limit is None:
                 token_ids = array("q")
         match_kv_cache(
@@ -459,27 +471,15 @@ class SchedulePlanner:
             max_prefix_len=key_limit,
             probe_external=probe,
         )
-        if self.tree_cache.probes_external_store():
-            if probe:
-                r.external_hit_end = r.num_matched_prefix_tokens
-            else:
-                r.num_matched_prefix_tokens = max(
-                    r.num_matched_prefix_tokens, r.external_hit_end
-                )
-
-        if (
-            candidates is None
-            or not token_ids
-            or r.num_matched_prefix_tokens > IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
-        ):
-            return
-        threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
-        if key_limit is not None or is_mm_page_proof_namespace(r.cache_salt):
-            # Recompute and media matches can reuse only complete pages.
-            threshold = ceil_align(threshold, self.tree_cache.page_size)
-        # A request can populate a prefix even when it cannot reuse it.
-        can_follow = key_limit is None or key_limit >= threshold
-        candidates.append((r, token_ids[:threshold], threshold, can_follow))
+        if not self.tree_cache.probes_external_store():
+            return key_limit
+        if probe:
+            r.external_hit_end = r.num_matched_prefix_tokens
+        else:
+            r.num_matched_prefix_tokens = max(
+                r.num_matched_prefix_tokens, r.external_hit_end
+            )
+        return key_limit
 
     def _match_head_window(
         self,

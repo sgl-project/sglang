@@ -327,7 +327,6 @@ class TestPrefillAdder(CustomTestCase):
         req = self.create_mock_req(rid, priority=0, max_new_tokens=max_new_tokens)
         req.sampling_params.ignore_eos = False
         req.window_host_hit_lengths = {}
-        req.swa_recompute_hit_length = 0
         req.last_node = MagicMock()
         req.full_untruncated_fill_ids = list(range(12))
         return req
@@ -2201,6 +2200,16 @@ class TestPrefillAdder(CustomTestCase):
         req.swa_recompute = None
         return adder, req, node
 
+    def _refuse_replay(self, adder):
+        check = adder._check_prefill_budget
+
+        def refuse_the_replay(req, **kwargs):
+            if kwargs["host_hit_tokens"]:
+                return False, None
+            return check(req, **kwargs)
+
+        adder._check_prefill_budget = refuse_the_replay
+
     def test_swa_recompute_charges_the_replay_to_the_prefill_budgets(self):
         adder, req, node = self._swa_recompute_case(chunk_tokens=8192, bind=True)
 
@@ -2248,14 +2257,7 @@ class TestPrefillAdder(CustomTestCase):
         """On an idle server nothing frees window rows, so a refused replay
         would wait forever; the request is admitted without the gain."""
         adder, req, _ = self._swa_recompute_case(chunk_tokens=8192, bind=True)
-        check = adder._check_prefill_budget
-
-        def refuse_the_replay(req, **kwargs):
-            if kwargs["host_hit_tokens"]:
-                return False, None
-            return check(req, **kwargs)
-
-        adder._check_prefill_budget = refuse_the_replay
+        self._refuse_replay(adder)
 
         adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
 
@@ -2271,14 +2273,7 @@ class TestPrefillAdder(CustomTestCase):
         adder.running_batch = self.create_running_batch(
             [self._create_delayer_req(16, rid="decoding")]
         )
-        check = adder._check_prefill_budget
-
-        def refuse_the_replay(req, **kwargs):
-            if kwargs["host_hit_tokens"]:
-                return False, None
-            return check(req, **kwargs)
-
-        adder._check_prefill_budget = refuse_the_replay
+        self._refuse_replay(adder)
 
         self.assertEqual(_add_req(adder, req), AddReqResult.NO_TOKEN)
         self.assertEqual(adder.can_run_list, [])
