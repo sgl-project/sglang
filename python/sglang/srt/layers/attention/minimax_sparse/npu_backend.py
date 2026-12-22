@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Ascend NPU MiniMax sparse attention backend (BNSD Triton + native AscendC/FIA)."""
+"""Ascend NPU MiniMax sparse attention backend (BNSD Triton + native AscendC)."""
 
 from __future__ import annotations
 
@@ -778,22 +778,13 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
             device,
         )
 
-        topk1 = self.topk_blocks + 1
-        fia_block_table_ws = torch.empty(
-            (total_q, topk1), dtype=torch.int32, device=device
-        )
-        fia_actual_kvlen_ws = torch.empty((total_q,), dtype=torch.int32, device=device)
-
         return SimpleNamespace(
             per_query_req=per_query_req,
-            per_query_req_i32=per_query_req.to(torch.int32),
             per_query_seq_lens=per_query_seq_lens,
             max_seqlen=max_seqlen,
             max_blocks=max_blocks,
             block_size_q=block_size_q,
             qblock_mappings=qblock_mappings,
-            fia_block_table_ws=fia_block_table_ws,
-            fia_actual_kvlen_ws=fia_actual_kvlen_ws,
         )
 
     def _forward_npu_triton_prefill(
@@ -908,50 +899,25 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         )
         main_ns = main_num_stages if main_bps == 1 else min(main_num_stages, 1)
 
-        def _decode_main():
-            return flash_decode_bnsd_with_gqa_share_sparse(
-                q=q,
-                sink=None,
-                k_cache_bnsd=k_bnsd,
-                v_cache_bnsd=v_bnsd,
-                block_table=None,
-                req_to_token=self.req_to_token,
-                req_pool_indices=per_query_req,
-                max_num_blocks=max_blocks,
-                num_pages=num_pages,
-                sanitize_page_ids=True,
-                seq_lens=per_query_seq_lens,
-                block_size=page_size,
-                topk_idx=topk_idx,
-                sm_scale=head_dim**-0.5,
-                topk_blocks_per_step=main_bps,
-                num_warps=main_num_warps,
-                num_stages=main_ns,
-            )
-
-        def _fia_main():
-            from sgl_kernel_npu.operators.attention import (
-                flash_prefill_bnsd_blockq_sparse_fia,
-            )
-
-            return flash_prefill_bnsd_blockq_sparse_fia(
-                q=q,
-                k_cache_bnsd=k_bnsd,
-                v_cache_bnsd=v_bnsd,
-                topk_idx=topk_idx,
-                seq_lens=per_query_seq_lens,
-                per_query_req=meta.per_query_req_i32,
-                req_to_token=self.req_to_token,
-                block_size=page_size,
-                sm_scale=head_dim**-0.5,
-                num_pages=num_pages,
-                max_num_blocks=max_blocks,
-                block_table_out=meta.fia_block_table_ws,
-                actual_kvlen_out=meta.fia_actual_kvlen_ws,
-            )
-
-        use_fia = envs.SGLANG_MINIMAX_NPU_PREFILL_FIA.get() and num_kv_heads == 1
-        o = _fia_main() if use_fia else _decode_main()
+        o = flash_decode_bnsd_with_gqa_share_sparse(
+            q=q,
+            sink=None,
+            k_cache_bnsd=k_bnsd,
+            v_cache_bnsd=v_bnsd,
+            block_table=None,
+            req_to_token=self.req_to_token,
+            req_pool_indices=per_query_req,
+            max_num_blocks=max_blocks,
+            num_pages=num_pages,
+            sanitize_page_ids=True,
+            seq_lens=per_query_seq_lens,
+            block_size=page_size,
+            topk_idx=topk_idx,
+            sm_scale=head_dim**-0.5,
+            topk_blocks_per_step=main_bps,
+            num_warps=main_num_warps,
+            num_stages=main_ns,
+        )
 
         return idx_o, o
 

@@ -2901,10 +2901,6 @@ class Envs:
     # faster at equal GSM8K; a level already set (the ROCm images export INT8) stays, and 0
     # leaves an unset level unset
     SGLANG_ENABLE_MINIMAX_M3_AMD_QUICK_REDUCE_INT4 = EnvBool(True)
-    # MiniMax M3 NPU prefill MAIN-attention: route the sparse main attention through
-    # the native Ascend FA op `torch.ops.npu.npu_fused_infer_attention_score` (FIA)
-    # with a per-query CUSTOM block_table
-    SGLANG_MINIMAX_NPU_PREFILL_FIA = EnvBool(True)
     # MiniMax-M3 NPU sparse INDEXER (decode + verify topk block selection): route
     # through the native AscendC packed indexer op instead of the Triton indexer.
     SGLANG_MINIMAX_NPU_NATIVE_INDEXER = EnvBool(False)
