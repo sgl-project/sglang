@@ -826,6 +826,7 @@ def test_dense_silu_graph_replay(scale_ue8m0):
         (128, 2560),
         (8192, 1536),
         (32768, 2560),
+        (73472, 640),
         (17, 8192),
     ],
 )
@@ -863,19 +864,6 @@ def test_dense_silu_deepgemm_scale_layout(rows, hidden, negative_inf_gate):
     assert torch.equal(s.view(torch.int32), expected_s.view(torch.int32))
     if negative_inf_gate:
         assert torch.isnan(q[0, 0].float())
-
-
-def test_dense_silu_deepgemm_env_override():
-    from sglang.srt.environ import envs
-
-    flag = envs.SGLANG_DEEPGEMM_FUSE_DENSE_ACTIVATION_QUANT
-    original = flag.get()
-    with flag.override(False):
-        assert flag.get() is False
-        with flag.override(True):
-            assert flag.get() is True
-        assert flag.get() is False
-    assert flag.get() == original
 
 
 @pytest.mark.parametrize("fused", [False, True])

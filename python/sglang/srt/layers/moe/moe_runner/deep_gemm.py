@@ -118,6 +118,17 @@ def _is_fused_activation_quant_shape(num_rows: int, intermediate_size: int) -> b
     )
 
 
+def _is_dense_activation_quant_shape(num_rows: int, intermediate_size: int) -> bool:
+    """Measured prefill ranges for unclamped SiLU, using the local post-gate width.
+
+    Keep small batches and unmeasured widths on the separate quantizer. In
+    particular, a single group uses per-token rounding in the original path.
+    """
+    if intermediate_size == 640:
+        return 2048 <= num_rows <= 73472
+    return intermediate_size == 2560 and 2048 <= num_rows <= 32768
+
+
 @lru_cache(maxsize=1)
 def _is_h20() -> bool:
     # H20 and H20-3e are the only SM90 parts with 78 SMs.
@@ -738,8 +749,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             )
             del gateup_output
         elif (
-            envs.SGLANG_DEEPGEMM_FUSE_DENSE_ACTIVATION_QUANT.get()
-            and _is_cuda
+            _is_cuda
             and self.config.activation == "silu"
             and self.swiglu_limit is None
             and self.config.gemm1_alpha is None
@@ -748,10 +758,8 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             and not quant_info.use_mxfp8
             and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
             and scale_block_size == 128
-            # One-group rows use the dedicated per-token quantizer in the
-            # baseline, whose FP8 rounding differs from group quantization.
-            and N > 256
-            and N % 256 == 0
+            and _is_dense_activation_quant_shape(all_tokens, N // 2)
+            and current_arch().is_sm(9, 0)
         ):
             # Match the dense activation's FP32 SiLU/multiply and BF16 rounding.
             # Write scales directly in the final TMA-aligned column-major layout,

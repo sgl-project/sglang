@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from sglang.kernels.ops.activation.activation import silu_and_mul
 from sglang.kernels.ops.activation.silu_and_mul_clamp import (
     silu_and_mul_clamp,
     silu_and_mul_contig_post_quant,
@@ -51,26 +52,64 @@ def test_automatic_shape_selection_and_fallback(rows, intermediate_size, expecte
     assert _is_fused_activation_quant_shape(rows, intermediate_size) is expected
 
 
+@pytest.mark.parametrize(
+    "rows,intermediate_size,expected",
+    [
+        (2047, 640, False),
+        (2048, 640, True),
+        (73472, 640, True),
+        (73473, 640, False),
+        (2047, 2560, False),
+        (2048, 2560, True),
+        (32768, 2560, True),
+        (32769, 2560, False),
+        (8192, 128, False),
+        (8192, 512, False),
+    ],
+)
+def test_dense_activation_quant_shape(rows, intermediate_size, expected):
+    from sglang.srt.layers.moe.moe_runner.deep_gemm import (
+        _is_dense_activation_quant_shape,
+    )
+
+    assert _is_dense_activation_quant_shape(rows, intermediate_size) is expected
+
+
 def _reference(x, limit=10.0):
     activated = torch.empty(
         (x.shape[0], x.shape[1] // 2), device=x.device, dtype=x.dtype
     )
-    silu_and_mul_clamp(x, activated, limit)
+    if limit is None:
+        silu_and_mul(x, activated)
+    else:
+        silu_and_mul_clamp(x, activated, limit)
     q, scale = sglang_per_token_group_quant_fp8(activated, 128)
     return q, tma_align_input_scale(scale)
 
 
 @pytest.mark.parametrize(
-    "expanded,limit",
-    [(False, 10.0), (True, 10.0), (False, 8.0)],
-    ids=["contiguous", "expanded-router-weights", "unsupported-clamp"],
+    "rows,expanded,limit,intermediate,expect_fused",
+    [
+        pytest.param(8192, False, 10.0, 256, True, id="contiguous"),
+        pytest.param(8192, True, 10.0, 256, True, id="expanded-router-weights"),
+        pytest.param(8192, False, 8.0, 256, False, id="unsupported-clamp"),
+        pytest.param(8192, False, None, 640, True, id="dense"),
+        pytest.param(8192, True, None, 640, True, id="dense-expanded"),
+        pytest.param(8192, False, None, 2560, True, id="dense-wide"),
+        pytest.param(8192, False, None, 512, False, id="dense-fallback"),
+        pytest.param(32, False, None, 640, False, id="dense-small-batch"),
+    ],
 )
-def test_runner_down_quantization(monkeypatch, expanded, limit):
+def test_runner_down_quantization(
+    monkeypatch, rows, expanded, limit, intermediate, expect_fused
+):
     from sglang.kernels.ops.moe import ep_moe_kernels
     from sglang.srt.layers.moe.moe_runner import deep_gemm as dg
     from sglang.srt.layers.moe.utils import MoeA2ABackend
 
-    rows, hidden, intermediate = 8192, 128, 256
+    hidden = 128
+    if limit is None:
+        expect_fused = expect_fused and torch.cuda.get_device_capability() == (9, 0)
     fp8 = torch.float8_e4m3fn
     gate_up = torch.randn(rows, 2 * intermediate, device="cuda", dtype=torch.bfloat16)
     expected_q, expected_scale = _reference(gate_up, limit)
@@ -109,6 +148,8 @@ def test_runner_down_quantization(monkeypatch, expanded, limit):
 
     gemm = Mock(side_effect=grouped_gemm)
     align = Mock(wraps=tma_align_input_scale)
+    quantize = Mock(wraps=dg.per_token_group_quant)
+    monkeypatch.setattr(dg, "per_token_group_quant", quantize)
     monkeypatch.setattr(dg.deep_gemm_wrapper, "grouped_gemm_nt_f8f8bf16_contig", gemm)
     monkeypatch.setattr(dg.deep_gemm_wrapper, "DEEPGEMM_SCALE_UE8M0", False)
     monkeypatch.setattr(dg.deep_gemm_wrapper, "DEEPGEMM_NEED_TMA_ALIGNED_SCALES", True)
@@ -120,9 +161,15 @@ def test_runner_down_quantization(monkeypatch, expanded, limit):
     runner = dg.DeepGemmRunnerCore(dg.MoeRunnerConfig(swiglu_limit=limit))
     runner.run(runner_input, quant, state)
     assert gemm.call_count == 2
+    dense_calls = [
+        call
+        for call in quantize.call_args_list
+        if call.kwargs.get("silu_and_mul_mode") == "dense"
+    ]
+    assert len(dense_calls) == int(limit is None and expect_fused)
     # Gate/up scales always go through alignment. Only the fallback also
     # aligns down scales; the fused kernel writes the layout directly.
-    assert align.call_count == (1 if limit == 10.0 else 2)
+    assert align.call_count == (1 if expect_fused else 2)
     assert state.get("deepep_v2_weight_prefused", False) is expanded
 
 
