@@ -23,9 +23,11 @@ from sglang.srt.layers.logits_processor import (
 from sglang.srt.layers.logprob_processor import (
     OutputLogprobProcessor,
 )
+from sglang.srt.layers.sampling_renorm import request_top_p_renorm
 from sglang.srt.runtime_context import get_exec, get_parallel, get_server_args
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var
 from sglang.srt.utils.device import (
     is_cuda,
@@ -63,7 +65,7 @@ if is_musa() or is_xpu():
     )
 
 _is_hip = is_hip()
-_use_aiter = envs.SGLANG_USE_AITER.get() and is_hip()
+_use_aiter = use_aiter()
 if _use_aiter:
     from aiter import greedy_sample as _aiter_greedy_sample
 
@@ -260,24 +262,35 @@ class Sampler(nn.Module):
                     logprobs = logprobs_via_logsoftmax_kernel
             else:
                 # Standard path: do softmax and sample from probs.
+                need_log_softmax = (
+                    return_logprob
+                    and logprobs_via_logsoftmax_kernel is None
+                    and not SGLANG_RETURN_ORIGINAL_LOGPROB
+                    and target_logprobs is None
+                )
                 if self.enable_deterministic:
                     logits.div_(sampling_info.temperatures)
                     # Deterministic inference must derive the returned logprobs
                     # from F.log_softmax — the same kernel prefill rescoring uses —
-                    # not log(softmax(x)) below: the two disagree at ~1e-6 despite
+                    # rather than log(softmax(x)): the two disagree at ~1e-6 despite
                     # being mathematically equivalent, which breaks bitwise
                     # prefill/decode logprob alignment.
-                    if (
-                        return_logprob
-                        and logprobs_via_logsoftmax_kernel is None
-                        and not SGLANG_RETURN_ORIGINAL_LOGPROB
-                        and target_logprobs is None
-                    ):
+                    if need_log_softmax:
                         logprobs_via_logsoftmax_kernel = (
                             torch.nn.functional.log_softmax(logits, dim=-1)
                         )
                     logits[:] = torch.softmax(logits, dim=-1)
                 else:
+                    if need_log_softmax:
+                        # Derive returned logprobs from F.log_softmax on a separate
+                        # scaled tensor before sampler_softmax overwrites logits
+                        # in-place, keeping the fused temperature path for the draw
+                        # so requesting logprobs cannot perturb sampled tokens.
+                        logprobs_via_logsoftmax_kernel = (
+                            torch.nn.functional.log_softmax(
+                                logits / sampling_info.temperatures, dim=-1
+                            )
+                        )
                     # Temperature fused; the probs overwrite the logits in place.
                     sampler_softmax(logits, sampling_info.temperatures, out=logits)
                 probs = logits
@@ -293,11 +306,8 @@ class Sampler(nn.Module):
                     and not SGLANG_RETURN_ORIGINAL_LOGPROB
                     and target_logprobs is None
                 ):
-                    logprobs = (
-                        logprobs_via_logsoftmax_kernel
-                        if logprobs_via_logsoftmax_kernel is not None
-                        else torch.log(probs)
-                    )
+                    assert logprobs_via_logsoftmax_kernel is not None
+                    logprobs = logprobs_via_logsoftmax_kernel
                 del probs
 
         if return_logprob:
@@ -391,9 +401,18 @@ class Sampler(nn.Module):
             if backend in ("flashinfer", "intel_xpu"):
                 if sampling_info.facts.need_min_p:
                     # Apply top-p before top-k renormalization to preserve the original
-                    # nucleus and match the other samplers' joint support.
-                    probs = top_p_renorm_prob(probs, sampling_info.top_ps)
-                    probs = top_k_renorm_prob(probs, sampling_info.top_ks)
+                    # nucleus and match the other samplers' joint support. A renorm is
+                    # the identity when no row asks for it, so skip it rather than
+                    # allocating a full [B, V] copy that changes nothing.
+                    if sampling_info.facts.need_top_p:
+                        probs = request_top_p_renorm(
+                            probs,
+                            sampling_info.top_ps,
+                            sampling_info,
+                            top_p_renorm_prob,
+                        )
+                    if sampling_info.facts.need_top_k:
+                        probs = top_k_renorm_prob(probs, sampling_info.top_ks)
                     batch_next_token_ids = min_p_sampling_from_probs(
                         probs, sampling_info.min_ps
                     )
@@ -440,8 +459,12 @@ class Sampler(nn.Module):
                                 capture_probs, capture_top_ks
                             )
                         if sampling_info.facts.need_top_p:
-                            top_p_probs = top_p_renorm_prob(
-                                capture_probs, capture_top_ps
+                            top_p_probs = request_top_p_renorm(
+                                capture_probs,
+                                capture_top_ps,
+                                sampling_info,
+                                top_p_renorm_prob,
+                                capture_indices=capture_rows,
                             )
                             if filtered_probs is capture_probs:
                                 filtered_probs = top_p_probs
@@ -818,7 +841,11 @@ def top_k_top_p_min_p_filter_sorted_probs_torch(
         torch.arange(0, probs_sort.shape[-1], device=probs_sort.device).view(1, -1)
         >= top_ks.view(-1, 1)
     ] = 0.0
-    probs_sort[(probs_sum - probs_sort) > top_ps.view(-1, 1)] = 0.0
+    # In-place: the top-k zeroing above means ``probs_sum`` now holds the prefix
+    # sum, i.e. exactly the operand the subtraction below used to allocate.
+    probs_sum.sub_(probs_sort)
+    probs_sort[probs_sum > top_ps.view(-1, 1)] = 0.0
+    del probs_sum
 
     if need_min_p_sampling:
         min_p_thresholds = probs_sort[:, 0] * min_ps
@@ -881,12 +908,16 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     if return_filtered_probs:
         selected_weight = torch.gather(probs_sort, 1, sampled_index).view(-1)
 
-    # int32 range is enough to represent the token ids
-    probs_idx = probs_idx.to(torch.int32)
-    batch_next_token_ids = torch.gather(probs_idx, dim=1, index=sampled_index).view(-1)
     if return_filtered_probs:
+        # int32 range is enough to represent the token ids
+        probs_idx = probs_idx.to(torch.int32)
+        batch_next_token_ids = torch.gather(probs_idx, dim=1, index=sampled_index).view(
+            -1
+        )
         return batch_next_token_ids, probs_sort, probs_idx, selected_weight
-    return batch_next_token_ids
+    # Gather first: converting the whole [B, V] permutation to int32 only to read
+    # one column per row would allocate a full vocabulary for nothing.
+    return torch.gather(probs_idx, dim=1, index=sampled_index).view(-1).to(torch.int32)
 
 
 def top_k_top_p_min_p_sampling_from_logits_ascend(

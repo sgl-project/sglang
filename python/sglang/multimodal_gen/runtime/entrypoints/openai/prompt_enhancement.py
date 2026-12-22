@@ -86,7 +86,7 @@ class PromptEnhancerConfig(BaseModel):
     )
     # A built-in protocol fills in the tasks and sampling it defines; explicit
     # fields above take precedence.
-    protocol: Literal["flux3-klein-pup"] | None = None
+    protocol: Literal["flux3-klein-pup", "ideogram46-magic-prompt"] | None = None
     # Local directory or Hugging Face repo id with the protocol's files.
     protocol_source: str | None = None
 
@@ -109,7 +109,37 @@ class PromptEnhancer:
     """HTTP frontend client; owns its connection pool, never runs in GPU workers."""
 
     def __init__(self, config: PromptEnhancerConfig):
-        if config.protocol is not None:
+        self.ideogram_prompts = None
+        if config.protocol == "ideogram46-magic-prompt":
+            source = config.protocol_source or "ideogram-ai/Ideogram-4.6-dev"
+            filename = "magic_prompt_lora/system_prompts.json"
+            if os.path.isdir(source):
+                prompt_file = Path(source) / filename
+            else:
+                from huggingface_hub import hf_hub_download
+
+                prompt_file = Path(hf_hub_download(source, filename))
+            stored = json.loads(prompt_file.read_text())
+            self.ideogram_prompts = {
+                key: stored[key]["text"]
+                for key in (
+                    "text_to_image_brief",
+                    "text_to_image_caption",
+                    "image_to_image",
+                )
+            }
+            config = config.model_copy(
+                update={
+                    "generation_kwargs": {
+                        "max_tokens": 2048,
+                        "temperature": 0.7,
+                        "top_p": 0.8,
+                        "top_k": 20,
+                        **config.generation_kwargs,
+                    }
+                }
+            )
+        elif config.protocol is not None:
             config = _apply_protocol(config)
         self.config = config
         headers = {}
@@ -140,7 +170,10 @@ class PromptEnhancer:
         *,
         task: Literal["image", "image_edit", "video"],
         image_paths: list[str],
+        canvas: tuple[int, int] | None = None,
     ) -> str:
+        if self.ideogram_prompts is not None:
+            return await self._enhance_ideogram(prompt, task, image_paths, canvas)
         task_config = self.config.tasks.get(task, PromptEnhancerTaskConfig())
         if task_config.user_template is None:
             text = json.dumps({"task": task, "prompt": prompt}, ensure_ascii=False)
@@ -164,16 +197,23 @@ class PromptEnhancer:
                 images + text_part if task_config.images_first else text_part + images
             )
 
+        return await self._complete(
+            task_config.system_prompt or self.config.system_prompt,
+            content,
+            task_config.generation_kwargs,
+        )
+
+    async def _complete(self, system, content, generation_kwargs):
         payload = {
             "max_tokens": 512,
             "temperature": 0,
             **self.config.generation_kwargs,
-            **task_config.generation_kwargs,
+            **generation_kwargs,
             "model": self.config.model,
             "messages": [
                 {
                     "role": "system",
-                    "content": task_config.system_prompt or self.config.system_prompt,
+                    "content": system,
                 },
                 {"role": "user", "content": content},
             ],
@@ -203,6 +243,137 @@ class PromptEnhancer:
                 "check its template and token limit",
             ) from e
         return rewritten.strip()
+
+    async def _enhance_ideogram(self, prompt, task, image_paths, canvas):
+        if task not in {"image", "image_edit"}:
+            raise HTTPException(
+                400, "Ideogram prompt enhancement requires an image request"
+            )
+        # Forward structured captions verbatim. A plain prompt can also start with a brace.
+        if prompt.lstrip().startswith("{"):
+            try:
+                json.loads(prompt)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                return prompt
+        prompts = self.ideogram_prompts
+        kwargs = self.config.tasks.get(
+            task, PromptEnhancerTaskConfig()
+        ).generation_kwargs
+
+        async def generate(system_key, content):
+            raw = (await self._complete(prompts[system_key], content, kwargs)).strip()
+            if raw.startswith("```"):
+                lines = raw.splitlines()
+                raw = (
+                    "\n".join(lines[1:-1])
+                    if lines[-1].strip() == "```"
+                    else "\n".join(lines[1:])
+                )
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                obj = None
+            if not isinstance(obj, dict):
+                raise HTTPException(
+                    502, "Ideogram prompt enhancer returned invalid JSON"
+                )
+            return obj
+
+        if image_paths:
+            parts, ratios = [], []
+            for index, path in enumerate(image_paths, start=1):
+                url, ratio = await asyncio.to_thread(_ideogram_reference, path)
+                parts.append({"type": "image_url", "image_url": {"url": url}})
+                ratios.append(f"  image {index}: {ratio}")
+            parts.append(
+                {
+                    "type": "text",
+                    "text": "REFERENCE IMAGE ASPECT RATIOS:\n"
+                    + "\n".join(ratios)
+                    + "\n\nUSER PROMPT:\n"
+                    + prompt,
+                }
+            )
+            response = await generate("image_to_image", parts)
+            instruction = response.get("instruction_caption")
+            if not isinstance(instruction, dict):
+                raise HTTPException(
+                    502, "Ideogram prompt enhancer omitted instruction_caption"
+                )
+            keys = (
+                "high_level_instruction",
+                "content_change_instructions",
+                "content_that_stay_the_same",
+                "style_change_instructions",
+                "style_that_stay_the_same",
+            )
+            ordered = {key: instruction[key] for key in keys if key in instruction}
+            for key, value in ordered.items():
+                if isinstance(value, list):
+                    ordered[key] = [
+                        {k: entry[k] for k in ("type", "desc") if k in entry}
+                        if isinstance(entry, dict)
+                        else entry
+                        for entry in value
+                    ]
+            caption = {"instruction_caption": ordered}
+        else:
+            width, height = canvas or (1024, 1024)
+            ratio = _ideogram_aspect(width, height)
+
+            def turn(text):
+                return [
+                    {"type": "text", "text": f"Aspect ratio: {ratio}\nPrompt: {text}"}
+                ]
+
+            brief = (await generate("text_to_image_brief", turn(prompt))).get("prompt")
+            if not isinstance(brief, str) or not brief.strip():
+                raise HTTPException(
+                    502, "Ideogram prompt enhancer returned an empty brief"
+                )
+            caption = await generate("text_to_image_caption", turn(brief))
+            caption.pop("aspect_ratio", None)
+            composition = caption.get("compositional_deconstruction")
+            if isinstance(composition, dict) and isinstance(
+                composition.get("elements"), list
+            ):
+                for index, element in enumerate(composition["elements"]):
+                    if isinstance(element, dict):
+                        order = ("type", "text", "desc", "color_palette", *element)
+                        composition["elements"][index] = {
+                            k: element[k] for k in order if k in element and k != "bbox"
+                        }
+        return json.dumps(caption, ensure_ascii=False, separators=(",", ":"))
+
+
+def _ideogram_aspect(width, height):
+    if min(width, height) <= 0:
+        raise HTTPException(400, "Image dimensions must be positive")
+    if width > 6 * height:
+        return "6:1"
+    if height > 6 * width:
+        return "1:6"
+    divisor = math.gcd(width, height)
+    return f"{width // divisor}:{height // divisor}"
+
+
+def _ideogram_reference(path):
+    with Image.open(path) as source:
+        image = source.convert("RGB")
+        ratio = _ideogram_aspect(*image.size)
+        if max(image.size) > 1024:
+            image.thumbnail((1024, 1024))
+            jpeg = io.BytesIO()
+            image.save(jpeg, format="JPEG", quality=90)
+            jpeg.seek(0)
+            image = Image.open(jpeg)
+        encoded = io.BytesIO()
+        image.save(encoded, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(
+        encoded.getvalue()
+    ).decode(), ratio
 
 
 # FLUX.3 Image Klein's prompt upsampler, as BFL's reference code drives it
@@ -324,10 +495,25 @@ async def maybe_enhance_prompt(
     enabled: bool,
     task: Literal["image", "image_edit", "video"],
     image_paths: list[str] | None = None,
+    size: str | None = None,
+    width: int | None = None,
+    height: int | None = None,
 ) -> str:
     if not enabled:
         return prompt
     enhancer: PromptEnhancer | None = request.app.state.prompt_enhancer
     if enhancer is None:
         raise HTTPException(400, "Prompt enhancement requires --prompt-enhancer-config")
+    if enhancer.config.protocol == "ideogram46-magic-prompt" and task == "image":
+        if size and size != "auto":
+            from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
+                _parse_size_or_raise,
+            )
+
+            w, h = _parse_size_or_raise(size)
+        else:
+            w = h = 1024
+        return await enhancer.enhance(
+            prompt, task=task, image_paths=[], canvas=(width or w, height or h)
+        )
     return await enhancer.enhance(prompt, task=task, image_paths=image_paths or [])
