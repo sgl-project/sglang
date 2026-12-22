@@ -28,6 +28,7 @@ def _scheduler_for_typed_config(load_snapshot_writer=None):
         model_config=SimpleNamespace(
             context_len=2048,
             vocab_size=1000,
+            token_id_vocab_size=1000,
             is_multimodal=False,
             is_image_understandable_model=False,
             is_audio_understandable_model=False,
@@ -331,6 +332,38 @@ def test_node_listener_ports_match_what_each_listener_binds(
                         bound.append(rust_server.RustServer.launch(scheduler).http_port)
                 assert rust_server.node_listener_ports() == bound
                 assert bound == list(range(30000, 30000 + len(listeners)))
+
+
+def test_build_server_args_forwards_prompt_token_ids_flag_and_token_id_vocab_size():
+    """`_build_server_args` forwards `accept_forwarded_prompt_token_ids` and
+    uses unpadded `token_id_vocab_size` rather than padded `vocab_size`."""
+    scheduler = _scheduler_for_typed_config()
+    scheduler.model_config.vocab_size = 32000
+    scheduler.model_config.token_id_vocab_size = 128
+
+    for enabled in (False, True):
+        extension = SimpleNamespace(
+            DisaggregationMode=SimpleNamespace(
+                Null="null", Prefill="prefill", Decode="decode"
+            ),
+            ModelConfig=MagicMock(return_value="model-config"),
+            DefaultSamplingParams=MagicMock(return_value="sampling-defaults"),
+            ServerArgs=MagicMock(return_value="server-args"),
+        )
+        with (
+            get_context().override_server_args(
+                accept_forwarded_prompt_token_ids=enabled
+            ),
+            get_parallel().override(attn_dp_rank=0, dp_rank=None),
+            patch.object(rust_config, "compute_num_reserved_tokens", return_value=0),
+            patch.object(rust_config, "_launch_server_info", return_value="{}"),
+        ):
+            rust_config._build_server_args(scheduler, extension=extension)
+        assert (
+            extension.ServerArgs.call_args.kwargs["accept_forwarded_prompt_token_ids"]
+            is enabled
+        )
+        assert extension.ModelConfig.call_args.kwargs["vocab_size"] == 128
 
 
 if __name__ == "__main__":

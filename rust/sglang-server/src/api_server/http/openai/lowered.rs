@@ -328,6 +328,34 @@ fn lower_value(
 ) -> Option<(sglang_api_types::api::v1::GenerateRequest, ChatResponder)> {
     let openai = state.openai_chat.as_ref()?;
     let formatter = state.chat_formatter.as_ref()?;
+    let mut forwarded_ids = if state.server_args.accept_forwarded_prompt_token_ids {
+        if raw["messages"].as_array().is_none_or(Vec::is_empty) {
+            return None;
+        }
+        let ids = super::chat::parse_forwarded_prompt_token_ids(
+            raw,
+            state.server_args.model_config.vocab_size,
+            None,
+        )
+        .ok()?;
+        if ids.is_some()
+            && (raw.get("input_ids").is_some_and(|value| !value.is_null())
+                || super::chat::has_typed_chat_only_fields(raw)
+                || ChatFormatter::validate_pretokenized_chat(
+                    Some(formatter),
+                    raw,
+                    state.server_args.model_config.model_type.as_deref(),
+                    &state.server_args.default_chat_template_kwargs,
+                )
+                .is_err())
+        {
+            // Typed `chat.rs` handles top-level `input_ids`, refused fields, and validation errors.
+            return None;
+        }
+        ids
+    } else {
+        None
+    };
     let headers = OpenAiHeaders {
         routing_key,
         custom_labels: None,
@@ -338,13 +366,14 @@ fn lower_value(
         &headers,
         &openai.settings,
         &openai.model,
-        |request| {
-            openai.render(
+        |request| match forwarded_ids.take() {
+            Some(ids) => Some(ids),
+            None => openai.render(
                 formatter,
                 request,
                 &state.server_args.default_chat_template_kwargs,
                 render_declined,
-            )
+            ),
         },
         Some(openai.pieces.clone()),
     )

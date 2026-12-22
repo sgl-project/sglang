@@ -220,6 +220,8 @@ pub struct ServerArgs {
     /// Apply the router's `x-override-*` headers to `/generate` bodies
     /// (`SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES`).
     pub enable_request_header_overrides: bool,
+    /// Accept router-supplied `kv_transfer_params.prompt_token_ids` on chat requests.
+    pub accept_forwarded_prompt_token_ids: bool,
     /// Decompress request bodies tagged with `x-body-compressed`
     /// (`SGLANG_ENABLE_REQUEST_DECOMPRESSION`).
     pub enable_request_decompression: bool,
@@ -361,6 +363,7 @@ impl ServerArgs {
         health_generate_headers,
         default_priority_value,
         enable_request_header_overrides,
+        accept_forwarded_prompt_token_ids,
         enable_request_decompression,
         mm_family_admission_high_water,
         mm_queue_capacity,
@@ -438,6 +441,7 @@ impl ServerArgs {
         health_generate_headers: BTreeMap<String, String>,
         default_priority_value: Option<i64>,
         enable_request_header_overrides: bool,
+        accept_forwarded_prompt_token_ids: bool,
         enable_request_decompression: bool,
         mm_family_admission_high_water: f64,
         mm_queue_capacity: i64,
@@ -517,6 +521,7 @@ impl ServerArgs {
             health_generate_headers,
             default_priority_value,
             enable_request_header_overrides,
+            accept_forwarded_prompt_token_ids,
             enable_request_decompression,
             mm_family_admission_high_water,
             mm_queue_capacity,
@@ -608,6 +613,7 @@ impl Default for ServerArgs {
             health_generate_headers: BTreeMap::new(),
             default_priority_value: None,
             enable_request_header_overrides: false,
+            accept_forwarded_prompt_token_ids: false,
             enable_request_decompression: false,
             mm_family_admission_high_water: 0.0,
             mm_queue_capacity: 0,

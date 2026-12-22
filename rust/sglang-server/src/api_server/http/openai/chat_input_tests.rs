@@ -5,15 +5,21 @@ use std::sync::{
 };
 
 use axum::Router;
+use axum::body::Body;
+use axum::http::Request;
 use serde_json::{Value, json};
 use sglang_processor::{
     ChatFormatter, ChatFormatterOptions, DynamoTokenizer, select_chat_formatter,
 };
 
-use super::test_utils::{app_state, body_json, chunk, intake_core_handle, post_json, server_args};
-use super::{OpenAiChat, routes};
-use crate::message::request::{RequestKind, TokenizeInput};
+use super::test_utils::{body_json, chunk, oneshot, post_json, server_args};
+use super::{AppState, OpenAiChat, routes};
+use crate::api_server::handlers::{CoreConfig, CoreHandle, CoreMetadata};
+use crate::message::config::ServerArgs;
+use crate::message::request::{MmData, RequestKind, TokenizeInput};
 use crate::message::response::ResponseItem;
+use crate::message::types::TokenIds;
+use crate::multi_modality::worker::{MediaError, MmProcessOutput, MmProcessor};
 use crate::tokenizer_manager::wiring::TmEvent;
 
 use super::host_parity as reference;
@@ -28,6 +34,20 @@ struct Intake {
     stops: Vec<String>,
     stop_token_ids: Option<Vec<i64>>,
     ignore_eos: bool,
+    rid: String,
+    cache_salt: Option<String>,
+    extra_key: Option<String>,
+    top_k: i64,
+    max_new_tokens: Option<i64>,
+    bootstrap_room: Option<i64>,
+}
+
+struct NoMedia;
+
+impl MmProcessor for NoMedia {
+    fn process(&self, _input_ids: TokenIds, _mm: MmData) -> Result<MmProcessOutput, MediaError> {
+        unreachable!("forwarded chat must reach generation with text only")
+    }
 }
 
 fn app(
@@ -36,15 +56,24 @@ fn app(
     defaults: &Value,
     lowering: bool,
 ) -> (Router, flume::Receiver<Intake>, Arc<AtomicUsize>) {
-    let formatter = select_chat_formatter(&ChatFormatterOptions {
+    app_with_formatter(
+        fixture_formatter(fixture, source),
+        source,
+        defaults,
+        lowering,
+        None,
+    )
+}
+
+fn fixture_formatter(fixture: &Value, source: &str) -> ChatFormatter {
+    select_chat_formatter(&ChatFormatterOptions {
         tokenizer_path: source.into(),
         model_path: source.into(),
         chat_template: fixture["chat_template_name"].as_str().map(str::to_owned),
         ..Default::default()
     })
     .0
-    .unwrap();
-    app_with_formatter(formatter, source, defaults, lowering, None)
+    .unwrap()
 }
 
 fn app_with_formatter(
@@ -55,7 +84,26 @@ fn app_with_formatter(
     tool_parser: Option<&str>,
 ) -> (Router, flume::Receiver<Intake>, Arc<AtomicUsize>) {
     let tokenizer = Arc::new(DynamoTokenizer::load(source, None).unwrap());
-    app_with_tokenizer(formatter, tokenizer, defaults, lowering, tool_parser)
+    app_with_tokenizer(formatter, tokenizer, defaults, lowering, |args| {
+        args.tool_call_parser = tool_parser.map(str::to_owned);
+    })
+}
+
+fn forwarding_app(
+    fixture: &Value,
+    lowering: bool,
+    configure: impl FnOnce(&mut ServerArgs),
+) -> (Router, flume::Receiver<Intake>, Arc<AtomicUsize>) {
+    app_with_tokenizer(
+        fixture_formatter(fixture, TINY),
+        Arc::new(DynamoTokenizer::load(TINY, None).unwrap()),
+        &Value::Null,
+        lowering,
+        |args| {
+            args.accept_forwarded_prompt_token_ids = true;
+            configure(args);
+        },
+    )
 }
 
 fn app_with_tokenizer(
@@ -63,20 +111,48 @@ fn app_with_tokenizer(
     tokenizer: Arc<DynamoTokenizer>,
     defaults: &Value,
     lowering: bool,
-    tool_parser: Option<&str>,
+    configure: impl FnOnce(&mut ServerArgs),
 ) -> (Router, flume::Receiver<Intake>, Arc<AtomicUsize>) {
-    let (observed, intake) = flume::unbounded();
-    let (core, rx) = intake_core_handle(&server_args());
-    let mut state = app_state(core);
-    let settings = Arc::get_mut(&mut state).unwrap();
-    Arc::make_mut(&mut settings.server_args).tool_call_parser = tool_parser.map(str::to_owned);
+    let mut args = server_args();
+    configure(Arc::make_mut(&mut args));
     if defaults.is_object() {
-        Arc::make_mut(&mut settings.server_args).default_chat_template_kwargs =
+        Arc::make_mut(&mut args).default_chat_template_kwargs =
             serde_json::from_value(defaults.clone()).unwrap();
     }
-    settings.openai_chat = (lowering && formatter.supports_openai_lowering())
-        .then(|| OpenAiChat::new(&settings.server_args, &formatter, tokenizer.clone()));
-    settings.chat_formatter = Some(formatter);
+    let (tx, rx) = flume::unbounded::<TmEvent>();
+    let (observed, intake) = flume::unbounded();
+    let core = CoreHandle::new(
+        tx,
+        flume::unbounded().0,
+        CoreConfig {
+            response_capacity: 8,
+            response_activity: Default::default(),
+            thread_panics: Default::default(),
+            startup_ready: true,
+            is_disaggregation: false,
+            mm_limits: Default::default(),
+            multimodal: args.model_config.is_multimodal,
+            peer_endpoints: vec![],
+            metadata: CoreMetadata::from(args.as_ref()),
+            metrics: None,
+            request_log: None,
+            generate_validator: None,
+            abort_hook: None,
+        },
+    );
+    if args.model_config.is_multimodal {
+        assert!(core.set_mm_processor(Arc::new(NoMedia)));
+    }
+    let state = Arc::new(AppState {
+        core,
+        generation_policy: args.as_ref().into(),
+        openai_chat: (lowering && formatter.supports_openai_lowering())
+            .then(|| OpenAiChat::new(&args, &formatter, tokenizer.clone())),
+        chat_formatter: Some(formatter),
+        generate_hook: None,
+        generate_body_hook: None,
+        server_args: args,
+    });
     let encodes = Arc::new(AtomicUsize::new(0));
     let measured = encodes.clone();
     tokio::spawn(async move {
@@ -105,6 +181,12 @@ fn app_with_tokenizer(
                             stops: generate.sampling_params.stop_strs.clone(),
                             stop_token_ids: generate.sampling_params.stop_token_ids.clone(),
                             ignore_eos: generate.sampling_params.ignore_eos,
+                            rid: request.rid.client_facing().to_owned(),
+                            cache_salt: generate.cache_salt.clone(),
+                            extra_key: generate.extra_key.clone(),
+                            top_k: generate.sampling_params.top_k,
+                            max_new_tokens: generate.sampling_params.max_new_tokens,
+                            bootstrap_room: generate.bootstrap_room,
                         })
                         .unwrap();
                     chunk(request.rid.as_str(), "ok", true)
@@ -241,11 +323,7 @@ async fn python_chat_ids_reach_generation_from_messages_and_from_forwarded_ids()
                     assert_eq!(json!(observed.ids), json!(forwarded_ids));
                     assert!(observed.stops.iter().any(|s| s == "end"));
                     if name == "legacy-bos" {
-                        assert!(
-                            !observed.stops.iter().any(|s| s == "[INST]"),
-                            "pretokenized input_ids must not inject legacy template stops: {:?}",
-                            observed.stops
-                        );
+                        assert!(observed.stops.iter().any(|s| s == "[INST]"));
                     }
                 }
                 let resp = post_json(app, "/generate", json!({"input_ids": forwarded_ids})).await;
@@ -268,72 +346,450 @@ async fn python_chat_ids_reach_generation_from_messages_and_from_forwarded_ids()
 async fn legacy_template_stops_honor_ignore_eos() {
     let fixture = reference::fixture("legacy-bos");
     for lowering in [false, true] {
-        let (app, intake, _) = app(&fixture, TINY, &Value::Null, lowering);
-
-        let resp = post_json(
-            app.clone(),
-            "/v1/chat/completions",
-            json!({
-                "model": "model",
-                "messages": [{"role": "user", "content": "red"}],
-                "ignore_eos": true,
-            }),
-        )
-        .await;
-        assert_eq!(resp.status(), 200, "lowering={lowering}");
-        let observed = intake.try_recv().unwrap();
-        assert!(
-            observed.ignore_eos,
-            "ignore_eos=true must propagate to sampling_params.ignore_eos"
-        );
-        assert!(
-            !observed.stops.iter().any(|s| s == "[INST]"),
-            "ignore_eos=true must skip legacy template stops: {:?}",
-            observed.stops
-        );
-
-        let resp = post_json(
-            app.clone(),
-            "/v1/chat/completions",
-            json!({
-                "model": "model",
-                "messages": [{"role": "user", "content": "red"}],
-                "ignore_eos": false,
-            }),
-        )
-        .await;
-        assert_eq!(resp.status(), 200, "lowering={lowering}");
-        let observed = intake.try_recv().unwrap();
-        assert!(
-            !observed.ignore_eos,
-            "ignore_eos=false must keep sampling_params.ignore_eos=false"
-        );
-        assert!(
-            observed.stops.iter().any(|s| s == "[INST]"),
-            "ignore_eos=false should merge legacy template stops: {:?}",
-            observed.stops
-        );
+        let (app, intake, _) = forwarding_app(&fixture, lowering, |_| {});
+        for mut input in [
+            json!({}),
+            json!({"input_ids": [2, 3]}),
+            json!({"kv_transfer_params": {"prompt_token_ids": [2, 3]}}),
+        ] {
+            input["model"] = "model".into();
+            input["messages"] = json!([{"role": "user", "content": "red"}]);
+            for (stop, client_stops) in [
+                (None, &[][..]),
+                (Some(json!("end")), &["end"]),
+                (Some(json!(["end", "done"])), &["end", "done"]),
+            ] {
+                let mut body = input.clone();
+                if let Some(stop) = stop {
+                    body["stop"] = stop;
+                }
+                for ignore_eos in [false, true] {
+                    body["ignore_eos"] = ignore_eos.into();
+                    let resp = post_json(app.clone(), "/v1/chat/completions", body.clone()).await;
+                    assert_eq!(resp.status(), 200, "{body}: {}", body_json(resp).await);
+                    let observed = intake.try_recv().unwrap();
+                    let mut expected = Vec::new();
+                    if !ignore_eos {
+                        expected.extend(["[INST]", "[/INST]", "<<SYS>>", "<</SYS>>"]);
+                    }
+                    expected.extend_from_slice(client_stops);
+                    assert_eq!(observed.ignore_eos, ignore_eos, "{body}");
+                    assert_eq!(observed.stops, expected, "{body}");
+                }
+            }
+        }
 
         // Invalid `ignore_eos` values (including explicit `null`) must be
         // rejected with 400 rather than ignored or coerced to false.
         for bad in [json!(null), json!("not-a-bool")] {
-            let resp = post_json(
-                app.clone(),
-                "/v1/chat/completions",
-                json!({
+            assert_chat_rejected(
+                &app,
+                &json!({
                     "model": "model",
                     "messages": [{"role": "user", "content": "red"}],
                     "ignore_eos": bad,
                 }),
+                "expected a boolean",
             )
             .await;
-            assert_eq!(resp.status(), 400, "lowering={lowering} ignore_eos={bad}");
-            let err = body_json(resp).await;
-            let msg = err["error"]["message"].as_str().unwrap_or("");
-            assert!(
-                msg.contains("ignore_eos") && msg.contains("expected a boolean"),
-                "lowering={lowering} ignore_eos={bad}: {err}"
-            );
+        }
+        assert!(intake.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn ignored_forwarding_params_render_messages() {
+    let fixture = reference::fixture("shared-jinja");
+    let case = reference::case(&fixture, "checkpoint_verbatim");
+    for lowering in [false, true] {
+        let (app, intake, _) = app(&fixture, TINY, &Value::Null, lowering);
+        for params in [json!({"prompt_token_ids": [2, 3]}), json!("bad")] {
+            let mut body = case["request"].clone();
+            body["model"] = "model".into();
+            body["kv_transfer_params"] = params;
+            let resp = post_json(app.clone(), "/v1/chat/completions", body).await;
+            assert_eq!(resp.status(), 200, "{}", body_json(resp).await);
+            let observed = intake.try_recv().unwrap();
+            assert_eq!(json!(observed.ids), case["token_ids"]);
+            // Only the lowered path encodes ordinary messages before core intake.
+            assert_eq!(observed.pretokenized, lowering);
+        }
+    }
+}
+
+#[tokio::test]
+async fn forwarded_prompt_ids_reach_generation_without_rendering() {
+    let fixture = reference::fixture("shared-jinja");
+    let case = reference::case(&fixture, "checkpoint_verbatim");
+    let ids = json!([0, server_args().model_config.vocab_size - 1, 2]);
+    for lowering in [false, true] {
+        for multimodal in [false, true] {
+            let (app, intake, encodes) = forwarding_app(&fixture, lowering, |args| {
+                args.model_config.is_multimodal = multimodal;
+            });
+            for (mut body, supplied) in [
+                (json!({}), false),
+                (json!({"kv_transfer_params": null}), false),
+                (json!({"kv_transfer_params": {}}), false),
+                (
+                    json!({"kv_transfer_params": {"prompt_token_ids": null, "peer": "x"}}),
+                    false,
+                ),
+                (json!({"input_ids": ids}), true),
+                (
+                    json!({"kv_transfer_params": {"prompt_token_ids": ids, "peer": "x"}}),
+                    true,
+                ),
+                (
+                    json!({"input_ids": ids, "kv_transfer_params": {"prompt_token_ids": ids}}),
+                    true,
+                ),
+            ] {
+                body["model"] = "model".into();
+                body["messages"] = case["request"]["messages"].clone();
+                let before = encodes.load(Ordering::Relaxed);
+                let resp = post_json(app.clone(), "/v1/chat/completions", body.clone()).await;
+                assert_eq!(resp.status(), 200, "{body}: {}", body_json(resp).await);
+                let observed = intake.try_recv().unwrap();
+                if supplied {
+                    assert!(observed.pretokenized, "{body}");
+                    assert_eq!(json!(observed.ids), ids, "{body}");
+                    assert_eq!(encodes.load(Ordering::Relaxed), before, "{body}");
+                } else {
+                    assert_eq!(json!(observed.ids), case["token_ids"], "{body}");
+                    assert_eq!(observed.pretokenized, lowering, "{body}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn lowered_forwarded_prompt_preserves_generation_and_routing_fields() {
+    let fixture = reference::fixture("shared-jinja");
+    let (app, intake, encodes) = forwarding_app(&fixture, true, |args| {
+        args.enable_request_header_overrides = true;
+    });
+    let forwarded = json!({
+        "messages": [{"role": "user", "content": "red"}],
+        "kv_transfer_params": {"prompt_token_ids": [2, 3]},
+    });
+    let mut body = forwarded.clone();
+    body["rid"] = "forwarded-rid".into();
+    body["cache_salt"] = "tenant-a".into();
+    body["extra_key"] = "prefix-a".into();
+    body["top_k"] = 4.into();
+    body["stop_token_ids"] = json!([5, 6]);
+    body["max_tokens"] = 0.into();
+    body["bootstrap_room"] = 700.into();
+    let req = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("x-override-bootstrap-room", "900")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = oneshot(app.clone(), req).await;
+    assert_eq!(resp.status(), 200, "{}", body_json(resp).await);
+    let observed = intake.try_recv().unwrap();
+    assert_eq!(observed.ids, [2, 3]);
+    assert!(observed.pretokenized);
+    assert_eq!(observed.rid, "forwarded-rid");
+    assert_eq!(observed.cache_salt.as_deref(), Some("tenant-a"));
+    assert_eq!(observed.extra_key.as_deref(), Some("prefix-a"));
+    assert_eq!(observed.top_k, 4);
+    assert_eq!(observed.stop_token_ids, Some(vec![5, 6]));
+    assert_eq!(observed.max_new_tokens, Some(0));
+    assert_eq!(observed.bootstrap_room, Some(900));
+
+    let mut unloaded = forwarded.clone();
+    unloaded["lora_path"] = "finance".into();
+    assert_chat_rejected(&app, &unloaded, "LoRA adapter 'finance' is not loaded").await;
+    assert!(intake.is_empty());
+
+    let mut parallel = forwarded;
+    parallel["n"] = 2.into();
+    parallel["bootstrap_host"] = "127.0.0.1".into();
+    parallel["bootstrap_port"] = 8998.into();
+    parallel["bootstrap_room"] = 700.into();
+    let resp = post_json(app, "/v1/chat/completions", parallel).await;
+    assert_eq!(resp.status(), 200, "{}", body_json(resp).await);
+    let mut rooms = Vec::new();
+    for choice in intake.try_iter() {
+        assert_eq!(choice.ids, [2, 3]);
+        assert!(choice.pretokenized);
+        rooms.push(choice.bootstrap_room.unwrap());
+    }
+    rooms.sort_unstable();
+    assert_eq!(rooms, [700, 701]);
+    assert_eq!(encodes.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn forwarded_prompt_ids_survive_continuation_and_tool_choice() {
+    let fixture = reference::fixture("shared-jinja");
+    let continuation = &reference::case(&fixture, "text_parts_continuation")["request"];
+    let mut tool_request = reference::case(&fixture, "schema_valid_object")["request"].clone();
+    tool_request["tool_choice"] = json!("auto");
+    for lowering in [false, true] {
+        let (app, intake, _) = forwarding_app(&fixture, lowering, |args| {
+            args.tool_call_parser = Some("qwen25".into());
+        });
+        for mut body in [continuation.clone(), tool_request.clone()] {
+            body["model"] = "model".into();
+            body["kv_transfer_params"] = json!({"prompt_token_ids": [2, 3]});
+            let resp = post_json(app.clone(), "/v1/chat/completions", body.clone()).await;
+            assert_eq!(resp.status(), 200, "{body}: {}", body_json(resp).await);
+            let observed = intake.try_recv().unwrap();
+            assert!(observed.pretokenized, "{body}");
+            assert_eq!(observed.ids, [2, 3], "{body}");
+        }
+    }
+}
+
+async fn assert_chat_rejected(app: &Router, body: &impl std::fmt::Display, expected: &str) {
+    let req = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = oneshot(app.clone(), req).await;
+    assert_eq!(resp.status(), 400, "{body}");
+    let err = body_json(resp).await;
+    assert!(
+        err.get("error").unwrap_or(&err)["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(expected)),
+        "{body}: {err}"
+    );
+}
+
+#[tokio::test]
+async fn forwarding_preserves_request_validation_and_rejects_invalid_ids() {
+    let fixture = reference::fixture("shared-jinja");
+    let vocab_size = server_args().model_config.vocab_size;
+    let invalid_ids = "prompt_token_ids must be a nonempty list of in-vocabulary integers";
+    for lowering in [false, true] {
+        let (app, intake, _) = forwarding_app(&fixture, lowering, |args| {
+            args.model_config.model_type = Some("minimax_m3_vl".into());
+        });
+        let mut body = json!({"model": "model", "messages": [{"role": "user", "content": "red"}]});
+        for params in [json!("bad"), json!([1]), json!(123)] {
+            body["kv_transfer_params"] = params;
+            assert_chat_rejected(&app, &body, "kv_transfer_params must be an object").await;
+        }
+        for invalid in [
+            json!([]),
+            json!(1),
+            json!([true]),
+            json!([1.0]),
+            json!([-1]),
+            json!(["1"]),
+            json!([1, null]),
+            json!([vocab_size]),
+        ] {
+            body["kv_transfer_params"] = json!({"prompt_token_ids": invalid});
+            assert_chat_rejected(&app, &body, invalid_ids).await;
+        }
+        body["kv_transfer_params"] = json!({"prompt_token_ids": [3]});
+        for (field, value, expected) in [
+            (
+                "input_ids",
+                json!(false),
+                "input_ids must be an array of integers",
+            ),
+            ("input_ids", json!([]), "input_ids cannot be empty"),
+            (
+                "input_ids",
+                json!([2]),
+                "input_ids and forwarded prompt_token_ids differ",
+            ),
+            ("messages", json!([]), "messages cannot be empty"),
+            (
+                "chat_template_kwargs",
+                json!({"chat_template": "{{ messages }}"}),
+                "Request-supplied chat_template is not allowed.",
+            ),
+            (
+                "web_search_options",
+                json!({}),
+                "audio, prediction, web search, and multimodal inputs are not supported",
+            ),
+            (
+                "audio",
+                json!({"voice": "alloy", "format": "wav"}),
+                "audio, prediction, web search, and multimodal inputs are not supported",
+            ),
+            (
+                "prediction",
+                json!({"type": "content", "content": "hi"}),
+                "audio, prediction, web search, and multimodal inputs are not supported",
+            ),
+            (
+                "mm_processor_kwargs",
+                json!({}),
+                "audio, prediction, web search, and multimodal inputs are not supported",
+            ),
+            (
+                "modalities",
+                json!(["text", "audio"]),
+                "audio, prediction, web search, and multimodal inputs are not supported",
+            ),
+            (
+                "functions",
+                json!([{"name": "ping", "parameters": {}}]),
+                "deprecated function_call/functions are not supported",
+            ),
+            (
+                "function_call",
+                json!("none"),
+                "deprecated function_call/functions are not supported",
+            ),
+            (
+                "reasoning_effort",
+                json!("ultra"),
+                "reasoning_effort must be one of",
+            ),
+            (
+                "model",
+                json!("model:adapter"),
+                if lowering {
+                    "LoRA adapter 'adapter' is not loaded"
+                } else {
+                    "asks for LoRA adapter"
+                },
+            ),
+            ("n", json!(0), "n must be at least 1"),
+        ] {
+            let mut invalid = body.clone();
+            invalid[field] = value;
+            assert_chat_rejected(&app, &invalid, expected).await;
+        }
+        assert!(intake.is_empty());
+        // `max_tokens: 0` is valid in both typed and lowered chat (Python parity).
+        let mut zero_limit = body.clone();
+        zero_limit["max_tokens"] = json!(0);
+        let resp = post_json(app.clone(), "/v1/chat/completions", zero_limit).await;
+        assert_eq!(
+            resp.status(),
+            200,
+            "max_tokens=0: {}",
+            body_json(resp).await
+        );
+        let observed = intake.try_recv().unwrap();
+        assert_eq!(observed.ids, [3]);
+        assert_eq!(observed.max_new_tokens, Some(0));
+
+        // Lowered chat preserves its own tool-without-parser admission instead of
+        // downgrading valid forwarded IDs to the stricter typed handler.
+        let mut tools_without_parser = body.clone();
+        tools_without_parser["tools"] = json!([{"type": "function", "function": {"name": "ping"}}]);
+        if lowering {
+            let resp = post_json(app.clone(), "/v1/chat/completions", tools_without_parser).await;
+            assert_eq!(resp.status(), 200, "tools: {}", body_json(resp).await);
+            assert_eq!(intake.try_recv().unwrap().ids, [3]);
+        } else {
+            assert_chat_rejected(
+                &app,
+                &tools_without_parser,
+                "tool calls require --tool-call-parser",
+            )
+            .await;
+        }
+        assert!(intake.is_empty());
+    }
+    for (vocab, id, expected) in [
+        (0, "0", "invalid vocabulary size"),
+        (u64::MAX, "4294967296", invalid_ids),
+        (u64::MAX, "18446744073709551616", invalid_ids),
+    ] {
+        // Keep the integer literal intact through HTTP, including values above u64::MAX.
+        let body = r#"{"model":"model","messages":[{"role":"user","content":"red"}],
+            "kv_transfer_params":{"prompt_token_ids":[TOKEN_ID]}}"#
+            .replace("TOKEN_ID", id);
+        for lowering in [false, true] {
+            let (app, intake, _) = forwarding_app(&fixture, lowering, |args| {
+                args.model_config.vocab_size = vocab;
+            });
+            assert_chat_rejected(&app, &body, expected).await;
+            assert!(intake.is_empty());
+        }
+    }
+    // Python oracle phase order: missing/non-array/empty `messages` fails before
+    // `kv_transfer_params`, and top-level `input_ids` mismatch fails before media inspection.
+    for lowering in [false, true] {
+        let (app, intake, _) = forwarding_app(&fixture, lowering, |_| {});
+        for params in [json!("bad"), json!({"prompt_token_ids": []})] {
+            assert_chat_rejected(
+                &app,
+                &json!({
+                    "model": "model",
+                    "messages": [],
+                    "kv_transfer_params": params,
+                }),
+                "messages cannot be empty",
+            )
+            .await;
+            assert_chat_rejected(
+                &app,
+                &json!({
+                    "model": "model",
+                    "kv_transfer_params": params,
+                }),
+                "missing field `messages`",
+            )
+            .await;
+            assert_chat_rejected(
+                &app,
+                &json!({
+                    "model": "model",
+                    "messages": null,
+                    "kv_transfer_params": params,
+                }),
+                "invalid type: null, expected a sequence",
+            )
+            .await;
+        }
+        assert_chat_rejected(
+            &app,
+            &json!({
+                "model": "model",
+                "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}],
+                "input_ids": [2],
+                "kv_transfer_params": {"prompt_token_ids": [1]},
+            }),
+            "input_ids and forwarded prompt_token_ids differ",
+        )
+        .await;
+        assert!(intake.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn forwarded_prompt_ids_reject_media_on_text_and_multimodal_servers() {
+    let fixture = reference::fixture("shared-jinja");
+    for lowering in [false, true] {
+        for multimodal in [false, true] {
+            let (app, intake, _) = forwarding_app(&fixture, lowering, |args| {
+                args.model_config.is_multimodal = multimodal;
+            });
+            for kind in [
+                "image_url",
+                "video_url",
+                "audio_url",
+                "input_image",
+                "input_audio",
+                "file",
+            ] {
+                let body = json!({
+                    "model": "model",
+                    "messages": [{"role": "user", "content": [{"type": kind}]}],
+                    "kv_transfer_params": {"prompt_token_ids": [1]},
+                });
+                assert_chat_rejected(
+                    &app,
+                    &body,
+                    "forwarded prompt_token_ids cannot be combined with media content",
+                )
+                .await;
+            }
             assert!(intake.is_empty());
         }
     }
@@ -422,7 +878,7 @@ async fn tool_schema_patterns_are_validated_on_raw_and_pretokenized_chat() {
             kimi_tok.clone(),
             &Value::Null,
             lowering,
-            Some("kimi_k3"),
+            |args| args.tool_call_parser = Some("kimi_k3".into()),
         );
         let regex_case = reference::case(&fixture, "schema_pattern_declines");
         let mut body = regex_case["request"].clone();
@@ -760,13 +1216,14 @@ async fn empty_input_ids_returns_400_and_token_id_stops_keep_upstream_behavior()
 #[tokio::test]
 async fn tokenize_always_uses_tokenizer_pool_even_with_lowering_enabled() {
     let fixture = reference::fixture("shared-jinja");
-    let (app, intake, encodes) = app(&fixture, TINY, &Value::Null, true);
+    let (app, intake, encodes) = forwarding_app(&fixture, true, |_| {});
     let resp = post_json(
         app,
         "/v1/tokenize",
         json!({
             "model": "model",
             "messages": [{"role": "user", "content": "red"}],
+            "kv_transfer_params": {"prompt_token_ids": [2, 3]},
         }),
     )
     .await;
