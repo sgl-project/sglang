@@ -1,161 +1,236 @@
-"""Unit tests for the all-reduce tune table that the server reads from the tuner's champions CSV."""
+"""CPU tests of the server side of the all-reduce tuner: the JSON table and the map from size to backend."""
 
-import logging
+import contextlib
+import json
 import os
 import tempfile
 import unittest
 from unittest import mock
 
-from sglang.srt.distributed.device_communicators import allreduce_tune_table
+import torch
+
+from sglang.auto_tune.all_reduce_backends import AllReduceBackend
+from sglang.srt.distributed.device_communicators import (
+    allreduce_tune_table,
+    tuned_allreduce,
+)
 from sglang.srt.distributed.device_communicators.allreduce_tune_table import (
-    load_allreduce_tune_table,
+    load_tune_table,
 )
-from sglang.srt.distributed.device_communicators.tuned_allreduce import (
-    _collective_method,
-    _TableSpec,
-)
+from sglang.srt.distributed.device_communicators.tuned_allreduce import TunedAllReduce
+from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
-AITER_CAR = "aiter.dist.device_communicators.custom_all_reduce.CustomAllreduce"
-PYNCCL = "sglang.srt.distributed.device_communicators.pynccl.PyNcclCommunicator"
-FLY = "aiter.ops.flydsl.quick_allreduce.FlyQuickAllReduce"
-QUICK = "sglang.srt.distributed.device_communicators.quick_all_reduce.QuickAllReduce"
-HEADER = "size,champion,timing_champion,runner_up,timing_runner_up\n"
-SETUP_HEADER = HEADER.rstrip() + ",gain_pct,tp_size,gfx,partition,aiter_pin,qr_quant,qr_cast_bf16_to_fp16,fly_algorithm\n"
+SMALL, LARGE = "pkg.Small", "pkg.Large@int8"
 
 
-class TestAllreduceTuneTable(CustomTestCase):
+def summary(mode="eager", champions=((64, SMALL), (1024, LARGE)), **changes):
+    """A ``summary_<mode>.json`` as the tuner writes it."""
+    return {
+        "metadata": {
+            "mode": mode,
+            "tp_size": "8",
+            "architecture": "gfx950",
+            "fly_algorithm": "mesh",
+        },
+        "champions_by_size": [
+            {"size": size, "champion": name, "champion_us": 1.0}
+            for size, name in champions
+        ],
+        "openers": {
+            name: {
+                "qualname": name.split("@")[0],
+                "method": "all_reduce",
+                "methods": ["all_reduce"],
+                "quant_suffix": "",
+                "quant": "FP",
+                "lift_cap": False,
+                "cast_bf16_to_fp16": True,
+                "quant_env": "",
+                "cast_env": "",
+            }
+            for _, name in champions
+        },
+        "notes": [],
+        **changes,
+    }
+
+
+class Scaled(AllReduceBackend):
+    """Multiplies by its factor and logs what happens to it."""
+
+    def __init__(self, params, factor, log):
+        super().__init__(mock.Mock(spec=["close"]), params)
+        self.factor, self.log = factor, log
+
+    def _check(self, tensor):
+        return "takes bf16 only" if tensor.dtype != torch.bfloat16 else None
+
+    def _reduce(self, tensor):
+        return tensor * self.factor
+
+    def prepare(self, sizes=None):
+        self.log.append(("prepare", self.name, sizes))
+
+    @contextlib.contextmanager
+    def capture(self):
+        self.log.append(("enter", self.name))
+        yield
+        self.log.append(("exit", self.name))
+
+    def close(self):
+        self.log.append(("close", self.name))
+
+
+class TableTestCase(CustomTestCase):
     def setUp(self):
-        allreduce_tune_table._LOAD_CACHE.clear()
-        self.dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.dir.cleanup)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        patcher = mock.patch.object(
+            allreduce_tune_table, "_architecture", return_value="gfx950"
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-    def write(self, text, name="champions_eager.csv"):
-        path = os.path.join(self.dir.name, name)
-        with open(path, "w") as fh:
-            fh.write(text)
+    def write(self, payload, name="summary.json"):
+        path = os.path.join(self.dir, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
         return path
 
-    def test_rows_come_from_the_size_and_champion_columns(self):
-        path = self.write(
-            HEADER + f"262144,{PYNCCL},14.2,{AITER_CAR},15.1\n" f"16384,{AITER_CAR},3.9,{PYNCCL},4.4\n"
+
+class LoadTest(TableTestCase):
+    def refused(self, payload, *reasons):
+        with self.assertLogs(allreduce_tune_table.logger, "WARNING") as logs:
+            self.assertIsNone(load_tune_table(self.write(payload), 8, "eager"))
+        for reason in reasons:
+            self.assertIn(reason, logs.output[0])
+
+    def test_rows_are_sorted_and_carry_their_openers(self):
+        payload = summary(champions=((1024, LARGE), (64, SMALL)))
+        table = load_tune_table(self.write(payload), 8, "eager")
+        self.assertEqual(table.rows, ((64, SMALL), (1024, LARGE)))
+        self.assertEqual(table.openers, payload["openers"])
+        self.assertEqual(table.fly_algorithm, "mesh")
+
+    def test_an_unset_path_is_no_table(self):
+        self.assertIsNone(load_tune_table(None, 8, "eager"))
+
+    def test_a_table_measured_elsewhere_is_refused(self):
+        other = summary(mode="graph")
+        other["metadata"].update(tp_size="4", architecture="gfx942")
+        self.refused(
+            other,
+            "mode graph, not eager",
+            "tp_size 4, not 8",
+            "architecture gfx942, not gfx950",
         )
-        table = load_allreduce_tune_table(path, 8, "eager")
-        self.assertEqual([(r.size_bytes, r.champion) for r in table.rows], [(16384, AITER_CAR), (262144, PYNCCL)])
-        self.assertEqual(table.champions(), (AITER_CAR, PYNCCL))
 
-    def test_a_size_uses_the_largest_measured_size_that_does_not_exceed_it(self):
-        path = self.write(HEADER + f"16384,{AITER_CAR},1,,\n262144,{PYNCCL},1,,\n2097152,{FLY},1,,\n")
-        table = load_allreduce_tune_table(path, 8, "eager")
-        self.assertEqual(table.champion_for(1024, "torch.bfloat16"), AITER_CAR)  # below every row: the smallest row
-        self.assertEqual(table.champion_for(262143, "torch.bfloat16"), AITER_CAR)
-        self.assertEqual(table.champion_for(262144, "torch.bfloat16"), PYNCCL)
-        self.assertEqual(table.champion_for(10**9, "torch.float16"), FLY)  # the CSV has no dtype: every dtype matches
+    def test_a_table_without_openers_asks_for_a_new_tuning_run(self):
+        payload = summary()
+        del payload["openers"]
+        self.refused(payload, SMALL, LARGE, "run the tuner again")
 
-    def test_a_class_timed_at_two_regimes_is_two_champions_with_their_codecs(self):
-        path = self.write(HEADER + f"16384,{QUICK}@INT4,1,,\n262144,{QUICK}@FP,1,,\n1048576,{FLY},1,,\n")
-        table = load_allreduce_tune_table(path, 8, "eager")
-        self.assertEqual(table.champion_for(16384, "torch.bfloat16"), f"{QUICK}@INT4")
-        self.assertEqual(table.champion_for(262144, "torch.bfloat16"), f"{QUICK}@FP")
-        specs = [_TableSpec(champion) for champion in table.champions()]
+    def test_a_file_that_is_no_summary_is_refused(self):
+        self.refused({"champions": []}, "not a summary_<mode>.json")
+        self.refused([], "not a summary_<mode>.json")
+        self.refused(summary(champions=()), "no champions")
+        with self.assertLogs(allreduce_tune_table.logger, "WARNING"):
+            self.assertIsNone(load_tune_table(self.dir + "/missing", 8, "eager"))
+
+
+class TunedAllReduceTest(TableTestCase):
+    def setUp(self):
+        super().setUp()
+        self.log, self.opened, self.unopenable = [], [], set()
+        self.capturing = False
+        for target, name, value in (
+            (tuned_allreduce, "open_backend", self.open_backend),
+            (tuned_allreduce, "agree", lambda ok, group: ok),
+            (torch.cuda, "is_current_stream_capturing", lambda: self.capturing),
+        ):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def open_backend(self, params, cpu_group, device, algorithm):
+        self.opened.append(params["qualname"])
+        if params["qualname"] in self.unopenable:
+            return None, "no such class"
+        return Scaled(params, len(self.opened) + 1, self.log), ""
+
+    def tuned(self, eager=None, graph=None, group_name="tp"):
+        environment = {}
+        if eager is not None:
+            environment["SGLANG_TUNED_EAGER_CONFIG"] = self.write(eager, "e.json")
+        if graph is not None:
+            environment["SGLANG_TUNED_GRAPH_CONFIG"] = self.write(graph, "g.json")
+        with mock.patch.dict(os.environ, environment):
+            return TunedAllReduce.from_env(group_name, 8, None, torch.device("cpu"))
+
+    @staticmethod
+    def message(nbytes):
+        return torch.ones(nbytes // 2, dtype=torch.bfloat16)
+
+    def factor(self, tuned, nbytes):
+        self.assertTrue(tuned.accepts(self.message(nbytes)))
+        return tuned.call(self.message(nbytes))[0].item()
+
+    def test_a_size_runs_the_largest_measured_size_below_it(self):
+        tuned = self.tuned(summary())
+        for nbytes, factor in ((16, 2), (64, 2), (1022, 2), (1024, 3), (1 << 20, 3)):
+            self.assertEqual(self.factor(tuned, nbytes), factor, nbytes)
+
+    def test_champions_are_compiled_for_any_size_before_the_first_call(self):
+        self.tuned(summary())
         self.assertEqual(
-            [(spec.class_name, spec.regime) for spec in specs], [(QUICK, "INT4"), (QUICK, "FP"), (FLY, None)]
+            self.log, [("prepare", "pkg.Small", None), ("prepare", "pkg.Large", None)]
         )
 
-    def test_a_file_without_the_champion_column_or_without_rows_is_refused(self):
-        self.assertIsNone(load_allreduce_tune_table(self.write("size,winner\n1024,x\n"), 8, "eager"))
-        allreduce_tune_table._LOAD_CACHE.clear()
-        self.assertIsNone(load_allreduce_tune_table(self.write(HEADER), 8, "eager"))
+    def test_the_graph_table_serves_captured_calls_only(self):
+        tuned = self.tuned(graph=summary("graph"))
+        self.assertFalse(tuned.accepts(self.message(64)))
+        self.capturing = True
+        self.assertEqual(self.factor(tuned, 64), 2)
 
-    def test_a_broken_row_is_skipped_and_the_others_are_kept(self):
-        path = self.write(HEADER + f"abc,{PYNCCL},1,,\n1024,,1,,\n2048,{AITER_CAR},1,,\n")
-        with self.assertLogs(allreduce_tune_table.logger, level=logging.WARNING) as logs:
-            table = load_allreduce_tune_table(path, 8, "eager")
-        self.assertEqual([r.champion for r in table.rows], [AITER_CAR])
-        self.assertEqual(len(logs.records), 2)
+    def test_a_champion_of_both_tables_is_opened_once_and_captured_once(self):
+        tuned = self.tuned(summary(), summary("graph", champions=((64, SMALL),)))
+        self.assertEqual(self.opened, ["pkg.Small", "pkg.Large"])
+        self.log.clear()
+        with tuned.capture():
+            self.assertEqual(self.log, [("enter", "pkg.Small"), ("enter", "pkg.Large")])
+        tuned.close()
+        self.assertEqual(self.log[-2:], [("close", "pkg.Small"), ("close", "pkg.Large")])  # fmt: skip
 
-    def test_missing_file_and_unset_path_keep_the_built_in_order(self):
-        self.assertIsNone(load_allreduce_tune_table(None, 8, "eager"))
-        self.assertIsNone(load_allreduce_tune_table(os.path.join(self.dir.name, "nope.csv"), 8, "eager"))
+    def test_a_declined_tensor_or_an_unopened_champion_keeps_the_built_in_order(self):
+        self.unopenable = {"pkg.Large"}
+        tuned = self.tuned(summary())
+        self.assertFalse(tuned.accepts(torch.ones(16)))  # float32
+        self.assertTrue(tuned.accepts(self.message(64)))
+        self.assertFalse(tuned.accepts(self.message(1024)))
 
-    def test_the_mode_is_read_from_the_file_name_and_a_mismatch_only_warns(self):
-        path = self.write(HEADER + f"1024,{AITER_CAR},1,,\n", name="champions_graph.csv")
-        with self.assertLogs(allreduce_tune_table.logger, level=logging.WARNING):
-            table = load_allreduce_tune_table(path, 8, "eager")
-        self.assertEqual(table.mode, "graph")
-        self.assertEqual(len(table.rows), 1)
+    def test_a_group_that_was_not_measured_opens_nothing(self):
+        self.assertIsNone(self.tuned(summary(), group_name="pp"))
+        self.assertIsNone(self.tuned())
+        self.assertEqual(self.opened, [])
 
-    def setup_row(self, tp="8", gfx="gfx950", quant="INT4", cast="0", fly="ring"):
-        return f"1024,{FLY},1,{AITER_CAR},2,50,{tp},{gfx},SPX,90596736,{quant},{cast},{fly}\n"
+    def test_a_table_another_rank_could_not_read_is_not_opened(self):
+        with mock.patch.object(tuned_allreduce, "agree", lambda ok, group: False):
+            self.assertIsNone(self.tuned(summary()))
+        self.assertEqual(self.opened, [])
 
-    def test_the_recorded_setup_is_kept_beside_the_class_names(self):
-        path = self.write(SETUP_HEADER + self.setup_row())
-        with mock.patch.object(allreduce_tune_table, "_current_gfx", return_value="gfx950"):
-            table = load_allreduce_tune_table(path, 8, "eager")
-        self.assertEqual(
-            (table.tp_size, table.qr_quant, table.qr_cast_bf16_to_fp16, table.fly_algorithm), (8, "INT4", False, "ring")
-        )
-
-    def test_a_table_for_another_tp_size_or_gpu_architecture_is_refused(self):
-        with mock.patch.object(allreduce_tune_table, "_current_gfx", return_value="gfx950"):
-            self.assertIsNone(load_allreduce_tune_table(self.write(SETUP_HEADER + self.setup_row(tp="4")), 8, "eager"))
-            allreduce_tune_table._LOAD_CACHE.clear()
-            other = self.write(SETUP_HEADER + self.setup_row(gfx="gfx942"), name="champions_graph.csv")
-            self.assertIsNone(load_allreduce_tune_table(other, 8, "graph"))
-        allreduce_tune_table._LOAD_CACHE.clear()
-        with mock.patch.object(allreduce_tune_table, "_current_gfx", return_value=""):  # unknown here: not checked
-            self.assertIsNotNone(load_allreduce_tune_table(other, 8, "graph"))
-
-    def test_a_table_without_the_setup_columns_uses_the_defaults(self):
-        table = load_allreduce_tune_table(self.write(HEADER + f"1024,{FLY},1,,\n"), 8, "eager")
-        self.assertEqual((table.tp_size, table.qr_quant, table.qr_cast_bf16_to_fp16, table.fly_algorithm), (None, None, None, "mesh"))
-
-    def test_an_unknown_fly_schedule_opens_as_mesh_and_a_bad_number_refuses_the_table(self):
-        with mock.patch.object(allreduce_tune_table, "_current_gfx", return_value=""):
-            table = load_allreduce_tune_table(self.write(SETUP_HEADER + self.setup_row(fly="spiral")), 8, "eager")
-            self.assertEqual(table.fly_algorithm, "mesh")
-            allreduce_tune_table._LOAD_CACHE.clear()
-            self.assertIsNone(load_allreduce_tune_table(self.write(SETUP_HEADER + self.setup_row(tp="eight")), 8, "eager"))
-
-
-class TestCollectiveMethod(CustomTestCase):
-    """The CSV names a class only, so the server must pick the collective the tuner timed."""
-
-    def test_precedence_follows_the_tuner(self):
-        class Quick:
-            def quick_all_reduce(self): ...
-            def all_reduce(self): ...
-
-        class Custom:
-            def custom_all_reduce(self): ...
-            def all_reduce(self): ...
-
-        class Outplace:
-            def outplace_all_reduce(self): ...
-            def all_reduce(self): ...
-
-        class Plain:
-            def all_reduce(self): ...
-
-        class FlyLike:
-            def allreduce(self): ...
-
-        class QuickAllReduceInt4:
-            def all_reduce(self): ...
-
-        class Nothing:
-            pass
-
-        self.assertEqual(_collective_method(Quick), "quick_all_reduce")
-        self.assertEqual(_collective_method(Custom), "custom_all_reduce")
-        self.assertEqual(_collective_method(Outplace), "outplace_all_reduce")
-        self.assertEqual(_collective_method(Plain), "all_reduce")
-        self.assertEqual(_collective_method(FlyLike), "allreduce")
-        self.assertEqual(_collective_method(QuickAllReduceInt4), "allreduce")
-        self.assertEqual(_collective_method(Nothing), "")
+    def test_the_group_calls_the_backend_of_the_size(self):
+        group = GroupCoordinator.__new__(GroupCoordinator)
+        group.pynccl_comm = None
+        group.tuned_ar = self.tuned(summary())
+        inp = self.message(1024)
+        self.assertEqual(group._resolve_outplace_all_reduce_method(inp), "tuned")
+        out = group._all_reduce_out_place(inp, "tuned")
+        self.assertTrue(torch.equal(out, inp * 3))
 
 
 if __name__ == "__main__":
