@@ -258,7 +258,7 @@ class HiDreamO1Attention(nn.Module):
             or mask.dtype != q.dtype
             or self.attn.allow_cudnn_sdp
             or torch.compiler.is_compiling()
-            or torch.cuda.get_device_capability(q.device) != (10, 0)
+            or torch.cuda.get_device_capability(q.device) not in ((10, 0), (10, 3))
             or not torch.backends.cuda.mem_efficient_sdp_enabled()
             or torch.backends.cuda.cudnn_sdp_enabled()
         ):
