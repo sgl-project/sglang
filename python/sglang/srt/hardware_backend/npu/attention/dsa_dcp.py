@@ -17,6 +17,15 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
+def _pad_bf16_query_heads(q_nope, q_rope):
+    # BF16 SFA accepts 1–64 or 128 heads. Kimi K3.1 can present 96 under DCP.
+    num_heads = q_nope.shape[1]
+    if 64 < num_heads < 128:
+        padding = (0, 0, 0, 128 - num_heads)
+        return F.pad(q_nope, padding), F.pad(q_rope, padding)
+    return q_nope, q_rope
+
+
 def forward_dcp_sparse_attention(
     *,
     q_nope: torch.Tensor,
@@ -83,12 +92,7 @@ def forward_dcp_sparse_attention(
     kwargs["actual_seq_lengths_query"] = actual_seq_lengths_query
     num_heads = q_nope.shape[1]
     if fp8_attention is None:
-        # The BF16 kernel accepts 1–64 or 128 MLA query heads. Kimi K3.1
-        # gathers 96 heads when the DCP group spans its attention TP group.
-        if 64 < num_heads < 128:
-            padding = (0, 0, 0, 128 - num_heads)
-            q_nope = F.pad(q_nope, padding)
-            q_rope = F.pad(q_rope, padding)
+        q_nope, q_rope = _pad_bf16_query_heads(q_nope, q_rope)
         attn_out, softmax_max, softmax_sum = sparse_flash_attention(
             query=q_nope,
             key=k_nope,
@@ -163,6 +167,8 @@ def _forward_dcp_int8_sparse_attention(
     # Keep shapes static, including empty ranks, without a device-to-host check.
     selected_indices[:, 0] = torch.where(empty, 0, selected_indices[:, 0])
     endpoints = torch.arange(1, count + 1, device=q_nope.device, dtype=torch.int32)
+    num_heads = q_nope.shape[1]
+    q_nope, q_rope = _pad_bf16_query_heads(q_nope, q_rope)
     out, maxima, sums = sparse_flash_attention(
         query=q_nope.contiguous(),
         key=key,
@@ -181,6 +187,9 @@ def _forward_dcp_int8_sparse_attention(
         return_softmax_lse=True,
     )
     lse = (maxima.float() + sums.float().log()).permute(1, 0, 2).reshape(count, -1)
+    if out.shape[1] != num_heads:
+        out = out[:, :num_heads]
+        lse = lse[:, :num_heads]
     return out.masked_fill(empty[:, None, None], 0), lse.masked_fill(
         empty[:, None], -float("inf")
     )
