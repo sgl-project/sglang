@@ -956,8 +956,9 @@ class TestRealKvHash:
 
     def test_multi_source_real_kv_fold_order_matters(self) -> None:
         """Two sources folded in reverse order yields a different real_kv_hash (fold is ordered)."""
+        # One row per canary slot, as in serving; the XPU op rejects a pool smaller than the canary buffer.
         sources_a = make_real_kv_sources(
-            count=2, num_bytes_per_token=16, num_slots=8, device=_DEVICE
+            count=2, num_bytes_per_token=16, num_slots=16, device=_DEVICE
         )
         sources_b = tuple(reversed(sources_a))
 
@@ -1104,7 +1105,7 @@ class TestMisc:
 
     @pytest.mark.skipif(
         _DEVICE.type != "cuda",
-        reason="CUDA JIT path only; other devices use the torch reference",
+        reason="patches the CUDA JIT module, which other devices never load",
     )
     def test_disabled_assert_inputs_passes_none_to_cuda(self) -> None:
         """Disabled input assertions pass None instead of dummy tensors."""
