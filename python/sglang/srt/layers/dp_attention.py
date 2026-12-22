@@ -29,6 +29,7 @@ from sglang.srt.layers.attn_tp_push_comm import (
     push_all_gather_into_tensor,
     push_reduce_scatter_tensor,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     derive_attention_ranks,
     derive_attn_tp_size,
@@ -451,7 +452,14 @@ def ascend_allgather_row_sizes_for_batch(
             return getattr(metadata, "per_rank_actual_token", None)
         return None
 
-    if parallel.attn_cp_size != 1 or parallel.attn_dp_size == 1:
+    if parallel.attn_cp_size != 1:
+        return None
+    if parallel.attn_dp_size == 1 and (
+        # Without a TP split, each rank may hold the full MoE input.
+        not use_tp_attn_a2a_scatter
+        # EXTEND is regular prefill. We know the padded row count before the TP split.
+        or forward_batch.forward_mode != ForwardMode.EXTEND
+    ):
         return None
     dp_rows = forward_batch.global_num_tokens_padded_cpu
     if dp_rows is None or len(dp_rows) != parallel.attn_dp_size:
@@ -580,7 +588,7 @@ def multimodal_encoder_runs_here() -> bool:
     Adaptive dispatch is the exception on the first of those: it keeps the
     requests it does not send to the encoder, and forwards the tower for them.
     """
-    from sglang.srt.runtime_context import get_disagg
+    from sglang.srt.runtime_context import get_disagg, is_pure_pd_decode
 
     disagg = get_disagg()
     offloaded_to_an_encoder_instance = (
@@ -589,7 +597,7 @@ def multimodal_encoder_runs_here() -> bool:
     return not (
         offloaded_to_an_encoder_instance
         or disagg.language_model_only
-        or disagg.disaggregation_mode == "decode"
+        or is_pure_pd_decode()
     )
 
 
