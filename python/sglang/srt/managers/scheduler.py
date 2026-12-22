@@ -1528,14 +1528,15 @@ class Scheduler(
             return None
         now = time.perf_counter()
         overdue = 0
-        # Queue order (FCFS) is arrival order; count the overdue head.
+        counting = True
+        # Queue order (FCFS) is arrival order: stamp every newcomer, count the
+        # overdue head.
         for req in self.waiting_queue:
             t0 = getattr(req, "_bounded_wait_t0", None)
             if t0 is None:
                 t0 = req._bounded_wait_t0 = now
-            if now - t0 < self.bounded_wait_s:
-                break
-            overdue += 1
+            counting = counting and now - t0 >= self.bounded_wait_s
+            overdue += int(counting)
         # Ranks sharing a queue hold the same queue and batch but not the same
         # clock: agree on the count so they admit the same requests.
         group = self.dp_tp_cpu_group
