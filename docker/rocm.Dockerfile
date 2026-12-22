@@ -1376,19 +1376,15 @@ RUN if [ "$BUILD_TRITON" = "1" ] || [ "$BUILD_UTLX" = "1" ]; then \
      && python3 -c "import torch; from importlib.metadata import version; v = version('triton'); k = version('triton-kernels'); assert torch.version.hip is not None, torch.__version__; print(f'[Triton] ROCm Torch {torch.__version__}, Triton {v}, triton-kernels {k}')"; \
     fi
 
-# gfx942-rocm1000 keeps the SDK's Triton wheel (BUILD_TRITON=0), and AMD's ROCm 10
-# index has no triton-kernels wheel. The gfx942 MXFP4 MoE (W4A16) path imports
-# triton_kernels, so install it from the revision of ROCM1000_TRITON_OVERRIDE_VERSION;
-# bump the two together.
-ARG ROCM1000_TRITON_KERNELS_COMMIT="669b31acc1dd1b3fd93286afd5db67f65d9f7557"
-RUN if [ "${GPU_ARCH}" = "gfx942-rocm1000" ]; then \
-        pip install --no-cache-dir --no-deps "git+https://github.com/triton-lang/triton.git@${ROCM1000_TRITON_KERNELS_COMMIT}#subdirectory=python/triton_kernels" \
-        && python3 -c "from importlib.metadata import version; t = version('triton'); assert 'git${ROCM1000_TRITON_KERNELS_COMMIT}'.startswith(t.split('+')[1].split('.')[0]), t; print('[Triton] triton', t, 'triton_kernels', version('triton_kernels'))"; \
-    fi
-
 # After the swap above torch still Requires-Dist the Triton it shipped with
 # (triton-rocm on rocm724), so pip cannot resolve anything that depends on torch.
 RUN case "${GPU_ARCH}" in *-rocm724|gfx950-rocm1000|gfx1250-rocm1010) python3 -c "import pathlib,re,importlib.metadata as m; p=pathlib.Path(m.distribution('torch')._path)/'METADATA'; v=m.version('triton'); t,n=re.subn(r'^Requires-Dist: (?:triton|triton-rocm)==[^\s;]+', 'Requires-Dist: triton=='+v, p.read_text(), count=1, flags=re.M); assert n==1, n; p.write_text(t)" ;; esac
+
+# AMD's ROCm 10 index has no triton-kernels wheel, which the gfx942 MXFP4 MoE needs.
+RUN if [ "${GPU_ARCH}" = "gfx942-rocm1000" ]; then \
+        v="$(python3 -c "from importlib.metadata import version; print(version('triton').split('+')[0])")" \
+        && pip install --no-cache-dir --no-deps "git+https://github.com/triton-lang/triton.git@v${v}#subdirectory=python/triton_kernels"; \
+    fi
 
 # -----------------------
 # uTLX (standalone TLX) for sglang's TLX kernels, built with BUILD_UTLX=1 on
