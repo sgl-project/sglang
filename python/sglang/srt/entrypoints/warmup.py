@@ -93,6 +93,7 @@ async def whisper_autodetect(
                 "max_new_tokens": 4,
                 "temperature": 0,
                 "regex": regex,
+                "regex_allow_special_tokens": True,
                 "skip_special_tokens": False,
                 "spaces_between_special_tokens": False,
                 FUSED_AUTODETECT_FLAG: True,

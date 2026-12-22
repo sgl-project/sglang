@@ -176,6 +176,8 @@ class WhisperAdapter(TranscriptionAdapter):
             "regex": (
                 WHISPER_AUTODETECT_TS_REGEX if ts_variant else WHISPER_AUTODETECT_REGEX
             ),
+            # Whisper auto-detect regexes match literal special tokens (<|lang|>, etc.).
+            "regex_allow_special_tokens": True,
             "skip_special_tokens": False,
             # parse_fused_output matches a zero-space forced prefix
             # (``<|en|><|transcribe|><|notimestamps|>`` glued together).

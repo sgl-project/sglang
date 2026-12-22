@@ -290,8 +290,14 @@ class BaseGrammarBackend:
     def dispatch_regex(self, key_string: str) -> BaseGrammarObject:
         return self._not_supported("regex", key_string)
 
+    def dispatch_full_vocab_regex(self, key_string: str) -> BaseGrammarObject:
+        return self.dispatch_regex(key_string)
+
     def dispatch_ebnf(self, key_string: str) -> BaseGrammarObject:
         return self._not_supported("ebnf", key_string)
+
+    def dispatch_full_assistant_ebnf(self, key_string: str) -> BaseGrammarObject:
+        return self.dispatch_ebnf(key_string)
 
     def wrap_full_assistant_grammar(
         self, grammar: BaseGrammarObject, key_string: str
@@ -315,13 +321,13 @@ class BaseGrammarBackend:
             grammar = self.dispatch_json(key_string)
         elif key_type == "regex":
             grammar = self.dispatch_regex(key_string)
-        elif key_type in ("ebnf", "full_assistant_ebnf"):
+        elif key_type == "full_vocab_regex":
+            grammar = self.dispatch_full_vocab_regex(key_string)
+        elif key_type == "ebnf":
             grammar = self.dispatch_ebnf(key_string)
-            if (
-                key_type == "full_assistant_ebnf"
-                and grammar is not None
-                and not isinstance(grammar, InvalidGrammarObject)
-            ):
+        elif key_type == "full_assistant_ebnf":
+            grammar = self.dispatch_full_assistant_ebnf(key_string)
+            if grammar is not None and not isinstance(grammar, InvalidGrammarObject):
                 grammar = self.wrap_full_assistant_grammar(grammar, key_string)
         elif key_type == "structural_tag":
             grammar = self.dispatch_structural_tag(key_string)

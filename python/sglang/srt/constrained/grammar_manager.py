@@ -246,7 +246,12 @@ class GrammarManager:
                 if req.sampling_params.json_schema is not None:
                     key = ("json", req.sampling_params.json_schema)
                 elif req.sampling_params.regex is not None:
-                    key = ("regex", req.sampling_params.regex)
+                    key_type = (
+                        "full_vocab_regex"
+                        if req.sampling_params.regex_allow_special_tokens
+                        else "regex"
+                    )
+                    key = (key_type, req.sampling_params.regex)
                 elif req.sampling_params.ebnf is not None:
                     key_type = (
                         "full_assistant_ebnf"

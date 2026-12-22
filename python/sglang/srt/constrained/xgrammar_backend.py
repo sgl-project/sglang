@@ -17,7 +17,7 @@ import dataclasses
 import json
 import logging
 from threading import Lock
-from typing import Callable, Dict, List, Optional, Sequence, Union
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Union
 
 import msgspec
 import torch
@@ -239,6 +239,52 @@ class XGrammarGrammar(BaseGrammarObject):
         return f"XGrammarGrammar({self.key_string=}, {self.accepted_tokens=}, {self.current_token=})"
 
 
+def _special_token_ids(
+    tokenizer,
+    stop_token_ids: Optional[Iterable[int]] = None,
+    override_stop_tokens: Optional[Union[int, Iterable[int]]] = None,
+) -> Set[int]:
+    """Ids of special and stop tokens that must not match literal regex/EBNF text."""
+    token_ids = set(getattr(tokenizer, "all_special_ids", None) or ())
+    added_tokens = getattr(tokenizer, "added_tokens_decoder", None)
+    if isinstance(added_tokens, dict):
+        token_ids.update(
+            token_id
+            for token_id, token in added_tokens.items()
+            if getattr(token, "special", False)
+        )
+    if stop_token_ids is not None:
+        token_ids.update(stop_token_ids)
+    if isinstance(override_stop_tokens, int):
+        token_ids.add(override_stop_tokens)
+    elif override_stop_tokens is not None:
+        token_ids.update(override_stop_tokens)
+    return {token_id for token_id in token_ids if isinstance(token_id, int)}
+
+
+def _without_special_tokens(
+    info: TokenizerInfo, token_ids: Iterable[int]
+) -> TokenizerInfo:
+    """Return ``info`` with special tokens emptied so XGrammar rejects them as text.
+
+    Empty pieces are treated as special tokens by XGrammar: disallowed as literal
+    text while remaining admissible as stop tokens once the grammar accepts.
+    """
+    dropped = {token_id for token_id in token_ids if 0 <= token_id < info.vocab_size}
+    if not dropped:
+        return info
+    vocab = [
+        b"" if token_id in dropped else piece
+        for token_id, piece in enumerate(info.decoded_vocab)
+    ]
+    return TokenizerInfo(
+        vocab,
+        VocabType.RAW,
+        vocab_size=info.vocab_size,
+        stop_token_ids=info.stop_token_ids,
+    )
+
+
 class TokenizerNotSupportedError(Exception):
     """Raised when tokenizer is not supported by XGrammar backend."""
 
@@ -404,8 +450,31 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
         # would free nothing. Both caches reference one C++ object, so giving
         # the compiler the same budget keeps the total near one budget.
         compiler_limit = self.cache_limit_bytes if self.cache_limit_bytes > 0 else -1
+        # User regex/EBNF grammars compile against a vocabulary with special and
+        # stop tokens emptied so EOS (e.g. ``<|im_end|>``) cannot match literal
+        # text patterns such as ``[^\n]{12,}``. Internal grammars (Whisper
+        # auto-detect regex, GLM-4.7/Inkling full-assistant EBNF, structural tags)
+        # retain the full vocabulary via ``self.grammar_compiler``.
+        filtered_tokenizer_info = _without_special_tokens(
+            tokenizer_info,
+            _special_token_ids(
+                tokenizer,
+                stop_token_ids=tokenizer_info.stop_token_ids,
+                override_stop_tokens=override_stop_tokens,
+            ),
+        )
+        if filtered_tokenizer_info is not tokenizer_info and compiler_limit > 0:
+            compiler_limit //= 2
         self.grammar_compiler = GrammarCompiler(
             tokenizer_info=tokenizer_info, cache_limit_bytes=compiler_limit
+        )
+        self._text_grammar_compiler = (
+            self.grammar_compiler
+            if filtered_tokenizer_info is tokenizer_info
+            else GrammarCompiler(
+                tokenizer_info=filtered_tokenizer_info,
+                cache_limit_bytes=compiler_limit,
+            )
         )
         self._framing_compiler = self._new_framing_compiler(tokenizer_info)
         # The automatic pool scales with host CPUs, even for small decode batches.
@@ -565,16 +634,18 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
             return InvalidGrammarObject(str(e))
         return self._from_context(ctx, key_string, GrammarStats(dispatch_type="json"))
 
-    def dispatch_ebnf(self, key_string: str) -> BaseGrammarObject:
+    def _dispatch_ebnf_with_compiler(
+        self, compiler: GrammarCompiler, key_string: str
+    ) -> BaseGrammarObject:
         try:
-            ctx = self.grammar_compiler.compile_grammar(key_string)
+            ctx = compiler.compile_grammar(key_string)
             dispatch_type = "ebnf"
         except RuntimeError as ebnf_error:
             if not _XGRAMMAR_SUPPORTS_LARK:
                 logger.error(f"Hit invalid ebnf: {key_string=}, {ebnf_error=}")
                 return InvalidGrammarObject(str(ebnf_error))
             try:
-                ctx = self.grammar_compiler.compile_lark(key_string)
+                ctx = compiler.compile_lark(key_string)
                 dispatch_type = "lark"
             except RuntimeError as lark_error:
                 error_message = (
@@ -586,6 +657,14 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
         return self._from_context(
             ctx, key_string, GrammarStats(dispatch_type=dispatch_type)
         )
+
+    def dispatch_ebnf(self, key_string: str) -> BaseGrammarObject:
+        return self._dispatch_ebnf_with_compiler(
+            self._text_grammar_compiler, key_string
+        )
+
+    def dispatch_full_assistant_ebnf(self, key_string: str) -> BaseGrammarObject:
+        return self._dispatch_ebnf_with_compiler(self.grammar_compiler, key_string)
 
     def wrap_full_assistant_grammar(
         self, grammar: BaseGrammarObject, key_string: str
@@ -645,13 +724,23 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
             tuple(sorted(generation_mask_words)),
         )
 
-    def dispatch_regex(self, key_string: str) -> BaseGrammarObject:
+    def _dispatch_regex_with_compiler(
+        self, compiler: GrammarCompiler, key_string: str
+    ) -> BaseGrammarObject:
         try:
-            ctx = self.grammar_compiler.compile_regex(key_string)
+            ctx = compiler.compile_regex(key_string)
         except RuntimeError as e:
             logger.error(f"Hit invalid regex: {key_string=}, {e=}")
             return InvalidGrammarObject(str(e))
         return self._from_context(ctx, key_string, GrammarStats(dispatch_type="regex"))
+
+    def dispatch_regex(self, key_string: str) -> BaseGrammarObject:
+        return self._dispatch_regex_with_compiler(
+            self._text_grammar_compiler, key_string
+        )
+
+    def dispatch_full_vocab_regex(self, key_string: str) -> BaseGrammarObject:
+        return self._dispatch_regex_with_compiler(self.grammar_compiler, key_string)
 
     def dispatch_structural_tag(self, key_string: str) -> BaseGrammarObject:
         try:
@@ -689,6 +778,8 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
     def reset(self):
         super().reset()
         self.grammar_compiler.clear_cache()
+        if self._text_grammar_compiler is not self.grammar_compiler:
+            self._text_grammar_compiler.clear_cache()
 
 
 def demo_test():
