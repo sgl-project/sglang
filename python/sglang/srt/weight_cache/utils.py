@@ -3,17 +3,24 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+import logging
+import os
+import signal
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 from torch.overrides import TorchFunctionMode
 
-from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
+from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadFormat, LoadGroup
 from sglang.srt.runtime_context import get_model, get_parallel
+
+from .protocol import get_ready_path, get_socket_path
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
     from sglang.srt.model_loader.loader import BaseModelLoader
+
+logger = logging.getLogger(__name__)
 
 
 def assert_weight_cache_inactive(op: str) -> None:
@@ -38,6 +45,15 @@ def shares_weights(loader: Optional[BaseModelLoader]) -> bool:
     EPLB rebalancing, releasing or restoring weight memory).
     """
     return bool(getattr(loader, "has_shared_weights", False))
+
+
+def load_format_identity(fmt: Any) -> tuple[str, str]:
+    """Canonical identity of a load format, including custom loader classes."""
+    if isinstance(fmt, str):
+        return ("format", LoadFormat(fmt.lower()).value)
+    if isinstance(fmt, type):
+        return ("class", f"{fmt.__module__}.{fmt.__qualname__}")
+    raise ValueError(f"Unsupported load format {fmt!r}")
 
 
 def resolve_load_group(load_group: LoadGroup) -> Optional[GroupCoordinator]:
@@ -80,3 +96,83 @@ class MetaDeviceGuard(TorchFunctionMode):
                 "Meta-device initialization attempted to allocate accelerator memory"
             )
         return func(*args, **kwargs)
+
+
+def _read_ready_pid(ready_path: str) -> Optional[int]:
+    """Read the daemon PID from a .ready file. Returns None if unreadable."""
+    try:
+        with open(ready_path) as f:
+            for line in f:
+                if line.startswith("pid="):
+                    return int(line.strip().split("=", 1)[1])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def daemon_alive(pid: int) -> bool:
+    """Whether the daemon process ``pid`` is still running.
+
+    A zombie counts as exited. Where nothing reaps exited processes (e.g. a
+    container whose PID 1 does not), a killed daemon stays a zombie, and
+    signal 0 still succeeds on a zombie.
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists but owned by another user
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            proc_stat = f.read()
+    except FileNotFoundError:
+        # Exited since the signal check, unless there is no procfs at all.
+        return not os.path.exists("/proc/self/stat")
+    except OSError:
+        return True  # unreadable: the signal check decides
+    # The command name is in parentheses and may contain spaces and
+    # parentheses itself, so the state is the first field after the last ")".
+    fields = proc_stat[proc_stat.rfind(b")") + 1 :].split()
+    return not fields or fields[0] not in (b"Z", b"X")
+
+
+def cleanup_stale_daemon_files(device_uuid: str, *, force: bool = False) -> None:
+    """Validate and clean up .ready/.sock files for a daemon's physical GPU.
+
+    If the .ready file exists and the recorded PID is still alive, the daemon
+    is still running — raise RuntimeError so the caller doesn't clobber it,
+    unless ``force`` is set, in which case the running daemon is killed and its
+    files are taken over (stale-takeover path for a wedged/orphaned daemon).
+    If the PID is dead (or unreadable), the files are stale leftovers from a
+    crashed/killed daemon and are safe to remove.
+    """
+    ready_path = get_ready_path(device_uuid)
+    socket_path = get_socket_path(device_uuid)
+
+    if not os.path.exists(ready_path) and not os.path.exists(socket_path):
+        return
+
+    pid = _read_ready_pid(ready_path) if os.path.exists(ready_path) else None
+
+    if pid is not None and daemon_alive(pid):
+        if not force:
+            raise RuntimeError(
+                f"Weight cache daemon for GPU {device_uuid} is already running "
+                f"(pid={pid}, ready={ready_path}). Stop the existing daemon before "
+                f"launching a new one, or pass force=True (--force) to kill it and "
+                f"take over."
+            )
+        logger.warning(
+            f"[weight_cache] force takeover: killing existing daemon pid={pid} "
+            f"for GPU {device_uuid} and reclaiming its socket/ready files."
+        )
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    for path in (ready_path, socket_path):
+        if os.path.exists(path):
+            os.unlink(path)
+            logger.info(f"Removed stale daemon file: {path}")

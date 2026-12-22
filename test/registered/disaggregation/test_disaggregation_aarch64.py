@@ -48,6 +48,7 @@ class TestDisaggregationMooncakeAARCH64Accuracy(PDDisaggregationServerBase):
     def start_prefill(cls):
         prefill_args = [
             "--trust-remote-code",
+            "--disable-flashinfer-autotune",
             "--disaggregation-mode",
             "prefill",
             "--disaggregation-bootstrap-port",
@@ -69,6 +70,7 @@ class TestDisaggregationMooncakeAARCH64Accuracy(PDDisaggregationServerBase):
     def start_decode(cls):
         decode_args = [
             "--trust-remote-code",
+            "--disable-flashinfer-autotune",
             "--disaggregation-mode",
             "decode",
             "--disaggregation-bootstrap-port",
