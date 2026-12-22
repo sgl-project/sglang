@@ -2,8 +2,8 @@
 
 from sglang.kernels import spec
 from sglang.kernels.fused_op import register_cuda_fused_op
-from sglang.kernels.registry import register_kernel, register_op
-from sglang.kernels.spec import CapabilityRequirement, KernelBackend, KernelSpec
+from sglang.kernels.registry import register_op
+from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 # Triton / TileLang kernels migrated from srt/layers top-level strays
 # (RFC #29630, Phase 2.5); registered for inventory.
@@ -103,6 +103,7 @@ for _op, _target in (
         "sglang.kernels.ops.layernorm.tlx:norm_residual_norm",
     ),
     ("layernorm.tlx_rmsnorm", "sglang.kernels.ops.layernorm.tlx_rmsnorm:rmsnorm"),
+    ("layernorm.tlx_rmsnorm_gate", "sglang.kernels.ops.layernorm.tlx:rmsnorm_gate"),
 ):
     register_op(_op, KernelBackend.TLX, spec.HIP_ONLY, target=_target)
 del _op, _target

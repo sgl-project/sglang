@@ -75,6 +75,7 @@ from sglang.srt.disaggregation.utils import (
     all_reduce_flags,
     build_kv_layer_ids,
     build_staging_slot_metadata,
+    defers_decode_allocation,
     end_network_transfer,
     get_dsa_tail_state_indices,
     get_kv_class,
@@ -98,7 +99,11 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens
 from sglang.srt.managers.req_types import FINISH_ABORT
-from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
+from sglang.srt.managers.schedule_batch import (
+    DecodePressure,
+    NextBatchPlan,
+    ScheduleBatch,
+)
 from sglang.srt.managers.scheduler_components.inflight_steps import InflightStep
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     kv_private_tokens,
@@ -128,9 +133,14 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     evictable_by_sub_pool,
     window_sub_pool_of,
 )
-from sglang.srt.mem_cache.capacity import capacity_decision
+from sglang.srt.mem_cache.capacity import (
+    capacity_decision,
+    create_prefill_budget,
+    reclaim_for_prealloc,
+)
 from sglang.srt.mem_cache.common import (
     RetractionBackup,
+    decode_retraction_strategy,
     finish_restore_kv_cache,
     kv_to_page_indices,
     match_kv_cache,
@@ -170,10 +180,15 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
+    get_exec,
     get_memory,
     get_parallel,
     get_schedule,
     get_spec,
+)
+from sglang.srt.sampling.watermarking.runtime import (
+    pd_watermark_policy,
+    seed_pd_watermark,
 )
 from sglang.srt.utils import ceil_align, is_npu, rank_consensus_checker
 from sglang.srt.utils.device import async_h2d
@@ -192,10 +207,30 @@ if TYPE_CHECKING:
         RequestRetirer,
     )
     from sglang.srt.mem_cache.kv.storage import KVStorage
+    from sglang.srt.mem_cache.prefill_budget import ChainPrefillBudget
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
     from sglang.srt.speculative.domino_corrector import CorrectorContext
 
 CLIP_MAX_NEW_TOKEN = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
+
+
+class _SeparatePoolPreallocBudget(msgspec.Struct, frozen=True):
+    allocator: BaseTokenToKVPoolAllocator
+    tree_cache: BasePrefixCache
+    full_tokens: int
+    window_tokens: Optional[Dict[str, int]]
+
+    def admits(self, demand: KVDemand) -> bool:
+        return self.allocator.prealloc_fits(
+            demand,
+            evictable=evictable_by_sub_pool(self.tree_cache, self.allocator),
+            full_budget_tokens=self.full_tokens,
+            window_budget_tokens=self.window_tokens,
+        )
+
+
+if TYPE_CHECKING:
+    _PreallocBudget = ChainPrefillBudget | _SeparatePoolPreallocBudget
 
 
 @dataclass
@@ -214,6 +249,19 @@ class _HostStagedAdmissionStats:
 def _bootstrap_addr(req: Req) -> str:
     # FIXME: make a property of a req
     return NetworkAddress(req.bootstrap_host, req.bootstrap_port).to_host_port_str()
+
+
+def _next_rebootstrap_room(req: Req) -> int:
+    # Every decode rank must derive the same room without a collective. Chain
+    # from the previous room since one request can be retracted repeatedly.
+    digest = hashlib.blake2b(
+        f"{req.bootstrap_room}:{req.rid}".encode(),
+        digest_size=8,
+        person=b"pd-rebootstrap",
+    ).digest()
+    # Pick a positive signed int64, skipping the room we just retired.
+    room = 1 + int.from_bytes(digest, "little") % ((1 << 63) - 2)
+    return room + 1 if room >= req.bootstrap_room else room
 
 
 def _bind_root_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
@@ -389,6 +437,7 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
         ngram_eos_token_id: int = 0,
         replayssm_request_ring: bool = False,
         max_verify_batch_size: Optional[int] = None,
+        mamba_post_capture: bool = False,
     ):
         DecodeReqToTokenPool.__init__(
             self,
@@ -427,6 +476,8 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
                 )
         else:
             effective_mamba_size = max_slots_needed
+        self.mamba_post_capture = mamba_post_capture
+        self.mamba_min_slots = max_slots_needed
         self.start_layer = start_layer if start_layer is not None else 0
         # In-transfer reqs never verify, so the scratch only needs padded verify rows;
         # ReplaySSM-spec rings and PP-spec stable rows index it by req_pool_idx.
@@ -672,9 +723,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and hasattr(self.token_to_kv_pool_allocator, "alloc_extend_swa_tail")
         )
 
-    def _budgets_count_from_zero(self) -> bool:
-        """Whether the preallocation budgets count from zero: over a shared memory each
-        is minus what it holds back, priced beside the request (`prealloc_fits`)."""
+    def _admits_on_prefill_budget(self) -> bool:
         from sglang.srt.mem_cache.capacity import shares_memory
 
         return shares_memory(self.token_to_kv_pool_allocator)
@@ -701,19 +750,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     @capacity_decision
     def _prealloc_reservation_fits(
-        self,
-        demand: KVDemand,
-        *,
-        full_allocatable_tokens: int,
-        window_allocatable_tokens: Optional[Dict[str, int]],
+        self, demand: KVDemand, *, budget: _PreallocBudget
     ) -> bool:
-        allocator = self.token_to_kv_pool_allocator
-        return allocator.prealloc_fits(
-            demand,
-            evictable=evictable_by_sub_pool(self.tree_cache, allocator),
-            full_budget_tokens=full_allocatable_tokens,
-            window_budget_tokens=window_allocatable_tokens,
-        )
+        return budget.admits(demand)
 
     @capacity_decision
     def _admit_preallocation(
@@ -722,11 +761,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         admission: KVDemand,
         *,
         state_slots: int,
-        full_allocatable_tokens: int,
-        window_allocatable_tokens: Optional[Dict[str, int]],
+        budget: _PreallocBudget,
     ) -> bool:
-        """Admit ``req``'s preallocation and make its rows takeable: the
-        allocator reclaims whatever its admission credited."""
+        if not self._prealloc_reservation_fits(admission, budget=budget):
+            return False
         allocator = self.token_to_kv_pool_allocator
         full_len = pre_alloc_fill_len(req)
         take = self._prealloc_demand(
@@ -735,17 +773,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             reserved=False,
             state_slots=state_slots,
         )
-        from sglang.srt.mem_cache.capacity import admit_preallocation
-
-        return admit_preallocation(
-            self.tree_cache,
-            allocator,
-            admission,
-            take,
-            evictable=evictable_by_sub_pool(self.tree_cache, allocator),
-            full_budget_tokens=full_allocatable_tokens,
-            window_budget_tokens=window_allocatable_tokens,
-        )
+        return reclaim_for_prealloc(self.tree_cache, allocator, take) is None
 
     def _pending_state_slots(self, req: Req) -> int:
         """State slots the preallocation takes for ``req``: its working state
@@ -765,8 +793,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _reclaim_prealloc_capacity(
         self, demand: KVDemand, req_id: str
     ) -> Optional[str]:
-        from sglang.srt.mem_cache.capacity import reclaim_for_prealloc
-
         shortfall = reclaim_for_prealloc(
             self.tree_cache, self.token_to_kv_pool_allocator, demand
         )
@@ -889,9 +915,123 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             {name: tokens + window_reserved for name, tokens in windows.items()},
         )
 
+    def _pending_reservations(
+        self,
+        used_windows: Dict[str, int],
+        *,
+        count_retracted: bool,
+        retractable_tokens: Optional[int],
+        retractable_window_tokens: Optional[Dict[str, int]],
+        extra_reserved_reqs: int,
+        restore_tokens: int,
+    ) -> Tuple[int, Dict[str, int]]:
+        """Signed FULL and window reservations before applying pool limits."""
+        n_active = self._active_req_count(extra_reserved_reqs)
+        active = self.num_reserved_decode_tokens * n_active
+        single = self._need_space_for_single_req(retractable_tokens)
+        prebuilt_n = self._prebuilt_req_count()
+        retracted, retracted_windows = (
+            self._retracted_token_counts() if count_retracted else (0, {})
+        )
+        # Transfers cannot retract. Leave room for one running request to finish.
+        pending = (
+            max(active, single)
+            + self.num_reserved_decode_tokens * prebuilt_n
+            + retracted
+            + restore_tokens
+        )
+        pending_windows = {}
+        if used_windows:
+            single_windows = self._window_space_for_single_req(
+                single, retractable_window_tokens
+            )
+            retained = self._storage().retained_window_lengths()
+            for name, used in used_windows.items():
+                reserved, prebuilt = self._window_decode_reservations(
+                    retained.get(name) or 0, used, n_active, active, prebuilt_n
+                )
+                pending_windows[name] = (
+                    max(reserved, single_windows[name])
+                    + prebuilt
+                    + retracted_windows.get(name, 0)
+                )
+        return pending, pending_windows
+
+    @capacity_decision
+    def _admission_budget(
+        self,
+        *,
+        count_retracted: bool,
+        retractable_tokens: Optional[int] = None,
+        retractable_window_tokens: Optional[Dict[str, int]] = None,
+        extra_reserved_reqs: int = 0,
+        restore_tokens: int = 0,
+    ) -> _PreallocBudget:
+        allocator = self.token_to_kv_pool_allocator
+        shared = self._admits_on_prefill_budget()
+        used_windows = {}
+        available_windows = {}
+        if self._uses_swa_reservation():
+            for name in allocator.window_pool_names():
+                evictable = self._window_evictable_size(name)
+                if shared:
+                    held = allocator.held_units(name)
+                else:
+                    total, available = allocator.window_capacity_and_available(name)
+                    held = total - available
+                    available_windows[name] = available + evictable
+                used_windows[name] = held - evictable
+
+        pending, pending_windows = self._pending_reservations(
+            used_windows,
+            count_retracted=count_retracted,
+            retractable_tokens=retractable_tokens,
+            retractable_window_tokens=retractable_window_tokens,
+            extra_reserved_reqs=extra_reserved_reqs,
+            restore_tokens=restore_tokens,
+        )
+        if shared:
+            # Floor the sum so a negative hold cannot discount the next request.
+            budget = create_prefill_budget(allocator, self.tree_cache)
+            budget.hold_at_least(pending, pending_windows)
+            return budget
+
+        return _SeparatePoolPreallocBudget(
+            allocator,
+            self.tree_cache,
+            self._separate_pool_full_capacity() - pending,
+            {
+                name: available - pending_windows[name]
+                for name, available in available_windows.items()
+            }
+            or None,
+        )
+
+    def _separate_pool_full_capacity(self) -> int:
+        allocator = self.token_to_kv_pool_allocator
+        if self.scheduler.enable_hisparse:
+            logical = allocator.logical_attn_allocator
+            if self._uses_swa_tail_prealloc() and hasattr(
+                logical, "full_available_size"
+            ):
+                return logical.full_available_size()
+            return logical.available_size()
+
+        available = (
+            allocator.full_available_size()
+            if self._uses_swa_reservation()
+            else allocator.available_size()
+        )
+        if get_disagg().disaggregation_decode_enable_radix_cache:
+            available += self._radix_full_evictable()
+        return available
+
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
         kv_args = kv_args_class()
+        kv_args.watermark_policy = pd_watermark_policy(
+            self.scheduler.tp_worker.model_runner.watermark
+        )
 
         attn_tp_size = get_parallel().attn_tp_size
         kv_args.engine_rank = self.tp_rank % (attn_tp_size)
@@ -1214,6 +1354,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             req.retraction_mb_id = None
             move([req], self.retracted_queue)
         else:
+            if (
+                is_rebootstrap
+                and req.bootstrap_room is not None
+                and not _is_fake_transfer(req)
+            ):
+                # Early allocation sends metadata before the recompute POST.
+                # Prefill drops metadata for the previous, already closed room.
+                req.bootstrap_room = _next_rebootstrap_room(req)
             decode_req = self._create_receiver_and_enqueue(
                 req, is_rebootstrap=is_rebootstrap
             )
@@ -1413,23 +1561,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self, dst: ReqList, rids_to_check: Optional[List[str]] = None
     ) -> List[Req]:
         """Move the retracted requests that fit again into `dst`, and return them."""
-        # TODO refactor the scheduling part, reuse with the unified engine logic as much as possible
-
-        # allocate memory
-        resumed_reqs = []
         if not self.retracted_queue:
-            # Nothing to resume: skip the budget reads below.
-            return resumed_reqs
-        window_allocatable_tokens = None
-        if self._uses_swa_reservation():
-            full_allocatable_tokens, window_allocatable_tokens = (
-                self._window_aware_allocatable_token_budgets(count_retracted=False)
-            )
-        else:
-            full_allocatable_tokens = self._allocatable_token_budgets(
-                count_retracted=False
-            )
+            return []
 
+        resumed_reqs = []
         for req in self.retracted_queue:
             if rids_to_check is not None and req.rid not in rids_to_check:
                 continue
@@ -1437,6 +1572,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if self.req_to_token_pool.available_size() <= 0:
                 break
 
+            budget = self._admission_budget(
+                count_retracted=False, extra_reserved_reqs=len(resumed_reqs)
+            )
             if not ensure_mamba_capacity(
                 self.req_to_token_pool,
                 self.token_to_kv_pool_allocator.state,
@@ -1453,8 +1591,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     req, full_required, reserved=True, state_slots=state_slots
                 ),
                 state_slots=state_slots,
-                full_allocatable_tokens=full_allocatable_tokens,
-                window_allocatable_tokens=window_allocatable_tokens,
+                budget=budget,
             ):
                 break
 
@@ -1463,15 +1600,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self._pre_alloc(req)
             # Its ring and corrector window rows were not backed up.
             self._reset_window_floors(req)
-            full_allocatable_tokens = self._allocatable_token_budgets(
-                count_retracted=False,
-                extra_reserved_reqs=len(resumed_reqs),
-            )
-            if window_allocatable_tokens is not None:
-                window_allocatable_tokens = self._window_allocatable_token_budgets(
-                    count_retracted=False,
-                    extra_reserved_reqs=len(resumed_reqs),
-                )
 
             if get_schedule().launches_before_result:
                 # A request that finished last step can still have its forward in
@@ -1496,7 +1624,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         decode_req.kv_receiver.init(prefill_dp_rank)
         decode_req.req.disagg_prefill_dp_rank = prefill_dp_rank
         if (
-            get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
+            defers_decode_allocation()
             and decode_req.kv_receiver.conclude_state != KVPoll.Failed
         ):
             # Deferred allocation cannot precede the recompute that makes its
@@ -1755,23 +1883,21 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
 
         uses_swa_tail_prealloc = self._uses_swa_tail_prealloc()
-        window_allocatable_tokens = None
-        if self._uses_swa_reservation():
+        uses_swa_reservation = self._uses_swa_reservation()
+        retractable_window_tokens = None
+        if uses_swa_reservation:
             retractable_window_tokens = self._running_window_retractable_tokens()
-            full_allocatable_tokens, window_allocatable_tokens = (
-                self._window_aware_allocatable_token_budgets(
-                    retractable_tokens=retractable_tokens,
-                    retractable_window_tokens=retractable_window_tokens,
-                    count_retracted=True,
-                )
-            )
-        else:
-            retractable_window_tokens = None
-            full_allocatable_tokens = self._allocatable_token_budgets(
-                retractable_tokens=retractable_tokens, count_retracted=True
-            )
         reserved_restore_tokens = self._hicache_pending_restore_tokens()
-        full_allocatable_tokens -= reserved_restore_tokens
+
+        def admission_budget():
+            return self._admission_budget(
+                count_retracted=True,
+                retractable_tokens=retractable_tokens,
+                retractable_window_tokens=retractable_window_tokens,
+                extra_reserved_reqs=num_device_preallocated,
+                restore_tokens=reserved_restore_tokens,
+            )
+
         # Sort by priority before any index-based bookkeeping so that both the
         # abort-scan loop and the preallocation loop operate on the same order.
         queue = list(self.queue.items())
@@ -1830,6 +1956,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         # Then, preallocate the remaining requests if possible
         self.host_pool_blocked = False
+        budget = None
         for i, decode_req in enumerate(queue):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
@@ -1868,6 +1995,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if self.req_to_token_pool.available_size() <= 0:
                 break
 
+            use_decode_radix_cache = (
+                get_disagg().disaggregation_decode_enable_radix_cache
+                and not decode_req.is_rebootstrap
+            )
+            # Price separate pools and SWA tails after locking the prefix.
+            # Other shared pools read live eviction credit at admission.
+            if use_decode_radix_cache and (
+                uses_swa_tail_prealloc or not self._admits_on_prefill_budget()
+            ):
+                budget = None
+            elif budget is None:
+                budget = admission_budget()
+
             # Reserve enough Mamba capacity for radix COW and tracking buffers
             # before prefix matching can bind state or lock cached entries.
             if not ensure_mamba_capacity(
@@ -1885,10 +2025,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # TODO: add new_token ratio
             fill_len = pre_alloc_fill_len(decode_req.req)
             prefix_match: Optional[DecodePrefixMatch] = None
-            use_decode_radix_cache = (
-                get_disagg().disaggregation_decode_enable_radix_cache
-                and not decode_req.is_rebootstrap
-            )
             if use_decode_radix_cache:
                 # Match prefix against decode's radix cache.
                 prefix_match = self._match_prefix_and_lock(decode_req.req)
@@ -1913,22 +2049,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 required_alloc_tokens = self._required_alloc_tokens(
                     fill_len=fill_len, prefix_len=prefix_len
                 )
-                # Matching may lock previously-evictable radix pages, so refresh
-                # the admission budget against the post-lock pool state before we
-                # decide whether this request still fits.
-                full_allocatable_tokens = self._allocatable_token_budgets(
-                    retractable_tokens=retractable_tokens,
-                    count_retracted=True,
-                    extra_reserved_reqs=num_device_preallocated,
-                    hicache_reserved_tokens=reserved_restore_tokens,
-                )
-                if uses_swa_tail_prealloc:
-                    window_allocatable_tokens = self._window_allocatable_token_budgets(
-                        retractable_tokens=retractable_tokens,
-                        retractable_window_tokens=retractable_window_tokens,
-                        count_retracted=True,
-                        extra_reserved_reqs=num_device_preallocated,
-                    )
             else:
                 prefix_indices = None
                 prefix_len = 0
@@ -1937,6 +2057,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     fill_len=fill_len, prefix_len=0
                 )
 
+            if budget is None:
+                budget = admission_budget()
             full_required_for_admission = self._required_admission_tokens(
                 decode_req.req, required_alloc_tokens, prefix_len, retractable_tokens
             )
@@ -1969,8 +2091,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     state_slots=state_slots,
                     window_tokens=window_admission_tokens,
                 ),
-                full_allocatable_tokens=full_allocatable_tokens,
-                window_allocatable_tokens=window_allocatable_tokens,
+                budget=budget,
             ):
                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                     self.tree_cache.unlock(decode_req.req.lock)
@@ -1979,7 +2100,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
             # Admission includes evictable pages; allocation needs them physically
             # free. A decode radix cache reclaims full-attention pages too.
-            if window_allocatable_tokens is not None or (
+            if uses_swa_reservation or (
                 get_disagg().disaggregation_decode_enable_radix_cache
                 and not self.scheduler.enable_hisparse
             ):
@@ -2040,23 +2161,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self._reset_window_floors(decode_req.req)
             decode_req.prefix_match = prefix_match
             hisparse_req_budget -= 1
-            # Recompute from actual pool state for the next queue entry.
-            # This accounts for page rounding and newly locked evictable cache.
+            # The next candidate must account for page rounding and pending restores.
+            budget = None
             if prefix_match is not None:
                 reserved_restore_tokens += prefix_match.restore_token_count
-            full_allocatable_tokens = self._allocatable_token_budgets(
-                retractable_tokens=retractable_tokens,
-                count_retracted=True,
-                extra_reserved_reqs=num_device_preallocated + 1,
-                hicache_reserved_tokens=reserved_restore_tokens,
-            )
-            if window_allocatable_tokens is not None:
-                window_allocatable_tokens = self._window_allocatable_token_budgets(
-                    retractable_tokens=retractable_tokens,
-                    retractable_window_tokens=retractable_window_tokens,
-                    count_retracted=True,
-                    extra_reserved_reqs=num_device_preallocated + 1,
-                )
             decode_req.req.kv.protect_prefix(total_prefix_len)
 
             if self._defer_publish:
@@ -2772,7 +2880,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             0,
             retractable_tokens,
         )
-        window_allocatable_tokens = None
+        retractable_window_tokens = None
         if self._uses_swa_reservation():
             if stats is None or stats.retractable_window_tokens is None:
                 retractable_window_tokens = self._running_window_retractable_tokens()
@@ -2780,17 +2888,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     stats.retractable_window_tokens = retractable_window_tokens
             else:
                 retractable_window_tokens = stats.retractable_window_tokens
-            full_allocatable_tokens, window_allocatable_tokens = (
-                self._window_aware_allocatable_token_budgets(
-                    retractable_tokens=retractable_tokens,
-                    retractable_window_tokens=retractable_window_tokens,
-                    count_retracted=True,
-                )
-            )
-        else:
-            full_allocatable_tokens = self._allocatable_token_budgets(
-                retractable_tokens=retractable_tokens, count_retracted=True
-            )
+        budget = self._admission_budget(
+            count_retracted=True,
+            retractable_tokens=retractable_tokens,
+            retractable_window_tokens=retractable_window_tokens,
+        )
         state_slots = self._pending_state_slots(req)
         # The request's state slots are taken before its tokens: admission
         # reclaims what it credited for both first.
@@ -2800,8 +2902,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 req, required_tokens, reserved=True, state_slots=state_slots
             ),
             state_slots=state_slots,
-            full_allocatable_tokens=full_allocatable_tokens,
-            window_allocatable_tokens=window_allocatable_tokens,
+            budget=budget,
         ):
             return False
         self._pre_alloc(req)
@@ -2918,179 +3019,63 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             stats.retracted_tokens = (full_tokens, window_tokens)
         return full_tokens, window_tokens
 
-    def _active_reserved_tokens(
-        self, n_active: Optional[int] = None, extra_reserved_reqs: int = 0
-    ) -> int:
-        if n_active is None:
-            n_active = self._active_req_count(extra_reserved_reqs)
-        return self.num_reserved_decode_tokens * n_active
+    def _prebuilt_req_count(self) -> int:
+        # A just-finished prebuilt batch is temporarily absent from every queue.
+        last_batch = self.scheduler.last_batch
+        if last_batch and last_batch.forward_mode.is_prebuilt():
+            return len(last_batch.reqs)
+        return 0
 
-    def _window_aware_allocatable_token_budgets(
+    def _window_evictable_size(self, name: str) -> int:
+        # Evicting cached prefixes frees no space in per-request rings.
+        if is_swa_req_ring(self.token_to_kv_pool_allocator):
+            return 0
+        return self.tree_cache.window_evictable_size(name)
+
+    def _window_decode_reservations(
         self,
-        retractable_tokens: Optional[int] = None,
-        retractable_window_tokens: Optional[Dict[str, int]] = None,
-        count_retracted: bool = True,
-    ) -> Tuple[int, Dict[str, int]]:
-        n_active = self._active_req_count()
-        reserved_tokens = self._active_reserved_tokens(n_active)
-
-        full_allocatable_tokens = self._allocatable_token_budgets(
-            retractable_tokens=retractable_tokens,
-            count_retracted=count_retracted,
-            reserved_tokens=reserved_tokens,
+        window_size: int,
+        used: int,
+        n_active: int,
+        reserved_tokens: int,
+        prebuilt_n: int,
+    ) -> Tuple[int, int]:
+        # A request stops growing its window once it reaches the retained length.
+        reserved = min(reserved_tokens, max(0, n_active * window_size - used))
+        prebuilt_reserved = min(
+            self.num_reserved_decode_tokens * prebuilt_n,
+            max(0, prebuilt_n * window_size - used),
         )
+        return reserved, prebuilt_reserved
 
-        return full_allocatable_tokens, self._window_allocatable_token_budgets(
-            retractable_tokens=retractable_tokens,
-            retractable_window_tokens=retractable_window_tokens,
-            count_retracted=count_retracted,
-            n_active=n_active,
-            reserved_tokens=reserved_tokens,
-        )
-
-    @capacity_decision
-    def _allocatable_token_budgets(
+    def _window_space_for_single_req(
         self,
-        retractable_tokens: Optional[int] = None,
-        count_retracted: bool = True,
-        extra_reserved_reqs: int = 0,
-        reserved_tokens: Optional[int] = None,
-        hicache_reserved_tokens: int = 0,
-    ) -> int:
-        need_space_for_single_req = self._need_space_for_single_req(retractable_tokens)
-        if reserved_tokens is None:
-            reserved_tokens = self._active_reserved_tokens(
-                extra_reserved_reqs=extra_reserved_reqs
-            )
-
-        if self._budgets_count_from_zero():
-            # The admission prices the reservation beside each request
-            # (`ChainAllocator.prealloc_fits`): no scalar is read.
-            available_size = 0
-        elif self.scheduler.enable_hisparse:
-            logical_allocator = self.token_to_kv_pool_allocator.logical_attn_allocator
-            if self._uses_swa_tail_prealloc() and hasattr(
-                logical_allocator, "full_available_size"
-            ):
-                available_size = logical_allocator.full_available_size()
-            else:
-                # HiSparse pre-alloc only allocates logical indices, so the
-                # logical pool is the binding constraint for admission control.
-                available_size = logical_allocator.available_size()
-        elif self._uses_swa_reservation():
-            available_size = self.token_to_kv_pool_allocator.full_available_size()
-            if get_disagg().disaggregation_decode_enable_radix_cache:
-                available_size += self._radix_full_evictable()
-        else:
-            available_size = self.token_to_kv_pool_allocator.available_size()
-            # Include evictable decode-radix cache entries in the budget -- they
-            # can be freed on demand before allocation.
-            if get_disagg().disaggregation_decode_enable_radix_cache:
-                available_size += self._radix_full_evictable()
-        allocatable_tokens = available_size - max(
-            reserved_tokens, need_space_for_single_req
-        )
-
-        # Note: if the last prebuilt extend just finishes, and we enter `move_preallocated` immediately in the next iteration
-        #       the extend batch is not in any queue, so we need to explicitly add the tokens slots here
-        if (
-            self.scheduler.last_batch
-            and self.scheduler.last_batch.forward_mode.is_prebuilt()
-        ):
-            allocatable_tokens -= self.num_reserved_decode_tokens * len(
-                self.scheduler.last_batch.reqs
-            )
-
-        if count_retracted:
-            full_required, _ = self._retracted_token_counts()
-            allocatable_tokens -= full_required
-
-        allocatable_tokens -= hicache_reserved_tokens
-        return allocatable_tokens
-
-    @capacity_decision
-    def _window_allocatable_token_budgets(
-        self,
-        retractable_tokens: Optional[int] = None,
-        retractable_window_tokens: Optional[Dict[str, int]] = None,
-        count_retracted: bool = True,
-        n_active: Optional[int] = None,
-        reserved_tokens: Optional[int] = None,
-        extra_reserved_reqs: int = 0,
+        need_single_req: int,
+        retractable_window_tokens: Optional[Dict[str, int]],
     ) -> Dict[str, int]:
-        """What each window sub-pool has left for preallocations, by name, once
-        decode headroom and retraction are reserved."""
-        if n_active is None:
-            n_active = self._active_req_count(extra_reserved_reqs)
-        if reserved_tokens is None:
-            reserved_tokens = self._active_reserved_tokens(n_active)
-        allocator = self.token_to_kv_pool_allocator
-        retained = self._storage().retained_window_lengths()
+        names = self.token_to_kv_pool_allocator.window_pool_names()
         running = self.scheduler.running_batch.reqs
-        prebuilt_n = (
-            len(self.scheduler.last_batch.reqs)
-            if self.scheduler.last_batch
-            and self.scheduler.last_batch.forward_mode.is_prebuilt()
-            else 0
-        )
-        retracted_required = (
-            self._retracted_token_counts()[1] if count_retracted else {}
-        )
-        max_window_req_tokens = None
-        if retractable_window_tokens is not None and running:
-            stats = self._host_staged_admission_stats
-            if stats is None or stats.max_window_req_tokens is None:
-                max_window_req_tokens = {}
-                for x in running:
-                    max_new = min(x.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKEN)
-                    tails = self._window_tails(len(x.origin_input_ids))
-                    for name, tail in tails.items():
-                        max_window_req_tokens[name] = max(
-                            max_window_req_tokens.get(name, tail + max_new),
-                            tail + max_new,
-                        )
-                if stats is not None:
-                    stats.max_window_req_tokens = max_window_req_tokens
-            else:
-                max_window_req_tokens = stats.max_window_req_tokens
-        count_from_zero = self._budgets_count_from_zero()
-        budgets = {}
-        for name in allocator.window_pool_names():
-            need_single_req = self._need_space_for_single_req(retractable_tokens)
-            if max_window_req_tokens is not None:
-                need_single_req = (
-                    max_window_req_tokens[name] - retractable_window_tokens[name]
-                )
-            # A window stops growing once a request's footprint reaches its
-            # retained length: cap the linear reservation by that headroom.
-            window_size = retained.get(name) or 0
-            # Per-request window ring: cached prefixes still report evictable
-            # window tokens, but evicting them frees no ring space.
-            evictable = (
-                0
-                if is_swa_req_ring(allocator)
-                else self.tree_cache.window_evictable_size(name)
-            )
-            if count_from_zero:
-                held, reach = allocator.held_units(name), 0
-            else:
-                total, available = allocator.window_capacity_and_available(name)
-                held, reach = total - available, available + evictable
-            used = held - evictable
-            growth_potential = max(0, n_active * window_size - used)
-            budget = reach - max(
-                min(reserved_tokens, growth_potential), need_single_req
-            )
-            # If the last prebuilt extend just finished and `move_preallocated`
-            # runs next, that batch is in no queue: count its slots here.
-            if prebuilt_n:
-                budget -= min(
-                    self.num_reserved_decode_tokens * prebuilt_n,
-                    max(0, prebuilt_n * window_size - used),
-                )
-            budget -= retracted_required.get(name, 0)
-            budgets[name] = budget
-        return budgets
+        if retractable_window_tokens is None or not running:
+            return dict.fromkeys(names, need_single_req)
+        stats = self._host_staged_admission_stats
+        if stats is None or stats.max_window_req_tokens is None:
+            max_window_req_tokens = {}
+            for x in running:
+                max_new = min(x.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKEN)
+                tails = self._window_tails(len(x.origin_input_ids))
+                for name, tail in tails.items():
+                    max_window_req_tokens[name] = max(
+                        max_window_req_tokens.get(name, tail + max_new),
+                        tail + max_new,
+                    )
+            if stats is not None:
+                stats.max_window_req_tokens = max_window_req_tokens
+        else:
+            max_window_req_tokens = stats.max_window_req_tokens
+        return {
+            name: max_window_req_tokens[name] - retractable_window_tokens[name]
+            for name in names
+        }
 
     def _required_alloc_tokens(self, *, fill_len: int, prefix_len: int) -> int:
         page_size = self.token_to_kv_pool_allocator.page_size
@@ -3175,13 +3160,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and not is_swa_req_ring(allocator)
             and not self.scheduler.enable_hisparse
         )
-        counts_from_zero = self._budgets_count_from_zero()
+        shares_memory = self._admits_on_prefill_budget()
         # Admission includes evictable pages; allocation needs free pages.
         # Every admission path has already reclaimed what it credited, so this
         # is a safety net for a shortfall that appeared since, e.g. state taken
         # from a shared memory. Each path reclaims and logs at most once here.
         if get_disagg().disaggregation_decode_enable_radix_cache:
-            if swa_pages_charged or counts_from_zero:
+            if swa_pages_charged or shares_memory:
                 # Reclaims the take's whole demand: the window, then the full side.
                 reclaim_error = self._reclaim_prealloc_capacity(
                     self._prealloc_demand(
@@ -4223,6 +4208,15 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             )
 
 
+_NO_SPAN = contextlib.nullcontext()
+
+
+def _decode_span(name: str, step: int) -> contextlib.AbstractContextManager:
+    if detailed_annotations_enabled():
+        return torch.profiler.record_function(f"disagg.{name} step={step}")
+    return _NO_SPAN
+
+
 class SchedulerDisaggregationDecodeMixin:
     @torch.no_grad()
     def event_loop_normal_disagg_decode(self: Scheduler):
@@ -4276,22 +4270,15 @@ class SchedulerDisaggregationDecodeMixin:
             and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
         ) or envs.SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT.get()
 
+    def _process_previous_decode_step(self: Scheduler) -> None:
+        step = self.inflight_steps.popleft()
+        with _decode_span(name="process_result", step=step.batch.forward_iter):
+            self.process_batch_result(step.batch, step.result)
+
     @torch.no_grad()
     def event_loop_overlap_disagg_decode(self: Scheduler):
         self.last_batch: Optional[ScheduleBatch] = None
         defer_prealloc = self._nonblocking_admit_enabled()
-
-        no_span = contextlib.nullcontext()
-
-        def span(name: str, step: int) -> contextlib.AbstractContextManager:
-            if detailed_annotations_enabled():
-                return torch.profiler.record_function(f"disagg.{name} step={step}")
-            return no_span
-
-        def pop_and_process():
-            step = self.inflight_steps.popleft()
-            with span("process_result", step.batch.forward_iter):
-                self.process_batch_result(step.batch, step.result)
 
         while True:
             if self.gracefully_exit:
@@ -4310,17 +4297,15 @@ class SchedulerDisaggregationDecodeMixin:
             prealloc_deferred = self.process_decode_queue(defer_prealloc=defer_prealloc)
 
             # overlap + spec + grammar is unsupported (would desync DP ranks).
-            process_last_batch_early = self.should_process_last_batch_early(
-                self.last_batch
-            )
-            if process_last_batch_early:
-                pop_and_process()
+            if self.should_process_last_batch_early(self.last_batch):
+                self._process_previous_decode_step()
 
-            # Get the next batch to run
-            with span("select_batch", self.forward_ct + 1):
+            with _decode_span(name="select_batch", step=self.forward_ct + 1):
                 plan = self.get_next_disagg_decode_batch_to_run(
-                    running_batch=self.running_batch
+                    running_batch=self.running_batch, overlap=True
                 )
+                # Selection may have consumed the previous step.
+                process_after_launch = bool(self.inflight_steps)
                 self.running_batch = plan.running_batch
                 batch = plan.batch_to_run
                 batch = self.ngram_embedding_manager.prepare_for_forward(
@@ -4336,14 +4321,14 @@ class SchedulerDisaggregationDecodeMixin:
 
             # Launch the current batch
             if batch:
-                with span("forward", self.forward_ct + 1):
+                with _decode_span(name="forward", step=self.forward_ct + 1):
                     batch_result = self.run_batch(batch)
                 # Allocation may read page indices back to the host. Submit it
                 # before the scheduler's WAR wait, after launching this forward,
                 # unless batch selection retracted a request onto retracted_queue.
                 if prealloc_now:
                     self._preallocate_new_requests()
-                with span("queue_result", batch.forward_iter):
+                with _decode_span(name="queue_result", step=batch.forward_iter):
                     self._apply_war_barrier()
                     self.inflight_steps.push(InflightStep(batch.copy(), batch_result))
             else:
@@ -4352,10 +4337,9 @@ class SchedulerDisaggregationDecodeMixin:
                 self._sched_idled = True
 
             # Process the last batch
-            if self.last_batch:
-                if not process_last_batch_early:
-                    pop_and_process()
-            elif batch is None:
+            if process_after_launch:
+                self._process_previous_decode_step()
+            elif self.last_batch is None and batch is None:
                 self.on_idle()
 
             # Update last_batch
@@ -4380,9 +4364,9 @@ class SchedulerDisaggregationDecodeMixin:
 
     @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
     def get_next_disagg_decode_batch_to_run(
-        self: Scheduler, running_batch: ScheduleBatch
+        self: Scheduler, running_batch: ScheduleBatch, *, overlap: bool = False
     ) -> NextBatchPlan:
-        """Process prebuilt batch and schedule the next decode batch."""
+        """Merge prebuilt requests and select the next decode batch."""
         # Process pending prebuilt batch: output processing + filter + merge
         new_prebuilt_batch = self.get_new_prebuilt_batch(running_batch)
         if new_prebuilt_batch:
@@ -4409,12 +4393,32 @@ class SchedulerDisaggregationDecodeMixin:
                 else:
                     running_batch.merge_batch(new_prebuilt_batch)
 
-        # Schedule decode batch
-        if running_batch.is_empty():
-            ret = None
-        else:
-            running_batch = self.update_running_batch(running_batch)
-            ret = running_batch if not running_batch.is_empty() else None
+        ret = None
+        if not running_batch.is_empty():
+            ret = self._try_update_running_batch(running_batch)
+            if isinstance(ret, DecodePressure):
+                # Snapshot recurrent state and token history at the same step.
+                settle = False
+                if overlap and self.inflight_steps:
+                    backend = get_disagg().disaggregation_decode_retraction_backup
+                    strategy = decode_retraction_strategy(
+                        allocator=self.token_to_kv_pool_allocator, backend=backend
+                    )
+                    settle = strategy == "snapshot"
+                offload = self.decode_offload_manager
+                with (
+                    offload.defer_incremental_offloads(self.running_reqs)
+                    if settle and offload is not None
+                    else contextlib.nullcontext()
+                ):
+                    if settle:
+                        assert len(self.inflight_steps) == 1
+                        self._process_previous_decode_step()
+                    ret = self._resolve_decode_pressure(
+                        pressure=ret, result_processed=settle
+                    )
+            if ret is not None and ret.is_empty():
+                ret = None
 
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
         if ret:
@@ -4443,12 +4447,17 @@ class SchedulerDisaggregationDecodeMixin:
             # Reused FutureMap rows are seeded after the previous forward and
             # before the next one, without parking the host behind that forward.
             self.forward_stream.wait_stream(self.schedule_stream)
-            with self.forward_stream_ctx:
-                batch.process_prebuilt(self.future_map)
+        with self.forward_stream_ctx if nonblocking else contextlib.nullcontext():
+            if get_exec().features.enable_watermark:
+                seed_pd_watermark(
+                    self.tp_worker.model_runner.watermark,
+                    batch.reqs,
+                    self.sampling_params_pool.watermark_candidates_host,
+                )
+            batch.process_prebuilt(self.future_map)
+        if nonblocking:
             batch.req_pool_indices.record_stream(self.forward_stream)
             batch.seq_lens.record_stream(self.forward_stream)
-        else:
-            batch.process_prebuilt(self.future_map)
         if self.spec_algorithm.is_ngram() and self.draft_worker is not None:
             # No extend ran here, so the decode corpus has none of the prompt yet.
             self.draft_worker.insert_prompt_tails(batch)
