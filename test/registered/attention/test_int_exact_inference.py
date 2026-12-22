@@ -17,7 +17,8 @@ register_amd_ci(est_time=600, stage="extra-a", runner_config="1-gpu-small-amd")
 class TestIntExactInference(TestDeterministicBase, GSM8KMixin):
     gsm8k_backend = "sgl_eval"
     gsm8k_num_examples = 200
-    gsm8k_score_threshold = 0.85
+    # Measured on MI350X, 200 examples: int_exact 0.960, the default path 0.970.
+    gsm8k_score_threshold = 0.93
 
     @classmethod
     def get_server_args(cls):
