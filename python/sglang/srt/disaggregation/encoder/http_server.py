@@ -79,7 +79,10 @@ dp_dispatcher: Optional["DPDispatcher"] = None
 async def _lifespan(app: FastAPI):
     if dp_dispatcher is not None:
         dp_dispatcher.start()
-        yield
+        try:
+            yield
+        finally:
+            await dp_dispatcher.stop()
         return
     if local_runtime is not None:
         local_runtime.start()
@@ -331,6 +334,19 @@ async def handle_encode_request(request: dict):
     try:
         if time_stats_json:
             request["time_stats_json"] = time_stats_json
+        # Bounded in-flight requests: a slot is held until the result is
+        # released, so prefill back-pressure queues here instead of piling
+        # staged embeddings onto the encoder GPU. Stateless cache_only
+        # requests stage no per-request tensors and self-throttle inside
+        # encode_cache_only_pipelined.
+        if (
+            not request.get("cache_only")
+            and encoder is not None
+            and hasattr(encoder, "admit_request")
+        ):
+            await encoder.admit_request(
+                req_id, timeout=server_module.ENCODER_REQ_TIMEOUT
+            )
         content = await execute_encode_pipeline(
             encoder,
             encoder_scheduler,
@@ -532,6 +548,45 @@ async def handle_scheduler_receive_url_request(request: dict):
     return ORJSONResponse(content=None)
 
 
+@app.post("/update_weight_version")
+async def handle_update_weight_version(request: dict):
+    """Switch the embedding-cache namespace after a vision weight update, so
+    no embedding computed with the old weights is served."""
+    if "weight_version" not in request:
+        return ORJSONResponse(
+            status_code=HTTPStatus.BAD_REQUEST,
+            content={"error": "missing weight_version"},
+        )
+    weight_version = request["weight_version"]
+    if dp_dispatcher is not None:
+        try:
+            results = await dp_dispatcher.broadcast(
+                {
+                    "_dp_type": "update_weight_version",
+                    "weight_version": weight_version,
+                }
+            )
+        except MMError as e:
+            return ORJSONResponse(
+                status_code=int(e.code),
+                content={"error": str(e)},
+            )
+        errors = [r.get("_error") for r in results if r.get("_error")]
+        if errors:
+            return ORJSONResponse(
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                content={"error": "; ".join(errors)},
+            )
+        return {"weight_version": str(weight_version)}
+    if encoder is None:
+        return ORJSONResponse(
+            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            content={"error": "encoder not ready"},
+        )
+    encoder.update_weight_version(weight_version)
+    return {"weight_version": encoder.weight_version}
+
+
 @app.get("/health")
 @app.get("/health_generate")
 async def health_generate():
@@ -654,7 +709,7 @@ async def start_profile_async(obj: Annotated[Optional[ProfileReq], Body()] = Non
     req.req_type = ProfileReqType.START_PROFILE
     for socket in send_sockets:
         sock_send(socket, req)
-    ok, msg = encoder.profiler.start(req)
+    ok, msg = await encoder.start_profiler_async(req)
     if ok:
         detail = (
             f"Start profiling. output_dir={encoder.profiler.output_dir} "
@@ -676,10 +731,14 @@ async def stop_profile_async():
         return _summarise_dp_broadcast(results)
     if encoder is None:
         return Response(content="encoder not ready\n", status_code=503)
+    if encoder.profiler is None:
+        return Response(
+            content="profiling not initialized\n", status_code=HTTPStatus.BAD_REQUEST
+        )
     req = ProfileReq(req_type=ProfileReqType.STOP_PROFILE)
     for socket in send_sockets:
         sock_send(socket, req)
-    ok, msg = encoder.profiler.stop()
+    ok, msg = await encoder.stop_profiler_async()
     if ok:
         return Response(content="Stop profiling.\n", status_code=200)
     return Response(

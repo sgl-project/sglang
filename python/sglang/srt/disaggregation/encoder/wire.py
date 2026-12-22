@@ -28,6 +28,7 @@ class EmbeddingMetadata(msgspec.Struct, forbid_unknown_fields=True):
     error_code: int | None
     send_time: float | None = None
     original_image_sizes: list[_Dimensions] | None = None
+    item_hashes: list[int] | None = None
     video_timestamps: list[float | list[float] | None] | None = None
     second_per_grid_ts: torch.Tensor | None = None
     video_audio_feature_lens: torch.Tensor | None = None

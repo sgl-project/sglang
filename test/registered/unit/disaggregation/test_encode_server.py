@@ -22,14 +22,24 @@ from sglang.srt.disaggregation.encoder.runtime import (
     _DP_RELEASE_AFTER_ENCODE,
     DPDispatcher,
     _retire_abandoned_encode,
+    execute_encode_pipeline,
     validate_encode_request,
 )
 from sglang.srt.disaggregation.encoder.server import (
     EncodeContext,
+    EncoderDelivery,
     EncoderMetaRegistry,
+    InternalError,
     MMEncoder,
     MMError,
+    MooncakeDelivery,
+    ReqState,
+    SendDestination,
+    ZmqDelivery,
     meta_registry,
+    rid_to_cond,
+    rid_to_receive_count,
+    rid_to_receive_endpoint,
 )
 from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
     MooncakeTransferEngine,
@@ -492,6 +502,65 @@ class TestEncoderPreprocessorKimiGrid(CustomTestCase):
     def _make_encoder():
         return MMEncoder.__new__(MMEncoder)
 
+    def test_kimi_vl_prefers_and_normalizes_hw_grid(self):
+        mm_inputs = {
+            "image_grid_hws": np.array([[40, 60]], dtype=np.int64),
+            "image_grid_thw": torch.tensor([[1, 20, 30]]),
+            "grid_thws": torch.tensor([[1, 10, 15]]),
+        }
+
+        grid = self._make_preprocessor()._get_mm_grid_dim(mm_inputs, Modality.IMAGE)
+
+        self.assertIsInstance(grid, torch.Tensor)
+        torch.testing.assert_close(grid, torch.tensor([[40, 60]]))
+
+    def test_kimi_k25_keeps_thw_grid_preference(self):
+        mm_inputs = {
+            "image_grid_hws": np.array([[40, 60]], dtype=np.int64),
+            "grid_thws": np.array([[1, 10, 15]], dtype=np.int64),
+        }
+
+        grid = self._make_preprocessor("kimi_k25")._get_mm_grid_dim(
+            mm_inputs, Modality.IMAGE
+        )
+
+        torch.testing.assert_close(grid, torch.tensor([[1, 10, 15]]))
+
+    def test_kimi_vl_2d_grid_counting_and_slicing(self):
+        preprocessor = self._make_preprocessor()
+        encoder = self._make_encoder()
+        grids = torch.tensor([[40, 60], [20, 40]])
+        embedding = torch.arange(800 * 2).reshape(800, 2)
+
+        self.assertEqual(
+            preprocessor.get_num_patches(grids[0], Modality.IMAGE),
+            2400,
+        )
+        self.assertEqual(
+            preprocessor.get_num_tokens(grids[0], Modality.IMAGE),
+            600,
+        )
+
+        slices = encoder.slice_embedding(embedding, [600, 200])
+
+        self.assertEqual([item.shape for item in slices], [(600, 2), (200, 2)])
+        torch.testing.assert_close(slices[0], embedding[:600])
+        torch.testing.assert_close(slices[1], embedding[600:])
+
+    def test_kimi_3d_grid_remains_supported(self):
+        preprocessor = self._make_preprocessor()
+        grid = torch.tensor([1, 40, 60])
+
+        self.assertEqual(preprocessor.get_num_patches(grid, Modality.IMAGE), 2400)
+        self.assertEqual(preprocessor.get_num_tokens(grid, Modality.IMAGE), 600)
+
+    def test_kimi_k25_3d_patch_counting_is_unchanged(self):
+        preprocessor = self._make_preprocessor("kimi_k25")
+        grid = torch.tensor([2, 12, 16])
+
+        self.assertEqual(preprocessor.get_num_patches(grid, Modality.IMAGE), 384)
+        self.assertEqual(preprocessor.get_num_tokens(grid, Modality.IMAGE), 48)
+
     def test_grid_metadata_is_safe_to_deserialize(self):
         grid = self._make_preprocessor()._get_mm_grid_dim(
             {"image_grid_hws": np.array([[40, 60]], dtype=np.int64)},
@@ -730,6 +799,355 @@ class TestMooncakeRegistration(CustomTestCase):
             self.engine.deregister(1234)
 
         self.assertIs(ctx.exception.__cause__, backend_error)
+
+
+class _FakeCudaEmbedding:
+    def __init__(self, shape=(2, 4), dtype=torch.float16, nbytes=16):
+        self.shape = shape
+        self.dtype = dtype
+        self.nbytes = nbytes
+        self.is_cuda = True
+        self.device = torch.device("cuda", 0)
+
+    def __getitem__(self, _key):
+        return self
+
+
+class _HarnessMMEncoder(MMEncoder):
+    def __init__(self, **kwargs):
+        self.abandoned_req_ids = set()
+        self.__dict__.update(kwargs)
+
+
+class TestEncoderDelivery(CustomTestCase):
+    def test_zmq_delivery_pipeline_ordering_and_cleanup(self):
+        self.assertEqual(EncoderDelivery.__abstractmethods__, {"send", "release"})
+        self.assertTrue(
+            {MooncakeDelivery, ZmqDelivery}.issubset(
+                set(EncoderDelivery.__subclasses__())
+            )
+        )
+
+        async def run():
+            events, finish_encode = [], asyncio.Event()
+            encoder = _HarnessMMEncoder(transfer_backend="zmq_to_tokenizer")
+
+            async def _encode(**_kw):
+                events.append("meta")
+                await finish_encode.wait()
+                events.append("encoded")
+                return 16, 2, 4, None, None
+
+            encoder.encode = AsyncMock(side_effect=_encode)
+            encoder.send = AsyncMock(
+                side_effect=lambda **_k: events.append("send") or True
+            )
+            encoder.release_request = AsyncMock(
+                side_effect=lambda *a, **k: events.append("release")
+            )
+            req = dict(
+                req_id="req",
+                mm_items=["x"],
+                modality="image",
+                num_parts=1,
+                part_idx=0,
+                prefill_host="127.0.0.1",
+                embedding_port=1234,
+            )
+            with patch.object(meta_registry, "publish", AsyncMock()) as publish_mock:
+                task = asyncio.create_task(execute_encode_pipeline(encoder, None, req))
+                await asyncio.sleep(0)
+                self.assertEqual(events, ["meta"])
+                encoder.send.assert_not_awaited()
+                finish_encode.set()
+                self.assertIsNone(await task)
+            self.assertEqual(events, ["meta", "encoded", "send", "release"])
+            publish_mock.assert_awaited_once_with("req", 16, 2, 4)
+
+            rid = "test-zmq-cleanup"
+            rid_to_receive_endpoint[rid] = {"127.0.0.1:1"}
+            rid_to_receive_count[rid], rid_to_cond[rid] = 1, asyncio.Condition()
+            state = ReqState(rid)
+            await ZmqDelivery(SimpleNamespace(), cleanup_receive_state=False).release(
+                state
+            )
+            self.assertIn(rid, rid_to_receive_endpoint)
+            await ZmqDelivery(SimpleNamespace(), cleanup_receive_state=True).release(
+                state
+            )
+            self.assertNotIn(rid, rid_to_receive_endpoint)
+            self.assertNotIn(rid, rid_to_receive_count)
+            self.assertNotIn(rid, rid_to_cond)
+
+        asyncio.run(run())
+
+    def test_encode_send_release_lifecycle_and_cuda_sync(self):
+        sync_events = []
+        sync_encoder = _HarnessMMEncoder(
+            rank=0,
+            _stage_embedding_batch=lambda _b: sync_events.append("ready"),
+        )
+        ctx = SimpleNamespace(
+            req_id="r",
+            modality=Modality.IMAGE,
+            items_per_req=[1],
+            aux_data={},
+            use_global_cache=True,
+            preprocess_result=SimpleNamespace(token_counts=[2], grid_thw=[[1, 2, 3]]),
+        )
+        with patch.object(
+            encoder_server.current_platform,
+            "synchronize",
+            side_effect=lambda: sync_events.append("sync"),
+        ):
+            sync_encoder._stage_embeddings(
+                ctx,
+                [{"req_id": "r", "num_parts": 1, "part_idx": 0}],
+                _FakeCudaEmbedding(),
+                keep_on_gpu=True,
+            )
+        self.assertEqual(sync_events, ["sync", "ready"])
+
+        async def run():
+            encoder = _HarnessMMEncoder(
+                rank=0,
+                req_states={},
+                _embedding_dims={Modality.IMAGE: 8},
+                _embedding_dtype=torch.float16,
+                _element_size=2,
+            )
+
+            def _emb_data(rid, emb):
+                return EmbeddingData(rid, 1, 0, None, Modality.IMAGE, embedding=emb)
+
+            with self.assertRaises(InternalError):
+                encoder._stage_embedding(_emb_data("missing", torch.ones((1, 1))))
+
+            encoder.req_states["idle"] = ReqState("idle")
+            with self.assertRaises(InternalError):
+                encoder._stage_embedding(_emb_data("idle", torch.ones((1, 1))))
+            encoder.req_states.pop("idle", None)
+
+            state = encoder._acquire_encode_ref("r0")
+            with patch.object(meta_registry, "publish", AsyncMock()) as publish_mock:
+                await encoder._publish_preprocess_metadata(
+                    SimpleNamespace(
+                        req_id="r0",
+                        modality=Modality.IMAGE,
+                        items_per_req=[1],
+                        preprocess_result=SimpleNamespace(
+                            token_counts=[2], grid_thw=[[1, 2, 3]]
+                        ),
+                    ),
+                    [{"req_id": "r0", "num_parts": 1, "part_idx": 0}],
+                )
+            publish_mock.assert_awaited_once_with("r0", 32, 2, 8)
+            self.assertFalse(state.embedding_ready.is_set())
+
+            send_started, finish_send, received = asyncio.Event(), asyncio.Event(), []
+
+            async def _send(cur, _dest):
+                received.append(await encoder._wait_for_embedding(cur))
+                send_started.set()
+                await finish_send.wait()
+
+            encoder.delivery = SimpleNamespace(
+                send=AsyncMock(side_effect=_send), release=AsyncMock()
+            )
+            send_task = asyncio.create_task(
+                encoder.send_to_destination(state, SendDestination("127.0.0.1:1"))
+            )
+            await asyncio.sleep(0)
+            self.assertFalse(send_task.done())
+
+            with patch.object(meta_registry, "discard", AsyncMock()) as discard_mock:
+                await encoder.release_request("r0")
+                self.assertTrue(state.release_requested)
+                encoder.delivery.release.assert_not_awaited()
+                emb = torch.ones((2, 8), dtype=torch.float16)
+                encoder._stage_embedding(_emb_data("r0", emb))
+                release_task = asyncio.create_task(encoder._release_encode_ref(state))
+                await send_started.wait()
+                await asyncio.sleep(0)
+                encoder.delivery.release.assert_not_awaited()
+                finish_send.set()
+                await asyncio.gather(send_task, release_task)
+
+            self.assertIs(received[0].embedding, emb)
+            encoder.delivery.release.assert_awaited_once_with(state)
+            discard_mock.assert_awaited_once_with("r0")
+            self.assertNotIn("r0", encoder.req_states)
+
+        asyncio.run(run())
+
+
+class TestEncoderSingleTierAndCacheOnly(CustomTestCase):
+    def test_validate_encode_request_allows_stateless_cache_only_without_parts(self):
+        self.assertIsNone(
+            validate_encode_request(
+                {
+                    "req_id": "r_cache_only",
+                    "modality": "image",
+                    "mm_items": ["img://0"],
+                    "cache_only": True,
+                }
+            )
+        )
+        self.assertIsNotNone(
+            validate_encode_request(
+                {
+                    "req_id": "r_push",
+                    "modality": "image",
+                    "mm_items": ["img://0"],
+                }
+            )
+        )
+        self.assertIsNotNone(
+            validate_encode_request(
+                {
+                    "req_id": "r_bad_parts",
+                    "modality": "image",
+                    "mm_items": ["img://0"],
+                    "cache_only": True,
+                    "num_parts": 0,
+                    "part_idx": 0,
+                }
+            )
+        )
+
+    def test_dp_dispatcher_drops_cache_only_mapping_and_http_skips_admission(self):
+        from sglang.srt.disaggregation.encoder import http_server
+
+        async def run():
+            dispatcher = DPDispatcher(
+                dp_size=1,
+                dispatch_sockets=[object()],
+                release_sockets=[object()],
+                result_socket=object(),
+                worker_processes=[],
+            )
+            fut_co = asyncio.get_running_loop().create_future()
+            fut_st = asyncio.get_running_loop().create_future()
+            dispatcher.pending_futures[0]["co"] = fut_co
+            dispatcher.pending_futures[0]["st"] = fut_st
+            dispatcher.req_id_to_rank["co"] = 0
+            dispatcher.req_id_to_rank["st"] = 0
+            recv = AsyncMock(
+                side_effect=[
+                    {
+                        "req_id": "co",
+                        "_dp_type": "encode",
+                        "content": {"req_id": "co", "cache_only": True},
+                    },
+                    {
+                        "req_id": "st",
+                        "_dp_type": "encode",
+                        "content": {"req_id": "st", "embedding_size": 16},
+                    },
+                    asyncio.CancelledError(),
+                ]
+            )
+            with patch.object(encoder_runtime, "async_sock_recv", recv):
+                listener = asyncio.create_task(dispatcher._result_listener())
+                await asyncio.wait_for(
+                    asyncio.gather(fut_co, fut_st),
+                    timeout=1.0,
+                )
+                listener.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await listener
+
+            self.assertNotIn("co", dispatcher.req_id_to_rank)
+            self.assertNotIn("co", dispatcher._pending_send_at)
+            self.assertEqual(dispatcher.req_id_to_rank.get("st"), 0)
+            self.assertIn("st", dispatcher._pending_send_at)
+
+            # Non-DP HTTP /encode bypasses admit_request for cache_only=True.
+            admit_mock = AsyncMock()
+            fake_enc = SimpleNamespace(
+                admit_request=admit_mock,
+                transfer_backend="mooncake",
+                encode_cache_only_pipelined=AsyncMock(
+                    return_value=(32, 1, 16, None, None)
+                ),
+            )
+            with (
+                patch.object(http_server, "dp_dispatcher", None),
+                patch.object(http_server, "encoder", fake_enc),
+                patch.object(http_server, "encoder_scheduler", None),
+                patch.object(http_server, "send_sockets", None),
+            ):
+                resp = await http_server.handle_encode_request(
+                    {
+                        "req_id": "co_http",
+                        "modality": "image",
+                        "mm_items": ["img://0"],
+                        "cache_only": True,
+                    }
+                )
+            self.assertEqual(resp.status_code, 200)
+            admit_mock.assert_not_awaited()
+
+        asyncio.run(run())
+
+    def test_init_global_cache_selects_single_tier_staging_ring_and_mounts_vram(self):
+        from sglang.srt.disaggregation.encoder.gpu_staging_ring import (
+            EncoderGpuStagingRing,
+        )
+        from sglang.srt.mem_cache.embedding_store import EmbeddingStoreFactory
+
+        mounted = []
+        fake_store = SimpleNamespace(
+            register_buffer=lambda _t: None,
+            unregister_buffer=lambda _t: None,
+            close=lambda: None,
+            mount_gpu_segment=lambda device=None: mounted.append(device) or 0,
+        )
+        enc = _HarnessMMEncoder(
+            rank=0,
+            tp_size=1,
+            use_mooncake=True,
+            identity_processor=object(),
+            _identity_processor_checked=True,
+            _embedding_dims={Modality.IMAGE: 16},
+            _embedding_dtype=torch.bfloat16,
+            device=torch.device("cpu"),
+        )
+
+        created_kwargs = []
+        with (
+            patch.dict("os.environ", {"SGLANG_EPD_PULL_CACHE": "1"}, clear=False),
+            patch.object(
+                encoder_server,
+                "get_mm",
+                return_value=SimpleNamespace(
+                    enable_mm_global_cache=True,
+                    mm_global_cache_backend="mooncake",
+                ),
+            ),
+            patch.object(
+                encoder_server,
+                "get_disagg",
+                return_value=SimpleNamespace(disaggregation_ib_device="mlx5_0"),
+            ),
+            patch.object(
+                EmbeddingStoreFactory,
+                "create_backend",
+                side_effect=lambda name, **kw: (
+                    created_kwargs.append((name, kw)) or fake_store
+                ),
+            ),
+        ):
+            enc._init_global_cache()
+        try:
+            self.assertTrue(enc.use_pull_cache)
+            self.assertIs(enc.embedding_store, fake_store)
+            self.assertIsInstance(enc.staging_ring, EncoderGpuStagingRing)
+            self.assertIsNone(enc.mm_global_cache)
+            self.assertEqual(created_kwargs, [("mooncake", {"device_name": "mlx5_0"})])
+            self.assertEqual(mounted, [torch.device("cpu")])
+        finally:
+            enc.close()
 
 
 if __name__ == "__main__":

@@ -627,5 +627,6 @@ POSITIONAL_FIELD_ORDER = (
     "disable_flash_rebalance",
     "mm_preprocess_cache_admission",
     "mm_feature_shm_budget_mb",
+    "decode_mm_metadata_only",
 )
 # fmt: on

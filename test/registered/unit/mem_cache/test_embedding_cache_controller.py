@@ -1,5 +1,6 @@
 """Unit tests for EmbeddingCacheController paged host pool behavior."""
 
+import asyncio
 import threading
 import unittest
 from queue import Queue
@@ -73,6 +74,11 @@ def _make_controller(num_pages=16, dim=4, page_size=2, enable_eviction=True):
         "allocation_failures": 0,
     }
     ctrl.ongoing_prefetch = {}
+    ctrl.pinned_pages = 0
+    ctrl._waiting_refs = {}
+    ctrl._reserved_key_pages = {}
+    ctrl._memory_released = False
+    ctrl._destroyed = False
     ctrl.prefetch_queue = Queue()
     ctrl.insert_queue = Queue()
     ctrl.lock = threading.Lock()
@@ -612,6 +618,373 @@ class TestMooncakeEmbeddingStoreWrappers(unittest.TestCase):
         )
 
         self.assertEqual(results, [True, False])
+
+    def test_storage_config_isolates_reader_from_mooncake_env_and_tracks_buffers(self):
+        import os
+        from unittest.mock import patch
+
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_embedding_store import (
+            MooncakeEmbeddingStore,
+        )
+
+        setup_calls = []
+        reg_ptrs = []
+        unreg_ptrs = []
+
+        class _FakeDistributedStore:
+            def setup(self, *args, **kwargs):
+                setup_calls.append((args, kwargs))
+                return 0
+
+            def register_buffer(self, ptr, size):
+                reg_ptrs.append((ptr, size))
+                return 0
+
+            def unregister_buffer(self, ptr):
+                unreg_ptrs.append(ptr)
+                return 0
+
+            def batch_is_exist(self, keys):
+                return [0] * len(keys)
+
+            def batch_put_from_multi_buffers(self, keys, ptrs, sizes):
+                return [-17 for _ in keys]
+
+            def close(self):
+                return 0
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "MOONCAKE_MASTER": "10.99.99.99:59999",
+                    "MOONCAKE_GLOBAL_SEGMENT_SIZE": str(64 * 1024**3),
+                    "MOONCAKE_PROTOCOL": "tcp",
+                    "MOONCAKE_ENABLE_SSD_OFFLOAD": "1",
+                    "MOONCAKE_STANDALONE_STORAGE": "1",
+                    "MOONCAKE_CHECK_SERVER": "1",
+                },
+                clear=False,
+            ),
+            patch.object(
+                MooncakeEmbeddingStore,
+                "_import_mooncake_store",
+                return_value=_FakeDistributedStore,
+            ),
+        ):
+            store = MooncakeEmbeddingStore(
+                storage_config={
+                    "local_hostname": "127.0.0.1",
+                    "metadata_server": "http://10.0.0.1:8080/metadata",
+                    "global_segment_size": 0,
+                    "protocol": "rdma",
+                    "device_name": "mlx5_0",
+                    "master_server_address": "10.0.0.1:50051",
+                }
+            )
+
+        self.assertEqual(len(setup_calls), 1)
+        self.assertEqual(setup_calls[0][0][2], 0)
+        self.assertEqual(setup_calls[0][0][4], "rdma")
+        self.assertEqual(setup_calls[0][0][6], "10.0.0.1:50051")
+        exported = store.export_client_config()
+        self.assertEqual(exported["master_server_address"], "10.0.0.1:50051")
+        self.assertEqual(exported["metadata_server"], "http://10.0.0.1:8080/metadata")
+        self.assertFalse(exported["enable_ssd_offload"])
+        self.assertFalse(exported["standalone_storage"])
+        self.assertFalse(exported["check_server"])
+
+        buf = torch.ones((4, 8), dtype=torch.float32)
+        store.register_buffer(buf)
+        store.register_buffer(buf)  # idempotent
+        self.assertEqual(len(reg_ptrs), 1)
+        self.assertIn(buf.data_ptr(), store._registered_buffer_ptrs)
+
+        # Duplicate PUT (-17) reconciles via post-PUT batch_is_exist
+        store.store.batch_is_exist = MagicMock(side_effect=[[0], [1]])
+        self.assertEqual(
+            store.batch_put_from_multi_buffers(["dup_k"], [[11]], [[4]]), [True]
+        )
+
+        store.unregister_buffer(buf)
+        self.assertEqual(unreg_ptrs, [buf.data_ptr()])
+        self.assertEqual(store._registered_buffer_ptrs, set())
+        store.close()
+
+
+class TestFillingWaitAndThreeStatePullCache(unittest.TestCase):
+    def test_concurrent_filling_entry_waits_without_duplicate_get(self):
+        ctrl = _make_controller(num_pages=6, dim=4, page_size=2)
+        ctrl.embedding_store.batch_is_exist.return_value = [True]
+
+        ctrl.prefetch("req1", ["shared_h"], [2], Modality.IMAGE)
+        self.assertEqual(ctrl.entries["shared_h"].state, EntryState.FILLING)
+        self.assertEqual(asyncio.run(ctrl.batch_is_exist(["shared_h"])), [True])
+
+        ctrl.prefetch("req2", ["shared_h"], [2], Modality.IMAGE)
+        op2 = ctrl.ongoing_prefetch["req2"]
+        self.assertEqual(op2.keys, [])
+        self.assertEqual(op2.wait_hashes, ("shared_h",))
+
+        # req2 stays pending while req1 is still FILLING
+        op2.mark_done(True)
+        self.assertFalse(ctrl.check_prefetch_progress("req2"))
+        self.assertIn("req2", ctrl.ongoing_prefetch)
+
+        # Once req1 completes GET, req2 sees READY immediately
+        op1 = ctrl.ongoing_prefetch["req1"]
+        ctrl._finish_get(op1, [True])
+        self.assertTrue(ctrl.check_prefetch_progress("req2"))
+
+    def test_three_state_waiting_in_use_slice_h2d_and_memory_release(self):
+        ctrl = _make_controller(num_pages=4, dim=4, page_size=2)
+        orig_ptr = ctrl.vision_pool.tensor.data_ptr()
+        orig_numel = ctrl.vision_pool.tensor.numel()
+        # Allocate and fragment pages [0] and [2] (leaving [1] and [3] occupied) so copy_entry_rows_to_gpu crosses runs
+        p0 = ctrl.vision_pool.allocator.allocate(2, 2)
+        p1 = ctrl.vision_pool.allocator.allocate(2, 2)
+        p2 = ctrl.vision_pool.allocator.allocate(2, 2)
+        p3 = ctrl.vision_pool.allocator.allocate(2, 2)
+        ctrl.vision_pool.allocator.free(p0)
+        ctrl.vision_pool.allocator.free(p2)
+        # Keep p1 and p3 occupied via EPD 3-state IN_USE entries
+        for key, run in (("keep1", p1), ("keep3", p3)):
+            ctrl.entries[key] = EmbeddingCacheEntry(
+                hash=key,
+                modality=Modality.IMAGE,
+                num_tokens=2,
+                dim=4,
+                page_runs=run,
+                state=EntryState.READY,
+            )
+            ctrl.reserve_waiting_keys([key], [2], Modality.IMAGE)
+            ctrl.promote_waiting_to_in_use([key])
+        self.assertEqual(ctrl.pinned_pages, 2)
+
+        # EMPTY -> WAITING reserves budget
+        self.assertEqual(ctrl.needed_empty_pages(["frag_k"], [4], Modality.IMAGE), 2)
+        ctrl.reserve_waiting_keys(["frag_k"], [4], Modality.IMAGE)
+        self.assertEqual(ctrl.pinned_pages, 4)
+
+        # Start prefetch -> allocates scattered PageRun(0,1) + PageRun(2,1)
+        waiting, last_ts, miss_cnt = ctrl.step_active_prefetch(
+            "req_frag",
+            ["frag_k"],
+            [4],
+            now=10.0,
+            last_ts=0.0,
+            retry_interval_s=0.01,
+            max_l2_miss_attempts=2,
+            l2_miss_count=0,
+            modality=Modality.IMAGE,
+        )
+        self.assertEqual((waiting, miss_cnt), (True, 0))
+        op = ctrl.ongoing_prefetch["req_frag"]
+        entry = ctrl.entries["frag_k"]
+        self.assertEqual(entry.page_runs, [PageRun(0, 1), PageRun(2, 1)])
+
+        # Write known rows into pages 0 and 2 and complete GET (draining mocked IO queue)
+        src = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+        ctrl.vision_pool.tensor[0:2].copy_(src[0:2])
+        ctrl.vision_pool.tensor[4:6].copy_(src[2:4])
+        while not ctrl.prefetch_queue.empty():
+            ctrl.prefetch_queue.get_nowait()
+            ctrl.prefetch_queue.task_done()
+        ctrl._finish_get(op, [True])
+
+        # Next poll observes READY; promote_waiting_to_in_use transitions WAITING -> IN_USE
+        waiting, _, miss_cnt = ctrl.step_active_prefetch(
+            "req_frag",
+            ["frag_k"],
+            [4],
+            now=10.1,
+            last_ts=last_ts,
+            retry_interval_s=0.01,
+            max_l2_miss_attempts=2,
+            l2_miss_count=miss_cnt,
+            modality=Modality.IMAGE,
+        )
+        self.assertEqual((waiting, miss_cnt), (False, 0))
+        ctrl.promote_waiting_to_in_use(["frag_k"])
+        self.assertEqual(entry.ref_count, 1)
+        self.assertEqual(ctrl.pinned_pages, 4)
+
+        # Slice H2D across the run boundary (rows [1:3] span page 0 row 1 and page 2 row 0)
+        dst = torch.zeros((2, 4), dtype=torch.float32)
+        ctrl.copy_entry_rows_to_gpu("frag_k", 1, 3, dst, 0)
+        self.assertTrue(torch.equal(dst, src[1:3]))
+
+        # Sleep refuses while entries are still IN_USE
+        self.assertFalse(ctrl.release_memory_occupation())
+
+        # IN_USE -> EMPTY returns pinned_pages to 0 and allows in-place VA-preserving sleep/resume
+        ctrl.unpin_read_keys(["frag_k", "keep1", "keep3"])
+        self.assertEqual(ctrl.pinned_pages, 0)
+        self.assertTrue(ctrl.release_memory_occupation())
+        self.assertTrue(ctrl._memory_released)
+        self.assertIsNone(ctrl.embedding_store)
+        self.assertEqual(ctrl.vision_pool.tensor.data_ptr(), orig_ptr)
+        self.assertEqual(ctrl.vision_pool.tensor.numel(), orig_numel)
+
+        ctrl.resume_memory_occupation()
+        self.assertFalse(ctrl._memory_released)
+        self.assertEqual(ctrl.vision_pool.tensor.data_ptr(), orig_ptr)
+        self.assertEqual(ctrl.vision_pool.tensor.numel(), orig_numel)
+
+
+class TestMmapHostPoolBufferLifecycle(unittest.TestCase):
+    def test_mmap_pool_va_preservation_two_phase_discard_and_store_reattach(self):
+        ctrl = EmbeddingCacheController(
+            tp_rank=0,
+            tp_size=1,
+            embedding_store=None,
+            max_pool_size_gb=0.002,
+            hidden_dims={Modality.IMAGE: 16, Modality.AUDIO: 8},
+            all_rank_get=False,
+            dtype=torch.float32,
+        )
+        v_pool = ctrl.vision_pool
+        a_pool = ctrl.audio_pool
+        v_buf = v_pool.mmap_buffer
+        a_buf = a_pool.mmap_buffer
+        self.assertIsNotNone(v_buf)
+        self.assertIsNotNone(a_buf)
+
+        v_ptr0 = v_pool.tensor.data_ptr()
+        a_ptr0 = a_pool.tensor.data_ptr()
+        v_numel0 = v_pool.tensor.numel()
+        a_numel0 = a_pool.tensor.numel()
+        self.assertGreater(v_numel0, 0)
+        self.assertGreater(a_numel0, 0)
+
+        events: list[tuple] = []
+
+        def _make_store(tag: str):
+            class _TrackingStore:
+                def register_buffer(self_s, t: torch.Tensor):
+                    events.append((tag, "reg", t.data_ptr(), t.numel()))
+
+                def unregister_buffer(self_s, t: torch.Tensor):
+                    # Store RDMA deregistration must precede mmap release/madvise.
+                    self.assertFalse(v_buf._released)
+                    self.assertFalse(a_buf._released)
+                    events.append((tag, "unreg", t.data_ptr(), t.numel()))
+
+                def close(self_s):
+                    self.assertFalse(v_buf._released)
+                    self.assertFalse(a_buf._released)
+                    events.append((tag, "close"))
+
+            return _TrackingStore()
+
+        # 1) Immediate discard=True release detaches store, preserves data_ptr(), and resumes cleanly.
+        s1 = _make_store("s1")
+        ctrl.attach_embedding_store(s1)
+        self.assertIs(ctrl.embedding_store, s1)
+        self.assertEqual(
+            events,
+            [
+                ("s1", "reg", v_ptr0, v_numel0),
+                ("s1", "reg", a_ptr0, a_numel0),
+            ],
+        )
+        events.clear()
+
+        v_pool.tensor[0, 0] = 42.0
+        self.assertTrue(ctrl.release_memory_occupation(discard=True))
+        self.assertIsNone(ctrl.embedding_store)
+        self.assertTrue(ctrl._memory_released)
+        self.assertTrue(v_buf._released and a_buf._released)
+        self.assertFalse(v_buf._discard_pending or a_buf._discard_pending)
+        self.assertFalse(ctrl.discard_released_memory())
+        self.assertEqual(v_pool.tensor.data_ptr(), v_ptr0)
+        self.assertEqual(a_pool.tensor.data_ptr(), a_ptr0)
+        self.assertEqual(v_pool.tensor.numel(), v_numel0)
+        self.assertEqual(
+            events,
+            [
+                ("s1", "unreg", v_ptr0, v_numel0),
+                ("s1", "unreg", a_ptr0, a_numel0),
+                ("s1", "close"),
+            ],
+        )
+        events.clear()
+
+        ctrl.resume_memory_occupation()
+        self.assertFalse(ctrl._memory_released)
+        self.assertFalse(v_buf._released or a_buf._released)
+        self.assertEqual(v_pool.tensor.data_ptr(), v_ptr0)
+        self.assertEqual(a_pool.tensor.data_ptr(), a_ptr0)
+
+        s2 = _make_store("s2")
+        ctrl.attach_embedding_store(s2)
+        self.assertIs(ctrl.embedding_store, s2)
+        self.assertEqual(
+            events,
+            [
+                ("s2", "reg", v_ptr0, v_numel0),
+                ("s2", "reg", a_ptr0, a_numel0),
+            ],
+        )
+        events.clear()
+
+        # 2) Two-phase release_memory_occupation(discard=False) + discard_released_memory() + resume.
+        v_pool.tensor[1, 1] = 19.5
+        self.assertTrue(ctrl.release_memory_occupation(discard=False))
+        self.assertIsNone(ctrl.embedding_store)
+        self.assertTrue(ctrl._memory_released)
+        self.assertTrue(v_buf._released and a_buf._released)
+        self.assertTrue(v_buf._discard_pending and a_buf._discard_pending)
+        self.assertEqual(v_pool.tensor.data_ptr(), v_ptr0)
+        self.assertEqual(
+            events,
+            [
+                ("s2", "unreg", v_ptr0, v_numel0),
+                ("s2", "unreg", a_ptr0, a_numel0),
+                ("s2", "close"),
+            ],
+        )
+        events.clear()
+
+        self.assertTrue(ctrl.discard_released_memory())
+        self.assertFalse(v_buf._discard_pending or a_buf._discard_pending)
+        self.assertFalse(ctrl.discard_released_memory())
+        self.assertEqual(v_pool.tensor.data_ptr(), v_ptr0)
+
+        ctrl.resume_memory_occupation()
+        self.assertFalse(ctrl._memory_released)
+        v_pool.tensor[2, 3] = -3.25
+        self.assertEqual(float(v_pool.tensor[2, 3].item()), -3.25)
+        self.assertEqual(v_pool.tensor.data_ptr(), v_ptr0)
+
+        s3 = _make_store("s3")
+        ctrl.attach_embedding_store(s3)
+        self.assertEqual(
+            events,
+            [
+                ("s3", "reg", v_ptr0, v_numel0),
+                ("s3", "reg", a_ptr0, a_numel0),
+            ],
+        )
+        events.clear()
+
+        # 3) Final close() unregisters store, closes mmap buffers, and zeroes tensor shapes.
+        ctrl.close()
+        self.assertTrue(ctrl._destroyed)
+        self.assertIsNone(ctrl.embedding_store)
+        self.assertEqual(v_pool.tensor.numel(), 0)
+        self.assertEqual(a_pool.tensor.numel(), 0)
+        self.assertTrue(v_buf._closed and a_buf._closed)
+        self.assertEqual(
+            events,
+            [
+                ("s3", "unreg", v_ptr0, v_numel0),
+                ("s3", "unreg", a_ptr0, a_numel0),
+                ("s3", "close"),
+            ],
+        )
+        with self.assertRaises(RuntimeError):
+            ctrl.resume_memory_occupation()
 
 
 if __name__ == "__main__":

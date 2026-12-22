@@ -1433,6 +1433,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
     initial_reasoning_state: Optional[InitialReasoningStateType] = None
+    epd_pull_pending: bool = False
 
     def wrap_pickle_fields(self):
         self.mm_inputs = encode_object_fields(self.mm_inputs)
@@ -2622,6 +2623,10 @@ class ReleaseMemoryOccupationReqInput(BaseReq, kw_only=True):
     # Optional tags to identify the memory region, which is primarily used for RL
     # Currently we only support `weights` and `kv_cache`
     tags: Optional[List[str]] = None
+    # Internal PP relay marker: set by an upstream PP stage when it declines
+    # release before forwarding so downstream stages skip VMM pause and reply
+    # with failure symmetrically across all TP ranks.
+    pp_upstream_error: Optional[str] = None
 
 
 class ReleaseMemoryOccupationReqOutput(BaseReq, kw_only=True):
@@ -3131,6 +3136,11 @@ class DumperControlReqOutput(BaseReq, kw_only=True):
     # JSON-native per-worker response dicts.
     response: List[Dict[str, Any]]
     error: str = ""
+
+
+class EPDPullStatusReq(BaseReq):
+    ready_rids: List[str] = msgspec.field(default_factory=list)
+    abort_items: List[Tuple[str, str, int]] = msgspec.field(default_factory=list)
 
 
 # The following request types are either defined in other files,
