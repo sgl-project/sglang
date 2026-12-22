@@ -991,9 +991,10 @@ def forward_dsa_core_npu(
         # So no later layer or forward reads a stale gather.
         dcp_metadata.extend_kv = None
 
-    attn_bmm_output = batch_matmul_transpose(attn_output, m.w_vc, impl="torch_npu")
-
-    attn_bmm_output = attn_bmm_output.reshape(-1, m.num_local_heads * m.v_head_dim)
+    # DCP may already have projected the partials to the narrower V dimension.
+    if attn_output.shape[-1] == m.kv_lora_rank:
+        attn_output = batch_matmul_transpose(attn_output, m.w_vc, impl="torch_npu")
+    attn_bmm_output = attn_output.reshape(-1, m.num_local_heads * m.v_head_dim)
 
     if gate is not None:
         attn_bmm_output = m._apply_gated(attn_bmm_output, gate)
