@@ -3085,6 +3085,7 @@ class TestStagingScatterLifecycle(CustomTestCase):
             prefill_attn_tp_size=4,
             room_receivers={room: receiver},
             room_bootstrap={room: [{"pp_rank": 0}]},
+            lifecycle_lock=threading.Condition(),
         )
 
         allocator.assign.assert_not_called()
