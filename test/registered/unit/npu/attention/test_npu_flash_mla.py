@@ -147,6 +147,31 @@ def test_flash_mla_reuses_cpu_mirror_for_page_table_extent(
     assert metadata.seqused_q.tolist() == [8, 8]
 
 
+def test_dcp_prefill_metadata_prepares_index_k_gather_plan(backend):
+    backend.use_flash_mla = False
+    backend.use_dsa = backend.dsa_dcp_target = True
+    backend.dcp_size, backend.page_size = 2, 4
+    backend.token_to_kv_pool.full_kv_pool = SimpleNamespace(
+        shard_index_k=True, index_page_size=4
+    )
+    # The shorter request leaves a hole between valid pages in the flat table.
+    backend.req_to_token = backend.req_to_token_pool.req_to_token = torch.tensor(
+        [list(range(16, 24)) + [0] * 8, list(range(32, 40)) + list(range(64, 72))]
+    )
+    batch = make_batch(ForwardMode.EXTEND, [5, 11])
+    batch.seq_lens_cpu = batch.seq_lens.clone()
+    batch.extend_seq_lens_cpu = batch.seq_lens.tolist()
+    batch.extend_prefix_lens_cpu = [0, 0]
+    batch.attn_dcp_metadata = batch.origin_out_cache_loc = None
+
+    with mod.get_parallel().override(attn_dcp_size=2, attn_dcp_rank=0):
+        backend.init_forward_metadata(batch)
+
+    pages, block_table = backend.forward_metadata.index_k_prefill_gather_plan
+    assert pages.tolist() == [2, 4, 8]
+    assert block_table.tolist() == [[0, 1, 0, 0], [2, 3, 4, 0]]
+
+
 def test_graph_metadata_preserves_prefix_and_stable_addresses(backend):
     batch = make_batch(ForwardMode.TARGET_VERIFY, [125, 0])
     with (
