@@ -29,31 +29,31 @@ _TOOL_START = regex.compile(
 )
 
 
-class _ShortCall(Enum):
+class _ShortenedToolCall(Enum):
     INCOMPLETE = auto()
     LITERAL = auto()
     CONFIRMED = auto()
 
 
-def _classify_short_call(text: str, args_start: int) -> _ShortCall:
+def _classify_shortened_tool_call(text: str, args_start: int) -> _ShortenedToolCall:
     end = text.find(TOOL_CALL_END, args_start)
     body = text[args_start:] if end == -1 else text[args_start:end]
     if TOOL_CALL_START in body:
-        return _ShortCall.LITERAL
+        return _ShortenedToolCall.LITERAL
 
     brace = _find_matching_brace(body) if "}" in body else -1
     if end == -1:
         if brace == -1 or TOOL_CALL_END.startswith(body[brace + 1 :]):
-            return _ShortCall.INCOMPLETE
-        return _ShortCall.LITERAL
+            return _ShortenedToolCall.INCOMPLETE
+        return _ShortenedToolCall.LITERAL
 
     if brace == -1 or brace != len(body) - 1:
-        return _ShortCall.LITERAL
+        return _ShortenedToolCall.LITERAL
 
     args = body[:brace]
     if args.strip() and not _parse_gemma4_args(args):
-        return _ShortCall.LITERAL
-    return _ShortCall.CONFIRMED
+        return _ShortenedToolCall.LITERAL
+    return _ShortenedToolCall.CONFIRMED
 
 
 def _next_tool_start(
@@ -81,10 +81,10 @@ def _next_tool_start(
         if inline or not any(tool.function.name == name for tool in tools):
             continue
 
-        status = _classify_short_call(text, match.end())
-        if status is _ShortCall.CONFIRMED:
+        status = _classify_shortened_tool_call(text, match.end())
+        if status is _ShortenedToolCall.CONFIRMED:
             return match.span("short")
-        if streaming and status is _ShortCall.INCOMPLETE:
+        if streaming and status is _ShortenedToolCall.INCOMPLETE:
             return start, None
 
     return len(text), None
