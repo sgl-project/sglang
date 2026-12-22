@@ -1323,7 +1323,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             and not metadata.is_ragged_verify
         )
 
-    def _capture_translated_decode(self, forward_mode, spec_info) -> bool:
+    def _capture_translated_decode(
+        self, bs: int, forward_mode: ForwardMode, spec_info: Optional[SpecInput]
+    ) -> bool:
+        # Wide full-only graphs can spend more on idle page tiles than a
+        # separate live-width gather. SWA amortizes the gather over two maps.
+        if self.max_num_pages > 512 and bs > 32 and self._swa_kv_pool is None:
+            return False
         # Draft and verify can read past seq_lens or share an iteration plan.
         return (
             forward_mode.is_decode()
@@ -1410,7 +1416,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         max_seq_pages = self.max_num_pages
         unified = self.runner_ids.is_translating
         ring = self._draft_kv_ring is not None
-        translate = unified and self._capture_translated_decode(forward_mode, spec_info)
+        translate = unified and self._capture_translated_decode(
+            bs, forward_mode, spec_info
+        )
         skip_table = ring or (unified and not translate)
         full_v2p = swa_v2p = None
         if translate:
@@ -1605,7 +1613,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         if self.runner_ids.is_translating:
             metadata = self.forward_metadata
-            if self._capture_translated_decode(forward_mode, spec_info):
+            if self._capture_translated_decode(bs, forward_mode, spec_info):
                 # Reused graph inputs can still name a previous batch's rows.
                 # Only the real rows belong to this iteration.
                 if not in_capture:
