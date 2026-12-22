@@ -2588,7 +2588,15 @@ class MQALayer(MqaAttentionBase):
             if q_out is not None:
                 q_out.copy_(q)
         else:
-            q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
+            k_stored = _is_hip and _hip.fuses_q_norm_into_k_store(
+                self, q_lora, qkv_a, q_out, unified, use_cp, forward_batch
+            )
+            if k_stored:
+                q_lora, q_for_wqb = _hip.q_norm_with_k_store(
+                    self, q_lora, qkv_a, positions, forward_batch, attn_backend
+                )
+            else:
+                q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
             if _is_hip:
                 q, q_lora, fuse_q_rope, self._hip_q_rope_freqs = _hip.compute_q_b(
                     self,
@@ -2599,6 +2607,7 @@ class MQALayer(MqaAttentionBase):
                     unified,
                     use_cp,
                     forward_batch,
+                    k_stored=k_stored,
                 )
             else:
                 q = self._compute_q_b(q_for_wqb, positions, q_out)
@@ -2656,8 +2665,10 @@ class MQALayer(MqaAttentionBase):
             elif in_replay_tail_graph() and not _is_hip:
                 # HIP's store target in the tail layers is the backend's pinned tail
                 # buffer (prepare_decoder_tail_store), so its fused store stays captured.
-                assert not fuse_q_rope
+                assert not fuse_q_rope and not k_stored
                 bcg_tail_kv_store(self, x_linear, positions, qkv_a)
+                kv = None
+            elif k_stored:
                 kv = None
             else:
                 self._compute_kv_to_cache(

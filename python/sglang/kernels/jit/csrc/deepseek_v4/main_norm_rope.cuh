@@ -285,7 +285,92 @@ struct FusedKNormRopeFlashMLAParams {
   int64_t q_stride_batch = 0;
   int64_t q_stride_head = 0;
   uint32_t num_q_heads = 0;
+  // kQNorm (ROCm): blocks [batch_size, 2 * batch_size) RMSNorm the q_lora rows (B, kQLoraRank) DType
+  // and quantize them per 32 to fp8 e4m3 with a ue8m0 scale, the operand wq_b consumes.
+  const void* __restrict__ q_lora = nullptr;
+  const void* __restrict__ q_weight = nullptr;
+  void* __restrict__ q_norm_out = nullptr;      // (B, kQLoraRank) DType
+  uint8_t* __restrict__ q_fp8_out = nullptr;    // (B, kQLoraRank) fp8 e4m3
+  uint8_t* __restrict__ q_scale_out = nullptr;  // (B, kQLoraRank / 32) ue8m0
+  int64_t q_lora_stride_batch = 0;
+  float q_eps = 0.0f;
 };
+
+// q_lora rows of the kQNorm blocks: 8 elements a thread, so a 32-element quant group is 4 lanes.
+constexpr uint32_t kQLoraRank = 1280;
+constexpr uint32_t kQNormVec = 8;
+constexpr uint32_t kQNormThreads = kQLoraRank / kQNormVec;
+
+SGL_DEVICE float q_norm_shfl_xor(float value, uint32_t lane_mask) {
+#ifndef USE_ROCM
+  return __shfl_xor_sync(0xffffffffu, value, lane_mask);
+#else
+  return __shfl_xor(value, lane_mask);
+#endif
+}
+
+// rmsnorm_fake_quant_row with EMIT_FP8 and WRITE_NORM: fp32 sum of squares, rstd = 1 / sqrt_rn(mean + eps),
+// bf16 y = x * rstd * w, then per 32 the e4m3 codes of y / 2^e with 2^e the smallest power of two
+// >= amax / 448. Only the order of the sum of squares differs from the Triton kernel.
+template <typename DType>
+SGL_DEVICE void q_lora_norm_quant_row(const FusedKNormRopeFlashMLAParams& params, uint32_t row) {
+  using namespace device;
+  static_assert(kQNormThreads % kWarpThreads == 0 && kQNormThreads <= kFusedKBlockSize);
+  using Vec = AlignedVector<DType, kQNormVec>;
+  __shared__ float partial_sums[kFusedKNumWarps];
+
+  const auto tx = threadIdx.x;
+  const auto warp_id = tx / kWarpThreads;
+  const auto lane_id = tx % kWarpThreads;
+  const bool active = tx < kQNormThreads;
+
+  float x[kQNormVec], w[kQNormVec];
+  float sum_of_squares = 0.0f;
+  if (active) {
+    Vec x_vec, w_vec;
+    x_vec.load(static_cast<const DType*>(params.q_lora) + row * params.q_lora_stride_batch, tx);
+    w_vec.load(params.q_weight, tx);
+#pragma unroll
+    for (uint32_t i = 0; i < kQNormVec; ++i) {
+      x[i] = cast<float>(x_vec[i]);
+      w[i] = cast<float>(w_vec[i]);
+      sum_of_squares = fmaf(x[i], x[i], sum_of_squares);
+    }
+  }
+  const auto warp_sum = warp::reduce_sum(sum_of_squares);
+  if (lane_id == 0) partial_sums[warp_id] = warp_sum;
+  __syncthreads();
+  sum_of_squares = warp::reduce_sum<kFusedKNumWarps>(partial_sums[lane_id % kFusedKNumWarps]);
+  // whole warps are inactive (kQNormThreads is a warp multiple), so the group shuffles below see full warps
+  if (!active) return;
+  const float rstd = __fdiv_rn(1.0f, __fsqrt_rn(__fdiv_rn(sum_of_squares, float(kQLoraRank)) + params.q_eps));
+
+  Vec y_vec;
+  float y[kQNormVec];
+  float amax = 0.0f;
+#pragma unroll
+  for (uint32_t i = 0; i < kQNormVec; ++i) {
+    y_vec[i] = cast<DType>(__fmul_rn(__fmul_rn(x[i], rstd), w[i]));
+    y[i] = cast<float>(y_vec[i]);
+    amax = fmaxf(amax, fabsf(y[i]));
+  }
+  y_vec.store(static_cast<DType*>(params.q_norm_out) + row * kQLoraRank, tx);
+
+  amax = fmaxf(amax, q_norm_shfl_xor(amax, 1));
+  amax = fmaxf(amax, q_norm_shfl_xor(amax, 2));
+  amax = fmaxf(amax, 1e-10f);
+  const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
+  int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0);
+  exp = min(max(exp, 1), 254);
+  const float inv_scale = inv_scale_ue8m0(exp);  // exact: the scale is a power of two
+
+  AlignedVector<fp8x2_e4m3_t, kQNormVec / 2> codes;
+#pragma unroll
+  for (uint32_t p = 0; p < kQNormVec / 2; ++p)
+    codes[p] = pack_fp8(y[2 * p] * inv_scale, y[2 * p + 1] * inv_scale);
+  codes.store(params.q_fp8_out + row * kQLoraRank, tx);
+  if (tx % 4 == 0) params.q_scale_out[row * (kQLoraRank / 32) + tx / 4] = static_cast<uint8_t>(exp);
+}
 
 // The V4.1 K RoPE with its fma pinned, so the two K kernels below round it the same way.
 SGL_DEVICE fp32x2_t v41_rope_pair(float x_real, float x_imag, float freq_real, float freq_imag) {
@@ -300,9 +385,17 @@ template <
     int32_t kPageBits,
     deepseek_v4::KVLayout kLayout,
     bool kUsePDL,
-    bool kRopeQ = false>
+    bool kRopeQ = false,
+    bool kQNorm = false>
 K_KERNEL void fused_k_norm_rope_flashmla(const __grid_constant__ FusedKNormRopeFlashMLAParams params) {
   using namespace device;
+  static_assert(!(kRopeQ && kQNorm), "with kQNorm the attention ropes q");
+  if constexpr (kQNorm) {
+    if (blockIdx.x >= params.batch_size) {
+      PDLWaitPrimary<kUsePDL>();
+      return q_lora_norm_quant_row<DType>(params, blockIdx.x - params.batch_size);
+    }
+  }
 
   constexpr int64_t kVecSize = 2;
   constexpr uint32_t kRopeWarp = kFusedKNumWarps - 1;
@@ -578,9 +671,9 @@ struct FusedKNormRopeFlashMLAKernel {
   static_assert(1 << kLogPageSize == kPageSize);
   static_assert(kHeadDim == 512 && kRopeDim == 64, "FlashMLA layout requires (512, 64)");
 
-  template <typename PosT, bool kRopeQ>
+  template <typename PosT, bool kRopeQ, bool kQNorm = false>
   static constexpr auto kernel =
-      fused_k_norm_rope_flashmla<DType, kHeadDim, kRopeDim, PosT, kLogPageSize, kLayout, kUsePDL, kRopeQ>;
+      fused_k_norm_rope_flashmla<DType, kHeadDim, kRopeDim, PosT, kLogPageSize, kLayout, kUsePDL, kRopeQ, kQNorm>;
   template <typename PosT>
   static constexpr auto kernel_v41 =
       fused_k_norm_rope_flashmla_v41<DType, kHeadDim, kRopeDim, PosT, kLogPageSize, kLayout, kUsePDL>;
@@ -609,8 +702,28 @@ struct FusedKNormRopeFlashMLAKernel {
     forward_impl<true>(kv, kv_weight, freqs_cis, positions, out_loc, kvcache, eps, &q);
   }
 
+  /// `forward` plus the same tokens' q_lora RMSNorm (q_norm_out, bf16) and its per-32 fp8 e4m3 /
+  /// ue8m0 quantization (q_fp8_out, q_scale_out, both uint8) in extra blocks of the launch (ROCm).
+  static void forward_with_q_norm(
+      const tvm::ffi::TensorView kv,
+      const tvm::ffi::TensorView kv_weight,
+      const tvm::ffi::TensorView freqs_cis,
+      const tvm::ffi::TensorView positions,
+      const tvm::ffi::TensorView out_loc,
+      const tvm::ffi::TensorView kvcache,
+      float eps,
+      const tvm::ffi::TensorView q_lora,
+      const tvm::ffi::TensorView q_weight,
+      const tvm::ffi::TensorView q_norm_out,
+      const tvm::ffi::TensorView q_fp8_out,
+      const tvm::ffi::TensorView q_scale_out,
+      float q_eps) {
+    const tvm::ffi::TensorView qn[5] = {q_lora, q_weight, q_norm_out, q_fp8_out, q_scale_out};
+    forward_impl<false, true>(kv, kv_weight, freqs_cis, positions, out_loc, kvcache, eps, nullptr, qn, q_eps);
+  }
+
  private:
-  template <bool kRopeQ>
+  template <bool kRopeQ, bool kQNorm = false>
   static void forward_impl(
       const tvm::ffi::TensorView kv,
       const tvm::ffi::TensorView kv_weight,
@@ -619,7 +732,9 @@ struct FusedKNormRopeFlashMLAKernel {
       const tvm::ffi::TensorView out_loc,
       const tvm::ffi::TensorView kvcache,
       float eps,
-      const tvm::ffi::TensorView* q) {
+      const tvm::ffi::TensorView* q,
+      const tvm::ffi::TensorView* qn = nullptr,
+      float q_eps = 0.0f) {
     using namespace host;
 
     auto B = SymbolicSize{"batch_size"};
@@ -681,6 +796,47 @@ struct FusedKNormRopeFlashMLAKernel {
       params.q_stride_batch = q->stride(0);
       params.q_stride_head = q->stride(1);
       params.num_q_heads = static_cast<uint32_t>(H.unwrap());
+    }
+    if constexpr (kQNorm) {
+      TensorMatcher({B, kQLoraRank})  //
+          .with_strides({-1, 1})
+          .with_dtype<DType>()
+          .with_device(device_)
+          .verify(qn[0]);
+      TensorMatcher({kQLoraRank})  //
+          .with_dtype<DType>()
+          .with_device(device_)
+          .verify(qn[1]);
+      TensorMatcher({B, kQLoraRank})  //
+          .with_strides({kQLoraRank, 1})
+          .with_dtype<DType>()
+          .with_device(device_)
+          .verify(qn[2]);
+      TensorMatcher({B, kQLoraRank})  //
+          .with_strides({kQLoraRank, 1})
+          .with_dtype<uint8_t>()
+          .with_device(device_)
+          .verify(qn[3]);
+      TensorMatcher({B, kQLoraRank / 32})  //
+          .with_strides({kQLoraRank / 32, 1})
+          .with_dtype<uint8_t>()
+          .with_device(device_)
+          .verify(qn[4]);
+      // the q_lora rows are read as 16-byte packs
+      RuntimeCheck(
+          qn[0].stride(0) % kQNormVec == 0 && reinterpret_cast<uintptr_t>(qn[0].data_ptr()) % 16 == 0,
+          "q_lora rows must be 16-byte aligned");
+      params.q_lora = qn[0].data_ptr();
+      params.q_weight = qn[1].data_ptr();
+      params.q_norm_out = qn[2].data_ptr();
+      params.q_fp8_out = static_cast<uint8_t*>(qn[3].data_ptr());
+      params.q_scale_out = static_cast<uint8_t*>(qn[4].data_ptr());
+      params.q_lora_stride_batch = qn[0].stride(0);
+      params.q_eps = q_eps;
+      const auto k = pos_dtype.is_type<int32_t>() ? kernel<int32_t, false, true> : kernel<int64_t, false, true>;
+      LaunchKernel(2 * batch_size, kFusedKBlockSize, device_.unwrap())  //
+          .enable_pdl(kUsePDL)(k, params);
+      return;
     }
     if constexpr (kLayout != deepseek_v4::KVLayout::V4 && !kRopeQ) {
       if (batch_size >= kFusedKV41MinTokens) {

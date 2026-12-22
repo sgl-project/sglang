@@ -134,6 +134,72 @@ def rope_q_in_attention(num_tokens: int, forward_batch) -> bool:
     )
 
 
+def fuses_q_norm_into_k_store(
+    attn, q_lora, qkv_a, q_out, unified: bool, use_cp: bool, forward_batch
+) -> bool:
+    """Whether the K norm-rope-store launch also makes q_norm's two outputs: the plain store
+    path with the query RoPE in the attention, fp8 + ue8m0 wq_b operand, below the
+    warp-per-token K kernel's token count."""
+    if not (
+        _is_gfx95_supported
+        and attn.is_dsv41
+        and qkv_a is not None
+        and attn.fused_rmsnorm_fake_quant
+        and q_lora.dim() == 2
+        and q_lora.dtype == attn.q_norm.weight.dtype == torch.bfloat16
+        and q_lora.shape[1] == 1280
+        and 0 < q_lora.shape[0] < 2048
+        and not attn.use_mega_attention
+        and fuses_q_rope_into_k_store(attn, q_out, unified=unified, use_cp=use_cp)
+        and hip_kv_layout_interleaved()
+        and resolve_hip_flashmla_backend() == "aiter_sparse"
+        and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        )
+        and not (
+            forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph()
+        )
+    ):
+        return False
+    from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+    from sglang.srt.models.deepseek_v4_replay_tail import in_replay_tail_graph
+
+    if in_replay_tail_graph() or getattr(get_token_to_kv_pool(), "uniform_fp8", False):
+        return False
+    if not attn._wq_b_native_consumer_checked:
+        attn._wq_b_native_consumer = gfx95_dense._mxfp8_consumer(attn.wq_b)
+        attn._wq_b_native_consumer_checked = True
+    return attn._wq_b_native_consumer
+
+
+def q_norm_with_k_store(attn, q_lora, qkv_a, positions, forward_batch, attn_backend):
+    """q_norm_fake_quant(attn, q_lora) and attn._compute_kv_to_cache in one launch; the query
+    stays unroped for the attention."""
+    from sglang.kernels.ops.attention.dsv4.norm_rope import (
+        fused_k_norm_rope_flashmla_q_norm,
+    )
+    from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import Mxfp8Activation
+    from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+
+    pool = get_token_to_kv_pool()
+    q_norm, q_fp8, q_scale = fused_k_norm_rope_flashmla_q_norm(
+        kv=qkv_a[..., attn.q_lora_rank :],
+        kv_weight=attn.kv_norm.weight.data,
+        eps=attn.eps,
+        freqs_cis=attn.freqs_cis,
+        positions=positions,
+        out_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
+        kvcache=pool.get_swa_raw_buffer(attn.layer_id),
+        page_size=pool.swa_page_size,
+        layout=pool.kv_layout,
+        q_lora=q_lora,
+        q_weight=attn.q_norm.weight.data,
+        q_eps=attn.q_norm.variance_epsilon,
+    )
+    return q_norm, Mxfp8Activation(q_fp8, q_scale)
+
+
 def compute_q_b(
     attn,
     q_lora: torch.Tensor,
@@ -143,6 +209,7 @@ def compute_q_b(
     unified: bool,
     use_cp: bool,
     forward_batch,
+    k_stored: bool = False,
 ):
     """attn._compute_q_b(q_for_wqb, positions, q_out) as (q, the q_lora the indexer reads,
     whether the K norm-rope-store launch ropes q, the (freqs_real, positions) the attention
@@ -155,7 +222,9 @@ def compute_q_b(
         return attn._compute_q_b(q_for_wqb, positions, q_out), q_for_wqb, False, None
     q = wq_b_unroped(attn, q_for_wqb)
     # the mega attention kernel reads q directly, not through the backend
-    if not attn.use_mega_attention and rope_q_in_attention(q.shape[0], forward_batch):
+    if k_stored or (
+        not attn.use_mega_attention and rope_q_in_attention(q.shape[0], forward_batch)
+    ):
         freqs = (torch.view_as_real(attn.freqs_cis).flatten(-2), positions)
         return q, q_for_wqb, False, freqs
     return q, q_for_wqb, True, None
