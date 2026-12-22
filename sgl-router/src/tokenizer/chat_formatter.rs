@@ -668,9 +668,22 @@ impl ChatFormatter {
         }
         let (prompt, prefix, images) = if let Some(formatter) = self.processor.as_ref() {
             if formatter.media_placeholders().image.is_some() && has_image_part(request) {
-                let rendered = formatter
+                let rendered = match formatter
                     .render_request_with_media(request.clone(), &self.worker_defaults)
-                    .context("render chat with media")?;
+                {
+                    Ok(rendered) => rendered,
+                    Err(err) => {
+                        if let Some((stripped, prefix)) = strip_media_continuation_prefix(request) {
+                            let mut rendered = formatter
+                                .render_request_with_media(stripped, &self.worker_defaults)
+                                .context("render chat with media")?;
+                            rendered.prefix = prefix;
+                            rendered
+                        } else {
+                            return Err(err).context("render chat with media");
+                        }
+                    }
+                };
                 let images = rendered
                     .media
                     .into_iter()
@@ -719,6 +732,39 @@ impl ChatFormatter {
         let (prompt, prefix) = self.render_parts(request, false)?;
         Ok(prompt.into_text() + &prefix)
     }
+}
+
+/// Split a final non-empty assistant continuation prefix off a media chat so
+/// models whose `render_request_with_media` declines `continue_final_message`
+/// (e.g. MiniMax-M3) can still render the prompt template and append the
+/// continuation prefix for accurate token counting and bucket selection.
+fn strip_media_continuation_prefix(request: &JsonValue) -> Option<(JsonValue, String)> {
+    if !sglang_processor::continues_final_message(request).unwrap_or(false) {
+        return None;
+    }
+    let messages = request.get("messages")?.as_array()?;
+    if messages.len() < 2 {
+        return None;
+    }
+    let last = messages.last()?;
+    if !last
+        .get("role")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
+    {
+        return None;
+    }
+    let prefix = last
+        .get("content")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let mut stripped = request.clone();
+    stripped["messages"].as_array_mut()?.pop();
+    if let Some(obj) = stripped.as_object_mut() {
+        obj.insert("continue_final_message".into(), JsonValue::Bool(false));
+    }
+    Some((stripped, prefix))
 }
 
 /// Whether every message's content is a string or `text` parts only.
@@ -1676,5 +1722,29 @@ mod tests {
             out,
             "<｜begin▁of▁sentence｜><｜User｜>hi\n\nb<｜Assistant｜></think>"
         );
+    }
+
+    #[test]
+    fn strip_media_continuation_prefix_handles_assistant_continuation() {
+        let req = json!({
+            "messages": [
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "a"}}, {"type": "text", "text": "hi"}]},
+                {"role": "assistant", "content": "partial answer"},
+            ],
+            "continue_final_message": true,
+        });
+        let (stripped, prefix) = strip_media_continuation_prefix(&req).unwrap();
+        assert_eq!(prefix, "partial answer");
+        assert_eq!(stripped["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(stripped["continue_final_message"], json!(false));
+
+        // Non-continuation or empty prefix returns None.
+        let mut not_cont = req.clone();
+        not_cont["continue_final_message"] = json!(false);
+        assert!(strip_media_continuation_prefix(&not_cont).is_none());
+
+        let mut empty_prefix = req;
+        empty_prefix["messages"][1]["content"] = json!("");
+        assert!(strip_media_continuation_prefix(&empty_prefix).is_none());
     }
 }
