@@ -1932,22 +1932,36 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if hf_config is None:
             return None
         import hashlib
+        import json
+
         from sglang.srt.multimodal.cache.identity import build_processor_fingerprint
 
         extra = {}
-        chat_template = None
+        default_kwargs: dict = {}
         try:
-            default_kwargs = get_serving().default_chat_template_kwargs or {}
-            chat_template = default_kwargs.get("chat_template")
+            default_kwargs = dict(get_serving().default_chat_template_kwargs or {})
         except Exception:
-            chat_template = None
-        if not isinstance(chat_template, str) or not chat_template:
+            default_kwargs = {}
+        chat_template = default_kwargs.get("chat_template")
+        if chat_template is None:
             tokenizer = getattr(self, "tokenizer", None)
             chat_template = getattr(tokenizer, "chat_template", None)
-        if isinstance(chat_template, str) and chat_template:
+        if chat_template is not None:
+            canonical_template = (
+                chat_template
+                if isinstance(chat_template, str)
+                else json.dumps(chat_template, sort_keys=True, default=str)
+            )
             extra["chat_template_sha256"] = hashlib.sha256(
-                chat_template.encode("utf-8")
+                canonical_template.encode("utf-8")
             ).hexdigest()
+        rendering_kwargs = {
+            k: v for k, v in default_kwargs.items() if k != "chat_template"
+        }
+        if rendering_kwargs:
+            extra["default_chat_template_kwargs"] = json.dumps(
+                rendering_kwargs, sort_keys=True, default=str
+            )
         return build_processor_fingerprint(proc, hf_config, extra=extra or None)
 
     def _can_use_decode_image_sizes(
