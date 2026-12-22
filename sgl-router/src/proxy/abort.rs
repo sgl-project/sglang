@@ -1,13 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::server::spans::abort_span;
+use crate::server::spans::{abort_span, attr};
 use axum::http::{header::AUTHORIZATION, HeaderMap};
 use opentelemetry::KeyValue;
 use reqwest::{Client, RequestBuilder, Url};
 use std::time::Duration;
 use tracing::Instrument;
-use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 /// Cancels unfinished engine work without delaying request cleanup.
 #[derive(Default)]
@@ -37,14 +36,14 @@ impl AbortOnDrop {
             if let Some(auth) = headers.get(AUTHORIZATION) {
                 request = request.header(AUTHORIZATION, auth);
             }
+            let mut attributes =
+                crate::server::spans::http_client_attributes(worker_url, "/abort_request");
+            attributes.push(KeyValue::new(attr::WORKER_URL, worker_url.to_owned()));
+            attributes.push(KeyValue::new(attr::REQUEST_RID, rid.to_owned()));
             Pending {
                 request,
                 parent: tracing::Span::current(),
-                attributes: vec![
-                    KeyValue::new("sgl_router.worker.url", worker_url.to_owned()),
-                    KeyValue::new("sgl_router.request.rid", rid.to_owned()),
-                    KeyValue::new("url.path", "/abort_request"),
-                ],
+                attributes,
             }
         }))
     }
@@ -71,13 +70,95 @@ impl Drop for AbortOnDrop {
                         .await
                         .and_then(|r| r.error_for_status())
                     {
-                        failed
-                            .set_status(opentelemetry::trace::Status::error("engine abort failed"));
+                        crate::server::spans::set_client_error(&failed, "engine_abort_failed");
                         tracing::warn!(%error, "engine abort failed");
                     }
                 }
                 .instrument(span),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+    use tracing_subscriber::layer::{Context as LayerContext, SubscriberExt};
+    use tracing_subscriber::Layer;
+
+    /// The names of the spans that ended, in the order they ended.
+    #[derive(Clone, Default)]
+    struct Ended(Arc<Mutex<Vec<&'static str>>>);
+
+    impl<S> Layer<S> for Ended
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_close(&self, id: tracing::span::Id, ctx: LayerContext<'_, S>) {
+            if let Some(span) = ctx.span(&id) {
+                self.0.lock().unwrap().push(span.name());
+            }
+        }
+    }
+
+    /// A worker whose `/abort_request` answers only once `release` is notified.
+    async fn hanging_worker(release: Arc<Notify>, answered: Arc<Notify>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new().route(
+            "/abort_request",
+            axum::routing::post(move || {
+                let release = Arc::clone(&release);
+                let answered = Arc::clone(&answered);
+                async move {
+                    release.notified().await;
+                    answered.notify_one();
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        url
+    }
+
+    #[test]
+    fn the_dispatch_ends_while_its_abort_is_in_flight() {
+        let ended = Ended::default();
+        let subscriber = tracing_subscriber::registry().with(ended.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let release = Arc::new(Notify::new());
+                let answered = Arc::new(Notify::new());
+                let url = hanging_worker(Arc::clone(&release), Arc::clone(&answered)).await;
+
+                let dispatch = tracing::info_span!("router.dispatch");
+                let abort = {
+                    let _entered = dispatch.enter();
+                    AbortOnDrop::new(
+                        &Client::new(),
+                        &url,
+                        &Url::parse(&url).unwrap(),
+                        &HeaderMap::new(),
+                        Some("rid"),
+                    )
+                };
+                drop(abort);
+                drop(dispatch);
+                assert!(
+                    ended.0.lock().unwrap().contains(&"router.dispatch"),
+                    "the dispatch ended with the request that owned it, not with its abort"
+                );
+                release.notify_one();
+                tokio::time::timeout(Duration::from_secs(5), answered.notified())
+                    .await
+                    .expect("the worker answered the abort");
+            });
+        });
     }
 }

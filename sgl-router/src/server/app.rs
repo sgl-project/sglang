@@ -134,11 +134,11 @@ async fn access_log_and_record(
     let span = if is_infra_path(&path) {
         tracing::Span::none()
     } else {
-        crate::server::spans::http_span(&method, &path, &route, req.headers())
+        crate::server::spans::http_span(&method, req.uri(), &route, req.headers())
     };
     let resp = next.run(req).instrument(span.clone()).await;
     let status = resp.status();
-    crate::server::spans::set_response_status(&span, "http.response.status_code", status.as_u16());
+    crate::server::spans::set_response_status(&span, status.as_u16());
     let trace_ids = crate::server::spans::trace_ids(&span);
     let latency_ms = start.elapsed().as_millis() as u64;
     ctx.metrics

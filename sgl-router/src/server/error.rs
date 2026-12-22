@@ -320,7 +320,9 @@ impl ApiError {
     /// is an exhaustive, wildcard-free match (not an `if let` at the call site) so
     /// a future "synthesized over a responding worker" variant is forced to decide
     /// whether it echoes a status, rather than silently inheriting `None`.
-    fn upstream_status(&self) -> Option<StatusCode> {
+    /// The spans of the router's calls to workers record this status, and no
+    /// status of the router's own.
+    pub(crate) fn upstream_status(&self) -> Option<StatusCode> {
         match self {
             ApiError::UpstreamStatus { status } => Some(*status),
             ApiError::PrefillFailed { status } => *status,

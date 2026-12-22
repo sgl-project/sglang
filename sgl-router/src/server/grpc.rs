@@ -25,7 +25,7 @@ use tracing::Instrument;
 
 type RpcResult<T> = Result<Response<T>, Status>;
 
-const GENERATE_ROUTE: &str = "/sglang.api.v1.SglangService/Generate";
+pub(crate) const GENERATE_ROUTE: &str = "/sglang.api.v1.SglangService/Generate";
 
 fn unserved<T>(rpc: &str) -> RpcResult<T> {
     Err(Status::unimplemented(format!(

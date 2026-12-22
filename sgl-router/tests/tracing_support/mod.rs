@@ -168,6 +168,8 @@ pub struct Worker {
     pub hang: AtomicUsize,
     /// How many of the next requests answer 500.
     pub fail: AtomicUsize,
+    /// How many of the next requests answer 400.
+    pub reject: AtomicUsize,
 }
 
 /// A chat completion, as a server-sent event stream when asked to stream.
@@ -205,6 +207,17 @@ async fn worker(State(state): State<Arc<Worker>>, headers: HeaderMap, body: Byte
         return (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": "failed as asked"})),
+        )
+            .into_response();
+    }
+    if state
+        .reject
+        .fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+        .is_ok()
+    {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "rejected as asked"})),
         )
             .into_response();
     }

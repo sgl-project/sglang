@@ -11,6 +11,7 @@ use crate::config::SamplingField;
 use crate::server::error::{router_grpc_status, ApiError};
 use crate::server::header_utils::should_forward_request_header;
 use crate::server::metrics::MediaCounts;
+use crate::server::spans::attr;
 use crate::workers::Worker;
 use axum::http::{HeaderMap, StatusCode};
 use futures::stream::{BoxStream, StreamExt, TryStreamExt};
@@ -25,7 +26,6 @@ use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
 use tonic::{Code, Status};
 use tracing::Instrument;
-use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 pub type Replies = BoxStream<'static, Result<proto::GenerateStreamItem, Status>>;
 
@@ -310,17 +310,29 @@ struct Pending {
 }
 
 impl AbortOnDrop {
-    fn new(client: &SglangServiceClient<Channel>, worker_url: &str, rid: Option<&str>) -> Self {
-        Self(rid.filter(|rid| !rid.is_empty()).map(|rid| Pending {
-            client: client.clone(),
-            rid: rid.to_owned(),
-            parent: tracing::Span::current(),
-            attributes: vec![
-                opentelemetry::KeyValue::new("sgl_router.worker.url", worker_url.to_owned()),
-                opentelemetry::KeyValue::new("sgl_router.request.rid", rid.to_owned()),
-                opentelemetry::KeyValue::new("rpc.service", "sglang.api.v1.SglangService"),
-                opentelemetry::KeyValue::new("rpc.method", "Abort"),
-            ],
+    fn new(client: &SglangServiceClient<Channel>, worker: &Worker, rid: Option<&str>) -> Self {
+        Self(rid.filter(|rid| !rid.is_empty()).map(|rid| {
+            let endpoint = worker
+                .grpc_port()
+                .map(|port| format!("http://{}:{port}", worker.bootstrap_host()));
+            let mut attributes = crate::server::spans::grpc_client_attributes(
+                "sglang.api.v1.SglangService/Abort",
+                endpoint.as_deref(),
+            );
+            attributes.push(opentelemetry::KeyValue::new(
+                attr::WORKER_URL,
+                worker.url.clone(),
+            ));
+            attributes.push(opentelemetry::KeyValue::new(
+                attr::REQUEST_RID,
+                rid.to_owned(),
+            ));
+            Pending {
+                client: client.clone(),
+                rid: rid.to_owned(),
+                parent: tracing::Span::current(),
+                attributes,
+            }
         }))
     }
 
@@ -344,19 +356,18 @@ impl Drop for AbortOnDrop {
                         rid: pending.rid,
                         abort_all: false,
                     });
-                    let failure = match tokio::time::timeout(Duration::from_secs(5), abort).await {
-                        Ok(Ok(_)) => None,
-                        Ok(Err(error)) => {
-                            tracing::warn!(%error, "engine abort failed");
-                            Some("engine abort failed")
+                    match tokio::time::timeout(Duration::from_secs(5), abort).await {
+                        Ok(Ok(_)) => {
+                            crate::server::spans::set_grpc_client_status(&failed, Code::Ok)
+                        }
+                        Ok(Err(status)) => {
+                            tracing::warn!(%status, "engine abort failed");
+                            crate::server::spans::set_grpc_client_status(&failed, status.code());
                         }
                         Err(_) => {
                             tracing::warn!("engine abort timed out");
-                            Some("engine abort timed out")
+                            crate::server::spans::set_client_error(&failed, "engine_abort_timeout");
                         }
-                    };
-                    if let Some(message) = failure {
-                        failed.set_status(opentelemetry::trace::Status::error(message));
                     }
                 }
                 .instrument(span),
@@ -392,7 +403,7 @@ impl Proxy {
         let permit = breaker.acquire().ok_or_else(|| ApiError::BreakerOpen {
             worker: worker.url.clone(),
         })?;
-        let mut abort = AbortOnDrop::new(&client, &worker.url, abort_rid);
+        let mut abort = AbortOnDrop::new(&client, worker, abort_rid);
         let mut request = request.clone();
         apply_generation(&mut request, additions);
         let mut request = tonic::Request::new(request);
@@ -505,6 +516,69 @@ impl Proxy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use tracing_subscriber::layer::{Context as LayerContext, SubscriberExt};
+    use tracing_subscriber::Layer;
+
+    /// The names of the spans that ended, in the order they ended.
+    #[derive(Clone, Default)]
+    struct Ended(Arc<Mutex<Vec<&'static str>>>);
+
+    impl<S> Layer<S> for Ended
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_close(&self, id: tracing::span::Id, ctx: LayerContext<'_, S>) {
+            if let Some(span) = ctx.span(&id) {
+                self.0.lock().unwrap().push(span.name());
+            }
+        }
+    }
+
+    #[test]
+    fn the_dispatch_ends_while_its_abort_is_in_flight() {
+        // A worker that accepts the abort and never answers it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                held.push(stream.unwrap());
+            }
+        });
+
+        let ended = Ended::default();
+        let subscriber = tracing_subscriber::registry().with(ended.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let client = SglangServiceClient::new(
+                    Channel::from_shared(format!("http://{addr}"))
+                        .unwrap()
+                        .connect_lazy(),
+                );
+                let worker = Worker::new(crate::discovery::WorkerSpec {
+                    url: "http://worker".into(),
+                    ..Default::default()
+                });
+                let dispatch = tracing::info_span!("router.dispatch");
+                let abort = {
+                    let _entered = dispatch.enter();
+                    AbortOnDrop::new(&client, &worker, Some("rid"))
+                };
+                drop(abort);
+                drop(dispatch);
+                tokio::task::yield_now().await;
+                assert!(
+                    ended.0.lock().unwrap().contains(&"router.dispatch"),
+                    "the dispatch ended with the request that owned it, not with its abort"
+                );
+            });
+        });
+    }
 
     #[test]
     fn generate_view_counts_media_fields() {

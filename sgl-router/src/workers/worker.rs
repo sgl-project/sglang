@@ -435,6 +435,8 @@ pub struct Worker {
     protocol: WireProtocol,
     /// Reaches the engine's native gRPC server, for requests that arrived over gRPC.
     grpc: Option<SglangServiceClient<tonic::transport::Channel>>,
+    /// The port `grpc` dials, as the engine reported it.
+    grpc_port: Option<u16>,
     pub model_ids: Vec<ModelId>,
     pub breaker: Arc<CircuitBreaker>,
     pub active_requests: Arc<AtomicUsize>,
@@ -518,6 +520,7 @@ impl Worker {
             mode: AtomicU8::new(spec.mode.as_u8()),
             protocol,
             grpc,
+            grpc_port,
             model_ids: spec.model_ids,
             breaker,
             active_requests,
@@ -659,6 +662,11 @@ impl Worker {
 
     pub fn grpc(&self) -> Option<SglangServiceClient<tonic::transport::Channel>> {
         self.grpc.clone()
+    }
+
+    /// The engine's native gRPC port, when it reported one.
+    pub fn grpc_port(&self) -> Option<u16> {
+        self.grpc_port
     }
 
     pub fn dp_ranks(&self) -> u32 {

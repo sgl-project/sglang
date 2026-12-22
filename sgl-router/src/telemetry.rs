@@ -9,6 +9,7 @@
 //! that produces spans does not depend on whether they are exported.
 
 use crate::config::{LogFormat, OtlpProtocol, TraceConfig, TraceLevel};
+use crate::server::spans::attr;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use opentelemetry::propagation::TextMapCompositePropagator;
@@ -19,7 +20,7 @@ use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 use opentelemetry_sdk::Resource;
 use std::time::Duration;
-use tracing_subscriber::filter::{filter_fn, LevelFilter};
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -97,8 +98,8 @@ fn build_provider(trace: &TraceConfig) -> Result<SdkTracerProvider> {
     let resource = Resource::builder()
         .with_service_name(service_name)
         .with_attributes([
-            KeyValue::new("service.version", crate::VERSION),
-            KeyValue::new("process.pid", std::process::id().to_string()),
+            KeyValue::new(attr::SERVICE_VERSION, crate::VERSION),
+            KeyValue::new(attr::PROCESS_PID, std::process::id().to_string()),
         ])
         .build();
     let mut builder = SdkTracerProvider::builder()
@@ -244,27 +245,173 @@ fn install(
     log: impl Layer<registry::Registry> + Send + Sync + 'static,
     provider: Option<&SdkTracerProvider>,
 ) -> Result<(), tracing_subscriber::util::TryInitError> {
-    // The log layer keeps the `EnvFilter`; the OpenTelemetry layer exports the
-    // router's own spans and INFO-and-above events only, so dependency spans
-    // and DEBUG chatter never leave the pod.
-    let otel = provider.map(|provider| {
-        tracing_opentelemetry::layer()
-            .with_tracer(provider.tracer("sgl-router"))
-            .with_error_events_to_status(true)
-            .with_filter(filter_fn(|meta| {
-                meta.target().starts_with("sgl_router")
-                    && (meta.is_span() || meta.level() <= &LevelFilter::INFO)
-            }))
-    });
+    // The log layer keeps the `EnvFilter` it was built with.
+    let otel = provider.map(otel_layer);
     registry().with(log).with(otel).try_init()
+}
+
+/// The OpenTelemetry layer: the router's own spans and its INFO and WARN
+/// events, so dependency spans and DEBUG chatter never leave the pod. ERROR
+/// events stay in the log layer, because this layer marks the span that holds
+/// one as an error and the setters of `spans` own the status of a span. An
+/// `error` field never marks a span either: the flag below turns that off.
+pub(crate) fn otel_layer<S>(provider: &SdkTracerProvider) -> impl Layer<S> + Send + Sync + 'static
+where
+    S: tracing::Subscriber + for<'a> registry::LookupSpan<'a> + Send + Sync,
+{
+    tracing_opentelemetry::layer()
+        .with_tracer(provider.tracer("sgl-router"))
+        .with_error_events_to_status(false)
+        .with_filter(filter_fn(|meta| {
+            meta.target().starts_with("sgl_router")
+                && (meta.is_span()
+                    || matches!(*meta.level(), tracing::Level::INFO | tracing::Level::WARN))
+        }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::spans::tests::{otel_subscriber, RecordingExporter};
+    use opentelemetry::trace::Status;
 
     fn test_lock() -> std::sync::MutexGuard<'static, ()> {
         crate::server::spans::TELEMETRY_TEST_LOCK.lock().unwrap()
+    }
+
+    /// Every shape an event can take: each level, with and without a message,
+    /// with and without an `error` field.
+    fn record_every_event_shape() {
+        tracing::info!("a message");
+        tracing::info!(error = %"boom", "a message");
+        tracing::event!(name: "named", tracing::Level::INFO, error = %"boom");
+        tracing::warn!("a message");
+        tracing::warn!(error = %"boom", "a message");
+        tracing::event!(name: "named", tracing::Level::WARN, error = %"boom");
+        tracing::error!("a message");
+        tracing::error!(error = %"boom", "a message");
+        tracing::event!(name: "named", tracing::Level::ERROR, error = %"boom");
+    }
+
+    /// The level an exported event was recorded at.
+    fn event_level(event: &opentelemetry::trace::Event) -> &str {
+        event
+            .attributes
+            .iter()
+            .find(|attribute| attribute.key.as_str() == "level")
+            .and_then(|attribute| match &attribute.value {
+                opentelemetry::Value::String(level) => Some(level.as_str()),
+                _ => None,
+            })
+            .unwrap_or("")
+    }
+
+    /// No event marks a span as an error, whatever its level, message or
+    /// fields: the setters of `spans` own the status. An ERROR event is not
+    /// exported at all, because the layer marks the span that holds one.
+    #[test]
+    fn no_event_marks_a_span_as_an_error() {
+        let (_guard, _lock, provider, exported) = otel_subscriber();
+        {
+            let span = tracing::info_span!("router.dispatch");
+            let _entered = span.enter();
+            record_every_event_shape();
+        }
+        provider.force_flush().unwrap();
+        let spans = exported.spans();
+        assert_eq!(spans.len(), 1, "one span per test");
+        let levels: Vec<&str> = spans[0].events.iter().map(event_level).collect();
+        assert_eq!(
+            levels,
+            ["INFO", "INFO", "INFO", "WARN", "WARN", "WARN"],
+            "the INFO and WARN events are exported, the ERROR ones are not"
+        );
+        assert!(
+            matches!(spans[0].status, Status::Unset),
+            "the span is not an error: {:?}",
+            spans[0].status
+        );
+    }
+
+    /// An event does not describe a span the router marked: the description
+    /// stays empty, so `error.type` alone says what went wrong. The ERROR
+    /// events of this test never reach the layer, so what it guards is the
+    /// `error` field of an event.
+    #[test]
+    fn no_event_changes_a_span_the_router_marked() {
+        let (_guard, _lock, provider, exported) = otel_subscriber();
+        {
+            let span = tracing::info_span!("router.dispatch");
+            crate::server::spans::set_client_error(&span, "no_response");
+            let _entered = span.enter();
+            record_every_event_shape();
+        }
+        provider.force_flush().unwrap();
+        let spans = exported.spans();
+        assert_eq!(spans.len(), 1, "one span per test");
+        match &spans[0].status {
+            Status::Error { description } => assert!(
+                description.is_empty(),
+                "the description is empty: {description:?}"
+            ),
+            status => panic!("the span is not an error: {status:?}"),
+        }
+    }
+
+    /// The levels of the events a layer beside the OpenTelemetry one records.
+    #[derive(Clone, Default)]
+    struct RecordedLevels(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+    impl<S: tracing::Subscriber> Layer<S> for RecordedLevels {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(event.metadata().level().as_str());
+        }
+    }
+
+    /// An ERROR event stays out of the exported span without leaving the
+    /// process: a second layer, such as the log layer, still records it.
+    #[test]
+    fn an_error_event_reaches_another_layer_but_is_not_exported() {
+        let _lock = test_lock();
+        let exporter = RecordingExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let recorded = RecordedLevels::default();
+        let subscriber = registry()
+            .with(recorded.clone())
+            .with(otel_layer(&provider));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        {
+            let span = tracing::info_span!("router.http");
+            let _entered = span.enter();
+            tracing::error!("internal error serving request");
+        }
+        provider.force_flush().unwrap();
+        assert_eq!(
+            *recorded.0.lock().unwrap(),
+            ["ERROR"],
+            "the second layer records the ERROR event"
+        );
+        let spans = exporter.spans();
+        assert_eq!(spans.len(), 1, "one span per test");
+        assert_eq!(
+            spans[0].events.iter().count(),
+            0,
+            "the ERROR event is not exported"
+        );
+        assert!(
+            matches!(spans[0].status, Status::Unset),
+            "the span is not an error: {:?}",
+            spans[0].status
+        );
     }
 
     #[test]

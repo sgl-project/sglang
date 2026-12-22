@@ -313,13 +313,14 @@ async fn exported_spans_join_the_callers_trace_and_reach_the_worker() {
         "a plain request has no prefill and no decode admission"
     );
     // The requests made once the unreachable worker was registered: every
-    // dispatch sent there fails with the status of the error and is an
-    // error, and each is followed by exactly one retry that succeeds.
+    // dispatch sent there was answered nothing, so it records no status code
+    // and is an error, and each is followed by exactly one retry that
+    // succeeds.
     let failed: Vec<_> = spans
         .iter()
         .filter(|span| {
             span.name == "router.dispatch"
-                && int_attribute(span, "http.response.status_code").is_some_and(|s| s >= 500)
+                && span.status.as_ref().map(|status| status.code) == Some(StatusCode::Error as i32)
         })
         .collect();
     assert!(
@@ -329,9 +330,9 @@ async fn exported_spans_join_the_callers_trace_and_reach_the_worker() {
     );
     for failed in &failed {
         assert_eq!(
-            failed.status.as_ref().map(|status| status.code),
-            Some(StatusCode::Error as i32),
-            "a failed dispatch is an error"
+            int_attribute(failed, "http.response.status_code"),
+            None,
+            "the worker answered no status"
         );
         assert_ne!(failed.parent_span_id, traced.span_id);
         assert_ne!(failed.parent_span_id, plain.span_id);
@@ -372,10 +373,33 @@ async fn exported_spans_join_the_callers_trace_and_reach_the_worker() {
         Some("round_robin")
     );
     assert_eq!(int_attribute(select, "sgl_router.select.attempt"), Some(0));
+    let dispatch = by_name("router.dispatch");
     assert_eq!(
-        string_attribute(by_name("router.dispatch"), "sgl_router.worker.url"),
+        string_attribute(dispatch, "sgl_router.worker.url"),
         Some(worker_url.as_str())
     );
+    // The client span names the call it makes.
+    assert_eq!(
+        string_attribute(dispatch, "http.request.method"),
+        Some("POST")
+    );
+    assert_eq!(
+        string_attribute(dispatch, "url.full"),
+        Some(format!("{worker_url}/v1/chat/completions").as_str())
+    );
+    assert_eq!(
+        string_attribute(dispatch, "server.address"),
+        Some("127.0.0.1")
+    );
+    assert_eq!(
+        int_attribute(dispatch, "server.port"),
+        worker_url
+            .rsplit_once(':')
+            .and_then(|(_, port)| port.parse().ok())
+    );
+    // The server span names the scheme its request arrived with.
+    assert_eq!(string_attribute(traced, "url.scheme"), Some("http"));
+    assert_eq!(string_attribute(traced, "url.query"), None);
 
     // The root span is the request's; the worker calls are client spans.
     assert_eq!(traced.kind, SpanKind::Server as i32);
@@ -421,7 +445,11 @@ async fn exported_spans_join_the_callers_trace_and_reach_the_worker() {
         string_attribute(abort, "sgl_router.request.rid"),
         Some(aborts[0].as_str())
     );
-    assert_eq!(string_attribute(abort, "url.path"), Some("/abort_request"));
+    assert_eq!(string_attribute(abort, "http.request.method"), Some("POST"));
+    assert_eq!(
+        string_attribute(abort, "url.full"),
+        Some(format!("{worker_url}/abort_request").as_str())
+    );
     let dropped = http
         .iter()
         .copied()
@@ -520,7 +548,15 @@ async fn exported_spans_join_the_callers_trace_and_reach_the_worker() {
         .collect();
     assert_eq!(grpc.len(), 1);
     assert_eq!(grpc[0].kind, SpanKind::Server as i32);
-    assert_eq!(string_attribute(grpc[0], "rpc.method"), Some("Generate"));
+    assert_eq!(string_attribute(grpc[0], "rpc.system.name"), Some("grpc"));
+    assert_eq!(
+        string_attribute(grpc[0], "rpc.method"),
+        Some("sglang.api.v1.SglangService/Generate")
+    );
+    assert_eq!(string_attribute(grpc[0], "rpc.status_code"), Some("OK"));
+    assert_eq!(string_attribute(grpc[0], "rpc.system"), None);
+    assert_eq!(string_attribute(grpc[0], "rpc.service"), None);
+    assert_eq!(string_attribute(grpc[0], "rpc.grpc.status_code"), None);
     let grpc_prepare = spans
         .iter()
         .find(|span| span.name == "router.prepare" && span.parent_span_id == grpc[0].span_id)
