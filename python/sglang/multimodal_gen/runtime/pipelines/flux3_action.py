@@ -21,6 +21,7 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     set_default_torch_dtype,
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import load_safetensors_file
+from sglang.multimodal_gen.runtime.loader.weights.hub import hf_hub_download
 from sglang.multimodal_gen.runtime.models.dits.flux3 import (
     Flux3Transformer,
     load_fp8r_checkpoint,
@@ -46,7 +47,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (
     VLAActionPostprocessStage,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import hf_hub_download
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import resolve_component_precision
 
