@@ -94,6 +94,8 @@ def apply_kimi_k3_spec_backend_defaults(server_args: ServerArgs) -> None:
                 revision=cfg.speculative_draft_model_revision,
                 json_model_override_args=cfg.json_model_override_args,
                 model_config_parser=cfg.model_config_parser,
+                target_model_path=cfg.model_path,
+                target_revision=cfg.revision,
             )
             reject_reason = (
                 "no --speculative-draft-model-path names a checkpoint to check"

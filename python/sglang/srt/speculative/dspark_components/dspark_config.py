@@ -14,6 +14,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.speculative.dflash_utils import (
+    DFlashDraftConfig,
     get_dflash_attention_sliding_window_size,
     parse_dflash_draft_config,
 )
@@ -81,45 +82,45 @@ def draft_attention_traits(
     revision: Optional[str],
     json_model_override_args: str,
     model_config_parser: Any,
+    target_model_path: Optional[str],
+    target_revision: Optional[str],
 ) -> Optional[tuple[bool, bool]]:
     """(is_mla, has_sliding_window) of the DSpark draft checkpoint, None if none is named."""
     from sglang.srt.configs.model_config import translated_dspark_draft_config
-    from sglang.srt.hf_transformers import get_config
 
     if not draft_model_path:
         return None
-    draft_hf_config = get_config(
+    draft_hf_config = load_dspark_hf_config(
         draft_model_path,
         trust_remote_code=trust_remote_code,
         revision=revision,
         model_override_args=json.loads(json_model_override_args),
         model_config_parser=model_config_parser,
+        target_model_path=target_model_path,
+        target_revision=target_revision,
     )
     if draft_hf_config is None:
         return None
     draft_hf_config = translated_dspark_draft_config(draft_hf_config)
     return (
-        parse_dspark_draft_config(draft_hf_config=draft_hf_config).is_mla,
+        _is_mla_draft(
+            draft_hf_config=draft_hf_config,
+            dflash_config=parse_dflash_draft_config(draft_hf_config=draft_hf_config),
+        ),
         get_dflash_attention_sliding_window_size(draft_hf_config) is not None,
     )
 
 
-def _runtime_draft_attention_traits() -> tuple[bool, bool]:
+def runtime_draft_attention_traits() -> tuple[bool, bool]:
     return draft_attention_traits(
         draft_model_path=get_spec().speculative_draft_model_path,
         trust_remote_code=get_model().trust_remote_code,
         revision=get_spec().speculative_draft_model_revision,
         json_model_override_args=get_model().json_model_override_args,
         model_config_parser=get_model().model_config_parser,
+        target_model_path=get_model().model_path,
+        target_revision=get_model().revision,
     ) or (False, False)
-
-
-def draft_is_mla() -> bool:
-    return _runtime_draft_attention_traits()[0]
-
-
-def draft_has_sliding_window() -> bool:
-    return _runtime_draft_attention_traits()[1]
 
 
 def dspark_gamma_from_num_draft_tokens(num_draft_tokens: int) -> int:
@@ -209,6 +210,25 @@ def resolve_runtime_config(
     )
 
 
+def normalize_dspark_draft_hf_config(draft_hf_config: Any) -> Any:
+    """The draft's own config, from the config its checkpoint path loads; a
+    draft bundled in the target checkpoint takes its config from the target's."""
+    if _cfg_get(draft_hf_config, "architectures", []) == ["DSparkMiniMaxDraftModel"]:
+        from sglang.srt.configs.minimax_vl import configure_minimax_m3_dspark
+
+        return configure_minimax_m3_dspark(draft_hf_config)
+    text_config = _get_text_config(draft_hf_config)
+    if _cfg_get(
+        text_config, "model_type"
+    ) == "mistral_large_4" and checkpoint_bundles_dspark_draft(text_config):
+        from sglang.srt.hf_transformers.mistral_utils import (
+            mistral_large_4_dspark_draft_config,
+        )
+
+        return mistral_large_4_dspark_draft_config(text_config)
+    return draft_hf_config
+
+
 def read_draft_checkpoint_config(*, server_args: ServerArgs) -> DSparkDraftConfig:
     """Load and normalize the DSpark draft checkpoint configuration.
 
@@ -229,11 +249,9 @@ def read_draft_checkpoint_config(*, server_args: ServerArgs) -> DSparkDraftConfi
         target_model_path=getattr(resolving, "model_path", None),
         target_revision=getattr(resolving, "revision", None),
     )
-    if _cfg_get(draft_hf_config, "architectures", []) == ["DSparkMiniMaxDraftModel"]:
-        from sglang.srt.configs.minimax_vl import configure_minimax_m3_dspark
-
-        draft_hf_config = configure_minimax_m3_dspark(draft_hf_config)
-    return parse_dspark_draft_config(draft_hf_config=draft_hf_config)
+    return parse_dspark_draft_config(
+        draft_hf_config=normalize_dspark_draft_hf_config(draft_hf_config)
+    )
 
 
 def checkpoint_bundles_dspark_draft(hf_config: Any) -> bool:
@@ -382,6 +400,15 @@ def resolve_namespaced_dspark_draft_config(config: Any) -> Optional[Any]:
     return text
 
 
+def _is_mla_draft(*, draft_hf_config: Any, dflash_config: DFlashDraftConfig) -> bool:
+    """Whether an already translated draft config builds MLA attention."""
+    return dflash_config.is_mla or (
+        "LingV3ForCausalLMDSparkMLA"
+        in (_cfg_get(draft_hf_config, "architectures", []) or [])
+        and _cfg_get(draft_hf_config, "full_attention_type") == "mla"
+    )
+
+
 def parse_dspark_draft_config(*, draft_hf_config: Any) -> DSparkDraftConfig:
     from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 
@@ -506,10 +533,5 @@ def parse_dspark_draft_config(*, draft_hf_config: Any) -> DSparkDraftConfig:
         mask_token_id=mask_token_id,
         markov_rank=markov_rank,
         markov_head_type=markov_head_type,
-        is_mla=base.is_mla
-        or (
-            "LingV3ForCausalLMDSparkMLA"
-            in (_cfg_get(draft_hf_config, "architectures", []) or [])
-            and _cfg_get(draft_hf_config, "full_attention_type") == "mla"
-        ),
+        is_mla=_is_mla_draft(draft_hf_config=draft_hf_config, dflash_config=base),
     )

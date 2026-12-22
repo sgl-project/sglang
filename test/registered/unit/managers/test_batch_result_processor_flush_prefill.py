@@ -92,7 +92,12 @@ def _processor_kwargs(**kwargs):
     fixed.update(
         is_generation=True,
         model_config=SimpleNamespace(
-            self_opened_think_start_ids=None, think_end_ids=None
+            self_opened_think_start_ids=None,
+            think_end_ids=None,
+            think_end_lookahead_id=None,
+            think_start_ids=None,
+            think_implicit_end_ids=None,
+            request_selectable_think_end_id_sequences=None,
         ),
         still_in_batch=lambda req: True,
     )
@@ -131,7 +136,9 @@ def _run(cls, *, hisparse=False, decode_reqs=None, auxiliary=False):
     kwargs = _processor_kwargs(
         token_to_kv_pool_allocator=allocator,
         tree_cache=SimpleNamespace(
-            lease_checkpoint_state_slots=lambda reqs: nullcontext()
+            lease_checkpoint_state_slots=lambda reqs: nullcontext(),
+            supports_swa=lambda: False,
+            supports_prefix_sharing=lambda: False,
         ),
         hisparse_coordinator=hisparse_coordinator,
         request_retirer=release_only_retirer(

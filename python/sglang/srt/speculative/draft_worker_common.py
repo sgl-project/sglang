@@ -112,13 +112,13 @@ def _dspark_draft_reject_reason(
     noncausal_draft: NonCausalDraftAttention,
 ) -> Optional[str]:
     from sglang.srt.speculative.dspark_components.dspark_config import (
-        draft_has_sliding_window,
-        draft_is_mla,
+        runtime_draft_attention_traits,
     )
 
+    is_mla, has_sliding_window = runtime_draft_attention_traits()
     return noncausal_draft.reject_reason(
-        draft_is_mla=draft_is_mla(),
-        draft_has_sliding_window=draft_has_sliding_window(),
+        draft_is_mla=is_mla,
+        draft_has_sliding_window=has_sliding_window,
         enable_unified_memory=get_memory().enable_unified_memory,
         enable_deterministic_inference=(
             get_exec().deterministic.enable_deterministic_inference

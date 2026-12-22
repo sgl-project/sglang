@@ -1,13 +1,18 @@
 """Which attention backend a draft worker gets from the published spec."""
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from transformers import PretrainedConfig
 
 from sglang.srt.arg_groups.kimi_k3_hook import apply_kimi_k3_spec_backend_defaults
 from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.configs.inkling2 import INKLING2_ARCHS, inkling2_config_from_dict
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention import attention_registry
 from sglang.srt.layers.attention.attention_registry import NonCausalDraftAttention
@@ -20,6 +25,7 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _GET_CONFIG = "sglang.srt.hf_transformers.get_config"
+_CACHED_FILE = "transformers.utils.cached_file"
 
 
 def _dspark_draft_config(*, mla=False, sliding_window=None):
@@ -41,7 +47,7 @@ def _dspark_draft_config(*, mla=False, sliding_window=None):
     return config
 
 
-def _inkling2_draft_config(*, local_layer_ids):
+def _inkling2_draft_config(*, local_layer_ids, looped=False):
     mtp_config = dict(
         max_position_embeddings=4096,
         hidden_size=64,
@@ -59,17 +65,23 @@ def _inkling2_draft_config(*, local_layer_ids):
         block_size=8,
         markov_rank=4,
         markov_head_type="rnn_hidden",
-        target_layer_ids=[1, 4],
+        target_layer_ids=[1, 6 if looped else 4],
     )
+    text_config = dict(
+        hidden_size=64,
+        num_hidden_layers=4,
+        vocab_size=100,
+        n_layers_per_attn_res_block=2,
+        local_layer_ids=[0],
+    )
+    if looped:
+        text_config["loop_config"] = dict(
+            core_start=0, core_end=2, num_passes=2, gate_rank=4, is_varloop=False
+        )
     return {
-        "architectures": ["Inkling2ForConditionalGeneration"],
-        "text_config": {
-            "hidden_size": 64,
-            "num_hidden_layers": 4,
-            "vocab_size": 100,
-            "n_layers_per_attn_res_block": 2,
-            "local_layer_ids": [0],
-        },
+        "architectures": [INKLING2_ARCHS[looped]],
+        "model_type": "inkling2_loop" if looped else "inkling2",
+        "text_config": text_config,
         "mtp_config": mtp_config,
     }
 
@@ -101,13 +113,9 @@ class TestDraftWorkerAttentionBackend(CustomTestCase):
                 return_value=aiter_non_causal,
             ),
             patch(
-                "sglang.srt.speculative.dspark_components.dspark_config.draft_is_mla",
-                return_value=draft_is_mla,
-            ),
-            patch(
                 "sglang.srt.speculative.dspark_components.dspark_config."
-                "draft_has_sliding_window",
-                return_value=draft_has_sliding_window,
+                "runtime_draft_attention_traits",
+                return_value=(draft_is_mla, draft_has_sliding_window),
             ),
             envs.SGLANG_AITER_KV_CACHE_LAYOUT.override(layout),
             envs.SGLANG_AITER_UNIFIED_VERIFY.override(unified_verify),
@@ -193,6 +201,7 @@ class TestKimiK3DSparkDraftBackendDefault(CustomTestCase):
                 attention_registry.NONCAUSAL_DRAFT_ATTENTION_BACKENDS, declared or {}
             ),
             patch(_GET_CONFIG, return_value=draft_config or _dspark_draft_config()),
+            patch(_CACHED_FILE, side_effect=OSError),
         ):
             apply_kimi_k3_spec_backend_defaults(args)
         return resolution_result(args, "speculative_draft_attention_backend")
@@ -308,13 +317,18 @@ class TestDraftAttentionTraits(CustomTestCase):
             draft_attention_traits,
         )
 
-        with patch(_GET_CONFIG, return_value=config):
+        with (
+            patch(_GET_CONFIG, return_value=config),
+            patch(_CACHED_FILE, side_effect=OSError),
+        ):
             return draft_attention_traits(
                 draft_model_path="draft",
                 trust_remote_code=False,
                 revision=None,
                 json_model_override_args="{}",
                 model_config_parser=None,
+                target_model_path="target",
+                target_revision=None,
             )
 
     def test_reads_mla_and_sliding_window_from_the_checkpoint(self):
@@ -326,12 +340,96 @@ class TestDraftAttentionTraits(CustomTestCase):
 
     def test_inkling2_draft_is_read_as_the_draft_model_is_built(self):
         """The bundled Inkling2 draft is translated before its traits are read."""
-        self.assertEqual(
-            self._traits(_inkling2_draft_config(local_layer_ids=[0])), (False, True)
-        )
+        for looped in (False, True):
+            with self.subTest(looped=looped):
+                config = _inkling2_draft_config(local_layer_ids=[0], looped=looped)
+                self.assertEqual(self._traits(config), (False, True))
         self.assertEqual(
             self._traits(_inkling2_draft_config(local_layer_ids=[])), (False, False)
         )
+
+    def test_mistral_large_4_bundled_draft_is_read_instead_of_its_target(self):
+        """A bundled sliding-window draft must not pass as window-free by its target's config."""
+        for window in (128, None):
+            target = PretrainedConfig(
+                architectures=["MistralLarge4ForCausalLM"],
+                model_type="mistral_large_4",
+                num_hidden_layers=4,
+                dspark_num_layers=2,
+                dspark_sliding_window=window,
+                dspark_block_size=8,
+                dspark_markov_rank=4,
+                dspark_markov_head_type="vanilla",
+                dspark_target_layer_ids=[1, 3],
+                dspark_noise_token_id=0,
+            )
+            target.model_type = "mistral_large_4"
+            with self.subTest(window=window):
+                self.assertEqual(self._traits(target)[1], window is not None)
+
+    def test_namespaced_sidecar_draft_is_read_instead_of_its_target(self):
+        """A draft shipped as dspark_config.json has no HF config of its own; its
+        sliding layers must show, whatever the target it borrows from."""
+        from sglang.srt.speculative.dspark_components.dspark_config import (
+            draft_attention_traits,
+        )
+
+        plain_target = PretrainedConfig(
+            architectures=["Qwen3ForCausalLM"],
+            num_hidden_layers=2,
+            layer_types=["full_attention"] * 2,
+        )
+        inkling2_target = inkling2_config_from_dict(
+            _inkling2_draft_config(local_layer_ids=[]) | {"mtp_config": None}
+        )
+        sidecar = {
+            "dspark_bundle_format": "namespaced_safetensors",
+            "dspark_bundle_version": 1,
+            "dspark_config": _dspark_draft_config(sliding_window=128)
+            | _dspark_draft_config()["dflash_config"],
+        }
+
+        with tempfile.TemporaryDirectory() as draft_path:
+            sidecar_path = Path(draft_path) / "dspark_config.json"
+            sidecar_path.write_text(json.dumps(sidecar))
+            for target in (plain_target, inkling2_target):
+                with (
+                    self.subTest(target=target.architectures),
+                    patch(_GET_CONFIG, return_value=target) as get_config,
+                ):
+                    traits = draft_attention_traits(
+                        draft_model_path=draft_path,
+                        trust_remote_code=False,
+                        revision=None,
+                        json_model_override_args="{}",
+                        model_config_parser=None,
+                        target_model_path="target",
+                        target_revision="target-rev",
+                    )
+                    self.assertEqual(traits, (False, True))
+                    self.assertEqual(get_config.call_args.args, ("target",))
+                    self.assertEqual(
+                        get_config.call_args.kwargs["revision"], "target-rev"
+                    )
+
+    def test_native_ling_v3_mla_draft_is_read_as_mla(self):
+        """A LingV3 bundle states MLA by attention_type, not dflash attention_mode;
+        read as non-MLA it would be given aiter, which then fails to start."""
+        target = PretrainedConfig(
+            architectures=["BailingMoeV3ForCausalLM"],
+            num_hidden_layers=2,
+            dspark_bundle_format="namespaced_safetensors",
+            dspark_bundle_version=1,
+            dspark_config=dict(
+                architectures=["LingV3ForCausalLMDSparkMLA"],
+                attention_type="mla",
+                num_hidden_layers=2,
+                block_size=5,
+                target_layer_ids=[1],
+                mask_token_id=3,
+            ),
+        )
+        self.assertEqual(self._traits(target), (True, False))
 
     def test_no_named_checkpoint_has_no_traits(self):
         from sglang.srt.speculative.dspark_components.dspark_config import (
@@ -345,6 +443,8 @@ class TestDraftAttentionTraits(CustomTestCase):
                 revision=None,
                 json_model_override_args="{}",
                 model_config_parser=None,
+                target_model_path="target",
+                target_revision=None,
             )
         )
 

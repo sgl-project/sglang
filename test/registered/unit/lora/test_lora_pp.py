@@ -119,6 +119,8 @@ class TestAllPPLoras(CustomTestCase):
                 sampling_params=SimpleNamespace(max_new_tokens=max_new_tokens),
                 output_ids=[],
                 is_retracted=False,
+                session=None,
+                kv=SimpleNamespace(holds_kv=False),
                 time_stats=SimpleNamespace(wait_queue_entry_time=0.0),
             )
 
@@ -135,6 +137,8 @@ class TestAllPPLoras(CustomTestCase):
         adder = SimpleNamespace(
             can_run_list=[],
             preempt_list=[],
+            counted_reqs=[],
+            chunked_req_waits=False,
             budget_state=lambda: AddReqResult.OTHER,
             memory_budget=SimpleNamespace(has_state_slots=False),
         )

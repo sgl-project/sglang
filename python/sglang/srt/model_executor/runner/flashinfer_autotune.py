@@ -58,6 +58,12 @@ FLASHINFER_AUTOTUNE_WORKAROUND_SKIPS = frozenset()
 def get_flashinfer_autotune_skip_ops() -> set[str]:
     skip_ops = set(get_exec().kernel.flashinfer_autotune_skip_ops or ())
     skip_ops.update(FLASHINFER_AUTOTUNE_WORKAROUND_SKIPS)
+    if get_exec().moe.moe_runner_backend == "flashinfer_prims_ts":
+        from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts_plans import (
+            prims_ts_autotune_skip_ops,
+        )
+
+        skip_ops.update(prims_ts_autotune_skip_ops())
     return skip_ops
 
 
@@ -102,6 +108,15 @@ def should_run_flashinfer_autotune(
     )
 
 
+def should_run_flashinfer_tuning_pass(
+    model_runner: ModelRunner, *, for_speculative_draft: bool = False
+) -> bool:
+    # Graph persistence never tunes: a pass would allocate inside the recorded layout.
+    return not get_foundry_adapter().enabled and should_run_flashinfer_autotune(
+        model_runner, for_speculative_draft=for_speculative_draft
+    )
+
+
 def _kernels_take_flashinfer_tactics(
     model_runner: ModelRunner, *, for_speculative_draft: bool
 ) -> bool:
@@ -130,6 +145,7 @@ def _kernels_take_flashinfer_tactics(
         "flashinfer_cutedsl",
         "flashinfer_cutlass",
         "flashinfer_megamoe",
+        "flashinfer_prims_ts",
     ]
 
     from sglang.srt.layers.quantization.fp4_utils import (
@@ -180,18 +196,27 @@ def _kernels_take_flashinfer_tactics(
 def flashinfer_tactics_cache_for_persistence(
     model_runner: ModelRunner,
 ) -> Optional[str]:
-    """Tactics file Foundry archives on SAVE and replaces with the archived one on LOAD;
-    None without persistence or FlashInfer-tuned kernels."""
+    """Tactics Foundry SAVE reads: the managed store root or this rank's JSON file;
+    None without persistence or tuned kernels."""
     mr = model_runner
-    if (
-        not get_foundry_adapter().enabled
-        or mr.device != "cuda"
-        or not _kernels_take_flashinfer_tactics(
-            mr, for_speculative_draft=mr.is_draft_worker
-        )
+    foundry = get_foundry_adapter()
+    if not foundry.enabled or not should_run_flashinfer_autotune(
+        mr, for_speculative_draft=mr.is_draft_worker
     ):
         return None
-    return str(flashinfer_autotune_cache_path(mr))
+    if foundry.mode == "save" and not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
+        # SAVE never tunes: it captures with tactics an earlier start stored, and
+        # with reuse off every start has a store of its own. LOAD restores graphs
+        # that already hold their kernels, so it stays as it is.
+        foundry.deactivate(
+            step="FlashInfer tactics",
+            reason="SAVE needs the FlashInfer tactics an earlier start stored, and "
+            "SGLANG_FLASHINFER_AUTOTUNE_CACHE=0 gives every start a fresh store; "
+            "set SGLANG_FLASHINFER_AUTOTUNE_CACHE=1",
+        )
+        return None
+    root = _process_managed_cache_root(mr)
+    return str(flashinfer_autotune_cache_path(mr) if root is None else root)
 
 
 def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
@@ -256,17 +281,15 @@ def _rank_key() -> str:
 
 
 # FlashInfer's managed store is selected only where its lifecycle was validated
-# end to end: SM90 and SM100-family GPUs.
-_MANAGED_AUTOTUNE_CACHE_SM_MAJORS = (9, 10)
+# end to end: SM90, SM100-family, SM110 and SM120-family GPUs. Below SM90 nothing
+# autotunes. On SM110 / SM12x the multi-rank layouts are validated on SM9x / SM10x.
+_MANAGED_AUTOTUNE_CACHE_SM_MAJORS = (9, 10, 11, 12)
 
 
 def uses_flashinfer_managed_autotune_cache() -> bool:
     """Whether the parallel layout in scope keeps its tactics in the managed store.
     Runners ask through ``_process_managed_cache_root``, where the target's answer
     holds for its draft too."""
-    # Disabled reuse writes a fresh per-run JSON file instead.
-    if not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
-        return False
     # Multi-rank only on the layouts validated so far; elastic EP capacity counts as ranks.
     if get_parallel().max_world_size > 1 and not _managed_cache_covers_multi_rank():
         return False
@@ -324,11 +347,24 @@ def flashinfer_managed_autotune_cache_root() -> Path:
         / "managed"
         / cache_key
     )
+    if not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
+        # Reuse off tunes into a store no earlier run wrote, kept beside the
+        # canonical one (which it leaves untouched) for inspection.
+        return root / "runs" / f"{_rank_key()}.{_autotune_run_id()}"
     # One writer per store, as with the per-rank JSON files: the ranks agree on
     # every winner while tuning, and no other rank overwrites it afterwards.
     if get_parallel().max_world_size > 1:
         root /= _rank_key()
     return root
+
+
+def _autotune_run_id() -> str:
+    """This process's run, drawn once: every root it computes must name one store."""
+    resources = get_resources()
+    if resources.flashinfer_autotune_run_id is None:
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        resources.flashinfer_autotune_run_id = f"{timestamp}.{uuid.uuid4().hex}"
+    return resources.flashinfer_autotune_run_id
 
 
 def _process_managed_cache_root(model_runner: ModelRunner) -> Optional[Path]:
@@ -425,26 +461,27 @@ def capture_with_flashinfer_replay(
 ) -> None:
     """Capture one decode shape from stored tactics, tuning any it lacks first."""
     if not uses_flashinfer_capture_replay(runner):
+        persisting = get_foundry_adapter().enabled
         capture()
+        if persisting and uses_flashinfer_capture_replay(runner):
+            # Foundry SAVE fell back and captured this shape with the default tactic;
+            # tune it so that the next SAVE finds it.
+            _tune_decode_shape(
+                store=_capture_store(runner.model_runner),
+                forward_fn=forward_fn,
+                post_warmup_hook=post_warmup_hook,
+            )
         return
 
-    # The process's own store, selected for these contexts only.
-    store = dict(
-        cache_root=_process_managed_cache_root(runner.model_runner),
-        cache_scope="context",
-        skip_ops=get_flashinfer_autotune_skip_ops(),
-    )
+    store = _capture_store(runner.model_runner)
     miss = _capture_strictly(store, capture)
     if miss is None:
         return
     logger.info("FlashInfer autotune: %s; tuning this decode shape.", miss)
     # The miss raised in an eager warmup or in capture, neither of which kept a graph.
-    try:
-        with _managed_autotune_v2(mode="tune", **store):
-            forward_fn()
-    finally:
-        if post_warmup_hook is not None:
-            post_warmup_hook()
+    _tune_decode_shape(
+        store=store, forward_fn=forward_fn, post_warmup_hook=post_warmup_hook
+    )
     miss = _capture_strictly(store, capture)
     if miss is None:
         return
@@ -455,6 +492,29 @@ def capture_with_flashinfer_replay(
         miss,
     )
     capture()
+
+
+def _capture_store(model_runner: ModelRunner) -> dict:
+    # The process's own store, selected for the capture contexts only.
+    return dict(
+        cache_root=_process_managed_cache_root(model_runner),
+        cache_scope="context",
+        skip_ops=get_flashinfer_autotune_skip_ops(),
+    )
+
+
+def _tune_decode_shape(
+    *,
+    store: dict,
+    forward_fn: Callable[[], object],
+    post_warmup_hook: Optional[Callable[[], None]],
+) -> None:
+    try:
+        with _managed_autotune_v2(mode="tune", **store):
+            forward_fn()
+    finally:
+        if post_warmup_hook is not None:
+            post_warmup_hook()
 
 
 def _capture_strictly(
@@ -597,7 +657,14 @@ def _managed_cache_autotune(root: Path):
     the group agreed on.
     """
     sync_group = _autotune_tactic_sync_group(get_parallel().tp_group)
-    logger.info("Running FlashInfer autotune with managed cache: %s", root)
+    if envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
+        logger.info("Running FlashInfer autotune with managed cache: %s", root)
+    else:
+        logger.info(
+            "Running FlashInfer autotune (cache reuse DISABLED via "
+            "SGLANG_FLASHINFER_AUTOTUNE_CACHE=0) with a fresh managed cache: %s",
+            root,
+        )
     with (
         _autotune_process_group(sync_group),
         _managed_autotune_v2(
@@ -731,7 +798,7 @@ def maybe_flashinfer_autotune_speculative_draft(
     if (
         not mr.spec_algorithm.is_speculative()
         or not mr.is_draft_worker
-        or not should_run_flashinfer_autotune(mr, for_speculative_draft=True)
+        or not should_run_flashinfer_tuning_pass(mr, for_speculative_draft=True)
     ):
         return
 
