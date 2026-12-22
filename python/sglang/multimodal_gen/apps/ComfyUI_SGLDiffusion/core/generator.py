@@ -505,7 +505,7 @@ class SGLDiffusionGenerator:
         if self.generator is None:
             return False
         try:
-            from sglang.multimodal_gen.runtime.scheduler_client import (
+            from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
                 sync_scheduler_client,
             )
         except ImportError:

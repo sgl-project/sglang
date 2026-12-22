@@ -356,10 +356,10 @@ sgl-eval run mmmu_pro \\
     // NVFP4 checkpoints crash at weight load on v0.5.18 (the MXFP4-packed MTP
     // layer's FP8 delegate needs the #36275 guard, merged 2026-08-26) — route
     // every NVFP4 cell to the nightly until a release contains that fix.
-    "b200|nvfp4":  "lmsysorg/sglang:dev",
-    "b300|nvfp4":  "lmsysorg/sglang:dev",
-    "gb200|nvfp4": "lmsysorg/sglang:dev",
-    "gb300|nvfp4": "lmsysorg/sglang:dev",
+    "b200|nvfp4":  "lmsysorg/sglang-nightly:dev",
+    "b300|nvfp4":  "lmsysorg/sglang-nightly:dev",
+    "gb200|nvfp4": "lmsysorg/sglang-nightly:dev",
+    "gb300|nvfp4": "lmsysorg/sglang-nightly:dev",
     h100:  "lmsysorg/sglang:latest",
     h200:  "lmsysorg/sglang:latest",
     b200:  "lmsysorg/sglang:latest",
