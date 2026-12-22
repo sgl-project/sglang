@@ -796,7 +796,8 @@ class TestMetadataCacheIntegration(FastFileTestBase):
             self.assertTrue(b.set("k1", _t(50)))
 
     def test_clear_and_scan_remove_tp_sharded_mamba_sidecars(self):
-        b = self.make_backend(is_mla=True, tp_rank=0, tp_size=1)
+        subdir = "mamba_sidecar_restart"
+        b = self.make_backend(is_mla=True, tp_rank=0, tp_size=1, subdir=subdir)
         self.assertNotEqual(b.config_suffix, b.tp_config_suffix)
         kv_stem = b._get_component_key("k1", PoolName.KV)
         mamba_stem = b._get_component_key("k1", PoolName.MAMBA)
@@ -812,8 +813,21 @@ class TestMetadataCacheIntegration(FastFileTestBase):
         self.assertFalse(os.path.exists(b._page_path(kv_stem)))
         self.assertFalse(os.path.exists(mamba_path))
 
+        self.assertTrue(b.set("k1", _t(50, fill=3)))
         self.assertTrue(b.set("k1.mamba", _t(50, fill=9)))
         self.assertTrue(torch.all(b.get("k1.mamba", _t(50)) == 9))
+        b.close()
+
+        # Verify startup scan picks up pre-existing KV and TP-sharded Mamba sidecars.
+        restarted = self.make_backend(
+            max_size="200", is_mla=True, tp_rank=0, tp_size=1, subdir=subdir
+        )
+        snap = restarted._evictor.snapshot()
+        self.assertEqual(snap["entries"], 2)
+        self.assertEqual(snap["total_bytes"], 100)
+        self.assertTrue(restarted.clear())
+        self.assertFalse(os.path.exists(restarted._page_path(kv_stem)))
+        self.assertFalse(os.path.exists(restarted._page_path(mamba_stem)))
 
 
 if __name__ == "__main__":
