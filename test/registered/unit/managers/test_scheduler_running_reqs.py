@@ -27,6 +27,7 @@ from sglang.srt.managers.scheduler_components.invariant_checker import (
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
+    PrefillOutcome,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -35,6 +36,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
+from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -78,8 +80,7 @@ class _PassSeen(Exception):
 
 
 class _DemandAdder(PrefillAdder):
-    """A demand-priced adder that never plans: a test overrides the step it
-    watches. By default every preemption is granted and admits."""
+    """A demand-priced adder that never plans: a test overrides the step it watches."""
 
     preempts_by_demand = True
     memory_budget = SimpleNamespace(has_state_slots=False)
@@ -102,7 +103,7 @@ class _DemandAdder(PrefillAdder):
 
     def add_one_req(self, req, **_):
         self.can_run_list.append(req)
-        return AddReqResult.CONTINUE
+        return PrefillOutcome(admitted=True, scan_verdict=AddReqResult.CONTINUE)
 
 
 def _seat_by_rows(s, free_rows):
@@ -139,10 +140,11 @@ def _prepare_preempting_pass(s, adder_class, waiting):
     s.get_prefill_adder_class = lambda: adder_class
     s.request_retirer = None
     s.page_size = 1
-    s.tree_cache = SimpleNamespace(buffer_pipeline=None)
+    s.tree_cache = RadixCache.create_simulated()
     s.token_to_kv_pool_allocator = SimpleNamespace(
         state_slots=None, pools_share_memory=False
     )
+    s.tree_cache.token_to_kv_pool_allocator = s.token_to_kv_pool_allocator
     s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
     s.max_prefill_tokens = 1 << 20
     s.is_mixed_chunk = False
@@ -345,7 +347,11 @@ class TestRunningReqsHooks(CustomTestCase):
                 session = StreamingSession(cache=None)
                 if parked:
                     session.slots["s"] = SessionSlot(kv=SimpleNamespace(holds_kv=True))
-                s.tree_cache = SimpleNamespace(buffer_pipeline=None, session=session)
+                s.tree_cache = SimpleNamespace(
+                    buffer_pipeline=None,
+                    session=session,
+                    prefill_scan=s.tree_cache.prefill_scan,
+                )
                 # No row is free: only rows requests already hold count.
                 _seat_by_rows(s, lambda: 0)
                 running = _req("r")
@@ -386,7 +392,9 @@ class TestRunningReqsHooks(CustomTestCase):
 
             def add_one_req(self, req, **_):
                 seen.append(("add", req.init_next_round_input.called))
-                return AddReqResult.NO_TOKEN
+                return PrefillOutcome(
+                    admitted=False, scan_verdict=AddReqResult.NO_TOKEN
+                )
 
         _prepare_preempting_pass(s, _Adder, [waiting])
         _seat_by_rows(s, lambda: 0)
@@ -423,7 +431,7 @@ class TestRunningReqsHooks(CustomTestCase):
 
             def add_one_req(self, req, **_):
                 self.can_run_list.append(req)
-                return AddReqResult.OTHER
+                return PrefillOutcome(admitted=True, scan_verdict=AddReqResult.OTHER)
 
         def take(count):
             taken = free_slots[0] >= count
@@ -436,7 +444,9 @@ class TestRunningReqsHooks(CustomTestCase):
         _prepare_preempting_pass(s, _Adder, [waiting])
         _seat_by_rows(s, lambda: 0)
         s.tree_cache = SimpleNamespace(
-            buffer_pipeline=None, storage_prefetch_retries=None
+            buffer_pipeline=None,
+            storage_prefetch_retries=None,
+            prefill_scan=s.tree_cache.prefill_scan,
         )
         s.invariant_checker = MagicMock()
         s.log_schedule_decisions = False
@@ -462,7 +472,7 @@ class TestRunningReqsHooks(CustomTestCase):
 
     def test_a_request_no_release_admits_ends_the_pass(self):
         """With the batch full and no release that admits the matched request,
-        the pass drops what its match staged and offers no later candidate."""
+        the pass offers no later candidate."""
         s = _scheduler()
         running = _req("r")
         first, second = _waiting_req(), _waiting_req()
@@ -477,7 +487,6 @@ class TestRunningReqsHooks(CustomTestCase):
                 raise AssertionError("a refused preemption admits no one")
 
         _prepare_preempting_pass(s, _Adder, [first, second])
-        s._drop_unadmitted_match = Mock()
         # No row is free; a leaving request gives one back.
         _seat_by_rows(s, lambda: 0)
         move([running], s.running_reqs)
@@ -486,7 +495,6 @@ class TestRunningReqsHooks(CustomTestCase):
 
         self.assertIsNone(new_batch)
         self.assertEqual(asked, [(first, 1)])
-        s._drop_unadmitted_match.assert_called_once_with(first)
         self.assertEqual(list(s.waiting_queue), [first, second])
 
     def test_rows_short_count_the_requests_that_must_leave(self):
@@ -609,7 +617,9 @@ class TestRunningReqsHooks(CustomTestCase):
                 return True
 
             def add_one_req(self, req, **_):
-                return AddReqResult.NO_TOKEN
+                return PrefillOutcome(
+                    admitted=False, scan_verdict=AddReqResult.NO_TOKEN
+                )
 
         _prepare_preempting_pass(s, _Adder, [waiting])
         _seat_by_rows(s, lambda: free_rows)
