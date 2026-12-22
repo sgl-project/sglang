@@ -310,7 +310,7 @@ def fused_moe_mxfp8_native(
         a_div=top_k,
     )  # [M, 2I]
 
-    if envs.SGLANG_MINIMAX_M3_FUSED_SWIGLU_MXFP8.get():
+    if envs.kernel_enabled("minimax_m3_fused_swiglu_mxfp8"):
         # SwiGLU-OAI (split layout) + MiniMax MXFP8 quant in one kernel, fp32 all
         # the way to the E8M0 scale (no bf16 activation round-trip; matches the
         # vLLM/ame fused kernel). Opt-in until full-model accuracy is re-qualified.
@@ -357,7 +357,7 @@ def fused_moe_mxfp8_native(
         mul_weight_by=topk_weights.reshape(-1).to(torch.float32),
     )  # [M, H] == [T*top_k, H]
 
-    if envs.SGLANG_MINIMAX_M3_FUSED_MOE_COMBINE.get():
+    if envs.kernel_enabled("minimax_m3_fused_moe_combine"):
         return _combine_topk_routes(g2, T, top_k, H, hidden_states.dtype)
     return g2.view(T, top_k, H).sum(dim=1).to(hidden_states.dtype)
 

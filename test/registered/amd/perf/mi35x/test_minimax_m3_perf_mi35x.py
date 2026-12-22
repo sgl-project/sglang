@@ -95,7 +95,7 @@ class TestNightlyMiniMaxM3PerformanceMI35x(unittest.TestCase):
             # rocBLAS accepts.
             "env_vars": {
                 "SGLANG_USE_AITER": "1",
-                "SGLANG_OPT_USE_BF16_ROUTER_GEMM": "0",
+                "SGLANG_KERNEL_OVERRIDES": "bf16_router_gemm=0",
                 "SGLANG_FORCE_MXFP8_BLOCK_CONVERT": "1",
                 "SGLANG_M3_ALLOW_CUSTOM_AR": "1",
                 "ROCM_QUICK_REDUCE_QUANTIZATION": "INT4",

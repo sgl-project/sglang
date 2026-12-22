@@ -142,12 +142,12 @@ def _m31_gfx950_all_reduce(cfg: Any) -> None:
     # INT4 measured faster on the long-prefill all-reduce with GSM8K unchanged. A level
     # already set stays: an INT8 the ROCm images export reads the same as one the user chose
     level = "ROCM_QUICK_REDUCE_QUANTIZATION"
-    if envs.SGLANG_ENABLE_MINIMAX_M3_AMD_QUICK_REDUCE_INT4.get():
+    if envs.kernel_enabled("minimax_m3_amd_quick_reduce_int4"):
         if level not in os.environ:
             os.environ[level] = "INT4"
             logger.info(
                 "MiniMax-M3.1: quick all-reduce INT4; "
-                "SGLANG_ENABLE_MINIMAX_M3_AMD_QUICK_REDUCE_INT4=0 leaves it off"
+                "SGLANG_KERNEL_OVERRIDES=minimax_m3_amd_quick_reduce_int4=0 leaves it off"
             )
         elif os.environ[level] == "INT8":
             logger.info(

@@ -184,14 +184,13 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
             overrides["disable_custom_all_reduce"] = True
     elif get_platform().is_sm100:
         if is_attention_backend_not_set(cfg):
-            if (
-                cfg.kv_cache_dtype == "fp8_e4m3"
-                and not envs.SGLANG_DISABLE_M3_FP8_ATTN_GEMM.get()
+            if cfg.kv_cache_dtype == "fp8_e4m3" and envs.kernel_enabled(
+                "m3_fp8_attn_gemm"
             ):
                 # fp8 attention GEMMs activate whenever possible
                 # (m3_fp8_attn_gemm_enabled); only trtllm_mha serves the dense
                 # fp8-q path, so prefer it over fa4 for fp8 KV. The
-                # SGLANG_DISABLE_M3_FP8_ATTN_GEMM kill switch keeps the fa4
+                # m3_fp8_attn_gemm=0 override keeps the fa4
                 # default (pre-fp8 behavior).
                 overrides["attention_backend"] = "trtllm_mha"
             else:
@@ -235,7 +234,7 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
     # resolution here: warn on fp8_e5m2 (fmha_sm100's variant lookup would
     # silently dispatch the e4m3 kernel, so e5m2 stays on the widening Triton
     # path), log when the fp8 GEMM mode is active, and log when the
-    # SGLANG_DISABLE_M3_FP8_ATTN_GEMM kill switch suppresses it.
+    # m3_fp8_attn_gemm=0 override suppresses it.
     if cfg.kv_cache_dtype == "fp8_e5m2":
         logger.warning(
             "MiniMax-M3 with kv_cache_dtype fp8_e5m2: fp8 attention GEMMs stay "
@@ -248,10 +247,10 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
         and overrides.get("attention_backend", cfg.attention_backend) == "trtllm_mha"
         and get_platform().is_sm100
     ):
-        if envs.SGLANG_DISABLE_M3_FP8_ATTN_GEMM.get():
+        if not envs.kernel_enabled("m3_fp8_attn_gemm"):
             logger.info(
                 "MiniMax-M3 fp8 attention GEMMs DISABLED by "
-                "SGLANG_DISABLE_M3_FP8_ATTN_GEMM: bf16 indexer + widening "
+                "m3_fp8_attn_gemm=0: bf16 indexer + widening "
                 "Triton sparse path, bf16 q; dense layers keep trtllm_mha's "
                 "fp8 KV cache."
             )
@@ -259,7 +258,7 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
             logger.info(
                 "MiniMax-M3 fp8 attention GEMMs active (kv_cache_dtype fp8_e4m3 + "
                 "trtllm_mha on SM100): fp8 main/index KV, fp8-cast q, fp8 "
-                "sparse/MSA kernels. Set SGLANG_DISABLE_M3_FP8_ATTN_GEMM=1 to "
+                "sparse/MSA kernels. Set SGLANG_KERNEL_OVERRIDES=m3_fp8_attn_gemm=0 to "
                 "force the pre-fp8 numerics."
             )
 

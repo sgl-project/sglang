@@ -128,7 +128,7 @@ def forward_with_lora(
         getattr(layer.lora_backend.batch_info, "has_active_lora", False)
     )
     overlap_gate_up = (
-        envs.SGLANG_OPT_USE_INKLING_MULTI_STREAM_OVERLAP.get()
+        envs.kernel_enabled("inkling_multi_stream_overlap")
         and run_lora
         and x_td.is_cuda
         and layer.experts_shared_outer_loras

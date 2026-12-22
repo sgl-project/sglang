@@ -2,17 +2,17 @@
 ``sglang.kernels.ops.moe.tlx``). Each switch is off by default; ``prepare`` builds what the enabled ones need after
 loading, collectively over the TP group, and the decode paths fall back to the stock layer whenever they do not apply.
 
-- ``SGLANG_USE_TLX_TP_MOE``: every rank also keeps 1/TP of every MXFP4 expert (gate/up rows of its ``I / TP``
+- ``tlx_tp_moe``: every rank also keeps 1/TP of every MXFP4 expert (gate/up rows of its ``I / TP``
   intermediate columns, down rows of its ``H / TP`` output columns), gathered from the EP layout with one
   all-to-all per layer at load time; prefill and wider batches keep the EP experts. Decode steps of 1-64 rows then
   run ``tpmoe_mxfp4`` with ``boundary=``: MXFP4 quantization, both expert stages, the intermediate all-gather, the
   sharded finalize, this rank's K slice of the unpooler, its all-reduce and the FFN boundary, in one launch. Every
   rank does the same share of work for every token, where expert parallelism waits for the rank that drew the most.
-- ``SGLANG_USE_TLX_ATTN_BOUNDARY_ROUTE``: decode steps of 1-64 rows run ``mm_all_reduce_norm_residual_norm`` with
+- ``tlx_attn_boundary_route``: decode steps of 1-64 rows run ``mm_all_reduce_norm_residual_norm`` with
   ``route=``: the output projection, its all-reduce, the attention boundary, this rank's slice of the FP8 pooler and
   of the router, the sigmoid top-8 and the pre-expert norm, in one launch. Its routing has the bits of the FP8 joint
   router / pooler, which the stock layer runs from 17 rows; at 1-16 rows the stock layer runs the BF16 pooler.
-- ``SGLANG_USE_TLX_ALL_REDUCE_BOUNDARY``: on the decode rows of up to 8 where neither of the above runs, the output projection writes its partial into the TLX all-reduce
+- ``tlx_all_reduce_boundary``: on the decode rows of up to 8 where neither of the above runs, the output projection writes its partial into the TLX all-reduce
   workspace and ``all_reduce_norm_residual_norm`` sums the ranks' partials and runs the attention boundary in one
   launch. Its output has no FP8 copy, so these rows take the BF16 router / pooler.
 
@@ -37,9 +37,9 @@ from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
-TP_MOE = envs.SGLANG_USE_TLX_TP_MOE.get()
-ATTN_BOUNDARY_ROUTE = envs.SGLANG_USE_TLX_ATTN_BOUNDARY_ROUTE.get()
-ALL_REDUCE_BOUNDARY = envs.SGLANG_USE_TLX_ALL_REDUCE_BOUNDARY.get()
+TP_MOE = envs.kernel_enabled("tlx_tp_moe")
+ATTN_BOUNDARY_ROUTE = envs.kernel_enabled("tlx_attn_boundary_route")
+ALL_REDUCE_BOUNDARY = envs.kernel_enabled("tlx_all_reduce_boundary")
 # The cooperative fused kernel's range (more rows run the all-reduce and the boundary as two kernels).
 ALL_REDUCE_BOUNDARY_MAX_ROWS = 8
 ENABLED = TP_MOE or ATTN_BOUNDARY_ROUTE or ALL_REDUCE_BOUNDARY
@@ -234,7 +234,7 @@ def prepare(model) -> None:
     collectives, tpmoe, fb, aligned = _all_ranks(_runtime_flags() + (aligned,), cpu)
     if not collectives:
         logger.warning(
-            "SGLANG_USE_TLX_TP_MOE / SGLANG_USE_TLX_ATTN_BOUNDARY_ROUTE / SGLANG_USE_TLX_ALL_REDUCE_BOUNDARY need "
+            "tlx_tp_moe / tlx_attn_boundary_route / tlx_all_reduce_boundary need "
             "fbtriton or triton-utlx-rocm 3.9.0.post8 or later on every rank (earlier uTLX builds drop the "
             "collectives' barrier spin loops); leaving them off"
         )
@@ -249,14 +249,14 @@ def prepare(model) -> None:
         return
     if not aligned:
         logger.warning(
-            "SGLANG_USE_TLX_TP_MOE / SGLANG_USE_TLX_ATTN_BOUNDARY_ROUTE need TP8 = EP8 = attention TP8 with "
+            "tlx_tp_moe / tlx_attn_boundary_route need TP8 = EP8 = attention TP8 with "
             "matching ranks on every rank; leaving them off"
         )
         return
     tp_moe = TP_MOE and tpmoe
     if TP_MOE and not tpmoe:
         logger.warning(
-            "SGLANG_USE_TLX_TP_MOE needs TLX with tlx.local_gather / local_scatter / local_reshape; leaving it off"
+            "tlx_tp_moe needs TLX with tlx.local_gather / local_scatter / local_reshape; leaving it off"
         )
     layers = [layer for layer in model.model.layers if _layer_ok(layer)]
     # uTLX rejects the gate of a gated residual boundary in mm_all_reduce_norm_residual_norm.
@@ -267,7 +267,7 @@ def prepare(model) -> None:
     }
     if ATTN_BOUNDARY_ROUTE and len(route_layers) < len(layers):
         logger.warning(
-            "SGLANG_USE_TLX_ATTN_BOUNDARY_ROUTE: %d layers with a gated residual boundary need fbtriton; they keep "
+            "tlx_attn_boundary_route: %d layers with a gated residual boundary need fbtriton; they keep "
             "the stock path",
             len(layers) - len(route_layers),
         )

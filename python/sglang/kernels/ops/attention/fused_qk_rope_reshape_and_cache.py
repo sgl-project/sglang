@@ -8,7 +8,7 @@ from sglang.srt.utils import is_gfx1250_supported
 # Large-T path: one program per (16 tokens, 8 q heads) and one per 16 tokens
 # for the K rope and the KV cache write, instead of one 1-warp program per
 # (token, q head). On by default for gfx1250 when T >= _TILED_MIN_T.
-# SGLANG_FUSED_ROPE_KV_TILED=false keeps the original kernel.
+# fused_rope_kv_tiled=false keeps the original kernel.
 _TILED_MIN_T = 256
 _TILED_BLOCK_T = 16
 _TILED_HB = 8
@@ -37,7 +37,7 @@ def _use_tiled(
     # A non-fp32 table, or Q/K outside bf16, fp16, and fp32, rounds
     # differently from the untiled kernel.
     if not (
-        envs.SGLANG_FUSED_ROPE_KV_TILED.get()
+        envs.kernel_enabled("fused_rope_kv_tiled")
         and is_gfx1250_supported()
         and t >= _TILED_MIN_T
         and t_slot == t

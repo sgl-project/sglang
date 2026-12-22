@@ -96,7 +96,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
 
         self.use_dense_sparse_decode = (
             self.hisparse_coordinator is None
-            and envs.SGLANG_OPT_USE_MINIMAX_DENSE_SPARSE_DECODE.get()
+            and envs.kernel_enabled("minimax_dense_sparse_decode")
             and self.block_size_k % self.page_size == 0
             # _dense_sparse_main_decode calls trtllm decode with a bf16 q and
             # unit bmm scales — no fp8 handling yet (follow-up).
@@ -113,7 +113,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             Phase.DECODE, Backend.DISABLED
         )
         self._use_msa_decode = self.use_msa and (
-            not _decode_cuda_graph or envs.SGLANG_OPT_USE_MSA_DECODE_UNDER_GRAPH.get()
+            not _decode_cuda_graph or envs.kernel_enabled("msa_decode_under_graph")
         )
 
         # MSA + spec decode + cuda graph crashes mid-capture: TARGET_VERIFY batches

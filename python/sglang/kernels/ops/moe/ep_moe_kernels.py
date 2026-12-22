@@ -2804,7 +2804,7 @@ def moe_ep_deepgemm_preprocess(
     # For masked grouped GEMM, shape M should be multiple of the block M (current block M: {block_m}) https://github.com/deepseek-ai/DeepGEMM/blob/main/deep_gemm/jit_kernels/m_grouped_gemm.py#L165
     m_max = (hidden_states.size(0) // 256 + 1) * 256
     if (
-        envs.SGLANG_OPT_DG_MASKED_M_CAP.get()
+        envs.kernel_enabled("dg_masked_m_cap")
         and not torch.cuda.is_current_stream_capturing()
     ):
         # (capture guard: decode CUDA-graph capture also routes through this

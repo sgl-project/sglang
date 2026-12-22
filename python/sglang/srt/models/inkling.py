@@ -674,7 +674,7 @@ class InklingCausalLLM(nn.Module):
         # Custom-AR resources must exist BEFORE any CUDA-graph capture (with
         # the prefill graph disabled and --skip-server-warmup there is no eager
         # forward to build them lazily; decode capture would bake the fallback).
-        if envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get():
+        if envs.kernel_enabled("inkling_custom_ar"):
             ensure_inkling_ar_resources(get_parallel().tp_group)
             ensure_inkling_ar_resources(get_parallel().attn_tp_group)
 
@@ -685,8 +685,8 @@ class InklingCausalLLM(nn.Module):
         world = get_parallel().tp_size
         if (
             is_cuda()
-            and envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get()
-            and envs.SGLANG_OPT_USE_INKLING_FUSED_AR_SCONV_NORM.get()
+            and envs.kernel_enabled("inkling_custom_ar")
+            and envs.kernel_enabled("inkling_fused_ar_sconv_norm")
             and sconv0 is not None
             and world in (4, 8)  # symm-mem multimem worlds, power-of-two
         ):
@@ -710,7 +710,7 @@ class InklingCausalLLM(nn.Module):
         # distinct eligible signature -- not just layer 0, which may be a
         # local/SWA layer (head_dim != 128) that never uses the prologue while
         # later full-attention layers do.
-        if is_cuda() and envs.SGLANG_OPT_USE_INKLING_FUSED_ATTN_PROLOGUE.get():
+        if is_cuda() and envs.kernel_enabled("inkling_fused_attn_prologue"):
             from sglang.kernels.ops.attention.inkling_attn_prologue import (
                 compile_inkling_attn_prologue,
             )

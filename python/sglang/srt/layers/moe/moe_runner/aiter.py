@@ -24,7 +24,7 @@ from sglang.srt.layers.moe.moe_runner.base import (
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.utils import get_bool_env_var, is_gfx95_supported
 
-_SMALLM_MOE_ON = envs.SGLANG_ROCM_SMALLM_MOE.get()
+_SMALLM_MOE_ON = envs.kernel_enabled("rocm_smallm_moe")
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher.base import CombineInput
@@ -284,7 +284,7 @@ class AiterRunnerCore(MoeRunnerCore):
                 extra["output"] = output
         extra["moe_sorting_dispatch_policy"] = _MOE_SORTING_DISPATCH_POLICY
 
-        # gfx950 small-M MXFP4 kernel (on by default, SGLANG_ROCM_SMALLM_MOE=0 disables): same layouts as aiter, bf16 activations.
+        # gfx950 small-M MXFP4 kernel (on by default, SGLANG_KERNEL_OVERRIDES=rocm_smallm_moe=0 disables): same layouts as aiter, bf16 activations.
         if (
             _SMALLM_MOE_ON
             and quant_info.w13_weight.element_size() == 1

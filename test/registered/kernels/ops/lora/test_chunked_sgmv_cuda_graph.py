@@ -327,7 +327,7 @@ def test_split_k_compact_replay_uses_current_metadata():
 
     split_kernel = shrink_module._chunked_lora_shrink_split_k_kernel
     with (
-        envs.SGLANG_ENABLE_LORA_CSGMV_SPLIT_K.override(False),
+        envs.override_kernel("lora_csgmv_split_k", False),
         envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(False),
         patch.object(split_kernel, "run", wraps=split_kernel.run) as launches,
     ):

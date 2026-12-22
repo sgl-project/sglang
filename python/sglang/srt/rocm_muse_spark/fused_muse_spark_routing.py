@@ -676,7 +676,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
 
         topk_scores = scores.gather(1, topk_indices.long())
 
-        if envs.SGLANG_USE_CUSTOM_ROUTER_SUM.get():
+        if envs.kernel_enabled("custom_router_sum"):
             from sglang.srt.rocm_muse_spark.triton_sum import triton_sum
 
             score_sum = triton_sum(topk_scores, dim=-1, keepdim=True)

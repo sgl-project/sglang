@@ -1,4 +1,4 @@
-"""gfx1250 GPT-OSS W4A8 MoE with SGLANG_GFX1250_W4A8_FLYDSL: FlyDSL a8w4 from
+"""gfx1250 GPT-OSS W4A8 MoE with gfx1250_w4a8_flydsl: FlyDSL a8w4 from
 SGLANG_GFX1250_W4A8_FLYDSL_MIN_TOKENS tokens up, gluon below it over zero-copy
 views of the same (FlyDSL-layout) weights.
 

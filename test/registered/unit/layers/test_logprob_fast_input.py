@@ -1,6 +1,6 @@
 """Fast input-logprob path must match the log-softmax reference.
 
-The fast path (SGLANG_ENABLE_FAST_INPUT_LOGPROBS) computes token / top-k /
+The fast path (fast_input_logprobs) computes token / top-k /
 token-ids logprobs directly from logits with a per-row logsumexp normalizer,
 never materializing the full-vocab log-softmax. Same math, so results must
 agree with the reference path to floating-point tolerance, with identical

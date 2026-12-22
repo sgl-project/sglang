@@ -212,7 +212,7 @@ def _can_use_triton_dense_fp8_prefill(attn, forward_batch) -> bool:
     return (
         _is_hip
         and is_gfx95_supported()
-        and envs.SGLANG_TRITON_FP8_PREFILL_ATTN.get()
+        and envs.kernel_enabled("triton_fp8_prefill_attn")
         and attn.kv_cache_dtype == "fp8_e4m3"
         and attn.num_local_heads == 12
         and attn.qk_nope_head_dim == 128

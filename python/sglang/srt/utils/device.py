@@ -1507,11 +1507,11 @@ def is_gfx115_supported():
 
 @lru_cache(maxsize=1)
 def use_gfx115_kernels() -> bool:
-    """gfx115x and the gfx115x kernels not turned off (``SGLANG_DISABLE_GFX115_KERNELS``);
+    """gfx115x and the gfx115x kernels not turned off (``SGLANG_KERNEL_OVERRIDES=gfx115_kernels=0``);
     read once."""
     from sglang.srt.environ import envs
 
-    return is_gfx115_supported() and not envs.SGLANG_DISABLE_GFX115_KERNELS.get()
+    return is_gfx115_supported() and envs.kernel_enabled("gfx115_kernels")
 
 
 @lru_cache(maxsize=1)

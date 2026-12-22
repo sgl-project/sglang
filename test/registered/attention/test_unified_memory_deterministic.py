@@ -31,7 +31,7 @@ register_cuda_ci(est_time=96, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=130, stage="extra-a", runner_config="1-gpu-small-amd")
 
 KIMI_LINEAR_MODEL = "yujiepan/kimi-linear-tiny-random"
-SERVER_ENV = {"SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM": "0"}
+SERVER_ENV = {"SGLANG_KERNEL_OVERRIDES": "batch_invariant_ops_enable_mm_deepgemm=0"}
 # Triton is pinned on purpose here: the defect lives in the Triton deterministic
 # extend kernel, so resolving to another backend would not exercise it.
 BASE_ARGS = [

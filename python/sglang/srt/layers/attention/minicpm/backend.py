@@ -194,7 +194,7 @@ class MiniCPMSparseBackend(AttentionBackend):
         )
         self.req_to_sparse_k1_token = self.req_to_token_pool.req_to_sparse_k1_token
         self.req_to_sparse_k2_token = self.req_to_token_pool.req_to_sparse_k2_token
-        self.minicpm_dense_as_sparse = envs.SGLANG_MINICPM_DENSE_AS_SPARSE.get()
+        self.minicpm_dense_as_sparse = envs.kernel_enabled("minicpm_dense_as_sparse")
         self.dense_len = (
             0 if self.minicpm_dense_as_sparse else sparse_config["dense_len"]
         )
@@ -228,7 +228,7 @@ class MiniCPMSparseBackend(AttentionBackend):
 
         self.minicpm_fuse_topk = (
             use_blackwell and use_flashinfer
-        ) or envs.SGLANG_MINICPM_FUSE_TOPK.get()
+        ) or envs.kernel_enabled("minicpm_fuse_topk")
         dtype_str = str(self.model_dtype).removeprefix("torch.")
         if self.minicpm_fuse_topk and dtype_str not in ("bfloat16", "float16"):
             raise ValueError(

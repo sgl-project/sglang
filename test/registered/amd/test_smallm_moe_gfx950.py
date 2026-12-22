@@ -3,11 +3,11 @@
 Runs only on ROCm gfx950 with hipcc; everywhere else the module reports itself unavailable and the test is skipped.
 """
 
-import os
 import unittest
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -114,11 +114,8 @@ class TestSmallMMoeGfx950(CustomTestCase):
         self.assertTrue(
             M.smallm_moe_enabled(), "gfx950 + ROCm>=7.2 + hipcc expected here"
         )
-        os.environ["SGLANG_ROCM_SMALLM_MOE"] = "0"
-        try:
+        with envs.override_kernel("rocm_smallm_moe", False):
             self.assertFalse(M.smallm_moe_enabled())
-        finally:
-            os.environ.pop("SGLANG_ROCM_SMALLM_MOE", None)
         for tok in (1, 3, 16, 40):
             x = torch.randn(tok, self.DIM, device=self.dev, dtype=torch.bfloat16)
             ids, wts = self._routing(tok)

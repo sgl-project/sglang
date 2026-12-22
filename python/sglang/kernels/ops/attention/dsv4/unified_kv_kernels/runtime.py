@@ -235,7 +235,7 @@ def prepare_fp8_hca_persist(device, num_heads: int) -> bool:
     from sglang.srt.environ import envs
     from sglang.srt.utils import is_gfx95_supported
 
-    if not envs.SGLANG_DSV4_FP8_HCA_PERSIST.get() or num_heads != HCA_PS_HEADS:
+    if not envs.kernel_enabled("dsv4_fp8_hca_persist") or num_heads != HCA_PS_HEADS:
         return False
     if not is_gfx95_supported():
         return False
@@ -269,7 +269,7 @@ def fp8_hca_persist_wanted(
         and v_head_dim == 512
         and max_seqlen_q == 1
         and per_token
-        and envs.SGLANG_DSV4_FP8_HCA_PERSIST.get()
+        and envs.kernel_enabled("dsv4_fp8_hca_persist")
         and envs.SGLANG_DSV4_FP8_HCA_PERSIST_MIN_ROWS.get() <= T <= HCA_PS_MAX_ROWS
     ):
         return False
@@ -318,13 +318,13 @@ _FLYDSL_V4_DECODE_SOURCES = ("auto", "aiter", "intree")
 def _flydsl_v4_decode():
     """The FlyDSL v4 nm decode API (ROCm/aiter#5882) or None (asm kernel).
 
-    SGLANG_DSV4_FLYDSL_DECODE=0 forces None. SGLANG_DSV4_FLYDSL_DECODE_SOURCE:
+    SGLANG_KERNEL_OVERRIDES=dsv4_flydsl_decode=0 forces None. SGLANG_DSV4_FLYDSL_DECODE_SOURCE:
     auto (default) takes aiter.ops.flydsl when the installed aiter ships it, else
     sglang's in-tree copy (flydsl_v4nm); aiter / intree take only that one.
     """
     from sglang.srt.environ import envs
 
-    if not envs.SGLANG_DSV4_FLYDSL_DECODE.get():
+    if not envs.kernel_enabled("dsv4_flydsl_decode"):
         return None
     source = envs.SGLANG_DSV4_FLYDSL_DECODE_SOURCE.get()
     if source not in _FLYDSL_V4_DECODE_SOURCES:
@@ -365,7 +365,7 @@ def flydsl_decode_supported(
     if num_heads == 128:
         from sglang.srt.environ import envs
 
-        if not envs.SGLANG_DSV4_FLYDSL_DECODE_H128.get():
+        if not envs.kernel_enabled("dsv4_flydsl_decode_h128"):
             return False
     return fly.flydsl_mla_v4_decode_supported(num_heads, max_seqlen_q, grouped)
 
@@ -419,9 +419,9 @@ def decode_fp8_2buff(
     """Decode over the two-pool fp8 unified_kv, through aiter's FlyDSL v4 nm
     decode (split merge in the same launch) where available, else the asm kernel.
 
-    On the asm kernel, with ``SGLANG_DSV4_FP8_HCA_PERSIST`` the HCA stream
+    On the asm kernel, with ``dsv4_fp8_hca_persist`` the HCA stream
     (H128, one q row per sequence) takes the persistent kernel, and with
-    ``SGLANG_DSV4_FP8_DECODE_SPLIT_MODEL`` plus ``kv_len_hint`` (the longest
+    ``dsv4_fp8_decode_split_model`` plus ``kv_len_hint`` (the longest
     KV a row of this stream can see, fixed per server) the split count comes
     from aiter's latency model with a constant ``split_indptr``.
 
@@ -508,7 +508,7 @@ def decode_fp8_2buff(
         if num_kv_splits is None and kv_len_hint is not None:
             from sglang.srt.environ import envs
 
-            if envs.SGLANG_DSV4_FP8_DECODE_SPLIT_MODEL.get():
+            if envs.kernel_enabled("dsv4_fp8_decode_split_model"):
                 plan = fp8_decode_split_plan(n_seq, H, kv_len_hint, q.device)
                 if plan is not None:
                     num_kv_splits, split_indptr = plan

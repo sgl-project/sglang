@@ -149,8 +149,10 @@ class TestEligible(CustomTestCase):
     """
 
     def _eligible(self, m, m_pad, fp8_gather=False, supports=True):
-        env = envs.SGLANG_OPT_FUSED_WO_B_AR_FP8_GATHER
-        with mori_stub(supports=supports), env.override(fp8_gather):
+        with (
+            mori_stub(supports=supports),
+            envs.override_kernel("fused_wo_b_ar_fp8_gather", fp8_gather),
+        ):
             return mg._eligible(m, m_pad, N, K, 8)
 
     def test_inexpressible_shape_is_declined(self):
@@ -524,7 +526,7 @@ class TestPlatformGate(CustomTestCase):
             patch.object(mg, "_switch_on", None),
             patch.object(mg, "_disabled", False),
             patch.object(mg, "_mori_has_gemm_ar", return_value=True),
-            envs.SGLANG_OPT_FUSED_WO_B_AR.override(True),
+            envs.override_kernel("fused_wo_b_ar", True),
             patch("sglang.srt.utils.device.is_gfx95_supported", return_value=False),
         ):
             self.assertFalse(mg.fused_wo_b_available())

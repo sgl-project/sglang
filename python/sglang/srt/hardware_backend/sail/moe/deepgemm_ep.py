@@ -1020,7 +1020,7 @@ class SailDeepGemmEpRunnerCore(DeepGemmRunnerCore):
             and hidden_states.dtype == torch.float8_e4m3fn
             and scale_block_size > 0
             and scale_block_size % 8 == 0
-            and envs.SGLANG_SAIL_SILU_MUL_MASKED_QUANT_FP8_CHANNEL_CUDA.get()
+            and envs.kernel_enabled("sail_silu_mul_masked_quant_fp8_channel_cuda")
         ):
             # SAIL: fused SiLU+Mul + per-token fp8 quant via the JIT kernel.
             from sglang.kernels.ops.activation.silu_mul_quant import (

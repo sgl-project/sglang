@@ -11,7 +11,7 @@ from sglang.test.server_fixtures.disaggregation_fixture import (
 register_cuda_ci(est_time=320, stage="weekly", runner_config="4-gpu-h100")
 
 KIMI_LINEAR_MODEL = "moonshotai/Kimi-Linear-48B-A3B-Instruct"
-SERVER_ENV = {"SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM": "0"}
+SERVER_ENV = {"SGLANG_KERNEL_OVERRIDES": "batch_invariant_ops_enable_mm_deepgemm=0"}
 
 PAGE_SIZE = 16
 CHUNKED_PREFILL_SIZE = 64

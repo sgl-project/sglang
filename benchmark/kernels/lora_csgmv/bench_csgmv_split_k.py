@@ -80,7 +80,6 @@ def main():
                 ("compact", False, True),
                 ("compact_split_k", True, True),
             ]:
-                envs.SGLANG_ENABLE_LORA_CSGMV_SPLIT_K.set(enable_split_k)
 
                 def run():
                     h = chunked_sgmv_lora_shrink_forward(x, a, info, slices)
@@ -94,9 +93,10 @@ def main():
                         cpu_offsets if compact else None,
                     )
 
-                result[label + "_us"] = (
-                    triton.testing.do_bench_cudagraph(run, rep=100) * 1000
-                )
+                with envs.override_kernel("lora_csgmv_split_k", enable_split_k):
+                    result[label + "_us"] = (
+                        triton.testing.do_bench_cudagraph(run, rep=100) * 1000
+                    )
             result["speedup"] = result["early_return_us"] / result["compact_split_k_us"]
             print(json.dumps(result), flush=True)
 

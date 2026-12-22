@@ -265,9 +265,8 @@ class AscendRunnerCore(MoeRunnerCore):
             )
             if config.activation == "situ":
                 beta = config.gemm1_alpha if config.gemm1_alpha is not None else 4.0
-                if (
-                    isinstance(kernel, NPUW4A8MXFP4MoEMethod)
-                    and envs.SGLANG_NPU_MOE_SITU_MXFP8_FUSED.get()
+                if isinstance(kernel, NPUW4A8MXFP4MoEMethod) and envs.kernel_enabled(
+                    "npu_moe_situ_mxfp8_fused"
                 ):
                     if config.gemm1_clamp_limit is None:
                         raise ValueError(

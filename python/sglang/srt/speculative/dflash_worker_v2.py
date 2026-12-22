@@ -965,8 +965,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._bonus_tokens_bufs: List[torch.Tensor] = []
         self._accept_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
-        self._sharded_greedy_logits = (
-            is_hip() and envs.SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS.get()
+        self._sharded_greedy_logits = is_hip() and envs.kernel_enabled(
+            "rocm_muse_sharded_greedy_logits"
         )
         self._target_logits_processor = self._defer_target_verify_gather()
         # LiLiCorr stages the same candidate ids and q rows as the selector.
@@ -1115,7 +1115,7 @@ class DFlashWorkerV2(BaseSpecWorker):
     def _maybe_build_fused_select(self) -> Optional[FusedSelect]:
         """The fused selection (SM100), or None when it is off. Runs here: both models are loaded, and neither the
         KV cache sizing nor any graph capture has happened yet (it merges the head's weights)."""
-        if self.selector is None or envs.SGLANG_DISABLE_DFLASH2_FUSED_SELECT.get():
+        if self.selector is None or not envs.kernel_enabled("dflash2_fused_select"):
             return None
         if megakernel_enabled():
             # The megakernel was built on the target before this runs and may hold the head's

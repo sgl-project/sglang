@@ -138,11 +138,8 @@ class TestFp8LinearMethodDispatchGfx1250(CustomTestCase):
         self.assertLess(rel, 0.05, f"FP8 linear drifted from the BF16 result: {rel}")
 
     def test_kill_switch_leaves_the_tile_unselected(self):
-        envs.SGLANG_DISABLE_GFX1250_FP8_GEMM.set(True)
-        try:
+        with envs.override_kernel("gfx1250_fp8_gemm", False):
             self.assertFalse(Fp8LinearMethod(Fp8Config()).use_gfx1250_triton_fp8)
-        finally:
-            envs.SGLANG_DISABLE_GFX1250_FP8_GEMM.clear()
 
 
 if __name__ == "__main__":

@@ -35,7 +35,9 @@ class DeepseekMLAFusedRopeRocmForwardMixin:
         self.rocm_fused_decode_mla = get_bool_env_var(
             "SGLANG_ROCM_FUSED_DECODE_MLA", "false"
         )
-        self.rocm_fused_mla_rope_fusion = envs.SGLANG_FUSED_MLA_ENABLE_ROPE_FUSION.get()
+        self.rocm_fused_mla_rope_fusion = envs.kernel_enabled(
+            "fused_mla_enable_rope_fusion"
+        )
 
     def forward_absorb_fused_mla_rope_prepare(
         self: DeepseekV2AttentionMLA,

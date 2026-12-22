@@ -79,7 +79,7 @@ def _attn_tp_allreduce_add_rmsnorm(
 
 def _dspark_draft_fp8_available() -> bool:
     return (
-        envs.SGLANG_DSPARK_DRAFT_FP8.get()
+        envs.kernel_enabled("dspark_draft_fp8")
         and get_platform().is_sm100
         and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
         and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0

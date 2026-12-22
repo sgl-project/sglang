@@ -9,7 +9,7 @@ aiter.fused_moe for small token counts:
 Weights/scales are consumed in aiter's production layouts (shuffle_weight(layout=(16,16)) and e8m0_shuffle), so
 the checkpoint-loading path is untouched. Activations are NOT quantized (production quantizes them to MXFP4).
 
-On by default; SGLANG_ROCM_SMALLM_MOE=0 turns it off. Any build/load failure disables it for the process
+On by default; SGLANG_KERNEL_OVERRIDES=rocm_smallm_moe=0 turns it off. Any build/load failure disables it for the process
 (aiter path is used).
 """
 
@@ -87,7 +87,7 @@ assert ctypes.sizeof(Args) == 104, ctypes.sizeof(
 
 
 def smallm_moe_enabled() -> bool:
-    """True unless SGLANG_ROCM_SMALLM_MOE=0, when the device is exactly gfx950 on ROCm >= 7.2 (the kernel uses
+    """True unless SGLANG_KERNEL_OVERRIDES=rocm_smallm_moe=0, when the device is exactly gfx950 on ROCm >= 7.2 (the kernel uses
     v_cvt_scalef32_pk_bf16_fp4 / v_dot2_f32_bf16 and needs that toolchain), hipcc is present, and no build/load
     failure has disabled the kernel in this process. Numerics differ slightly from the aiter path (bf16 activations
     instead of MXFP4 a4w4); GSM8K matches within run-to-run noise.
@@ -98,7 +98,7 @@ def smallm_moe_enabled() -> bool:
     10 or 11 slots). There is no model-name check;
     smallm_moe_supported() enforces the shape, and every other model or parallel layout keeps aiter fused_moe."""
     global _available
-    if not envs.SGLANG_ROCM_SMALLM_MOE.get():
+    if not envs.kernel_enabled("rocm_smallm_moe"):
         return False
     if _available is None:
         hip = current_arch().hip

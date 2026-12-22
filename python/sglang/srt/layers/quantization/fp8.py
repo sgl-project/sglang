@@ -662,7 +662,7 @@ class Fp8LinearMethod(LinearMethodBase):
         self.is_checkpoint_fp8_serialized = (
             self.quant_config.is_checkpoint_fp8_serialized
         )
-        self.use_aiter_fp8_per_token = envs.SGLANG_USE_AITER_FP8_PER_TOKEN.get()
+        self.use_aiter_fp8_per_token = envs.kernel_enabled("aiter_fp8_per_token")
         self.use_per_token_if_dynamic = False
 
     @staticmethod
@@ -965,7 +965,7 @@ class Fp8LinearMethod(LinearMethodBase):
         if (
             _is_cuda
             and get_platform().is_sm90
-            and envs.SGLANG_OPT_HOPPER_BLOCK_FP8_BF16.get()
+            and envs.kernel_enabled("hopper_block_fp8_bf16")
             and not (
                 use_deepgemm_runner
                 and _deepgemm_block_fp8_supported(
@@ -1005,7 +1005,7 @@ class Fp8LinearMethod(LinearMethodBase):
                     "Online weight updates are not supported while Hopper FP8 "
                     "BF16 weight caches are active: captured CUDA graphs retain "
                     "these derived weights. Restart with "
-                    "SGLANG_OPT_HOPPER_BLOCK_FP8_BF16=0 to allow online updates."
+                    "SGLANG_KERNEL_OVERRIDES=hopper_block_fp8_bf16=0 to allow online updates."
                 )
         if (
             _is_gfx942_supported

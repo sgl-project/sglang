@@ -58,7 +58,7 @@ def prefers_bf16_input(M, N, K) -> bool:
     it, and this pair is faster than the pre-quantized one."""
     return (
         _mod is not False
-        and envs.SGLANG_ROCM_SMALLM_FP8_BS.get()
+        and envs.kernel_enabled("rocm_smallm_fp8_bs")
         and _config(M, N, K) is not None
         and M <= _BEATS_PREQUANTIZED_MAX_M.get((N, K), 0)
     )
@@ -71,7 +71,7 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
     cfg = _config(M, N, K)
     if not (
         _mod is not False
-        and envs.SGLANG_ROCM_SMALLM_FP8_BS.get()
+        and envs.kernel_enabled("rocm_smallm_fp8_bs")
         and x.dtype == torch.bfloat16
         and x.stride(1) == 1
         and x.stride(0) % 8 == 0

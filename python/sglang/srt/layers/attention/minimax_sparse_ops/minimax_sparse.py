@@ -288,7 +288,7 @@ def minimax_sparse_prefill(
     o = None
     if (
         _use_aiter_gfx95
-        and envs.SGLANG_OPT_USE_MINIMAX_GLUON_PREFILL.get()
+        and envs.kernel_enabled("minimax_gluon_prefill")
         # the scratch gather reads pool slots without the HiSparse remap
         and loc_mapping is None
     ):
@@ -337,7 +337,7 @@ def minimax_sparse_prefill(
     if o is None and isinstance(k_cache, Nvfp4Cache):
         raise NotImplementedError(
             "NVFP4 KV sparse prefill runs only on the gfx950 Gluon path (SGLANG_USE_AITER=1, "
-            "SGLANG_OPT_USE_MINIMAX_GLUON_PREFILL=1, no HiSparse); otherwise serve with "
+            "minimax_gluon_prefill enabled, no HiSparse); otherwise serve with "
             "SGLANG_MINIMAX_M3_AMD_KV_FORMAT=fp8"
         )
     if o is None and use_msa and sink is None and loc_mapping is None:

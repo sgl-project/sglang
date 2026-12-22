@@ -378,11 +378,7 @@ class TestQwen4ShortConv(CustomTestCase):
                 x.float(), weight, state, metadata[3], *metadata[:3], 4
             )
         )
-        with patch.object(
-            qwen4_exp.envs.SGLANG_ENABLE_QWEN4_PLE_FUSION,
-            "get",
-            return_value=False,
-        ):
+        with qwen4_exp.envs.override_kernel("qwen4_ple_fusion", False):
             self.assertFalse(
                 _use_qwen4_varlen_prefill(
                     ForwardMode.EXTEND, metadata[0], *dispatch_args

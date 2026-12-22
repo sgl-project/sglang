@@ -545,7 +545,7 @@ def write_prefill(
 ) -> None:
     k, lc = request.k, request.lc
     if (
-        envs.SGLANG_OPT_DSV41_TRITON_PREFILL_SELECTION.get()
+        envs.kernel_enabled("dsv41_triton_prefill_selection")
         and idx.is_cuda
         and get_platform().is_sm90
         and k <= 4096

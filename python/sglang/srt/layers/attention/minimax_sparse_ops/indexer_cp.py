@@ -120,7 +120,7 @@ def make_indexer_cp(backend, runner, sparse_cfg):
         topk=backend.topk_blocks,
         score_type=backend.score_type,
         max_kv_len=backend.max_kv_len,
-        radix_topk=envs.SGLANG_OPT_USE_MINIMAX_DECODE_TOPK_RADIX.get(),
+        radix_topk=envs.kernel_enabled("minimax_decode_topk_radix"),
         draft_is_chain=draft_is_chain_layout(
             spec.speculative_algorithm, spec.speculative_eagle_topk
         ),

@@ -234,10 +234,10 @@ def renorm_draft_probs(
 
 def use_fused_draft_sample(vocab_size: int) -> bool:
     """Whether `sample_draft_proposal(..., fused=True)` applies: opted in
-    (SGLANG_OPT_USE_FUSED_DRAFT_SAMPLE), not deterministic inference (seeded draws),
+    (fused_draft_sample), not deterministic inference (seeded draws),
     Gumbel sampling on, and a device / vocabulary `softmax_sample` serves."""
     return (
-        envs.SGLANG_OPT_USE_FUSED_DRAFT_SAMPLE.get()
+        envs.kernel_enabled("fused_draft_sample")
         and not get_exec().deterministic.enable_deterministic_inference
         and envs.SGLANG_OPT_USE_GUMBEL_SAMPLE.get()
         and can_softmax_sample(vocab_size)

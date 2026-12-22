@@ -246,7 +246,7 @@ def test_denser_tier_with_end_and_offset():
 
 @pytest.mark.parametrize("page_transform", [False, True])
 def test_multiwave_cluster_matches_reference(monkeypatch, page_transform):
-    """SGLANG_DEEP_SELECT_MULTIWAVE=1: rows past the widest one-wave tier run that
+    """With deep_select_multiwave enabled, rows past the widest one-wave tier run that
     tier's cluster kernel over several waves, here on long-tailed row ends."""
     tiers = deep_select._cluster_tiers()
     if not tiers:
@@ -272,7 +272,7 @@ def test_multiwave_cluster_matches_reference(monkeypatch, page_transform):
         .to(torch.int32)
     )
     end[0] = width
-    with envs.SGLANG_DEEP_SELECT_MULTIWAVE.override(True):
+    with envs.override_kernel("deep_select_multiwave", True):
         if page_transform:
             table, inverse = _random_page_table(rows, width, page_size)
             slots = topk_page_transform(

@@ -266,7 +266,7 @@ class Fp8LinearMethod(LinearMethodBase):
             not self.block_quant
             and not self.quant_config.is_checkpoint_fp8_serialized
             and is_gfx1250_supported()
-            and not envs.SGLANG_DISABLE_GFX1250_FP8_GEMM.get()
+            and envs.kernel_enabled("gfx1250_fp8_gemm")
         )
 
         self.w8a8_block_fp8_linear = dispatch_w8a8_block_fp8_linear()

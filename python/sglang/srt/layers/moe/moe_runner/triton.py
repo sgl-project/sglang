@@ -302,7 +302,7 @@ def fused_experts_none_to_triton(
             fused_experts,
         )
 
-        # SGLANG_OPT_MOE_QUANT_ONCE: use the caller's pre-quantized activation
+        # moe_quant_once: use the caller's pre-quantized activation
         # (per-token-group-128 fp8 q + scales) instead of re-quantizing inside
         # invoke_fused_moe_kernel.
         pre_quant = dispatch_output.hidden_states_pre_quant

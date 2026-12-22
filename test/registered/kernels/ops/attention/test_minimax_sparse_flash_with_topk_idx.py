@@ -330,7 +330,7 @@ def test_flash_decode_jit_topk_trivial_rows_skip_score_writes():
     seq_lens, mkl = make_seq_lens("few_blocks", bs, blk)
 
     inputs = build_inputs(bs, nqh, nkh, hd, seq_lens, max_kv_len=mkl)
-    with envs.SGLANG_OPT_USE_MINIMAX_DECODE_TOPK_RADIX.override(True):
+    with envs.override_kernel("minimax_decode_topk_radix", True):
         o_new, topk_new, real_seq_lens = flash_decode_with_topk_idx(
             *inputs, blk, tk, 0, 0
         )

@@ -269,7 +269,7 @@ def _numerics_worker(rank, world, fp8_gather):
     b_scale = w_exps.t().contiguous().to(torch.int32).reshape(-1)
 
     # Read once, in _FusedWoB.__init__, so the override has to wrap the build.
-    with envs.SGLANG_OPT_FUSED_WO_B_AR_FP8_GATHER.override(fp8_gather):
+    with envs.override_kernel("fused_wo_b_ar_fp8_gather", fp8_gather):
         built = mg._construct_collectively(M, N, K)
         _assert_agreed(mg, rank, built, expect=True)
         state = mg._state

@@ -84,7 +84,7 @@ def _is_sm107_supported() -> bool:
 def _get_cpu_mxfp4_quant_method() -> CPUQuantMethod:
     return (
         CPUQuantMethod.MXFP4_W4A8_INT8
-        if envs.SGLANG_ENABLE_CPU_MXFP4_W4A8.get()
+        if envs.kernel_enabled("cpu_mxfp4_w4a8")
         else CPUQuantMethod.MXFP4_W4A16
     )
 

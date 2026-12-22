@@ -36,7 +36,7 @@ from sglang.test.kernels.chunked_sgmv import (
     set_mixed_segment_state,
 )
 
-# Split-K is opt-in (SGLANG_ENABLE_LORA_CSGMV_SPLIT_K defaults to False).
+# Split-K is opt-in via SGLANG_KERNEL_OVERRIDES=lora_csgmv_split_k=1.
 register_cuda_ci(est_time=25, stage="nightly", runner_config="1-gpu-small")
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -63,7 +63,7 @@ def test_split_k_preserves_fp32_partials_and_reduction_tail():
     weights[:, 0, small_terms] = 0.125
     split_kernel = shrink_module._chunked_lora_shrink_split_k_kernel
     with (
-        envs.SGLANG_ENABLE_LORA_CSGMV_SPLIT_K.override(False),
+        envs.override_kernel("lora_csgmv_split_k", False),
         envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(False),
         patch.object(
             shrink_module,
@@ -140,10 +140,10 @@ def test_deterministic_mode_keeps_original_shrink_path():
         ),
         envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(False),
     ):
-        with envs.SGLANG_ENABLE_LORA_CSGMV_SPLIT_K.override(False):
+        with envs.override_kernel("lora_csgmv_split_k", False):
             expected = chunked_sgmv_lora_shrink_forward(inputs, weights, batch_info, 3)
         with (
-            envs.SGLANG_ENABLE_LORA_CSGMV_SPLIT_K.override(True),
+            envs.override_kernel("lora_csgmv_split_k", True),
             patch.object(split_kernel, "run", wraps=split_kernel.run) as launches,
         ):
             chunked_sgmv_lora_shrink_forward(inputs, weights, batch_info, 3)

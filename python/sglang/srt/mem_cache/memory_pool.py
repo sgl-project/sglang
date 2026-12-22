@@ -1448,7 +1448,7 @@ class MambaPool:
         return build_conv_slot_descriptor(self.mamba_cache.conv)
 
     def _should_fuse_slot_ops(self) -> bool:
-        return self._conv_fuse_ok and not envs.SGLANG_DISABLE_FUSED_MAMBA_SLOT_OPS.get()
+        return self._conv_fuse_ok and envs.kernel_enabled("fused_mamba_slot_ops")
 
     def _warmup_fused_copy_slot_kernel(self) -> None:
         """Warm the cache-hit-only fused COW kernel during pool initialization."""
@@ -2712,7 +2712,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             if kv_cache_layout is not None
             else envs.SGLANG_USE_HND_KVCACHE.get()
         )
-        self.use_native_move_kv_cache = envs.SGLANG_NATIVE_MOVE_KV_CACHE.get()
+        self.use_native_move_kv_cache = envs.kernel_enabled("native_move_kv_cache")
         if kv_cache_layout is not None and not self.use_hnd:
             # Explicit physical-layout selector wins over the platform default.
             # This is a label only; layouts that change buffer identity (e.g. the
@@ -4455,7 +4455,7 @@ class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
         idx = layer_id - self.start_layer
 
         if k_scale is None or v_scale is None:
-            # Fused path (SGLANG_OPT_INKLING_MXFP8_FUSED_QUANT_STORE): the layer
+            # Fused path (inkling_mxfp8_fused_quant_store): the layer
             # hands us bf16 K/V and one kernel quantizes + scatters the fp8
             # payload and the interleaved UE8M0 scales.
             if not self.mxfp8_sf_interleaved or cache_k.dtype == self.store_dtype:
@@ -6867,7 +6867,7 @@ def get_minimax_sparse_index_dtype(
         _is_cuda and get_platform().is_sm90 and kv_cache_dtype == torch.float8_e4m3fn
     ):
         return kv_cache_dtype
-    if _is_gfx95_supported and envs.SGLANG_OPT_MINIMAX_M3_FP8_INDEX_CACHE.get():
+    if _is_gfx95_supported and envs.kernel_enabled("minimax_m3_fp8_index_cache"):
         return torch.float8_e4m3fn
     return model_dtype
 
@@ -6900,8 +6900,8 @@ class MiniMaxSparseKVPool(KVCache):
         self.page_size = page_size
         self.dtype = dtype
         self.device = device
-        self.use_minimax_fused_kv_index_store = (
-            envs.SGLANG_OPT_USE_MINIMAX_FUSED_KV_INDEX_STORE.get()
+        self.use_minimax_fused_kv_index_store = envs.kernel_enabled(
+            "minimax_fused_kv_index_store"
         )
 
         local_dense_layer_ids = [

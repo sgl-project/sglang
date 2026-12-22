@@ -89,7 +89,7 @@ def _build(
 
 
 def _assert_matches_per_row(inputs, *, num_draft, local_blocks=1, radix_topk=True):
-    with envs.SGLANG_OPT_USE_MINIMAX_DECODE_TOPK_RADIX.override(radix_topk):
+    with envs.override_kernel("minimax_decode_topk_radix", radix_topk):
         _, ref_idx, _ = flash_decode_with_topk_idx(
             sink=None,
             v_cache=None,

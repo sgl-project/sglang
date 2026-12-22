@@ -1383,7 +1383,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
         if (
             self.is_moe_layer
             and self.operator_dtype == torch.bfloat16
-            and envs.SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION.get()
+            and envs.kernel_enabled("muse_spark_ag_norm_fusion")
         ):
             self.mlp.set_unpool_gather_boundary(self._fused_ffn_boundary)
 

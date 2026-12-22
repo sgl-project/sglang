@@ -254,8 +254,8 @@ def ar_sconv_norm_fusable(
     if not is_cuda():
         return False
     if not (
-        envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get()
-        and envs.SGLANG_OPT_USE_INKLING_FUSED_AR_SCONV_NORM.get()
+        envs.kernel_enabled("inkling_custom_ar")
+        and envs.kernel_enabled("inkling_fused_ar_sconv_norm")
     ):
         return False
     if get_exec().comm.enable_scattered_sconv:
@@ -386,7 +386,7 @@ def get_ar_buffer(
     """Return a ``[num_tokens, hidden]`` view of a rendezvous'd symm buffer for a
     producer to write into, or ``None`` when the symm-mem fast path is ineligible.
 
-    With ``SGLANG_OPT_USE_INKLING_CUSTOM_AR`` the communicator buffer is enlarged at
+    With ``inkling_custom_ar`` the communicator buffer is enlarged at
     init (256 MiB) so big prefill ARs fit; for the v4 (num_tokens<=2) bucket this
     returns the current rotating input region so ``symm_mem_all_reduce`` can run
     the out-of-place full one-shot.
@@ -404,7 +404,7 @@ def get_ar_buffer(
     if nbytes % 4 != 0:
         return None
     if (
-        envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get()
+        envs.kernel_enabled("inkling_custom_ar")
         # Scattered sconv replaces the AR with reduce_scatter_hidden, which
         # stages from comm.buffer[:n] -- never hand out the v4 region there.
         and not get_exec().comm.enable_scattered_sconv
@@ -433,7 +433,7 @@ def symm_mem_all_reduce(
     """All-reduce ``input`` across ``group`` in the communicator's symm buffer.
 
     Default (``--enable-torch-symm-mem``): one-shot NVLink ``multimem_all_reduce_``.
-    With ``SGLANG_OPT_USE_INKLING_CUSTOM_AR``: dispatch on shape to the autotuned
+    With ``inkling_custom_ar``: dispatch on shape to the autotuned
     custom kernels -- v5 push one-shot (out-of-place, double-buffered staging)
     for the latency band, v3/v3b two-shot multimem for medium/large -- with
     torch multimem for the remaining small ("mm") bucket. The buffer is enlarged
@@ -463,7 +463,7 @@ def symm_mem_all_reduce(
         # reduces in a shape-independent order.
         res = (
             _get_inkling_ar_resources(comm)
-            if envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get()
+            if envs.kernel_enabled("inkling_custom_ar")
             and not get_exec().deterministic.enable_deterministic_inference
             else None
         )
@@ -700,8 +700,8 @@ def scattered_ar_sconv_fusable(
         return False
     if not (
         get_exec().comm.enable_scattered_sconv
-        and envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get()
-        and envs.SGLANG_OPT_USE_INKLING_FUSED_AR_SCONV.get()
+        and envs.kernel_enabled("inkling_custom_ar")
+        and envs.kernel_enabled("inkling_fused_ar_sconv")
     ):
         return False
     fm = forward_batch.forward_mode
@@ -1034,8 +1034,8 @@ def fullwidth_ar_sconv_fusable(
         return False
     if not (
         not get_exec().comm.enable_scattered_sconv
-        and envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get()
-        and envs.SGLANG_OPT_USE_INKLING_FUSED_AR_SCONV.get()
+        and envs.kernel_enabled("inkling_custom_ar")
+        and envs.kernel_enabled("inkling_fused_ar_sconv")
     ):
         return False
     fm = forward_batch.forward_mode

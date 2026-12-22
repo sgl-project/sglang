@@ -137,7 +137,7 @@ class TestPLEStateCoordinates(unittest.TestCase):
                     )
                 )
             ),
-            envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.override(fast),
+            envs.override_kernel("qwen4_ple_fusion", fast),
         ):
             batch = _prepare_ple_batch(
                 fb.input_ids, fb, ngram_size=4, ngram_eos_token_id=17

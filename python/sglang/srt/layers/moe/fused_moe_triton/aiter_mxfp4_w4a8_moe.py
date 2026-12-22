@@ -10,7 +10,7 @@
 #   1. The in-kernel TDM gather fails to compile on gfx1250, so we disable the
 #      TDM routing path and gather activation rows into expert-sorted order in
 #      torch (passing ``gather_indx=None`` to the GEMM). With
-#      SGLANG_GFX1250_W4A8_BACKEND=triton, SGLANG_GFX1250_W4A8_KERNEL_GATHER=1
+#      SGLANG_GFX1250_W4A8_BACKEND=triton, SGLANG_KERNEL_OVERRIDES=gfx1250_w4a8_kernel_gather=1
 #      lets the plain-Triton kernel gather the rows instead.
 #   2. The gfx1250 ``moe_gemm_a8w4`` reads a CDNA4-swizzled MX scale as garbage,
 #      so the weight scale is kept unswizzled and ``swizzle_mx_scale=None`` is
@@ -31,23 +31,23 @@ _TDM_DISABLED = False
 
 # None lets aiter pick its default backend (gluon on gfx1250).
 _BACKEND = envs.SGLANG_GFX1250_W4A8_BACKEND.get().strip().lower() or None
-_KERNEL_GATHER = envs.SGLANG_GFX1250_W4A8_KERNEL_GATHER.get()
+_KERNEL_GATHER = envs.kernel_enabled("gfx1250_w4a8_kernel_gather")
 if _BACKEND not in (None, "triton", "gluon"):
     raise ValueError(
         f"SGLANG_GFX1250_W4A8_BACKEND={_BACKEND!r}: expected triton, gluon or unset"
     )
 if _KERNEL_GATHER and _BACKEND != "triton":
     raise ValueError(
-        "SGLANG_GFX1250_W4A8_KERNEL_GATHER=1 needs SGLANG_GFX1250_W4A8_BACKEND=triton: "
+        "gfx1250_w4a8_kernel_gather needs SGLANG_GFX1250_W4A8_BACKEND=triton: "
         "the gluon kernel gathers with TDM, which does not compile on gfx1250"
     )
 
-FLYDSL_ENABLED = envs.SGLANG_GFX1250_W4A8_FLYDSL.get()
+FLYDSL_ENABLED = envs.kernel_enabled("gfx1250_w4a8_flydsl")
 FLYDSL_MIN_TOKENS = envs.SGLANG_GFX1250_W4A8_FLYDSL_MIN_TOKENS.get()
 if FLYDSL_ENABLED and _KERNEL_GATHER:
     raise ValueError(
-        "SGLANG_GFX1250_W4A8_FLYDSL=1 runs small batches on the gluon kernel over "
-        "preshuffled weights: SGLANG_GFX1250_W4A8_KERNEL_GATHER must be off"
+        "gfx1250_w4a8_flydsl runs small batches on the gluon kernel over "
+        "preshuffled weights: gfx1250_w4a8_kernel_gather must be off"
     )
 # FlyDSL's a8w4 MoE wants hidden and intermediate dims in multiples of 256
 # (GPT-OSS 2880 -> 3072; TP2 intermediate 1440 -> 1536).
@@ -59,7 +59,7 @@ _FLYDSL_DIM_ALIGN = 256
 # against zero weights), and GEMM 1 on N = 2 * that, so GEMM 2's K follows.
 _GLUON_K_ALIGN = 128
 _E8M0_ONE = 127
-_FUSED_GATHER_QUANT = envs.SGLANG_GFX1250_W4A8_FUSED_GATHER_QUANT.get()
+_FUSED_GATHER_QUANT = envs.kernel_enabled("gfx1250_w4a8_fused_gather_quant")
 
 
 @triton.jit

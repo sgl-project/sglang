@@ -14,7 +14,7 @@ On SM10x, selected block-FP8 projections are served by the JIT
 W8A16 kernel (row-major weights, BF16 activations): ``Fp8LinearMethod`` checks
 ``fp8_small_m_eligible`` once after weight loading and calls ``fp8_small_m_linear``
 from ``apply``. Other layers keep their normal dispatch, and so does every layer when
-``--fp8-gemm-backend`` is set explicitly or ``SGLANG_ENABLE_FP8_SMALL_M_W8A16=0``.
+``--fp8-gemm-backend`` is set explicitly or ``SGLANG_KERNEL_OVERRIDES=fp8_small_m_w8a16=0``.
 """
 
 from enum import Enum
@@ -105,7 +105,7 @@ def fp8_small_m_eligible(layer: torch.nn.Module, weight_block_size: list[int]) -
 
     # An explicit --fp8-gemm-backend or the kill switch keeps the selected W8A8 backend for every M.
     if (
-        not envs.SGLANG_ENABLE_FP8_SMALL_M_W8A16.get()
+        not envs.kernel_enabled("fp8_small_m_w8a16")
         or not get_fp8_gemm_runner_backend().is_auto()
     ):
         return False

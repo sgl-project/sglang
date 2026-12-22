@@ -76,15 +76,15 @@ def cuda_mxfp4_decode_moe_supported(
     precision: str,
 ) -> bool:
     """Whether this layer runs the CUDA MXFP4 decode MoE kernels
-    (SGLANG_USE_CUDA_MXFP4_DECODE_MOE); decided once, after the flashinfer_mxfp4
+    (cuda_mxfp4_decode_moe); decided once, after the flashinfer_mxfp4
     weights are prepared."""
-    if not envs.SGLANG_USE_CUDA_MXFP4_DECODE_MOE.get():
+    if not envs.kernel_enabled("cuda_mxfp4_decode_moe"):
         return False
     mismatch = _cuda_mxfp4_decode_moe_mismatch(
         layer, activation, intermediate_size, hidden_size, with_bias, precision
     )
     if mismatch is not None:
-        print_info_once(f"SGLANG_USE_CUDA_MXFP4_DECODE_MOE: not used ({mismatch})")
+        print_info_once(f"cuda_mxfp4_decode_moe: not used ({mismatch})")
     return mismatch is None
 
 
@@ -141,15 +141,15 @@ def cuda_mxfp4_prefill_moe_supported(
     precision: str,
 ) -> bool:
     """Whether this layer runs the self-contained CUDA MXFP4 MoE path
-    (SGLANG_USE_CUDA_MXFP4_PREFILL_MOE): mxfp4_decode_moe for <= 256 tokens and
+    (cuda_mxfp4_prefill_moe): mxfp4_decode_moe for <= 256 tokens and
     mxfp4_prefill_moe for 257..65536 tokens, with no FlashInfer dependency."""
-    if not envs.SGLANG_USE_CUDA_MXFP4_PREFILL_MOE.get():
+    if not envs.kernel_enabled("cuda_mxfp4_prefill_moe"):
         return False
     mismatch = _cuda_mxfp4_prefill_moe_mismatch(
         layer, activation, intermediate_size, hidden_size, with_bias, precision
     )
     if mismatch is not None:
-        print_info_once(f"SGLANG_USE_CUDA_MXFP4_PREFILL_MOE: not used ({mismatch})")
+        print_info_once(f"cuda_mxfp4_prefill_moe: not used ({mismatch})")
     return mismatch is None
 
 

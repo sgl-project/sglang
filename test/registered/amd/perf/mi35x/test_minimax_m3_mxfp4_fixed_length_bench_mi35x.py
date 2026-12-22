@@ -34,7 +34,7 @@ ENV = {
     "ROCM_QUICK_REDUCE_QUANTIZATION": "INT4",
     "ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16": "1",
     "SGLANG_MINIMAX_M3_INDEX_TOPK_FREQ": "1",
-    "SGLANG_OPT_USE_MINIMAX_GLUON_PREFILL": "0",
+    "SGLANG_KERNEL_OVERRIDES": "minimax_gluon_prefill=0",
 }
 SERVER_ARGS = [
     "--trust-remote-code",

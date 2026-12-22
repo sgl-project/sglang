@@ -1791,7 +1791,7 @@ def cutlass_w8a8_block_fp8_linear_with_fallback(
     shape_supported = weight.shape[0] % 128 == 0 and weight.shape[1] % 128 == 0
 
     if input_scale is not None:
-        # Pre-quantized activation (SGLANG_OPT_MOE_QUANT_ONCE): ``input`` is
+        # Pre-quantized activation (moe_quant_once): ``input`` is
         # the fp8 per-token-group-128 q (rows possibly padded to a multiple
         # of 4), ``input_scale`` the matching column-major scales
         # (stride(0) == 1). Output keeps the (padded) row count; the caller
@@ -1883,7 +1883,7 @@ def can_use_fused_kda_output_quant(
     k: int,
     input_dtype: torch.dtype,
 ) -> bool:
-    if not envs.SGLANG_ENABLE_FUSED_KDA_OUTPUT_QUANT.get() or not 1 <= m <= 8:
+    if not envs.kernel_enabled("fused_kda_output_quant") or not 1 <= m <= 8:
         return False
     # Import lazily: fp8.py imports this module while defining Fp8LinearMethod.
     from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod

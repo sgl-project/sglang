@@ -2711,7 +2711,7 @@ def hc_mix_stats_sinkhorn_bf16x3(
         decode_grid
         and sm103_packed is not None
         and current_arch().is_sm(10, 3)
-        and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
+        and envs.kernel_enabled("sm103_mhc_mix")
         and not is_batch_invariant_mode_enabled()
         and x.is_cuda
         and 0 < m <= 256

@@ -139,7 +139,7 @@ def _keep_scheduler_splits() -> bool:
         _KEEP_SCHEDULER_SPLITS = bool(
             exec_cfg.deterministic.enable_deterministic_inference
             or exec_cfg.kernel.triton_attention_split_tile_size
-            or envs.SGLANG_TRITON_DECODE_ATTN_STATIC_KV_SPLITS.get()
+            or envs.kernel_enabled("triton_decode_attn_static_kv_splits")
         )
         if _KEEP_SCHEDULER_SPLITS:
             logger.info("MLA decode: keeping the scheduler's num_kv_splits")

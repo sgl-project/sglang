@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.models.kimi_k3 import (
     KimiK3DeltaAttention,
     KimiK3LinearForCausalLM,
@@ -251,10 +252,7 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             owner.gate.weight = owner.gate.weight + 1
             owner.routed_expert_down_proj.weight.add_(2)
 
-        with patch(
-            "sglang.srt.models.kimi_k3.envs.SGLANG_K3_FUSED_FRONT.get",
-            return_value=True,
-        ):
+        with envs.override_kernel("k3_fused_front", True):
             self._check_reload(
                 lambda: KimiK3MoE._merge_front_weights(owner),
                 lambda: (owner._front_w,),

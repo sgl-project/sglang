@@ -108,7 +108,7 @@ MI35X_MINIMAX_M3_TP4_MODELS = [
             # ROCm 7.0's rocBLAS/hipBLASLt rejects the bf16-input/fp32-output
             # router GEMM (torch.mm(bf16, bf16, out_dtype=float32)); force the
             # fp32 router path. Also gives more precise expert routing.
-            "SGLANG_OPT_USE_BF16_ROUTER_GEMM": "0",
+            "SGLANG_KERNEL_OVERRIDES": "bf16_router_gemm=0",
             # Block-fp8 linear path (PR #32036), dense layers only: convert the
             # dense MXFP8 weights to block-fp8 [128,128] and run them through the
             # tuned block-scale (bpreshuffle) GEMM on gfx950, while the MoE stays

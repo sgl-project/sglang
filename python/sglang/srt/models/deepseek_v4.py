@@ -324,7 +324,7 @@ def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
     )
 
 
-_NPU_BF16_WO_A_GEMM = _is_npu and envs.SGLANG_OPT_NPU_BF16_WO_A_GEMM.get()
+_NPU_BF16_WO_A_GEMM = _is_npu and envs.kernel_enabled("npu_bf16_wo_a_gemm")
 _HC_PRENORM_DEEPGEMM_MIN_TOKENS = 1024
 
 DEEPSEEK_V4_STACKED_PARAMS_MAPPING: List[Tuple[str, str, int]] = [
@@ -2375,7 +2375,7 @@ class MQALayer(MqaAttentionBase):
         # already handles. Only the cache store differs between decode and
         # verify, and under fp8 that store takes the packed pair instead of bf16.
         fuse_verify = (
-            envs.SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY.get()
+            envs.kernel_enabled("fused_qk_norm_rope_verify")
             and forward_batch.forward_mode.is_target_verify()
         )
         # fp8 verify stores like decode: the kernel writes each token's ring row
@@ -2858,14 +2858,14 @@ class MQALayer(MqaAttentionBase):
             and not forward_batch.forward_mode.is_decode_or_idle()
             and not forward_batch.forward_mode.is_target_verify()
         )
-        if unified_fp8_verify and not envs.SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY.get():
+        if unified_fp8_verify and not envs.kernel_enabled("fused_qk_norm_rope_verify"):
             # The packed pair is produced by the fused norm+RoPE store; with that
             # off the unfused arm hands the backend bf16 kv and the ring scatter
             # dies on a dtype assert that says nothing about MTP.
             raise NotImplementedError(
                 "fp8 two-pool unified_kv needs the fused verify store for "
                 "speculative decoding: set "
-                "SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY=1, or run with "
+                "SGLANG_KERNEL_OVERRIDES=fused_qk_norm_rope_verify=1, or run with "
                 "SGLANG_DSV4_UNIFIED_KV_FP8=0."
             )
 
@@ -3556,9 +3556,8 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                         self._hc_ffn_bf16_parts = split_bf16_hc_weight(
                             self.hc_ffn_fn.data
                         )
-                        if (
-                            get_platform().device_sm == 103
-                            and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
+                        if get_platform().device_sm == 103 and envs.kernel_enabled(
+                            "sm103_mhc_mix"
                         ):
                             from sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103 import (
                                 pack_hc_weight_sm103,

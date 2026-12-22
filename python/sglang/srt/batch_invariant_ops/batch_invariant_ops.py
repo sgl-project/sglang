@@ -28,10 +28,10 @@ if _is_npu:
 if ENABLE_JIT_DEEPGEMM:
     import deep_gemm
 
-_ENABLE_MM_DEEPGEMM = envs.SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM.get()
+_ENABLE_MM_DEEPGEMM = envs.kernel_enabled("batch_invariant_ops_enable_mm_deepgemm")
 # If true, allows to fallback to batch variant gemm when the shape cannot be run in DeepGEMM
-_ENABLE_MM_FALLBACK_VARIANT = (
-    envs.SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT.get()
+_ENABLE_MM_FALLBACK_VARIANT = envs.kernel_enabled(
+    "batch_invariant_ops_enable_mm_fallback_variant"
 )
 # Cross-checks DeepGEMM against the Triton kernel on every call.
 _ENABLE_MM_COMPARISON_TEST = (

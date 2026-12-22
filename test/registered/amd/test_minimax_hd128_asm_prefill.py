@@ -1,12 +1,12 @@
 """Exercise the SGLang HD128 route with quantized KV and non-unit scales."""
 
-import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.test.ci.ci_register import register_amd_ci
 
@@ -115,8 +115,7 @@ class TestMiniMaxHD128AsmPrefill(unittest.TestCase):
             sum(q_lens), kv_heads, 128, device=device, dtype=torch.bfloat16
         )
         raw_v = torch.zeros_like(raw_k)
-        with patch.dict(os.environ):
-            os.environ.pop("SGLANG_AITER_ASM_PREFILL_HD128", None)
+        with envs.override_kernel("aiter_asm_prefill_hd128", True):
             with patch.object(
                 self.ab,
                 "flash_attn_varlen_fp8_pertensor_func",

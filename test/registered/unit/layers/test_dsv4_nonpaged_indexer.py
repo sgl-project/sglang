@@ -50,8 +50,8 @@ class TestDSV4NonPagedIndexer(CustomTestCase):
             use_prefill_cuda_graph=overrides.get("prefill_graph", False)
         )
         with (
-            envs.SGLANG_OPT_DSV4_NONPAGED_INDEXER.override(
-                overrides.get("enabled", True)
+            envs.override_kernel(
+                "dsv4_nonpaged_indexer", overrides.get("enabled", True)
             ),
             envs.SGLANG_OPT_USE_TILELANG_INDEXER.override(False),
             envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(False),

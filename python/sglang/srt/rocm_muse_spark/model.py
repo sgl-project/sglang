@@ -176,7 +176,7 @@ class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
         return logits
 
 
-_FINALIZE_AR_PUSH = envs.SGLANG_ROCM_MUSE_FINALIZE_AR_PUSH.get()
+_FINALIZE_AR_PUSH = envs.kernel_enabled("rocm_muse_finalize_ar_push")
 
 
 def _is_rocm() -> bool:
@@ -417,7 +417,7 @@ _ROWMAJOR_LINEAR_SHAPES = ((8192, 2048), (8192, 1024))  # O-proj at TP4 / TP8
 # the attention input that the previous FFN boundary kernel writes (decode / verify up to 128 rows).
 _FP8W_LINEAR_SHAPES = ((4608, 8192), (2304, 8192))  # QKV at TP4 / TP8
 # The dense FP8 weight copies are gfx950-only; gfx1250 runs the BF16 weights.
-_DENSE_FP8 = envs.SGLANG_ROCM_MUSE_DENSE_FP8.get() and not mxfp4_moe._is_gfx1250()
+_DENSE_FP8 = envs.kernel_enabled("rocm_muse_dense_fp8") and not mxfp4_moe._is_gfx1250()
 _FP8_MAX_ROWS = 128
 # Verify-SP MoE finalize pushing its rows into the reduce-scatter's slots (sp_push_target) up to this many bytes of
 # rows: faster at 128 rows on gfx1250 TP8; at 512 rows the Triton finalize's remote stores are slower than the RS
@@ -426,9 +426,9 @@ _FINALIZE_PUSH_MAX_BYTES = 1 << 20
 # Plain extend batches above _FP8_MAX_ROWS run the QKV / O projections and the pooler / unpooler on the FP8
 # weight copies through aiter's CK GEMM from each weight's own minimum width (kernels/ops/gemm/fp8_prefill_gemm);
 # the O projection's copy and the pooler / unpooler copies exist for this path only.
-_PREFILL_DENSE_FP8 = _DENSE_FP8 and envs.SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8.get()
-_PREFILL_FP8_PRESHUFFLE = (
-    _PREFILL_DENSE_FP8 and envs.SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE.get()
+_PREFILL_DENSE_FP8 = _DENSE_FP8 and envs.kernel_enabled("rocm_muse_prefill_dense_fp8")
+_PREFILL_FP8_PRESHUFFLE = _PREFILL_DENSE_FP8 and envs.kernel_enabled(
+    "rocm_muse_prefill_fp8_preshuffle"
 )
 # gfx1250 SP prefill: the BF16 dense GEMMs at the shard widths (Ulysses QKV+gate / O, pooler, unpooler) run the
 # hipBLASLt / rocBLAS solutions torch TunableOp picked for them on gfx1250; any GEMM without a row keeps the default
@@ -459,16 +459,15 @@ def _prefill_tuned_gemms():
 
 # gfx1250 A8W4 experts under SP prefill: re-place the experts across EP ranks once from the counted prefill routing
 # (expert_placement); SGLANG_ROCM_MUSE_EXPERT_PLACEMENT=0 keeps the checkpoint order.
-_EXPERT_PLACEMENT = (
-    os.environ.get("SGLANG_ROCM_MUSE_EXPERT_PLACEMENT", "1") == "1"
-    and envs.SGLANG_ROCM_MUSE_PREFILL_SP.get()
-)
+_EXPERT_PLACEMENT = os.environ.get(
+    "SGLANG_ROCM_MUSE_EXPERT_PLACEMENT", "1"
+) == "1" and envs.kernel_enabled("rocm_muse_prefill_sp")
 # gfx950 MXFP4 experts at TP = EP: the same re-placement, from the SP prefill rows and the compact A4 verify blocks.
 _GFX950_EXPERT_PLACEMENT = envs.SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT.get()
 # Target verify: the attention partials' split-KV merge runs inside the output norm-gate kernel.
-_VERIFY_REDUCE_NORM_GATE = envs.SGLANG_ROCM_MUSE_VERIFY_REDUCE_NORM_GATE.get()
+_VERIFY_REDUCE_NORM_GATE = envs.kernel_enabled("rocm_muse_verify_reduce_norm_gate")
 # Decode: the attention output's norm-gate can run inside tlx.ops.paged_attention_decode's reduce.
-_TLX_PAGED_DECODE_NORM_GATE = envs.SGLANG_USE_TLX_PAGED_DECODE.get()
+_TLX_PAGED_DECODE_NORM_GATE = envs.kernel_enabled("tlx_paged_decode")
 if _TLX_PAGED_DECODE_NORM_GATE:
     from sglang.kernels.ops.attention.tlx import NORM_GATE as TLX_PAGED_DECODE_NORM_GATE
 # Decode-sized fp32 router as one split-K Triton GEMV (+reduce); MUSE_ROUTER_GEMV=0 restores torch.mm.
@@ -489,22 +488,22 @@ _tgemm = None
 # Pooler / unpooler at the verify widths aiter's Muse table tunes go through aiter's
 # tuned BF16 GEMM (searched hipBLASLt solutions); the FP32 router runs a tuned
 # split-K GEMM (configs in kernels/ops/gemm/configs).
-_DENSE_TUNED = envs.SGLANG_ROCM_MUSE_DENSE_TUNED.get()
+_DENSE_TUNED = envs.kernel_enabled("rocm_muse_dense_tuned")
 # Tiled 17..64-row GEMMs: the pooler here, unquantized linear layers through
 # register_gfx950_unquantized_gemm_shapes (the O projection, the DFlash draft MLP).
-_DENSE_TILED = envs.SGLANG_ROCM_MUSE_DENSE_TILED.get()
+_DENSE_TILED = envs.kernel_enabled("rocm_muse_dense_tiled")
 # The DFlash draft's gate/up and down GEMMs at the measured M = 24 (TP8) on the
 # aiter Triton a16w16 kernel instead of the tuned table's padded-M pick.
 _DRAFT_TRITON_A16W16_GEMMS = ((24, 7168, 8192), (24, 8192, 3584))
 # Unpooler GEMM fused with the next FFN boundary's norms at decode / verify widths.
-_FUSED_UNPOOL_BOUNDARY = envs.SGLANG_ROCM_MUSE_FUSED_UNPOOL_BOUNDARY.get()
+_FUSED_UNPOOL_BOUNDARY = envs.kernel_enabled("rocm_muse_fused_unpool_boundary")
 # The fused unpooler + FFN boundary on the TLX mm and norm_residual_norm (gfx950).
-_TLX_BOUNDARY_NORM = envs.SGLANG_USE_TLX_BOUNDARY_NORM.get()
+_TLX_BOUNDARY_NORM = envs.kernel_enabled("tlx_boundary_norm")
 # FP32 router logits on tlx.ops.router_gemm, ahead of the GEMV / tuned / torch paths it beats at every M.
-_TLX_ROUTER_GEMM = envs.SGLANG_USE_TLX_ROUTER_GEMM.get()
+_TLX_ROUTER_GEMM = envs.kernel_enabled("tlx_router_gemm")
 # Router logits and the sigmoid top-k outside the shared router + pooler front on tlx.ops.router_gemm (split-K
 # partials) and tlx.ops.moe_routing, in place of the router GEMM, its reduction and the fused routing op.
-_TLX_MOE_ROUTING = envs.SGLANG_USE_TLX_MOE_ROUTING.get()
+_TLX_MOE_ROUTING = envs.kernel_enabled("tlx_moe_routing")
 # Device memory left for the KV pool, CUDA graphs and activations beside both MXFP4 expert layouts; below it
 # the experts keep only the a4w4 preshuffled copy. Arbitrary, not tuned.
 _A4W4_RESERVE_BYTES = 64 << 30

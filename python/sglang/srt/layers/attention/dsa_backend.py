@@ -1194,7 +1194,7 @@ class DeepseekSparseAttnBackend(
             if not init_dcp_topk_merge(max_rows, self.dsa_index_topk):
                 init_dcp_candidate_all_gather(max_rows, self.dsa_index_topk)
             # gfx950's DCP top-k takes the fused top-k's place
-            if envs.SGLANG_ENABLE_DSA_DCP_FUSED_TOPK.get() or _IS_GFX95:
+            if envs.kernel_enabled("dsa_dcp_fused_topk") or _IS_GFX95:
                 init_dcp_fused_topk(
                     max_rows,
                     self.dsa_index_topk,

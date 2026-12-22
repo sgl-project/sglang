@@ -581,7 +581,7 @@ def _require_single_row_dsv4_swa_pages(
             f"{consumer} does not support the DeepSeek-V4 direct SWA KV layout "
             f"({logical_page_size}-token logical pages stored as "
             f"{physical_page_size}-token physical rows). Disable "
-            "SGLANG_OPT_SM120_DIRECT_SWA_KV for this configuration."
+            "sm120_direct_swa_kv for this configuration."
         )
 
 

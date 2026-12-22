@@ -951,7 +951,7 @@ class KimiK3MoE(nn.Module):
                 self.gate,
                 self.routed_expert_down_proj,
             ]
-        elif envs.SGLANG_K3_FUSED_FRONT.get():
+        elif envs.kernel_enabled("k3_fused_front"):
             # Merge the router gate into the latent down-proj so one GEMM reads
             # hidden_states once: the 896-row gate alone is too few to use the
             # machine well; folded into the 3584-row down-proj it is near-free.
@@ -1270,7 +1270,7 @@ class KimiK3MoE(nn.Module):
         one GEMM). Requires the two-module merge from _merge_front_weights and the
         same routing contract the single-kernel router needs."""
         return (
-            envs.SGLANG_K3_FUSED_FRONT.get()
+            envs.kernel_enabled("k3_fused_front")
             and self._front_w is not None
             and self._front_is_ep_pair
             and self.use_latent_moe

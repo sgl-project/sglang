@@ -389,7 +389,7 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
     hopper_medium = get_platform().is_sm90 and 32 <= x_flat.shape[0] < 4096
     min_bf16_rows = (
         16
-        if get_platform().device_sm == 103 and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
+        if get_platform().device_sm == 103 and envs.kernel_enabled("sm103_mhc_mix")
         else 32
     )
     if (

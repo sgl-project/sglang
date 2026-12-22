@@ -120,7 +120,7 @@ def test_topk_fallback_score_ties_batch_invariant():
     period = 4 * BLOCK_SIZE  # request 0's blocks repeat four contents: scores tie
     k[:MAX_KV_LEN] = k[:period].repeat(MAX_KV_LEN // period, 1, 1)
     pool = (q, k, v, req_to_token, seq_lens)
-    with envs.SGLANG_OPT_USE_MINIMAX_DECODE_TOPK_RADIX.override(False):
+    with envs.override_kernel("minimax_decode_topk_radix", False):
         alone = _decode_topk(*pool, [0])
         for pos, slots in _batches(seed=6):
             assert torch.equal(_decode_topk(*pool, slots)[:, pos], alone[:, 0]), (

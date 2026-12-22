@@ -139,7 +139,7 @@ class SiluAndMul(BaseFusedOp):
             and get_exec().deterministic.rl_on_policy_target is not None
         ):
             self._forward_method = self.forward_native
-        elif _use_aiter and envs.SGLANG_OPT_USE_AITER_SILU_MUL.get():
+        elif _use_aiter and envs.kernel_enabled("aiter_silu_mul"):
             self._forward_method = self.forward_aiter
 
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:

@@ -577,7 +577,7 @@ def mla_draft_compact_window_narrows(
         megakernel
         # dcp_size must divide page_size so each compact slot keeps its owner.
         and (dcp_size == 1 or page_size % dcp_size == 0)
-        and not envs.SGLANG_DISABLE_DFLASH_COMPACT_SWA_WINDOW.get()
+        and envs.kernel_enabled("dflash_compact_swa_window")
     )
 
 
@@ -1476,7 +1476,7 @@ def validate_dflash_request(req: Req, bound_runtime: bool) -> Optional[str]:
 
 def dspark_split_accept_group():
     """The DP-TP group that dense top-p accept sampling splits its requests over, or None."""
-    if not envs.SGLANG_OPT_DSPARK_SPLIT_ACCEPT_SAMPLING.get():
+    if not envs.kernel_enabled("dspark_split_accept_sampling"):
         return None
     if get_parallel().pp_size != 1:
         return None

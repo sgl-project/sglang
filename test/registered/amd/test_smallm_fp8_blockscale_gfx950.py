@@ -1,10 +1,9 @@
-import os
 import unittest
-from unittest import mock
 
 import torch
 
 from sglang.kernels.ops.gemm import smallm_fp8_blockscale_gfx950 as B
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization import fp8_utils
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -82,7 +81,7 @@ class TestSmallMFp8BlockscaleGfx950(CustomTestCase):
             (x, wq.view(torch.uint8).view(wq.dtype)),
         ):
             self.assertIsNone(B.try_smallm_fp8_bs_linear(bad_x, bad_w, ws))
-        with mock.patch.dict(os.environ, {"SGLANG_ROCM_SMALLM_FP8_BS": "0"}):
+        with envs.override_kernel("rocm_smallm_fp8_bs", False):
             self.assertIsNone(B.try_smallm_fp8_bs_linear(x, wq, ws))
 
     def test_graph_replay(self):

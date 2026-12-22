@@ -33,12 +33,12 @@ _BSQ_THRESHOLD_16 = 512  # max_seqlen_k >= 512 -> BSQ=16
 
 def _native_indexer_enabled() -> bool:
     # Native AscendC packed indexer switch (default off).
-    return envs.SGLANG_MINIMAX_NPU_NATIVE_INDEXER.get()
+    return envs.kernel_enabled("minimax_npu_native_indexer")
 
 
 def _native_attn_enabled() -> bool:
     # Native AscendC sparse MAIN-attention switch (default off).
-    return envs.SGLANG_MINIMAX_NPU_NATIVE_ATTN.get()
+    return envs.kernel_enabled("minimax_npu_native_attn")
 
 
 def _kv_cache_to_bnsd(
@@ -950,7 +950,7 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
                 actual_kvlen_out=meta.fia_actual_kvlen_ws,
             )
 
-        use_fia = envs.SGLANG_MINIMAX_NPU_PREFILL_FIA.get() and num_kv_heads == 1
+        use_fia = envs.kernel_enabled("minimax_npu_prefill_fia") and num_kv_heads == 1
         o = _fia_main() if use_fia else _decode_main()
 
         return idx_o, o

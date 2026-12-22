@@ -546,7 +546,7 @@ def test_runtime_source_selection():
             with envs.SGLANG_DSV4_FLYDSL_DECODE_SOURCE.override(source):
                 assert runtime._flydsl_v4_decode() is fly, source
         runtime._flydsl_v4_decode.cache_clear()
-        with envs.SGLANG_DSV4_FLYDSL_DECODE.override(False):
+        with envs.override_kernel("dsv4_flydsl_decode", False):
             assert runtime._flydsl_v4_decode() is None
             assert not runtime.flydsl_decode_supported(16)
     finally:

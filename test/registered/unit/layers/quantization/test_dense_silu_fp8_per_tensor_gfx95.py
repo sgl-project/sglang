@@ -96,7 +96,7 @@ class TestDenseSiluAndMulQuantPerTensor(CustomTestCase):
     @torch.inference_mode()
     def test_aiter_silu_and_mul_keeps_the_separate_activation(self):
         """Decode keeps aiter's SiluAndMul, whose rounding the fusion does not copy."""
-        with envs.SGLANG_OPT_USE_AITER_SILU_MUL.override(True):
+        with envs.override_kernel("aiter_silu_mul", True):
             mlp = self._make_mlp("qwen")
         x = torch.randn(1, 512, device="cuda", dtype=torch.bfloat16)
         gate_up, _ = mlp.gate_up_proj(x)

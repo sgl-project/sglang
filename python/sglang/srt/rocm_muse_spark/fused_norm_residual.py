@@ -28,7 +28,7 @@ from sglang.srt.rocm_muse_spark.layers import (
 
 logger = logging.getLogger(__name__)
 
-_USE_TLX_BOUNDARY_NORM = envs.SGLANG_USE_TLX_BOUNDARY_NORM.get()
+_USE_TLX_BOUNDARY_NORM = envs.kernel_enabled("tlx_boundary_norm")
 
 
 def _fused_norm_residual_config(

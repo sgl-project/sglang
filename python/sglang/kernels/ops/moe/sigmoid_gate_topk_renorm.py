@@ -189,7 +189,7 @@ def sigmoid_gate_topk_renorm(
         and logits.stride(0) % 8 == 0
         and logits.data_ptr() % 32 == 0
         and torch.version.hip is None
-        and envs.SGLANG_OPT_USE_GATE_TOPK_JIT.get()
+        and envs.kernel_enabled("gate_topk_jit")
     ):
         return inkling_gate_topk_renorm_v2(
             logits,

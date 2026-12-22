@@ -112,7 +112,9 @@ class WaveAttnBackend(AttentionBackend):
             get_parallel().attn_tp_size
         )
 
-        self.static_kv_splits = envs.SGLANG_TRITON_DECODE_ATTN_STATIC_KV_SPLITS.get()
+        self.static_kv_splits = envs.kernel_enabled(
+            "triton_decode_attn_static_kv_splits"
+        )
         self.max_kv_splits = get_exec().kernel.triton_attention_num_kv_splits
         self.v_head_dim = model_runner.token_to_kv_pool.get_value_buffer(0).shape[-1]
 

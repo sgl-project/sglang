@@ -75,7 +75,7 @@ def _launch(*, int8_walk: bool, log: io.StringIO):
         "--enable-deterministic-inference",
     ]
     with (
-        envs.SGLANG_DSPARK_OPT_INT8_MARKOV_WALK.override(int8_walk),
+        envs.override_kernel("dspark_opt_int8_markov_walk", int8_walk),
         envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"),
     ):
         return popen_launch_server(
@@ -135,7 +135,7 @@ def _serve(*, int8_walk: bool, prompts: list[str]) -> tuple[list[str], float, st
     "the int8 markov-walk kernel is sm_90 only",
 )
 class TestDSparkInt8MarkovWalk(CustomTestCase):
-    """SGLANG_DSPARK_OPT_INT8_MARKOV_WALK must serve the folded draft graph
+    """dspark_opt_int8_markov_walk must serve the folded draft graph
     without changing greedy output or the sampling accept length."""
 
     @classmethod

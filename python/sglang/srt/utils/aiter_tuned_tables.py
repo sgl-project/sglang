@@ -298,7 +298,7 @@ def install_aiter_tuned_tables() -> Optional[dict]:
 
     if not use_aiter():
         return None
-    if not envs.SGLANG_AITER_INTREE_GEMM_TUNE.get():
+    if not envs.kernel_enabled("aiter_intree_gemm_tune"):
         return None
     try:
         import aiter  # noqa: F401

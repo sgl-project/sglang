@@ -114,7 +114,7 @@ _UPDATE_UNSUPPORTED = (
     "Online weight updates are not supported while the fused wo_b all-reduce "
     "is active: it caches derived wo_b operands that in-place loader writes "
     "do not fully refresh. Restart with "
-    "SGLANG_OPT_FUSED_WO_B_AR=0 to use online weight updates."
+    "SGLANG_KERNEL_OVERRIDES=fused_wo_b_ar=0 to use online weight updates."
 )
 
 
@@ -572,7 +572,7 @@ class _FusedWoB:
         # leave room for it (lower --mem-fraction-static). Sized from m_max, and
         # it cannot grow afterwards.
         gather_dtype = (
-            "fp8" if envs.SGLANG_OPT_FUSED_WO_B_AR_FP8_GATHER.get() else "bf16"
+            "fp8" if envs.kernel_enabled("fused_wo_b_ar_fp8_gather") else "bf16"
         )
         window_bytes = GemmAllReduceOp.window_bytes_for(
             self.world_size,
@@ -976,7 +976,7 @@ def _eligible(m: int, m_pad: int, n: int, k: int, world_size: int) -> bool:
         return False
     floor = (
         _MIN_FUSED_M_FP8_GATHER
-        if envs.SGLANG_OPT_FUSED_WO_B_AR_FP8_GATHER.get()
+        if envs.kernel_enabled("fused_wo_b_ar_fp8_gather")
         else _MIN_FUSED_M
     )
     return m_pad >= floor and m >= _MIN_PAD_FILL * m_pad
@@ -1088,7 +1088,7 @@ def fused_wo_b_available() -> bool:
 
         # Stated rather than left to the mxfp8 markers, which only the gfx950
         # routes set today: mori's kernel and its tuning are gfx950's.
-        _switch_on = envs.SGLANG_OPT_FUSED_WO_B_AR.get() and is_gfx95_supported()
+        _switch_on = envs.kernel_enabled("fused_wo_b_ar") and is_gfx95_supported()
     return _switch_on and _mori_has_gemm_ar()
 
 

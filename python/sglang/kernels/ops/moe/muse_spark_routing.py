@@ -797,7 +797,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
         Shared by forward_native and forward_cpu so the two cannot drift; the
         backends differ only in how they produce the raw scores and indices.
         """
-        if envs.SGLANG_USE_CUSTOM_ROUTER_SUM.get():
+        if envs.kernel_enabled("custom_router_sum"):
             from sglang.kernels.ops.elementwise.row_sum import row_sum
 
             score_sum = row_sum(topk_scores, dim=-1, keepdim=True)

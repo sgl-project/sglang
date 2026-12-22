@@ -291,7 +291,7 @@ from sglang.kernels.ops.gemm.fused_a_gemm import (
 
 logger = logging.getLogger(__name__)
 
-# One-time SGLANG_OPT_MOE_QUANT_ONCE engagement log (see _moe_quant_once_enabled).
+# One-time moe_quant_once engagement log (see _moe_quant_once_enabled).
 _moe_quant_once_logged = False
 _is_sail = is_sail()
 
@@ -472,7 +472,7 @@ class DeepseekV2MLP(nn.Module):
             return out
 
         if gateup_pre_quant is not None:
-            # SGLANG_OPT_MOE_QUANT_ONCE: reuse the caller's per-token-group-128
+            # moe_quant_once: reuse the caller's per-token-group-128
             # fp8 (q, scale) of x for the gate_up GEMM instead of re-quantizing
             # inside the fp8 linear method. q rows may be padded to a multiple
             # of 4; the caller slices the MLP output back.
@@ -1147,7 +1147,7 @@ class DeepseekV2MoE(nn.Module):
             or get_moe_a2a_backend().is_ascend_ops()
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
-        # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
+        # moe_quant_once eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.
         self._moe_quant_once: Optional[bool] = None
 
@@ -1384,7 +1384,7 @@ class DeepseekV2MoE(nn.Module):
         #   deep_gemm does not free hidden_states, which the shared expert reads on the alt stream.
         use_flashinfer_trtllm_bypass = get_forward().flashinfer_trtllm_bypass
         current_stream = torch.cuda.current_stream()
-        # Quantize-once (SGLANG_OPT_MOE_QUANT_ONCE) must happen on the main
+        # Quantize-once (moe_quant_once) must happen on the main
         # stream BEFORE the alt-stream fork so both consumers see it.
         pre_quant_input = (
             None
@@ -1624,7 +1624,7 @@ class DeepseekV2MoE(nn.Module):
         # reduce_scatterv. When set, never compute/add it here (on the global buffer).
         shared_output = None
         if hidden_states.shape[0] > 0:
-            # Quantize-once (SGLANG_OPT_MOE_QUANT_ONCE): only worthwhile when
+            # Quantize-once (moe_quant_once): only worthwhile when
             # the shared expert also runs here on the same tensor.
             pre_quant_input = (
                 None
@@ -2093,7 +2093,7 @@ class DeepseekV2MoE(nn.Module):
                 # the gfx950 FFN norm launch's fp8 + ue8m0 of these rows
                 pre_quant_input = getattr(hidden_states, "_hip_mxfp8_operand", None)
             if pre_quant_input is not None:
-                # SGLANG_OPT_MOE_QUANT_ONCE: (q, s) rows may be padded to a
+                # moe_quant_once: (q, s) rows may be padded to a
                 # multiple of 4; the padded rows flow through the MLP (all ops
                 # are row-local) and are sliced off here.
                 out = self.shared_experts(
@@ -2107,7 +2107,7 @@ class DeepseekV2MoE(nn.Module):
             return None
 
     def _moe_quant_once_enabled(self) -> bool:
-        """SGLANG_OPT_MOE_QUANT_ONCE: quantize the (dp-gathered) MoE input to
+        """moe_quant_once: quantize the (dp-gathered) MoE input to
         per-token-group-128 fp8 once per layer and feed both the fused shared
         expert's fp8 GEMM (cutlass or deepgemm w8a8 linear) and the routed
         experts' triton fused runner, instead of quantizing the same
@@ -2115,10 +2115,10 @@ class DeepseekV2MoE(nn.Module):
         if self._moe_quant_once is None:
             self._moe_quant_once, reason = self._compute_moe_quant_once_enabled()
             global _moe_quant_once_logged
-            if envs.SGLANG_OPT_MOE_QUANT_ONCE.get() and not _moe_quant_once_logged:
+            if envs.kernel_enabled("moe_quant_once") and not _moe_quant_once_logged:
                 _moe_quant_once_logged = True
                 logger.info(
-                    "SGLANG_OPT_MOE_QUANT_ONCE: %s (layer %s)",
+                    "moe_quant_once: %s (layer %s)",
                     "ENGAGED" if self._moe_quant_once else f"INELIGIBLE: {reason}",
                     self.layer_id,
                 )
@@ -2126,7 +2126,7 @@ class DeepseekV2MoE(nn.Module):
 
     def _compute_moe_quant_once_enabled(self) -> Tuple[bool, str]:
         """Returns (eligible, reason); reason names the first failing check."""
-        if not envs.SGLANG_OPT_MOE_QUANT_ONCE.get():
+        if not envs.kernel_enabled("moe_quant_once"):
             return False, "env off"
         eligible, reason = self.compute_routed_moe_prequant_eligible()
         if not eligible:

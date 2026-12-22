@@ -1199,7 +1199,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         # reads 64-token physical pages, and flat token indices are valid in both.
         swa_kv_page_size = (
             64
-            if get_platform().is_sm120 and envs.SGLANG_OPT_SM120_DIRECT_SWA_KV.get()
+            if get_platform().is_sm120 and envs.kernel_enabled("sm120_direct_swa_kv")
             else swa_page_size
         )
         assert swa_page_size % swa_kv_page_size == 0

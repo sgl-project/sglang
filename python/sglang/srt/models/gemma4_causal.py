@@ -1093,7 +1093,7 @@ class Gemma4TextModel(PreTrainedModel):
             if bad
         ]
         if reasons:
-            logger.warning("SGLANG_GEMMA4_AR_FUSION=1 ignored: %s", ", ".join(reasons))
+            logger.warning("gemma4_ar_fusion ignored: %s", ", ".join(reasons))
             return None
         return gemma4_ar_fusion.Gemma4ArFusion.create(
             config.hidden_size, config.rms_norm_eps

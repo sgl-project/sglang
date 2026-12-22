@@ -1,7 +1,7 @@
 """Gemma-4 fused all-reduce sites: glue between ``models/gemma4_causal.py`` and
 ``kernels.ops.communication.fused_all_reduce.pull``.
 
-Opt-in with ``SGLANG_GEMMA4_AR_FUSION=1``. Extend, mixed and decode batches
+Opt-in with ``SGLANG_KERNEL_OVERRIDES=gemma4_ar_fusion=1``. Extend, mixed and decode batches
 of up to ``SGLANG_GEMMA4_AR_FUSION_MAX_TOKENS`` tokens run every
 TP all-reduce + RMSNorm -> residual add (x layer_scalar) -> RMSNorm -> per-128
 FP8 quant of the dense layer stack as one NVLS kernel each; everything else
@@ -48,7 +48,7 @@ def scales_view(storage: torch.Tensor, groups: int, num_tokens: int) -> torch.Te
 
 
 def requested() -> bool:
-    return bool(envs.SGLANG_GEMMA4_AR_FUSION.get())
+    return bool(envs.kernel_enabled("gemma4_ar_fusion"))
 
 
 class _State(NamedTuple):
@@ -71,12 +71,12 @@ def _get_state() -> Optional[_State]:
 
     if get_device_sm() != 90:
         logger.warning(
-            "SGLANG_GEMMA4_AR_FUSION=1 ignored: the FP8 scale layout the kernel "
+            "gemma4_ar_fusion ignored: the FP8 scale layout the kernel "
             "writes is the SM90 one"
         )
         return None
     if get_parallel().tp_size <= 1:
-        logger.warning("SGLANG_GEMMA4_AR_FUSION=1 ignored: no tensor parallel")
+        logger.warning("gemma4_ar_fusion ignored: no tensor parallel")
         return None
     group = get_parallel().tp_group
     # barriers only; any request gets at least one semaphore per SM
@@ -85,8 +85,7 @@ def _get_state() -> Optional[_State]:
     )
     if lease is None or not lease.has_multicast:
         logger.warning(
-            "SGLANG_GEMMA4_AR_FUSION=1 ignored: a multicast symmetric workspace "
-            "is unavailable"
+            "gemma4_ar_fusion ignored: a multicast symmetric workspace is unavailable"
         )
         return None
     from sglang.srt.distributed.device_communicators.configs.custom_all_reduce_v2 import (
@@ -170,7 +169,7 @@ class Gemma4ArFusion:
         try:
             return cls(state, hidden_size, eps)
         except Exception as e:  # buffers or the JIT build
-            logger.warning("SGLANG_GEMMA4_AR_FUSION=1 ignored: %s", e)
+            logger.warning("gemma4_ar_fusion ignored: %s", e)
             return None
 
     def applies(self, num_tokens: int) -> bool:

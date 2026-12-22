@@ -660,7 +660,7 @@ def resolve_fp8_mqa_logits_fn():
 
 
 def use_bf16_indexer_logits() -> bool:
-    return envs.SGLANG_DSA_INDEXER_BF16_LOGITS.get() and is_cuda()
+    return envs.kernel_enabled("dsa_indexer_bf16_logits") and is_cuda()
 
 
 def fp8_mqa_logits_bf16(q_fp8, kv_fp8, weights, ks, ke):

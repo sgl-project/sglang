@@ -341,8 +341,8 @@ class TestDeepGemmMaskedActivationContract(CustomTestCase):
                     )
                     stack.enter_context(patch.object(kernels, "_is_sail", True))
                     stack.enter_context(
-                        envs.SGLANG_SAIL_SILU_MUL_MASKED_QUANT_FP8_CHANNEL_CUDA.override(
-                            False
+                        envs.override_kernel(
+                            "sail_silu_mul_masked_quant_fp8_channel_cuda", False
                         )
                     )
                     kernel_module, kernel = (

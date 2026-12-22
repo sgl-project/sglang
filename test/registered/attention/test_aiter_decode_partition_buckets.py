@@ -25,6 +25,7 @@ if _RUNNABLE:
     from sglang.srt.layers.attention.aiter_backend import (
         _AITER_PARTITION_SIZE_ROCM,
         AiterAttnBackend,
+        _muse_verify_kernels,
     )
     from sglang.srt.model_executor.forward_mode import ForwardMode
     from sglang.srt.model_executor.runner_utils.capture_mode import (
@@ -69,6 +70,18 @@ def _variants(backend, mode=None, width=1):
 
 
 @unittest.skipUnless(_RUNNABLE, "requires HIP with AITER")
+class TestMuseVerifySelection(CustomTestCase):
+    def test_overrides_cannot_enable_gfx95_only_kernels_on_gfx1250(self):
+        with envs.SGLANG_KERNEL_OVERRIDES.override(
+            "rocm_muse_verify_full_fly=1,rocm_muse_verify_swa_gqa=0"
+        ):
+            self.assertIn("full_fly", _muse_verify_kernels(gfx95=True))
+            other = _muse_verify_kernels(gfx95=False)
+            self.assertTrue(other.isdisjoint({"full_fly", "full_fly_bal", "swa_fly"}))
+            self.assertNotIn("swa_gqa", other)
+
+
+@unittest.skipUnless(_RUNNABLE, "requires HIP with AITER")
 class TestDecodePartitionBucketTable(CustomTestCase):
     def test_bucket_table(self):
         self.assertEqual(
@@ -83,7 +96,7 @@ class TestDecodePartitionBucketTable(CustomTestCase):
         backends = [_make_backend(16384)] + [
             _make_backend(**{flag: True}) for flag in ("use_mla", "unified", "vec5d")
         ]
-        with envs.SGLANG_AITER_DECODE_PARTITION_BUCKETS.override(False):
+        with envs.override_kernel("aiter_decode_partition_buckets", False):
             backends.append(_make_backend())
         for backend in backends:
             self.assertIsNone(_variants(backend))

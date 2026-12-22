@@ -351,7 +351,7 @@ class TritonAttnBackend(AttentionBackend):
         self.use_dense_fp8_chunked_prefill = (
             self.use_mla
             and is_gfx95_supported()
-            and envs.SGLANG_TRITON_FP8_PREFILL_ATTN.get()
+            and envs.kernel_enabled("triton_fp8_prefill_attn")
             and model_runner.kv_cache_dtype == torch.float8_e4m3fn
             and self.num_head == 12
             and mla_config.qk_nope_head_dim + mla_config.qk_rope_head_dim == 192
@@ -385,7 +385,9 @@ class TritonAttnBackend(AttentionBackend):
         # BLOCK_M for Lean partial-result buffers; kept as an attribute so the
         # cuda-graph / eager buffer allocators (separate methods) can size them.
         self.lean_block_m = _LEAN_BLOCK_M
-        self.static_kv_splits = envs.SGLANG_TRITON_DECODE_ATTN_STATIC_KV_SPLITS.get()
+        self.static_kv_splits = envs.kernel_enabled(
+            "triton_decode_attn_static_kv_splits"
+        )
         self.max_kv_splits = get_exec().kernel.triton_attention_num_kv_splits
         if self.use_mla and not _is_xpu:
             self.max_kv_splits = _mla_decode_kv_splits_cap(
@@ -2852,7 +2854,7 @@ class TritonAttnBackend(AttentionBackend):
         # signals (batch, head-tiles, is_mla) via lean_capture_policy -- Lean's fixed persistent
         # grid still adapts to raggedness on-device at replay. In eager decode, real seq_lens
         # are known, so lean_decode_seqlen_gate uses them. Deterministic inference requires
-        # the batch-invariant standard path; the SGLANG_DISABLE_LEAN_ATTENTION kill-switch
+        # the batch-invariant standard path; the lean_attention=0 override
         # also forces that path. Otherwise, an explicit True/False override is respected.
         from sglang.srt.environ import envs
         from sglang.srt.model_executor.runner_utils.capture_mode import (
@@ -2861,7 +2863,7 @@ class TritonAttnBackend(AttentionBackend):
 
         if (
             self.enable_deterministic
-            or envs.SGLANG_DISABLE_LEAN_ATTENTION.get()
+            or not envs.kernel_enabled("lean_attention")
             or return_lse
             or gate_sink is not None
         ):

@@ -32,7 +32,7 @@ from sglang.srt.layers.moe.utils import (
 from sglang.srt.runtime_context import get_lora, get_parallel
 from sglang.srt.utils.device import get_device, is_hip
 
-_MASK_DP_PAD_MOE = _envs.SGLANG_OPT_MASK_DP_PAD_MOE.get()
+_MASK_DP_PAD_MOE = _envs.kernel_enabled("mask_dp_pad_moe")
 _MASK_DP_PAD_TOPK_HIP = is_hip() and _envs.SGLANG_HIP_DP_MASK_PAD_TOPK.get()
 
 if TYPE_CHECKING:

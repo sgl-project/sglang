@@ -2,13 +2,12 @@
 window sub-pools: each layer reads and writes its own window's pages, and matches
 attention computed from positions with that layer's window."""
 
-import os
 import unittest
 from types import SimpleNamespace
-from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
@@ -540,8 +539,8 @@ class TestTritonSeveralWindows(SeveralWindowsCase):
         for value in ("1", "yes"):
             with (
                 self.subTest(value=value),
-                mock.patch.dict(
-                    os.environ, {"SGLANG_TRITON_DECODE_ATTN_STATIC_KV_SPLITS": value}
+                envs.SGLANG_KERNEL_OVERRIDES.override(
+                    f"triton_decode_attn_static_kv_splits={value}"
                 ),
             ):
                 self.assertTrue(_Model((8,)).backend.static_kv_splits)

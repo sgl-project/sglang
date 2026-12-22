@@ -52,12 +52,8 @@ _needs_gfx950 = unittest.skipUnless(
 )
 
 
-_SPLIT_MODEL_ONLY = dict(
-    SGLANG_DSV4_FP8_DECODE_SPLIT_MODEL=True, SGLANG_DSV4_FP8_HCA_PERSIST=False
-)
-_PS_ONLY = dict(
-    SGLANG_DSV4_FP8_DECODE_SPLIT_MODEL=False, SGLANG_DSV4_FP8_HCA_PERSIST=True
-)
+_SPLIT_MODEL_ONLY = dict(dsv4_fp8_decode_split_model=True, dsv4_fp8_hca_persist=False)
+_PS_ONLY = dict(dsv4_fp8_decode_split_model=False, dsv4_fp8_hca_persist=True)
 
 
 @contextlib.contextmanager
@@ -68,7 +64,7 @@ def _asm_env(**env):
             mock.patch.object(runtime, "_flydsl_v4_decode", lambda: None)
         )
         for name, value in env.items():
-            stack.enter_context(getattr(envs, name).override(value))
+            stack.enter_context(envs.override_kernel(name, value))
         yield
 
 
@@ -181,7 +177,7 @@ class TestUnifiedFp8Decode(CustomTestCase):
             mock.patch.object(runtime, "_flydsl_v4_decode", lambda: None)
             if asm
             # FlyDSL at H128 is opt-in; cover it here
-            else envs.SGLANG_DSV4_FLYDSL_DECODE_H128.override(True)
+            else envs.override_kernel("dsv4_flydsl_decode_h128", True)
         ):
             got = runtime.decode_fp8_2buff(
                 q=q_packed,
@@ -520,7 +516,7 @@ class TestUnifiedFp8Decode(CustomTestCase):
         """same inputs, ps vs the asm split kernel"""
         lengths = [1500, 300, 129, 1690, 1] * 20
         got_ps, _, kw = self._run_plan(lengths, 128, 1690, 128, **_PS_ONLY)
-        with _asm_env(SGLANG_DSV4_FP8_HCA_PERSIST=False):
+        with _asm_env(dsv4_fp8_hca_persist=False):
             got_asm = runtime.decode_fp8_2buff(**kw).float()
         self._assert_close(got_ps, got_asm, atol=1e-2, rtol=1e-2)
 

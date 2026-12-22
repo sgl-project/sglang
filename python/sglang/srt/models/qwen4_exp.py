@@ -318,7 +318,7 @@ def _prepare_ple_batch(
     if mode.is_idle():
         return None
     is_decode = mode.is_decode()
-    use_decode_fast_path = is_decode and envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
+    use_decode_fast_path = is_decode and envs.kernel_enabled("qwen4_ple_fusion")
 
     if input_ids.dim() > 1:
         input_ids = input_ids.reshape(-1)
@@ -620,7 +620,7 @@ def _use_qwen4_varlen_prefill(
     dilation: int,
 ) -> bool:
     if (
-        not envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
+        not envs.kernel_enabled("qwen4_ple_fusion")
         or not is_cuda()
         or mode
         not in (
@@ -745,7 +745,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         )
         self.head_dim_per_ngram = self.ngram_embed_dim // self.ngram_heads
         self.eos_token_id = int(config.eos_token_id)
-        self.enable_ple_fusion = envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
+        self.enable_ple_fusion = envs.kernel_enabled("qwen4_ple_fusion")
 
         self.register_buffer(
             "layer_multipliers",

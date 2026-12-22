@@ -111,12 +111,11 @@ class TorchSymmMemCommunicator:
         self.max_size = supported_max_sizes[self.world_size]
         # Keep the JIT all-reduce buffer above the largest prefill payload
         # ([16384, 6144] bf16 = 192 MiB), including room for tail regions.
-        if envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get():
+        if envs.kernel_enabled("inkling_custom_ar"):
             self.max_size = max(self.max_size, 256 * 1024 * 1024)
 
-            if (
-                get_exec().comm.enable_scattered_sconv
-                or envs.SGLANG_OPT_USE_INKLING_FUSED_AR_SCONV.get()
+            if get_exec().comm.enable_scattered_sconv or envs.kernel_enabled(
+                "inkling_fused_ar_sconv"
             ):
                 # Fused extend kernels are out-of-place, so OUT must hold the
                 # same maximum prefill payload as IN, including tail regions.

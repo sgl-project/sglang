@@ -496,7 +496,7 @@ class MiniMaxM3MoE(nn.Module):
         else:
             self.shared_experts = None
 
-        self.bf16_router_gemm = envs.SGLANG_OPT_USE_BF16_ROUTER_GEMM.get()
+        self.bf16_router_gemm = envs.kernel_enabled("bf16_router_gemm")
         # MegaMoE routes and stages its inputs in one launch wherever the layer
         # allows it, else runs the top-k kernel, its padding mask and the
         # pre-dispatch. None: allowed, pending the expert format, which is known
@@ -1302,7 +1302,7 @@ class MiniMaxM3Attention(nn.Module):
             self.is_sparse_attention_layer
             and self.disable_index_value
             and _has_aiter_fused_qknorm
-            and envs.SGLANG_M3_USE_AITER_FUSED_QKNORM.get()
+            and envs.kernel_enabled("m3_use_aiter_fused_qknorm")
             and self.qk_norm_type == "per_head"
             and self.use_gemma_norm
             and self.head_dim == 128

@@ -631,7 +631,7 @@ class MiniMaxM3Nvfp4KVPool(MiniMaxSparseKVPool):
         # SM120 shares the API but has no bit-exact acceptance yet, and SM90
         # takes a different quantizer entirely.
         self.use_nvfp4_fused_quantize_store = (
-            envs.SGLANG_OPT_USE_MINIMAX_FUSED_KV_INDEX_STORE.get()
+            envs.kernel_enabled("minimax_fused_kv_index_store")
             and get_platform().is_sm100
             and self.main_pool.head_dim == MiniMaxM3Nvfp4IndexKPool.INDEX_HEAD_DIM
             and self.main_pool.page_size == self.index_k_pool.page_size

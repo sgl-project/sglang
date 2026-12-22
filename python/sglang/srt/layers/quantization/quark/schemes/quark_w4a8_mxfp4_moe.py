@@ -295,10 +295,10 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
                 and get_exec().offload.cpu_offload_gb > 0
             ):
                 raise ValueError(
-                    "SGLANG_GFX1250_W4A8_FLYDSL=1 does not support "
+                    "gfx1250_w4a8_flydsl does not support "
                     "--cpu-offload-gb > 0: cached FlyDSL/Gluon weight views "
                     "retain GPU storage and defeat CPU offload. Set "
-                    "SGLANG_GFX1250_W4A8_FLYDSL=0 or disable CPU offload."
+                    "SGLANG_KERNEL_OVERRIDES=gfx1250_w4a8_flydsl=0 or disable CPU offload."
                 )
             fw = prepare_w4a8_gfx1250_flydsl_weights(
                 layer.w13_weight.data,

@@ -901,7 +901,7 @@ class DeepseekV4HipRadixBackend(
 
     @property
     def folds_encoder_swa_replay(self) -> bool:
-        return envs.SGLANG_HIP_FOLD_ENCODER_SWA_REPLAY.get()
+        return envs.kernel_enabled("hip_fold_encoder_swa_replay")
 
     # the ratio-1/2 compressor and indexer orchestration is the CUDA backend's, taken
     # unbound; HIP differs only in the paged top-k (_low_ratio_index_topk below)
@@ -2804,7 +2804,7 @@ class DeepseekV4HipRadixBackend(
             4: win + self.index_topk,
             128: win + ctx // 128,
         }
-        if envs.SGLANG_DSV4_FP8_DECODE_SPLIT_MODEL.get():
+        if envs.kernel_enabled("dsv4_fp8_decode_split_model"):
             runtime.fp8_decode_split_table(self.device)
         if runtime.prepare_fp8_hca_persist(self.device, self._fp8_decode_num_heads):
             logger.info(
@@ -3882,7 +3882,7 @@ class DeepseekV4HipRadixBackend(
             if (
                 direct_window
                 and not self.encoder_replay
-                and envs.SGLANG_HIP_REQUEST_WINDOW_DIRECT.get()
+                and envs.kernel_enabled("hip_request_window_direct")
             ):
                 rows_per_request = max(1, self.target_verify_num_draft_tokens or 1)
                 assert window.capacity >= SWA_WINDOW + rows_per_request - 1, (

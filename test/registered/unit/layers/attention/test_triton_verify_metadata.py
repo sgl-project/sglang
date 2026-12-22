@@ -422,9 +422,6 @@ def test_bidir_triton_guards_non_causal_swa_fp8_hip_and_one_shot(monkeypatch):
     monkeypatch.setattr(target=abh, name="_is_hip", value=True)
     monkeypatch.setattr(target=abh, name="is_gfx95_supported", value=lambda: True)
     monkeypatch.setattr(
-        target=abh.envs.SGLANG_TRITON_FP8_PREFILL_ATTN, name="get", value=lambda: True
-    )
-    monkeypatch.setattr(
         target=abh,
         name="get_parallel",
         value=lambda: SimpleNamespace(dcp_enabled=False),
@@ -442,9 +439,12 @@ def test_bidir_triton_guards_non_causal_swa_fp8_hip_and_one_shot(monkeypatch):
         extend_prefix_lens_cpu=[4],
         bidir_blocks=[(2, 4)],
     )
-    assert not abh._can_use_triton_dense_fp8_prefill(attn=ds_attn, forward_batch=ds_fwd)
-    ds_fwd.bidir_blocks = None
-    assert abh._can_use_triton_dense_fp8_prefill(attn=ds_attn, forward_batch=ds_fwd)
+    with abh.envs.override_kernel("triton_fp8_prefill_attn", True):
+        assert not abh._can_use_triton_dense_fp8_prefill(
+            attn=ds_attn, forward_batch=ds_fwd
+        )
+        ds_fwd.bidir_blocks = None
+        assert abh._can_use_triton_dense_fp8_prefill(attn=ds_attn, forward_batch=ds_fwd)
 
 
 if __name__ == "__main__":

@@ -591,7 +591,7 @@ class InputLogprobProcessor:
         # different order, which breaks the prefill/decode logprob
         # bit-identity that mode guarantees.
         self.enable_fast_input_logprobs = (
-            envs.SGLANG_ENABLE_FAST_INPUT_LOGPROBS.get()
+            envs.kernel_enabled("fast_input_logprobs")
             and not _deterministic_inference_enabled()
         )
 

@@ -161,7 +161,7 @@ class TestKimiK3TritonDensePrefill(unittest.TestCase):
         k = torch.empty(1, H_Q, D_QK, dtype=torch.bfloat16, device=device)
         v = torch.empty(1, H_Q, D_V, dtype=torch.bfloat16, device=device)
 
-        with envs.SGLANG_TRITON_FP8_PREFILL_ATTN.override(True):
+        with envs.override_kernel("triton_fp8_prefill_attn", True):
             self.assertTrue(
                 can_use_dense_prefill_fp8(q, k, v, is_causal=True, logit_cap=0.0)
             )
@@ -178,7 +178,7 @@ class TestKimiK3TritonDensePrefill(unittest.TestCase):
                     q.to(FP8), k, v, is_causal=True, logit_cap=0.0
                 )
             )
-        with envs.SGLANG_TRITON_FP8_PREFILL_ATTN.override(False):
+        with envs.override_kernel("triton_fp8_prefill_attn", False):
             self.assertFalse(
                 can_use_dense_prefill_fp8(q, k, v, is_causal=True, logit_cap=0.0)
             )

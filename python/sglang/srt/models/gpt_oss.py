@@ -173,7 +173,7 @@ def _resolve_moe_input_pad_multiple(
     GptOssDecoderLayer for the safety preconditions."""
     if quant_config is None:
         return 0
-    if not envs.SGLANG_AITER_FUSE_RMSNORM_PAD.get():
+    if not envs.kernel_enabled("aiter_fuse_rmsnorm_pad"):
         return 0
     if not use_aiter():
         return 0
@@ -243,7 +243,7 @@ class GptOssSparseMoeBlock(nn.Module):
         )
         scheme = getattr(self.experts, "scheme", None)
         if (
-            envs.SGLANG_GFX1250_W4A8_BYPASS_TOPK.get()
+            envs.kernel_enabled("gfx1250_w4a8_bypass_topk")
             and is_gfx1250_supported()
             and getattr(scheme, "routes_from_router_logits", False)
             and get_moe_a2a_backend().is_none()
@@ -313,7 +313,7 @@ class GptOssSparseMoeBlock(nn.Module):
     ) -> torch.Tensor:
         # `hidden_states` may arrive pre-padded along the last dim when the
         # preceding RMSNorm fused the MoE input pad (gated by
-        # SGLANG_AITER_FUSE_RMSNORM_PAD). Router/topk are computed on the
+        # aiter_fuse_rmsnorm_pad). Router/topk are computed on the
         # unpadded slice so the small bf16 router GEMM dimensions stay
         # untouched, while the experts call gets to keep the padded view
         # and skip the duplicate pad inside the MXFP4 method. The output
@@ -556,7 +556,7 @@ class GptOssDecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         # Optionally fuse the MoE-input zero-pad into post_attention_layernorm
         # via aiter's `fused_add_rmsnorm_pad`. Only enabled when:
-        #   * SGLANG_AITER_FUSE_RMSNORM_PAD=1
+        #   * SGLANG_KERNEL_OVERRIDES=aiter_fuse_rmsnorm_pad=1
         #   * Quant method is MXFP4 (the only path that demands a 256-pad)
         #   * Communication path between layernorm and MoE is the no-op
         #     `_simple` route (attn_tp_size == 1) — otherwise the padded

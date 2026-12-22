@@ -36,7 +36,7 @@ ENV = {
     "SGLANG_USE_AITER_UNIFIED_ATTN": "1",
     "SGLANG_USE_AITER": "1",
 }
-MONOKERNEL_ENV = {"SGLANG_ROCM_SMALLM_FP8_BS": "0"}
+MONOKERNEL_ENV = {"SGLANG_KERNEL_OVERRIDES": "rocm_smallm_fp8_bs=0"}
 
 
 def _server_args(conc: int) -> list:

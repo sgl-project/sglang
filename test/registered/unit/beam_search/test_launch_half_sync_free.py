@@ -195,8 +195,8 @@ class TestBeamLaunchHalf(CustomTestCase):
         default path and with the fast selection."""
         for use_fast_selection in (False, True):
             with self.subTest(use_fast_selection=use_fast_selection):
-                with envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.override(
-                    use_fast_selection
+                with envs.override_kernel(
+                    "beam_fast_vocab_selection", use_fast_selection
                 ):
                     # The first call compiles the kernel.
                     _run_request_steps(*_setup(with_trie=False), with_trie=False)

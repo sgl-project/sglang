@@ -191,7 +191,7 @@ def test_rel_logits_proj_dispatch_fallbacks():
     ref = torch.einsum("thd,de->the", r_misaligned.contiguous(), m.proj)
     assert torch.equal(m(r_misaligned), ref)
 
-    with envs.SGLANG_OPT_USE_INKLING_REL_PROJ_DISPATCH.override(False):
+    with envs.override_kernel("inkling_rel_proj_dispatch", False):
         m_off = RelLogitsProj(d_rel, e).cuda()
         m_off.proj.data = m.proj.data
         assert not m_off._proj_dispatch

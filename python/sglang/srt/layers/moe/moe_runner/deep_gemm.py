@@ -250,7 +250,7 @@ def _masked_standard_layout_choice(
     # Preserve the Oakhaven WideEP escape hatch while adopting upstream's
     # memory-budget-based auto policy. CUDA graph capture remains masked.
     if (
-        envs.SGLANG_OPT_DG_COMPACT_EAGER.get()
+        envs.kernel_enabled("dg_compact_eager")
         and not get_flags().capture.disable_dispose_tensor
     ):
         return False
@@ -999,7 +999,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             logger.error(
                 "Masked grouped-GEMM workspace allocation failed "
                 "(num_groups=%d m=%d n=%d). If this happens under saturated "
-                "dp-attention prefill, try SGLANG_OPT_DG_MASKED_M_CAP=1.",
+                "dp-attention prefill, try SGLANG_KERNEL_OVERRIDES=dg_masked_m_cap=1.",
                 num_groups,
                 m,
                 n,

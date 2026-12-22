@@ -219,9 +219,6 @@ def test_compact_eager_keeps_masked_layout_for_cuda_graph(monkeypatch):
         is_gated=True,
         inplace=False,
     )
-    monkeypatch.setattr(
-        deep_gemm_runner.envs.SGLANG_OPT_DG_COMPACT_EAGER, "get", lambda: True
-    )
     capture = SimpleNamespace(disable_dispose_tensor=False)
     monkeypatch.setattr(
         deep_gemm_runner, "get_flags", lambda: SimpleNamespace(capture=capture)
@@ -233,7 +230,10 @@ def test_compact_eager_keeps_masked_layout_for_cuda_graph(monkeypatch):
         use_fp8=True,
         block_shape=[128, 128],
     )
-    with envs.SGLANG_DEEPGEMM_STANDARD_LAYOUT.override("masked"):
+    with (
+        envs.SGLANG_DEEPGEMM_STANDARD_LAYOUT.override("masked"),
+        envs.override_kernel("dg_compact_eager", True),
+    ):
         assert not deep_gemm_runner._should_use_masked_standard_layout(
             config, quant_info, hidden_states
         )

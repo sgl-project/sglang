@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 # NOTE: see the comments in `entry.cuh`
 _INPUT_STRIDE_ALIGNMENT_BYTES = 128
 _OUTPUT_STRIDE_ALIGNMENT_BYTES = 32
-# Largest batch the opt-in multi-wave cluster path takes (SGLANG_DEEP_SELECT_MULTIWAVE):
+# Largest batch the opt-in multi-wave cluster path takes (deep_select_multiwave):
 # measured to win on long-tailed rows up to 510 rows (DSV4.1 decode indexer, top-512).
 _MULTIWAVE_MAX_ROWS = 512
 _CLUSTER_MAX_TOPK = 1024
@@ -265,7 +265,7 @@ def _precompile(
     # Tiers are in increasing rows per wave, so the last one runs the most rows
     # at once. The env is read once per signature: later changes have no effect.
     multiwave = (
-        modules[-1] if rows and envs.SGLANG_DEEP_SELECT_MULTIWAVE.get() else None
+        modules[-1] if rows and envs.kernel_enabled("deep_select_multiwave") else None
     )
     return _CachedModuleDispatch(modules[1:], rows, modules[0], multiwave)
 

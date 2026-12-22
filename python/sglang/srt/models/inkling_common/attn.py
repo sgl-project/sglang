@@ -194,11 +194,11 @@ class RelLogitsProj(nn.Module):
         # The einsum itself stays cuBLAS -- the K=16 expansion is tensor-core
         # territory. Rounding moves with the fold (r*tau rounds to bf16 before
         # the GEMM instead of after); flag-off keeps the exact legacy post-scale.
-        self._prescale_tau = envs.SGLANG_OPT_USE_INKLING_FUSED_LOG_TAU.get()
+        self._prescale_tau = envs.kernel_enabled("inkling_fused_log_tau")
         # The dispatch keys off the token count, so a row's kernel would follow
         # the batch composition.
         self._proj_dispatch = (
-            envs.SGLANG_OPT_USE_INKLING_REL_PROJ_DISPATCH.get() and not deterministic
+            envs.kernel_enabled("inkling_rel_proj_dispatch") and not deterministic
         )
 
     def _project(self, r: torch.Tensor) -> torch.Tensor:
@@ -375,7 +375,7 @@ class InklingAttention(nn.Module):
         )
         # Fold the conditional log-scaling tau into the fused prologue's q
         # path (deletes the external scale kernel; bit-exact rounding).
-        self._fused_log_tau = envs.SGLANG_OPT_USE_INKLING_FUSED_LOG_TAU.get()
+        self._fused_log_tau = envs.kernel_enabled("inkling_fused_log_tau")
         self.q_norm = RMSNorm(self.head_dim, eps=norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=norm_eps)
 
@@ -773,7 +773,7 @@ class InklingAttention(nn.Module):
             and num_tokens > 0
             and self.head_dim == 128
             and (_prologue_verify or _prologue_decode or _prologue_extend)
-            and envs.SGLANG_OPT_USE_INKLING_FUSED_ATTN_PROLOGUE.get()
+            and envs.kernel_enabled("inkling_fused_attn_prologue")
             # Verify window saves are 16-byte stores; the unfused convs write any
             # layout.
             and (
@@ -915,9 +915,8 @@ class InklingAttention(nn.Module):
                 q_mxfp = to_mxfp8(q.view(num_tokens, self.num_tp_heads, self.head_dim))
                 q = q_mxfp.data.view(num_tokens, -1)
                 extra_attn_kwargs["q_descale"] = q_mxfp.scale.view(torch.float8_e8m0fnu)
-            if (
-                not prologue_did_store
-                and not envs.SGLANG_OPT_INKLING_MXFP8_FUSED_QUANT_STORE.get()
+            if not prologue_did_store and not envs.kernel_enabled(
+                "inkling_mxfp8_fused_quant_store"
             ):
                 k_mxfp = to_mxfp8(
                     k.view(num_tokens, self.num_tp_kv_heads, self.head_dim)

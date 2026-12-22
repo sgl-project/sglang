@@ -185,7 +185,7 @@ def _use_rocm_triton_softmax_topk(
     )
 
 
-_use_aiter_topk_gating = not envs.SGLANG_ROCM_DISABLE_AITER_TOPK_GATING.get()
+_use_aiter_topk_gating = envs.kernel_enabled("rocm_aiter_topk_gating")
 
 # Above this, topk_gating is slower than fused_topk on GPU time. On gfx942 aiter's
 # shared-memory kernel (used above 1024 rows) already loses: 17.0 vs 13.5 us at 4096

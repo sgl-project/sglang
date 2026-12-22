@@ -406,7 +406,7 @@ class InklingGate(nn.Module):
         # bypass the fused shortcut whenever an experts capturer is active.
         if (
             get_global_experts_capturer() is None
-            and envs.SGLANG_OPT_USE_FUSED_GATE_TOPK.get()
+            and envs.kernel_enabled("fused_gate_topk")
             and self.n_total_experts == _INKLING_FUSED_GATE_OUT_FEATURES
             and self.gate_activation == "sigmoid"
             and self.norm_after_topk
@@ -765,7 +765,7 @@ def _build_inkling_shared_experts(
             **dense_kwargs,
             linearized_bf16=(
                 lora_compatible_layout_enabled()
-                or envs.SGLANG_OPT_LINEARIZED_SHARED_SINK.get()
+                or envs.kernel_enabled("linearized_shared_sink")
             ),
         )
     return InklingDenseMLP(
@@ -900,7 +900,7 @@ class InklingMoE(nn.Module):
         self.scattered_sconv = get_exec().comm.enable_scattered_sconv
         # Fold the shared-expert partials into the custom AR kernels (or their
         # stage-in copies) instead of a separate torch.add per MoE layer.
-        self._fused_ar_shared = envs.SGLANG_OPT_USE_INKLING_FUSED_AR_SHARED.get()
+        self._fused_ar_shared = envs.kernel_enabled("inkling_fused_ar_shared")
         # The alt-stream fused sink races with the marlin routed GEMM on the shared
         # input under allocator churn (NaN in MTP draft extend); clone breaks the
         # shared storage. Scoped to the confirmed combo, others stay zero-copy.
@@ -1047,7 +1047,7 @@ class InklingMoE(nn.Module):
             self.alt_stream is not None
             and x.is_cuda
             and x.shape[0] > 0
-            and envs.SGLANG_OPT_USE_INKLING_MULTI_STREAM_OVERLAP.get()
+            and envs.kernel_enabled("inkling_multi_stream_overlap")
             and get_is_capture_mode()
             and allow_lora_overlap
         )

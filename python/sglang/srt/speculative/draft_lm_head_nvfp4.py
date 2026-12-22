@@ -60,7 +60,7 @@ def nvfp4_draft_lm_head_applies(head: nn.Module) -> bool:
     from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 
     return (
-        not envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.get()
+        envs.kernel_enabled("sm120_draft_lm_head_nvfp4")
         and sm120_qwen_request_rows() > 0
         and isinstance(head, ParallelLMHead)
         and head.weight.dtype == torch.bfloat16

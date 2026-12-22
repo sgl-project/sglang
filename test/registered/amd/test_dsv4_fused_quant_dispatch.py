@@ -77,10 +77,8 @@ class TestFusedQuantDispatch(unittest.TestCase):
                             )
                         )
                         stack.enter_context(
-                            mock.patch.object(
-                                model.envs.SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY,
-                                "get",
-                                return_value=False,
+                            model.envs.override_kernel(
+                                "fused_qk_norm_rope_verify", False
                             )
                         )
                         stack.enter_context(

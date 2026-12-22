@@ -177,7 +177,7 @@ def _sm120_fp4_sparse_decode():
 
 @lru_cache(maxsize=1)
 def _native_fp4_sparse_decode():
-    return envs.SGLANG_QSA_FP4_KV_NATIVE_DECODE.get()
+    return envs.kernel_enabled("qsa_fp4_kv_native_decode")
 
 
 @lru_cache(maxsize=1)
@@ -2809,7 +2809,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             if metadata.row_req_pool_indices is not None
             else forward_batch.req_pool_indices
         )
-        if is_hip() and envs.SGLANG_QSA_HIP_SPLITK_DECODE.get():
+        if is_hip() and envs.kernel_enabled("qsa_hip_splitk_decode"):
             output = sparse_gqa_decode_splitk_triton(
                 q.contiguous(),
                 k_buffer,

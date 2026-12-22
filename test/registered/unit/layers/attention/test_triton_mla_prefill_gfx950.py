@@ -132,9 +132,9 @@ class TestKimiK3TritonPrefill(unittest.TestCase):
                 sm_scale=scale,
             )
 
-        with envs.SGLANG_TRITON_FP8_PREFILL_ATTN.override(False):
+        with envs.override_kernel("triton_fp8_prefill_attn", False):
             run(bf16_output)
-        with envs.SGLANG_TRITON_FP8_PREFILL_ATTN.override(True):
+        with envs.override_kernel("triton_fp8_prefill_attn", True):
             run(fp8_output)
 
         causal = (
@@ -199,9 +199,9 @@ class TestKimiK3TritonPrefill(unittest.TestCase):
                 sm_scale=scale,
             )
 
-        with envs.SGLANG_TRITON_FP8_PREFILL_ATTN.override(False):
+        with envs.override_kernel("triton_fp8_prefill_attn", False):
             run(generic_output)
-        with envs.SGLANG_TRITON_FP8_PREFILL_ATTN.override(True):
+        with envs.override_kernel("triton_fp8_prefill_attn", True):
             run(output)
 
         q_fp8 = q.to(torch.float8_e4m3fn).float()

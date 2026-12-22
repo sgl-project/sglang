@@ -34,7 +34,7 @@ except ImportError:  # pragma: no cover - a tree without the split kernels
 _SPLIT_ACCEPT = (
     is_hip()
     and chain_speculative_sampling_split is not None
-    and envs.SGLANG_ROCM_DSPARK_SPLIT_ACCEPT.get()
+    and envs.kernel_enabled("rocm_dspark_split_accept")
 )
 
 _is_npu = is_npu()

@@ -386,7 +386,7 @@ class Inkling2Experts(nn.Module):
         routed_tokens = self.max_routed_ids // self.top_k
         min_routed_tokens = -(-ROUTED_EXCHANGE_MIN_ROWS // self.top_k)
         if not (
-            envs.SGLANG_OPT_INKLING2_EP_PARTIAL_COMBINE.get()
+            envs.kernel_enabled("inkling2_ep_partial_combine")
             or self._mega_covers(min_routed_tokens, routed_tokens)
         ):
             prepare_routed_exchange(group, self.max_routed_ids, hidden)
@@ -470,7 +470,7 @@ class Inkling2Experts(nn.Module):
             kwargs=kwargs,
             min_tokens=envs.SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS.get(),
             max_tokens=max_tokens,
-            local_input=envs.SGLANG_OPT_INKLING2_MEGA_MOE_LOCAL_INPUT.get(),
+            local_input=envs.kernel_enabled("inkling2_mega_moe_local_input"),
             buffer=_mega_moe_buffer(
                 get_parallel().moe_ep_group.device_group,
                 self.num_global_experts,
@@ -1409,7 +1409,7 @@ class Inkling2Experts(nn.Module):
         _, sorted_ids, num_local, exchange = route
         if (
             self.ep_size > 1
-            and envs.SGLANG_OPT_INKLING2_EP_PARTIAL_COMBINE.get()
+            and envs.kernel_enabled("inkling2_ep_partial_combine")
             and src2dst.numel() >= PARTIAL_COMBINE_MIN_TOKENS * top_k
         ):
             partial_sums = routed_partial(

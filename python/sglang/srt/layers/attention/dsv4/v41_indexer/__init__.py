@@ -145,7 +145,7 @@ def make_candidate_indexer(
         use_sm90_deep_gemm_consume=(
             use_sm90_prefill_scores
             and candidate_block_size == CANDIDATE_BLOCK_SIZE
-            and envs.SGLANG_OPT_DSV41_SM90_DEEPGEMM_PREFILL.get()
+            and envs.kernel_enabled("dsv41_sm90_deepgemm_prefill")
         ),
         selector=selector,
     )

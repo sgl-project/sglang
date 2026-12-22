@@ -310,7 +310,7 @@ class DenseBlocksBackend:
         select_blocks = (
             select_candidate_block_ids_triton
             if self.selector.backend.is_sgl_kernel()
-            and envs.SGLANG_OPT_DSV41_TRITON_PREFILL_SELECTION.get()
+            and envs.kernel_enabled("dsv41_triton_prefill_selection")
             and get_platform().is_sm90
             else partial(select_candidate_block_ids, topk_op=self.selector.dense)
         )

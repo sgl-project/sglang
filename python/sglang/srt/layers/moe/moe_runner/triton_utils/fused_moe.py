@@ -631,7 +631,7 @@ def _fused_moe_kernel_sequence(
     routing-weighted ``[tokens, top_k, hidden]`` GEMM2 outputs instead; the
     caller owns the expert sum, ``routed_scaling_factor`` and any TP reduction.
 
-    ``a1_q`` (SGLANG_OPT_MOE_QUANT_ONCE): optional pre-quantized fp8 view of
+    ``a1_q`` (moe_quant_once): optional pre-quantized fp8 view of
     ``hidden_states`` for the gate-up GEMM (per-token-group ``block_shape[1]``
     quant, ``a1_scale`` holds the matching scales, rows may exceed
     ``num_tokens`` due to 4-row padding). ``hidden_states`` stays bf16 and is

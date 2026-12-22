@@ -1781,12 +1781,12 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
     )
     if quant_info.use_cuda_mxfp4_prefill_moe and not use_cuda_prefill_moe:
         print_info_once(
-            "SGLANG_USE_CUDA_MXFP4_PREFILL_MOE: calls with a non-standard top-k, "
+            "cuda_mxfp4_prefill_moe: calls with a non-standard top-k, "
             "sharded experts, or more than 65536 tokens fall back to flashinfer"
         )
     elif quant_info.use_cuda_mxfp4_decode_moe and not use_cuda_decode_moe:
         print_info_once(
-            "SGLANG_USE_CUDA_MXFP4_DECODE_MOE: calls with a non-standard top-k or "
+            "cuda_mxfp4_decode_moe: calls with a non-standard top-k or "
             "more than 256 tokens fall back to flashinfer"
         )
     use_cuda_moe = use_cuda_prefill_moe or use_cuda_decode_moe

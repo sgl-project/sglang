@@ -159,7 +159,7 @@ class TestQwen4PLEVerifyPadding(CustomTestCase):
                 with (
                     self.subTest(fast=fast, padding_slot=padding_slot),
                     self._case(False, None, padding_slot) as case,
-                    envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.override(fast),
+                    envs.override_kernel("qwen4_ple_fusion", fast),
                 ):
                     case.fb.forward_mode = ForwardMode.DECODE
                     case.fb.input_ids = torch.tensor([101, 102, 103])

@@ -396,7 +396,7 @@ def test_target_only_triton_matches_reference():
 def test_uno_fused_top_p_mass_matches_the_compiled_bound(
     requests, vocab, dtype, case, monkeypatch
 ):
-    """SGLANG_OPT_SPEC_FUSED_TOP_P_MASS: the compiled bound up to fp32 summation order,
+    """spec_fused_top_p_mass: the compiled bound up to fp32 summation order,
     and the same kept supports from the same top-k, including -inf (masked) logits,
     top_k = 1 and bf16 logits."""
     from sglang.kernels.ops.speculative.top_p_mass import top_p_for_top_k_support

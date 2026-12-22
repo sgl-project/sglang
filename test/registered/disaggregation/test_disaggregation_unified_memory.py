@@ -18,7 +18,7 @@ KIMI_LINEAR_MODEL = "yujiepan/kimi-linear-tiny-random"
 # layers, i.e. the unified pool's MHA sub-pool rather than the MLA one.
 QWEN_GDN_MODEL = "Qwen/Qwen3.5-0.8B"
 SERVER_ENV = {
-    "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM": "0",
+    "SGLANG_KERNEL_OVERRIDES": "batch_invariant_ops_enable_mm_deepgemm=0",
     "SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES": "4096",
 }
 

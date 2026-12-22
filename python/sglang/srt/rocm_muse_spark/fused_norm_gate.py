@@ -25,7 +25,7 @@ from sglang.srt.utils.device import is_gfx95_supported
 _is_gfx95 = is_gfx95_supported()
 _RMS_NORM_GATE_DEFAULT_LAUNCH = {"block_m": 8, "num_warps": 4}
 
-_USE_TLX_RMSNORM_GATE = envs.SGLANG_USE_TLX_RMSNORM_GATE.get()
+_USE_TLX_RMSNORM_GATE = envs.kernel_enabled("tlx_rmsnorm_gate")
 # MI350X, 16 heads of 64: the two are within noise up to 256 rows; tlx.ops.rmsnorm_gate is 1.07x at 512, 1.28x at
 # 2048 and 1.38x at 8192 rows. Both are bitwise equal.
 _TLX_RMSNORM_GATE_MIN_ROWS = 512

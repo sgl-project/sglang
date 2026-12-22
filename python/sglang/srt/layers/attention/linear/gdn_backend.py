@@ -793,7 +793,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         self._lossless_kernel_checked = False
         # The kernel's KernelSpec admits SM100 and SM103 only; other GPUs keep Triton.
         self._replayssm_verify_cuda = (
-            envs.SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA.get()
+            envs.kernel_enabled("gdn_replayssm_verify_cuda")
             and is_sm100_supported()
             and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
         )

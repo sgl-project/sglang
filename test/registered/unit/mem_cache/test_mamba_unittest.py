@@ -530,7 +530,7 @@ class TestMamba(unittest.TestCase):
             with self.subTest(disable_fused=disable_fused):
                 temporal[:, dst] = 0
                 with (
-                    envs.SGLANG_DISABLE_FUSED_MAMBA_SLOT_OPS.override(disable_fused),
+                    envs.override_kernel("fused_mamba_slot_ops", not disable_fused),
                     patch.object(
                         memory_pool_module,
                         "_MAMBA_TEMPORAL_COPY_CHUNK_BYTES",

@@ -52,9 +52,9 @@ def _gfx1250_try_gfx95():
         return False
 
 
-_use_dflash_block_splitkv = (
-    _is_gfx95 or _gfx1250_try_gfx95()
-) and envs.SGLANG_ROCM_MUSE_DFLASH_SPLITKV.get()
+_use_dflash_block_splitkv = (_is_gfx95 or _gfx1250_try_gfx95()) and envs.kernel_enabled(
+    "rocm_muse_dflash_splitkv"
+)
 _dflash_block_splitkv_logged: set = set()
 
 try:
@@ -1110,7 +1110,7 @@ def extend_attention_fwd(
     use_fp8_zero_prefix = (
         _is_gfx95
         and not bf16_dot
-        and envs.SGLANG_TRITON_FP8_PREFILL_ATTN.get()
+        and envs.kernel_enabled("triton_fp8_prefill_attn")
         and zero_prefix_shape
         and q_extend.dtype == torch.bfloat16
         and k_extend.dtype == torch.bfloat16
@@ -1177,9 +1177,9 @@ def extend_attention_fwd(
     stride_lse_h = lse_extend.stride(1) if STORE_LSE else 0
 
     # Compact grid: HIP only (parity with flash-attn's ragged-aware launch);
-    # SGLANG_TRITON_COMPACT_EXTEND_ATTENTION=0 turns it off.
-    use_compact_tile_grid = (
-        _is_hip and envs.SGLANG_TRITON_COMPACT_EXTEND_ATTENTION.get()
+    # SGLANG_KERNEL_OVERRIDES=triton_compact_extend_attention=0 turns it off.
+    use_compact_tile_grid = _is_hip and envs.kernel_enabled(
+        "triton_compact_extend_attention"
     )
     compact_q_tiles = None
     if use_compact_tile_grid:
@@ -2174,7 +2174,7 @@ def can_use_dense_prefill_fp8(
     """
     return (
         _is_gfx95
-        and envs.SGLANG_TRITON_FP8_PREFILL_ATTN.get()
+        and envs.kernel_enabled("triton_fp8_prefill_attn")
         and q.dtype == torch.bfloat16
         and k.dtype == torch.bfloat16
         and v.dtype == torch.bfloat16

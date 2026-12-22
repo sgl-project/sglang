@@ -672,8 +672,8 @@ def m3_fp8_attn_gemm_enabled(args) -> bool:
     kv_cache_dtype fp8_e4m3 (e5m2 would silently mis-dispatch fmha_sm100's
     e4m3 kernel), the trtllm_mha backend (the only dense backend with fp8-q
     GEMMs), and SM100 (MSA fp8 variants and trtllm-gen fp8 dense kernels are
-    sm100-only). SGLANG_DISABLE_M3_FP8_ATTN_GEMM=1 is the kill switch:
-    it forces bf16 q with the widening sparse/indexer path without having to
+    sm100-only). Use SGLANG_KERNEL_OVERRIDES=m3_fp8_attn_gemm=0 to opt out.
+    This forces bf16 q with the widening sparse/indexer path without having to
     move off trtllm_mha.
     """
     from sglang.srt.environ import envs
@@ -682,7 +682,7 @@ def m3_fp8_attn_gemm_enabled(args) -> bool:
         args.kv_cache_dtype == "fp8_e4m3"
         and args.attention_backend == "trtllm_mha"
         and get_platform().is_sm100
-        and not envs.SGLANG_DISABLE_M3_FP8_ATTN_GEMM.get()
+        and envs.kernel_enabled("m3_fp8_attn_gemm")
     )
 
 

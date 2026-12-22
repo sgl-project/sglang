@@ -339,7 +339,7 @@ def test_fp8_small_m_eligible(fp8_projection, monkeypatch, case):
             "get_fp8_gemm_runner_backend",
             lambda: fp8_utils.Fp8GemmRunnerBackend.DEEP_GEMM,
         )
-    with envs.SGLANG_ENABLE_FP8_SMALL_M_W8A16.override(case != "kill_switch"):
+    with envs.override_kernel("fp8_small_m_w8a16", case != "kill_switch"):
         eligible = dispatch.fp8_small_m_eligible(
             layer=fp8_projection, weight_block_size=block_size
         )

@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 @functools.lru_cache(maxsize=1)
 def _gluon_fn():
     """aiter mla gluon entry point return None if disabled"""
-    if not envs.SGLANG_AITER_MLA_GLUON.get():
+    if not envs.kernel_enabled("aiter_mla_gluon"):
         logger.info("aiter mla gluon is disabled manually.")
         return None
     try:

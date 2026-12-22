@@ -933,7 +933,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         fused_finalize_gate = (
             use_fused_gate
             and _is_cuda
-            and envs.SGLANG_ENABLE_QWEN_MOE_FINALIZE_GATE_FUSION.get()
+            and envs.kernel_enabled("qwen_moe_finalize_gate_fusion")
             and hidden_states.dtype == torch.bfloat16
             and hidden_dim == _FUSED_FINALIZE_GATE_HIDDEN_DIM
             and self.topk.topk_config.top_k == _FUSED_FINALIZE_GATE_TOP_K

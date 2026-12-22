@@ -45,7 +45,7 @@ class TestQuackSwigluGemm(CustomTestCase):
         from sglang.srt.models.qwen2 import Qwen2MLP
 
         torch.manual_seed(0)
-        with envs.SGLANG_USE_QUACK_SWIGLU_GEMM.override(True):
+        with envs.override_kernel("quack_swiglu_gemm", True):
             mlp = Qwen2MLP(HIDDEN, INTER, "silu").to("cuda", torch.bfloat16)
         for p in mlp.parameters():
             p.data.normal_(std=0.05)

@@ -19,7 +19,7 @@ from sglang.srt.speculative.dflash_utils import (
 from sglang.srt.speculative.spec_utils import fast_sample
 
 _SPARSE_TOP_K_LIMIT = 128
-_FUSED_TOP_P_MASS = envs.SGLANG_OPT_SPEC_FUSED_TOP_P_MASS.get()
+_FUSED_TOP_P_MASS = envs.kernel_enabled("spec_fused_top_p_mass")
 
 
 def _normalize_sparse_topk_probs(

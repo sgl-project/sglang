@@ -190,7 +190,7 @@ def attention_inv_rope(
 
 
 def fused_wo_b(attn, o) -> Optional[torch.Tensor]:
-    """wo_b's GEMM fused with its all-reduce through mori (SGLANG_OPT_FUSED_WO_B_AR), or
+    """wo_b's GEMM fused with its all-reduce through mori (fused_wo_b_ar), or
     None to run the plain wo_b. Only for an all-reduce that is not deferred, since fusing
     performs it; mori_gemm_ar fuses only a reduce over the whole TP group, so the
     attention-TP all-reduce that follows wo_b never applies to its result."""

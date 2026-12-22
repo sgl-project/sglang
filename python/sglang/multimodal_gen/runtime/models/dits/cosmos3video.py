@@ -1225,7 +1225,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
             quant_config=quant_config,
         )
 
-        if envs.SGLANG_OPT_COSMOS3_SM120_GEMM.get():
+        if envs.kernel_enabled("cosmos3_sm120_gemm"):
             for projection in self.modules():
                 if (
                     isinstance(projection, (ColumnParallelLinear, RowParallelLinear))

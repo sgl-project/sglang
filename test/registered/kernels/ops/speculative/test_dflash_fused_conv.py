@@ -12,7 +12,7 @@ from sglang.srt.models.dflash import _grouped_conv
 from sglang.test.ci.ci_register import register_amd_ci
 
 # backend-specific: the fused conv kernels only run on gfx950-like devices
-# (SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV)
+# (rocm_muse_dflash_fused_conv)
 register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 GROUP_SIZE, TAPS, BLOCK_SIZE, EPS = 16, 2, 8, 1e-5

@@ -532,7 +532,7 @@ class MossVLVisionModel(nn.Module):
         x = self.patch_embed(x)
 
         if (
-            envs.SGLANG_VIT_ENABLE_VECTORIZED_POS_EMBED.get()
+            envs.kernel_enabled("vit_enable_vectorized_pos_embed")
             and grid_thw.shape[0] >= _VECTORIZED_VL_POS_EMBED_MIN_IMAGES
         ):
             pos_embeds = self.fast_pos_embed_interpolate_vectorized(grid_thw)

@@ -1,4 +1,4 @@
-"""Standalone GPU test for SGLANG_OPT_MOE_QUANT_ONCE (quantize the MoE input
+"""Standalone GPU test for moe_quant_once (quantize the MoE input
 once, feed both the fused shared-expert GEMM and the routed triton runner).
 
 

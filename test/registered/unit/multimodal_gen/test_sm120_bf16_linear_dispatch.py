@@ -62,7 +62,7 @@ class TestSm120Bf16Linear(CustomTestCase):
     @torch.inference_mode()
     def test_exact_and_generic_fallbacks_preserve_native_output(self):
         x, layer = self.inputs()
-        with envs.SGLANG_OPT_COSMOS3_SM120_GEMM.override(True):
+        with envs.override_kernel("cosmos3_sm120_gemm", True):
             for method, quality in (
                 (_Sm120LinearMethod(), "exact"),
                 (UnquantizedLinearMethod(), "lossless"),
@@ -115,7 +115,7 @@ class TestSm120Bf16Linear(CustomTestCase):
         ):
             with (
                 self.subTest(enabled=enabled, tp=tp, config=config),
-                envs.SGLANG_OPT_COSMOS3_SM120_GEMM.override(enabled),
+                envs.override_kernel("cosmos3_sm120_gemm", enabled),
                 patch(
                     "sglang.multimodal_gen.runtime.layers.linear.get_tp_group",
                     return_value=SimpleNamespace(world_size=tp, rank_in_group=0),
@@ -177,7 +177,7 @@ class TestSm120Bf16Linear(CustomTestCase):
                 with (
                     torch.cuda.stream(stream),
                     self.context(),
-                    envs.SGLANG_OPT_COSMOS3_SM120_GEMM.override(True),
+                    envs.override_kernel("cosmos3_sm120_gemm", True),
                 ):
                     F.linear(x, layer.weight)
                     stream.synchronize()
@@ -242,7 +242,7 @@ class TestSm120Bf16Linear(CustomTestCase):
                 gc.collect()
                 torch.cuda.synchronize()
                 before = torch.cuda.memory_allocated()
-                with self.context(), envs.SGLANG_OPT_COSMOS3_SM120_GEMM.override(True):
+                with self.context(), envs.override_kernel("cosmos3_sm120_gemm", True):
                     y = method.apply(layer, x)
                     self.assertTrue(torch.equal(y, F.linear(x, layer.weight)))
                     del y

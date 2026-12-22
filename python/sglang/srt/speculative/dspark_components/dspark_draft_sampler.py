@@ -201,7 +201,7 @@ class DsparkDraftSampler:
                 raise ValueError("Incompatible step logits for INT8 Markov walk")
         self.markov_head._derived_weight_cache_error = (
             "Online weight updates are not supported with "
-            "SGLANG_DSPARK_OPT_INT8_MARKOV_WALK: the draft walks an int8 copy of the "
+            "dspark_opt_int8_markov_walk: the draft walks an int8 copy of the "
             "markov head made at startup."
         )
 
@@ -397,7 +397,7 @@ def maybe_build_draft_sampler(
     if draft_model.markov_head is None:
         return _eager("no markov head")
     markov_walker = None
-    if envs.SGLANG_DSPARK_OPT_INT8_MARKOV_WALK.get():
+    if envs.kernel_enabled("dspark_opt_int8_markov_walk"):
         markov_walker = _build_int8_markov_walker(
             draft_model=draft_model,
             gamma=gamma,
@@ -486,7 +486,7 @@ def _build_int8_markov_walker(
     )
     if reason is not None:
         raise ValueError(
-            f"SGLANG_DSPARK_OPT_INT8_MARKOV_WALK cannot run this setup: {reason}."
+            f"dspark_opt_int8_markov_walk cannot run this setup: {reason}."
         )
     tic = time.perf_counter()
     head = draft_model.markov_head

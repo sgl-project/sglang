@@ -4,10 +4,10 @@
 attention layer with ``save_kv_cache=False``, the usual SGLang pattern for producers that fuse the cache store
 (bailing_moe, gemma4):
 
-* ``qkv_proj_norm_rope_kv_write`` (``SGLANG_ROCM_MUSE_FUSED_QKV_CACHE``): up to 32 rows, the QKV + output-gate
+* ``qkv_proj_norm_rope_kv_write`` (``rocm_muse_fused_qkv_cache``): up to 32 rows, the QKV + output-gate
   projection's split-K partials feed the QK-norm / RoPE / cache-store epilogue directly.
-* ``qk_norm_rope_kv_write`` (``SGLANG_ROCM_MUSE_QK_ROPE_CACHE``): up to ``SGLANG_ROCM_MUSE_QK_ROPE_CACHE_MAX_ROWS``
-  rows, from the projected Q/K/V; with ``SGLANG_USE_TLX_QK_NORM_ROPE``, any row count on the vendored
+* ``qk_norm_rope_kv_write`` (``rocm_muse_qk_rope_cache``): up to ``SGLANG_ROCM_MUSE_QK_ROPE_CACHE_MAX_ROWS``
+  rows, from the projected Q/K/V; with ``tlx_qk_norm_rope``, any row count on the vendored
   ``tlx.ops.qk_norm_rope_kv_cache``.
 
 Both write exactly where and what the backend's own store would (FP8 with the layer's per-tensor scales, through
@@ -33,10 +33,10 @@ from sglang.srt.model_executor.forward_context import get_attn_backend
 
 logger = logging.getLogger(__name__)
 
-QK_ROPE_CACHE = envs.SGLANG_ROCM_MUSE_QK_ROPE_CACHE.get()
-FUSED_QKV_CACHE = envs.SGLANG_ROCM_MUSE_FUSED_QKV_CACHE.get()
+QK_ROPE_CACHE = envs.kernel_enabled("rocm_muse_qk_rope_cache")
+FUSED_QKV_CACHE = envs.kernel_enabled("rocm_muse_fused_qkv_cache")
 QK_ROPE_CACHE_MAX_ROWS = envs.SGLANG_ROCM_MUSE_QK_ROPE_CACHE_MAX_ROWS.get()
-_USE_TLX_QK_NORM_ROPE = envs.SGLANG_USE_TLX_QK_NORM_ROPE.get()
+_USE_TLX_QK_NORM_ROPE = envs.kernel_enabled("tlx_qk_norm_rope")
 _logged: set = set()
 
 

@@ -39,8 +39,8 @@ def _communicator(capability, world_size, *, inkling_custom_ar=False):
             return_value=capability,
         ),
         patch.object(torch_symm_mem.dist, "get_world_size", return_value=world_size),
-        envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.override(inkling_custom_ar),
-        envs.SGLANG_OPT_USE_INKLING_FUSED_AR_SCONV.override(False),
+        envs.override_kernel("inkling_custom_ar", inkling_custom_ar),
+        envs.override_kernel("inkling_fused_ar_sconv", False),
         patch.object(torch_symm_mem, "get_exec", return_value=MagicMock()) as ex,
     ):
         ex.return_value.comm.enable_scattered_sconv = False

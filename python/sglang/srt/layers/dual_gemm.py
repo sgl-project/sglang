@@ -48,7 +48,7 @@ class DualGemm:
 
         return (
             isinstance(gate_up_proj.quant_method, UnquantizedLinearMethod)
-            and envs.SGLANG_USE_QUACK_SWIGLU_GEMM.get()
+            and envs.kernel_enabled("quack_swiglu_gemm")
             and current_arch().is_sm(12, 0)
             # Batch invariance overrides aten::mm, which the fused GEMM never calls.
             and not get_exec().deterministic.enable_deterministic_inference

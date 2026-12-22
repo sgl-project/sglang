@@ -42,7 +42,7 @@ _ASM_FP4_UNSAFE_MAX_N = 128
 # Keep this path opt-in while the AITER ASM integration is validated across the
 # Quark model matrix. Unlike the Triton fallback, it consumes AITER's
 # a4w4_blockscale_tuned_gemm CSVs.
-_use_aiter_asm_fp4_gemm = _is_hip and envs.SGLANG_ROCM_USE_AITER_FP4_ASM_GEMM.get()
+_use_aiter_asm_fp4_gemm = _is_hip and envs.kernel_enabled("rocm_use_aiter_fp4_asm_gemm")
 
 
 def _asm_fp4_scale_swizzle_supported(weight_scale: torch.Tensor) -> bool:
@@ -98,7 +98,7 @@ def _asm_fp4_prequantized_input(
     if len(x) != 2:
         raise NotImplementedError(
             "AITER ASM FP4 GEMM only supports the (x_fp4, x_scales) tuple input; "
-            f"got a {len(x)}-tuple. Disable SGLANG_ROCM_USE_AITER_FP4_ASM_GEMM "
+            f"got a {len(x)}-tuple. Set SGLANG_KERNEL_OVERRIDES=rocm_use_aiter_fp4_asm_gemm=0 "
             "for models that use this projection."
         )
     x_q, x_scales = x
