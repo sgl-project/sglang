@@ -133,3 +133,16 @@ def test_compile_traces_the_registered_op():
         lambda a, b: eager_direct_add(a, b) * 2, fullgraph=True, backend="eager"
     )
     assert torch.equal(compiled(x, y), (x + y) * 2)
+
+
+@torch.no_grad()
+def test_explicit_dispatch_key_respects_registration():
+    @register_custom_op(get_dispatch_key=lambda: "CPU", out_shape="x")
+    def eager_cpu_only_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        return x + y
+
+    a, b = _operands("cpu")
+    assert torch.equal(eager_cpu_only_add(a, b), a + b)
+    x, y = _operands()
+    with pytest.raises(NotImplementedError):
+        eager_cpu_only_add(x, y)
