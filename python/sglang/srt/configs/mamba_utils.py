@@ -271,6 +271,26 @@ class Mamba2StateShape:
         )
 
     @staticmethod
+    def create_short_conv(hidden_size: int, conv_kernel: int) -> "Mamba2StateShape":
+        """LFM2 short convolutions have no temporal SSM state."""
+        from sglang.srt.runtime_context import get_parallel
+
+        try:
+            tp_size = get_parallel().attn_tp_size
+        except (AssertionError, RuntimeError):
+            tp_size = 1
+
+        return Mamba2StateShape.create(
+            tp_world_size=tp_size,
+            intermediate_size=hidden_size,
+            n_groups=1,
+            num_heads=tp_size,  # One head per rank keeps the empty state divisible.
+            head_dim=hidden_size,
+            state_size=0,
+            conv_kernel=conv_kernel,
+        )
+
+    @staticmethod
     def create_full_rank(
         *,
         tp_world_size: int,

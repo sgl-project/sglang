@@ -5,15 +5,18 @@ A strided sample of each row's scores sets a per-row threshold; one scoring laun
 then keeps only the keys that reach it and a select launch takes the exact top-k of
 those. A row the threshold served badly is redone by its select block, exactly and
 slowly, so nothing is read back. The scores are bit-identical to AITER's FlyDSL
-``fp8_mqa_logits`` (the mfma32x32x64 variants), so the selected positions are those
-of the dense path.
+``fp8_mqa_logits`` (the mfma32x32x64 variants it picks for 32 heads), so the selected
+scores are those of the dense path; equal scores at the k-th place go to the lowest
+positions.
 """
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
+from packaging.version import Version
 
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 
@@ -23,6 +26,8 @@ if TYPE_CHECKING:
 NUM_HEADS = 32
 HEAD_DIM = 128
 TOPK = 2048
+# index K rows the launchers accept (check_inputs)
+MAX_KEYS = (1 << 24) - 1
 # Odd, so a sample does not lock onto a period of the context.
 SAMPLE_STRIDE = 61
 # The sample's j-th largest score is the threshold, j this many standard deviations
@@ -42,6 +47,12 @@ _MIN_SPLIT_TILES = 8
 # threads of a threshold / select block
 _THRESHOLD_THREADS = 256
 _SELECT_THREADS = 512
+_ROWS_PER_WAVE = 4
+# FlyDSL's picks for 32 heads (_auto_variant), which the scores are tested against
+_FLYDSL_VARIANTS = (
+    "mfma32x32x64_bkv64_r2_w2_lds3",
+    "mfma32x32x64_bkv64_r2_w4_lds3",
+)
 # contract=off: the scores must round exactly as FlyDSL fp8_mqa_logits does;
 # no-honor-nans: one v_max per relu instead of two
 _SCORE_CFLAGS = [
@@ -57,9 +68,20 @@ _SCORE_CFLAGS = [
 ]
 
 
+def _flydsl_fma_head_sum() -> bool:
+    """kFma of the kernels: whether FlyDSL fp8_mqa_logits' head sum is an FMA chain."""
+    try:
+        import flydsl
+    except ImportError:
+        return True
+    # FlyDSL's LLVM decides (AITER builds the kernel fast-math): releases 0.5.0 to 0.5.4
+    # round every product, 0.5.5 and 0.6.0 fuse them. base_version as in AITER's gate.
+    return Version(Version(flydsl.__version__).base_version) >= Version("0.5.5")
+
+
 @cache_once
 def _score_module(rows_per_wave: int) -> Module:
-    args = make_cpp_args(rows_per_wave)
+    args = make_cpp_args(rows_per_wave, _flydsl_fma_head_sum())
     return load_jit(
         "dsa_prefill_filter_topk_score_hip",
         *args,
@@ -74,7 +96,7 @@ def _score_module(rows_per_wave: int) -> Module:
 
 @cache_once
 def _select_module() -> Module:
-    args = make_cpp_args(_THRESHOLD_THREADS, _SELECT_THREADS)
+    args = make_cpp_args(_THRESHOLD_THREADS, _SELECT_THREADS, _flydsl_fma_head_sum())
     return load_jit(
         "dsa_prefill_filter_topk_select_hip",
         *args,
@@ -86,6 +108,28 @@ def _select_module() -> Module:
         # redoing a row rescores it: the same flags as the scoring module
         extra_cuda_cflags=_SCORE_CFLAGS,
     )
+
+
+def matches_prefill_logits(logits_fn) -> bool:
+    """Whether ``logits_fn`` (the dense prefill logits) scores as this kernel does:
+    FlyDSL fp8_mqa_logits on its own variant pick, not the Triton fallback."""
+    if logits_fn.__name__ != "flydsl_fp8_mqa_logits":
+        return False
+    forced_variant = os.environ.get("FLYDSL_FP8_MQA_LOGITS_VARIANT", "")
+    return not forced_variant or forced_variant in _FLYDSL_VARIANTS
+
+
+def build() -> None:
+    """Compile the JIT modules prefill_filter_topk uses."""
+    _score_module(_ROWS_PER_WAVE)
+    _select_module()
+
+
+def workspace_bytes_per_row(n_kv: int) -> int:
+    """Device bytes prefill_filter_topk allocates per query row over ``n_kv`` keys:
+    its sample row, threshold, slab and count. No [rows, keys] matrix."""
+    slots = -(-n_kv // SAMPLE_STRIDE)
+    return -(-slots // _TILE) * _TILE * 4 + 4 + SLAB * 8 + 4
 
 
 def _splits(blocks: int, keys: int) -> int:
@@ -105,7 +149,7 @@ def prefill_filter_topk(
     out: torch.Tensor,
     offsets: Optional[torch.Tensor] = None,
     *,
-    rows_per_wave: int = 4,
+    rows_per_wave: int = _ROWS_PER_WAVE,
     splits: Optional[int] = None,
     sigmas: float = SIGMAS,
 ) -> None:
@@ -128,9 +172,16 @@ def prefill_filter_topk(
     cand = torch.empty((rows, SLAB), dtype=torch.int64, device=device)
     cnt = torch.empty((rows,), dtype=torch.int32, device=device)
     score.sample(
-        q_fp8, kv_fp8, kv_scale, weights, ks, ke, sample, SAMPLE_STRIDE,
+        q_fp8,
+        kv_fp8,
+        kv_scale,
+        weights,
+        ks,
+        ke,
+        sample,
+        SAMPLE_STRIDE,
         _splits(blocks, slots),
-    )  # fmt: skip
+    )
     select.threshold(sample, ks, ke, thr, cnt, n_kv, SAMPLE_STRIDE, topk, sigmas)
     if splits is None:
         splits = _splits(blocks, n_kv)

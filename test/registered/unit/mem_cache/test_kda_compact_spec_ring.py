@@ -148,7 +148,7 @@ class TestCompactKDA(unittest.TestCase):
                         supports_packed_decode=True,
                         packed_decode=Mock(return_value="packed"),
                     ),
-                    _track_mamba_state_decode=Mock(),
+                    track_mamba_state_decode=Mock(),
                     _maybe_flush_kda_lazy_fold=Mock(),
                 )
                 x = torch.ones(2, 96)
@@ -171,7 +171,7 @@ class TestCompactKDA(unittest.TestCase):
                 self.assertEqual(kw["replayssm_d"] is None, flag)
                 self.assertEqual(kw["replayssm_k"] is None, flag)
                 self.assertIsNone(kw["replayssm_write_pos"])
-                inst._track_mamba_state_decode.assert_called_once()
+                inst.track_mamba_state_decode.assert_called_once()
                 inst._maybe_flush_kda_lazy_fold.assert_called_once()
 
     def test_both_modes_keep_decode_records(self):
@@ -184,3 +184,7 @@ class TestCompactKDA(unittest.TestCase):
             self.assertIsNotNone(cache.replayssm_k)
             self.assertIsNotNone(cache.replayssm_rawk)
             self.assertIsNotNone(cache.replayssm_rawv)
+
+
+if __name__ == "__main__":
+    unittest.main()

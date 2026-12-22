@@ -26,6 +26,7 @@ if not torch.cuda.is_available():
         allow_module_level=True,
     )
 
+import sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode as kda_fold  # noqa: E402
 from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (  # noqa: E402
     clear_kda_replayssm_pending,
     commit_kda_replayssm_after_verify,
@@ -251,6 +252,35 @@ def test_lazy_fold_defer_flush_track_and_cudagraph():
     g.replay()
     torch.cuda.synchronize()
     assert torch.equal(st_eager.temporal[:, 3], st_lazy.temporal[:, 3])
+
+
+@pytest.mark.skipif(torch.version.hip is None, reason="V-major fold is HIP-only")
+def test_hip_fold_matches_k_major_checkpoint_and_snapshot(monkeypatch):
+    """A partial tile must preserve both the intermediate and final state exactly."""
+    r = _rand_rings(num_layers=2, num_slots=3, HV=4, H=2, K=96, V=79, L=4)
+
+    def fold():
+        state = r["temporal"].clone()
+        commit_kda_replayssm_spec_all_layers(
+            checkpoint_state=state,
+            rawv_cache=r["rawv"],
+            rawk_cache=r["rawk"],
+            gk_cache=r["gk"],
+            beta_cache=r["beta"],
+            ssm_state_indices=torch.tensor([1], device=DEV, dtype=torch.int32),
+            accept_lens=torch.tensor([4], device=DEV, dtype=torch.int32),
+            max_cache_len=4,
+            num_k_heads=2,
+            mamba_track_indices=torch.tensor([2], device=DEV, dtype=torch.int32),
+            mamba_steps_to_track=torch.tensor([1], device=DEV, dtype=torch.int32),
+        )
+        return state
+
+    got = fold()
+    monkeypatch.setattr(kda_fold, "_fold_launch_config", lambda: (8, False, 3))
+    ref = fold()
+    assert not torch.equal(ref[:, 2], r["temporal"][:, 2])
+    assert torch.equal(got, ref)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.speculative import dflash_worker_v2 as dw
 from sglang.srt.speculative.dflash_aux_graph_runner import DFlashAuxGraphRunner
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -86,8 +87,19 @@ class TestDFlashAuxGraphRunner(CustomTestCase):
 
 
 class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
-    def _worker(self, *, decode_bs, max_running_requests, projected=False):
+    def _worker(
+        self, *, decode_bs, max_running_requests, projected=False, window=False
+    ):
         worker = dw.DFlashWorkerV2.__new__(dw.DFlashWorkerV2)
+        # One draft layer; a window draft's layer writes a non-owner sub-pool.
+        router = KVLayerRouter.from_layer_maps(
+            SimpleNamespace(),
+            [("window" if window else "full", None, {0: 0})],
+            owner="full",
+        )
+        worker.draft_model_runner = SimpleNamespace(
+            token_to_kv_pool=SimpleNamespace(layer_router=router)
+        )
         worker._aux_graph_runner = None
         worker._batched_small_copy = False
         worker.corrector = None
@@ -99,6 +111,11 @@ class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
             fc_tp_columns=(0, _PROJECTED_WIDTH) if projected else None,
             # Like serving: runs under inference mode and returns a new tensor.
             project_target_hidden=lambda h: h[:, :_PROJECTED_WIDTH] * 2,
+            layers=[
+                SimpleNamespace(
+                    self_attn=SimpleNamespace(attn=SimpleNamespace(layer_id=0))
+                )
+            ],
         )
         worker._target_runner = SimpleNamespace(
             decode_cuda_graph_capture_bs=list(decode_bs),
@@ -194,6 +211,46 @@ class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
 
     def test_no_runner_without_decode_graphs(self):
         worker = self._worker(decode_bs=[], max_running_requests=8)
+        self.assertEqual(self._init(worker), [])
+        self.assertIsNone(worker._aux_graph_runner)
+
+    def test_no_runner_for_a_window_draft(self):
+        # The aux graphs hold no window write ids; such drafts append eagerly.
+        worker = self._worker(decode_bs=[1, 2, 4], max_running_requests=4, window=True)
+        self.assertEqual(self._init(worker), [])
+        self.assertIsNone(worker._aux_graph_runner)
+
+    def test_mla_draft_uses_kv_routes(self):
+        for window in (False, True):
+            with self.subTest(window=window):
+                worker = self._worker(
+                    decode_bs=[1, 2], max_running_requests=2, window=window
+                )
+                # MLA exposes attn_mqa, not the MHA-specific attn attribute.
+                worker.draft_model.layers[0].self_attn = SimpleNamespace(
+                    attn_mqa=SimpleNamespace(layer_id=0)
+                )
+                self.assertEqual(self._init(worker), [] if window else [[1, 2]])
+
+    def test_plain_pool_captures_aux_graphs(self):
+        worker = self._worker(decode_bs=[1, 2], max_running_requests=2)
+        worker.draft_model_runner.token_to_kv_pool.layer_router = PlainPoolRouter(
+            SimpleNamespace(start_layer=0, layer_num=1), "full"
+        )
+        self.assertEqual(self._init(worker), [[1, 2]])
+
+    def test_window_after_owner_layer_skips_aux_graphs(self):
+        worker = self._worker(decode_bs=[1, 2], max_running_requests=2)
+        worker.draft_model.layers.append(
+            SimpleNamespace(self_attn=SimpleNamespace(attn=SimpleNamespace(layer_id=1)))
+        )
+        worker.draft_model_runner.token_to_kv_pool.layer_router = (
+            KVLayerRouter.from_layer_maps(
+                SimpleNamespace(),
+                [("full", None, {0: 0}), ("window", None, {1: 0})],
+                owner="full",
+            )
+        )
         self.assertEqual(self._init(worker), [])
         self.assertIsNone(worker._aux_graph_runner)
 

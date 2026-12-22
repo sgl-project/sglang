@@ -80,7 +80,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.c
     synthetic_control_frames,
     transfer_scale_ratio,
 )
-from sglang.multimodal_gen.runtime.warmup_request_builder import (
+from sglang.multimodal_gen.runtime.warmup.request_builder import (
     _lighter_valid_num_frames,
 )
 
@@ -617,6 +617,7 @@ class TestTransferFramesAndHistory(unittest.TestCase):
         _CountingVae.causal_prefix_frames = staticmethod(
             AutoencoderKLWan.causal_prefix_frames
         )
+        _CountingVae._fresh_feature_cache = AutoencoderKLWan._fresh_feature_cache
         _CountingVae.encode = AutoencoderKLWan.encode
         _CountingVae.encode_causal_groups = AutoencoderKLWan.encode_causal_groups
         _CountingVae._encode_causal_groups = AutoencoderKLWan._encode_causal_groups

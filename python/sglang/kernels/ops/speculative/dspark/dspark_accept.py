@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import msgspec
 import torch
@@ -16,10 +16,14 @@ from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
 from sglang.srt.environ import envs
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (
+    _dflash_top_p_renorm_prob,
     _get_or_create_chain_verify_buffers,
     build_speculative_verify_target_probs,
 )
 from sglang.srt.utils import is_hip, is_npu
+
+if TYPE_CHECKING:
+    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 
 try:
     from sglang.kernels.ops.speculative.dspark.dspark_accept_split import (
@@ -39,12 +43,83 @@ if _is_npu:
     from sgl_kernel_npu.operators.speculative import (
         chain_speculative_sampling as chain_speculative_sampling_triton,
     )
-
     chain_speculative_sampling_sparse_q = None
 else:
     from sglang.kernels.ops.speculative.reject_sampling import (
         chain_speculative_sampling_sparse_q,
         chain_speculative_sampling_triton,
+    )
+
+
+def accept_sampling(
+    *,
+    candidates: torch.Tensor,
+    target_logits: torch.Tensor,
+    draft_probs: Optional[torch.Tensor] = None,
+    sparse_draft_ids: Optional[torch.Tensor] = None,
+    sparse_draft_probs: Optional[torch.Tensor] = None,
+    sampling_info: SamplingBatchInfo,
+    draft_input: DFlashDraftInputV2,
+    gamma: int,
+    verify_num_draft_tokens: int,
+    cutoff_verify_lens: Optional[torch.Tensor] = None,
+    block_verification: bool = False,
+    split_group=None,
+    uniform_samples: Optional[torch.Tensor] = None,
+    uniform_samples_final: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _dispatch_accept_sampling(
+        gather_bonus=_gather_two_level_bonus_torch,
+        candidates=candidates,
+        target_logits=target_logits,
+        draft_probs=draft_probs,
+        sparse_draft_ids=sparse_draft_ids,
+        sparse_draft_probs=sparse_draft_probs,
+        sampling_info=sampling_info,
+        draft_input=draft_input,
+        gamma=gamma,
+        verify_num_draft_tokens=verify_num_draft_tokens,
+        cutoff_verify_lens=cutoff_verify_lens,
+        block_verification=block_verification,
+        split_group=split_group,
+        uniform_samples=uniform_samples,
+        uniform_samples_final=uniform_samples_final,
+    )
+
+
+def accept_sampling_triton(
+    *,
+    candidates: torch.Tensor,
+    target_logits: torch.Tensor,
+    draft_probs: Optional[torch.Tensor] = None,
+    sparse_draft_ids: Optional[torch.Tensor] = None,
+    sparse_draft_probs: Optional[torch.Tensor] = None,
+    sampling_info: SamplingBatchInfo,
+    draft_input: DFlashDraftInputV2,
+    gamma: int,
+    verify_num_draft_tokens: int,
+    cutoff_verify_lens: Optional[torch.Tensor] = None,
+    block_verification: bool = False,
+    split_group=None,
+    uniform_samples: Optional[torch.Tensor] = None,
+    uniform_samples_final: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _dispatch_accept_sampling(
+        gather_bonus=gather_two_level_bonus_triton,
+        candidates=candidates,
+        target_logits=target_logits,
+        draft_probs=draft_probs,
+        sparse_draft_ids=sparse_draft_ids,
+        sparse_draft_probs=sparse_draft_probs,
+        sampling_info=sampling_info,
+        draft_input=draft_input,
+        gamma=gamma,
+        verify_num_draft_tokens=verify_num_draft_tokens,
+        cutoff_verify_lens=cutoff_verify_lens,
+        block_verification=block_verification,
+        split_group=split_group,
+        uniform_samples=uniform_samples,
+        uniform_samples_final=uniform_samples_final,
     )
 
 
@@ -57,96 +132,89 @@ class AcceptSampling:
             return cls.triton(*args, **kwargs)
         return cls.torch(*args, **kwargs)
 
-    @classmethod
-    def torch(
-        cls,
-        *,
-        candidates: torch.Tensor,
-        target_logits: torch.Tensor,
-        draft_probs: Optional[torch.Tensor] = None,
-        sampling_info,
-        draft_input: DFlashDraftInputV2,
-        gamma: int,
-        verify_num_draft_tokens: int,
-        cutoff_verify_lens: Optional[torch.Tensor] = None,
-        block_verification: bool = False,
-        sparse_draft_ids: Optional[torch.Tensor] = None,
-        sparse_draft_probs: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return accept_sampling(
-            candidates=candidates,
-            target_logits=target_logits,
-            draft_probs=draft_probs,
-            sampling_info=sampling_info,
-            draft_input=draft_input,
-            gamma=gamma,
-            verify_num_draft_tokens=verify_num_draft_tokens,
-            cutoff_verify_lens=cutoff_verify_lens,
-            block_verification=block_verification,
-            sparse_draft_ids=sparse_draft_ids,
-            sparse_draft_probs=sparse_draft_probs,
-        )
+    torch = staticmethod(accept_sampling)
+    triton = staticmethod(accept_sampling_triton)
 
-    @classmethod
-    def triton(
-        cls,
-        *,
-        candidates: torch.Tensor,
-        target_logits: torch.Tensor,
-        draft_probs: Optional[torch.Tensor] = None,
-        sampling_info,
-        draft_input: DFlashDraftInputV2,
-        gamma: int,
-        verify_num_draft_tokens: int,
-        cutoff_verify_lens: Optional[torch.Tensor] = None,
-        block_verification: bool = False,
-        sparse_draft_ids: Optional[torch.Tensor] = None,
-        sparse_draft_probs: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return accept_sampling_triton(
-            candidates=candidates,
-            target_logits=target_logits,
-            draft_probs=draft_probs,
-            sampling_info=sampling_info,
-            draft_input=draft_input,
-            gamma=gamma,
-            verify_num_draft_tokens=verify_num_draft_tokens,
-            cutoff_verify_lens=cutoff_verify_lens,
-            block_verification=block_verification,
-            sparse_draft_ids=sparse_draft_ids,
-            sparse_draft_probs=sparse_draft_probs,
+
+def _prepare_uniform_samples(
+    uniform_samples: Optional[torch.Tensor],
+    uniform_samples_final: Optional[torch.Tensor],
+    *,
+    bs: int,
+    gamma: int,
+    uniform_width: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Draw missing coins and normalize caller-supplied coins for stride-1 kernels."""
+    if uniform_samples is None:
+        uniform_samples = torch.rand(
+            (bs, uniform_width), dtype=torch.float32, device=device
         )
+    else:
+        if uniform_samples.ndim != 2 or uniform_samples.shape[0] != bs:
+            raise ValueError(
+                f"uniform_samples must have shape ({bs}, {gamma}) or "
+                f"({bs}, {uniform_width}), got {tuple(uniform_samples.shape)}"
+            )
+        if uniform_samples.shape[1] == gamma and uniform_width > gamma:
+            # NPU indexes uniform_samples with stride candidates.shape[1]; trailing
+            # slot is unused because candidate slot 0 is the root.
+            padded = torch.zeros(
+                (bs, uniform_width), dtype=torch.float32, device=device
+            )
+            padded[:, :gamma].copy_(
+                uniform_samples.to(device=device, dtype=torch.float32)
+            )
+            uniform_samples = padded
+        elif uniform_samples.shape[1] != uniform_width:
+            raise ValueError(
+                f"uniform_samples must have width {gamma} or {uniform_width}, "
+                f"got {tuple(uniform_samples.shape)}"
+            )
+        else:
+            uniform_samples = uniform_samples.to(
+                device=device, dtype=torch.float32
+            ).contiguous()
+    if uniform_samples_final is None:
+        uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
+    else:
+        if tuple(uniform_samples_final.shape) != (bs,):
+            raise ValueError(
+                f"uniform_samples_final must have shape ({bs},), "
+                f"got {tuple(uniform_samples_final.shape)}"
+            )
+        uniform_samples_final = uniform_samples_final.to(
+            device=device, dtype=torch.float32
+        ).contiguous()
+    return uniform_samples, uniform_samples_final
 
 
 def _accept_sampling_core(
     *,
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
-    draft_probs: Optional[torch.Tensor],
-    sampling_info,
+    draft_probs: Optional[torch.Tensor] = None,
+    sparse_draft_ids: Optional[torch.Tensor] = None,
+    sparse_draft_probs: Optional[torch.Tensor] = None,
+    sampling_info: SamplingBatchInfo | _RequestSlice,
     draft_input: DFlashDraftInputV2,
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor],
     block_verification: bool,
-    sparse_draft_ids: Optional[torch.Tensor] = None,
-    sparse_draft_probs: Optional[torch.Tensor] = None,
+    uniform_samples: Optional[torch.Tensor],
+    uniform_samples_final: Optional[torch.Tensor],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
+    assert sampling_info.temperatures is not None
     plain = not sampling_info.facts.truncates
-    use_sparse_q = (
-        sparse_draft_ids is not None
-        and sparse_draft_probs is not None
-        and chain_speculative_sampling_sparse_q is not None
-    )
     if (
         _SPLIT_ACCEPT
+        and sparse_draft_ids is None
         and plain
         and not block_verification
         and not _is_npu
-        and not use_sparse_q
-        and draft_probs is not None
         and target_logits.is_cuda
     ):
         # the vocabulary split over CTAs (one CTA a request walks 202k twice otherwise:
@@ -163,16 +231,22 @@ def _accept_sampling_core(
             draft_token_num=verify_num_draft_tokens,
             device=device,
         )
+        uniform_samples, uniform_samples_final = _prepare_uniform_samples(
+            uniform_samples,
+            uniform_samples_final,
+            bs=bs,
+            gamma=gamma,
+            uniform_width=gamma,
+            device=device,
+        )
         chain_speculative_sampling_split(
             predicts=predicts,
             accept_index=accept_index,
             accept_token_num=accept_token_num,
             candidates=candidates,
             retrive_index=retrieve_index,
-            uniform_samples=torch.rand((bs, gamma), dtype=torch.float32, device=device),
-            uniform_samples_for_final_sampling=torch.rand(
-                (bs,), dtype=torch.float32, device=device
-            ),
+            uniform_samples=uniform_samples,
+            uniform_samples_for_final_sampling=uniform_samples_final,
             target_logits=target_logits,
             temperatures=sampling_info.temperatures,
             draft_probs=draft_probs,
@@ -185,12 +259,27 @@ def _accept_sampling_core(
         else:
             cap_trim_lens = torch.zeros_like(correct_len)
         return correct_len, cap_trim_lens, accept_index, predicts
-    if plain:
+    # HIP's softmax_temp_triton splits rows dynamically by num_rows, so keep ROCm
+    # top-p on build_speculative_verify_target_probs for row-split bitwise parity.
+    if plain or (
+        not is_hip()
+        and not sampling_info.facts.need_top_k
+        and not sampling_info.facts.need_min_p
+    ):
         target_probs = SoftmaxTemp.execute(
             logits=target_logits,
             temperatures=sampling_info.temperatures,
             rows_per_request=verify_num_draft_tokens,
-        ).view(bs, verify_num_draft_tokens, -1)
+        )
+        if sampling_info.facts.need_top_p:
+            assert sampling_info.top_ps is not None
+            target_probs = _dflash_top_p_renorm_prob(
+                target_probs,
+                torch.repeat_interleave(
+                    sampling_info.top_ps, verify_num_draft_tokens, dim=0
+                ),
+            )
+        target_probs = target_probs.view(bs, verify_num_draft_tokens, -1)
     else:
         target_probs = build_speculative_verify_target_probs(
             next_token_logits=target_logits,
@@ -215,10 +304,15 @@ def _accept_sampling_core(
     # The NPU implementation uses the candidate width as its row stride.  The
     # last value is intentionally unused because candidate slot 0 is the root.
     uniform_width = candidates.shape[1] if _is_npu else gamma
-    uniform_samples = torch.rand(
-        (bs, uniform_width), dtype=torch.float32, device=device
+    uniform_samples, uniform_samples_final = _prepare_uniform_samples(
+        uniform_samples,
+        uniform_samples_final,
+        bs=bs,
+        gamma=gamma,
+        uniform_width=uniform_width,
+        device=device,
     )
-    uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
+    use_sparse_q = sparse_draft_ids is not None and sparse_draft_probs is not None
     if use_sparse_q:
         assert chain_speculative_sampling_sparse_q is not None
         chain_speculative_sampling_sparse_q(
@@ -271,39 +365,243 @@ def _accept_sampling_core(
     return correct_len, cap_trim_lens, accept_index, predicts
 
 
-def accept_sampling(
+def _dispatch_accept_sampling(
     *,
+    gather_bonus,
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
     draft_probs: Optional[torch.Tensor] = None,
-    sampling_info,
+    sparse_draft_ids: Optional[torch.Tensor] = None,
+    sparse_draft_probs: Optional[torch.Tensor] = None,
+    sampling_info: SamplingBatchInfo,
     draft_input: DFlashDraftInputV2,
     gamma: int,
     verify_num_draft_tokens: int,
-    cutoff_verify_lens: Optional[torch.Tensor] = None,
-    block_verification: bool = False,
-    sparse_draft_ids: Optional[torch.Tensor] = None,
-    sparse_draft_probs: Optional[torch.Tensor] = None,
+    cutoff_verify_lens: Optional[torch.Tensor],
+    block_verification: bool,
+    split_group,
+    uniform_samples: Optional[torch.Tensor],
+    uniform_samples_final: Optional[torch.Tensor],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    bs = candidates.shape[0]
-    device = candidates.device
-    correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
+    if sparse_draft_ids is None and _split_eligible(
+        group=split_group,
+        sampling_info=sampling_info,
+        num_logits=target_logits.numel(),
+        has_predrawn_coins=(
+            uniform_samples is not None or uniform_samples_final is not None
+        ),
+    ):
+        return _accept_sampling_split(
+            group=split_group,
+            candidates=candidates,
+            target_logits=target_logits,
+            draft_probs=draft_probs,
+            sampling_info=sampling_info,
+            draft_input=draft_input,
+            gamma=gamma,
+            verify_num_draft_tokens=verify_num_draft_tokens,
+            cutoff_verify_lens=cutoff_verify_lens,
+            block_verification=block_verification,
+            gather_bonus=gather_bonus,
+        )
+    return _accept_sampling_local(
+        gather_bonus=gather_bonus,
         candidates=candidates,
         target_logits=target_logits,
         draft_probs=draft_probs,
+        sparse_draft_ids=sparse_draft_ids,
+        sparse_draft_probs=sparse_draft_probs,
         sampling_info=sampling_info,
         draft_input=draft_input,
         gamma=gamma,
         verify_num_draft_tokens=verify_num_draft_tokens,
         cutoff_verify_lens=cutoff_verify_lens,
         block_verification=block_verification,
-        sparse_draft_ids=sparse_draft_ids,
-        sparse_draft_probs=sparse_draft_probs,
+        uniform_samples=uniform_samples,
+        uniform_samples_final=uniform_samples_final,
     )
-    row_ids = torch.arange(bs, dtype=torch.long, device=device)
+
+
+def _accept_sampling_local(
+    *, gather_bonus, sampling_info: SamplingBatchInfo | _RequestSlice, **kwargs
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
+        sampling_info=sampling_info, **kwargs
+    )
+    bonus_tokens = gather_bonus(
+        accept_index=accept_index, predicts=predicts, correct_len=correct_len
+    )
+    return correct_len, bonus_tokens, cap_trim_lens
+
+
+def _gather_two_level_bonus_torch(
+    *,
+    accept_index: torch.Tensor,
+    predicts: torch.Tensor,
+    correct_len: torch.Tensor,
+) -> torch.Tensor:
+    row_ids = torch.arange(correct_len.shape[0], device=correct_len.device)
     accept_pos = accept_index[row_ids, correct_len.to(torch.long)].to(torch.long)
-    bonus = predicts[accept_pos].to(torch.int64)
-    return correct_len, bonus, cap_trim_lens
+    return predicts[accept_pos].to(torch.int64)
+
+
+def _split_eligible(
+    *,
+    group,
+    sampling_info: SamplingBatchInfo,
+    num_logits: int,
+    has_predrawn_coins: bool = False,
+) -> bool:
+    """Return whether to split dense top-p accept sampling across DP-TP ranks."""
+    # Pre-drawn coins indicate the caller already sliced requests (e.g. rows layout);
+    # never split a second time.
+    if (
+        group is None
+        or group.world_size <= 1
+        or has_predrawn_coins
+        or _is_npu
+        or num_logits <= 0
+    ):
+        return False
+    # NOTE(kpham-sgl): Deterministic inference seeds every request. Skip the
+    # split because changing the row count can change softmax rounding.
+    if sampling_info.facts.seeded:
+        return False
+    # The sparse top-k path's tie-breaking and compiled top-p rescale can round
+    # differently with the batch shape.
+    if sampling_info.facts.need_top_k or not sampling_info.facts.need_top_p:
+        return False
+    # Mixed watermark batches need the original row indices to bypass a second
+    # top-p filter. _RequestSlice does not carry that batch-level mapping.
+    if sampling_info.request_filtered_rows is not None:
+        return False
+    # The split costs a near-fixed time whatever the group size, while the unsplit
+    # accept scales with bs * verify tokens * vocab; that product decides.
+    return num_logits >= envs.SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS.get()
+
+
+class _RequestSlice(msgspec.Struct, frozen=True):
+    # The sampling fields _accept_sampling_core reads, for a request slice.
+
+    temperatures: torch.Tensor
+    top_ps: torch.Tensor
+    top_ks: Optional[torch.Tensor]
+    min_ps: Optional[torch.Tensor]
+    sampling_seeds: Optional[torch.Tensor]
+    facts: SamplingFacts
+
+
+def _accept_sampling_rows(
+    *,
+    start: int,
+    end: int,
+    candidates: torch.Tensor,
+    target_logits: torch.Tensor,
+    draft_probs: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
+    draft_input: DFlashDraftInputV2,
+    gamma: int,
+    verify_num_draft_tokens: int,
+    cutoff_verify_lens: Optional[torch.Tensor],
+    block_verification: bool,
+    uniform_samples: torch.Tensor,
+    uniform_samples_final: torch.Tensor,
+    gather_bonus=_gather_two_level_bonus_torch,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    assert sampling_info.temperatures is not None and sampling_info.top_ps is not None
+    seed = sampling_info.sampling_seeds
+    min_ps = sampling_info.min_ps
+    top_ks = sampling_info.top_ks
+    return _accept_sampling_local(
+        gather_bonus=gather_bonus,
+        candidates=candidates[start:end].contiguous(),
+        target_logits=target_logits[
+            start * verify_num_draft_tokens : end * verify_num_draft_tokens
+        ],
+        draft_probs=draft_probs[start:end],
+        sampling_info=_RequestSlice(
+            temperatures=sampling_info.temperatures[start:end],
+            top_ps=sampling_info.top_ps[start:end],
+            top_ks=None if top_ks is None else top_ks[start:end],
+            min_ps=None if min_ps is None else min_ps[start:end],
+            sampling_seeds=None if seed is None else seed[start:end],
+            facts=sampling_info.facts,
+        ),
+        draft_input=draft_input,
+        gamma=gamma,
+        verify_num_draft_tokens=verify_num_draft_tokens,
+        cutoff_verify_lens=(
+            None if cutoff_verify_lens is None else cutoff_verify_lens[start:end]
+        ),
+        block_verification=block_verification,
+        uniform_samples=uniform_samples[start:end].contiguous(),
+        uniform_samples_final=uniform_samples_final[start:end].contiguous(),
+    )
+
+
+def _accept_sampling_split(
+    *,
+    group,
+    candidates: torch.Tensor,
+    target_logits: torch.Tensor,
+    draft_probs: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
+    draft_input: DFlashDraftInputV2,
+    gamma: int,
+    verify_num_draft_tokens: int,
+    cutoff_verify_lens: Optional[torch.Tensor],
+    block_verification: bool,
+    gather_bonus=_gather_two_level_bonus_torch,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    bs = candidates.shape[0]
+    device = candidates.device
+    # Advance each rank's RNG exactly as in the unsplit path, but use rank 0's
+    # coins for every request even if another rank's stream has drifted.
+    coins = torch.empty(bs * (gamma + 1), dtype=torch.float32, device=device)
+    uniform_samples = coins[: bs * gamma].view(bs, gamma)
+    uniform_samples_final = coins[bs * gamma :]
+    uniform_samples.uniform_()
+    uniform_samples_final.uniform_()
+    group.broadcast(coins, src=0)
+    chunk = (bs + group.world_size - 1) // group.world_size
+    start = min(group.rank_in_group * chunk, bs)
+    end = min(start + chunk, bs)
+    # Columns: correct_len, bonus, cap_trim_lens; ranks past the batch send padding.
+    local = torch.zeros((chunk, 3), dtype=torch.int64, device=device)
+    if end > start:
+        correct_len, bonus, cap_trim_lens = _accept_sampling_rows(
+            start=start,
+            end=end,
+            candidates=candidates,
+            target_logits=target_logits,
+            draft_probs=draft_probs,
+            sampling_info=sampling_info,
+            draft_input=draft_input,
+            gamma=gamma,
+            verify_num_draft_tokens=verify_num_draft_tokens,
+            cutoff_verify_lens=cutoff_verify_lens,
+            block_verification=block_verification,
+            uniform_samples=uniform_samples,
+            uniform_samples_final=uniform_samples_final,
+            gather_bonus=gather_bonus,
+        )
+        local[: end - start, 0] = correct_len.to(torch.int64)
+        local[: end - start, 1] = bonus
+        local[: end - start, 2] = cap_trim_lens.to(torch.int64)
+    # Pre-allocated plain buffer + all_gather_into_tensor avoids symmetric-memory
+    # pool allocations on attn_tp_group, which can diverge across DP replicas.
+    gathered = torch.empty(
+        (chunk * group.world_size, 3), dtype=torch.int64, device=device
+    )
+    group.all_gather_into_tensor(gathered, local)
+    gathered = gathered[:bs]
+    # One fresh contiguous allocation per field, as the unsplit path returns:
+    # callers broadcast them (NCCL rejects strided views), some overwriting in place.
+    return (
+        gathered[:, 0].to(torch.int32, memory_format=torch.contiguous_format),
+        gathered[:, 1].clone(memory_format=torch.contiguous_format),
+        gathered[:, 2].to(torch.int32, memory_format=torch.contiguous_format),
+    )
 
 
 @triton.jit
@@ -345,39 +643,6 @@ def gather_two_level_bonus_triton(
     return out
 
 
-def accept_sampling_triton(
-    *,
-    candidates: torch.Tensor,
-    target_logits: torch.Tensor,
-    draft_probs: Optional[torch.Tensor] = None,
-    sampling_info,
-    draft_input: DFlashDraftInputV2,
-    gamma: int,
-    verify_num_draft_tokens: int,
-    cutoff_verify_lens: Optional[torch.Tensor] = None,
-    block_verification: bool = False,
-    sparse_draft_ids: Optional[torch.Tensor] = None,
-    sparse_draft_probs: Optional[torch.Tensor] = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
-        candidates=candidates,
-        target_logits=target_logits,
-        draft_probs=draft_probs,
-        sampling_info=sampling_info,
-        draft_input=draft_input,
-        gamma=gamma,
-        verify_num_draft_tokens=verify_num_draft_tokens,
-        cutoff_verify_lens=cutoff_verify_lens,
-        block_verification=block_verification,
-        sparse_draft_ids=sparse_draft_ids,
-        sparse_draft_probs=sparse_draft_probs,
-    )
-    bonus = gather_two_level_bonus_triton(
-        accept_index=accept_index, predicts=predicts, correct_len=correct_len
-    )
-    return correct_len, bonus, cap_trim_lens
-
-
 try:
     from flashinfer.sampling import softmax as _flashinfer_softmax
 except ImportError:
@@ -387,12 +652,31 @@ except ImportError:
 # Not sampling.softmax: the FlashInfer and Triton paths are not bitwise torch.softmax(x / t).
 class SoftmaxTemp:
     @classmethod
-    def execute(cls, *args, **kwargs) -> torch.Tensor:
-        if not inputs_on_cuda(*args, **kwargs):
-            return cls.torch(*args, **kwargs)
-        if _flashinfer_softmax is not None:
-            return cls.flashinfer(*args, **kwargs)
-        return cls.triton(*args, **kwargs)
+    def execute(
+        cls,
+        *,
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        rows_per_request: int,
+    ) -> torch.Tensor:
+        if not inputs_on_cuda(logits=logits, temperatures=temperatures):
+            return cls.torch(
+                logits=logits,
+                temperatures=temperatures,
+                rows_per_request=rows_per_request,
+            )
+        # FlashInfer takes float32 only.
+        if _flashinfer_softmax is not None and logits.dtype == torch.float32:
+            return cls.flashinfer(
+                logits=logits,
+                temperatures=temperatures,
+                rows_per_request=rows_per_request,
+            )
+        return cls.triton(
+            logits=logits,
+            temperatures=temperatures,
+            rows_per_request=rows_per_request,
+        )
 
     @classmethod
     def torch(
@@ -585,6 +869,8 @@ def softmax_temp_triton(
     assert bs * rows_per_request == num_rows, (
         f"num_rows {num_rows} not divisible by rows_per_request {rows_per_request}"
     )
+    if logits.stride(-1) != 1:
+        logits = logits.contiguous()
     temperatures = temperatures.reshape(bs).to(torch.float32).contiguous()
     out = torch.empty((num_rows, vocab), dtype=torch.float32, device=logits.device)
     if num_rows == 0:

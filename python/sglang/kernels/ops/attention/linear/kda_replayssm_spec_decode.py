@@ -47,6 +47,17 @@ KDA_FOLD_BLOCK_V_SM107 = 16
 KDA_FOLD_BLOCK_V_HIP = 32
 
 
+def _fold_launch_config() -> tuple[int, bool, int]:
+    """(block_v, transposed_tile, num_stages) of the fold launch on this arch."""
+    arch = current_arch()
+    if arch.hip:
+        # V-major tile: stride-1 K is the inner axis, so gfx950 loads 16 B vectors
+        return KDA_FOLD_BLOCK_V_HIP, True, 2
+    if arch.is_sm(10, 7):
+        return KDA_FOLD_BLOCK_V_SM107, False, 3
+    return KDA_FOLD_BLOCK_V, False, 3
+
+
 @triton.jit
 def kda_replayssm_exact_fold_kernel(
     h0,  # [num_slots, HV, V, K] fp32 checkpoint (folded in place)
@@ -298,13 +309,7 @@ def commit_kda_replayssm_spec(
     num_slots, HV, V, K = checkpoint_state.shape
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
-    arch = current_arch()
-    is_hip_arch = bool(arch.hip)
-    block_v = (
-        KDA_FOLD_BLOCK_V_HIP
-        if is_hip_arch
-        else (KDA_FOLD_BLOCK_V_SM107 if arch.is_sm(10, 7) else KDA_FOLD_BLOCK_V)
-    )
+    block_v, transposed_tile, num_stages = _fold_launch_config()
     BV = min(triton.next_power_of_2(V), block_v)
     grid = (triton.cdiv(V, BV), B, HV)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
@@ -355,9 +360,9 @@ def commit_kda_replayssm_spec(
         ring_indices=ssm_state_indices if ring_indices is None else ring_indices,
         stride_ring=0 if ring_indices is None else ring_indices.stride(0),
         SEPARATE_RING_INDEX=ring_indices is not None,
-        TRANSPOSED_TILE=is_hip_arch,
-        num_warps=2 if (is_hip_arch and BV >= 32) else 1,
-        num_stages=2 if is_hip_arch else 3,
+        TRANSPOSED_TILE=transposed_tile,
+        num_warps=2 if (transposed_tile and BV >= 32) else 1,
+        num_stages=num_stages,
     )
 
 
@@ -507,13 +512,7 @@ def commit_kda_replayssm_spec_all_layers(
     num_layers, num_slots, HV, V, K = checkpoint_state.shape
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
-    arch = current_arch()
-    is_hip_arch = bool(arch.hip)
-    block_v = (
-        KDA_FOLD_BLOCK_V_HIP
-        if is_hip_arch
-        else (KDA_FOLD_BLOCK_V_SM107 if arch.is_sm(10, 7) else KDA_FOLD_BLOCK_V)
-    )
+    block_v, transposed_tile, num_stages = _fold_launch_config()
     BV = min(triton.next_power_of_2(V), block_v)
     grid = (triton.cdiv(V, BV), B, HV * num_layers)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
@@ -567,9 +566,9 @@ def commit_kda_replayssm_spec_all_layers(
             USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
             NULL_BLOCK_ID=null_block_id,
             LAYER_CHUNKS=layer_chunks,
-            TRANSPOSED_TILE=is_hip_arch,
-            num_warps=2 if (is_hip_arch and BV >= 32) else 1,
-            num_stages=2 if is_hip_arch else 3,
+            TRANSPOSED_TILE=transposed_tile,
+            num_warps=2 if (transposed_tile and BV >= 32) else 1,
+            num_stages=num_stages,
         )
         return
     kda_replayssm_exact_fold_kernel[grid](
@@ -609,10 +608,10 @@ def commit_kda_replayssm_spec_all_layers(
         ring_indices=ssm_state_indices if ring_indices is None else ring_indices,
         stride_ring=0 if ring_indices is None else ring_indices.stride(0),
         SEPARATE_RING_INDEX=ring_indices is not None,
-        TRANSPOSED_TILE=is_hip_arch,
+        TRANSPOSED_TILE=transposed_tile,
         ONLY_TRACK_CROSSING=only_track_crossing,
-        num_warps=2 if (is_hip_arch and BV >= 32) else 1,
-        num_stages=2 if is_hip_arch else 3,
+        num_warps=2 if (transposed_tile and BV >= 32) else 1,
+        num_stages=num_stages,
     )
 
 
@@ -778,8 +777,14 @@ def commit_kda_replayssm_after_verify(
     ring_indices: torch.Tensor | None = None,
     pending_accept_len: torch.Tensor | None = None,
     lazy_start_layer: int = 0,
+    ssm_committed_in_verify: bool = False,
+    conv_raw_indices: bool = False,
 ) -> None:
     """Fold each layer's accepted window into `temporal` and roll back conv.
+
+    ``ssm_committed_in_verify``: the verify already updated `temporal` in place
+    (see the srt predicate ``kda_replayssm_verify_commits_in_place``), so only
+    the track snapshot is still due.
 
     Single commit entry point shared by the generic spec_utils commit and the
     dspark/dflash direct `update_mamba_state_after_mtp_verify` path. The SSM state
@@ -795,11 +800,24 @@ def commit_kda_replayssm_after_verify(
     """
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         fused_conv_window_scatter_with_mask,
+        track_ssm_states_all_layers,
     )
 
     L = spec_state.replayssm_rawv.shape[-2]
     num_k_heads = spec_state.replayssm_rawk.shape[2]
-    if pending_accept_len is not None and ring_indices is None:
+    if ssm_committed_in_verify:
+        if mamba_track_indices is not None and mamba_steps_to_track is not None:
+            # One-token verify: step 0 = snapshot, -1 = skip. Slots <= null_block_id
+            # (-1 padding) are skipped by check_freed_slots.
+            track_ssm_states_all_layers(
+                spec_state.temporal,
+                state_batch_indices,
+                mamba_steps_to_track == 0,
+                mamba_track_indices,
+                state_batch_indices.shape[0],
+                check_freed_slots=True,
+            )
+    elif pending_accept_len is not None and ring_indices is None:
         num_layers = spec_state.temporal.shape[0]
         sl = max(0, min(int(lazy_start_layer), num_layers))
         if sl > 0:
@@ -889,6 +907,7 @@ def commit_kda_replayssm_after_verify(
             state_batch_indices,
             last_correct_step_indices,
             src_indices_raw,
+            raw_indices=conv_raw_indices,
         )
         if mamba_track_indices is not None and mamba_steps_to_track is not None:
             fused_conv_window_scatter_with_mask(
@@ -897,4 +916,5 @@ def commit_kda_replayssm_after_verify(
                 mamba_track_indices,
                 mamba_steps_to_track,
                 src_indices_raw,
+                raw_indices=conv_raw_indices,
             )

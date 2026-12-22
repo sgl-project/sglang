@@ -116,17 +116,20 @@ class MlaContextKV:
                 return f"layer {i}'s RoPE differs from layer 0's"
         return None
 
+    def _project(self, positions, hidden):
+        n, L = hidden.shape[0], len(self.attns)
+        lat = F.linear(hidden, self.kv_a_weight).view(n, L, self.R + self.P)
+        pe = lat[..., self.R :].contiguous()
+        _, pe = self.rotary_emb(positions, torch.empty_like(pe), pe)
+        return lat, pe.view(n, L, self.P)
+
     def project_all(
         self, positions: torch.Tensor, hidden: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """(k_nope [L, n, 1, R] normalized, k_pe [L, n, 1, P] rotated); one RoPE head a layer."""
-        n, L, R, P = hidden.shape[0], len(self.attns), self.R, self.P
-        lat = F.linear(hidden, self.kv_a_weight).view(n, L, R + P)
-        k_nope = stacked_latent_rmsnorm(lat, self.norm_weight, self.eps)
-        k_pe = lat[..., R:].contiguous()
-        _, k_pe = self.rotary_emb(positions, torch.empty_like(k_pe), k_pe)
-        k_pe = k_pe.view(n, L, P).transpose(0, 1).contiguous()
-        return k_nope.unsqueeze(2), k_pe.unsqueeze(2)
+        """Return normalized latents and rotated keys in layer-major order."""
+        lat, pe = self._project(positions, hidden)
+        nope = stacked_latent_rmsnorm(lat, self.norm_weight, self.eps)
+        return nope.unsqueeze(2), pe.transpose(0, 1).contiguous().unsqueeze(2)
 
     def write(
         self,

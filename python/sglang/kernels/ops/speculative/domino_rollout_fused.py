@@ -7,26 +7,40 @@ SiLU-and-mul as an epilogue; ``corrector_residual`` is the down projection; the
 two attentions are unchanged. ``corrector_head_correction`` is the output head's
 input for a slot.
 
-Coverage: CUDA, BF16 streams of at most ``MAX_ROWS`` rows and a power-of-two
+Coverage: BF16 streams of at most ``MAX_TILED_ROWS`` rows and a power-of-two
 width in [``MIN_WIDTH``, ``MAX_WIDTH``]. Sums accumulate in FP32 and round to BF16
 where the unfused ops store, but in another order than their GEMMs, so a result
 can differ from theirs in the last BF16 place.
 """
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
 
-# Row tile held by each program along axis 1; 2D grid covers up to MAX_ROWS
-# (256 requests of 2 streams) while keeping rows <= 16 identical to 1D launch.
-_TILE_ROWS = 16
-MAX_ROWS = 512
+# Automatic dispatch covers one tile. AgentX can opt into a grid of tiles
+# for up to 256 requests (two streams each).
+MAX_ROWS = 16
+_TILE_ROWS = MAX_ROWS
+MAX_TILED_ROWS = 512
 # The GEMM tiles are 64 wide.
 MIN_WIDTH = 64
 # A program holds the whole [MAX_ROWS, width] residual: at width 1024 it no longer
 # fits a launch's shared memory.
 MAX_WIDTH = 512
 _K_TILE = 64
+# At width 512 the residual norm-GEMM needs up to 139,232 B of shared memory.
+_WIDE_WIDTH = 512
+_WIDE_SHARED_MEM = 136 * 1024
+
+
+@functools.cache
+def max_width(device_index: int) -> int:
+    """The widest streams the launches cover on a GPU."""
+    properties = triton.runtime.driver.active.utils.get_device_properties(device_index)
+    shared_mem = properties["max_shared_mem"]
+    return _WIDE_WIDTH if shared_mem >= _WIDE_SHARED_MEM else _WIDE_WIDTH // 2
 
 
 @triton.jit
@@ -223,8 +237,10 @@ def _cand_scores_bf16_kernel(
 def _check_streams(x: torch.Tensor) -> tuple[int, int]:
     rows, width = x.shape
     assert x.is_cuda and x.is_contiguous() and x.dtype == torch.bfloat16
-    assert 0 < rows <= MAX_ROWS, rows
-    assert MIN_WIDTH <= width <= MAX_WIDTH and width & (width - 1) == 0, width
+    assert 0 < rows <= MAX_TILED_ROWS, rows
+    assert (
+        MIN_WIDTH <= width <= max_width(x.device.index) and width & (width - 1) == 0
+    ), width
     return rows, width
 
 

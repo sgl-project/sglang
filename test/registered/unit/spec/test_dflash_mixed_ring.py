@@ -74,6 +74,7 @@ class TestMixedRing(unittest.TestCase):
         w.corrector_context = object.__new__(CorrectorContext)
         w.corrector_context.ring = _ring(256, 1, 0, 5)
         w._mla_context_kv.return_value = None
+        w._split_target_hidden.side_effect = lambda hidden: (hidden, None)
 
         def target(b, **kwargs):
             self.assertEqual(
@@ -83,7 +84,7 @@ class TestMixedRing(unittest.TestCase):
             if b.aux_keep_indices is not None:
                 hidden = hidden.index_select(0, b.aux_keep_indices)
             return SimpleNamespace(
-                logits_output=SimpleNamespace(hidden_states=hidden),
+                logits_output=SimpleNamespace(hidden_states=hidden, mm_input_embeds=None),
                 next_token_ids=torch.zeros(4, dtype=torch.long),
                 iteration_ids=None,
             )

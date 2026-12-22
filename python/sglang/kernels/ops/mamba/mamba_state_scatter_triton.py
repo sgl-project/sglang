@@ -225,6 +225,35 @@ def track_mamba_states_if_needed(
     )
 
 
+def track_ssm_states_all_layers(
+    ssm_states_pool: torch.Tensor,
+    cache_indices: torch.Tensor,
+    mamba_track_mask: torch.Tensor,
+    mamba_track_indices: torch.Tensor,
+    batch_size: int,
+    check_freed_slots: bool = False,
+):
+    """`track_mamba_states_all_layers` for the SSM pool only.
+
+    Zero conv numel per row gives the kernel no conv chunks, so only SSM work
+    items run. `ssm_states_pool` also stands in for the unused conv pointer.
+    """
+    _launch_track_mamba_states(
+        ssm_states_pool,
+        ssm_states_pool,
+        cache_indices,
+        mamba_track_mask,
+        mamba_track_indices,
+        batch_size,
+        ssm_states_pool.shape[0],
+        (0, 0),
+        (ssm_states_pool.stride(0), ssm_states_pool.stride(1)),
+        0,
+        ssm_states_pool[0, 0].numel(),
+        check_freed_slots,
+    )
+
+
 @triton.jit
 def _fused_mamba_state_scatter_with_mask_kernel(
     src_ptr,
@@ -271,14 +300,12 @@ def _fused_mamba_state_scatter_with_mask_kernel(
 
     src_idx = tl.load(src_indices_raw_ptr + pid_req).to(tl.int64)
 
-    # Bounds check to avoid illegal memory access
-    if not (
-        (dst_idx >= 0)
-        & (dst_idx < dst_req_size)
-        & (src_idx >= 0)
-        & (src_idx < src_req_size)
-        & (step_idx < src_step_size)
-    ):
+    # Separate bounds checks also lower safely on the HGGC Triton backend.
+    if dst_idx < 0 or dst_idx >= dst_req_size:
+        return
+    if src_idx < 0 or src_idx >= src_req_size:
+        return
+    if step_idx >= src_step_size:
         return
 
     # Compute base offsets
@@ -295,14 +322,8 @@ def _fused_mamba_state_scatter_with_mask_kernel(
     mask = offsets < elem_per_entry
 
     # Load from source and store to destination
-    data = tl.load(src_ptr + src_offset + offsets, mask=mask)
+    data = tl.load(src_ptr + src_offset + offsets, mask=mask, other=0.0)
     tl.store(dst_ptr + dst_offset + offsets, data, mask=mask)
-
-
-# The conv-window scatter reads its int32 / int64 index tensors as they are and its
-# scratch rows implicitly: no int32 copies and no arange ahead of the launch.
-# backend-specific: the same rows land either way; only verified on ROCm so far.
-_RAW_INDICES = torch.version.hip is not None
 
 
 def _is_raw_index(indices: torch.Tensor | None) -> bool:
@@ -472,13 +493,11 @@ def _fused_conv_window_scatter_with_mask_kernel(
     else:
         src_idx = tl.load(src_indices_raw_ptr + pid_req).to(tl.int64)
 
-    if not (
-        (dst_idx >= 0)
-        & (dst_idx < dst_req_size)
-        & (src_idx >= 0)
-        & (src_idx < src_req_size)
-        & (step_idx < src_step_size)
-    ):
+    if dst_idx < 0 or dst_idx >= dst_req_size:
+        return
+    if src_idx < 0 or src_idx >= src_req_size:
+        return
+    if step_idx >= src_step_size:
         return
 
     start = pid_block * BLOCK_SIZE
@@ -509,6 +528,7 @@ def fused_conv_window_scatter_with_mask(
     dst_indices_raw: torch.Tensor,  # [total_requests]
     step_indices_raw: torch.Tensor,  # [total_requests], entry >= 0 means valid
     src_indices_raw: torch.Tensor | None = None,  # [total_requests]
+    raw_indices: bool = False,
 ):
     """Conv-window variant of :func:`fused_mamba_state_scatter_with_mask`.
 
@@ -518,6 +538,10 @@ def fused_conv_window_scatter_with_mask(
     ``(dim, win)`` elements through the view's strides instead of flat-copying.
     ``dst`` (the real conv-state pool) is the usual contiguous
     ``[layers, cache, dim, K-1]``.
+
+    ``raw_indices`` lets the kernel read 1-D contiguous int32 / int64 indices
+    without the int32 copies and the scratch-row ``arange``; it is verified on
+    ROCm only, so callers set it there.
     """
     total_requests = step_indices_raw.shape[0]
     if total_requests == 0 or dst.numel() == 0:
@@ -558,12 +582,13 @@ def fused_conv_window_scatter_with_mask(
     _require_entry_contiguous(dst, 2, "fused_conv_window_scatter_with_mask")
 
     src_is_row = False
-    if _RAW_INDICES and all(
+    if raw_indices and all(
         _is_raw_index(t) for t in (dst_indices_raw, step_indices_raw, src_indices_raw)
     ):
         # the kernel widens whatever integer type it loads
         src_is_row = src_indices_raw is None
         if src_is_row:
+            # unread with SRC_IS_ROW; the kernel only needs a valid pointer
             src_indices_raw = step_indices_raw
         elif src_indices_raw.shape != step_indices_raw.shape:
             raise ValueError(
@@ -830,6 +855,7 @@ def scatter_mamba_states_after_mtp_verify(
     mamba_steps_to_track: torch.Tensor | None,
     src_indices_raw: torch.Tensor | None = None,
     skip_ssm: bool = False,
+    conv_raw_indices: bool = False,
 ) -> None:
     """Scatter per-step verify states (ssm + all conv types) into the
     persistent caches, plus the interval-crossing track slots.
@@ -864,6 +890,7 @@ def scatter_mamba_states_after_mtp_verify(
         mamba_track_indices,
         mamba_steps_to_track,
         src_indices_raw,
+        raw_indices=conv_raw_indices,
     )
 
 
@@ -874,6 +901,7 @@ def scatter_conv_windows_after_mtp_verify(
     mamba_track_indices: torch.Tensor | None,
     mamba_steps_to_track: torch.Tensor | None,
     src_indices_raw: torch.Tensor | None = None,
+    raw_indices: bool = False,
 ) -> None:
     pairs = [
         (conv, window)
@@ -902,6 +930,7 @@ def scatter_conv_windows_after_mtp_verify(
             state_indices_tensor,
             last_correct_step_indices,
             src_indices_raw,
+            raw_indices=raw_indices,
         )
     if mamba_track_indices is not None:
         for conv_states, intermediate_conv_window_cache in pairs:
@@ -911,6 +940,7 @@ def scatter_conv_windows_after_mtp_verify(
                 mamba_track_indices,
                 mamba_steps_to_track,
                 src_indices_raw,
+                raw_indices=raw_indices,
             )
 
 

@@ -194,8 +194,7 @@ def conv_applies(
     num_groups: int,
     any_num_groups: bool = False,
 ) -> bool:
-    """Whether the fused kernels cover this convolution (power-of-two group size, BF16 rows, and a
-    power-of-two group count unless ``any_num_groups``)."""
+    """Whether the fused kernels cover this convolution (power-of-two group size, BF16 rows; `any_num_groups` lifts the power-of-two group count)."""
     h = hidden_states.shape[-1]
     group_size = h // num_groups
     return (

@@ -5,11 +5,11 @@
 // written once and read twice. Here the same scores are filtered while they are still in
 // registers:
 //
-//   1. score_kernel<RPW, false>  scores a strided sample of each row's keys (dense, small).
-//   2. sample_threshold_kernel   sets a per-row threshold T from that sample, low enough that
-//                                the row's top-k all reach it (`sigmas`).
-//   3. score_kernel<RPW, true>   scores every key and keeps (position, score) with score >= T.
-//   4. candidate_topk_kernel     selects the exact top-k of the kept candidates.
+//   1. score_kernel<RPW, false, kFma>  scores a strided sample of each row's keys (dense, small).
+//   2. sample_threshold_kernel         sets a per-row threshold T from that sample, low enough that
+//                                      the row's top-k all reach it (`sigmas`).
+//   3. score_kernel<RPW, true, kFma>   scores every key and keeps (position, score) with score >= T.
+//   4. candidate_topk_kernel           selects the exact top-k of the kept candidates.
 //
 // A row whose candidates do not contain its top-k (fewer than k reached T) or do not fit its
 // slab is redone by its select block: the same select over every key of the row, rescoring
@@ -21,11 +21,13 @@
 // SIMD fed to the end of the launch, where a few long ones leave a tail.
 //
 // The scores are bit-identical to the FlyDSL mfma32x32x64 fp8_mqa_logits kernel: the same
-// scaled MFMA per (64 dims, 32 heads x 32 keys), then per lane
-//   s = relu(a[0]) w[0]; s = s + relu(a[j]) w[j] (j = 1..15); s = s * key_scale
-// and logit = s(heads 0-3, 8-11, ..) + s(heads 4-7, 12-15, ..) across the two lane halves.
-// No FMA contraction and no reordering: build with -ffp-contract=off (-fno-honor-nans only
-// drops the NaN quieting ahead of each relu).
+// scaled MFMA per (64 dims, 32 heads x 32 keys), then per lane a head sum that AITER builds
+// fast-math, so its rounding is whatever the FlyDSL compiler emits (kFma):
+//   false: s = relu(a[0]) w[0]; s = s + relu(a[j]) w[j] (j = 1..15)
+//   true:  s = relu(a[1]) w[1]; s = fma(relu(a[j]), w[j], s) (j = 0, 2, 3, .., 15)
+// then s = s * key_scale and logit = s(heads 0-3, 8-11, ..) + s(heads 4-7, 12-15, ..) across
+// the two lane halves. Nothing else is contracted or reordered: build with -ffp-contract=off
+// (-fno-honor-nans only drops the NaN quieting ahead of each relu).
 //
 // Selection order is (score descending, position ascending), so equal scores at the k-th
 // place resolve to the lowest positions: the selected set is a function of the inputs. The
@@ -41,6 +43,7 @@
 #include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <hip/hip_runtime.h>
 #include <tvm/ffi/container/tensor.h>
@@ -89,29 +92,6 @@ __device__ __forceinline__ float xor32(float x, int lane) {
   return __builtin_bit_cast(float, (lane & 32) ? r[0] : r[1]);
 }
 
-__device__ __forceinline__ uint32_t wave_inclusive_sum(uint32_t lane, uint32_t v) {
-#pragma unroll
-  for (uint32_t o = 1; o < 64; o <<= 1) {
-    const uint32_t n = __shfl_up(v, o, 64);
-    if (lane >= o) v += n;
-  }
-  return v;
-}
-
-__device__ __forceinline__ uint32_t wave_min(uint32_t v) {
-#pragma unroll
-  for (uint32_t o = 32; o >= 1; o >>= 1)
-    v = min(v, static_cast<uint32_t>(__shfl_xor(v, o, 64)));
-  return v;
-}
-
-__device__ __forceinline__ uint32_t wave_max(uint32_t v) {
-#pragma unroll
-  for (uint32_t o = 32; o >= 1; o >>= 1)
-    v = max(v, static_cast<uint32_t>(__shfl_xor(v, o, 64)));
-  return v;
-}
-
 // The bin b of hist[0, 256) with above(b) < want <= above(b) + hist[b], above(b) the count
 // in the bins over b, by the first Threads (64 to 256) threads of the block, 256 / Threads
 // bins each. The caller synchronises on `hist` before and on the results after.
@@ -130,7 +110,7 @@ find_bin(const uint32_t* hist, uint32_t* scratch, uint32_t want, uint32_t* out_b
     local[b] = on ? hist[tx * kPer + b] : 0u;
     mine += local[b];
   }
-  const uint32_t incl = wave_inclusive_sum(lane, mine);
+  const uint32_t incl = device::warp::inclusive_sum<64>(mine, lane);
   if (on && lane == 63) scratch[wave] = incl;
   __syncthreads();
   if (on) {
@@ -207,16 +187,26 @@ __device__ __forceinline__ f32x16 mfma_fp8(const V8& a, const V8& b, f32x16 c) {
 
 // The row's score of the lane's key from its 32 x 32 accumulator tile: FlyDSL's rounding
 // order, see the top of the file. Both lanes of a key (lane, lane ^ 32) return it.
+template <bool kFma>
 __device__ __forceinline__ float lane_score(const f32x16& acc, const f32x2* w, float scale, int lane) {
 #pragma clang fp contract(off)
-  // pairs so the products are packed multiplies (v_pk_mul_f32); the sum stays in element order
   float s = 0.f;
+  if constexpr (kFma) {
+    // FlyDSL's order: v_mul_f32 of element 1, then v_fmac_f32 of elements 0, 2, 3, .., 15
+    s = fmaxf(acc[1], 0.f) * w[0][1];
+    s = fmaf(fmaxf(acc[0], 0.f), w[0][0], s);
 #pragma unroll
-  for (int m = 0; m < 8; ++m) {
-    const f32x2 pair = {fmaxf(acc[2 * m], 0.f), fmaxf(acc[2 * m + 1], 0.f)};
-    const f32x2 p = pair * w[m];
-    s = m == 0 ? p[0] : s + p[0];
-    s = s + p[1];
+    for (int j = 2; j < 16; ++j)
+      s = fmaf(fmaxf(acc[j], 0.f), w[j / 2][j % 2], s);
+  } else {
+    // pairs so the products are packed multiplies (v_pk_mul_f32); the sum stays in element order
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      const f32x2 pair = {fmaxf(acc[2 * m], 0.f), fmaxf(acc[2 * m + 1], 0.f)};
+      const f32x2 p = pair * w[m];
+      s = m == 0 ? p[0] : s + p[0];
+      s = s + p[1];
+    }
   }
   s = s * scale;
   return s + xor32(s, lane);
@@ -227,7 +217,7 @@ __device__ __forceinline__ float lane_score(const f32x16& acc, const f32x2* w, f
 //   FILTER false: sample[row, j] = score for the row's slots (stride > 1: the sample).
 //   FILTER true:  stride 1; (position - ks[row], score) with score >= thr[row] is appended to
 //                 the row's slab, cnt[row] counts them (past kCandCap too). cnt starts at 0.
-template <int RPW, bool FILTER>
+template <int RPW, bool FILTER, bool kFma>
 __global__ __launch_bounds__(64) void score_kernel(
     const uint8_t* __restrict__ q,
     const uint8_t* __restrict__ kv,
@@ -320,7 +310,7 @@ __global__ __launch_bounds__(64) void score_kernel(
       }
 #pragma unroll
       for (int r = 0; r < RPW; ++r) {
-        const float v = lane_score(acc[r], ops[r].w, sc, lane);
+        const float v = lane_score<kFma>(acc[r], ops[r].w, sc, lane);
         const bool in_window = (g == 0) && (col >= rs[r]) && (col < re[r]);
         if constexpr (FILTER) {
           const bool hit = in_window && (v >= t_row[r]);
@@ -354,10 +344,12 @@ __global__ __launch_bounds__(64) void score_kernel(
 
 // thr[row] = a score at or under the j-th largest of the row's sample scores (slots
 // ceil(ks / stride) up to ceil(ke / stride)) and over every sample score below it by more
-// than 2^-16 of the row's key range; -inf when the sample is too small to set one. Zeroes
-// cnt[row]. A sample is expected to hold m = topk / stride of the row's top-k; the j-th
-// largest sample is above the k-th largest key only if fewer than m of the j land in the
-// top-k, so j is `sigmas` standard deviations over m: j - sigmas * sqrt(j) = m.
+// than 2^-16 of the row's key range; -inf when the sample is too small to set one, and +inf
+// for a row of at most topk keys, which then appends nothing and the select gives every key
+// (repair_row) without scoring them. Zeroes cnt[row]. A sample is expected to hold
+// m = topk / stride of the row's top-k; the j-th largest sample is above the k-th largest
+// key only if fewer than m of the j land in the top-k, so j is `sigmas` standard
+// deviations over m: j - sigmas * sqrt(j) = m.
 //
 // Two radix-256 rounds from the highest key bit that varies within the row: digits above
 // it would put every score in one bin (and every LDS atomic on one address).
@@ -409,8 +401,8 @@ __global__ __launch_bounds__(kThrThreads) void sample_threshold_kernel(
     lo_key = min(lo_key, key);
     hi_key = max(hi_key, key);
   }
-  lo_key = wave_min(lo_key);
-  hi_key = wave_max(hi_key);
+  lo_key = device::warp::reduce_min<64>(lo_key);
+  hi_key = device::warp::reduce_max<64>(hi_key);
   if ((tx & 63) == 0) {
     atomicMin(&s_min, lo_key);
     atomicMax(&s_max, hi_key);
@@ -475,7 +467,7 @@ struct ScoreInputs {
 // The select of candidate_topk_kernel over every key of the row's window instead of its
 // candidates: each wave rescores its share of the tiles once for the key range and once per
 // radix round. A row of at most topk keys gets them all, then -1.
-template <int Threads>
+template <int Threads, bool kFma>
 __device__ __forceinline__ void
 repair_row(SelectSmem& s, const ScoreInputs& in, int row, int32_t base, int32_t* __restrict__ o, int topk) {
 #pragma clang fp contract(off)
@@ -499,7 +491,7 @@ repair_row(SelectSmem& s, const ScoreInputs& in, int row, int32_t base, int32_t*
       load_tile(b0, b1, sc, in.kv, in.kscale, t, 1, in.n_kv, lane);
       const f32x16 zero = {};
       const f32x16 acc = mfma_fp8(ops.qa[1], b1, mfma_fp8(ops.qa[0], b0, zero));
-      const float v = lane_score(acc, ops.w, sc, lane);
+      const float v = lane_score<kFma>(acc, ops.w, sc, lane);
       const int col = t * kTile + (lane & 31);
       const uint64_t c = (static_cast<uint64_t>(order_key32(v)) << 32) | static_cast<uint32_t>(~(col - rs));
       op(c, lane < 32 && col >= rs && col < re);
@@ -519,8 +511,8 @@ repair_row(SelectSmem& s, const ScoreInputs& in, int row, int32_t base, int32_t*
       k_max = max(k_max, static_cast<uint32_t>(c >> 32));
     }
   });
-  k_min = wave_min(k_min);
-  k_max = wave_max(k_max);
+  k_min = device::warp::reduce_min<64>(k_min);
+  k_max = device::warp::reduce_max<64>(k_max);
   if (lane == 0) {
     atomicMin(&s.min_hi, k_min);
     atomicMax(&s.max_hi, k_max);
@@ -567,7 +559,7 @@ repair_row(SelectSmem& s, const ScoreInputs& in, int row, int32_t base, int32_t*
 // highest bit that varies among the row's candidates down, until the candidates still in
 // play are exactly the ones wanted: positions are distinct, so at bit 0 at the latest, and
 // with distinct scores after two or three rounds.
-template <int kSelThreads>
+template <int kSelThreads, bool kFma>
 __global__ __launch_bounds__(kSelThreads) void candidate_topk_kernel(
     const uint64_t* __restrict__ cand,
     const uint32_t* __restrict__ cnt,
@@ -583,7 +575,7 @@ __global__ __launch_bounds__(kSelThreads) void candidate_topk_kernel(
 
   const uint32_t total = cnt[row];
   if (needs_repair(total, topk)) {
-    repair_row<kSelThreads>(s, in, row, base, o, topk);
+    repair_row<kSelThreads, kFma>(s, in, row, base, o, topk);
     return;
   }
   if (tx == 0) {
@@ -606,8 +598,8 @@ __global__ __launch_bounds__(kSelThreads) void candidate_topk_kernel(
     k_min = min(k_min, key);
     k_max = max(k_max, key);
   }
-  k_min = wave_min(k_min);
-  k_max = wave_max(k_max);
+  k_min = device::warp::reduce_min<64>(k_min);
+  k_max = device::warp::reduce_max<64>(k_max);
   if ((tx & 63) == 0) {
     atomicMin(&s.min_hi, k_min);
     atomicMax(&s.max_hi, k_max);
@@ -658,7 +650,7 @@ inline auto is_fp8_e4m3fn(DLDataType dtype) -> bool {
 
 }  // namespace prefill_filter_topk_hip_detail
 
-template <int RPW>
+template <int RPW, bool kFma>
 struct PrefillFilterTopkHip {
   static void check_inputs(
       const tvm::ffi::TensorView q,
@@ -677,12 +669,19 @@ struct PrefillFilterTopkHip {
         kv.ndim() == 2 && kv.size(1) == kDim && kv.is_contiguous() && is_fp8_e4m3fn(kv.dtype()),
         "kv must be a dense fp8 e4m3fn [keys, 128]");
     RuntimeCheck(kv.size(0) >= 1 && kv.size(0) < (int64_t{1} << 24), "kv must hold 1 to 2^24 - 1 keys");
-    RuntimeCheck(kscale.ndim() == 1 && kscale.size(0) == kv.size(0) && kscale.is_contiguous(), "one scale per key");
     RuntimeCheck(
-        weights.ndim() == 2 && weights.size(0) == rows && weights.size(1) == kHeads && weights.is_contiguous(),
-        "weights must be a dense [rows, 32]");
-    RuntimeCheck(ks.ndim() == 1 && ks.size(0) == rows && ks.is_contiguous(), "one window start per row");
-    RuntimeCheck(ke.ndim() == 1 && ke.size(0) == rows && ke.is_contiguous(), "one window end per row");
+        kscale.ndim() == 1 && kscale.size(0) == kv.size(0) && kscale.is_contiguous() && is_type<float>(kscale.dtype()),
+        "kscale must be one fp32 scale per key");
+    RuntimeCheck(
+        weights.ndim() == 2 && weights.size(0) == rows && weights.size(1) == kHeads && weights.is_contiguous() &&
+            is_type<float>(weights.dtype()),
+        "weights must be a dense fp32 [rows, 32]");
+    RuntimeCheck(
+        ks.ndim() == 1 && ks.size(0) == rows && ks.is_contiguous() && is_type<int32_t>(ks.dtype()),
+        "ks must be one int32 window start per row");
+    RuntimeCheck(
+        ke.ndim() == 1 && ke.size(0) == rows && ke.is_contiguous() && is_type<int32_t>(ke.dtype()),
+        "ke must be one int32 window end per row");
   }
 
   // sample[row, j] = score of key j * stride for the row's window
@@ -703,12 +702,12 @@ struct PrefillFilterTopkHip {
     RuntimeCheck(stride >= 1 && splits >= 1, "stride and splits must be positive");
     // the last tile is written whole
     RuntimeCheck(
-        sample.ndim() == 2 && sample.size(0) == rows && sample.stride(1) == 1 &&
+        sample.ndim() == 2 && sample.size(0) == rows && sample.stride(1) == 1 && is_type<float>(sample.dtype()) &&
             sample.size(1) >= ((n_kv + stride - 1) / stride + kTile - 1) / kTile * kTile,
-        "sample must be [rows, at least the slots of whole tiles]");
+        "sample must be fp32 [rows, at least the slots of whole tiles]");
     if (rows == 0) return;
     LaunchKernel(static_cast<uint32_t>((rows + RPW - 1) / RPW * splits), 64, q.device())(
-        score_kernel<RPW, false>,
+        score_kernel<RPW, false, kFma>,
         static_cast<const uint8_t*>(q.data_ptr()),
         static_cast<const uint8_t*>(kv.data_ptr()),
         static_cast<const float*>(kscale.data_ptr()),
@@ -743,15 +742,20 @@ struct PrefillFilterTopkHip {
     using namespace prefill_filter_topk_hip_detail;
     check_inputs(q, kv, kscale, weights, ks, ke);
     const int64_t rows = q.size(0);
-    RuntimeCheck(thr.ndim() == 1 && thr.size(0) == rows && thr.is_contiguous(), "one threshold per row");
     RuntimeCheck(
-        cand.ndim() == 2 && cand.size(0) == rows && cand.size(1) == kCandCap && cand.is_contiguous(),
-        "cand must be a dense [rows, 8192]");
-    RuntimeCheck(cnt.ndim() == 1 && cnt.size(0) == rows && cnt.is_contiguous(), "one count per row");
+        thr.ndim() == 1 && thr.size(0) == rows && thr.is_contiguous() && is_type<float>(thr.dtype()),
+        "thr must be one fp32 threshold per row");
+    RuntimeCheck(
+        cand.ndim() == 2 && cand.size(0) == rows && cand.size(1) == kCandCap && cand.is_contiguous() &&
+            is_type<int64_t>(cand.dtype()),
+        "cand must be a dense int64 [rows, 8192]");
+    RuntimeCheck(
+        cnt.ndim() == 1 && cnt.size(0) == rows && cnt.is_contiguous() && is_type<int32_t>(cnt.dtype()),
+        "cnt must be one int32 count per row");
     RuntimeCheck(splits >= 1, "splits must be positive");
     if (rows == 0) return;
     LaunchKernel(static_cast<uint32_t>((rows + RPW - 1) / RPW * splits), 64, q.device())(
-        score_kernel<RPW, true>,
+        score_kernel<RPW, true, kFma>,
         static_cast<const uint8_t*>(q.data_ptr()),
         static_cast<const uint8_t*>(kv.data_ptr()),
         static_cast<const float*>(kscale.data_ptr()),
@@ -770,7 +774,7 @@ struct PrefillFilterTopkHip {
   }
 };
 
-template <int THR, int SEL>
+template <int THR, int SEL, bool kFma>
 struct PrefillFilterTopkSelectHip {
   static void threshold(
       const tvm::ffi::TensorView sample,
@@ -785,10 +789,16 @@ struct PrefillFilterTopkSelectHip {
     using namespace host;
     using namespace prefill_filter_topk_hip_detail;
     const int64_t rows = thr.size(0);
-    RuntimeCheck(sample.ndim() == 2 && sample.size(0) == rows && sample.stride(1) == 1, "one sample row per row");
+    RuntimeCheck(
+        sample.ndim() == 2 && sample.size(0) == rows && sample.stride(1) == 1 && is_type<float>(sample.dtype()),
+        "sample must be one fp32 row per row");
     RuntimeCheck(sample.size(1) >= (n_kv + stride - 1) / stride, "sample must cover every slot");
-    RuntimeCheck(ks.size(0) == rows && ke.size(0) == rows, "one window per row");
-    RuntimeCheck(cnt.ndim() == 1 && cnt.size(0) == rows && cnt.is_contiguous(), "one count per row");
+    RuntimeCheck(
+        ks.size(0) == rows && ke.size(0) == rows && is_type<int32_t>(ks.dtype()) && is_type<int32_t>(ke.dtype()),
+        "ks / ke must be one int32 window per row");
+    RuntimeCheck(
+        cnt.ndim() == 1 && cnt.size(0) == rows && cnt.is_contiguous() && is_type<int32_t>(cnt.dtype()),
+        "cnt must be one int32 count per row");
     RuntimeCheck(stride >= 1 && topk >= 1, "stride and topk must be positive");
     if (rows == 0) return;
     LaunchKernel(static_cast<uint32_t>(rows), THR, thr.device())(
@@ -818,23 +828,30 @@ struct PrefillFilterTopkSelectHip {
       const tvm::ffi::TensorView out) {
     using namespace host;
     using namespace prefill_filter_topk_hip_detail;
-    PrefillFilterTopkHip<1>::check_inputs(q, kv, kscale, weights, ks, ke);
+    PrefillFilterTopkHip<1, kFma>::check_inputs(q, kv, kscale, weights, ks, ke);
     const int64_t rows = q.size(0);
     RuntimeCheck(
-        cand.ndim() == 2 && cand.size(0) == rows && cand.size(1) == kCandCap && cand.is_contiguous(),
-        "cand must be a dense [rows, 8192]");
-    RuntimeCheck(cnt.ndim() == 1 && cnt.size(0) == rows && cnt.is_contiguous(), "one count per row");
+        cand.ndim() == 2 && cand.size(0) == rows && cand.size(1) == kCandCap && cand.is_contiguous() &&
+            is_type<int64_t>(cand.dtype()),
+        "cand must be a dense int64 [rows, 8192]");
     RuntimeCheck(
-        out.ndim() == 2 && out.size(0) == rows && out.is_contiguous() && out.size(1) >= 1 && out.size(1) <= kCandCap,
-        "out must be a dense [rows, topk]");
+        cnt.ndim() == 1 && cnt.size(0) == rows && cnt.is_contiguous() && is_type<int32_t>(cnt.dtype()),
+        "cnt must be one int32 count per row");
+    RuntimeCheck(
+        out.ndim() == 2 && out.size(0) == rows && out.is_contiguous() && out.size(1) >= 1 && out.size(1) <= kCandCap &&
+            is_type<int32_t>(out.dtype()),
+        "out must be a dense int32 [rows, topk]");
     const int32_t* offsets_ptr = nullptr;
     if (offsets.has_value()) {
-      RuntimeCheck(offsets.value().size(0) >= rows && offsets.value().is_contiguous(), "one output offset per row");
+      RuntimeCheck(
+          offsets.value().size(0) >= rows && offsets.value().is_contiguous() &&
+              is_type<int32_t>(offsets.value().dtype()),
+          "offsets must be one int32 output offset per row");
       offsets_ptr = static_cast<const int32_t*>(offsets.value().data_ptr());
     }
     if (rows == 0) return;
     LaunchKernel(static_cast<uint32_t>(rows), SEL, out.device())(
-        candidate_topk_kernel<SEL>,
+        candidate_topk_kernel<SEL, kFma>,
         static_cast<const uint64_t*>(cand.data_ptr()),
         static_cast<const uint32_t*>(cnt.data_ptr()),
         offsets_ptr,
