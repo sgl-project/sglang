@@ -53,7 +53,7 @@ def _int_exact_problems(cfg: Any, hf_text_config: Any) -> List[str]:
         problems.append("PD disaggregation (the KV scales live outside the pool)")
     if any((getattr(hf_text_config, key, None) or 0) > 0 for key in _MOE_EXPERT_KEYS):
         problems.append("a mixture-of-experts model (its experts would run in bf16)")
-    if getattr(hf_text_config, "tie_word_embeddings", False):
+    if hf_text_config.tie_word_embeddings:
         problems.append(
             "tied input / output embeddings (the LM head would run in bf16)"
         )
