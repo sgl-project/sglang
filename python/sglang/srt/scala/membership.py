@@ -441,36 +441,22 @@ class MembershipLedger:
         self,
         batch: ScheduleBatch,
         *,
-        decode: bool,
-        track_mask: Optional[Sequence[bool]] = None,
-        track_positions: Optional[Sequence[int]] = None,
+        track_mask: Optional[Sequence[bool]],
+        track_positions: Optional[Sequence[int]],
     ) -> tuple[int, ...]:
-        """Ping-pong checkpoint slots the KDA kernels write during this unit.
-
-        Prefill: the requests SGLang's own track mask selects, at the ping-pong
-        position each entry captured.  Decode: a step landing on the track
-        interval (lengths after this token), SGLang's ``mamba_track_mask`` rule.
-        """
+        """Write back only the checkpoint destinations selected for this launch."""
         if not self.track_request_slots or self.mamba_cache_chunk_size == 0:
             return ()
+        if track_mask is None:
+            return ()
         pool = batch.req_to_token_pool
-        slots: set[int] = set()
-        if decode:
-            for req, seq_len in zip(batch.reqs, batch.seq_lens_cpu.tolist()):
-                if (int(seq_len) + 1) % self.mamba_track_interval == 0:
-                    slots.add(
-                        pool.get_scala_mamba_track_slot(
-                            req.kv.req_pool_idx, req.kv.mamba_next_track_idx
-                        )
-                    )
-        else:
+        slots = {
+            pool.get_scala_mamba_track_slot(req.kv.req_pool_idx, position)
             for req, tracked, position in zip(
                 batch.reqs, track_mask, track_positions, strict=True
-            ):
-                if tracked:
-                    slots.add(
-                        pool.get_scala_mamba_track_slot(req.kv.req_pool_idx, position)
-                    )
+            )
+            if tracked
+        }
         return tuple(sorted(slots))
 
     def extend_snapshot(
@@ -554,19 +540,19 @@ class MembershipLedger:
         )
 
     def decode_snapshot(self, batch: ScheduleBatch) -> MembershipSnapshot:
-        """One decode token per request: claim boundary pages, one exact row each."""
+        """Claim pages using the launch lengths, which include this decode token."""
         page_size = self.page_size
         allocated = self._take_allocated_pages(batch)
         resident = self._pages_of_batch(batch)
         cursor = 0
         rows = np.empty(len(batch.reqs), dtype=np.int64)
-        for index, (req, old_seq_len) in enumerate(
+        for index, (req, seq_len) in enumerate(
             zip(batch.reqs, batch.seq_lens_cpu.tolist())
         ):
             kv = req.kv
             if kv.scala_last_kv_slot is None:
                 raise RuntimeError("SCALA decode requires host membership from prefill")
-            if int(old_seq_len) % page_size == 0:
+            if (int(seq_len) - 1) % page_size == 0:
                 if cursor >= len(allocated):
                     raise RuntimeError(
                         "SCALA decode page allocation record is incomplete"
@@ -583,7 +569,18 @@ class MembershipLedger:
             rows[index] = row
         if cursor != len(allocated):
             raise RuntimeError("SCALA allocator returned unclaimed decode pages")
-        return self._snapshot(batch, mode="decode", rows=rows, resident=resident)
+        # A boundary can be vetoed to protect a previous checkpoint. Use the
+        # same host plan as the device, never a length-derived write mask.
+        plan = batch.decode_tracking if self.mamba_cache_chunk_size else None
+        boundaries = plan.boundaries if plan is not None else None
+        return self._snapshot(
+            batch,
+            mode="decode",
+            rows=rows,
+            resident=resident,
+            track_mask=boundaries.mask if boundaries is not None else None,
+            track_positions=plan.positions if plan is not None else None,
+        )
 
     def _snapshot(
         self,
@@ -609,7 +606,6 @@ class MembershipLedger:
             cow_request_slots=self._cow_slots(batch),
             tracked_request_slots=self._tracked_slots(
                 batch,
-                decode=mode == "decode",
                 track_mask=track_mask,
                 track_positions=track_positions,
             ),

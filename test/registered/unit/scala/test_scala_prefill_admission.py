@@ -65,7 +65,14 @@ class _AdmissionHarness:
     _count_waiting_held_rows = Scheduler._count_waiting_held_rows
     _holds_or_borrows_req_row = Scheduler._holds_or_borrows_req_row
     _ack_waiting_health_checks = Scheduler._ack_waiting_health_checks
-    _drop_unadmitted_match = Scheduler._drop_unadmitted_match
+    _prepare_prefill_admission = Scheduler._prepare_prefill_admission
+    _create_prefill_adder = Scheduler._create_prefill_adder
+    _scan_waiting_queue = Scheduler._scan_waiting_queue
+    _compatible_prefill_candidate = Scheduler._compatible_prefill_candidate
+    _has_prefill_slot = Scheduler._has_prefill_slot
+    _finish_prefill_batch = Scheduler._finish_prefill_batch
+    _build_prefill_batch = Scheduler._build_prefill_batch
+    _mix_prefill_with_running = Scheduler._mix_prefill_with_running
     _maybe_log_schedule_decision = Scheduler._maybe_log_schedule_decision
     get_prefill_adder_class = Scheduler.get_prefill_adder_class
     get_max_running_requests = Scheduler.get_max_running_requests

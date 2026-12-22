@@ -146,7 +146,7 @@ class _KVSide:
         )
         self.table.write((row, seq_len), new_row.to(torch.int32))
         req.kv.allocate_decode(1)
-        self.ledger.decode_snapshot(self._batch(req, seq_len=seq_len))
+        self.ledger.decode_snapshot(self._batch(req, seq_len=seq_len + 1))
         req.output_ids.append(sampled)
 
     def checkpoint(self, req):

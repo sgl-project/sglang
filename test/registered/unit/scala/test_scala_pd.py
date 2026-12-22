@@ -1372,7 +1372,7 @@ class TestScalaPD(CustomTestCase):
         snapshot = allocator.scala_ledger.decode_snapshot(
             SimpleNamespace(
                 reqs=[req],
-                seq_lens_cpu=seq_lens,
+                seq_lens_cpu=seq_lens + 1,
                 tree_cache=cache,
                 token_to_kv_pool_allocator=allocator,
                 req_to_token_pool=table,
@@ -1642,7 +1642,7 @@ class TestScalaPD(CustomTestCase):
         ledger.import_pd_decode_preallocation(req, allocator, fill_len=8)
         batch = SimpleNamespace(
             reqs=[req],
-            seq_lens_cpu=torch.tensor([8]),
+            seq_lens_cpu=torch.tensor([9]),
             token_to_kv_pool_allocator=allocator,
             req_to_token_pool=SimpleNamespace(),
         )

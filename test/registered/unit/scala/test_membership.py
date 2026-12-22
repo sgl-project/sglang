@@ -23,6 +23,7 @@ from unittest.mock import Mock
 import torch
 
 from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.mem_cache.decode_tracking import DecodeBoundaries, DecodeTracking
 from sglang.srt.scala.membership import (
     MembershipLedger,
     reset_request_pages,
@@ -260,7 +261,7 @@ class TestDecodeRows(unittest.TestCase):
     def test_decode_within_page_keeps_version_and_advances_row(self):
         ledger, alloc, req = self._prefilled()
         first = ledger.decode_snapshot(
-            _batch([req], prefix_lens=[0], seq_lens=[7], allocator=alloc)
+            _batch([req], prefix_lens=[0], seq_lens=[8], allocator=alloc)
         )
         self.assertEqual(first.rows.tolist(), [11])
         self.assertEqual(first.mode, "decode")
@@ -269,14 +270,14 @@ class TestDecodeRows(unittest.TestCase):
         # the H2D union (pages owned before the unit) is unchanged
         alloc.allocate(1)
         second = ledger.decode_snapshot(
-            _batch([req], prefix_lens=[0], seq_lens=[8], allocator=alloc)
+            _batch([req], prefix_lens=[0], seq_lens=[9], allocator=alloc)
         )
         self.assertEqual(second.rows.tolist(), [12])
         self.assertEqual(req.kv.scala_kv_pages, [1, 2, 3])
         self.assertEqual(second.pages_version, version)
         self.assertEqual(second.pages.tolist(), [1, 2])
         third = ledger.decode_snapshot(
-            _batch([req], prefix_lens=[0], seq_lens=[9], allocator=alloc)
+            _batch([req], prefix_lens=[0], seq_lens=[10], allocator=alloc)
         )
         self.assertEqual(third.rows.tolist(), [13])
         self.assertGreater(third.pages_version, second.pages_version)
@@ -286,7 +287,7 @@ class TestDecodeRows(unittest.TestCase):
         ledger = MembershipLedger(page_size=PAGE, track_request_slots=False)
         with self.assertRaises(RuntimeError):
             ledger.decode_snapshot(
-                _batch([_req()], prefix_lens=[0], seq_lens=[4], allocator=_Allocator())
+                _batch([_req()], prefix_lens=[0], seq_lens=[5], allocator=_Allocator())
             )
 
 
@@ -317,7 +318,7 @@ class TestDCPRows(unittest.TestCase):
                 self.assertEqual(first.rows.tolist(), [4, 5, 6, 7, 8])
                 self.assertEqual(req.kv.scala_last_kv_slot, 17)
                 second = ledger.decode_snapshot(
-                    _batch([req], prefix_lens=[0], seq_lens=[10], allocator=alloc)
+                    _batch([req], prefix_lens=[0], seq_lens=[11], allocator=alloc)
                 )
                 self.assertEqual(second.pages.tolist(), [1, 2])
                 self.assertEqual(second.rows.tolist(), [9] if rank == 0 else [])
@@ -337,14 +338,14 @@ class TestDCPRows(unittest.TestCase):
             allocators.append(alloc)
         rows = [
             ledger.decode_snapshot(
-                _batch([req], prefix_lens=[0], seq_lens=[10], allocator=alloc)
+                _batch([req], prefix_lens=[0], seq_lens=[11], allocator=alloc)
             ).rows.tolist()
             for ledger, req, alloc in zip(ledgers, requests, allocators)
         ]
         self.assertEqual(rows, [[9], []])
         rows = [
             ledger.decode_snapshot(
-                _batch([req], prefix_lens=[0], seq_lens=[11], allocator=alloc)
+                _batch([req], prefix_lens=[0], seq_lens=[12], allocator=alloc)
             ).rows.tolist()
             for ledger, req, alloc in zip(ledgers, requests, allocators)
         ]
@@ -394,16 +395,16 @@ class TestVersionContract(unittest.TestCase):
     def test_exit_and_admission_change_the_union_version(self):
         ledger, alloc, a, b = self._two()
         both = ledger.decode_snapshot(
-            _batch([a, b], prefix_lens=[0, 0], seq_lens=[2, 3], allocator=alloc)
+            _batch([a, b], prefix_lens=[0, 0], seq_lens=[3, 4], allocator=alloc)
         )
         only_a = ledger.decode_snapshot(
-            _batch([a], prefix_lens=[0], seq_lens=[3], allocator=alloc)
+            _batch([a], prefix_lens=[0], seq_lens=[4], allocator=alloc)
         )
         self.assertNotEqual(both.pages_version, only_a.pages_version)
         self.assertEqual(only_a.pages.tolist(), [1])
         alloc.allocate(2)  # both cross a page boundary at seq_len 4
         back = ledger.decode_snapshot(
-            _batch([a, b], prefix_lens=[0, 0], seq_lens=[4, 4], allocator=alloc)
+            _batch([a, b], prefix_lens=[0, 0], seq_lens=[5, 5], allocator=alloc)
         )
         self.assertNotEqual(back.pages_version, only_a.pages_version)
         self.assertEqual(
@@ -413,13 +414,13 @@ class TestVersionContract(unittest.TestCase):
     def test_radix_replacement_and_retraction_bump_versions(self):
         ledger, alloc, a, b = self._two()
         base = ledger.decode_snapshot(
-            _batch([a, b], prefix_lens=[0, 0], seq_lens=[2, 3], allocator=alloc)
+            _batch([a, b], prefix_lens=[0, 0], seq_lens=[3, 4], allocator=alloc)
         )
         # radix dedup replaces b's private page with a's shared page
         set_request_pages(b, pages=[1], last_slot=b.kv.scala_last_kv_slot)
         alloc.allocate(1)  # b crosses a page boundary at seq_len 4
         deduped = ledger.decode_snapshot(
-            _batch([a, b], prefix_lens=[0, 0], seq_lens=[3, 4], allocator=alloc)
+            _batch([a, b], prefix_lens=[0, 0], seq_lens=[4, 5], allocator=alloc)
         )
         self.assertNotEqual(deduped.pages_version, base.pages_version)
         self.assertEqual(deduped.pages.tolist(), [1])  # page 3 is fresh this unit
@@ -428,7 +429,7 @@ class TestVersionContract(unittest.TestCase):
         self.assertEqual(b.kv.scala_kv_pages, [])
         with self.assertRaises(RuntimeError):
             ledger.decode_snapshot(
-                _batch([a, b], prefix_lens=[0, 0], seq_lens=[4, 5], allocator=alloc)
+                _batch([a, b], prefix_lens=[0, 0], seq_lens=[5, 6], allocator=alloc)
             )
 
     def test_released_request_readmitted_on_the_same_row_starts_empty(self):
@@ -441,7 +442,7 @@ class TestVersionContract(unittest.TestCase):
             _batch([req], prefix_lens=[0], seq_lens=[10], allocator=alloc)
         )
         before = ledger.decode_snapshot(
-            _batch([req], prefix_lens=[0], seq_lens=[10], allocator=alloc)
+            _batch([req], prefix_lens=[0], seq_lens=[11], allocator=alloc)
         )
         self.assertEqual(before.pages.tolist(), [1, 2, 3])
         version, serial = req.kv.scala_pages_version, req.kv.scala_serial
@@ -461,7 +462,7 @@ class TestVersionContract(unittest.TestCase):
         self.assertEqual(snap.pages.tolist(), [])
         self.assertEqual(snap.rows.tolist(), list(range(16, 22)))
         after = ledger.decode_snapshot(
-            _batch([req], prefix_lens=[0], seq_lens=[6], allocator=alloc)
+            _batch([req], prefix_lens=[0], seq_lens=[7], allocator=alloc)
         )
         self.assertEqual(after.pages.tolist(), [4, 5])
         self.assertNotEqual(after.pages_version, before.pages_version)
@@ -475,7 +476,7 @@ class TestVersionContract(unittest.TestCase):
             _batch([old], prefix_lens=[0], seq_lens=[1], allocator=alloc)
         )
         first = ledger.decode_snapshot(
-            _batch([old], prefix_lens=[0], seq_lens=[1], allocator=alloc)
+            _batch([old], prefix_lens=[0], seq_lens=[2], allocator=alloc)
         )
         # A new request arrives with the same page-list version (0 bumps -> 1)
         fresh = _req()
@@ -485,7 +486,7 @@ class TestVersionContract(unittest.TestCase):
         )
         self.assertEqual(fresh.kv.scala_pages_version, old.kv.scala_pages_version)
         second = ledger.decode_snapshot(
-            _batch([fresh], prefix_lens=[0], seq_lens=[1], allocator=alloc)
+            _batch([fresh], prefix_lens=[0], seq_lens=[2], allocator=alloc)
         )
         self.assertNotEqual(first.pages_version, second.pages_version)
         self.assertEqual(second.pages.tolist(), [2])
@@ -505,7 +506,7 @@ class TestRequestSlots(unittest.TestCase):
         self.assertEqual(snap.request_slots.tolist(), [10, 30])
         self.assertEqual(snap.fresh_request_slots, (30,))
         a.kv.mamba_needs_clear = False  # SGLang consumes the flag after the snapshot
-        batch2 = _batch([a, b], prefix_lens=[0, 0], seq_lens=[1, 1], allocator=alloc)
+        batch2 = _batch([a, b], prefix_lens=[0, 0], seq_lens=[2, 2], allocator=alloc)
         batch2.req_to_token_pool = pool
         batch2.req_pool_indices_cpu = torch.tensor([3, 1])
         again = ledger.decode_snapshot(batch2)
@@ -553,12 +554,19 @@ class TestRequestSlots(unittest.TestCase):
         for req in (a, b, c):  # SGLang consumes the admission flags after prepare
             req.kv.mamba_cow_src_index = None
             req.kv.mamba_needs_clear = False
-        # decode: lengths 15 and 16 -> after this token 16 hits the interval
+        # Both a and c reach a boundary. Only a has a write, to the launch
+        # position, even if its next slot has since rotated. Preserve c's
+        # retained checkpoint rather than writing back a stale arena row.
+        a.kv.mamba_next_track_idx = 0
         alloc.allocate(1)  # b crosses a page boundary (16 % 4 == 0)
         batch2 = _batch(
-            [a, b, c], prefix_lens=[0, 0, 0], seq_lens=[15, 16, 14], allocator=alloc
+            [a, b, c], prefix_lens=[0, 0, 0], seq_lens=[16, 17, 16], allocator=alloc
         )
         batch2.req_to_token_pool = pool
+        batch2.decode_tracking = DecodeTracking(
+            positions=(1, 0, 0),
+            boundaries=DecodeBoundaries((True, False, False), (1, 1, 1), lazy=False),
+        )
         again = ledger.decode_snapshot(batch2)
         self.assertEqual(again.cow_request_slots, ())
         self.assertEqual(again.tracked_request_slots, (131,))

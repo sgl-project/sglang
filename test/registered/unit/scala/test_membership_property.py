@@ -31,6 +31,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.mem_cache.decode_tracking import DecodeBoundaries, DecodeTracking
 from sglang.srt.scala.allocator import ScalaPagedTokenToKVPoolAllocator
 from sglang.srt.scala.membership import (
     MembershipLedger,
@@ -234,9 +235,17 @@ class _Harness:
                 rid
             ].next_track_idx
         self.world.decode_step()  # allocates boundary pages in batch order, then retires an epoch
-        snapshot = self.ledger.decode_snapshot(
-            self._batch(rids, prefix_lens=[0] * len(rids), seq_lens=old_lens)
+        new_lens = [self.world.requests[rid].seq_len for rid in rids]
+        batch = self._batch(rids, prefix_lens=[0] * len(rids), seq_lens=new_lens)
+        batch.decode_tracking = DecodeTracking(
+            positions=tuple(req.kv.mamba_next_track_idx for req in batch.reqs),
+            boundaries=DecodeBoundaries(
+                mask=tuple(length % INTERVAL == 0 for length in new_lens),
+                steps=(1,) * len(rids),
+                lazy=False,
+            ),
         )
+        snapshot = self.ledger.decode_snapshot(batch)
         assert snapshot.mode == "decode"
         assert snapshot.pages.tolist() == list(before.active_pages), (
             "decode union drifted"

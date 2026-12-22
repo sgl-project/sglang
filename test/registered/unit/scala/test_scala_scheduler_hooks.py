@@ -15,12 +15,12 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.configs.mamba_utils import SnapshotGrid
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
     _decode_fits_or_scala_reclaims,
-    _MambaRadixCacheV2TrackEntry,
 )
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
@@ -42,6 +42,10 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     TreeLock,
 )
 from sglang.srt.mem_cache.prefill_budget import PrefillBudget
+from sglang.srt.mem_cache.prefill_checkpoint import (
+    PrefillCheckpoint,
+    PrefillCheckpoints,
+)
 from sglang.srt.runtime_context import reset_context
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.scala.scheduler import DecodeScheduler
@@ -187,7 +191,7 @@ class TestScheduleBatchScalaMembership(CustomTestCase):
         )
         with (
             patch(
-                "sglang.srt.managers.schedule_batch.get_exec", return_value=execution
+                "sglang.srt.mem_cache.decode_tracking.get_exec", return_value=execution
             ),
             patch(
                 "sglang.srt.managers.schedule_batch.alloc_for_decode",
@@ -196,7 +200,7 @@ class TestScheduleBatchScalaMembership(CustomTestCase):
         ):
             batch.prepare_for_decode()
 
-    def test_decode_snapshot_sees_the_allocation_and_the_old_lengths(self):
+    def test_decode_snapshot_sees_the_allocation_and_the_launch_lengths(self):
         snapshot = object()
         seen = {}
 
@@ -210,7 +214,7 @@ class TestScheduleBatchScalaMembership(CustomTestCase):
         self._prepare_for_decode(batch)
 
         ledger.decode_snapshot.assert_called_once_with(batch)
-        self.assertEqual(seen, {"out_cache_loc": [6, 7], "seq_lens_cpu": [3, 5]})
+        self.assertEqual(seen, {"out_cache_loc": [6, 7], "seq_lens_cpu": [4, 6]})
         self.assertIs(batch.scala_membership, snapshot)
         self.assertEqual(batch.seq_lens_cpu.tolist(), [4, 6])
 
@@ -253,45 +257,36 @@ class TestScheduleBatchScalaMembership(CustomTestCase):
             device="cpu",
             token_to_kv_pool_allocator=allocator,
             req_to_token_pool=SimpleNamespace(
-                req_index_to_mamba_ping_pong_track_buffer_mapping=None
+                req_index_to_mamba_ping_pong_track_buffer_mapping=torch.tensor(
+                    [[6, 7], [8, 9]]
+                )
             ),
             model_config=SimpleNamespace(is_encoder_decoder=False, vocab_size=128),
         )
 
     def _prepare_for_extend(self, batch, *, extra_buffer):
-        execution = SimpleNamespace(
-            features=SimpleNamespace(enable_encoder_swa_bounded_replay=False),
-            mamba=SimpleNamespace(
-                enable_mamba_extra_buffer=extra_buffer,
-                enable_mamba_decode_tracking=True,
-            ),
-        )
-        entries = iter(
-            [
-                _MambaRadixCacheV2TrackEntry(
-                    track_mask=True, track_position=1, track_seqlen=4
-                ),
-                _MambaRadixCacheV2TrackEntry(
-                    track_mask=False, track_position=0, track_seqlen=-1
-                ),
-            ]
+        checkpoints = (
+            PrefillCheckpoints(
+                rows=[PrefillCheckpoint(1, 4), PrefillCheckpoint(0)],
+                snapshots=SnapshotGrid(chunk_size=4),
+            )
+            if extra_buffer
+            else None
         )
         with (
             patch(
-                "sglang.srt.managers.schedule_batch.get_exec", return_value=execution
+                "sglang.srt.model_executor.encoder_swa_replay.get_exec",
+                return_value=SimpleNamespace(
+                    features=SimpleNamespace(enable_encoder_swa_bounded_replay=False)
+                ),
             ),
             patch(
                 "sglang.srt.managers.schedule_batch.alloc_for_extend",
                 return_value=(torch.arange(8), torch.tensor([0, 1]), [0, 1]),
             ),
             patch(
-                "sglang.srt.managers.schedule_batch._gather_mamba_track_indices",
-                return_value=torch.tensor([7, -1]),
-            ),
-            patch.object(
-                ScheduleBatch,
-                "_mamba_radix_cache_v2_req_prepare_for_extend",
-                side_effect=lambda req: next(entries),
+                "sglang.srt.managers.schedule_batch.prepare_prefill_checkpoints",
+                return_value=checkpoints,
             ),
             patch("sglang.srt.managers.schedule_batch.SamplingBatchInfo"),
         ):
@@ -324,6 +319,8 @@ class TestScheduleBatchScalaMembership(CustomTestCase):
             },
         )
         self.assertIs(batch.scala_membership, snapshot)
+        self.assertEqual(batch.mamba_track_indices.tolist(), [7, 8])
+        self.assertEqual(batch.mamba_track_mask.tolist(), [True, False])
         # The deferred clear ran after the snapshot.
         self.assertEqual(
             [req.kv.mamba_needs_clear for req in batch.reqs], [False, False]
@@ -800,7 +797,11 @@ class TestPrefillAdmissionGate(CustomTestCase):
         return req
 
     def _add(self, adder, req):
-        return adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        outcome = adder.add_one_req(
+            req, has_chunked_req=False, truncation_align_size=None
+        )
+        self.assertEqual(outcome.admitted, req in adder.can_run_list)
+        return outcome.scan_verdict
 
     def test_flag_follows_the_allocator(self):
         self.assertFalse(PrefillAdder._scala_admission)
@@ -922,17 +923,17 @@ class TestPrefillAdmissionGate(CustomTestCase):
         req = object()
         native = self._adder(scala=False)
         native.can_run_list.append(object())
-        self.assertTrue(native.batch_is_full_after_rejection(req))
+        self.assertTrue(native.batch_is_full_after_no_token(req))
 
         adder = self._adder(scala=True)
         adder.running_batch.is_empty.return_value = False
         adder.memory_budget.reclaim_pending = True
-        self.assertFalse(adder.batch_is_full_after_rejection(req))
+        self.assertFalse(adder.batch_is_full_after_no_token(req))
 
         adder.memory_budget.reclaim_pending = False
-        self.assertTrue(adder.batch_is_full_after_rejection(req))
+        self.assertTrue(adder.batch_is_full_after_no_token(req))
         adder.running_batch.is_empty.return_value = True
-        self.assertFalse(adder.batch_is_full_after_rejection(req))
+        self.assertFalse(adder.batch_is_full_after_no_token(req))
 
 
 class TestInternalStateScala(CustomTestCase):

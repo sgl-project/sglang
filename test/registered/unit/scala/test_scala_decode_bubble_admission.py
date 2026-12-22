@@ -12,7 +12,7 @@ import unittest
 from array import array
 from collections import Counter
 from contextlib import contextmanager
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
@@ -148,7 +148,14 @@ class _LoopScheduler:
     get_max_running_requests = Scheduler.get_max_running_requests
     get_admission_cap = Scheduler.get_admission_cap
     get_num_allocatable_reqs = Scheduler.get_num_allocatable_reqs
-    _drop_unadmitted_match = Scheduler._drop_unadmitted_match
+    _prepare_prefill_admission = Scheduler._prepare_prefill_admission
+    _create_prefill_adder = Scheduler._create_prefill_adder
+    _scan_waiting_queue = Scheduler._scan_waiting_queue
+    _compatible_prefill_candidate = Scheduler._compatible_prefill_candidate
+    _has_prefill_slot = Scheduler._has_prefill_slot
+    _finish_prefill_batch = Scheduler._finish_prefill_batch
+    _build_prefill_batch = Scheduler._build_prefill_batch
+    _mix_prefill_with_running = Scheduler._mix_prefill_with_running
     _should_defer_prefill = Scheduler._should_defer_prefill
     _arm_prefill_decode_interval = Scheduler._arm_prefill_decode_interval
     process_pending_chunked_abort = Scheduler.process_pending_chunked_abort
@@ -757,6 +764,9 @@ class TestAdmissionBehindTheLatch(CustomTestCase):
             chunked_req=None,
             min_free_slots_delayer=delayer,
             get_num_allocatable_reqs=lambda running_bs, running_batch, num_held_rows: 1,
+        )
+        scheduler._prepare_prefill_admission = MethodType(
+            Scheduler._prepare_prefill_admission, scheduler
         )
         result = Scheduler._get_new_batch_prefill_raw(scheduler, None, running_batch)
         self.assertEqual(result, (None, running_batch))

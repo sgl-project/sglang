@@ -30,7 +30,7 @@ class DecodeScheduler(SchedulerDisaggregationDecodeMixin):
         )
         self.new_token_ratio_tracker = SimpleNamespace(current=1.0, decay_step=Mock())
         self.metrics_reporter = SimpleNamespace(
-            num_retracted_reqs=0, enable_metrics=False
+            num_retracted_reqs=0, enable_metrics=False, record_retractions=Mock()
         )
         self.request_retirer = Mock()
         self._add_request_to_queue = Mock()
