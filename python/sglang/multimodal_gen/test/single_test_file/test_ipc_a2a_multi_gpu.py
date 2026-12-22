@@ -252,10 +252,30 @@ def _worker() -> int:
     ):
         failures.append("a mismatched shape kept pipelining")
 
-    # a head count the groups cannot split must decline, not mis-shard
+    # explicit non-uniform groups (2 <= groups <= local_heads) must match
+    # sequential bit for bit; groups > local_heads must decline, not mis-shard
+    nonuniform_heads = 6 * world  # 12 heads at world=2 -> local 6 -> (1, 2, 2, 1)
+    torch.manual_seed(79)
+    full = [
+        torch.randn(
+            32 * world, nonuniform_heads, 64, dtype=torch.bfloat16, device="cuda"
+        )
+        for _ in range(3)
+    ]
+    q_nu, k_nu, v_nu = (t.narrow(0, rank * 32, 32).contiguous() for t in full)
+    got_nu = ulysses_pipelined_attention(q_nu, k_nu, v_nu, _attend, 4)
+    if got_nu is None or not torch.equal(sequential(q_nu, k_nu, v_nu), got_nu):
+        failures.append(
+            f"non-uniform explicit groups failed ({nonuniform_heads} heads in 4 groups)"
+        )
+    if ulysses_pipelined_attention(q_nu, k_nu, v_nu, _attend, 7) is not None:
+        failures.append(
+            f"pipelined accepted {nonuniform_heads} heads in 7 groups (> local_heads=6)"
+        )
     q = torch.randn(32, 12, 64, dtype=torch.bfloat16, device="cuda")
-    if ulysses_pipelined_attention(q, q, q, _attend, 4) is not None:
-        failures.append("pipelined accepted 12 heads in 4 groups")
+    too_many = 12 // world + 1
+    if ulysses_pipelined_attention(q, q, q, _attend, too_many) is not None:
+        failures.append(f"pipelined accepted 12 heads in {too_many} groups")
 
     # batch, replicated rows (prefix, suffix, KV-only prefix) and GQA: the output
     # rows match attention over the global layout, computed with every head
@@ -597,15 +617,17 @@ class TestPeerTimeoutMultiGpu(CustomTestCase):
 
 class TestAutoPipelineGroups(CustomTestCase):
     def test_group_counts_at_known_shapes(self):
-        """148 SMs: MiniMax-H3 at Ulysses 4 runs 7 two-head groups at 1280x704
-        and 1344x768 and stays sequential at Ulysses 8 (one head per group);
-        Wan 1.3B at Ulysses 4 (one head per group) stays sequential. 132 SMs:
-        MiniMax-H3 at Ulysses 8 runs 7 one-head groups."""
+        """SM100 (B200, 148 SMs) chooses up to 4 groups with >= 4 heads/group
+        when local_heads >= 8 (MiniMax-H3: (4, 5, 5) at Ulysses 4, (7, 7, 7, 7)
+        at Ulysses 2; Wan 14B: (5, 5) at Ulysses 4, (5, 5, 5, 5) at Ulysses 2)
+        and rescues small/prime counts (7 -> (2, 3, 2) at Ulysses 8; Wan 1.3B
+        3 heads/rank stays sequential). Non-SM100 GPUs (Hopper 132 SMs, SM103)
+        retain up to 7 groups."""
         from sglang.multimodal_gen.runtime.distributed.device_communicators import (
             ipc_a2a_multi,
         )
 
-        def groups(rows, heads, world=4):
+        def group_sizes(rows, heads, world=4, *, min_waves=None):
             plan = ipc_a2a_multi._PipelinePlan(
                 batch=1,
                 s_local=rows // world,
@@ -616,16 +638,58 @@ class TestAutoPipelineGroups(CustomTestCase):
                 world=world,
                 groups=-1,
             )
-            return ipc_a2a_multi._auto_pipeline_groups(plan)
+            if min_waves is None:
+                return ipc_a2a_multi._auto_pipeline_group_sizes(plan)
+            return ipc_a2a_multi._auto_pipeline_group_sizes(plan, min_waves=min_waves)
 
         with mock.patch.object(torch.cuda, "current_device", return_value=0):
-            with mock.patch.object(ipc_a2a_multi, "_sm_count", return_value=148):
-                self.assertEqual(groups(33024, 56), 7)
-                self.assertEqual(groups(37120, 56), 7)
-                self.assertEqual(groups(37120, 56, world=8), 0)
-                self.assertEqual(groups(32768, 12), 0)
-            with mock.patch.object(ipc_a2a_multi, "_sm_count", return_value=132):
-                self.assertEqual(groups(37120, 56, world=8), 7)
+            with (
+                mock.patch.object(ipc_a2a_multi, "_sm_count", return_value=148),
+                mock.patch.object(
+                    ipc_a2a_multi, "_device_capability", return_value=(10, 0)
+                ),
+            ):
+                self.assertEqual(group_sizes(33024, 56), (4, 5, 5))
+                self.assertEqual(group_sizes(37120, 56), (4, 5, 5))
+                self.assertEqual(group_sizes(37120, 56, world=2), (7, 7, 7, 7))
+                self.assertEqual(group_sizes(75600, 40, world=4), (5, 5))
+                self.assertEqual(group_sizes(75600, 40, world=2), (5, 5, 5, 5))
+                self.assertEqual(group_sizes(37120, 56, world=8), (2, 3, 2))
+                self.assertEqual(group_sizes(37760, 56, world=8), (2, 3, 2))
+                self.assertEqual(group_sizes(32768, 12), ())
+            with (
+                mock.patch.object(ipc_a2a_multi, "_sm_count", return_value=148),
+                mock.patch.object(
+                    ipc_a2a_multi, "_device_capability", return_value=(10, 3)
+                ),
+            ):
+                self.assertEqual(group_sizes(33024, 56), (2,) * 7)
+                self.assertEqual(group_sizes(37120, 56), (2,) * 7)
+                self.assertEqual(group_sizes(37760, 56, world=8), (2, 3, 2))
+            with (
+                mock.patch.object(ipc_a2a_multi, "_sm_count", return_value=132),
+                mock.patch.object(
+                    ipc_a2a_multi, "_device_capability", return_value=(9, 0)
+                ),
+            ):
+                self.assertEqual(group_sizes(37120, 56, world=8), (1,) * 7)
+            with (
+                mock.patch.object(ipc_a2a_multi, "_sm_count", return_value=188),
+                mock.patch.object(
+                    ipc_a2a_multi, "_device_capability", return_value=(12, 0)
+                ),
+            ):
+                # RTX PRO 6000: MiniMax-H3 TP2xCP2 and Qwen-Image-2.1 SP4.
+                pcie = ipc_a2a_multi._PCIE_MIN_GROUP_WAVES
+                self.assertEqual(group_sizes(4128, 28, world=2), ())
+                self.assertEqual(group_sizes(4128, 28, world=2, min_waves=pcie), (7, 7))
+                self.assertEqual(group_sizes(16448, 28, world=2), (7, 7))
+                self.assertEqual(
+                    group_sizes(16448, 28, world=2, min_waves=pcie), (2,) * 7
+                )
+                self.assertEqual(group_sizes(16384, 32), (4, 4))
+                self.assertEqual(group_sizes(16384, 32, min_waves=pcie), (2,) * 4)
+                self.assertEqual(group_sizes(256, 16, min_waves=pcie), ())
 
 
 class TestPlainExchangeTransport(CustomTestCase):

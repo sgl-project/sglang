@@ -1,6 +1,6 @@
 """TLX one-stage all-reduce for gfx950 tensor-parallel groups (``SGLANG_USE_TLX_ALLREDUCE``).
 
-Runs ``sglang.kernels.ops.communication.tlx.all_reduce`` (the vendored ``tlx.ops`` one-stage kernel) for bf16
+Runs ``sglang.kernels.ops.communication.tlx.one_stage_all_reduce`` (the vendored ``tlx.ops`` one-stage kernel) for bf16
 messages up to ``SGLANG_TLX_ALLREDUCE_MAX_BYTES``; larger messages stay on aiter's custom all-reduce. Every rank copies
 its input into its own uncached staging bank, passes one per-program barrier and reads the message from every peer's
 bank, so a rank only ever reads its own input: the caller's tensor is passed straight to the kernel, with no copy into
@@ -26,17 +26,19 @@ class TlxAllReduce:
         self.max_bytes = max_bytes
         self._group = group
         # Two staging banks of at least 64 KiB, as tlx_allreduce.CustomAllReduce sizes them.
-        self._state = tlx_comm.make_all_reduce_state(
+        self._state = tlx_comm.make_one_stage_all_reduce_state(
             group, max_bytes=max(max_bytes, 64 * 1024)
         )
         self.world_size = self._state.world_size
         self.disabled = False
 
     def should_all_reduce(self, inp: torch.Tensor) -> bool:
-        return not self.disabled and tlx_comm.all_reduce_supported(inp, self.max_bytes)
+        return not self.disabled and tlx_comm.one_stage_all_reduce_supported(
+            inp, self.max_bytes
+        )
 
     def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:
-        return tlx_comm.all_reduce(self._state, inp)
+        return tlx_comm.one_stage_all_reduce(self._state, inp)
 
     def close(self):
         """Unmap and free the buffers. Collective over the group, which must still exist: every rank's kernels finish
@@ -87,7 +89,7 @@ def maybe_create_tlx_all_reduce(
     when ``SGLANG_USE_TLX_ALLREDUCE`` is set, which every rank of one server inherits."""
     if not envs.SGLANG_USE_TLX_ALLREDUCE.get():
         return None
-    if world_size not in tlx_comm.ALL_REDUCE_WORLD_SIZES:
+    if world_size not in tlx_comm.ONE_STAGE_ALL_REDUCE_WORLD_SIZES:
         return None
     max_bytes = envs.SGLANG_TLX_ALLREDUCE_MAX_BYTES.get()
     blockers = _group_blockers(group, device, max_bytes)

@@ -43,7 +43,7 @@ def _inputs(rank):
 
 def _scenario_patches(name, rank, workspaces):
     from sglang.kernels.ops.communication import tlx as tlx_comm
-    from sglang.kernels.ops.communication.tlx_collectives_hip_ipc import (
+    from sglang.kernels.ops.communication.tlx_hip_ipc import (
         HipIpcWorkspace,
     )
 
@@ -170,7 +170,7 @@ class _CountingHip:
 
 def _counting_hip(counts):
     """Patch every HIP IPC workspace made inside it to count into ``counts``."""
-    from sglang.kernels.ops.communication.tlx_collectives_hip_ipc import (
+    from sglang.kernels.ops.communication.tlx_hip_ipc import (
         HipIpcWorkspace,
     )
 

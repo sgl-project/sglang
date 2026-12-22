@@ -183,6 +183,13 @@ for _mod, _fn in (
 del _mod, _fn
 
 
+register_op(
+    "attention.native_bf16_rope",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="rotary_triton",
+)
+
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
 for _mod, _fn, _backend, _caps in [
     ("attn_res", "attn_res_fused_tma", KernelBackend.JIT, spec.CUDA_ONLY),
@@ -255,29 +262,18 @@ del _mod, _fn
 register_op(
     "attention.step5_dsa_sparse_attention", KernelBackend.TRITON, spec.CUDA_ONLY
 )
-register_op(
-    "attention.step5_dsa_indexer_norm_rope",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    module="step5_dsa_indexer",
-)
-register_op(
-    "attention.step5_dsa_append_ring",
-    KernelBackend.TRITON,
-    spec.CUDA_SM89_PLUS,
-    module="step5_dsa_indexer",
-)
 # Exactly the architectures DeepSelect and the Step5 block selector target.
 _SM90_100_103_107 = frozenset(
     CapabilityRequirement.cuda(min_sm=sm, max_sm=sm)
     for sm in ((9, 0), (10, 0), (10, 3), (10, 7))
 )
-register_op(
-    "attention.step5_dsa_select_blocks",
-    KernelBackend.TRITON,
-    _SM90_100_103_107,
-    module="step5_dsa_indexer",
-)
+for _op, _caps in (
+    ("attention.step5_dsa_indexer_norm_rope", spec.CUDA_ONLY),
+    ("attention.step5_dsa_append_ring", spec.CUDA_SM89_PLUS),
+    ("attention.step5_dsa_select_blocks", _SM90_100_103_107),
+):
+    register_op(_op, KernelBackend.TRITON, _caps, module="step5_dsa_indexer")
+del _op, _caps
 # tcgen05; built and checked on SM100 and SM103.
 register_op(
     "attention.gdn_replayssm_verify_cuda",
@@ -295,6 +291,7 @@ register_op(
 for _op in (
     "attention.fused_k_indexer_norm_rope",
     "attention.fused_k_indexer_norm_rope_store",
+    "attention.fused_k_indexer_norm_store",
 ):
     register_op(_op, KernelBackend.JIT, spec.CUDA_ONLY, module="dsa.indexer_k")
 del _op
@@ -304,18 +301,12 @@ register_op(
     spec.CUDA_SM10X,
     module="dsv4.wo_a",
 )
-register_op(
-    "attention.fp4_index_logits_decode",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    module="dsv4.fp4_indexer",
-)
-register_op(
-    "attention.pack_prefix_current",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    module="dllm_kv_pack",
-)
+for _op, _mod in (
+    ("attention.fp4_index_logits_decode", "dsv4.fp4_indexer"),
+    ("attention.pack_prefix_current", "dllm_kv_pack"),
+):
+    register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module=_mod)
+del _op, _mod
 register_op(
     "attention.flash_attn_gqa_512",
     KernelBackend.CUTE_DSL,
@@ -353,7 +344,13 @@ register_op(
     "attention.tlx_qk_norm_rope_kv_cache",
     KernelBackend.TLX,
     spec.HIP_ONLY,
-    target="sglang.kernels.ops.attention.tlx_qk_norm_rope_kv_cache:qk_norm_rope_kv_cache",
+    target="sglang.kernels.ops.attention.tlx:qk_norm_rope_kv_cache",
+)
+register_op(
+    "attention.tlx_paged_attention_decode",
+    KernelBackend.TLX,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.tlx:paged_attention_decode",
 )
 for _mod, _fn in [
     ("mla_qk_prep", "concat_and_cast_q_fp8_pad"),
@@ -600,6 +597,7 @@ for _mod, _fn in (
     ("dsa.flashindexer_select_heads", "flashindexer_select_heads_fused"),
     ("dsv4.fp4_indexer", "finish_prefill_indexer_topk"),
     ("dsv4.candidate_blocks", "select_candidate_block_ids_triton"),
+    ("dfly", "build_dfly_sparse_indices_stacked"),
 ):
     register_op(f"attention.{_fn}", KernelBackend.TRITON, spec.CUDA_ONLY, module=_mod)
 del _mod, _fn

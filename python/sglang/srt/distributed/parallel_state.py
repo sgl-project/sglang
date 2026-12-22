@@ -47,15 +47,15 @@ from torch.distributed import Backend, ProcessGroup
 
 from sglang.srt import platforms
 from sglang.srt.compilation.compilation_config import register_split_op
+from sglang.srt.distributed.device_communicators.xpu_communicator import (
+    xpu_all_reduce_in_place,
+)
 from sglang.srt.distributed.utils import (
     all_gather_single,
     reduce_scatter_single,
     set_global_tcp_store,
 )
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
-    record_arc_allreduce,
-)
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
@@ -107,6 +107,11 @@ _MODEL_PARALLEL_GROUP_TIMEOUT: Optional[timedelta] = None
 # (128 KiB of payload at world_size 8).
 _FUSED_AR_RMS_1STAGE_MAX_TOKENS = 80
 _FUSED_AR_RMS_1STAGE_MAX_READ_BYTES = 8 * 128 * 1024
+# Set by initialize_model_parallel: under DCP the per-layer context-gather
+# prefetch runs beside the critical-path collectives, which then need the
+# HIGH-priority HCCL stream to stay ahead of it. Group options consult this
+# flag at creation.
+_DCP_PG_PRIORITY = False
 
 
 # WORLD active_ranks handle (WORLD PG has no GroupCoordinator wrapper).
@@ -126,17 +131,48 @@ def get_torch_distributed_pg_options(group_name=None):
     if not _is_npu:
         return None
 
-    # Only create HCCL options for default group or MoE-related groups
-    if group_name is not None and "moe" not in group_name:
+    # Give attention-TP and MoE priority when the DCP gather runs concurrently.
+    # The DCP group keeps its default stream priority and buffer size.
+    # Full-width attention TP reuses the main TP process group.
+    is_attn_tp = group_name in ("tp", "attention_tp")
+    if (
+        group_name is not None
+        and "moe" not in group_name
+        and not (is_attn_tp and _DCP_PG_PRIORITY)
+    ):
         return None
 
     import torch_npu
 
     options = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
-    hccl_buffer_size = int(
-        os.environ.get("DEEPEP_HCCL_BUFFSIZE") or os.environ.get("HCCL_BUFFSIZE") or 200
-    )
-    options.hccl_config = {"hccl_buffer_size": hccl_buffer_size}
+    # The attention-TP group gets priority only: its pre-DCP traffic ran on the
+    # HCCL default buffer, and a buffer change there is unmeasured for every
+    # non-DCP attention-TP user.
+    if not is_attn_tp:
+        hccl_buffer_size = int(
+            os.environ.get("DEEPEP_HCCL_BUFFSIZE")
+            or os.environ.get("HCCL_BUFFSIZE")
+            or 200
+        )
+        options.hccl_config = {"hccl_buffer_size": hccl_buffer_size}
+    # Under DCP the critical-path collectives -- the attention-TP chunk
+    # exchange that feeds every layer's indexer, and MoE dispatch/combine --
+    # get their HCCL communication on a HIGH-priority stream, so the AIV
+    # scheduler serves them ahead of the DCP context-gather prefetch. Fail-
+    # soft: a torch_npu build whose Options lack the field logs once and runs
+    # unboosted.
+    is_moe = group_name is not None and "moe" in group_name
+    if _DCP_PG_PRIORITY and (is_attn_tp or is_moe):
+        try:
+            options.is_high_priority_stream = True
+        except (AttributeError, TypeError) as err:
+            logger.warning(
+                "DCP pg priority: this torch_npu build's "
+                "ProcessGroupHCCL.Options has no is_high_priority_stream "
+                "(%s); group %r runs at default priority",
+                err,
+                group_name,
+            )
     return options
 
 
@@ -1221,9 +1257,10 @@ class GroupCoordinator:
         ):
             torch_symm_mem_comm.all_reduce(input_, out=input_)
         else:
-            torch.distributed.all_reduce(input_, group=self.device_group)
             if input_.is_xpu:
-                record_arc_allreduce(self.device_group, input_)
+                xpu_all_reduce_in_place(input_, self.device_group)
+            else:
+                torch.distributed.all_reduce(input_, group=self.device_group)
 
     def reduce_scatter_along_dim(
         self, input_: torch.Tensor, dim: int = -1
@@ -1267,21 +1304,33 @@ class GroupCoordinator:
         output: torch.Tensor,
         input: torch.Tensor,
     ) -> torch.Tensor:
+        # PyTorch assumes contiguous tensors: ProcessGroupNCCL2 fails on non-contiguous
+        # ones, ProcessGroupNCCL returns wrong results; pynccl ignores strides too.
+        # See https://github.com/pytorch/pytorch/issues/209788
+        out_c = (
+            output
+            if output.is_contiguous()
+            else torch.empty_like(output, memory_format=torch.contiguous_format)
+        )
+        input = input.contiguous()
+
         pynccl_comm = self.get_available_pynccl_comm()
         if pynccl_comm is not None and (
             not pynccl_comm.disabled or self.is_symmetric_memory_enabled()
         ):
             self.debug_check_symmetric_mempool(
-                self, {"output": output, "input": input}, "reduce_scatter_tensor"
+                self, {"output": out_c, "input": input}, "reduce_scatter_tensor"
             )
             with pynccl_comm.change_state(enable=True):
-                pynccl_comm.reduce_scatter(output, input)
+                pynccl_comm.reduce_scatter(out_c, input)
         elif _is_cpu and is_shm_available(
             input.dtype, self.world_size, self.local_size
         ):
-            torch.ops.sgl_kernel.shm_reduce_scatter_tensor(output, input, REDUCE_OP_SUM)
+            torch.ops.sgl_kernel.shm_reduce_scatter_tensor(out_c, input, REDUCE_OP_SUM)
         else:
-            reduce_scatter_single(output, input, group=self.device_group)
+            reduce_scatter_single(out_c, input, group=self.device_group)
+        if out_c is not output:
+            output.copy_(out_c)
         return output
 
     def reduce_scatter_tensor(self, output: torch.Tensor, input: torch.Tensor):
@@ -1371,7 +1420,18 @@ class GroupCoordinator:
         input_list: List[torch.Tensor],
     ) -> None:
         # TODO(ch-wan): support other backends
-        torch.distributed.reduce_scatter(output, input_list, group=self.device_group)
+        # See _reduce_scatter_tensor (https://github.com/pytorch/pytorch/issues/209788):
+        # torch NCCL process groups need contiguous tensors.
+        out_c = (
+            output
+            if output.is_contiguous()
+            else torch.empty_like(output, memory_format=torch.contiguous_format)
+        )
+        torch.distributed.reduce_scatter(
+            out_c, [t.contiguous() for t in input_list], group=self.device_group
+        )
+        if out_c is not output:
+            output.copy_(out_c)
         return output
 
     def _deterministic_reduce_scatterv(
@@ -2052,6 +2112,10 @@ class GroupCoordinator:
             if all_gather_group is not None and tensor.numel() % all_gather_size == 0:
                 tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
 
+            # P2P sends the raw storage: make it contiguous so the receiver's
+            # contiguous buffer sees the right element order
+            # (see https://github.com/pytorch/pytorch/issues/209788).
+            tensor = tensor.contiguous()
             if tensor.is_cpu:
                 work = host_send_func(tensor, self.ranks[dst], group=metadata_group)
             else:
@@ -2267,6 +2331,7 @@ class GroupCoordinator:
                 send_t = send_t.reshape(send_all_gather_group.world_size, -1)[
                     send_all_gather_group.rank_in_group
                 ]
+            send_t = send_t.contiguous()  # see send_tensor_dict
             comm_group = metadata_group if send_t.is_cpu else group
             tensor_ops.append(
                 torch.distributed.P2POp(
@@ -2912,6 +2977,8 @@ def initialize_model_parallel(
     backend = backend or torch.distributed.get_backend(get_world_group().device_group)
 
     parallel = get_parallel()
+    global _DCP_PG_PRIORITY
+    _DCP_PG_PRIORITY = parallel.attn_dcp_size > 1
     tensor_model_parallel_size = parallel.tp_size
     expert_model_parallel_size = parallel.moe_ep_size
     pipeline_model_parallel_size = parallel.pp_size

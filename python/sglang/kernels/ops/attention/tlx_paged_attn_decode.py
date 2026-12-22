@@ -132,7 +132,7 @@ def _make_v_shared_layout():
 @triton.jit
 def _online_softmax_step(q, kt, v, m_i, l_i, acc, tile_page0, end_page, ctx_len, vis_limit, window, row_page, offs_n,
                          m_qpos, PAGE_SIZE: tl.constexpr, BLOCK_N: tl.constexpr, PAGES_PER_TILE: tl.constexpr,
-                         HAS_WINDOW: tl.constexpr):
+                         HAS_WINDOW: tl.constexpr, V_LAYOUT: tl.constexpr = None):
     qk = tl.dot(q, kt)  # q pre-scaled -> qk already in log2 units
     # An interior tile fully at/below the causal limit skips
     # the per-element visibility compare + select; only boundary tiles pay.
@@ -149,6 +149,15 @@ def _online_softmax_step(q, kt, v, m_i, l_i, acc, tile_page0, end_page, ctx_len,
         if HAS_WINDOW:
             vis = vis & (kt_abs[None, :] > (vis_limit + m_qpos[:, None] - window))
         qks = tl.where(vis, qk, float("-inf"))
+        # A masked score still multiplies its V row (0 * NaN = NaN): zero the rows no query row sees.
+        v_ok = page_ok & (kt_abs < ctx_len)
+        if HAS_WINDOW:
+            v_ok = v_ok & (kt_abs > vis_limit - window)
+        v_mask = tl.broadcast_to(v_ok[:, None], v.shape)
+        if V_LAYOUT is not None:
+            # A select needs its condition in V's layout when V is pinned to one.
+            v_mask = tlx.require_layout(v_mask, V_LAYOUT, pin=False)
+        v = tl.where(v_mask, v, 0.0)
     m_ij = tl.max(qks, 1)
     m_new = tl.maximum(m_i, m_ij)
     p = tl.math.exp2(qks - m_new[:, None])
@@ -439,6 +448,13 @@ def _pa_decode_partition_kernel(
                 if HAS_WINDOW:
                     vis = vis & (kt_abs[None, :] > (vis_limit + m_qpos[:, None] - window))
                 qks = tl.where(vis, qk, float("-inf"))
+                # As in _online_softmax_step; uninitialized packed slots can hold NaN.
+                v_ok = page_ok & (kt_abs < ctx_len)
+                if HAS_WINDOW:
+                    v_ok = v_ok & (kt_abs > vis_limit - window)
+                v_mask = tlx.require_layout(tl.broadcast_to(v_ok[:, None], (BLOCK_N, HEAD_DIM)), pv_rhs_layout,
+                                            pin=False)
+                v = tl.where(v_mask, v, 0.0)
             qks = tlx.require_layout(qks, qk_softmax_layout, pin=False)
 
             # Reduce register-local column bits, then same-row lanes, then the
@@ -602,6 +618,9 @@ def _pa_decode_partition_kernel(
             dk_mfma: tl.constexpr = tlx.amd_mfma_layout(version=4, instr_shape=[16, 16, 32], transposed=True,
                                                         warps_per_cta=[1, STREAM_WARPS])
             dk_rhs: tl.constexpr = tlx.dot_operand_layout(1, dk_mfma, k_width=8)
+            v_layout: tl.constexpr = kv_layout
+        else:
+            v_layout: tl.constexpr = None
         first_tile = 0
         if HEAD_PREFETCH:
             # Issue the first tile's page-table rows and K/V before Q's prescale (and its LDS layout change), so
@@ -628,7 +647,7 @@ def _pa_decode_partition_kernel(
             q = (q.to(tl.float32) * QK_SCALE).to(cdt)
             m_i, l_i, acc = _online_softmax_step(q, kt, v, m_i, l_i, acc, start_page, end_page, ctx_len, vis_limit,
                                                  window, row_page, offs_n, m_qpos, PAGE_SIZE, BLOCK_N, PAGES_PER_TILE,
-                                                 HAS_WINDOW)
+                                                 HAS_WINDOW, v_layout)
             first_tile = 1
         # K/V go straight from HBM to registers; the loop pipeliner keeps KV_STAGES - 1 tiles in flight.
         for tidx in tl.range(first_tile, num_tiles, num_stages=KV_STAGES):
@@ -656,7 +675,7 @@ def _pa_decode_partition_kernel(
                 v = tl.load(Vc + v_off, cache_modifier=".cg")
             m_i, l_i, acc = _online_softmax_step(q, kt, v, m_i, l_i, acc, tile_page0, end_page, ctx_len, vis_limit,
                                                  window, row_page, offs_n, m_qpos, PAGE_SIZE, BLOCK_N, PAGES_PER_TILE,
-                                                 HAS_WINDOW)
+                                                 HAS_WINDOW, v_layout)
 
     has_kv = l_i > 0.0
     if STREAMING_KV:
@@ -1282,8 +1301,8 @@ def get_pa_decode_config(query, key_cache, value_cache, block_tables, query_leng
     )
 
 
-def allocate_pa_decode_workspace(query, key_cache, config):
-    """Allocate reusable FP32 split-decode workspace for ``config``.
+def pa_decode_workspace_shapes(query, config):
+    """Physical ``(mid, lse)`` FP32 shapes of the split-decode workspace for ``config``, or ``None`` for fused decode.
 
     B1/D64 uses a four-element physical row pad for the partial output.  The
     non-power-of-two split stride prevents MI350 memory-partition camping that
@@ -1296,15 +1315,19 @@ def allocate_pa_decode_workspace(query, key_cache, config):
     if shapes is None:
         return None
     mid_shape, lse_shape = shapes
-    mid_capacity_shape = mid_shape
     if num_seqs == 1 and config.query_length == 1 and query.shape[2] == 64:
-        mid_capacity_shape = (*mid_shape[:-1], mid_shape[-1] + 4)
+        mid_shape = (*mid_shape[:-1], mid_shape[-1] + 4)
+    return mid_shape, lse_shape
+
+
+def allocate_pa_decode_workspace(query, key_cache, config):
+    """Allocate reusable FP32 split-decode workspace for ``config`` (see ``pa_decode_workspace_shapes``)."""
+    shapes = pa_decode_workspace_shapes(query, config)
+    if shapes is None:
+        return None
     import torch
 
-    return (
-        torch.empty(mid_capacity_shape, dtype=torch.float32, device=query.device),
-        torch.empty(lse_shape, dtype=torch.float32, device=query.device),
-    )
+    return tuple(torch.empty(shape, dtype=torch.float32, device=query.device) for shape in shapes)
 
 
 def pa_decode_tlx(output,  # [num_tokens, num_q_heads, HEAD_DIM]

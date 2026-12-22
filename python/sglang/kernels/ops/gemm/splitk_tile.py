@@ -2,7 +2,7 @@
 ``x @ W.T`` as split-K partials and runs the consumer's epilogue in the program that finishes each tile.
 
 * ``triton_splitk_partial``: one program's split-K partial with ``_dense_partial``'s ``tl.dot`` loop (same bits).
-* ``use_tlx_loop``: whether the fused kernels compile the TLX main loop (``tlx_splitk.tlx_splitk_partial``, direct-to-LDS
+* ``use_tlx_loop``: whether the fused kernels compile the TLX main loop (``splitk_tlx.tlx_splitk_partial``, direct-to-LDS
   loads) or ``triton_splitk_partial``, from ``SGLANG_USE_TLX_SPLITK_LOOP``. Both give the same bits, so the switch is a
   pure A/B of the two loops.
 * Handoff between the programs of a tile: partials are stored write-through (``.wt``); each thread waits for its
@@ -68,7 +68,7 @@ def wait_stores(anchor):
 @functools.cache
 def tlx_available() -> bool:
     try:
-        from sglang.kernels.ops.gemm import tlx_splitk  # noqa: F401
+        from sglang.kernels.ops.gemm import splitk_tlx  # noqa: F401
     except ImportError as e:
         if not tlx_missing(e):
             raise
@@ -85,7 +85,7 @@ def lds_bases(bm: int, bn: int, bk: int):
     """The TLX loop's LDS layout bases (hashable constexprs); placeholders for the Triton loop."""
     if not tlx_available():
         return (), ()
-    from sglang.kernels.ops.gemm.tlx_splitk import lds_bases as bases
+    from sglang.kernels.ops.gemm.splitk_tlx import lds_bases as bases
 
     return bases(bm, bn, bk)
 

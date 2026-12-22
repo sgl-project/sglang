@@ -22,7 +22,7 @@ ROWS = 512
 
 
 class _Workspace:
-    """The part of ``tlx_collectives_all_reduce.Workspace`` the staging helpers use, over ``max_numel`` BF16."""
+    """The part of ``tlx_all_reduce.Workspace`` the staging helpers use, over ``max_numel`` BF16."""
 
     def __init__(self, max_numel):
         self.max_numel = max_numel

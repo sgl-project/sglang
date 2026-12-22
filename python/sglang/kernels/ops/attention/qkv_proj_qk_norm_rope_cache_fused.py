@@ -25,7 +25,7 @@ from sglang.kernels.ops.gemm.splitk_tile import (
 )
 
 try:
-    from sglang.kernels.ops.gemm.tlx_splitk import tlx_splitk_partial
+    from sglang.kernels.ops.gemm.splitk_tlx import tlx_splitk_partial
 except ImportError as e:  # no TLX: only the Triton loop is compiled
     if not tlx_missing(e):
         raise
