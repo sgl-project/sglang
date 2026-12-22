@@ -372,10 +372,28 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             "DeepSeek-V4.1 TRT-LLM requires --cuda-graph-backend-prefill "
             "disabled or breakable"
         )
+    # DSpark verify does not return the target's captured indices for decode.
+    if cfg.enable_return_indexer_topk and cfg.speculative_algorithm is not None:
+        raise ValueError(
+            "DeepSeek-V4.1 indexer capture does not support speculative decoding. "
+            "Disable --enable-return-indexer-topk or remove --speculative-algorithm."
+        )
+    if cfg.enable_return_indexer_topk and (
+        not get_platform().is_cuda
+        or cfg.pp_size != 1
+        or cfg.enable_prefill_cp
+        or cfg.attn_cp_size != 1
+        or cfg.dcp_size != 1
+    ):
+        raise ValueError(
+            "DeepSeek-V4.1 indexer capture requires CUDA without context or "
+            "pipeline parallelism. Disable --enable-return-indexer-topk."
+        )
     # This hook runs before check_lora_server_args enables LoRA for --lora-paths.
     lora = cfg.enable_lora or (cfg.enable_lora is None and bool(cfg.lora_paths))
     if cfg.enable_encoder_swa_bounded_replay:
         incompatible = (
+            ("--enable-return-indexer-topk", cfg.enable_return_indexer_topk),
             (
                 "hardware other than CUDA or gfx950",
                 not (
@@ -470,6 +488,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             )
 
     incompatible = (
+        ("--enable-return-indexer-topk", cfg.enable_return_indexer_topk),
         (
             "LoRA without --lora-backend triton_v2",
             lora and cfg.lora_backend != "triton_v2",

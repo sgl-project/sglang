@@ -811,12 +811,15 @@ def get_num_indexer_layers(config) -> int:
     DSA models (V3.2) expose one capturer slot per transformer layer. With
     index_topk_freq > 1 some layers reuse prev layer's topk; those still get a
     slot mirrored at the MLA call site even if no Indexer module is built.
+    V4.1 shares each source layer's selection across several layers.
     DSv4 has C4 indexers only on layers whose compress_ratio == 4. Other
     architectures: set num_indexer_layers on hf_text_config; 0 disables the
     capturer.
     """
     if is_deepseek_dsa(config):
         return get_dsa_config(config).num_hidden_layers
+    if _hf_attr(config, "model_type") == "deepseek_v41":
+        return len(_hf_attr(config, "index_source_layer_ids") or ())
     if is_deepseek_v4(config):
         compress_ratios = getattr(config, "compress_ratios", None) or []
         return sum(1 for r in compress_ratios if r == 4)

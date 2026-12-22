@@ -69,6 +69,7 @@ from sglang.srt.beam_search.output import (
 )
 from sglang.srt.configs.model_config import (
     ModelConfig,
+    get_num_indexer_layers,
     is_encoderless_language_only_model,
     is_minimax_sparse,
 )
@@ -4180,6 +4181,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     if isinstance(val, torch.Tensor):
                         val = pybase64.b64encode(val.numpy().tobytes()).decode("utf-8")
                     meta_info["indexer_topk"] = val
+                    meta_info["indexer_topk_num_layers"] = get_num_indexer_layers(
+                        self.model_config.hf_text_config
+                    )
             if getattr(recv_obj, "dp_ranks", None):
                 meta_info["dp_rank"] = recv_obj.dp_ranks[i]
 

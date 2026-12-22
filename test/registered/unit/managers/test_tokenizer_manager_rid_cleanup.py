@@ -845,6 +845,24 @@ class TestRidToStateCleanupOnBatchOutput(CustomTestCase):
         self.assertEqual(dumped_when_notified, [1])
 
 
+class TestIndexerTopkOutput(CustomTestCase):
+    def test_response_identifies_shared_indexer_streams(self):
+        tm = _make_tokenizer_manager(self)
+        tm.model_config = SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                model_type="deepseek_v41",
+                index_source_layer_ids=[2, 8],
+            )
+        )
+        rid = "indexer"
+        state = _make_req_state(rid)
+        tm.rid_to_state[rid] = state
+        output = _make_batch_str_output(rid)
+        output.indexer_topk = ["AQAAAAIAAAA="]
+        asyncio.run(tm._handle_batch_output(output))
+        self.assertEqual(state.out_list[-1]["meta_info"]["indexer_topk_num_layers"], 2)
+
+
 class TestStoredRequestStats(CustomTestCase):
     def test_rows_without_request_stats_read_the_latest_request_stats(self):
         """A row without request stats reports the latest received, and a row
