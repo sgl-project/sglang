@@ -995,9 +995,9 @@ class TokenizerControlMixin:
         --max-loaded-loras; returns the evicted names. Caller must hold
         lora_update_lock."""
         evicted = []
-        if get_lora().max_loaded_loras is None:
+        if get_lora().max_host_loras is None:
             return evicted
-        while self.lora_registry.num_registered_loras > get_lora().max_loaded_loras:
+        while self.lora_registry.num_registered_loras > get_lora().max_host_loras:
             lru_lora_name = await self.lora_registry.lru_lora_name(exclude_pinned=True)
             if lru_lora_name is None:
                 raise ValueError(
@@ -1008,7 +1008,7 @@ class TokenizerControlMixin:
             logger.info(
                 f"Unloading least recently used LoRA adapter '{lru_lora_name}' "
                 f"(current number of adapters: {self.lora_registry.num_registered_loras}, "
-                f"max allowed: {get_lora().max_loaded_loras})"
+                f"max allowed: {get_lora().max_host_loras})"
             )
 
             unload_result = await self._unload_lora_adapter_locked(
@@ -1125,15 +1125,15 @@ class TokenizerControlMixin:
                 if (
                     not reused
                     and not new_adapter.reloadable
-                    and get_lora().max_loaded_loras is not None
+                    and get_lora().max_host_loras is not None
                     and self.lora_registry.num_registered_loras
-                    >= get_lora().max_loaded_loras
+                    >= get_lora().max_host_loras
                 ):
                     raise ValueError(
                         f"Cannot register streamed LoRA adapter '{obj.lora_name}': "
                         f"{self.lora_registry.num_registered_loras} adapters already "
                         f"registered (--max-loaded-loras="
-                        f"{get_lora().max_loaded_loras}). Streamed adapters are "
+                        f"{get_lora().max_host_loras}). Streamed adapters are "
                         "never evicted; unload one or raise the cap."
                     )
                 obj.lora_id = new_adapter.lora_id
