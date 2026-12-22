@@ -375,12 +375,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         children = self.pool_group.resolve_transfers(
             transfers, allow_partial=True, allow_missing_kv=True
         )
-        offload_pools = getattr(self, "offload_pools", None)
         keys: list[str] = []
         for child in children:
-            if not child.keys or (
-                offload_pools is not None and child.name not in offload_pools
-            ):
+            if not child.keys or child.name not in self.offload_pools:
                 continue
             component_keys, _ = self.storage._get_hybrid_page_component_keys(
                 child.keys, child
