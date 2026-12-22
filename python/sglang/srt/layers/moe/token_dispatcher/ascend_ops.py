@@ -119,6 +119,7 @@ class _MC2State:
     expand_scales: Optional[torch.Tensor]
     topk_ids: torch.Tensor
     topk_weights: torch.Tensor
+    copy_expert_input: torch.Tensor | None = None
 
 
 @dataclass
@@ -174,11 +175,22 @@ class AscendOpsDispatcher(BaseDispatcher):
         self.ep_rank = self.ep_coordinator.rank_in_group
         self.num_experts = moe_runner_config.num_experts
         self.num_local_experts = moe_runner_config.num_local_experts
+        self.copy_expert_num = 0
         self.top_k = moe_runner_config.top_k
         self.hidden_size = moe_runner_config.hidden_size
         self.quant_config: Optional[dict] = None
         self._ep_comm_name: Optional[str] = None
         self._pad_buffers: dict[tuple, tuple] = {}
+        self._mc2_capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+        self._mc2_mask = None
+        if (
+            self.moe_ascend_ops_config.decode == "low_latency"
+            and self._mc2_capacity > 0
+        ):
+            # All decode graph sizes take a slice of the same true/false table.
+            self._mc2_mask = (
+                torch.arange(2 * self._mc2_capacity, device="npu") < self._mc2_capacity
+            )
         # Resolved once per layer: the symmetric EP buffer identity is the
         # process group and the model geometry is fixed at load time.
         self._mega_moe_symm_buffer: Any = None
@@ -332,7 +344,7 @@ class AscendOpsDispatcher(BaseDispatcher):
 
     def _dispatch_low_latency(self, hidden_states, topk_weights, topk_ids):
         num_tokens = hidden_states.shape[0]
-        pad_bs = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+        pad_bs = self._mc2_capacity
         if pad_bs and num_tokens > pad_bs:
             raise ValueError(
                 f"ascend_ops decode got {num_tokens} tokens on this rank but "
@@ -368,11 +380,11 @@ class AscendOpsDispatcher(BaseDispatcher):
                 hidden_states, topk_ids, topk_weights, num_tokens, padded_bs
             )
 
-        mxfp8_args = (
-            {"y_dtype": _TORCH_DTYPE_TO_ATEN[torch.float8_e4m3fn]}
-            if quant_mode == _MC2_QUANT_MODE[DispatcherOutputDtype.MXFP8]
-            else {}
-        )
+        dispatch_args = {}
+        if quant_mode == _MC2_QUANT_MODE[DispatcherOutputDtype.MXFP8]:
+            dispatch_args["y_dtype"] = _TORCH_DTYPE_TO_ATEN[torch.float8_e4m3fn]
+        if self.copy_expert_num:
+            dispatch_args["copy_expert_num"] = self.copy_expert_num
 
         (
             expand_x,
@@ -394,7 +406,7 @@ class AscendOpsDispatcher(BaseDispatcher):
             global_bs=0,
             expert_token_nums_type=1,
             comm_alg=self.moe_ascend_ops_config.ll_dispatch_alg,
-            **mxfp8_args,
+            **dispatch_args,
         )
 
         if quant_mode == _MC2_QUANT_MODE[DispatcherOutputDtype.MXFP8]:
@@ -418,6 +430,7 @@ class AscendOpsDispatcher(BaseDispatcher):
             expand_scales=expand_scales,
             topk_ids=topk_ids,
             topk_weights=topk_weights,
+            copy_expert_input=hidden_states if self.copy_expert_num else None,
         )
         return AscendOpsDispatchOutput(
             hidden_states=expand_x,
@@ -450,35 +463,27 @@ class AscendOpsDispatcher(BaseDispatcher):
                 hidden_states.new_zeros((padded_bs, hidden_states.shape[1])),
                 topk_ids.new_zeros((padded_bs, topk_ids.shape[1])),
                 topk_weights.new_zeros((padded_bs, topk_weights.shape[1])),
-                torch.zeros(padded_bs, dtype=torch.bool, device=hidden_states.device),
-                0,
             )
-        padded_x, padded_ids, padded_weights, mask, filled = bufs
+            self._pad_buffers[key] = bufs
+        padded_x, padded_ids, padded_weights = bufs
 
+        # MC2 dispatch and combine use the mask to skip the unused rows.
         padded_x[:num_tokens] = hidden_states
         padded_ids[:num_tokens] = topk_ids
         padded_weights[:num_tokens] = topk_weights
 
-        mask[:num_tokens] = True
-        if filled > num_tokens:
-            padded_x[num_tokens:filled] = 0
-            padded_ids[num_tokens:filled] = 0
-            padded_weights[num_tokens:filled] = 0
-            mask[num_tokens:filled] = False
-
-        self._pad_buffers[key] = (
-            padded_x,
-            padded_ids,
-            padded_weights,
-            mask,
-            num_tokens,
-        )
+        mask = self._mc2_mask.narrow(0, padded_bs - num_tokens, padded_bs)
         return padded_x, padded_ids, padded_weights, mask
 
     def _combine_mc2(
         self, hidden_states: torch.Tensor, state: _MC2State
     ) -> torch.Tensor:
         """Run ``npu_moe_distribute_combine_v2`` for the batch dispatched last."""
+        copy_args = (
+            {"copy_expert_num": self.copy_expert_num, "ori_x": state.copy_expert_input}
+            if state.copy_expert_input is not None
+            else {}
+        )
         combined = torch_npu.npu_moe_distribute_combine_v2(
             hidden_states,
             state.topk_ids,
@@ -494,6 +499,7 @@ class AscendOpsDispatcher(BaseDispatcher):
             global_bs=0,
             comm_quant_mode=0,
             comm_alg=self.moe_ascend_ops_config.ll_combine_alg,
+            **copy_args,
         )
 
         return combined[: state.num_tokens]

@@ -24,6 +24,7 @@ eager chain they must reproduce is available.
 """
 
 import sys
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -1125,6 +1126,16 @@ def test_moss_image_norm_epilogue_guards(epilogue):
     )
 
 
+def _aten_rms_norm():
+    # The diffusion worker keeps F.rms_norm on ATen, whose sum order the kernels copy;
+    # torch 2.15 otherwise routes it to QuACK on SM90/SM100/SM12x.
+    try:
+        from torch.backends import python_native
+    except ImportError:
+        return nullcontext()
+    return python_native.operations_disabled("_fused_rms_norm")
+
+
 @pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
 @pytest.mark.parametrize("rows", [1, 27, 4113])
 def test_rms_norm_scale_bitexact(rows):
@@ -1141,7 +1152,8 @@ def test_rms_norm_scale_bitexact(rows):
         x[-1] = 0
     scale = (1 + torch.randn(4096, device=DEVICE)).bfloat16()
     residual = torch.randn_like(x)
-    delta = F.rms_norm(x.float(), (4096,), None, eps=1e-6).to(x.dtype) * scale
+    with _aten_rms_norm():
+        delta = F.rms_norm(x.float(), (4096,), None, eps=1e-6).to(x.dtype) * scale
     for skip in (None, residual):
         expected = delta if skip is None else skip + delta
         actual = rms_norm_scale_bitexact(x, scale, skip)
@@ -1180,11 +1192,12 @@ def test_qkv_head_rmsnorm_bitexact(tokens):
     qkv[0, 0, :2] = 0
     q_weight, k_weight = (1 + 0.3 * torch.randn(2, 128, device=DEVICE)).bfloat16()
     q, k, v = qkv.unbind(-2)
-    expected = (
-        F.rms_norm(q.float(), (128,), q_weight.float(), eps=1e-6).bfloat16(),
-        F.rms_norm(k.float(), (128,), k_weight.float(), eps=1e-6).bfloat16(),
-        v,
-    )
+    with _aten_rms_norm():
+        expected = (
+            F.rms_norm(q.float(), (128,), q_weight.float(), eps=1e-6).bfloat16(),
+            F.rms_norm(k.float(), (128,), k_weight.float(), eps=1e-6).bfloat16(),
+            v,
+        )
     actual = qkv_head_rmsnorm_bitexact(qkv, q_weight, k_weight)
     for a, b in zip(actual, expected):
         assert a.is_contiguous()

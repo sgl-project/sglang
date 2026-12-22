@@ -273,7 +273,10 @@ class LLaDAImageTextEncoderRunner:
         from sglang.srt.managers.overlap_utils import resolve_forward_inputs
         from sglang.srt.managers.req import Req as SRTReq
         from sglang.srt.managers.schedule_batch import ScheduleBatch
-        from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            AddReqResult,
+            PrefillAdder,
+        )
         from sglang.srt.mem_cache.common import release_kv_cache
         from sglang.srt.model_executor.forward_batch_info import ForwardBatch
         from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -325,19 +328,22 @@ class LLaDAImageTextEncoderRunner:
             self.server_args.max_prefill_tokens,
             chunked_prefill_size,
             prefill_max_requests=len(reqs),
-            dllm_config=None,
         )
-        for req in reqs:
-            req.init_next_round_input(self.tree_cache)
-            result = adder.add_one_req(
-                req, has_chunked_req=False, truncation_align_size=None
-            )
-            if req not in adder.can_run_list:
-                raise RuntimeError(
-                    "Insufficient prefill capacity for LLaDA-Image conditioning"
-                )
-            if result != AddReqResult.CONTINUE:
-                break
+        with self.tree_cache.prefill_scan(
+            adder.memory_budget, num_candidates=len(reqs)
+        ) as scan:
+            for req in reqs:
+                with scan.match(req) as scope:
+                    outcome = adder.add_one_req(
+                        req, has_chunked_req=False, truncation_align_size=None
+                    )
+                    if not outcome.admitted:
+                        raise RuntimeError(
+                            "Insufficient prefill capacity for LLaDA-Image conditioning"
+                        )
+                    scope.keep()
+                    if outcome.scan_verdict != AddReqResult.CONTINUE:
+                        break
 
         if len(adder.can_run_list) != len(reqs):
             raise RuntimeError("Could not batch all LLaDA-Image conditioning prompts")

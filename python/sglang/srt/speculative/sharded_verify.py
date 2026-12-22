@@ -16,7 +16,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.plugin_kernels.nvidia.spec import VocabShardView
+from sglang.kernels.plugin_kernels.megakernel.spec import VocabShardView
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingFacts
@@ -659,19 +659,3 @@ def reduce_sharded_token_keys(
     gathered = torch.empty(world * keys.numel(), dtype=torch.int64, device=keys.device)
     tp_group.all_gather_into_tensor(gathered, keys.view(-1))
     return keys_to_tokens(gathered, world, splits)
-
-
-def gather_full_logits(
-    logits: torch.Tensor, shard: VocabShard, tp_group
-) -> torch.Tensor:
-    """The FP32 [rows, vocab_size] logits the stock verify builds: all-gather, slice
-    to the vocabulary, cast."""
-    tp, rows = tp_group.world_size, logits.shape[0]
-    # all_gather_into_tensor, not all_gather: the latter allocates in symmetric
-    # memory, which the post-verify graph capture cannot record
-    out = torch.empty(
-        (tp,) + tuple(logits.shape), dtype=logits.dtype, device=logits.device
-    )
-    tp_group.all_gather_into_tensor(out.view(-1), logits.contiguous().view(-1))
-    full = out.movedim(0, 1).reshape(rows, -1)
-    return full[:, : shard.vocab_size].float()
