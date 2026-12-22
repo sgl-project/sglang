@@ -154,16 +154,12 @@ def handle_multimodal(server_args: Any):
         "max_prefill_mm_patch_tokens",
     ):
         value = getattr(cfg, name)
-        if value is not None and value <= 0:
+        if value is None:
+            continue
+        if value <= 0:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
-    if (cfg.encoder_only or cfg.language_only) and (
-        cfg.max_mm_patch_tokens_per_request is not None
-        or cfg.max_prefill_mm_patch_tokens is not None
-    ):
-        raise ValueError(
-            "ViT patch budgets require a colocated vision encoder; "
-            "a disaggregated encoder runs before scheduler admission."
-        )
+        if cfg.encoder_only or cfg.language_only:
+            raise ValueError("ViT patch budgets require a colocated vision encoder.")
     if (
         cfg.mm_preprocess_cache_size_mb is not None
         and cfg.mm_preprocess_cache_size_mb < 0

@@ -1038,21 +1038,17 @@ class PrefillAdder:
                     self._defer_staged_for_capacity_if_idle(req, pool="prefill_budget")
                 return _REJECTED[admission]
 
-            # A host load-back may change the chosen range, so reserve enough
-            # for the whole request until its prefix is known.
             if (
                 self.remaining_mm_patches is not None
                 and req.multimodal_inputs is not None
             ):
-                if req.needs_host_load_back():
-                    fits = self._mm_patches_fit(req)
-                else:
-                    fits = self._mm_patches_fit(
-                        req,
-                        admission.prefix_len,
-                        admission.prefix_len + admission.extend_len,
-                    )
-                if not fits:
+                # A host load-back can change the prefix after shape selection.
+                end = (
+                    None
+                    if req.needs_host_load_back()
+                    else admission.prefix_len + admission.extend_len
+                )
+                if not self._mm_patches_fit(req, admission.prefix_len, end):
                     return AddReqResult.OTHER
 
             # A rejected candidate must not report prefillable or queue H2D.

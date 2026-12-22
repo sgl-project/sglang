@@ -11,7 +11,7 @@ import hashlib
 import logging
 import math
 from array import array
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from typing import (
     Any,
     Callable,
@@ -831,7 +831,6 @@ class MultimodalInputs:
 
     has_causal_image_positions: bool = True
     causal_media_prefix: bool = False
-    _vit_item_costs: Optional[List[int]] = None
 
     # LLaVA models: the start position of each padded image
     image_offsets: Optional[List[int]] = None
@@ -983,11 +982,11 @@ class MultimodalInputs:
     def contains_mm_input(self) -> bool:
         return any(True for item in self.mm_items if item.is_valid())
 
+    @cached_property
+    def _vit_item_costs(self) -> List[int]:
+        return [item.raw_vit_patch_count() for item in self.mm_items]
+
     def vit_patch_tokens(self, start: int = 0, end: Optional[int] = None) -> int:
-        if self._vit_item_costs is None:
-            self._vit_item_costs = [
-                item.raw_vit_patch_count() for item in self.mm_items
-            ]
         if end is None:
             return sum(self._vit_item_costs)
         if start >= end:
@@ -1011,20 +1010,6 @@ class MultimodalInputs:
             total += touched
         return total
 
-    def validate_vit_patch_budget(self, request_limit, batch_limit) -> None:
-        if request_limit is None and batch_limit is None:
-            return
-        total = self.vit_patch_tokens()
-        for limit, kind in (
-            (request_limit, "per-request"),
-            (batch_limit, "prefill batch"),
-        ):
-            if limit is not None and total > limit:
-                raise ValueError(
-                    f"The multimodal input requires {total} raw ViT patch tokens "
-                    f"after image alignment, exceeding the {kind} limit of {limit}."
-                )
-
     def compute_mm_token_counts(self) -> Tuple[int, int, int]:
         """Count prompt tokens consumed by each modality (image, audio, video).
 
@@ -1047,7 +1032,7 @@ class MultimodalInputs:
     def merge(self, other: MultimodalInputs):
         self.has_causal_image_positions &= other.has_causal_image_positions
         self.causal_media_prefix &= other.causal_media_prefix
-        self._vit_item_costs = None  # Recompute from the merged items on demand.
+        self.__dict__.pop("_vit_item_costs", None)
 
         if other.image_offsets is not None:
             self.image_offsets = (self.image_offsets or []) + other.image_offsets

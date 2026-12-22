@@ -117,22 +117,14 @@ class Schedule(msgspec.Struct):
     max_mm_patch_tokens_per_request: A[
         Optional[int],
         Arg(
-            help=(
-                "The maximum number of post-alignment raw ViT patch tokens in one "
-                "request. Unlike image-count limits, this allows arbitrary mixes "
-                "of images and videos with patch grids. Precomputed embeddings are exempt."
-            ),
+            help="Maximum raw image/video ViT patches per request, excluding precomputed embeddings.",
             type_parser=human_readable_int,
         ),
     ] = None
     max_prefill_mm_patch_tokens: A[
         Optional[int],
         Arg(
-            help=(
-                "The maximum total number of post-alignment raw ViT patch tokens "
-                "admitted to one prefill batch. Individually oversized requests are rejected; "
-                "other requests that do not fit wait for a later batch."
-            ),
+            help="Maximum raw ViT patches per prefill batch. Oversized requests are rejected.",
             type_parser=human_readable_int,
         ),
     ] = None

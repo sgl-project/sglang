@@ -4839,15 +4839,25 @@ class Scheduler(
         )
 
     def _reject_over_mm_patch_budget(self, req: Req) -> bool:
-        if req.multimodal_inputs is not None:
-            schedule = get_schedule()
-            try:
-                req.multimodal_inputs.validate_vit_patch_budget(
-                    schedule.max_mm_patch_tokens_per_request,
-                    schedule.max_prefill_mm_patch_tokens,
+        mm = req.multimodal_inputs
+        if mm is None:
+            return False
+        cfg = get_schedule()
+        limits = (cfg.max_mm_patch_tokens_per_request, cfg.max_prefill_mm_patch_tokens)
+        if limits == (None, None):
+            return False
+        try:
+            total = mm.vit_patch_tokens()
+        except ValueError as error:
+            self._reject_bad_request(req, str(error))
+            return True
+        for limit, kind in zip(limits, ("per-request", "prefill batch")):
+            if limit is not None and total > limit:
+                self._reject_bad_request(
+                    req,
+                    f"The multimodal input requires {total} raw ViT patch tokens "
+                    f"after image alignment, exceeding the {kind} limit of {limit}.",
                 )
-            except ValueError as error:
-                self._reject_bad_request(req, str(error))
                 return True
         return False
 
