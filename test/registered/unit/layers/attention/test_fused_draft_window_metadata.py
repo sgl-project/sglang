@@ -541,6 +541,7 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
             page_table=torch.full((1, 512), -1, dtype=torch.int32, device="cuda"),
             swa_page_table=torch.full((1, 512), -1, dtype=torch.int32, device="cuda"),
         )
+        backend.max_num_pages = metadata.page_table.shape[1]
         backend.draft_extend_metadata = {1: metadata}
         batch = SimpleNamespace(
             batch_size=1,
