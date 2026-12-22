@@ -495,15 +495,19 @@ def supports_mamba_cache_extra_buffer(view: Any, hf_config: Any) -> bool:
     """Whether the model of ``hf_config`` supports the extra_buffer strategy on
     the configured linear-attention backend (pure read)."""
     from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_spec
+    from sglang.srt.platforms import current_platform
 
     if hf_config.architectures[0] == "Lfm3ForCausalLM" and get_platform().is_hip:
         # HIP has no extra-buffer hand-off for LFM3 conv-state checkpointing.
         return False
     spec = get_linear_attn_spec(hf_config)
-    if hf_config.architectures[0] in _MAMBA_EXTRA_BUFFER_ARCHS or (
+    model_arch = hf_config.architectures[0]
+    if model_arch in _MAMBA_EXTRA_BUFFER_ARCHS or (
         spec is not None and spec.support_mamba_cache_extra_buffer
     ):
-        return view.linear_attn_backend == "triton"
+        return current_platform.supports_linear_attn_extra_buffer(
+            view.linear_attn_backend, hf_config
+        )
     return False
 
 
@@ -535,7 +539,10 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
     declared: Dict[str, Any] = {"uses_mamba_radix_cache": True}
     if view.mamba_radix_cache_strategy == "auto":
         wants_overlap = not view.disable_overlap_schedule
-        wants_paging = view.page_size is not None and view.page_size > 1
+        # The backend page-size snaps run later in the pass chain, so a page-1
+        # request on e.g. FlashMLA still lands on a paged cache.
+        page_size = _backend_snapped_page_size(view)
+        wants_paging = page_size is not None and page_size > 1
         if (
             wants_overlap or wants_paging or _intel_xpu_pages_by_default(view)
         ) and supports_mamba_cache_extra_buffer(view, hf_config):
@@ -591,9 +598,14 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
 
     kv_cache_dtype = view.kv_cache_dtype
     has_attention_sinks = bool(getattr(hf_config, "learnable_sink", False))
-    if has_attention_sinks and kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
+    if has_attention_sinks and kv_cache_dtype not in (
+        "auto",
+        "bf16",
+        "bfloat16",
+        "fp8_e4m3",
+    ):
         raise ValueError(
-            "Learnable DSA attention sinks require a bfloat16 KV cache; "
+            "Learnable DSA attention sinks require a bfloat16 or fp8_e4m3 KV cache; "
             f"got kv_cache_dtype={kv_cache_dtype}."
         )
     if kv_cache_dtype == "auto":
@@ -717,6 +729,85 @@ def _check_dsa_backend_constraints(
         raise ValueError("CUDA TileLang FP8 KV requires SM89 or newer.")
 
 
+# FlashInfer v0.7.0.post1-v0.7.4 TllmGenFmhaRunner (fmhaRunner.cuh) accepts only these SMs;
+# SM12x has a separate sparse MLA backend that the DSA trtllm path does not request.
+_TRTLLM_GEN_CAPABILITIES = frozenset({(10, 0), (10, 3), (10, 7)})
+
+
+def _reject_unsupported_sink_fp8_kv(
+    view: Any, *, model_arch: str, capability: tuple[int, int]
+) -> None:
+    unsupported = []
+    if capability not in _TRTLLM_GEN_CAPABILITIES:
+        unsupported.append("SM{}{}".format(*capability))
+    if (getattr(view, "dcp_size", 1) or 1) > 1:
+        unsupported.append(f"dcp_size={view.dcp_size!r}")
+    if view.enable_prefill_cp:
+        unsupported.append("--enable-prefill-cp")
+    if unsupported:
+        raise ValueError(
+            f"--kv-cache-dtype fp8_e4m3 for {model_arch} with learnable attention "
+            "sinks is supported only on SM100, SM103 and SM107, where the TRT-LLM-gen "
+            "sparse MLA kernel reads the FP8 cache, and without decode or prefill "
+            "context parallelism. Got " + ", ".join(unsupported) + "."
+        )
+
+
+def _learnable_sink_dsa_backends(
+    view: Any, *, model_arch: str, kv_cache_dtype: str, capability: tuple[int, int]
+) -> dict:
+    fp8_kv = kv_cache_dtype == "fp8_e4m3"
+    if fp8_kv:
+        _reject_unsupported_sink_fp8_kv(
+            view, model_arch=model_arch, capability=capability
+        )
+    dcp = (getattr(view, "dcp_size", 1) or 1) > 1
+    # Only TRT-LLM returns the LSE that DCP merges the sink through, and it is the
+    # only sink backend that reads FP8 KV; flashmla_sparse decode reads it as bf16.
+    trtllm_only = dcp or fp8_kv
+    backend = "trtllm" if trtllm_only else "flashmla_sparse"
+    allowed = ("trtllm",) if trtllm_only else ("flashmla_sparse", "trtllm")
+    if dcp:
+        condition = " under --dcp-size > 1"
+    elif fp8_kv:
+        condition = " with --kv-cache-dtype fp8_e4m3"
+    else:
+        condition = ""
+    for field in ("dsa_prefill_backend", "dsa_decode_backend"):
+        value = getattr(view, field)
+        if value is not None and value not in allowed:
+            option = "--" + field.replace("_", "-")
+            raise ValueError(
+                f"{model_arch} uses learnable attention sinks and requires "
+                f"{option} in {allowed!r}{condition}; got {value!r}"
+            )
+    declared: Dict[str, Any] = {}
+    if view.dsa_prefill_backend is None:
+        declared["dsa_prefill_backend"] = backend
+    if view.dsa_decode_backend is None:
+        declared["dsa_decode_backend"] = backend
+    prefill = declared.get("dsa_prefill_backend", view.dsa_prefill_backend)
+    decode = declared.get("dsa_decode_backend", view.dsa_decode_backend)
+    if "trtllm" in (prefill, decode) and capability not in _TRTLLM_GEN_CAPABILITIES:
+        remedy = (
+            "drop --dcp-size, since no other sink backend returns the LSE the DCP "
+            "merge needs"
+            if dcp
+            else "use the default flashmla_sparse DSA backends"
+        )
+        raise ValueError(
+            f"{model_arch} uses learnable attention sinks and resolved DSA backends "
+            f"prefill={prefill}, decode={decode}{condition}, but the TRT-LLM-gen "
+            "sparse MLA kernel runs only on SM100, SM103 and SM107. "
+            f"Got SM{capability[0]}{capability[1]}; {remedy}."
+        )
+    logger.warning(
+        "Set DSA backends for learnable attention sinks: "
+        f"prefill={prefill}, decode={decode}."
+    )
+    return declared
+
+
 @register_post_process
 def _dsa_split_backend_resolution(view: Any) -> dict:
     """Resolve DSA split backends from KV-cache dtype and device capability.
@@ -755,7 +846,7 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
 
     import torch
 
-    major, _ = torch.cuda.get_device_capability()
+    major, minor = torch.cuda.get_device_capability()
     if kimi_k31:
         return _kimi_k31_dsa_backends(view)
 
@@ -779,21 +870,12 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
     )
 
     if getattr(hf_config, "learnable_sink", False):
-        backend = "flashmla_sparse"
-        declared = _pin_dsa_backends(
+        return _learnable_sink_dsa_backends(
             view,
-            backend,
-            lambda option, value: (
-                f"{model_arch} uses learnable attention sinks and requires "
-                f"{option} {backend!r}; got {value!r}"
-            ),
+            model_arch=model_arch,
+            kv_cache_dtype=kv_cache_dtype,
+            capability=(major, minor),
         )
-        logger.warning(
-            "Set DSA backends for learnable attention sinks: "
-            f"prefill={declared.get('dsa_prefill_backend', view.dsa_prefill_backend)}, "
-            f"decode={declared.get('dsa_decode_backend', view.dsa_decode_backend)}."
-        )
-        return declared
 
     if is_glm_sm12_fp8 and not hisparse_fp8_kpool:
         backend = "flashinfer_sparse_mla"
@@ -1002,6 +1084,7 @@ _DEEPSEEK_FAMILY_ARCHS = frozenset(
         "Glm5NextForConditionalGeneration",
         "HYV4ForCausalLM",
         "HYV4ForCausalLMNextN",
+        "HYV4VLForConditionalGeneration",
         "HYV4FlashForConditionalGeneration",
         "LongcatFlashForCausalLM",
         "LongcatFlashForCausalLMNextN",
@@ -1362,6 +1445,146 @@ def _deterministic_allreduce_fusion_disable(view: Any) -> dict:
     return {}
 
 
+_FLASHINFER_BI_MOE_UNSUPPORTED_ARCHS = frozenset(
+    {
+        # InklingMoE._forward_routed bypasses FusedMoE.forward for unquantized
+        # BF16 experts and passes experts.w13_weight straight to moe_tp_forward,
+        # which expects checkpoint row order rather than BI's 8-row interleave.
+        "InklingForConditionalGeneration",
+        "InklingForConditionalGenerationMTP",
+        # Inkling2 uses Inkling2Experts rather than FusedMoE.
+        *INKLING2_ARCHS,
+    }
+)
+
+
+def _lora_targets_moe_experts(view: Any) -> bool:
+    if not (view.enable_lora or (view.enable_lora is None and view.lora_paths)):
+        return False
+    from sglang.srt.arg_groups.lora_hook import resolve_lora_targets
+
+    return bool(
+        resolve_lora_targets(view)
+        & {"all", "gate_up_proj", "down_proj", "w1", "w2", "w3"}
+    )
+
+
+def _flashinfer_bi_moe_unsupported_arch(view: Any) -> Optional[str]:
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.utils.common import parse_connector_type
+
+    if parse_connector_type(view.model_path) == ConnectorType.INSTANCE:
+        return None
+    try:
+        architectures = model_config_of(view).hf_config.architectures or ()
+    except Exception:
+        return None
+    for arch in architectures:
+        if arch in _FLASHINFER_BI_MOE_UNSUPPORTED_ARCHS:
+            return arch
+    return None
+
+
+def _flashinfer_bi_moe_platform_reason() -> Optional[str]:
+    from sglang.srt.batch_invariant_ops.flashinfer_support import (
+        flashinfer_bi_moe_bf16_sm_supported,
+        has_flashinfer_bi_moe_bf16,
+    )
+
+    platform = get_platform()
+    if not platform.is_sm100:
+        return "requires an SM100 / SM103 / SM107 CUDA device"
+    if not platform.has_flashinfer or not has_flashinfer_bi_moe_bf16():
+        return "FlashInfer batch-invariant BF16 MoE is unavailable"
+    device_sm = platform.device_sm
+    if 100 <= device_sm < 110 and not flashinfer_bi_moe_bf16_sm_supported(device_sm):
+        return f"compute capability sm{device_sm} is not supported by BatchInvariantBf16Config"
+    return None
+
+
+def _effective_moe_quantization(view: Any) -> Optional[str]:
+    """Effective checkpoint/CLI quantization method for MoE backend gating."""
+    if view.quantization is not None:
+        return view.quantization
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.utils.common import parse_connector_type
+
+    if parse_connector_type(view.model_path) == ConnectorType.INSTANCE:
+        return None
+    try:
+        return model_config_of(view).quantization
+    except Exception:
+        return None
+
+
+def _is_unquantized_bf16_moe_model(view: Any) -> bool:
+    import torch
+
+    from sglang.srt.arg_groups.lora_hook import _has_routed_experts
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.utils.common import parse_connector_type
+
+    if _effective_moe_quantization(view) is not None:
+        return False
+    if parse_connector_type(view.model_path) == ConnectorType.INSTANCE:
+        return False
+    try:
+        model_config = model_config_of(view)
+    except Exception:
+        return False
+    if not _has_routed_experts(model_config):
+        return False
+    return model_config.dtype == torch.bfloat16
+
+
+@register_post_process
+def _deterministic_moe_runner_backend(view: Any) -> dict:
+    if not view.enable_deterministic_inference:
+        return {}
+
+    effective_quant = _effective_moe_quantization(view)
+
+    # FlashInfer's TRT-LLM BF16 MoE has no batch-invariance contract.
+    if effective_quant is None and view.moe_runner_backend == "flashinfer_trtllm":
+        if record_of(view).moe_runner_backend != "auto":
+            raise ValueError(
+                "--moe-runner-backend flashinfer_trtllm is batch-size dependent for "
+                "BF16 MoE and cannot be combined with --enable-deterministic-inference."
+            )
+
+    if record_of(view).moe_runner_backend != "auto" or view.moe_runner_backend not in (
+        "auto",
+        "flashinfer_trtllm",
+    ):
+        return {}
+
+    if (
+        envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.get()
+        and view.rl_on_policy_target is None
+        and effective_quant is None
+        and view.moe_a2a_backend == "none"
+        and view.ep_size == 1
+        and not view.enable_eplb
+        and _flashinfer_bi_moe_platform_reason() is None
+        and _flashinfer_bi_moe_unsupported_arch(view) is None
+        and not _lora_targets_moe_experts(view)
+        and _is_unquantized_bf16_moe_model(view)
+    ):
+        logger.info(
+            "Use flashinfer_batch_invariant as MoE runner backend for BF16 MoE "
+            "under deterministic inference."
+        )
+        return {"moe_runner_backend": "flashinfer_batch_invariant"}
+
+    if effective_quant is None and view.moe_runner_backend == "flashinfer_trtllm":
+        logger.warning(
+            "MoE runner backend is set to triton for BF16 MoE because "
+            "deterministic inference is enabled."
+        )
+        return {"moe_runner_backend": "triton"}
+    return {}
+
+
 @register_post_process
 def _deterministic_rocm_rccl_check(view: Any) -> dict:
     # Deterministic TP on ROCm relies on the one-stage custom all-reduce; above two ranks
@@ -1513,9 +1736,10 @@ def _attention_backend_default(view: Any) -> dict:
     return {}
 
 
-@register_post_process
-def _mla_backend_page_constraints(view: Any) -> dict:
-    """Resolve MLA/TRTLLM page-size constraints, chaining adjustments on the local value."""
+def _backend_snapped_page_size(
+    view: Any, warn: Callable[[str], None] = lambda _: None
+) -> Optional[int]:
+    """The page size _mla_backend_page_constraints settles on for the chosen backends."""
     from sglang.srt.configs.model_config import is_deepseek_dsa
 
     page_size = view.page_size
@@ -1523,16 +1747,14 @@ def _mla_backend_page_constraints(view: Any) -> dict:
         view.attention_backend == "flashmla"
         or view.decode_attention_backend == "flashmla"
     ):
-        logger.warning(
-            "FlashMLA only supports a page_size of 64, change page_size to 64."
-        )
+        warn("FlashMLA only supports a page_size of 64, change page_size to 64.")
         page_size = 64
     if (
         view.attention_backend == "trtllm_mla"
         or view.decode_attention_backend == "trtllm_mla"
     ):
         if page_size not in [32, 64]:
-            logger.warning(
+            warn(
                 f"TensorRT-LLM MLA only supports page_size of 32 or 64, changing page_size from {page_size} to 64."
             )
             page_size = 64
@@ -1542,7 +1764,7 @@ def _mla_backend_page_constraints(view: Any) -> dict:
         or view.prefill_attention_backend == "cutedsl_mla"
     ):
         if page_size not in [32, 64]:
-            logger.warning(
+            warn(
                 f"CuteDSL MLA only supports page_size of 32 or 64, changing page_size from {page_size} to 64."
             )
             page_size = 64
@@ -1562,7 +1784,7 @@ def _mla_backend_page_constraints(view: Any) -> dict:
             and page_size % 64 == 0
             and is_deepseek_dsa(model_config_of(view).hf_config)
         ):
-            logger.warning(
+            warn(
                 f"TensorRT-LLM MHA only supports page_size of 16, 32, 64 or 128, changing page_size from {page_size} to 64."
             )
             page_size = 64
@@ -1572,10 +1794,17 @@ def _mla_backend_page_constraints(view: Any) -> dict:
         or view.prefill_attention_backend == "hpc_ops"
     ):
         if page_size != 64:
-            logger.warning(
+            warn(
                 f"HPC-Ops attention only supports a page_size of 64, changing page_size from {page_size} to 64."
             )
             page_size = 64
+    return page_size
+
+
+@register_post_process
+def _mla_backend_page_constraints(view: Any) -> dict:
+    """Resolve MLA/TRTLLM page-size constraints, chaining adjustments on the local value."""
+    page_size = _backend_snapped_page_size(view, warn=logger.warning)
     if page_size != view.page_size:
         return {"page_size": page_size}
     return {}
@@ -1854,7 +2083,7 @@ def _dcp_comm_backend_default(view: Any) -> dict:
         nnodes=view.nnodes,
     ):
         backend = "fi_a2a"
-    elif platform.is_cuda or platform.is_hip or platform.is_xpu:
+    elif platform.is_cuda or platform.is_hip or platform.is_xpu or platform.is_npu:
         backend = "a2a"
     else:
         backend = "ag_rs"
@@ -2019,6 +2248,11 @@ def _moe_runner_fusion_disable(view: Any) -> dict:
     if runner == "flashinfer_trtllm_routed":
         logger.warning(
             "FlashInfer TRTLLM routed MoE is enabled. --disable-shared-experts-fusion is automatically set."
+        )
+        return {"disable_shared_experts_fusion": True}
+    if runner == "flashinfer_batch_invariant":
+        logger.warning(
+            "FlashInfer batch-invariant MoE is enabled. --disable-shared-experts-fusion is automatically set."
         )
         return {"disable_shared_experts_fusion": True}
     return {}
@@ -2193,8 +2427,27 @@ def _dllm_overlap_disable(view: Any) -> dict:
         return {}
     if view.disable_overlap_schedule:
         return {}
+    from sglang.srt.dllm.algorithm import get_algorithm_cls
+    from sglang.srt.dllm.algorithm.base import DeviceStepAlgorithm
+
+    algorithm = get_algorithm_cls(view.dllm_algorithm)
+    supports_overlap = (
+        callable(getattr(algorithm, "run_overlap", None))
+        if algorithm.requires_separate_context_encoding
+        else issubclass(algorithm, DeviceStepAlgorithm)
+    )
+    if (
+        supports_overlap
+        and view.dllm_fdfo
+        and view.device == "cuda"
+        and get_platform().is_cuda
+        and view.speculative_algorithm is None
+        and not attn_dp_enabled_of(view)
+    ):
+        return {}
     logger.warning(
-        "Overlap schedule is disabled because of using diffusion LLM inference"
+        "Disabling overlap scheduling for the current dLLM configuration (%s)",
+        view.dllm_algorithm,
     )
     return {"disable_overlap_schedule": True}
 

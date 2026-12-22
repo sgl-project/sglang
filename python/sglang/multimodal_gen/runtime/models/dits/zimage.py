@@ -10,6 +10,7 @@ from sglang.multimodal_gen.configs.models.fsdp import is_zimage_layer
 from sglang.multimodal_gen.runtime.distributed import (
     get_sp_world_size,
     get_tp_world_size,
+    get_world_size,
 )
 from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_partial import (
     row_parallel_deferred,
@@ -24,6 +25,9 @@ from sglang.multimodal_gen.runtime.layers.attention import (
     USPAttention,
     build_varlen_mask_meta_from_lengths,
     build_varlen_mask_meta_from_ranges,
+)
+from sglang.multimodal_gen.runtime.layers.attention.backends.skip_softmax import (
+    get_request_skip_softmax_params,
 )
 from sglang.multimodal_gen.runtime.layers.layernorm import (
     apply_qk_norm,
@@ -44,6 +48,8 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config i
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
 from sglang.multimodal_gen.runtime.managers.forward_context import (
+    DENOISING_LOOP_STATE,
+    get_forward_context_or_none,
     request_allows_lossless,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
@@ -892,6 +898,7 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         """
         super().__init__(config=config, hf_config=hf_config)
         self.shard_joint_sequence = shard_joint_sequence
+        self._unquantized = quant_config is None
 
         arch_config = self.config
 
@@ -1654,6 +1661,85 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         pad_value = pad_token.to(device=tensor.device, dtype=tensor.dtype)
         return torch.where(valid_mask.unsqueeze(-1), tensor, pad_value.view(1, 1, -1))
 
+    def _refine_caption(
+        self,
+        source,
+        cap_feats,
+        cap_valid_lens,
+        cap_valid_mask,
+        cap_attn_lens,
+        cap_freqs_cis,
+    ):
+        # The context refiner sees neither the timestep nor the image. Keep
+        # one result per CFG branch until the denoising stage drops the loop.
+        cache = None
+        if (
+            not torch.compiler.is_compiling()
+            and not torch.is_grad_enabled()
+            and not self.training
+            and self._unquantized
+            and cap_feats.is_cuda
+            and cap_feats.dtype == torch.bfloat16
+            and cap_feats.shape[0] == 1
+            and torch.is_tensor(cap_valid_lens)
+            and cap_valid_mask is None
+            and cap_freqs_cis is not None
+            and not is_in_breakable_cuda_graph()
+            and not torch.cuda.is_current_stream_capturing()
+            and not self.layerwise_offload_managers
+            and (ctx := get_forward_context_or_none()) is not None
+            and (req := ctx.forward_batch) is not None
+            and ctx.attn_metadata is None
+            and get_request_skip_softmax_params() is None
+            and get_world_size() == 1
+        ):
+            cache = req.extra.setdefault(DENOISING_LOOP_STATE, {})
+            key = ("zimage_caption", id(self), req.is_cfg_negative)
+            # Retain the sources so a new tensor at a recycled address misses.
+            inputs = (source, cap_valid_lens, *cap_freqs_cis)
+            entry = cache.get(key)
+            if (
+                entry is not None
+                and entry[1] == req.runtime_lora_scale
+                and all(x is y for x, y in zip(inputs, entry[0]))
+            ):
+                return entry[2]
+
+        cap_feats, _ = self.cap_embedder(cap_feats)
+        if cap_valid_mask is not None:
+            cap_feats = self._replace_padding_with_token_mask(
+                cap_feats, cap_valid_mask, self.cap_pad_token
+            )
+        else:
+            cap_feats = self._replace_padding_with_token(
+                cap_feats, cap_valid_lens, self.cap_pad_token
+            )
+
+        cap_rope_cos_sin_cache, cap_rope_positions, cap_rope_freqs_complex = (
+            self._get_rope_cache("cap", cap_freqs_cis)
+        )
+        cap_attn_mask, cap_attn_mask_meta = self._get_attn_mask_and_meta(
+            "_cached_cap_attn_mask_meta",
+            cap_attn_lens,
+            cap_feats.shape[1],
+            cap_feats.device,
+        )
+
+        for layer in self.context_refiner:
+            cap_feats = layer(
+                cap_feats,
+                cap_freqs_cis,
+                rope_cos_sin_cache=cap_rope_cos_sin_cache,
+                rope_positions=cap_rope_positions,
+                attn_mask=cap_attn_mask,
+                attn_mask_meta=cap_attn_mask_meta,
+                rope_freqs_complex=cap_rope_freqs_complex,
+            )
+
+        if cache is not None:
+            cache[key] = inputs, req.runtime_lora_scale, cap_feats
+        return cap_feats
+
     def forward(
         self,
         hidden_states: List[torch.Tensor],
@@ -1765,34 +1851,15 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         if joint_sp:
             x = gather_seq(x, x_length)
 
-        cap_feats, _ = self.cap_embedder(cap_feats)
-        if cap_valid_mask is not None:
-            cap_feats = self._replace_padding_with_token_mask(
-                cap_feats, cap_valid_mask, self.cap_pad_token
-            )
-        else:
-            cap_feats = self._replace_padding_with_token(
-                cap_feats, cap_valid_lens, self.cap_pad_token
-            )
-
         cap_freqs_cis = freqs_cis[0]
-        cap_rope_cos_sin_cache, cap_rope_positions, cap_rope_freqs_complex = (
-            self._get_rope_cache("cap", cap_freqs_cis)
+        cap_feats = self._refine_caption(
+            input_cap_feats[0],
+            cap_feats,
+            cap_valid_lens,
+            cap_valid_mask,
+            cap_attn_lens,
+            cap_freqs_cis,
         )
-        cap_attn_mask, cap_attn_mask_meta = self._get_attn_mask_and_meta(
-            "_cached_cap_attn_mask_meta", cap_attn_lens, cap_feats.shape[1], device
-        )
-
-        for layer_id, layer in enumerate(self.context_refiner):
-            cap_feats = layer(
-                cap_feats,
-                cap_freqs_cis,
-                rope_cos_sin_cache=cap_rope_cos_sin_cache,
-                rope_positions=cap_rope_positions,
-                attn_mask=cap_attn_mask,
-                attn_mask_meta=cap_attn_mask_meta,
-                rope_freqs_complex=cap_rope_freqs_complex,
-            )
 
         cap_seq_len = cap_feats.shape[1]
         unified_attn_mask, unified_attn_mask_meta = self._get_joint_attn_mask_and_meta(
