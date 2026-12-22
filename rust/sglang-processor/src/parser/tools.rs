@@ -247,7 +247,7 @@ impl ToolParser for MiniMaxM3 {
 
 struct ToolStream {
     parser: Box<dyn ToolParser>,
-    pending: HashMap<usize, FunctionCallStream>,
+    pending: Option<(usize, FunctionCallStream)>,
     emitted: u32,
 }
 
@@ -280,19 +280,28 @@ impl ToolStream {
                 tracing::warn!(%error, "tool call parsing failed");
                 ToolParseResult::default()
             });
-            normal.push_str(&result.normal_text);
+            if normal.is_empty() {
+                normal = result.normal_text;
+            } else {
+                normal.push_str(&result.normal_text);
+            }
             for delta in result.calls {
                 let index = delta.tool_index;
-                self.pending.retain(|&i, _| i >= index);
-                // A name and partial arguments are provisional until V2 commits the call.
-                let function = self.pending.entry(index).or_default();
+                // These scanners advance monotonically. A new index abandons the previous call.
+                if self.pending.as_ref().is_some_and(|(i, _)| *i != index) {
+                    self.pending = None;
+                }
+                let (_, function) = self
+                    .pending
+                    .get_or_insert_with(|| (index, FunctionCallStream::default()));
                 if delta.name.is_some() {
                     function.name = delta.name;
                 }
-                function
-                    .arguments
-                    .get_or_insert_default()
-                    .push_str(&delta.arguments);
+                if let Some(args) = &mut function.arguments {
+                    args.push_str(&delta.arguments);
+                } else {
+                    function.arguments = Some(delta.arguments);
+                }
                 if !delta.complete {
                     continue;
                 }
@@ -317,7 +326,7 @@ impl ToolStream {
                     index: self.emitted,
                     id: Some(id),
                     r#type: Some(FunctionType::Function),
-                    function: self.pending.remove(&index),
+                    function: self.pending.take().map(|(_, call)| call),
                     custom: None,
                 };
                 let mut frame = choice.clone();
@@ -393,8 +402,7 @@ where
             let Some(response) = item.data.as_mut().filter(|r| !r.choices.is_empty()) else {
                 return futures::stream::iter(vec![item]);
             };
-            let mut emitted = Vec::new();
-            for choice in std::mem::take(&mut response.choices) {
+            let mut push = |choice: ChatChoiceStream, emitted: &mut Vec<ChatChoiceStream>| {
                 let state = choices.entry(choice.index).or_insert_with(|| ToolStream {
                     parser: if family == "minimax_m3" {
                         MiniMaxM3::create(&schemas)
@@ -402,11 +410,28 @@ where
                         v2::create_tool_parser_for_family(family, &schemas)
                     }
                     .expect("registered text parser"),
-                    pending: HashMap::new(),
+                    pending: None,
                     emitted: 0,
                 });
-                state.push(family, choice, &mut emitted);
+                state.push(family, choice, emitted);
+            };
+            if response.choices.len() == 1 {
+                let choice = response.choices.pop().unwrap();
+                push(choice, &mut response.choices);
+                if response.choices.len() == 1
+                    || (response.choices.is_empty() && response.usage.is_some())
+                {
+                    return futures::stream::iter(vec![item]);
+                }
+                if response.choices.is_empty() {
+                    return futures::stream::iter(Vec::new());
+                }
+            } else {
+                for choice in std::mem::take(&mut response.choices) {
+                    push(choice, &mut response.choices);
+                }
             }
+            let mut emitted = std::mem::take(&mut response.choices);
             // Keep content, calls and following prose on separate wire frames.
             let mut frames = Vec::with_capacity(emitted.len());
             let last = emitted.pop();
