@@ -313,6 +313,40 @@ class TestSdsaAttnBackendInit(CustomTestCase):
         # Panels run every tile once, in order; here one tile each.
         self.assertEqual(layout.panels, tuple((t, t + 1) for t in range(5)))
 
+    def test_sampled_select_only_for_large_extends(self):
+        """The fused selector's fixed cost is repaid only from 2e7 (extend row,
+        context key) pairs in the whole batch (measured on GB300); smaller
+        extends keep the dense selector."""
+        backend = self._init(_runner(kv_dtype=torch.float4_e2m1fn_x2))
+        backend.extend_select_enabled = True
+        backend.index_head_dim = backend.sample_generator = None
+        cases = [
+            ([32064], [64], False),  # 32k context x 64 new rows
+            ([150000] * 16, [8] * 16, False),  # short tails of 16 requests
+            ([19999], [1000], False),
+            ([20000], [1000], True),
+            ([10000, 10000], [1000, 1000], True),  # only the batch reaches it
+            ([182400], [2400], True),
+        ]
+        for seq_lens, extend_lens, sampled in cases:
+            batch = SimpleNamespace(
+                forward_mode=SimpleNamespace(
+                    is_extend=lambda: True, is_target_verify=lambda: False
+                ),
+                seq_lens=torch.tensor(seq_lens),
+                seq_lens_cpu=torch.tensor(seq_lens),
+                extend_seq_lens_cpu=extend_lens,
+            )
+            with (
+                self.subTest(seq_lens=seq_lens, extend_lens=extend_lens),
+                patch.object(TRTLLMHAAttnBackend, "init_forward_metadata"),
+                patch.object(sdsa_backend.SdsaAttnBackend, "_extend_rows"),
+                patch.object(sdsa_backend.SdsaAttnBackend, "_union_plan"),
+                patch(f"{_MODULE}._SelectPlan.build", return_value="plan"),
+            ):
+                backend.init_forward_metadata(batch)
+                self.assertEqual(backend.extend_select, "plan" if sampled else None)
+
     def test_more_than_one_kv_head_per_rank_is_rejected(self):
         # Top-k slots index one-token pages of a single KV head.
         with self.assertRaises(NotImplementedError):

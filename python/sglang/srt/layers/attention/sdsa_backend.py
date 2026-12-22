@@ -40,6 +40,7 @@ threshold. One sweep (``flashinfer.sdsa.indexer_threshold_select``) keeps the
 keys above it and up to top-k keys equal to it, and sweeps a row again inside
 the same launch, at most at its top-k-th score, when that leaves it short of
 top-k or over capacity; ``top_k_from_candidates`` then takes the exact top-k.
+Smaller extends keep steps 1-2, which cost less there (``_use_sampled_select``).
 """
 
 from __future__ import annotations
@@ -92,6 +93,13 @@ _SAMPLES, _SAMPLE_PAGES = 3, 2
 _RANK_AND_CAPACITY = {2048: (96, 9216), 512: (39, 4608)}
 # Bound on one select panel's per-row scratch; arbitrary, like _SCORE_CHUNK_BYTES.
 _SELECT_PANEL_BYTES = 1 << 30
+# The fused selector costs at least ~0.3 ms per layer, mostly its launches'
+# host time; scoring every key costs ~0.15 ms plus ~0.01 ms per million
+# (extend row, context key) pairs. Measured per layer on GB300 at the
+# checkpoint's index top-k (166 batches of 1-64 requests, 2k-1M keys, 1-4096
+# new rows each), they cross between 2e7 and 2.5e7 pairs; on either side of
+# 2e7 the other selector is at most 0.1 ms faster.
+_SAMPLED_SELECT_MIN_ROW_KEYS = 20_000_000
 
 
 class SdsaRows(msgspec.Struct, frozen=True):
@@ -228,7 +236,9 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         extend_lens = forward_batch.extend_seq_lens_cpu
         if self.kv_is_nvfp4 and extend_lens is not None:
             num_rows = sum(extend_lens)
-            if self.extend_select_enabled:
+            if self.extend_select_enabled and _use_sampled_select(
+                seq_lens=seq_lens, extend_lens=extend_lens
+            ):
                 self.extend_select = _SelectPlan.build(
                     seq_lens=seq_lens,
                     extend_lens=extend_lens,
@@ -947,6 +957,13 @@ class _SelectPlan(msgspec.Struct, frozen=True):
             sample_keys.view(-1, SDSA_INDEX_PAGE, key_cache.shape[-1]),
             sample_scales.view(-1, SDSA_INDEX_PAGE, key_scales.shape[-1]),
         )
+
+
+def _use_sampled_select(*, seq_lens: list[int], extend_lens: list[int]) -> bool:
+    """Whether the batch's extend rows see enough keys in all to repay the
+    fused selector's fixed cost (_SAMPLED_SELECT_MIN_ROW_KEYS)."""
+    row_keys = sum(rows * keys for rows, keys in zip(extend_lens, seq_lens))
+    return row_keys >= _SAMPLED_SELECT_MIN_ROW_KEYS
 
 
 def _extend_spans(
