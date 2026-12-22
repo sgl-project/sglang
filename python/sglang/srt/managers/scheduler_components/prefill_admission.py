@@ -68,7 +68,11 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InitLoadBackParams,
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
-from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingRequest
+from sglang.srt.mem_cache.prefill_budget import (
+    DecodeProjection,
+    DecodingRequest,
+    PrefillBudget,
+)
 from sglang.srt.mem_cache.radix_cache import TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
@@ -414,6 +418,28 @@ class PrefillAdder:
                 CLIP_MAX_NEW_TOKENS,
             )
             * ratio,
+        )
+
+    def _releasable_private_kv_tokens(self, req: Req) -> int:
+        # SWA prices full and window capacity separately. A request's owned
+        # length can predict full pages but cannot tell which window pages
+        # are still resident. Streaming sessions can also retain the KV row.
+        if (
+            type(self.memory_budget) is not PrefillBudget
+            or self.token_to_kv_pool_allocator.supports_private_kv_preemption_credit
+            is not True
+            or is_cp_sharded_padded()
+            or not req.kv.holds_kv
+            or req.session is not None
+        ):
+            return 0
+        # Retraction frees the last private page even when only part of it is
+        # occupied. Exclude pages covered by the protected prefix.
+        round_to_page = self.memory_budget.ceil_paged_tokens
+        return max(
+            0,
+            round_to_page(req.owned_kv_len())
+            - round_to_page(req.kv.cache_protected_len),
         )
 
     def _admitted_decode_tokens(self, req: Req) -> int:
@@ -1770,7 +1796,7 @@ class PrefillAdder:
                 preemptible_reqs.append(running_req)
                 min_tokens_to_remove -= self._get_running_request_total_token_offset(
                     running_req
-                )
+                ) + self._releasable_private_kv_tokens(running_req)
                 if min_tokens_to_remove <= 0:
                     break
             else:

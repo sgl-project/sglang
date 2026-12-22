@@ -21,6 +21,8 @@ def _accepts_num_new_pages(alloc_extend_indices):
 
 
 class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
+    supports_private_kv_preemption_credit = False
+
     def __init__(
         self,
         size: int,

@@ -21,6 +21,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
     PrefillAdder,
 )
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -39,6 +40,7 @@ from sglang.srt.mem_cache.prefill_budget import (
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.observability.req_time_stats import RequestStage, SchedulerReqTimeStats
 from sglang.srt.runtime_context import get_context
@@ -838,6 +840,124 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertFalse(adder.preempt_to_schedule(new_req, MagicMock()))
                 self.assertEqual(adder.preempt_list, [])
                 self.assertEqual(adder.memory_budget.total_offset, before)
+
+    def test_preemption_credits_private_kv_pages(self):
+        """Retracting a victim frees its private pages and retains the cached prefix."""
+        self.scheduling_order(schedule_low_priority_values_first=False)
+        for new_tokens, should_preempt in ((40, True), (49, False)):
+            with self.subTest(new_tokens=new_tokens):
+                allocator = PagedTokenToKVPoolAllocator(
+                    size=64,
+                    page_size=16,
+                    dtype=torch.float32,
+                    device="cpu",
+                    kvcache=None,
+                    need_sort=False,
+                )
+                # One protected page and two private pages, with the last
+                # private page only partially occupied.
+                kv_indices = allocator.alloc(48)
+                victim = self.create_mock_req("victim", priority=0, max_new_tokens=8)
+                victim.session = None
+                victim.kv = ReqKvInfo(
+                    req_pool_idx=1,
+                    cache_protected_len=16,
+                    kv_committed_len=47,
+                    kv_allocated_len=47,
+                )
+                victim.owned_kv_len.return_value = 47
+                adder = self.create_adder(
+                    self.create_running_batch([victim]),
+                    page_size=16,
+                    token_to_kv_pool_allocator=allocator,
+                )
+                retirer = MagicMock()
+
+                def retract(*_args, **_kwargs):
+                    allocator.free_segment(kv_indices[16:47], start_pos=16)
+                    return True
+
+                retirer.retract.side_effect = retract
+                new_req = self.create_mock_req(
+                    "new", priority=1, max_new_tokens=new_tokens
+                )
+
+                self.assertEqual(
+                    adder.preempt_to_schedule(new_req, retirer), should_preempt
+                )
+                self.assertEqual(adder.preempt_list, [victim] if should_preempt else [])
+                self.assertEqual(
+                    allocator.available_size(), 48 if should_preempt else 16
+                )
+
+    def test_swa_preemption_only_credits_the_decode_reservation(self):
+        self.scheduling_order(schedule_low_priority_values_first=False)
+        for new_tokens, should_preempt in ((16, True), (40, False)):
+            with self.subTest(new_tokens=new_tokens):
+                pool = SWAKVPool(
+                    size=64,
+                    size_swa=64,
+                    page_size=16,
+                    dtype=torch.float32,
+                    head_num=1,
+                    head_dim=8,
+                    full_attention_layer_ids=[0],
+                    swa_attention_layer_ids=[1],
+                    device="cpu",
+                )
+                allocator = SWATokenToKVPoolAllocator(
+                    size=64,
+                    size_swa=64,
+                    page_size=16,
+                    dtype=torch.float32,
+                    device="cpu",
+                    kvcache=pool,
+                    need_sort=False,
+                )
+                prefix_lens = torch.tensor([0], dtype=torch.int64)
+                seq_lens = torch.tensor([47], dtype=torch.int64)
+                self.assertIsNotNone(
+                    allocator.alloc_extend(
+                        prefix_lens,
+                        prefix_lens,
+                        seq_lens,
+                        seq_lens,
+                        torch.tensor([-1], dtype=torch.int64),
+                        47,
+                    )
+                )
+                victim = self.create_mock_req("victim", priority=0, max_new_tokens=8)
+                victim.session = None
+                victim.kv = ReqKvInfo(
+                    req_pool_idx=1,
+                    cache_protected_len=16,
+                    kv_committed_len=47,
+                    kv_allocated_len=47,
+                )
+                victim.owned_kv_len.return_value = 47
+                adder = self.create_adder(
+                    self.create_running_batch([victim]),
+                    page_size=16,
+                    token_to_kv_pool_allocator=allocator,
+                )
+                new_req = self.create_mock_req(
+                    "new", priority=1, max_new_tokens=new_tokens
+                )
+                retirer = MagicMock()
+
+                self.assertIsInstance(adder.memory_budget, SWAPrefillBudget)
+                self.assertFalse(allocator.supports_private_kv_preemption_credit)
+                self.assertEqual(adder._releasable_private_kv_tokens(victim), 0)
+                self.assertEqual(
+                    adder.preempt_to_schedule(new_req, retirer), should_preempt
+                )
+                self.assertEqual(retirer.retract.call_count, int(should_preempt))
+                self.assertEqual(adder.preempt_list, [victim] if should_preempt else [])
+
+    def test_page_interleave_does_not_opt_in_to_private_kv_credit(self):
+        allocator = self.create_sharded_adder().token_to_kv_pool_allocator
+        self.assertIsInstance(allocator, PageInterleavePoolAllocator)
+        self.assertFalse(allocator.supports_private_kv_preemption_credit)
 
     def test_preemption_aborts_once_without_requeue_when_grammar_rollback_fails(self):
         self.scheduling_order(schedule_low_priority_values_first=False)

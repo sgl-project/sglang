@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 class TokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     """An allocator managing the indices to kv cache data."""
 
+    supports_private_kv_preemption_credit = True
+
     def __init__(
         self,
         size: int,

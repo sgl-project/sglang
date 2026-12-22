@@ -85,6 +85,8 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
 
     # Its per-owner free lists bypass the paged allocator's staged-page guard.
     supports_reuse_guard = False
+    # The budget counts logical slots while the free path reclaims physical pages.
+    supports_private_kv_preemption_credit = False
 
     def __init__(
         self,

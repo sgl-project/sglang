@@ -138,6 +138,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     """
 
     supports_reuse_guard = True
+    supports_private_kv_preemption_credit = True
 
     def __init__(
         self,
