@@ -504,7 +504,8 @@ async def async_request_openai_completions(
         if "ignore_eos" not in request_func_input.extra_request_body:
             payload["ignore_eos"] = not args.disable_ignore_eos
 
-        if args.return_logprob and args.top_logprobs_num > 0:
+        # Zero requests the sampled token's logprob without alternatives.
+        if args.return_logprob and args.top_logprobs_num >= 0:
             payload["logprobs"] = args.top_logprobs_num
 
         # Merge in extra parameters - these will override defaults if present
@@ -685,6 +686,14 @@ async def async_request_openai_chat_completions(
         # Default to False for more realistic behavior (respect EOS tokens)
         if "ignore_eos" not in request_func_input.extra_request_body:
             payload["ignore_eos"] = not args.disable_ignore_eos
+
+        # Chat uses a boolean for the sampled token and a separate top-k.
+        if args.return_logprob and request_func_input.extra_request_body.get(
+            "logprobs", True
+        ):
+            payload["logprobs"] = True
+            if args.top_logprobs_num > 0:
+                payload["top_logprobs"] = args.top_logprobs_num
 
         # Merge in extra parameters (tools, temperature, top_p, etc.)
         # These will override defaults if present
