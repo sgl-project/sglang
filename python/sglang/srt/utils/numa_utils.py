@@ -185,8 +185,11 @@ def get_numa_node_if_available(server_args: ServerArgs, gpu_id: int) -> Optional
     Returns:
         The NUMA node for the given GPU id or None if it is not available.
     """
-    if server_args.numa_node is not None:
-        return server_args.numa_node[gpu_id]
+    from sglang.srt.arg_groups.model_override_base import resolved_view
+
+    nodes = resolved_view(server_args).numa_node
+    if nodes is not None:
+        return nodes[gpu_id]
     if not envs.SGLANG_AUTO_NUMA_BIND.get():
         return None
     if _is_numa_available():

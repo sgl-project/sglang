@@ -112,7 +112,8 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
         host = f"window_{window}"
         self.assertEqual(placement.hosts(), ("full", host) if full_layer else (host,))
         self.assertEqual(
-            host in placement.new_bands, window != target_window, placement.new_bands
+            placement.parts[host].lifetime.window != target_window,
+            window != target_window,
         )
         # The target: a full layer and, when it has one, a window layer.
         decls = kv_layer_decls(
@@ -536,10 +537,12 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
         backend = object.__new__(tm.TRTLLMHAAttnBackend)
         backend.runner_ids = reader
         backend.use_sliding_window_kv_pool = False
+        backend.max_num_pages = 512
         metadata = SimpleNamespace(
             page_table=torch.full((1, 512), -1, dtype=torch.int32, device="cuda"),
             swa_page_table=torch.full((1, 512), -1, dtype=torch.int32, device="cuda"),
         )
+        backend.max_num_pages = metadata.page_table.shape[1]
         backend.draft_extend_metadata = {1: metadata}
         batch = SimpleNamespace(
             batch_size=1,
@@ -880,7 +883,7 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
                 head_dim=8,
                 store_dtype=torch.bfloat16,
                 grow_direction=direction,
-                draft_region=placement.region(name),
+                draft_part=placement.parts.get(name),
             )
             for name, direction in (("full", "up"), ("swa", "down"))
         ]
