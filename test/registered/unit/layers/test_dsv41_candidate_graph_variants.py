@@ -8,6 +8,7 @@ import torch
 
 from sglang.srt.layers.attention.graph_variants import (
     DSV41_CANDIDATE_FILTERED,
+    DSV41_CANDIDATE_UNFILTERED,
     create_dsv41_candidate_graph_variants,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -61,10 +62,28 @@ class TestVerifyCandidateGraph(CustomTestCase):
 
         with patch("torch.cuda.get_device_capability", return_value=(10, 0)):
             with get_parallel().override(attn_dp_enabled=False):
-                per_rank = create_dsv41_candidate_graph_variants(
+                per_rank_decode = create_dsv41_candidate_graph_variants(
                     runner(dspark=False), ForwardMode.DECODE
                 )
-            self.assertGreater(len(per_rank.capture_labels), 1)
+                per_rank_verify = create_dsv41_candidate_graph_variants(
+                    runner(dspark=True), ForwardMode.TARGET_VERIFY, 6
+                )
+            self.assertEqual(
+                per_rank_decode.capture_labels,
+                ("candidate_all", DSV41_CANDIDATE_FILTERED),
+            )
+            self.assertEqual(
+                per_rank_decode.select_for_max_seq_len(16), "candidate_all"
+            )
+            self.assertEqual(
+                per_rank_decode.select_for_max_seq_len(4096),
+                DSV41_CANDIDATE_FILTERED,
+            )
+            self.assertEqual(
+                per_rank_verify.capture_labels,
+                (DSV41_CANDIDATE_UNFILTERED, DSV41_CANDIDATE_FILTERED),
+            )
+            self.assertEqual(per_rank_verify.verify_extra_tokens, 6)
 
             for dspark, mode, width in (
                 (False, ForwardMode.DECODE, 0),
@@ -79,9 +98,15 @@ class TestVerifyCandidateGraph(CustomTestCase):
                         variants.capture_labels,
                         (DSV41_CANDIDATE_FILTERED,),
                     )
-                    for length in (16, 4096):
+                    self.assertEqual(variants.graph_limits, ())
+                    self.assertEqual(variants.verify_extra_tokens, width)
+                    for lengths in (
+                        torch.tensor([16]),
+                        torch.tensor([4096]),
+                        None,
+                    ):
                         batch = SimpleNamespace(
-                            seq_lens_cpu=torch.tensor([length]),
+                            seq_lens_cpu=lengths,
                             spec_info=None,
                         )
                         self.assertEqual(
