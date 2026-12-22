@@ -72,9 +72,8 @@ def _case(seqs, hq, hkv, d, dv, l, window, full_prefix):
     )
 
 
-def _torch_ref(c, window, sm_scale):
-    """Row l of a request with P prefix keys sees prefix key n iff
-    P + l <= n + W and block key j iff j <= l and l <= j + W (index P + j)."""
+def _torch_ref(c, window, sm_scale, causal=True):
+    """Apply the window and optional causal mask to absolute positions."""
     q, k, v = c["q"], c["k"], c["v"]
     g = q.shape[1] // k.shape[1]
     out = torch.empty(*q.shape[:2], v.shape[-1], device="cuda")
@@ -87,9 +86,12 @@ def _torch_ref(c, window, sm_scale):
         p, l = loc.numel(), rows.stop - rows.start
         row = torch.arange(l, device="cuda")[:, None]
         col = torch.arange(p + l, device="cuda")[None, :]
-        vis = col <= p + row
+        distance = p + row - col
+        vis = torch.ones_like(distance, dtype=torch.bool)
+        if causal:
+            vis &= distance >= 0
         if window > 0:
-            vis &= p + row <= col + window
+            vis &= distance.abs() <= window
         scores = torch.einsum(
             "lhd,nhd->hln", q[rows].float(), keys.repeat_interleave(g, 1)
         )
@@ -101,17 +103,17 @@ def _torch_ref(c, window, sm_scale):
 def _accepts(c, l):
     return can_handle(
         c["q"], c["k"], c["v"], c["k_buffer"], c["v_buffer"], c["qo_indptr"], l,
-        causal=True, sinks=None, logit_cap=0.0, xai_temperature_len=-1,
+        sinks=None, logit_cap=0.0, xai_temperature_len=-1,
         score_mod=None,
     )  # fmt: skip
 
 
-def _fused(c, l, window, n_splits=None):
+def _fused(c, l, window, n_splits=None, causal=True):
     o = c["q"].new_empty(*c["q"].shape[:2], c["v"].shape[-1])
     draft_swa_verify_fwd(
         c["q"], c["k"], c["v"], o, c["k_buffer"], c["v_buffer"], c["qo_indptr"],
         c["kv_indptr"], c["kv_indices"], l, c["q"].shape[-1] ** -0.5, window,
-        n_splits=n_splits,
+        n_splits=n_splits, causal=causal,
     )  # fmt: skip
     return o.float()
 
@@ -132,6 +134,14 @@ class TestDFlashDraftSwaVerify(CustomTestCase):
                 self.assertTrue(_accepts(c, l), msg)
                 ref = _torch_ref(c, window, d**-0.5)
                 self._check(_fused(c, l, window), ref, msg)
+
+    def test_bidirectional_draft(self):
+        # Glimmer 1.5 assistant, including a window shorter than the draft block.
+        for window, full_prefix in ((2047, False), (4, True), (0, True)):
+            c = _case([1, 2047, 2050], 32, 8, 128, 128, 16, window, full_prefix)
+            self.assertTrue(_accepts(c, 16))
+            ref = _torch_ref(c, window, 128**-0.5, causal=False)
+            self._check(_fused(c, 16, window, causal=False), ref, window)
 
     def test_full_prefix_split_matches_window_rail(self):
         # P > W: only the last W keys are split, so every split count over the
