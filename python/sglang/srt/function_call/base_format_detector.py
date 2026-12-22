@@ -89,6 +89,9 @@ class BaseFormatDetector(ABC):
                 logger.warning(f"Skipping non-object tool call entry: {act!r}")
                 continue
             name = act.get("name")
+            if name is not None and not isinstance(name, str):
+                logger.warning(f"Skipping tool call with a non-string name: {name!r}")
+                continue
             if not (name and name in tool_indices):
                 logger.warning(f"Model attempted to call undefined function: {name}")
                 if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
