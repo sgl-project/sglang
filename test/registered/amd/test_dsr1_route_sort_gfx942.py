@@ -118,7 +118,9 @@ class TestDsr1RouteSortGfx942(CustomTestCase):
                     x, lg = self._inputs(M, tie)
                     bm = self.rs._rows()[M]
                     (oi, ow), osrt, (oq, os_) = _default_chain(x, lg, bias, bm)
-                    (ni, nw), nsrt, (nq, ns) = self.rs.route_sort_quant(x, lg, bias, RSF)
+                    (ni, nw), nsrt, (nq, ns) = self.rs.route_sort_quant(
+                        x, lg, bias, RSF
+                    )
                     tot = int(osrt[3][0])
                     with self.subTest(M=M, bias=bias.dtype, tie=tie):
                         self.assertTrue(torch.equal(oi, ni))

@@ -96,12 +96,21 @@ def dsr1_route_sort_output(moe, hidden_states: torch.Tensor) -> Optional[torch.T
         or tc.apply_routed_scaling_factor_on_output
         or tc.fused_shared_experts_scaling_factor not in (None, 1.0)
         or tc.routed_scaling_factor is None
-        or not rs.supported(hidden_states, gate.weight, bias, w1, w2, w1_scale, w2_scale)
+        or not rs.supported(
+            hidden_states, gate.weight, bias, w1, w2, w1_scale, w2_scale
+        )
     ):
         return None
     logits = gate(hidden_states)
     if not rs.logits_ok(hidden_states, logits):
         return None
     return rs.dsr1_route_sort_moe(
-        hidden_states, logits, bias, w1, w2, w1_scale, w2_scale, tc.routed_scaling_factor
+        hidden_states,
+        logits,
+        bias,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        tc.routed_scaling_factor,
     )
