@@ -11,7 +11,7 @@ import triton.language as tl
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
-from sglang.srt.utils import is_gfx95_supported, is_npu
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
 from sglang.srt.utils.common import calc_diff
 from sglang.srt.utils.device import (
     get_device_core_count,
@@ -22,6 +22,7 @@ from .flashinfer_support import flashinfer_bi_supported
 
 _is_npu = is_npu()
 _is_gfx95 = is_gfx95_supported()
+_is_rocm_wave32 = is_hip() and torch.cuda.get_device_properties(0).warp_size == 32
 if _is_npu:
     import torch_npu
 
@@ -172,8 +173,8 @@ def matmul_kernel_persistent(
         tl.store(c_ptrs, c, mask=c_mask)
 
 
-def _matmul_persistent_configs() -> dict:
-    configs = {
+def _base_persistent_configs() -> dict:
+    return {
         torch.bfloat16: {
             "BLOCK_SIZE_M": 128,
             "BLOCK_SIZE_N": 128,
@@ -199,6 +200,42 @@ def _matmul_persistent_configs() -> dict:
             "num_warps": 8,
         },
     }
+
+
+def _small_lds_persistent_configs() -> dict:
+    # RDNA (wave32) exposes 64 KiB of LDS per workgroup. Keep the per-dtype
+    # config fixed (batch invariance) while fitting both contiguous and
+    # transposed B layouts: 2 stages for bf16/fp16 and 1 for fp32.
+    return {
+        torch.bfloat16: {
+            "BLOCK_SIZE_M": 128,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 64,
+            "GROUP_SIZE_M": 8,
+            "num_stages": 2,
+            "num_warps": 8,
+        },
+        torch.float16: {
+            "BLOCK_SIZE_M": 128,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 64,
+            "GROUP_SIZE_M": 8,
+            "num_stages": 2,
+            "num_warps": 8,
+        },
+        torch.float32: {
+            "BLOCK_SIZE_M": 128,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 32,
+            "GROUP_SIZE_M": 8,
+            "num_stages": 1,
+            "num_warps": 8,
+        },
+    }
+
+
+def _matmul_persistent_configs() -> dict:
+    configs = _base_persistent_configs()
     if _is_gfx95:
         # Measured on MI350X: faster than the default on average over M = 1-4096
         # on dense and MoE linear shapes up to N ~ 8k, neutral on wider N; needs
@@ -212,6 +249,8 @@ def _matmul_persistent_configs() -> dict:
             "num_warps": 8,
             "matrix_instr_nonkdim": 16,
         }
+    elif _is_rocm_wave32:
+        configs = _small_lds_persistent_configs()
     return configs
 
 
@@ -1062,33 +1101,13 @@ def bmm_batch_invariant(a, b, *, out=None):
 
         NUM_SMS = get_device_core_count()
 
-        # Use fixed kernel configuration for determinism
-        configs = {
-            torch.bfloat16: {
-                "BLOCK_SIZE_M": 128,
-                "BLOCK_SIZE_N": 128,
-                "BLOCK_SIZE_K": 64,
-                "GROUP_SIZE_M": 8,
-                "num_stages": 3,
-                "num_warps": 8,
-            },
-            torch.float16: {
-                "BLOCK_SIZE_M": 128,
-                "BLOCK_SIZE_N": 256,
-                "BLOCK_SIZE_K": 64,
-                "GROUP_SIZE_M": 8,
-                "num_stages": 3,
-                "num_warps": 8,
-            },
-            torch.float32: {
-                "BLOCK_SIZE_M": 128,
-                "BLOCK_SIZE_N": 128,
-                "BLOCK_SIZE_K": 32,
-                "GROUP_SIZE_M": 8,
-                "num_stages": 3,
-                "num_warps": 8,
-            },
-        }
+        # Use fixed kernel configuration for determinism; RDNA needs the
+        # 64 KiB-LDS table just like the matmul path.
+        configs = (
+            _small_lds_persistent_configs()
+            if _is_rocm_wave32
+            else _base_persistent_configs()
+        )
 
         config = configs.get(dtype)
         if config is None:
