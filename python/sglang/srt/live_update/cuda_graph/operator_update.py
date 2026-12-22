@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass, replace
-from types import CodeType
+from types import CodeType, MappingProxyType
 
 from sglang.srt.live_update.cuda_graph.operator_replay import (
     PreparedOperator,
@@ -101,6 +101,9 @@ class DispatchUpdate:
         if set(previous.kernels) != set(edit.kernels) - set(edit.added):
             raise GraphUpdateRefused("unexpected live kernel binding")
         fn = getattr(module, edit.host)
+        source_code = compile(old, fn.__code__.co_filename, "exec", dont_inherit=True)
+        if fn.__code__ not in source_code.co_consts:
+            raise GraphUpdateRefused("operator baseline does not match live code")
         op = Operator(MOE_KEY, fn, edit.output)
         with staged_dispatch(module, new, edit) as candidate:
             # Keep the original file name so the service recorder continues
@@ -142,21 +145,48 @@ class OperatorTransaction:
     from graph activation using DispatchUpdate and its own compensation stack.
     """
 
-    def __init__(self, step, module, plan, old, new):
+    def __init__(self, step, plan, prepared, *, activate=None, restore=None):
+        """Use an atomic binding switch and its inverse, or manage graphs only."""
+        if not prepared or (activate is None) != (restore is None):
+            raise GraphUpdateRefused("missing operator or inverse binding")
         self.step = step
-        self.module = module
+        self.activate = activate
+        self.restore = restore
+        self.prepared = MappingProxyType(dict(prepared))
+        for key, p in self.prepared.items():
+            if key != getattr(p.swap, "op", getattr(p.swap, "region", None)):
+                raise GraphUpdateRefused("verified launcher key mismatch")
         self.receipt = None
         self.closed = False
+        self.decision = step.decide(
+            plan=plan, swaps=[p.swap for p in self.prepared.values()]
+        )
+
+    @classmethod
+    def from_source(cls, step, plan, path, old, new, contracts, **bindings):
+        prepared = prepare_source(
+            path, old, new, contracts, step.updater.registry.entries()
+        )
+        return cls(step, plan, prepared, **bindings)
+
+    @classmethod
+    def from_dispatch(cls, step, module, plan, old, new):
         if plan.kernel_paths and tuple(plan.kernel_paths) != (MOE_PATH,):
             raise GraphUpdateRefused("mixed kernel edits")
-        self.update = DispatchUpdate.prepare(
+        update = DispatchUpdate.prepare(
             module,
             old,
             new,
             step.updater.registry.entries(),
             kernel_paths=plan.kernel_paths,
         )
-        self.decision = step.decide(plan=plan, swaps=[self.update.prepared.swap])
+        return cls(
+            step,
+            plan,
+            {MOE_KEY: update.prepared},
+            activate=lambda: update.commit(module),
+            restore=lambda: update.restore(module),
+        )
 
     def commit(self):
         if (
@@ -167,21 +197,25 @@ class OperatorTransaction:
             raise GraphUpdateRefused("stale operator decision")
         if self.decision.action not in (GraphAction.PATCH, GraphAction.REINSTANTIATE):
             raise GraphUpdateRefused("operator requires full recapture")
-        self.update.commit(self.module)
+        if self.activate is not None:
+            self.activate()
         try:
             self.receipt = self.step.rebuild(
-                op_impls={MOE_KEY: self.update.prepared.launch}
+                op_impls={key: p.launch for key, p in self.prepared.items()}
             )
         except Exception:
             self.closed = True
-            self.update.restore(self.module)
+            if self.restore is not None:
+                self.restore()
             raise
-        self.receipt._keep.extend(self.update.prepared.owners.values())
+        for p in self.prepared.values():
+            self.receipt._keep.extend(p.owners.values())
         return self.receipt
 
     def rollback(self):
         if self.closed or self.receipt is None or not self.step.is_latest(self.receipt):
             raise GraphUpdateRefused("operator undo is not at the top of the stack")
         self.step.undo()
-        self.update.restore(self.module)
         self.closed = True
+        if self.restore is not None:
+            self.restore()

@@ -371,6 +371,52 @@ and repeat with `--controls`. These tests explicitly record the operator.
 They compare launches and outputs with recapture and a fresh process, not
 automatic service decisions. `apply_ms` excludes warmup and verification.
 
+## Record a trusted dense operator
+
+On CPython 3.12+, pass `operators=(op,)` to the **outermost** registry
+scope. Use `Operator.from_function(fn, output=1)` for a single launch
+that writes its second argument and returns `None`. Omit `output` for a
+function returning one fresh tensor. Monitoring is local to the registered
+Python code objects and the capture thread. It works with imported aliases.
+An empty tuple disables the default MoE reduction observer.
+
+The provider must establish locality and statelessness before enrollment.
+The observer cannot infer them from CUDA arguments. Inputs must be dense,
+disjoint FP16, BF16 or FP32 buffers. Do not register indirect indexing,
+collectives, RNG, persistent state, or operators with hidden workspace.
+Verification uses private random tensors, not captured activations. A
+missing observer, incomplete shape map or invalid canary refuses reuse.
+
+At a drained barrier, `OperatorTransaction.from_source` takes a `GraphStep`,
+the source plan, relative path, old and new source, and a mapping from
+registered keys to `(op, staged_launcher)` pairs. It resolves direct
+same-file callers of private helpers. Providers supply trusted staged
+launchers, not arbitrary code found by the source walker. A returned-tensor
+replacement must implement the original math with `out=(dst,)` and no
+allocations. A stage is checked against its new eager semantics.
+
+`OperatorTransaction.from_dispatch(step, module, plan, old, new)` also
+stages and switches the eager binding for the audited MoE reduction.
+Only private variants with equivalent math, shape-based selection, tile
+changes and bounded warp tuning are supported. No module initializer runs.
+Vote on `transaction.decision` before `commit()`. Use `rollback()` in
+reverse order, including on successful peers after a failed rank. For
+other operators the provider owns the eager switch: pass paired atomic
+`activate` and `restore` callbacks, or omit both for graph-only changes.
+The rank-local API does not implement transport or start a server.
+
+```bash
+python test/manual/live_update/bench_moe_dispatch.py --automatic
+python test/manual/live_update/bench_moe_dispatch.py --automatic --controls
+python test/manual/live_update/bench_operator_reuse.py --cycles 100
+```
+
+The cross-library benchmark reports median replay time against a fresh
+capture of the **same** replacement. It is a microbenchmark, not a serving
+throughput measurement. With a separate full Live Update server, set
+`LU_REQUIRE_OPERATOR_REUSE=1` for `check_moe_dispatch_service.py` to fail
+on restart, recapture, or a missing graph apply.
+
 ## Verify a complete graph
 
 For a deterministic single-rank test, supply a `ReplayCheck` for **each affected

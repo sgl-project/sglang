@@ -216,14 +216,15 @@ def exercise(path, base, automatic):
     step = GraphStep()
     if automatic:
         source, target = Path(base.__file__).read_text(), path.read_text()
+        original_code = old.__code__
         transaction, verify_ms = timed(
-            lambda: OperatorTransaction(step, base, PLAN, source, target)
+            lambda: OperatorTransaction.from_dispatch(step, base, PLAN, source, target)
         )
-        update = transaction.update
+        prepared = transaction.prepared[OP]
         warm_ms = None  # included in verification
-        swap, new = update.prepared.swap, update.prepared.launch
+        swap, new = prepared.swap, prepared.launch
         module = type(base)("staged")
-        vars(module).update(update.target.kernels)
+        vars(module).update(new.__globals__)
     else:
         module = load(path)
         new = module.moe_sum_reduce_triton
@@ -254,7 +255,7 @@ def exercise(path, base, automatic):
     receipt, apply_ms = timed(apply)
     try:
         if automatic:
-            assert old.__code__ is update.target.code
+            assert old.__code__ is new.__code__
             warm(old, inputs)
         after = launches(live, recorded=True)
         check_dispatch(case, after, tuned)
@@ -265,7 +266,7 @@ def exercise(path, base, automatic):
     finally:
         _, undo_ms = timed(transaction.rollback if automatic else step.undo)
         if automatic:
-            assert old.__code__ is update.previous.code
+            assert old.__code__ is original_code
     assert launches(live, recorded=True) == before
     assert replay(live, inputs) == baseline
     for graph in live:

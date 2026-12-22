@@ -14,6 +14,9 @@ os.environ["SGLANG_LIVE_UPDATE_CUDA_GRAPH"] = "1"
 from sglang.srt.live_update.cuda_graph.operator_replay import (  # noqa: E402
     prepare_operator,
 )
+from sglang.srt.live_update.cuda_graph.operator_update import (  # noqa: E402
+    OperatorTransaction,
+)
 from sglang.srt.live_update.cuda_graph.operators import Operator  # noqa: E402
 from sglang.srt.live_update.cuda_graph.registry import get_registry  # noqa: E402
 from sglang.srt.live_update.cuda_graph.spec import GraphAction  # noqa: E402
@@ -119,9 +122,10 @@ def run(fn, candidate, cycles, tolerance=None):
             op, candidate, registry.entries(), tolerance=tolerance
         )
         prepares.append((time.perf_counter() - start) * 1000)
-        decision = step.decide(plan=plan, swaps=[prepared.swap])
+        transaction = OperatorTransaction(step, plan, {op.key: prepared})
+        decision = transaction.decision
         assert decision.action == GraphAction.REINSTANTIATE, decision.reasons
-        receipt = step.rebuild(op_impls={op.key: prepared.launch})
+        receipt = transaction.commit()
         applies.append(receipt.apply_ms)
         try:
             for g, args, y in captures:
@@ -141,7 +145,7 @@ def run(fn, candidate, cycles, tolerance=None):
                     )
                     control.reset()
         finally:
-            step.undo()
+            transaction.rollback()
         for g, args, y in captures:
             y.fill_(float("nan"))
             g.replay()
