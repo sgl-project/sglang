@@ -26,10 +26,11 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     _shard_row_align,
 )
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 ROWS, WIDTH, TP, VALID_LAST = 8, 24, 4, 20
 VOCAB = WIDTH * TP
@@ -193,6 +194,14 @@ class TestTargetLogitsOnShard(CustomTestCase):
                 batch=_batch(), draft_block=_draft_block(0), logits_output=out
             )
         )
+        # Knob off, neither reads the layout: an output without one (like the NPU tests' stubs) passes.
+        bare = SimpleNamespace(next_token_logits=torch.ones(ROWS, VOCAB))
+        off.gather_deferred_shard(bare)
+        self.assertFalse(
+            off.target_logits_on_shard(
+                batch=_batch(), draft_block=_draft_block(0), logits_output=bare
+            )
+        )
         self.assertEqual(processor.gathers, 0)
         self.assertEqual(out.next_token_logits.shape, (ROWS, WIDTH))
 
@@ -299,10 +308,19 @@ class _LogitsProcessor:
             setattr(self, name, value)
 
 
-def _gate_worker(processor, *, compact=False, simulated=None, tp_rank=0):
+def _gate_worker(
+    processor,
+    *,
+    compact=False,
+    simulated=None,
+    tp_rank=0,
+    width=GATE_WIDTH,
+    more_processors=(),
+    **attrs,
+):
     """What the gate reads from the worker, as a plain stand-in for ``self``."""
-    shard = VocabShard(start=GATE_RANK * GATE_WIDTH, width=GATE_WIDTH, gather=None)
-    return SimpleNamespace(
+    shard = VocabShard(start=GATE_RANK * width, width=width, gather=None)
+    worker = SimpleNamespace(
         _sharded_accept=True,
         _hosts_draft=True,
         _verify_epilogue=None,
@@ -311,18 +329,26 @@ def _gate_worker(processor, *, compact=False, simulated=None, tp_rank=0):
         _verify_planner=SimpleNamespace(is_compact_mode=compact),
         draft_model=SimpleNamespace(markov_head=SimpleNamespace(vocab_shard=shard)),
         target_worker=SimpleNamespace(
-            model_runner=SimpleNamespace(model=_TargetModel(processor))
+            model_runner=SimpleNamespace(
+                model=_TargetModel(processor, *more_processors)
+            )
         ),
     )
+    vars(worker).update(attrs)
+    return worker
 
 
-def _build_shard_verify(worker, *, enabled=True, block_verification=False):
+def _build_shard_verify(
+    worker, *, enabled=True, block_verification=False, observer=False, **parallel_attrs
+):
     parallel = SimpleNamespace(
         tp_size=GATE_TP, tp_rank=GATE_RANK, attn_dp_enabled=False, pp_size=1
     )
+    vars(parallel).update(parallel_attrs)
     spec = SimpleNamespace(speculative_use_block_verification=block_verification)
     with (
         envs.SGLANG_INKLING2_DSPARK_SHARDED_VERIFY.override(enabled),
+        envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.override(observer),
         mock.patch.object(dspark_worker_v2, "LogitsProcessor", _LogitsProcessor),
         mock.patch.object(dspark_worker_v2, "get_parallel", return_value=parallel),
         mock.patch.object(dspark_worker_v2, "get_spec", return_value=spec),
@@ -331,8 +357,9 @@ def _build_shard_verify(worker, *, enabled=True, block_verification=False):
 
 
 class TestShardVerifyGate(CustomTestCase):
-    """The knob is on only where some step can take the shard; a configuration where every step would gather after
-    the forward (slower than the knob off) is refused once, with its reason, and leaves the target forward alone."""
+    """The knob is on only where some step can take the shard; any other configuration, including one where every
+    step would gather after the forward (slower than the knob off), is refused once, with its reason, and leaves the
+    target forward alone."""
 
     def test_off_by_default_touches_nothing(self):
         processor = _LogitsProcessor()
@@ -357,8 +384,16 @@ class TestShardVerifyGate(CustomTestCase):
                 self.assertTrue(processor.defer_verify_gather)
                 self.assertTrue(processor.defer_plain_gather)
 
-    def test_configs_where_every_step_gathers_are_refused_once(self):
+    def test_each_refusal_logs_its_reason_once_and_defers_nothing(self):
         cases = {
+            "sampling accept off": (
+                dict(worker=dict(_sharded_accept=False)),
+                "the sampling accept does not run on the vocab shards",
+            ),
+            "verify epilogue": (
+                dict(worker=dict(_verify_epilogue=object())),
+                "the verify epilogue reads the logits inside the verify graph",
+            ),
             "compact verify": (
                 dict(worker=dict(compact=True)),
                 "compact verify gathers the logits after every forward",
@@ -371,19 +406,47 @@ class TestShardVerifyGate(CustomTestCase):
                 dict(worker=dict(simulated=torch.zeros(1, dtype=torch.int64))),
                 "simulated acceptance reads the whole-vocab logits",
             ),
+            "attention DP": (dict(attn_dp_enabled=True), "attention DP"),
+            "pipeline parallel": (dict(pp_size=2), "pipeline parallel"),
+            "whole-vocab observer": (
+                dict(observer=True),
+                "an observer reads the whole-vocab target logits",
+            ),
+            "two LogitsProcessors": (
+                dict(worker=dict(more_processors=[_LogitsProcessor()])),
+                "2 target LogitsProcessors",
+            ),
+            "logits softcap": (
+                dict(processor=dict(final_logit_softcapping=30.0)),
+                "the logits softcap follows the gather",
+            ),
             "bf16 LM-head output": (
                 dict(processor=dict(use_fp32_lm_head=False)),
                 "the LM head does not output fp32 logits",
             ),
+            "attention-TP logits gather": (
+                dict(processor=dict(use_attn_tp_group=True)),
+                "no plain TP logits gather",
+            ),
+            "target vocab differs": (
+                dict(processor=dict(vocab_size=GATE_VOCAB + 16)),
+                "the draft's vocab shard is not the target's",
+            ),
+            # Rank 0's gathered row is 16-aligned and its 25130-column stride is not a multiple of 4.
+            "no row alignment": (
+                dict(
+                    worker=dict(width=GATE_WIDTH + 2),
+                    processor=dict(vocab_size=GATE_TP * (GATE_WIDTH + 2)),
+                ),
+                "no shard row alignment matches the gathered logits' on every rank",
+            ),
         }
         for name, (case, reason) in cases.items():
             with self.subTest(name):
-                processor = _LogitsProcessor(**case.get("processor", {}))
-                worker = _gate_worker(processor, **case.get("worker", {}))
+                processor = _LogitsProcessor(**case.pop("processor", {}))
+                worker = _gate_worker(processor, **case.pop("worker", {}))
                 with self.assertLogs(dspark_worker_v2.logger, "WARNING") as logs:
-                    result = _build_shard_verify(
-                        worker, block_verification=case.get("block_verification", False)
-                    )
+                    result = _build_shard_verify(worker, **case)
                 self.assertIsNone(result)
                 # The target forward keeps its in-graph gather: nothing is deferred.
                 self.assertFalse(processor.defer_verify_gather)

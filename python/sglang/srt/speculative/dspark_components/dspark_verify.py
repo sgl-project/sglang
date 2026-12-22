@@ -654,15 +654,11 @@ class TargetVerifyExecutor:
         (AcceptGreedy), no logits-editing stage (verify.adjust), no logprobs (verify.commit), no sampling mask, no
         simulated acceptance (its bonus reads the logits), and the sharded sampling accept. Otherwise the gather runs
         here. Every input is the same on every TP rank, so the ranks agree on the gather (a collective)."""
-        shard_verify = self.shard_verify
+        if self.shard_verify is None:
+            return False
         logits = logits_output.next_token_logits
         layout = logits_output.next_token_logits_layout
-        if (
-            shard_verify is None
-            or logits is None
-            or layout is None
-            or layout.kind != "vocab"
-        ):
+        if logits is None or layout is None or layout.kind != "vocab":
             return False
         info = batch.sampling_info
         facts = info.facts
@@ -689,10 +685,11 @@ class TargetVerifyExecutor:
     def gather_deferred_shard(self, logits_output) -> None:
         """Finish the all-gather the target forward deferred (no-op without one). Every TP rank calls this
         for the same verify: the deferral depends only on the forward mode and the logits' shape."""
+        if self.shard_verify is None:
+            return
         layout = logits_output.next_token_logits_layout
         if (
-            self.shard_verify is not None
-            and layout is not None
+            layout is not None
             and layout.kind == "vocab"
             and logits_output.next_token_logits is not None
         ):
