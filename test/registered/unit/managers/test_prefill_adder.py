@@ -885,6 +885,10 @@ class TestPrefillAdder(CustomTestCase):
                             self.assertEqual(
                                 adder.memory_budget.remaining_for_preemption(req), 4
                             )
+                            with self.assertRaisesRegex(
+                                AssertionError, "different request"
+                            ):
+                                adder.memory_budget.remaining_for_preemption(running[0])
                         self.assertFalse(req.kv.holds_kv)
                     else:
                         match_kv_cache(req, tree, ids)
