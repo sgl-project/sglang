@@ -239,10 +239,8 @@ class TestUnifiedRadixCacheBatchedWriteThrough(CustomTestCase):
         self._assert_all_backed_up(cache, [parent, child])
 
     def test_batched_swa_backup_reclaims_only_shortfall(self):
-        # A batched [parent, child] SWA backup must reclaim only its shortfall
-        # (need_size - available_size), not need_size, so an older prefix's
-        # H-leaf window tail survives when evicting its out-of-window parent
-        # already closes the gap.
+        """A batched SWA host backup reclaims only its shortfall,
+        preserving an older prefix's H-leaf when its parent covers the gap."""
         cache, allocator = self._build(cfg=self.swa_cfg)
         seq1 = list(range(1, 13))
         c1 = self._insert(cache, allocator, seq1)
@@ -252,16 +250,14 @@ class TestUnifiedRadixCacheBatchedWriteThrough(CustomTestCase):
         cache.flush_pending_backups()
         self._assert_all_backed_up(cache, [p1, c1])
 
-        # Put p1 ahead of c1 in the SWA host LRU, matching SWA-pool eviction of
-        # the out-of-window parent before Full-pool eviction of the leaf.
+        # Evict p1's SWA before c1's Full so p1 sits ahead of c1 in the SWA host LRU.
         swa_pool_name = cache.window_sub_pool_of_slot(ComponentType.SWA)
         cache.evict(EvictParams(window_num_tokens={swa_pool_name: 8}))
         cache.evict(EvictParams(num_tokens=12))
         self.assertTrue(cache.tree_core.is_full_device_evicted(c1))
         self.assertTrue(cache.tree_core.is_full_device_evicted(p1))
 
-        # Leave exactly 4 SWA host tokens free; the next 12-token batched backup
-        # has a shortfall of 8 (which p1 alone covers) and must spare c1.
+        # Leave 4 SWA host slots free; the next 12-token batch needs only 8.
         host_group = cache.cache_controller.mem_pool_host
         swa_avail = host_group.available_size(PoolName.SWA)
         self.assertGreater(swa_avail, 4)

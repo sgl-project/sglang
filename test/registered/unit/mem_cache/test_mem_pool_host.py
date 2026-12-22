@@ -1035,6 +1035,7 @@ class TestHostPoolGroup(CustomTestCase):
         self.assertEqual(group.available_size(PoolName.MAMBA), 0)
 
     def test_alloc_reclaims_shortfall_instead_of_full_need_size(self):
+        """Reclaim only the slot shortfall on a partially free host pool."""
         group = self._group(kv=4, swa=4)
         held = group.alloc(3, pool=PoolName.SWA)
         self.assertEqual(group.available_size(PoolName.SWA), 1)
@@ -1050,8 +1051,8 @@ class TestHostPoolGroup(CustomTestCase):
         self.assertEqual(reclaimed, [2])
         self.assertEqual(group.available_size(PoolName.SWA), 0)
 
-        # When total free slots cover need_size yet alloc() still fails (e.g. a
-        # sharded host pool short on one owner class), fall back to need_size.
+        # Sharded pools can fail alloc() with free slots elsewhere;
+        # fall back to need_size when shortfall is non-positive.
         group_sharded = self._group(kv=4, swa=4)
         fallback_reclaimed: list[int] = []
         swa_pool = group_sharded.get_pool(PoolName.SWA)

@@ -24,10 +24,8 @@ class PoolEntry:
     device_pool: Any
     layer_mapper: Callable[[int], int | None]
     is_primary_index_anchor: bool = False
-    # host_evict_fn evicts n slots (HostPoolGroup.alloc passes the pool's
-    # shortfall, falling back to need_size when free slots cannot serve the
-    # request); device_evict_fn receives the absolute allocation size n to make
-    # alloc(n) feasible.
+    # host_evict_fn evicts n slots (shortfall, or need_size if free slots cannot fit);
+    # device_evict_fn takes allocation size n to make alloc(n) feasible.
     host_evict_fn: Callable[[int], Any] | None = None
     device_evict_fn: Callable[[int], Any] | None = None
     device_alloc_fn: Callable[[int], Any] | None = None
