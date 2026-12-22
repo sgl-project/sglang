@@ -9,9 +9,10 @@ import numpy as np
 from sglang.srt.disaggregation.common.utils import pack_int_lists
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mori import conn as mori_conn
-from sglang.srt.disaggregation.mori.buffers import BufferKeys
+from sglang.srt.disaggregation.mori.buffers import BufferKeys, MoriBufferDesc
 from sglang.srt.disaggregation.mori.wire import legacy as mori_legacy
 from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.mori_utils import mori_peer, mori_peer_layout
 from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=5, suite="base-a-test-1-gpu-small-amd")
@@ -50,9 +51,9 @@ class TestMoriDCP(unittest.TestCase):
         with patch.object(mori_legacy, "EngineDesc", _EngineDesc):
             info = mori_legacy.parse_register(payload)
 
-        self.assertEqual((info.dst_dcp_size, info.dst_dcp_rank), (8, 3))
-        self.assertEqual(info.dst_state_layer_ids, [[17, 23]])
-        self.assertEqual(info.dst_kv_layer_ids, [11, 17, 23])
+        self.assertEqual((info.layout.dcp_size, info.layout.dcp_rank), (8, 3))
+        self.assertEqual(info.layout.state_layer_ids, [[17, 23]])
+        self.assertEqual(info.layout.kv_layer_ids, [11, 17, 23])
 
     def test_dispatch_uses_full_destination_indices(self):
         manager = object.__new__(mori_conn.MoriKVManager)
@@ -60,9 +61,10 @@ class TestMoriDCP(unittest.TestCase):
         manager.request_status = {7: mori_conn.KVPoll.WaitingForInput}
         manager.transfer_lock = threading.Lock()
         dst_indices = np.array([100, 200, 300], dtype=np.int32)
+        peer = mori_peer("peer", dcp_token_item_lens=[64])
         manager.transfer_infos = {
             7: {
-                "peer": mori_conn.TransferInfo(
+                peer: mori_conn.TransferInfo(
                     room=7,
                     endpoint="127.0.0.1",
                     dst_port=1,
@@ -74,12 +76,6 @@ class TestMoriDCP(unittest.TestCase):
                     is_dummy=False,
                 )
             }
-        }
-        manager.decode_kv_args_table = {
-            "peer": SimpleNamespace(
-                requires_dcp_relayout=True,
-                aux_layout_error=None,
-            )
         }
         manager.update_status = Mock()
         manager.send_kvcache_dcp = Mock(return_value=[])
@@ -121,33 +117,30 @@ class TestMoriDCP(unittest.TestCase):
         manager.kv_args = SimpleNamespace(
             page_size=64, kv_item_lens=[4096], num_draft_entries=0, aux_data_ptrs=[]
         )
-        manager.decode_kv_args_table = {}
         manager.transport = Mock()
         manager._peers = {}
-        info = mori_conn.KVArgsRegisterInfo(
-            endpoint="127.0.0.1",
-            dst_port=1,
-            engine_key="peer",
-            engine_desc=b"",
-            dst_kv_mem_descs=[],
-            dst_aux_mem_descs=[],
-            dst_state_mem_descs=[],
-            gpu_id=0,
-            decode_tp_size=8,
-            decode_tp_rank=0,
-            dst_kv_item_len=2048,
-            dst_state_item_lens=[],
-            dst_state_dim_per_tensor=[],
-            dst_dcp_size=8,
-        )
+        manager._peer_engines = {}
+
+        def register(kv_item_len):
+            return mori_conn.KVArgsRegisterInfo(
+                endpoint="127.0.0.1",
+                dst_port=1,
+                keys=BufferKeys.for_buffers([], [], []),
+                desc=MoriBufferDesc(engine_key="peer", engine_desc=b"", mem_descs=[]),
+                layout=mori_peer_layout(
+                    attn_tp_size=8, kv_item_len=kv_item_len, dcp_size=8
+                ),
+                gpu_id=0,
+            )
 
         with self.assertRaisesRegex(RuntimeError, "KV geometry differs"):
-            manager._add_remote_peer(info)
+            manager._on_register(register(2048))
+        self.assertEqual(manager._peers, {})
 
-        info.dst_kv_item_len = 4096
-        manager._add_remote_peer(info)
-        self.assertTrue(info.requires_dcp_relayout)
-        self.assertEqual(info.dcp_token_item_lens, [64])
+        manager._on_register(register(4096))
+        peer = manager._peers["peer"]
+        self.assertTrue(peer.requires_dcp_relayout)
+        self.assertEqual(peer.dcp_token_item_lens, [64])
 
 
 class TestMoriLocalRegistration(CustomTestCase):
@@ -196,11 +189,10 @@ class TestMoriDsaStateElision(unittest.TestCase):
         manager.attn_tp_size = 1
         manager._build_contiguous_transfer_plan = Mock(return_value="plan")
         manager._submit_batch_transfer_plan = Mock(return_value=[])
-        manager._peers = {"peer": SimpleNamespace(remote="remote")}
         indices = np.array([1, 2], dtype=np.int32)
 
         manager._send_swa_dsa_state(
-            SimpleNamespace(decode_tp_size=1, engine_key="peer"),
+            mori_peer("peer", remote="remote"),
             indices,
             indices,
             [f"s{layer}" for layer in src_layers],
@@ -252,14 +244,15 @@ class TestMoriPpDsaStatePairing(CustomTestCase):
         manager.kv_args = SimpleNamespace(prefill_start_layer=start_layer)
         manager._build_contiguous_transfer_plan = Mock(return_value="plan")
         manager._submit_batch_transfer_plan = Mock(return_value=[])
-        manager._peers = {"peer": SimpleNamespace(remote="remote")}
         return manager
 
     def _send_unlabeled_state(
         self, manager, *, state_type, num_src, num_dst=_DECODE_DSA_ENTRIES
     ):
         manager._send_swa_dsa_state(
-            peer_info=SimpleNamespace(decode_tp_size=4, engine_key="peer"),
+            peer=mori_peer(
+                "peer", remote="remote", layout=mori_peer_layout(attn_tp_size=4)
+            ),
             src_state_indices=np.array([3, 4, 9], dtype=np.int32),
             dst_state_indices=np.array([7, 8, 12], dtype=np.int32),
             src_keys=[f"P{i}" for i in range(num_src)],

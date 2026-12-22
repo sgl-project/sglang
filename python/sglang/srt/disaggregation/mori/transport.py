@@ -19,6 +19,7 @@ from mori.io import (
     StatusCode,
 )
 
+from sglang.srt.disaggregation.mori.buffers import MoriBufferDesc
 from sglang.srt.disaggregation.transport.base import (
     BufferKey,
     Copy,
@@ -38,9 +39,22 @@ _PENDING = Result(Status.PENDING)
 
 
 class MoriRemoteBuffers(RemoteBuffers):
-    def __init__(self, descs: Dict[BufferKey, Optional[MemoryDesc]]):
+    def __init__(self, engine_key: str, descs: Dict[BufferKey, Optional[MemoryDesc]]):
+        # The peer engine this import registered, released by release_remote().
+        self.engine_key = engine_key
         # Mori addresses a peer write by the peer's MemoryDesc and an offset in it.
         self.descs = descs
+        self.released = False
+
+
+class _RemoteEngine:
+    """A peer engine registered with the local IOEngine, and how many live
+    imports use it."""
+
+    def __init__(self, packed: bytes, desc: EngineDesc):
+        self.packed = packed
+        self.desc = desc
+        self.imports = 0
 
 
 class MoriHandle(Handle):
@@ -69,6 +83,10 @@ class MoriTransport(Transport):
         self._engine_desc = engine.get_engine_desc()
         # The MemoryDesc each key is registered with; None for a zero-length key.
         self._registrations: Dict[BufferKey, Optional[MemoryDesc]] = {}
+        # Peer engines registered by import_buffers(), by engine key. Imports
+        # come from the control thread; release_remote() may come from others.
+        self._remote_engines: Dict[str, _RemoteEngine] = {}
+        self._remote_lock = threading.Lock()
         # The protocol writes one ranges array to every layer, and Mori offsets
         # are relative to each buffer, so the lists converted from it are reused.
         self._converted = _ConvertedRanges()
@@ -118,10 +136,6 @@ class MoriTransport(Transport):
     def engine_key(self) -> str:
         return self._engine_desc.key
 
-    @property
-    def engine_desc_blob(self) -> bytes:
-        return self._engine_desc.pack()
-
     def register(self, key: BufferKey, ptr: int, length: int, device: int) -> None:
         """Register one engine region per key: the registration message carries
         a MemoryDesc for every buffer."""
@@ -145,25 +159,55 @@ class MoriTransport(Transport):
             if desc is not None:
                 self._engine.deregister_memory(desc)
 
-    def mem_desc_blobs(self, keys: Sequence[BufferKey]) -> List[Optional[bytes]]:
-        """Packed MemoryDesc of each key; None for a zero-length key."""
+    def export_buffers(self, keys: Sequence[BufferKey]) -> MoriBufferDesc:
+        """This engine and the packed MemoryDesc of each key; None for a
+        zero-length key."""
         descs = [self._registrations[key] for key in keys]
-        return [None if desc is None else desc.pack() for desc in descs]
+        return MoriBufferDesc(
+            engine_key=self.engine_key,
+            engine_desc=self._engine_desc.pack(),
+            mem_descs=[None if desc is None else desc.pack() for desc in descs],
+        )
 
-    def import_registration(
-        self,
-        *,
-        engine_desc: bytes,
-        descs: Dict[BufferKey, Optional[bytes]],
+    def import_buffers(
+        self, desc: MoriBufferDesc, keys: Sequence[BufferKey]
     ) -> MoriRemoteBuffers:
-        """Unpack and register the peer's engine and MemoryDesc of each peer key."""
-        unpacked_engine = EngineDesc.unpack(engine_desc)
-        unpacked_descs = {
+        """Register the peer engine on its first import. Later imports of the
+        same engine share that registration, which release_remote() drops
+        only with the last of them, so a re-registered decode's queued rooms
+        keep writing through the engine their import set up."""
+        # Unpack everything before touching the engine, so a corrupt descriptor
+        # leaves no remote engine behind.
+        engine_desc = EngineDesc.unpack(desc.engine_desc)
+        descs = {
             key: None if blob is None else MemoryDesc.unpack(blob)
-            for key, blob in descs.items()
+            for key, blob in zip(keys, desc.mem_descs, strict=True)
         }
-        self._engine.register_remote_engine(unpacked_engine)
-        return MoriRemoteBuffers(descs=unpacked_descs)
+        with self._remote_lock:
+            remote_engine = self._remote_engines.get(desc.engine_key)
+            if remote_engine is None:
+                self._engine.register_remote_engine(engine_desc)
+                remote_engine = _RemoteEngine(desc.engine_desc, engine_desc)
+                self._remote_engines[desc.engine_key] = remote_engine
+            elif remote_engine.packed != desc.engine_desc:
+                raise ValueError(
+                    f"Mori engine {desc.engine_key!r} was imported again with a "
+                    "different EngineDesc"
+                )
+            remote_engine.imports += 1
+        return MoriRemoteBuffers(engine_key=desc.engine_key, descs=descs)
+
+    def release_remote(self, remote: MoriRemoteBuffers) -> None:
+        """Deregister the peer engine once no import of it is left."""
+        with self._remote_lock:
+            if remote.released:
+                raise ValueError(f"Mori import of {remote.engine_key!r} released twice")
+            remote_engine = self._remote_engines[remote.engine_key]
+            if remote_engine.imports == 1:
+                self._engine.deregister_remote_engine(remote_engine.desc)
+                del self._remote_engines[remote.engine_key]
+            remote_engine.imports -= 1
+            remote.released = True
 
     def write(
         self,
@@ -252,4 +296,5 @@ class MoriTransport(Transport):
                     pass
         finally:
             self._registrations.clear()
+            self._remote_engines.clear()
             self._engine = None
