@@ -1013,22 +1013,6 @@ __global__ __launch_bounds__(NW * 64, (MIN_BLKS * NW + 3) / 4) void gateup_a4w4_
   uint8_t* a_lds = lds;                                          // [2][BM][64]
   u32* as_lds = reinterpret_cast<u32*>(lds + 2 * C::SLAB_BYTES);  // [KS/4][BM][4]
 
-  {
-    const int ngrp = KS / 4;
-    for (int idx = tid; idx < ngrp * BM; idx += C::NTHR) {
-      const int q = idx / BM, row = idx - q * BM;
-      const int tok = p.sorted_ids[pid_m * BM + row] & 0xFFFFFF;
-      u32x4 d = {0, 0, 0, 0};
-      if (tok < p.T) d = *reinterpret_cast<const u32x4*>(p.a_scale + (size_t)tok * (p.K / 32) + q * 16);
-      u32x4 o;
-#pragma unroll
-      for (int j = 0; j < 4; ++j)
-        o[j] = ((d[0] >> (8 * j)) & 0xFF) | (((d[1] >> (8 * j)) & 0xFF) << 8) | (((d[2] >> (8 * j)) & 0xFF) << 16) |
-               (((d[3] >> (8 * j)) & 0xFF) << 24);
-      *reinterpret_cast<u32x4*>(as_lds + (q * BM + row) * 4) = o;
-    }
-  }
-
   // Direct buffer-to-LDS DMA for A: wave load rg covers 16 rows x 64 B = 1 KB, lane l lands at
   // rg * 1024 + l * 16 = row * 64 + (l & 3) * 16, so it fetches chunk (l & 3) ^ (row & 3) ^ ((row >> 2) & 3).
   const u32 lds_base = to_sgpr((u32)(uintptr_t)(__attribute__((address_space(3))) uint8_t*)lds);
@@ -1065,13 +1049,6 @@ __global__ __launch_bounds__(NW * 64, (MIN_BLKS * NW + 3) / 4) void gateup_a4w4_
   }
   const u32 b_voff = (u32)(lane * 16);
   const u32 s_voff = (u32)(lane * 4);
-
-  f32x4 acc[RT][NT][2];
-#pragma unroll
-  for (int r = 0; r < RT; ++r)
-#pragma unroll
-    for (int t = 0; t < NT; ++t)
-      acc[r][t][0] = acc[r][t][1] = (f32x4){0.f, 0.f, 0.f, 0.f};
 
   u32x4 b_ring[2][NT][2];
   u32 s_ring[2][NT];
@@ -1117,6 +1094,36 @@ __global__ __launch_bounds__(NW * 64, (MIN_BLKS * NW + 3) / 4) void gateup_a4w4_
     }
   };
 
+  // Overlap cold prologue A/W/WS HBM fetches with staging a_scale into LDS.
+  issue_a(0, 0);
+  issue_b(0, 0);
+  issue_s(0, 0);
+  {
+    const int ngrp = KS / 4;
+    for (int idx = tid; idx < ngrp * BM; idx += C::NTHR) {
+      const int q = idx / BM, row = idx - q * BM;
+      const int tok = p.sorted_ids[pid_m * BM + row] & 0xFFFFFF;
+      u32x4 d = {0, 0, 0, 0};
+      if (tok < p.T) d = *reinterpret_cast<const u32x4*>(p.a_scale + (size_t)tok * (p.K / 32) + q * 16);
+      u32x4 o;
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        o[j] = ((d[0] >> (8 * j)) & 0xFF) | (((d[1] >> (8 * j)) & 0xFF) << 8) | (((d[2] >> (8 * j)) & 0xFF) << 16) |
+               (((d[3] >> (8 * j)) & 0xFF) << 24);
+      *reinterpret_cast<u32x4*>(as_lds + (q * BM + row) * 4) = o;
+    }
+  }
+
+  f32x4 acc[RT][NT][2];
+#pragma unroll
+  for (int r = 0; r < RT; ++r)
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+      acc[r][t][0] = acc[r][t][1] = (f32x4){0.f, 0.f, 0.f, 0.f};
+
+  wait_slot(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::true_type{});
+  lds_barrier();
+
   u32 asc[RT];
   auto body = [&](auto slot_tag, auto q_tag, int s, bool has_next) {
     constexpr int S = decltype(slot_tag)::value;
@@ -1154,12 +1161,6 @@ __global__ __launch_bounds__(NW * 64, (MIN_BLKS * NW + 3) / 4) void gateup_a4w4_
       lds_barrier();
     }
   };
-
-  issue_a(0, 0);
-  issue_b(0, 0);
-  issue_s(0, 0);
-  wait_slot(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::true_type{});
-  lds_barrier();
 
   for (int s = 0; s < KS; s += 4) {
     body(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, s, true);
@@ -1477,7 +1478,7 @@ struct DownWsA4I8Cfg {
 };
 
 template <int BM, int NW, int KS>
-__global__ __launch_bounds__(NW * 64, (BM <= 64 ? 4 : 2)) void down_ws_a4w4_i8_kernel(const DownParams p) {
+__global__ __launch_bounds__(NW * 64, (BM <= 64 ? 4 : 1)) void down_ws_a4w4_i8_kernel(const DownParams p) {
   using C = DownWsA4I8Cfg<BM, NW, KS>;
   constexpr int RT = C::RT, NTILE = C::NTILE, K1 = C::K1;
 
@@ -1572,58 +1573,80 @@ __global__ __launch_bounds__(NW * 64, (BM <= 64 ? 4 : 2)) void down_ws_a4w4_i8_k
       if (chunk == 0 && tok < p.T) p.pos[tok * p.topk + topk_slot] = prow;
     }
   };
+  auto quant_store_lds = [&](const uint8_t* base, uint8_t* xs, uint16_t* sc_lds, int r) {
+    const int row = r * 16 + lrow;
+    const u32 asc = *reinterpret_cast<const u32*>(base + C::A_BYTES + row * 16 + lgrp * 4);
+    f32x4 acc[NTILE];
+#pragma unroll
+    for (int t = 0; t < NTILE; ++t)
+      acc[t] = (f32x4){0.f, 0.f, 0.f, 0.f};
+    auto kstep = [&](auto s_tag) {
+      constexpr int s = decltype(s_tag)::value;
+      const u32x4 av = *reinterpret_cast<const u32x4*>(base + s * BM * C::kRowBytes + a_slab_off_fp4(row, lgrp));
+#pragma unroll
+      for (int t = 0; t < NTILE; ++t)
+        acc[t] = (t & 1) ? mfma_a4w4<(s & 1) * 2 + 1, s>(b[t][s], av, acc[t], sc[t >> 1][s >> 1], asc)
+                         : mfma_a4w4<(s & 1) * 2 + 0, s>(b[t][s], av, acc[t], sc[t >> 1][s >> 1], asc);
+    };
+    [&]<int... Ss>(std::integer_sequence<int, Ss...>) {
+      (kstep(std::integral_constant<int, Ss>{}), ...);
+    }(std::make_integer_sequence<int, KS>{});
+
+    float amax = 0.f;
+#pragma unroll
+    for (int t = 0; t < NTILE; ++t)
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        amax = __builtin_fmaxf(amax, __builtin_fabsf(acc[t][i]));
+    amax = __builtin_fmaxf(amax, __shfl_xor(amax, 16));
+    amax = __builtin_fmaxf(amax, __shfl_xor(amax, 32));
+    const float scale = amax * (1.0f / 127.0f);
+    const float inv = amax > 0.0f ? (127.0f * __builtin_amdgcn_rcpf(amax)) : 0.0f;
+#pragma unroll
+    for (int t = 0; t < NTILE; ++t) {
+      const u32 q = pack_i8x4(acc[t][0] * inv, acc[t][1] * inv, acc[t][2] * inv, acc[t][3] * inv);
+      const int c16 = (wave * 4 + t) ^ (lrow & 7);
+      *reinterpret_cast<u32*>(xs + lrow * 512 + (c16 << 4) + lgrp * 4) = q;
+    }
+    if (lgrp == 0) sc_lds[row * NW + wave] = (uint16_t)(bf16x2_rne(scale, 0.0f) & 0xFFFFu);
+  };
   auto compute_block = [&](int slot) {
     const uint8_t* base = lds + slot * C::SLOT_BYTES;
     uint8_t* xs_base = lds + 2 * C::SLOT_BYTES;
     uint16_t* sc_lds = reinterpret_cast<uint16_t*>(xs_base + C::XPOSE_TOTAL_BYTES);
     const int rr = wave * 2 + (lane >> 5);
     const int cc = lane & 31;
+    if constexpr (C::DOUBLE_XPOSE && (RT % 2 == 0)) {
+      // Unroll row-tiles by 2 across the two 8 KB transpose buffers, halving lds_barrier() calls.
 #pragma unroll
-    for (int r = 0; r < RT; ++r) {
-      uint8_t* xs = C::DOUBLE_XPOSE ? (xs_base + (r & 1) * C::XPOSE_BYTES) : xs_base;
-      const int row = r * 16 + lrow;
-      const u32 asc = *reinterpret_cast<const u32*>(base + C::A_BYTES + row * 16 + lgrp * 4);
-      f32x4 acc[NTILE];
+      for (int r0 = 0; r0 < RT; r0 += 2) {
+        quant_store_lds(base, xs_base, sc_lds, r0);
+        quant_store_lds(base, xs_base + C::XPOSE_BYTES, sc_lds, r0 + 1);
+        lds_barrier();
 #pragma unroll
-      for (int t = 0; t < NTILE; ++t)
-        acc[t] = (f32x4){0.f, 0.f, 0.f, 0.f};
-      auto kstep = [&](auto s_tag) {
-        constexpr int s = decltype(s_tag)::value;
-        const u32x4 av = *reinterpret_cast<const u32x4*>(base + s * BM * C::kRowBytes + a_slab_off_fp4(row, lgrp));
-#pragma unroll
-        for (int t = 0; t < NTILE; ++t)
-          acc[t] = (t & 1) ? mfma_a4w4<(s & 1) * 2 + 1, s>(b[t][s], av, acc[t], sc[t >> 1][s >> 1], asc)
-                           : mfma_a4w4<(s & 1) * 2 + 0, s>(b[t][s], av, acc[t], sc[t >> 1][s >> 1], asc);
-      };
-      [&]<int... Ss>(std::integer_sequence<int, Ss...>) {
-        (kstep(std::integral_constant<int, Ss>{}), ...);
-      }(std::make_integer_sequence<int, KS>{});
-
-      float amax = 0.f;
-#pragma unroll
-      for (int t = 0; t < NTILE; ++t)
-#pragma unroll
-        for (int i = 0; i < 4; ++i)
-          amax = __builtin_fmaxf(amax, __builtin_fabsf(acc[t][i]));
-      amax = __builtin_fmaxf(amax, __shfl_xor(amax, 16));
-      amax = __builtin_fmaxf(amax, __shfl_xor(amax, 32));
-      const float scale = amax * (1.0f / 127.0f);
-      const float inv = amax > 0.0f ? (127.0f * __builtin_amdgcn_rcpf(amax)) : 0.0f;
-#pragma unroll
-      for (int t = 0; t < NTILE; ++t) {
-        const u32 q = pack_i8x4(acc[t][0] * inv, acc[t][1] * inv, acc[t][2] * inv, acc[t][3] * inv);
-        const int c16 = (wave * 4 + t) ^ (lrow & 7);
-        *reinterpret_cast<u32*>(xs + lrow * 512 + (c16 << 4) + lgrp * 4) = q;
+        for (int dr = 0; dr < 2; ++dr) {
+          uint8_t* xs = xs_base + dr * C::XPOSE_BYTES;
+          const u32x4 v = *reinterpret_cast<const u32x4*>(xs + rr * 512 + ((cc ^ (rr & 7)) << 4));
+          const u32 ridx = *reinterpret_cast<const u32*>(base + C::A_BYTES + BM * 16 + ((r0 + dr) * 16 + rr) * 4);
+          const u32 off = ridx == kOffDrop ? kOffDrop : ridx * 512u + (u32)(cc * 16);
+          __builtin_amdgcn_raw_buffer_store_b128(v, y_rsrc, off, 0, 2);
+        }
+        if (r0 + 2 < RT) lds_barrier();
       }
-      if (lgrp == 0) sc_lds[row * NW + wave] = (uint16_t)(bf16x2_rne(scale, 0.0f) & 0xFFFFu);
-      lds_barrier();
-      // Wave w writes 2 full 512-byte rows (8 full 128B cache lines) non-temporally.
-      const u32x4 v = *reinterpret_cast<const u32x4*>(xs + rr * 512 + ((cc ^ (rr & 7)) << 4));
-      const u32 ridx = *reinterpret_cast<const u32*>(base + C::A_BYTES + BM * 16 + (r * 16 + rr) * 4);
-      const u32 off = ridx == kOffDrop ? kOffDrop : ridx * 512u + (u32)(cc * 16);
-      __builtin_amdgcn_raw_buffer_store_b128(v, y_rsrc, off, 0, 2);
-      if constexpr (!C::DOUBLE_XPOSE) {
-        if (r + 1 < RT) lds_barrier();
+    } else {
+#pragma unroll
+      for (int r = 0; r < RT; ++r) {
+        uint8_t* xs = C::DOUBLE_XPOSE ? (xs_base + (r & 1) * C::XPOSE_BYTES) : xs_base;
+        quant_store_lds(base, xs, sc_lds, r);
+        lds_barrier();
+        // Wave w writes 2 full 512-byte rows (8 full 128B cache lines) non-temporally.
+        const u32x4 v = *reinterpret_cast<const u32x4*>(xs + rr * 512 + ((cc ^ (rr & 7)) << 4));
+        const u32 ridx = *reinterpret_cast<const u32*>(base + C::A_BYTES + BM * 16 + (r * 16 + rr) * 4);
+        const u32 off = ridx == kOffDrop ? kOffDrop : ridx * 512u + (u32)(cc * 16);
+        __builtin_amdgcn_raw_buffer_store_b128(v, y_rsrc, off, 0, 2);
+        if constexpr (!C::DOUBLE_XPOSE) {
+          if (r + 1 < RT) lds_barrier();
+        }
       }
     }
     if (tid < BM) {
@@ -1653,11 +1676,13 @@ __global__ __launch_bounds__(NW * 64, (BM <= 64 ? 4 : 2)) void down_ws_a4w4_i8_k
 // Weighted fp32 top-k reduce from compact int8 y [N/512][y_rows][512] + bf16 scales [N/512][y_rows][8].
 // Processes 2 tokens per workgroup with 1 wave64 per 512-col chunk (e.g. N=3584 -> 7 waves = 448
 // threads, 100% active lanes, wave-uniform chunk -> scalar SRDs with zero waterfall loops).
-// Reads write-once y_i8 / y_sc via non-temporal raw_buffer_load_b128 / b16 (aux=2, nt) in 4-slot
-// batches to hide HBM latency at ~46 VGPRs with 0 scratch spills (8 waves/SIMD max occupancy).
+// Keeps y_sc L2-cached (SC_AUX=0: shared across 4 lanes x 8 groups = 32 lanes per row) and
+// double-buffers 8-slot batches (PIPE=true, MIN_WAVES=4) to overlap HBM fetches with v_pk_fma_f32
+// (-3.82 ms @ 24K, -2.56 ms @ 16K, -1.14 ms @ 4K on MI355X, bit-exact). For M <= 4096, y_i8 fits
+// in MI355X's 256 MB MALL so Y_AUX=0 avoids HBM round-trips.
 // When rs_chunk_rows > 0, scatters each token directly into rank-major chunked layout
 // [c, rank, local_row, N] (and zero-fills padded rows tok >= T) for zero-copy chunked RS(latent).
-template <int TOPK, bool SINGLE_PASS, int MAX_THREADS, int MIN_WAVES>
+template <int TOPK, bool SINGLE_PASS, int MAX_THREADS, int MIN_WAVES, int SC_AUX = 0, int Y_AUX = 2, bool PIPE = true>
 __global__ __launch_bounds__(MAX_THREADS, MIN_WAVES) void reduce_i8_kernel(
     const uint8_t* __restrict__ y,
     const uint16_t* __restrict__ y_sc,
@@ -1671,7 +1696,7 @@ __global__ __launch_bounds__(MAX_THREADS, MIN_WAVES) void reduce_i8_kernel(
     int rs_world,
     int rs_rows_per_rank,
     int rs_chunk_rows) {
-  constexpr int kBatch = (TOPK % 4 == 0) ? 4 : 1;
+  constexpr int kBatch = (PIPE && (TOPK % 8 == 0)) ? 8 : ((TOPK % 4 == 0) ? 4 : 1);
   const int tid = threadIdx.x;
   const int lane = tid & 63;
   const int wave = (int)to_sgpr((u32)tid >> 6);
@@ -1736,35 +1761,66 @@ __global__ __launch_bounds__(MAX_THREADS, MIN_WAVES) void reduce_i8_kernel(
     for (int i = 0; i < 8; ++i)
       acc[i] = (f32x2){0.f, 0.f};
 
-#pragma nounroll
-    for (int s0 = 0; s0 < TOPK; s0 += kBatch) {
-      u32x4 v[kBatch];
-      uint16_t sc_b[kBatch];
-      float wt[kBatch];
+    auto comp = [&](const u32x4* vv, const uint16_t* scb, const float* wt) {
 #pragma unroll
       for (int k = 0; k < kBatch; ++k) {
-        const u32 r0 = (u32)p0_ptr[s0 + k];
-        const u32 r1 = (u32)p1_ptr[s0 + k];
-        const float wt0 = w0_ptr[s0 + k];
-        const float wt1 = w1_ptr[s0 + k];
-        const u32 r = half ? r1 : r0;
-        wt[k] = half ? wt1 : wt0;
-        // aux 2 = nt on gfx950: write-once y_i8 / y_sc bypass L2 & 256 MB MALL
-        v[k] = __builtin_bit_cast(u32x4, __builtin_amdgcn_raw_buffer_load_b128(y_rsrc, r * 512u + c_off, 0, 2));
-        sc_b[k] = __builtin_amdgcn_raw_buffer_load_b16(ys_rsrc, r * 16u + g_off, 0, 2);
-      }
-#pragma unroll
-      for (int k = 0; k < kBatch; ++k) {
-        const float sc = wt[k] * __builtin_bit_cast(float, ((u32)sc_b[k]) << 16);
+        const float sc = wt[k] * __builtin_bit_cast(float, ((u32)scb[k]) << 16);
         const f32x2 sc2 = {sc, sc};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-          const u32 word = v[k][i];
+          const u32 word = vv[k][i];
           const f32x2 lo = {(float)(int32_t)(int8_t)(word), (float)(int32_t)(int8_t)(word >> 8)};
           const f32x2 hi = {(float)(int32_t)(int8_t)(word >> 16), (float)(int32_t)(int8_t)(word >> 24)};
           asm("v_pk_fma_f32 %0, %1, %2, %0" : "+v"(acc[i * 2 + 0]) : "v"(sc2), "v"(lo));
           asm("v_pk_fma_f32 %0, %1, %2, %0" : "+v"(acc[i * 2 + 1]) : "v"(sc2), "v"(hi));
         }
+      }
+    };
+
+    if constexpr (PIPE && (TOPK % kBatch == 0) && (TOPK / kBatch >= 2)) {
+      u32x4 vb[2][kBatch];
+      uint16_t sb[2][kBatch];
+      float wb[2][kBatch];
+      auto issue = [&](int slot, int s0) {
+#pragma unroll
+        for (int k = 0; k < kBatch; ++k) {
+          const u32 r0 = (u32)p0_ptr[s0 + k];
+          const u32 r1 = (u32)p1_ptr[s0 + k];
+          const float wt0 = w0_ptr[s0 + k];
+          const float wt1 = w1_ptr[s0 + k];
+          const u32 r = half ? r1 : r0;
+          wb[slot][k] = half ? wt1 : wt0;
+          vb[slot][k] =
+              __builtin_bit_cast(u32x4, __builtin_amdgcn_raw_buffer_load_b128(y_rsrc, r * 512u + c_off, 0, Y_AUX));
+          sb[slot][k] = __builtin_amdgcn_raw_buffer_load_b16(ys_rsrc, r * 16u + g_off, 0, SC_AUX);
+        }
+      };
+      constexpr int ITERS = TOPK / kBatch;
+      issue(0, 0);
+#pragma unroll
+      for (int it = 0; it < ITERS; ++it) {
+        if (it + 1 < ITERS) issue((it + 1) & 1, (it + 1) * kBatch);
+        __builtin_amdgcn_sched_barrier(0);
+        comp(vb[it & 1], sb[it & 1], wb[it & 1]);
+      }
+    } else {
+#pragma nounroll
+      for (int s0 = 0; s0 < TOPK; s0 += kBatch) {
+        u32x4 v[kBatch];
+        uint16_t sc_b[kBatch];
+        float wt[kBatch];
+#pragma unroll
+        for (int k = 0; k < kBatch; ++k) {
+          const u32 r0 = (u32)p0_ptr[s0 + k];
+          const u32 r1 = (u32)p1_ptr[s0 + k];
+          const float wt0 = w0_ptr[s0 + k];
+          const float wt1 = w1_ptr[s0 + k];
+          const u32 r = half ? r1 : r0;
+          wt[k] = half ? wt1 : wt0;
+          v[k] = __builtin_bit_cast(u32x4, __builtin_amdgcn_raw_buffer_load_b128(y_rsrc, r * 512u + c_off, 0, Y_AUX));
+          sc_b[k] = __builtin_amdgcn_raw_buffer_load_b16(ys_rsrc, r * 16u + g_off, 0, SC_AUX);
+        }
+        comp(v, sc_b, wt);
       }
     }
 
@@ -1901,27 +1957,48 @@ inline void launch_reduce_i8(
   const int grid = (total_toks + 1) / 2;
   if (grid <= 0) return;
   if (nchunk <= 8) {
-    hipLaunchKernelGGL(
-        (reduce_i8_kernel<TOPK, true, 512, 8>),
-        dim3(grid),
-        dim3(nchunk * 64),
-        0,
-        stream,
-        y,
-        y_sc,
-        w,
-        pos,
-        out,
-        T,
-        N,
-        ldo,
-        y_rows,
-        rs_world,
-        rs_rows_per_rank,
-        rs_chunk_rows);
+    if (T <= 4096) {
+      hipLaunchKernelGGL(
+          (reduce_i8_kernel<TOPK, true, 512, 4, 0, 0, true>),
+          dim3(grid),
+          dim3(nchunk * 64),
+          0,
+          stream,
+          y,
+          y_sc,
+          w,
+          pos,
+          out,
+          T,
+          N,
+          ldo,
+          y_rows,
+          rs_world,
+          rs_rows_per_rank,
+          rs_chunk_rows);
+    } else {
+      hipLaunchKernelGGL(
+          (reduce_i8_kernel<TOPK, true, 512, 4, 0, 2, true>),
+          dim3(grid),
+          dim3(nchunk * 64),
+          0,
+          stream,
+          y,
+          y_sc,
+          w,
+          pos,
+          out,
+          T,
+          N,
+          ldo,
+          y_rows,
+          rs_world,
+          rs_rows_per_rank,
+          rs_chunk_rows);
+    }
   } else if (nchunk <= 16) {
     hipLaunchKernelGGL(
-        (reduce_i8_kernel<TOPK, true, 1024, 4>),
+        (reduce_i8_kernel<TOPK, true, 1024, 4, 0, 2, false>),
         dim3(grid),
         dim3(nchunk * 64),
         0,
@@ -1940,7 +2017,7 @@ inline void launch_reduce_i8(
         rs_chunk_rows);
   } else {
     hipLaunchKernelGGL(
-        (reduce_i8_kernel<TOPK, false, 512, 6>),
+        (reduce_i8_kernel<TOPK, false, 512, 4, 0, 2, true>),
         dim3(grid),
         dim3(512),
         0,
