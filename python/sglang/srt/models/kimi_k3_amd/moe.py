@@ -1338,7 +1338,7 @@ class KimiK3MoEHip:
             return None
         # The row-sharded front quantizes before the gather. It must use
         # the same cutoff as the routed GEMMs that consume those rows.
-        return max(2048, envs.SGLANG_ROCM_K3_A4W4_MIN_TOKENS.get())
+        return max(1024, envs.SGLANG_ROCM_K3_A4W4_MIN_TOKENS.get())
 
     @cached_property
     def _a8w4_moe_max_tokens(self) -> int:

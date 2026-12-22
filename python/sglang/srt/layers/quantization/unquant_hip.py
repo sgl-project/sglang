@@ -16,9 +16,12 @@ _is_gfx95 = _is_hip and is_gfx95_supported()
 # (N, K) -> rows of the dense GEMMs hipBLASLt runs faster than AITER's tuned table; keyed by shape only,
 # so every gfx950 BF16 linear of that shape takes the range. Past it (prefill batches) they keep the table.
 _HIPBLASLT_ROWS = {
-    # Kimi-K3.1 TP8 MoE front, KDA in_proj, latent up_proj, o_proj: 256-512 rows on MI350X, level at 128.
+    # Kimi-K3.1 TP8 MoE front, KDA in_proj, latent up_proj, o_proj: 256-512 rows on MI350X.
+    # On MI355X (runs 2004803 & 2004847), tuned FlyDSL rows in kimi_k31_bf16_tuned_gemm.csv
+    # decisively beat hipBLASLt across M=129..256 (e.g. o_proj M=174: 19.2 vs 34.2us,
+    # dflash_qkv M=174: 40.6 vs 57.0us), so start the hipBLASLt override at 257.
     **dict.fromkeys(
-        ((6016, 7168), (6144, 7168), (7168, 3584), (7168, 1536)), (129, 512)
+        ((6016, 7168), (6144, 7168), (7168, 3584), (7168, 1536)), (257, 512)
     ),
     # Muse Spark TP4 QKV + output gate projection: 0.74-0.86x at 136-256 rows on MI355X, level from 320.
     (4608, 8192): (129, 256),

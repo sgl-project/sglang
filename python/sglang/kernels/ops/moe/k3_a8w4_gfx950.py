@@ -256,14 +256,12 @@ def pick_block_m_a4w4(
         return 16
     if rows_per_expert <= 32:
         return 32
-    # BM=128 halves weight HBM reads when experts fill 1 block (~64..115 rows)
-    # or >=3 blocks (>=220 rows, e.g. 16k/32k chunks), avoiding 2-block (~146 rows)
-    # padding overhead, while keeping each 512-col y chunk under the 4 GiB SRD limit.
+    # BM=128 halves weight HBM reads at >=3 blocks (>=220 rows/expert, e.g.
+    # 16k/24k/32k chunks). At 4K (~73 rows/expert) real skewed routing leaves
+    # cold experts heavily padded under BM=128, so BM=64 wins by -4.4..-6.2 ms
+    # across 91L on MI355X (runs 2004812 & 2004847).
     max_rows_128 = -(-(num_tokens * top_k + num_experts * 128 - top_k) // 128) * 128
-    if (
-        (56 <= rows_per_expert <= 115 or rows_per_expert >= 220)
-        and max_rows_128 * _Y_CHUNK_COLS < (1 << 32)
-    ):
+    if rows_per_expert >= 220 and max_rows_128 * _Y_CHUNK_COLS < (1 << 32):
         return 128
     return 64
 
