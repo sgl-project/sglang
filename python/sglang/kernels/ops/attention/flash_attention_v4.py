@@ -602,10 +602,15 @@ def flash_attn_varlen_func(
     # The kernel writes into out, except where it pads MLA heads: its output
     # then has more heads than out, and the result is a new tensor.
     out_kwargs = {"out": out} if out is not None and mla_head_padding is None else {}
-    # Upstream requires out to have the input dtype: an FP32 out for 16-bit inputs gets a
-    # 16-bit kernel output cast into it afterwards.
+    # Upstream requires out in its own output dtype (BF16 for FP8 Q/K/V, else the Q dtype):
+    # any other out, such as FP32 for 16-bit inputs, gets the kernel output cast into it.
+    q_dtype = (q if q is not None else qv).dtype
+    fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e5m2)
+    kernel_out_dtype = (
+        torch.bfloat16 if v.dtype in fp8_dtypes and q_dtype == v.dtype else q_dtype
+    )
     cast_out = None
-    if out_kwargs and out.dtype != v.dtype:
+    if out_kwargs and out.dtype != kernel_out_dtype:
         cast_out, out_kwargs = out, {}
     # Upstream's public flash_attn_varlen_func takes no out= and wraps the call in an
     # autograd Function: call the forward directly until it takes out=.

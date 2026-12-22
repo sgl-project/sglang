@@ -136,5 +136,35 @@ def test_switch_does_not_reach_prefill_or_batch_invariant_mode(
     assert forward_switch == [False, False]
 
 
+@pytest.mark.parametrize(
+    "fp8, out_dtype, writes_in_place",
+    [
+        (True, torch.bfloat16, True),  # FP8 Q/K/V: the kernel's own output dtype
+        (False, torch.float32, False),  # cast into out after the kernel
+    ],
+)
+def test_out_is_written_in_place_when_it_has_the_kernel_dtype(
+    monkeypatch, fp8, out_dtype, writes_in_place
+):
+    """BUG REGRESSION. With FP8 Q/K/V and a BF16 out, the wrapper dropped out and the
+    kernel wrote a new buffer that was then copied into out, on every layer."""
+    import sglang.kernels.ops.attention.flash_attention_v4 as wrapper
+
+    passed, forward = [], wrapper._flash_attn_varlen_func
+
+    def spy(*args, **kwargs):
+        passed.append(kwargs.get("out") is not None)
+        return forward(*args, **kwargs)
+
+    monkeypatch.setattr(wrapper, "_flash_attn_varlen_func", spy)
+    q, k, v, kwargs = _decode_inputs(fp8)
+    out = torch.full(q.shape, float("nan"), device=q.device, dtype=out_dtype)
+    result = wrapper.flash_attn_with_kvcache(q, k, v, out=out, **kwargs)
+    assert passed == [writes_in_place]
+    assert result.data_ptr() == out.data_ptr()
+    error = (out.float() - _reference(q, k, v, fp8)).abs().max().item()
+    assert error < 2e-2, error
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
