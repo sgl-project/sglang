@@ -923,7 +923,7 @@ class SWAComponent(TreeComponent):
             return None
         self._skip_branch_tails()
         reclaiming = not self._evict_device_spares_tails
-        if reclaiming:
+        if reclaiming and self._evict_device_declined:
             self._skip_declined()
         if self._evict_device_cursor is None or not lru.in_list(
             self._evict_device_cursor
