@@ -80,8 +80,11 @@ class TestQwenMegaMoE(CustomTestCase):
                 )
 
     def test_shared_gate_and_overlap(self):
-        block = Qwen2MoeSparseMoeBlock.__new__(Qwen2MoeSparseMoeBlock)
-        torch.nn.Module.__init__(block)
+        class _SharedGateBlock(torch.nn.Module):
+            _forward_mega_moe = Qwen2MoeSparseMoeBlock._forward_mega_moe
+            _forward_shared_experts = Qwen2MoeSparseMoeBlock._forward_shared_experts
+
+        block = _SharedGateBlock()
         block.is_nextn = False
         block.experts = NS(_mega_moe_mma_type="mxf4xmxf4")
         block.enable_shared_expert_fusion = False

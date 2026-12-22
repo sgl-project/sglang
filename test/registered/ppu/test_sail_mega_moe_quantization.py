@@ -1167,7 +1167,7 @@ class TestSailMegaMoEQuantization(CustomTestCase):
         from sglang.srt.models.glm4_moe import GlmMoeDsaForCausalLMNextN
 
         model_cls = GlmMoeDsaForCausalLMNextN
-        owner = model_cls.__new__(model_cls)
+        owner = NS(_map_mtp_ckpt_name=model_cls._map_mtp_ckpt_name)
         for depth, index in ((1, 0), (78, 78)):
             prefix = f"model.layers.{index}"
             ignored = [
@@ -1178,7 +1178,7 @@ class TestSailMegaMoEQuantization(CustomTestCase):
             quant = W8A8Int8Config({"ignore": ignored.copy()})
             cfg = NS(num_hidden_layers=depth)
             with override_platform(device_sm=80):
-                draft = owner._resolve_nextn_quant_config(cfg, quant)
+                draft = model_cls._resolve_nextn_quant_config(owner, cfg, quant)
                 self.assertEqual(quant.ignore, ignored)
                 self.assertEqual(
                     draft.ignore,
@@ -1196,7 +1196,9 @@ class TestSailMegaMoEQuantization(CustomTestCase):
                     layout = resolve_shared_experts_config(model_cls, cfg, quant)
                 self.assertTrue(layout.fusion_disabled)
                 self.assertEqual(layout.num_fused_shared_experts, 0)
-            self.assertIs(owner._resolve_nextn_quant_config(cfg, quant), quant)
+            self.assertIs(
+                model_cls._resolve_nextn_quant_config(owner, cfg, quant), quant
+            )
 
     def test_int8_draft_uses_resolved_backend_and_own_checkpoint(self):
         from sglang.srt.configs import model_execution
@@ -2020,34 +2022,41 @@ class TestSailInt8ModelLoading(CustomTestCase):
             if nextn
             else glm4_moe.GlmMoeDsaForCausalLM
         )
-        owner = cls.__new__(cls)
-        torch.nn.Module.__init__(owner)
-        owner.config = NS(
-            n_routed_experts=2,
-            hidden_size=2048,
-            moe_intermediate_size=256,
-            num_hidden_layers=2,
-            num_nextn_predict_layers=1,
-        )
-        owner.quant_config = self.quant
-        owner.num_fused_shared_experts = 0
-        owner.pp_group = NS(is_last_rank=True)
-        owner.model = torch.nn.Module()
-        block = torch.nn.Module()
-        block.mlp = torch.nn.Module()
-        block.mlp.experts = FusedMoE(
-            num_experts=2,
-            hidden_size=2048,
-            intermediate_size=256,
-            layer_id=0,
-            top_k=2,
-            quant_config=self.quant,
-            params_dtype=torch.bfloat16,
-        )
-        if nextn:
-            owner.model.decoder = block
-        else:
-            owner.model.layers = torch.nn.ModuleList([block])
+
+        class _ExpertsOnly(cls):
+            """Run the native target or NextN loader on a single real expert bank."""
+
+            def __init__(self, quant_config):
+                torch.nn.Module.__init__(self)
+                self.config = NS(
+                    n_routed_experts=2,
+                    hidden_size=2048,
+                    moe_intermediate_size=256,
+                    num_hidden_layers=2,
+                    num_nextn_predict_layers=1,
+                )
+                self.quant_config = quant_config
+                self.num_fused_shared_experts = 0
+                self.pp_group = NS(is_last_rank=True)
+                self.model = torch.nn.Module()
+                block = torch.nn.Module()
+                block.mlp = torch.nn.Module()
+                block.mlp.experts = FusedMoE(
+                    num_experts=2,
+                    hidden_size=2048,
+                    intermediate_size=256,
+                    layer_id=0,
+                    top_k=2,
+                    quant_config=quant_config,
+                    params_dtype=torch.bfloat16,
+                )
+                if nextn:
+                    self.model.decoder = block
+                else:
+                    self.model.layers = torch.nn.ModuleList([block])
+
+        owner = _ExpertsOnly(self.quant)
+        block = owner.model.decoder if nextn else owner.model.layers[0]
         return owner, block.mlp.experts
 
     def _checkpoint(self, nextn=False):
