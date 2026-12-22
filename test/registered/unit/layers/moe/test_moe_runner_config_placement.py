@@ -22,9 +22,10 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=10, suite="extra-test-cpu-intel")
 
 
-def _layer(monkeypatch) -> FusedMoE:
+def _layer(monkeypatch, create_weights: bool = False, **kwargs) -> FusedMoE:
     method = UnquantizedFusedMoEMethod()
-    monkeypatch.setattr(method, "create_weights", lambda **kwargs: None)
+    if not create_weights:
+        monkeypatch.setattr(method, "create_weights", lambda **kwargs: None)
     monkeypatch.setattr(method, "create_moe_runner", lambda layer, config: None)
     monkeypatch.setattr(
         fused_moe_layer_module,
@@ -54,6 +55,7 @@ def _layer(monkeypatch) -> FusedMoE:
             intermediate_size=8,
             layer_id=0,
             quant_method=method,
+            **kwargs,
         )
 
 
@@ -93,6 +95,32 @@ def test_the_kernel_gets_the_bound_placement(monkeypatch) -> None:
 
     # The layer kept its TP shard and now owns every expert.
     assert _kernel_placement(monkeypatch, layer.moe_runner_config) == (2, 1, 1, 0)
+
+
+def test_an_explicit_tp_shard_replaces_the_process_shard(monkeypatch) -> None:
+    """Token-parallel prefill keeps a whole copy of the experts beside the
+    sharded one: its weights and its kernel must not take the process's shard."""
+    layer = _layer(monkeypatch, moe_tp_shard=(1, 0))
+    assert _placement(layer) == (1, 0, 2, 1)
+    assert layer.intermediate_size_per_partition == 8
+    assert _kernel_placement(monkeypatch, layer.moe_runner_config) == (1, 0, 2, 1)
+
+
+def test_an_explicit_whole_shard_loads_the_whole_expert(monkeypatch) -> None:
+    """The loader narrows a checkpoint tensor to the layer's own shard: the process's
+    half under TP2, all of it for a layer built with moe_tp_shard=(1, 0)."""
+    down_proj = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+
+    def loaded_w2(**kwargs) -> torch.Tensor:
+        layer = _layer(monkeypatch, create_weights=True, **kwargs)
+        # EP rank 1 of 2 holds experts 2 and 3: expert 2 is its local slot 0.
+        layer.weight_loader(
+            layer.w2_weight, down_proj, "experts.2.down_proj.weight", "w2", 2
+        )
+        return layer.w2_weight.data[0].float()
+
+    assert torch.equal(loaded_w2(), down_proj[:, 4:])
+    assert torch.equal(loaded_w2(moe_tp_shard=(1, 0)), down_proj)
 
 
 def _kernel_placement(monkeypatch, runner_config):
