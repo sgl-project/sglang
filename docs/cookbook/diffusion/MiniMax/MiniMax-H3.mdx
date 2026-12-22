@@ -85,6 +85,17 @@ The builder accepts legal custom GPU counts and topologies, marking them
 Static H3 head or partition violations disable Copy before they reach
 `sglang serve`.
 
+### Single-node NVIDIA BF16 scaling recipes (`v1.0.1`)
+
+For single-node BF16 FL2VA serving with `lmsysorg/sglang:v1.0.1`, high-VRAM cards (`B200`, `H200`) keep weights resident at `--tp-size 1` and scale sequence parallelism directly across `--ulysses-degree`, while 80 GB cards (`H100`, `A100`) shard the 61.7 GB DiT with `--tp-size 2` and scale Ulysses across the remaining ranks:
+
+| Hardware | GPUs | `--tp-size` | `--ulysses-degree` | Serving policy |
+| --- | --- | --- | --- | --- |
+| B200 / H200 | 1, 2, 4, 8 | `1` | `1`, `2`, `4`, `8` | `--model-variant fl2va --performance-mode speed --warmup-resolutions 1344x768` |
+| H100 / A100 (80 GB) | 2, 4, 8 | `2` | `1`, `2`, `4` | `--model-variant fl2va --performance-mode speed --warmup-resolutions 1344x768` |
+
+`--encoder-parallel auto`, `--enable-torch-compile false`, and `--dit-cpu-offload false` (under `--performance-mode speed`) are `v1.0.1` runtime defaults and do not need to be passed explicitly.
+
 ### Grace Blackwell
 
 Select **GB300** or **GB200** in the builder. The default is one Linux ARM64
@@ -1282,7 +1293,10 @@ linear branch and the gates and produce the wrong model. On Blackwell
 `--quantization bf16` opts out. Before SM100, `--quantization fp8` is base
 H3's per-channel fp8 path, and SM80 runs the bf16 DiT (62 GB; budget for
 `--layerwise-offload-components`). Ampere and Ada are enabled but not
-benchmarked. Ulysses sequence parallelism is supported; `--model-variant`,
+benchmarked. On AMD Instinct MI355X (gfx950) the same command serves VDN-H3
+with the window on AITER fmha v3 varlen, and `--quantization fp8` is base H3's
+per-channel fp8 path; other ROCm GPUs take the same path but are not
+validated. Ulysses sequence parallelism is supported; `--model-variant`,
 `quality: "high"`, `--ring-degree` greater than 1, `torch.compile`, and
 breakable CUDA graph execution are rejected. The backend's
 `--attention-backend-config` keys are listed in
