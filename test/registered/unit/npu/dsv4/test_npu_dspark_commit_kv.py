@@ -1,4 +1,4 @@
-"""SWA ring and MXFP8 layout checks for the DSpark commit integration."""
+"""SWA cache and MXFP8 layout checks for the DSpark commit integration."""
 
 import sys
 import unittest
@@ -42,20 +42,36 @@ def _attention_inputs(width=128):
     return attentions, weights, scales, gammas
 
 
-def _pool(device, row_bytes=608, size=16, pages=2):
-    buffers = [
+def _pool(device, row_bytes=608, size=16, pages=2, *, paged=False, reserve_sink=False):
+    physical_rows = pages * 16
+    backing = [
         torch.full(
-            (pages, 16, 1, row_bytes), 0x55, dtype=torch.uint8, device=device
-        ).view(torch.float8_e4m3fn)
+            (physical_rows + int(reserve_sink), row_bytes),
+            0x55,
+            dtype=torch.uint8,
+            device=device,
+        )
         for _ in range(3)
     ]
+    buffers = [
+        cache[:physical_rows].view(torch.float8_e4m3fn).view(pages, 16, 1, row_bytes)
+        for cache in backing
+    ]
     pool = SimpleNamespace(
-        swa_req_ring_size=16,
+        swa_req_ring_size=None if paged else 16,
         request_window=None,
-        swa_kv_pool=SimpleNamespace(size=size, layout=NPUDSV4KVLayout.V4_FP8),
+        swa_kv_pool=SimpleNamespace(
+            size=size,
+            layout=NPUDSV4KVLayout.V4_FP8,
+            kernel_page_size=16,
+            get_dspark_commit_buffer=lambda layer_id: (
+                backing[layer_id] if reserve_sink else None
+            ),
+        ),
         qk_nope_head_dim=448,
         qk_rope_head_dim=64,
         get_swa_raw_buffer=lambda layer_id: buffers[layer_id - 3],
+        _swa_local_layer_id=lambda layer_id: layer_id - 3,
     )
     return pool, buffers
 
@@ -93,7 +109,7 @@ class TestNPUDSparkCommitKV(unittest.TestCase):
         attns, *_ = _attention_inputs()
         helper = commit_mod.NPUDSparkCommitKV(attns, Mock())
         pool, buffers = _pool("cpu")
-        views = helper._ring_views(pool, torch.device("cpu"))
+        views = helper._cache_views(pool, torch.device("cpu"))
         for view, original in zip(views, buffers):
             self.assertEqual(view.shape, (17, 608))
             self.assertEqual(view.data_ptr(), original.data_ptr())
@@ -102,17 +118,39 @@ class TestNPUDSparkCommitKV(unittest.TestCase):
             self.assertEqual(physical[16, 0].item(), 0)
             self.assertEqual(physical[17, 0].item(), 0x55)
         pool.layer_shard_enabled = True
-        self.assertIsNone(helper._ring_views(pool, torch.device("cpu")))
+        self.assertIsNone(helper._cache_views(pool, torch.device("cpu")))
         pool.layer_shard_enabled = False
         pool.swa_req_ring_size = None
-        self.assertIsNone(helper._ring_views(pool, torch.device("cpu")))
+        self.assertIsNone(helper._cache_views(pool, torch.device("cpu")))
         pool, _ = _pool("cpu", row_bytes=640)
-        self.assertIsNone(helper._ring_views(pool, torch.device("cpu")))
+        self.assertIsNone(helper._cache_views(pool, torch.device("cpu")))
         pool, _ = _pool("cpu", pages=1)
-        self.assertIsNone(helper._ring_views(pool, torch.device("cpu")))
+        self.assertIsNone(helper._cache_views(pool, torch.device("cpu")))
         pool, _ = _pool("cpu")
         pool.swa_kv_pool.layout = NPUDSV4KVLayout.V41_SWA_FP8
-        self.assertIsNone(helper._ring_views(pool, torch.device("cpu")))
+        self.assertIsNone(helper._cache_views(pool, torch.device("cpu")))
+
+    def test_paged_views_keep_last_allocatable_row_and_private_sink(self):
+        attns, *_ = _attention_inputs()
+        helper = commit_mod.NPUDSparkCommitKV(attns, Mock())
+        pool, buffers = _pool("cpu", paged=True, reserve_sink=True)
+        views = helper._cache_views(pool, torch.device("cpu"))
+        for view, original in zip(views, buffers):
+            physical = original.view(torch.uint8).view(-1, 608)
+            self.assertEqual(view.shape, (33, 608))
+            self.assertEqual(physical.shape, (32, 608))
+            self.assertEqual(view.data_ptr(), physical.data_ptr())
+            view[31, 0] = 0x12
+            view[32, 0] = 0x34
+            self.assertEqual(physical[31, 0].item(), 0x12)
+            self.assertEqual(view[32, 0].item(), 0x34)
+        slots = torch.tensor([-1, 0, 15, 16, 31, 40], dtype=torch.int32)
+        expected = torch.tensor([-1, -1, -1, 16, 31, 40], dtype=torch.int32)
+        self.assertTrue(torch.equal(helper._commit_slots(pool, slots), expected))
+        ring, _ = _pool("cpu")
+        self.assertTrue(torch.equal(helper._commit_slots(ring, slots), slots))
+        unreserved, _ = _pool("cpu", paged=True)
+        self.assertIsNone(helper._cache_views(unreserved, torch.device("cpu")))
 
     def test_model_entrypoint_uses_prepared_input_on_fallback(self):
         from sglang.srt.models import deepseek_v4_dspark as model_mod

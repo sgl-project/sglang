@@ -95,6 +95,28 @@ class TestNPUSingleKVPool(CustomTestCase):
         pool = _make_single(NPUDSV4KVLayout.V4_FP8)
         self.assertEqual(pool.kv_buffer[0].shape[-1], 608)
         self.assertEqual(pool.kv_buffer[0].dtype, torch.float8_e4m3fn)
+        self.assertIsNone(pool.get_dspark_commit_buffer(0))
+
+    def test_paged_dspark_sink_is_outside_the_pa_nd_view(self):
+        pool = _make_single(
+            NPUDSV4KVLayout.V4_FP8,
+            qk_nope_head_dim=448,
+            reserve_dspark_sink=True,
+        )
+        pa_nd = pool.kv_buffer[0]
+        backing = pool.get_dspark_commit_buffer(0)
+        self.assertEqual(pa_nd.shape, (3, 128, 1, 608))
+        self.assertEqual(backing.shape, (385, 608))
+        self.assertEqual(pa_nd.data_ptr(), backing.data_ptr())
+        self.assertEqual(pool.paged_buffer_info().page_slots, 128)
+        rows = pa_nd.view(torch.uint8).view(-1, 608)
+        backing[383, 0] = 0x12
+        backing[384, 0] = 0x34
+        self.assertEqual(rows[383, 0].item(), 0x12)
+        self.assertEqual(backing[384, 0].item(), 0x34)
+        self.assertNotEqual(
+            backing.data_ptr(), pool.get_dspark_commit_buffer(1).data_ptr()
+        )
 
     def test_arch35_packed_kv_dim(self):
         pool = _make_single(NPUDSV4KVLayout.V4_BF16)
@@ -319,6 +341,7 @@ def _make_pool(**overrides) -> Any:
     pool.num_req_slots = 8
     pool.compression_ratios = []
     pool._npu_window_generation = None
+    pool._reserve_dspark_sink = False
     pool.layer_mapping = {}
     pool.kv_pools = {}
     pool.c4_kv_pool = None
@@ -518,6 +541,21 @@ class TestPoolFactories(CustomTestCase):
                     DeepSeekV4SingleKVPool, NPUDSV4KVLayout.V4_BF16, page, 128
                 )
                 self.assertEqual(v4.call_args.kwargs["kernel_page_size"], expected_kps)
+
+    def test_make_kv_pool_reserves_sink_for_paged_dspark_swa_only(self):
+        self.pool._reserve_dspark_sink = True
+        self.pool.qk_nope_head_dim = 448
+        self.pool.swa_size = 16
+        self.pool.swa_req_ring_size = None
+        _, v4, _ = self._make_kv(
+            DeepSeekV4SingleKVPool, NPUDSV4KVLayout.V4_FP8, 128, 128
+        )
+        self.assertTrue(v4.call_args.kwargs["reserve_dspark_sink"])
+        self.pool.swa_req_ring_size = 128
+        _, v4, _ = self._make_kv(
+            DeepSeekV4SingleKVPool, NPUDSV4KVLayout.V4_FP8, 128, 128
+        )
+        self.assertFalse(v4.call_args.kwargs["reserve_dspark_sink"])
 
     def test_make_pair_state_pool(self):
         self.pool.get_ring_size = MagicMock(return_value=4)

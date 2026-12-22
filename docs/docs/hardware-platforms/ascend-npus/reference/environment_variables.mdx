@@ -49,7 +49,7 @@ This document provides a list of commonly used environment variables and aims to
     </tr>
     <tr>
       <td><code>SGLANG_NPU_DSV41_FUSED_COMMIT_KV</code></td>
-      <td>Set to <code>1</code> to fuse three MXFP8 WKV projections, normalization, RoPE, and FP8 cache writes for DeepSeek-V4-family DSpark drafts on Ascend A5. Requires the <code>dspark_commit_kv</code> operator from sgl-kernel-npu and a 608-byte V4 draft SWA ring. Restart with this option disabled before online weight updates.</td>
+      <td>Set to <code>1</code> to fuse three MXFP8 WKV projections, normalization, RoPE, and FP8 cache writes for DeepSeek-V4-family DSpark drafts on Ascend A5. Requires the <code>dspark_commit_kv</code> operator from sgl-kernel-npu and a 608-byte V4 draft SWA cache (paged or per-request ring). Paged SWA reserves a separate sink row beyond its physical pages. Restart with this option disabled before online weight updates.</td>
       <td><code>false</code></td>
     </tr>
     <tr>

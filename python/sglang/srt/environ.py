@@ -1494,7 +1494,7 @@ class Envs:
     SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_NPU_FUSED_INDEXER_PREP = EnvBool(False)
-    # Ascend A5: fuse the three MXFP8 WKV projections and V4 FP8 draft-ring commit.
+    # Ascend A5: fuse the three MXFP8 WKV projections and V4 FP8 draft SWA commit.
     SGLANG_NPU_DSV41_FUSED_COMMIT_KV = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.

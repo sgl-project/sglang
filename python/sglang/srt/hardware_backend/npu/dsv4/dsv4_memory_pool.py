@@ -50,6 +50,12 @@ from sglang.srt.runtime_context import get_schedule
 
 logger = logging.getLogger(__name__)
 
+_DSPARK_STAGES = 3
+_DSPARK_NOPE_DIM = 448
+_DSPARK_ROPE_DIM = 64
+_DSPARK_HEAD_DIM = _DSPARK_NOPE_DIM + _DSPARK_ROPE_DIM
+_DSPARK_ROW_BYTES = 608
+
 
 class NPUDeepSeekV4SingleKVPool(DeepSeekV4SingleKVPool):
     """NPU PA_ND variant of the full / SWA / c4 / c128 single-KV pool.
@@ -67,12 +73,15 @@ class NPUDeepSeekV4SingleKVPool(DeepSeekV4SingleKVPool):
         *args,
         layout: NPUDSV4KVLayout,
         kernel_page_size: int,
+        reserve_dspark_sink: bool = False,
         **kwargs,
     ):
         # Set before super().__init__: it calls _create_buffers() ->
         # create_buffer(), which reads self.layout and self.kernel_page_size.
         self.layout = layout
         self.kernel_page_size = kernel_page_size
+        self._reserve_dspark_sink = reserve_dspark_sink
+        self._dspark_commit_buffers: list[torch.Tensor] = []
         # The CUDA base __init__ has no kernel_page_size parameter.
         super().__init__(*args, **kwargs)
 
@@ -104,14 +113,34 @@ class NPUDeepSeekV4SingleKVPool(DeepSeekV4SingleKVPool):
         # Writes are flat-indexed by loc; kernel_page_size is the physical page
         # layout the NPU operators see.
         npu_num_pages = pa_nd_num_pages(self.size, self.kernel_page_size)
-        return torch.zeros(
+        shape = (
             npu_num_pages,
             self.kernel_page_size,
             1,
             kv_dim,
-            dtype=kv_dtype,
-            device=self.device,
         )
+        if (
+            self._reserve_dspark_sink
+            and self.layout is NPUDSV4KVLayout.V4_FP8
+            and kv_dim == _DSPARK_ROW_BYTES
+            and kv_dtype == torch.float8_e4m3fn
+        ):
+            # Paged SWA's last physical page can contain live tokens. Add one
+            # row beyond the PA_ND view for the fused operator's private sink.
+            # Attention, allocation and KV transfer retain the original pages.
+            physical_rows = npu_num_pages * self.kernel_page_size
+            backing = torch.zeros(
+                (physical_rows + 1, kv_dim), dtype=kv_dtype, device=self.device
+            )
+            self._dspark_commit_buffers.append(backing.view(torch.uint8))
+            return backing[:physical_rows].view(shape)
+        return torch.zeros(shape, dtype=kv_dtype, device=self.device)
+
+    def get_dspark_commit_buffer(self, layer_id: int) -> Optional[torch.Tensor]:
+        """Return the physical paged rows followed by the reserved sink."""
+        if not self._dspark_commit_buffers:
+            return None
+        return self._dspark_commit_buffers[layer_id]
 
 
 def _write_dsv41_bf16_rows(buf, loc, cache):
@@ -425,13 +454,6 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
         _write_dsv41_bf16_rows(self.index_k_buffer[layer_id], loc, index_k)
 
 
-_DSPARK_STAGES = 3
-_DSPARK_NOPE_DIM = 448
-_DSPARK_ROPE_DIM = 64
-_DSPARK_HEAD_DIM = _DSPARK_NOPE_DIM + _DSPARK_ROPE_DIM
-_DSPARK_ROW_BYTES = 608
-
-
 def _uses_npu_mxfp8(linear: torch.nn.Module) -> bool:
     from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
         NPUMXFP8LinearMethod,
@@ -450,7 +472,7 @@ def _uses_npu_mxfp8(linear: torch.nn.Module) -> bool:
 
 
 class NPUDSparkCommitKV:
-    """Model-owned packed weights for the A5 V4 FP8 draft-ring fast path."""
+    """Model-owned packed weights for the A5 V4 FP8 draft SWA fast path."""
 
     # Captured graphs retain the stack, whose storage is independent of the
     # original parameters. Use the model runner's existing weight-update guard.
@@ -535,11 +557,10 @@ class NPUDSparkCommitKV:
             torch.stack(gammas),
         )
 
-    def _ring_views(self, pool, device: torch.device) -> Optional[list[torch.Tensor]]:
+    def _cache_views(self, pool, device: torch.device) -> Optional[list[torch.Tensor]]:
         swa_pool = pool.swa_kv_pool
         if (
-            pool.swa_req_ring_size is None
-            or pool.request_window is not None
+            pool.request_window is not None
             or getattr(pool, "layer_shard_enabled", False)
             or swa_pool is None
             or swa_pool.layout is not NPUDSV4KVLayout.V4_FP8
@@ -547,9 +568,7 @@ class NPUDSparkCommitKV:
             != (_DSPARK_NOPE_DIM, _DSPARK_ROPE_DIM)
         ):
             return None
-        capacity = swa_pool.size
-        if not 0 < capacity < 2**31:
-            return None
+        paged = pool.swa_req_ring_size is None
         caches = []
         for attn in self.attentions:
             buf = pool.get_swa_raw_buffer(attn.layer_id)
@@ -561,12 +580,43 @@ class NPUDSparkCommitKV:
             ):
                 return None
             rows = buf.view(torch.uint8).view(-1, _DSPARK_ROW_BYTES)
-            if rows.shape[0] <= capacity:
+            if paged:
+                # Paged SWA allocates live pages after page zero. The physical
+                # last row can be allocated, so use the extra backing row.
+                capacity = rows.shape[0]
+                cache = swa_pool.get_dspark_commit_buffer(
+                    pool._swa_local_layer_id(attn.layer_id)
+                )
+                if (
+                    cache is None
+                    or cache.shape != (capacity + 1, _DSPARK_ROW_BYTES)
+                    or cache.dtype != torch.uint8
+                    or cache.device != device
+                    or not cache.is_contiguous()
+                    or cache.data_ptr() != rows.data_ptr()
+                ):
+                    return None
+            else:
+                # The per-request ring starts at row zero; its first padding
+                # row after the logical capacity is already reserved.
+                capacity = swa_pool.size
+                if rows.shape[0] <= capacity:
+                    return None
+                cache = rows[: capacity + 1]
+            if not 0 < capacity < 2**31:
                 return None
-            # PA_ND allocates an extra page. Expose the logical ring plus its
-            # first padding row as the operator's reserved final sink row.
-            caches.append(rows[: capacity + 1])
+            caches.append(cache)
         return caches
+
+    @staticmethod
+    def _commit_slots(pool, swa_loc: torch.Tensor) -> torch.Tensor:
+        if pool.swa_req_ring_size is None:
+            # The paged allocator reserves page zero for dummy tokens. Send
+            # these and negative slots to the kernel's separate tail sink.
+            swa_loc = torch.where(
+                swa_loc < pool.swa_kv_pool.kernel_page_size, -1, swa_loc
+            )
+        return swa_loc.contiguous()
 
     def try_commit(self, main_x, swa_loc, positions, pool) -> bool:
         if (
@@ -591,7 +641,7 @@ class NPUDSparkCommitKV:
             for attn, linear in zip(self.attentions, self.linears)
         ):
             return False
-        caches = self._ring_views(pool, main_x.device)
+        caches = self._cache_views(pool, main_x.device)
         if caches is None:
             return False
         if rows == 0:
@@ -611,7 +661,7 @@ class NPUDSparkCommitKV:
             self.packed_weights = self._stack_weights(width, main_x.device)
             if self.packed_weights is None:
                 return False
-            logger.info("Using fused NPU DSpark commit for a V4 FP8 draft ring")
+            logger.info("Using fused NPU DSpark commit for a V4 FP8 draft SWA cache")
         weight, weight_scale, gamma = self.packed_weights
         if weight.shape[1] != width or weight.device != main_x.device:
             return False
@@ -642,7 +692,7 @@ class NPUDSparkCommitKV:
             gamma,
             torch.stack(cos_list),
             torch.stack(sin_list),
-            swa_loc.contiguous(),
+            self._commit_slots(pool, swa_loc),
             caches=caches,
             eps=self.attentions[0].eps,
         )
@@ -664,6 +714,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         self,
         *args,
         npu_window_generation: Optional[str] = None,
+        reserve_dspark_sink: bool = False,
         **kwargs,
     ):
         c128_page_size = get_schedule().c128_page_size
@@ -682,6 +733,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 f"{npu_window_generation!r}"
             )
         self._npu_window_generation = npu_window_generation
+        self._reserve_dspark_sink = reserve_dspark_sink
         super().__init__(*args, **kwargs)
 
     def _is_v41_model(self) -> bool:
@@ -791,6 +843,16 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             *pool_args,
             layout=kv_layout,
             kernel_page_size=kernel_page_size,
+            reserve_dspark_sink=(
+                self._reserve_dspark_sink
+                and self.swa_req_ring_size is None
+                and not self.layer_shard_enabled
+                and kv_layout is NPUDSV4KVLayout.V4_FP8
+                and size == self.swa_size
+                and page_size == global_page_size
+                and (self.qk_nope_head_dim, self.qk_rope_head_dim)
+                == (_DSPARK_NOPE_DIM, _DSPARK_ROPE_DIM)
+            ),
         )
 
     def _get_state_pool(self, layer_id: int, from_indexer: bool) -> CompressStatePool:

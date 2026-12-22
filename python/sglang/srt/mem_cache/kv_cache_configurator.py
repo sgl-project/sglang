@@ -2466,7 +2466,13 @@ class KVCacheConfigurator:
                 # Draft rows are read by the V4 sparse-attention op, so pin the
                 # pool generation instead of relying on ``compression_ratios``
                 # having been emptied to ``[0] * layers`` above.
-                kv_layout_kwargs = {"npu_window_generation": "v4"}
+                kv_layout_kwargs = {
+                    "npu_window_generation": "v4",
+                    "reserve_dspark_sink": (
+                        self.spec_algorithm.is_dspark()
+                        and envs.SGLANG_NPU_DSV41_FUSED_COMMIT_KV.get()
+                    ),
+                }
             from sglang.srt.layers.cp.utils import get_dsv4_cp_layer_shard_info
 
             shard_rank, shard_size = get_dsv4_cp_layer_shard_info(self)
