@@ -33,12 +33,16 @@ def _with_layout(x: torch.Tensor, layout: str) -> torch.Tensor:
 
 def _make_full(shape, dtype):
     numel = math.prod(shape)
-    return torch.arange(numel, dtype=torch.float32).reshape(shape).remainder(23).to(dtype)
+    return (
+        torch.arange(numel, dtype=torch.float32).reshape(shape).remainder(23).to(dtype)
+    )
 
 
 def _expected_padded(full, halo, mode, ndim, start, end):
     padding = (0, 0, halo, halo) + ((0, 0) if ndim == 5 else ())
-    padded = F.pad(full, padding) if mode == "zeros" else F.pad(full, padding, mode=mode)
+    padded = (
+        F.pad(full, padding) if mode == "zeros" else F.pad(full, padding, mode=mode)
+    )
     return padded[..., start : end + 2 * halo, :]
 
 
