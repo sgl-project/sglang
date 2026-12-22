@@ -495,15 +495,19 @@ def supports_mamba_cache_extra_buffer(view: Any, hf_config: Any) -> bool:
     """Whether the model of ``hf_config`` supports the extra_buffer strategy on
     the configured linear-attention backend (pure read)."""
     from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_spec
+    from sglang.srt.platforms import current_platform
 
     if hf_config.architectures[0] == "Lfm3ForCausalLM" and get_platform().is_hip:
         # HIP has no extra-buffer hand-off for LFM3 conv-state checkpointing.
         return False
     spec = get_linear_attn_spec(hf_config)
-    if hf_config.architectures[0] in _MAMBA_EXTRA_BUFFER_ARCHS or (
+    model_arch = hf_config.architectures[0]
+    if model_arch in _MAMBA_EXTRA_BUFFER_ARCHS or (
         spec is not None and spec.support_mamba_cache_extra_buffer
     ):
-        return view.linear_attn_backend == "triton"
+        return current_platform.supports_linear_attn_extra_buffer(
+            view.linear_attn_backend, hf_config
+        )
     return False
 
 
@@ -535,7 +539,10 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
     declared: Dict[str, Any] = {"uses_mamba_radix_cache": True}
     if view.mamba_radix_cache_strategy == "auto":
         wants_overlap = not view.disable_overlap_schedule
-        wants_paging = view.page_size is not None and view.page_size > 1
+        # The backend page-size snaps run later in the pass chain, so a page-1
+        # request on e.g. FlashMLA still lands on a paged cache.
+        page_size = _backend_snapped_page_size(view)
+        wants_paging = page_size is not None and page_size > 1
         if (
             wants_overlap or wants_paging or _intel_xpu_pages_by_default(view)
         ) and supports_mamba_cache_extra_buffer(view, hf_config):
@@ -1594,9 +1601,10 @@ def _attention_backend_default(view: Any) -> dict:
     return {}
 
 
-@register_post_process
-def _mla_backend_page_constraints(view: Any) -> dict:
-    """Resolve MLA/TRTLLM page-size constraints, chaining adjustments on the local value."""
+def _backend_snapped_page_size(
+    view: Any, warn: Callable[[str], None] = lambda _: None
+) -> Optional[int]:
+    """The page size _mla_backend_page_constraints settles on for the chosen backends."""
     from sglang.srt.configs.model_config import is_deepseek_dsa
 
     page_size = view.page_size
@@ -1604,16 +1612,14 @@ def _mla_backend_page_constraints(view: Any) -> dict:
         view.attention_backend == "flashmla"
         or view.decode_attention_backend == "flashmla"
     ):
-        logger.warning(
-            "FlashMLA only supports a page_size of 64, change page_size to 64."
-        )
+        warn("FlashMLA only supports a page_size of 64, change page_size to 64.")
         page_size = 64
     if (
         view.attention_backend == "trtllm_mla"
         or view.decode_attention_backend == "trtllm_mla"
     ):
         if page_size not in [32, 64]:
-            logger.warning(
+            warn(
                 f"TensorRT-LLM MLA only supports page_size of 32 or 64, changing page_size from {page_size} to 64."
             )
             page_size = 64
@@ -1623,7 +1629,7 @@ def _mla_backend_page_constraints(view: Any) -> dict:
         or view.prefill_attention_backend == "cutedsl_mla"
     ):
         if page_size not in [32, 64]:
-            logger.warning(
+            warn(
                 f"CuteDSL MLA only supports page_size of 32 or 64, changing page_size from {page_size} to 64."
             )
             page_size = 64
@@ -1643,7 +1649,7 @@ def _mla_backend_page_constraints(view: Any) -> dict:
             and page_size % 64 == 0
             and is_deepseek_dsa(model_config_of(view).hf_config)
         ):
-            logger.warning(
+            warn(
                 f"TensorRT-LLM MHA only supports page_size of 16, 32, 64 or 128, changing page_size from {page_size} to 64."
             )
             page_size = 64
@@ -1653,10 +1659,17 @@ def _mla_backend_page_constraints(view: Any) -> dict:
         or view.prefill_attention_backend == "hpc_ops"
     ):
         if page_size != 64:
-            logger.warning(
+            warn(
                 f"HPC-Ops attention only supports a page_size of 64, changing page_size from {page_size} to 64."
             )
             page_size = 64
+    return page_size
+
+
+@register_post_process
+def _mla_backend_page_constraints(view: Any) -> dict:
+    """Resolve MLA/TRTLLM page-size constraints, chaining adjustments on the local value."""
+    page_size = _backend_snapped_page_size(view, warn=logger.warning)
     if page_size != view.page_size:
         return {"page_size": page_size}
     return {}
