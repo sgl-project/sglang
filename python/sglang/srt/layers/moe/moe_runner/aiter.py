@@ -344,6 +344,87 @@ class AiterRunnerCore(MoeRunnerCore):
         if activation is None:
             activation = _aiter_activation(self.config)
 
+        # gfx950 Kimi-K3.1 fused 1-stage A8W4 decode MoE (H=3584, I=384, BM=16, topk=16):
+        # eliminates intermediate HBM R+W, 2nd launch, global barrier, and wave-quantization
+        # tail cliffs (unified S=1 + S=3 tail), saving -1.0..-5.3 ms/92L on MI355X.
+        if (
+            is_gfx95
+            and self.config.activation == "situ"
+            and not self.config.no_combine
+            and not quant_info.doweight_stage1
+            and quant_info.b13 is None
+            and quant_info.b2 is None
+            and quant_info.expert_mask is None
+            and runner_input.num_local_tokens is None
+            and quant_info.hidden_pad == 0
+            and quant_info.intermediate_pad == 0
+            and a1_scale is None
+            and quant_info.a2_scale is None
+            and runner_input.hidden_states.dtype == torch.bfloat16
+            and runner_input.hidden_states.is_contiguous()
+            and runner_input.output_dtype in (None, torch.bfloat16)
+            and 36 <= runner_input.hidden_states.shape[0] <= 640
+            and runner_input.hidden_states.shape[1] == 3584
+            and runner_input.topk_ids.shape[1] == 16
+            and quant_info.w13_weight.shape[0] <= 1024
+            and quant_info.w13_weight.shape[1] == 768
+            and quant_info.w2_weight.shape[1] == 3584
+            and getattr(quant_info.w13_weight, "is_shuffled", False)
+            and getattr(quant_info.w2_weight, "is_shuffled", False)
+            and extra.get("beta") is not None
+            and extra.get("linear_beta") is not None
+            and get_bool_env_var("SGLANG_ROCM_K3_FUSED_DECODE_A8W4", "true")
+        ):
+            from aiter import dtypes as _aiter_dtypes
+            from aiter.ops.flydsl.moe_common import GateMode as _GateMode
+
+            if (
+                extra.get("gate_mode") == _GateMode.INTERLEAVE.value
+                and extra.get("quant_dtype_a") == _aiter_dtypes.fp8
+            ):
+                from sglang.kernels.ops.moe.k3_a8w4_gfx950 import (
+                    k3_fused_decode_a8w4_moe,
+                )
+
+                out_buf = extra.get("output")
+                if out_buf is not None and not (
+                    out_buf.dtype == torch.bfloat16 and out_buf.is_contiguous()
+                ):
+                    out_buf = None
+                presorted_aux16 = None
+                try:
+                    import aiter.fused_moe as _fm
+                    import aiter.presorted_moe as _pm
+
+                    _aux = _pm.pop_presorted_moe()
+                    if _aux is not None:
+                        _match = getattr(_fm, "match_presorted_moe", _pm.match_presorted_moe)
+                        presorted_aux16 = _match(
+                            _aux,
+                            runner_input.topk_ids,
+                            runner_input.topk_weights,
+                            block_m=16,
+                            num_experts=quant_info.w13_weight.shape[0],
+                            topk=16,
+                            output=out_buf,
+                        )
+                except Exception:
+                    presorted_aux16 = None
+                out = k3_fused_decode_a8w4_moe(
+                    runner_input.hidden_states,
+                    runner_input.topk_ids,
+                    runner_input.topk_weights,
+                    quant_info.w13_weight,
+                    quant_info.w13_scale,
+                    quant_info.w2_weight,
+                    quant_info.w2_scale,
+                    beta=extra["beta"],
+                    linear_beta=extra["linear_beta"],
+                    out=out_buf,
+                    presorted_aux16=presorted_aux16,
+                )
+                return AiterRunnerOutput(hidden_states=out)
+
         output = fused_moe(
             hidden_states=runner_input.hidden_states,
             w1=quant_info.w13_weight,

@@ -39,6 +39,7 @@ def _module() -> Module:
             ("down_reduce_a4w4_i8_rs", "K3A8W4MoE::down_reduce_a4w4_i8_rs"),
             ("reduce", "K3A8W4MoE::reduce"),
             ("sort", "K3A8W4MoE::sort"),
+            ("fused_decode_a8w4", "K3A8W4MoE::fused_decode_a8w4"),
         ],
         extra_cuda_cflags=["-O3"],
     )
@@ -393,4 +394,104 @@ def k3_a4w4_moe(
             block_m,
             seg_blocks,
         )
+    return out
+
+
+_FUSED_DEC_SCRATCH: dict[
+    torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+] = {}
+_FUSED_DEC_MAX_TOKENS = 768
+
+
+def _get_fused_decode_scratch(
+    device: torch.device, num_tokens: int, hidden: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    entry = _FUSED_DEC_SCRATCH.get(device)
+    cap = max(_FUSED_DEC_MAX_TOKENS, num_tokens)
+    if entry is None or entry[0].shape[0] < cap or entry[0].shape[1] != hidden:
+        a_fp8 = torch.empty((cap, hidden), dtype=torch.uint8, device=device)
+        a_sc = torch.empty((cap, hidden // 32), dtype=torch.uint8, device=device)
+        empty_f32 = torch.empty(0, dtype=torch.float32, device=device)
+        entry = (a_fp8, a_sc, empty_f32)
+        _FUSED_DEC_SCRATCH[device] = entry
+    return entry[0][:num_tokens], entry[1][:num_tokens], entry[2]
+
+
+def k3_fused_decode_a8w4_moe(
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    *,
+    beta: float,
+    linear_beta: float,
+    out: Optional[torch.Tensor] = None,
+    presorted_aux16: Optional[dict] = None,
+    rem_max: int = 96,
+) -> torch.Tensor:
+    """Fused 1-stage gfx950 A8W4 decode MoE (H=3584, I=384, BM=16, topk=16).
+
+    Accepts optional ``presorted_aux16`` dict (from ``sgl-amd-mono`` via
+    ``aiter.presorted_moe``) to skip sorting and output zeroing entirely.
+    """
+    num_tokens, hidden = hidden_states.shape
+    num_experts = w13.shape[0]
+    if out is None:
+        out = torch.empty(
+            num_tokens,
+            w2.shape[1],
+            dtype=torch.bfloat16,
+            device=hidden_states.device,
+        )
+    if num_tokens == 0:
+        return out
+    a_fp8, a_sc, empty_f32 = _get_fused_decode_scratch(
+        hidden_states.device, num_tokens, hidden
+    )
+    if presorted_aux16 is not None:
+        sorted_ids = presorted_aux16["sorted_token_ids"]
+        sorted_wts = presorted_aux16["sorted_weights"]
+        expert_ids = presorted_aux16["sorted_expert_ids"]
+        num_valid = presorted_aux16["num_valid_ids"]
+        out_already_zeroed = bool(
+            presorted_aux16.get("moe_buf_zeroed", False)
+            and presorted_aux16.get("moe_buf_ptr") == out.data_ptr()
+        )
+    else:
+        sorted_ids, expert_ids, num_valid = _sort_routes(
+            topk_ids.to(torch.int32) if topk_ids.dtype != torch.int32 else topk_ids,
+            topk_weights,
+            num_experts=num_experts,
+            hidden=hidden,
+            block_m=16,
+        )
+        sorted_wts = empty_f32
+        out_already_zeroed = False
+    w_f32 = (
+        topk_weights
+        if topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()
+        else topk_weights.to(torch.float32).contiguous()
+    )
+    _module().fused_decode_a8w4(
+        hidden_states,
+        a_fp8,
+        a_sc,
+        w13.view(torch.uint8),
+        w13_scale.view(torch.uint8),
+        w2.view(torch.uint8),
+        w2_scale.view(torch.uint8),
+        sorted_ids,
+        sorted_wts,
+        w_f32,
+        expert_ids,
+        num_valid,
+        out,
+        float(beta),
+        float(linear_beta),
+        int(rem_max),
+        bool(out_already_zeroed),
+    )
     return out
