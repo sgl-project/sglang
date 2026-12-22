@@ -176,7 +176,6 @@ def _run(cls, *, hisparse=False, decode_reqs=None, auxiliary=False):
             lambda req, tree: log.append(("checkpoint", req.rid)),
         ),
         patch(f"{BRP}.get_memory", lambda: memory),
-        patch.object(cls, "_mamba_prefix_cache_update"),
     ):
         if decode_reqs is None:
             cls(**kwargs).process_batch_result_prefill(batch, result)

@@ -81,11 +81,11 @@ class MiniMaxSparseBaseBackend(AttentionBackend):
         self._max_seqlen_q: int = 1
         self._max_seqlen_k: int = 1
 
-        # (owning ForwardBatch, cu_seqlens, seq_lens, prefix_lens, cu_seqblocks_q,
-        # max_seqblock_q, all_seqblock_q). The owner is part of the key because one
-        # metadata init can be followed by more than one ForwardBatch reaching the
-        # layers (two-batch overlap splits into two children with different
-        # extend_seq_lens); a hit requires the SAME object, not just a live cache.
+        # (owning ForwardBatch, cu_seqlens, seq_lens, prefix_lens, then entries each
+        # backend defines). The owner is part of the key because one metadata init can
+        # be followed by more than one ForwardBatch reaching the layers (two-batch
+        # overlap splits into two children with different extend_seq_lens); a hit
+        # requires the SAME object, not just a live cache.
         self._prefill_seqblock_meta: Optional[tuple] = None
         self._linear_verify_meta: Optional[SimpleNamespace] = None
 
