@@ -4,6 +4,7 @@
 //! Plain and PD forwarding, including load tracking and streaming metrics.
 
 use super::nonempty_header;
+use super::openai::EngineReply;
 use super::pd_metadata::PrefillMetadata;
 use super::preparation::{
     append_fields, generate_room_id, generate_room_id_for_rank, BootstrapFields, PreparedRequest,
@@ -69,16 +70,29 @@ pub(super) async fn forward_request(
     request_started_at: Instant,
     duration: &Arc<RequestDurationGuard>,
 ) -> Result<HttpDispatched, ApiError> {
-    let dispatched = dispatch(
-        Http,
-        ctx,
-        request,
-        workers,
-        headers,
-        request_started_at,
-        duration,
-    )
-    .await?;
+    let start = request_started_at;
+    let dispatched = match request.rpc.clone() {
+        // A lowered request under `--lower-openai-over-grpc`.
+        Some(rpc) => {
+            let streaming = request.streaming;
+            let dispatched = dispatch(Grpc(rpc), ctx, request, workers, headers, start, duration);
+            let dispatched = dispatched.await?;
+            let result = match dispatched.result {
+                Ok(reply) => {
+                    let reply = EngineReply::grpc(reply, streaming).await;
+                    Ok(super::openai::respond(&mut request.responder, reply).await)
+                }
+                Err(error) => Err(error),
+            };
+            Dispatched {
+                result,
+                log_context: dispatched.log_context,
+                decode_url_header: dispatched.decode_url_header,
+                retry_excluding: dispatched.retry_excluding,
+            }
+        }
+        None => dispatch(Http, ctx, request, workers, headers, start, duration).await?,
+    };
     let mut response = match dispatched.result {
         Ok(mut response) => {
             if let Some(hint) = dispatched.decode_url_header {
@@ -611,7 +625,8 @@ impl Transport for Http {
         prefill_body: Option<Bytes>,
     ) -> Self::Response {
         if request.responder.is_some() {
-            super::openai::respond(&mut request.responder, response, streaming).await
+            let reply = EngineReply::http(response, streaming).await;
+            super::openai::respond(&mut request.responder, reply).await
         } else if let Some(prefill_body) =
             prefill_body.filter(|_| request.prefill_metadata.requested())
         {

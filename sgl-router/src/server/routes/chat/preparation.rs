@@ -303,6 +303,9 @@ pub(super) struct PreparedRequest {
     sampling_defaults: Vec<(SamplingField, Number)>,
     /// Turns the engine's `/generate` response back into the OpenAI one.
     pub(super) responder: Option<Responder>,
+    /// The request itself, when it goes over the engines' gRPC `Generate`
+    /// and so has no `body`.
+    pub(super) rpc: Option<Arc<GenerateRequest>>,
     pub(super) prefill_metadata: PrefillMetadata,
 }
 
@@ -327,7 +330,7 @@ impl Preprocessor {
         needs_request_tokens: bool,
         strict_lowering: bool,
         over_grpc: bool,
-    ) -> Result<(PreparedRequest, Option<GenerateRequest>), ApiError> {
+    ) -> Result<PreparedRequest, ApiError> {
         // MiniMax-M3.1's thinking contract, before anything renders or forwards the
         // body, so the engine and the router's render see the same request.
         if path == CHAT_PATH && self.tokenizers.is_minimax_m31(&model.0) {
@@ -352,7 +355,7 @@ impl Preprocessor {
                 let generate = if over_grpc {
                     unbatch_single_prompt(&mut lowered);
                     if RoutingView::try_from(&lowered).is_err() {
-                        return Err("prompt_batch_over_grpc");
+                        return Err("batch_over_grpc");
                     }
                     None
                 } else {
@@ -378,12 +381,11 @@ impl Preprocessor {
             if let Value::Object(fields) = &mut generate {
                 fields.retain(|_, value| !value.is_null());
             }
-            let prepared = PreparedRequest {
+            return Ok(PreparedRequest {
                 responder: Some(responder),
                 media: fields.media,
                 ..self.generate_value(model, generate, None)?
-            };
-            return Ok((prepared, None));
+            });
         }
         // Router-rendered `input_ids` go only into chat; completions are forwarded as sent.
         let forwarding_scope = (path == CHAT_PATH).then(|| self.forwarding_scope(&model));
@@ -411,7 +413,7 @@ impl Preprocessor {
             && !fields.routed_experts_start_unusable
             && !streaming
             && !fans_out;
-        let prepared = PreparedRequest {
+        Ok(PreparedRequest {
             path,
             model,
             streaming,
@@ -435,6 +437,7 @@ impl Preprocessor {
             parsed_body,
             sampling_defaults,
             responder: None,
+            rpc: None,
             prefill_metadata: PrefillMetadata {
                 routed_experts_start: merges_routed_experts
                     .then(|| fields.routed_experts_start_len.unwrap_or(0)),
@@ -445,8 +448,7 @@ impl Preprocessor {
                 },
                 ..PrefillMetadata::default()
             },
-        };
-        Ok((prepared, None))
+        })
     }
 
     /// A lowered request for the engines' gRPC `Generate`, prepared as a
@@ -457,13 +459,11 @@ impl Preprocessor {
         model: ModelId,
         mut lowered: GenerateRequest,
         responder: Responder,
-    ) -> Result<(PreparedRequest, Option<GenerateRequest>), ApiError> {
+    ) -> Result<PreparedRequest, ApiError> {
         let prepared = self.typed_with(model, &RoutingView::try_from(&lowered)?, true)?;
         let ids = prepared.tokens.as_ref().map(|tokens| &tokens.ids);
-        if let (Some(ids), true) = (
-            ids,
-            lowered.text.is_some() && !self.disable_input_ids_forwarding,
-        ) {
+        let forwards_ids = lowered.text.is_some() && !self.disable_input_ids_forwarding;
+        if let (Some(ids), true) = (ids, forwards_ids) {
             lowered.input_ids = Some(TokenIdsOrList {
                 value: Some(token_ids_or_list::Value::One(TokenIds {
                     ids: ids.iter().copied().map(i64::from).collect(),
@@ -471,11 +471,11 @@ impl Preprocessor {
             });
             lowered.text = None;
         }
-        let prepared = PreparedRequest {
+        Ok(PreparedRequest {
             responder: Some(responder),
+            rpc: Some(Arc::new(lowered)),
             ..prepared
-        };
-        Ok((prepared, Some(lowered)))
+        })
     }
 
     /// The engine's `GenerateReqInput`. With a tokenizer loaded, `text` becomes
@@ -582,6 +582,7 @@ impl Preprocessor {
             parsed_body: Some(value),
             sampling_defaults: Vec::new(),
             responder: None,
+            rpc: None,
             prefill_metadata: PrefillMetadata::default(),
         })
     }
@@ -723,6 +724,7 @@ impl Preprocessor {
             forwarding_booked: false,
             engine_body: None,
             responder: None,
+            rpc: None,
             prefill_metadata: PrefillMetadata::default(),
             parsed_body: None,
             cache_namespace: CacheNamespace::default(),
@@ -781,6 +783,7 @@ impl PreparedRequest {
             parsed_body: None,
             sampling_defaults: Vec::new(),
             responder: None,
+            rpc: None,
             prefill_metadata: PrefillMetadata::default(),
         }
     }

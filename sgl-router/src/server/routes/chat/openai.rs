@@ -6,9 +6,11 @@
 use crate::proxy::grpc::GrpcResponse;
 use crate::server::error::ApiError;
 use axum::body::Body;
+use axum::http::response::Parts;
 use axum::http::{header, HeaderValue, Response, StatusCode};
 use axum::response::IntoResponse;
 use bytes::{Bytes, BytesMut};
+use futures::stream::BoxStream;
 use futures::{stream, Stream, StreamExt};
 use serde_json::Value;
 use sglang_api_types::api::v1::{generate_stream_item, GenerateResponse, GenerateStreamError};
@@ -16,176 +18,199 @@ use sglang_processor::openai::{Reply, Responder};
 
 type Output = Result<GenerateResponse, GenerateStreamError>;
 
+/// One item of a streamed `/generate` reply, as its transport decoded it.
+// Nearly every frame is an output, so boxing it would cost each one an allocation.
+#[allow(clippy::large_enum_variant)]
+pub(super) enum Frame {
+    Output(Output),
+    /// The engine's `[DONE]`, or the end of a gRPC reply.
+    Done,
+    /// An item the OpenAI layer does not read.
+    Skip,
+}
+
+/// An engine's `/generate` reply, decoded by the transport that carried it.
+pub(super) enum EngineReply {
+    /// A reply the client gets whole.
+    Buffered {
+        /// The engine rejected this attempt, so the responder is kept for a retry.
+        rejected: bool,
+        /// The outputs, or the decoder's own answer; `None` when it read neither.
+        outputs: Option<Result<Vec<Output>, Reply>>,
+        /// The response when the OpenAI layer makes none of its own.
+        unanswered: Response<Body>,
+    },
+    /// A 200 stream, under the head of the client's response.
+    Streamed {
+        head: Parts,
+        frames: BoxStream<'static, Result<Frame, axum::Error>>,
+    },
+    /// A reply that ended before anything of it could be decoded.
+    Failed(Response<Body>),
+}
+
 pub(super) async fn respond(
     responder: &mut Option<Responder>,
-    response: Response<Body>,
-    streaming: bool,
+    reply: EngineReply,
 ) -> Response<Body> {
-    let (mut parts, body) = response.into_parts();
-    let status = parts.status.as_u16();
-    if !streaming || status != 200 {
-        let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
-            let mut response = Response::new(Body::empty());
-            *response.status_mut() = StatusCode::BAD_GATEWAY;
-            return response;
-        };
-        // Keep the responder for a retry when the engine rejects this attempt.
-        let reply = if status != 200 {
-            serde_json::from_slice(&bytes)
-                .and_then(generate_result)
-                .ok()
-                .and_then(Result::err)
-                .map(Responder::rejected)
-        } else {
-            unary_reply(responder.take().expect("OpenAI responder"), &bytes)
-        };
-        // A reply the OpenAI layer would not have made passes through as the engine sent it.
-        return match reply {
-            Some(reply) => json_response(reply),
-            None => Response::from_parts(parts, Body::from(bytes)),
-        };
-    }
+    let (head, frames) = match reply {
+        EngineReply::Failed(response) => return response,
+        EngineReply::Buffered {
+            rejected,
+            outputs,
+            unanswered,
+        } => {
+            let reply = match outputs {
+                None => None,
+                Some(Err(reply)) => Some(reply),
+                Some(Ok(outputs)) if rejected => outputs.into_iter().find_map(Responder::rejection),
+                Some(Ok(outputs)) => responder.take().expect("OpenAI responder").unary(outputs),
+            };
+            return reply.map_or(unanswered, json_response);
+        }
+        EngineReply::Streamed { head, frames } => (head, frames),
+    };
 
     let mut responder = responder.take().expect("OpenAI responder");
     // Python answers only once the first OpenAI chunk exists, so an early
     // error is still an error status.
-    let mut frames = Box::pin(sse_data(body).fuse());
+    let mut frames = frames.fuse();
     let mut first = Vec::new();
     let mut failed = None;
-    let mut last = Bytes::new();
+    let mut done = false;
     while first.is_empty() && failed.is_none() {
         match frames.next().await {
             None => break,
             Some(Err(error)) => failed = Some(error),
-            Some(Ok(data)) => match stream_data(&mut responder, &data) {
-                Ok(events) => (first, last) = (events, data),
-                Err(reply) => return json_response(reply),
-            },
+            Some(Ok(frame)) => {
+                done = matches!(frame, Frame::Done);
+                match stream_frame(&mut responder, frame) {
+                    Ok(events) => first = events,
+                    Err(reply) => return json_response(reply),
+                }
+            }
         }
     }
     // The pump's terminal error still ends the converted stream as an error.
-    let pending = after(frames, responder, &last);
+    let pending = after(frames, responder, done);
     let rest = stream::unfold(pending, |pending| async move {
         let (mut frames, responder) = pending?;
         let Some(mut responder) = responder else {
             while frames.next().await.is_some() {}
             return None;
         };
-        let (events, data) = match frames.next().await? {
-            Ok(data) => (
-                stream_data(&mut responder, &data)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|e| Ok(Bytes::from(e)))
-                    .collect(),
-                data,
-            ),
-            Err(error) => (vec![Err(error)], Bytes::new()),
+        let (events, done) = match frames.next().await? {
+            Ok(frame) => {
+                let done = matches!(frame, Frame::Done);
+                let events = stream_frame(&mut responder, frame).unwrap_or_default();
+                let events = events.into_iter().map(|e| Ok(Bytes::from(e)));
+                (events.collect(), done)
+            }
+            Err(error) => (vec![Err(error)], false),
         };
-        Some((stream::iter(events), after(frames, responder, &data)))
+        Some((stream::iter(events), after(frames, responder, done)))
     })
     .flatten();
     let events = stream::iter(first.into_iter().map(|e| Ok(Bytes::from(e))))
         .chain(stream::iter(failed.map(Err)))
         .chain(rest);
-    parts.headers.remove(header::CONTENT_LENGTH);
-    Response::from_parts(parts, Body::from_stream(events))
+    Response::from_parts(head, Body::from_stream(events))
 }
 
-/// [`respond`] for an engine reached over gRPC `Generate`.
-pub(super) async fn respond_grpc(
-    mut responder: Responder,
-    reply: GrpcResponse,
-    streaming: bool,
-) -> Response<Body> {
-    let GrpcResponse { status, replies } = reply;
-    let mut outputs = Box::pin(
-        replies.filter_map(|reply| async { reply.map(|item| item.item.map(output)).transpose() }),
-    );
-    if !streaming || status != StatusCode::OK {
-        let mut output = Vec::new();
-        while let Some(item) = outputs.next().await {
-            match item {
-                Ok(item) => output.push(item),
-                Err(status) => return ApiError::UpstreamGrpc(status).into_response(),
+impl EngineReply {
+    /// The reply to HTTP `/generate`.
+    pub(super) async fn http(response: Response<Body>, streaming: bool) -> Self {
+        let (mut parts, body) = response.into_parts();
+        let rejected = parts.status != StatusCode::OK;
+        if streaming && !rejected {
+            parts.headers.remove(header::CONTENT_LENGTH);
+            let frames = sse_data(body).map(|data| data.map(|data| sse_frame(&data)));
+            return Self::Streamed {
+                head: parts,
+                frames: frames.boxed(),
+            };
+        }
+        let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+            return Self::Failed(empty_response(StatusCode::BAD_GATEWAY));
+        };
+        let outputs = if rejected {
+            let error = serde_json::from_slice(&bytes).and_then(generate_result);
+            error
+                .ok()
+                .and_then(Result::err)
+                .map(|error| Ok(vec![Err(error)]))
+        } else {
+            unary_outputs(&bytes)
+        };
+        Self::Buffered {
+            rejected,
+            outputs,
+            // A reply the OpenAI layer would not have made passes through as the engine sent it.
+            unanswered: Response::from_parts(parts, Body::from(bytes)),
+        }
+    }
+
+    /// The reply to gRPC `Generate`.
+    pub(super) async fn grpc(reply: GrpcResponse, streaming: bool) -> Self {
+        let GrpcResponse { status, replies } = reply;
+        let failed = |status| Self::Failed(ApiError::UpstreamGrpc(status).into_response());
+        let outputs = replies.filter_map(|reply| async {
+            let output = |item| match item {
+                generate_stream_item::Item::Frame(frame) => Ok(frame),
+                generate_stream_item::Item::Error(error) => Err(error),
+            };
+            reply.map(|item| item.item.map(output)).transpose()
+        });
+        let mut outputs = outputs.boxed();
+        let rejected = status != StatusCode::OK;
+        if streaming && !rejected {
+            // Nothing was sent yet, so a failure is still the response's status.
+            let first = match outputs.next().await {
+                Some(Err(status)) => return failed(status),
+                first => first,
+            };
+            let outputs = stream::iter(first).chain(outputs).boxed();
+            let frames = stream::unfold(Some(outputs), |outputs| async {
+                let mut outputs = outputs?;
+                Some(match outputs.next().await {
+                    Some(Ok(output)) => (Ok(Frame::Output(output)), Some(outputs)),
+                    Some(Err(status)) => (Err(axum::Error::new(status)), None),
+                    None => (Ok(Frame::Done), None),
+                })
+            });
+            let mut head = Response::new(());
+            let sse = HeaderValue::from_static("text/event-stream; charset=utf-8");
+            head.headers_mut().insert(header::CONTENT_TYPE, sse);
+            return Self::Streamed {
+                head: head.into_parts().0,
+                frames: frames.boxed(),
+            };
+        }
+        let mut buffered = Vec::new();
+        while let Some(output) = outputs.next().await {
+            match output {
+                Ok(output) => buffered.push(output),
+                Err(status) => return failed(status),
             }
         }
         // The engine replies in completion order; the response lists choices by index.
-        output.sort_by_key(|item| match item {
+        buffered.sort_by_key(|output| match output {
             Ok(frame) => frame.index,
             Err(error) => error.index,
         });
-        let reply = if status != StatusCode::OK {
-            output.into_iter().find_map(Responder::rejection)
-        } else {
-            responder.unary(output)
+        let unanswered = match rejected {
+            true => empty_response(status),
+            false => ApiError::UpstreamStatus { status }.into_response(),
         };
-        return match reply {
-            Some(reply) => json_response(reply),
-            None if status == StatusCode::OK => ApiError::UpstreamStatus { status }.into_response(),
-            None => empty_response(status),
-        };
-    }
-
-    // As over HTTP, the status is decided by the first OpenAI chunk.
-    let mut first = Vec::new();
-    let mut ended = false;
-    while first.is_empty() && !ended {
-        match outputs.next().await {
-            None => (first, ended) = (responder.stream_end(), true),
-            // Nothing was sent yet, so the failure is still the response's status.
-            Some(Err(status)) => return ApiError::UpstreamGrpc(status).into_response(),
-            Some(Ok(output)) => match responder.stream_data(output) {
-                Ok(events) => first = events,
-                Err(reply) => return json_response(reply),
-            },
+        Self::Buffered {
+            rejected,
+            outputs: Some(Ok(buffered)),
+            unanswered,
         }
     }
-    // The end of the reply is the engine's `[DONE]`. Dropping an unfinished
-    // reply aborts the engine request, as at an abort or error over HTTP.
-    let pending = (!ended).then_some((outputs, responder));
-    let rest = stream::unfold(pending, |pending| async move {
-        let (mut outputs, mut responder) = pending?;
-        if responder.done() {
-            return None;
-        }
-        let (events, pending) = match outputs.next().await {
-            None => (responder.stream_end(), None),
-            Some(Ok(output)) => (
-                responder.stream_data(output).unwrap_or_default(),
-                Some((outputs, responder)),
-            ),
-            Some(Err(status)) => return Some((stream::iter(vec![Err(status)]), None)),
-        };
-        let events = events.into_iter().map(|event| Ok(Bytes::from(event)));
-        Some((stream::iter(events.collect::<Vec<_>>()), pending))
-    })
-    .flatten();
-    let events = stream::iter(first.into_iter().map(|event| Ok(Bytes::from(event)))).chain(rest);
-    let mut response = Response::new(Body::from_stream(events));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/event-stream; charset=utf-8"),
-    );
-    response
 }
 
-fn output(item: generate_stream_item::Item) -> Output {
-    match item {
-        generate_stream_item::Item::Frame(frame) => Ok(frame),
-        generate_stream_item::Item::Error(error) => Err(error),
-    }
-}
-
-fn empty_response(status: StatusCode) -> Response<Body> {
-    let mut response = Response::new(Body::empty());
-    *response.status_mut() = status;
-    response
-}
-
-fn generate_result(
-    value: Value,
-) -> serde_json::Result<Result<GenerateResponse, GenerateStreamError>> {
+fn generate_result(value: Value) -> serde_json::Result<Output> {
     if value.get("error").is_some() {
         serde_json::from_value(value).map(Err)
     } else {
@@ -193,7 +218,7 @@ fn generate_result(
     }
 }
 
-fn unary_reply(responder: Responder, bytes: &[u8]) -> Option<Reply> {
+fn unary_outputs(bytes: &[u8]) -> Option<Result<Vec<Output>, Reply>> {
     let items = match serde_json::from_slice(bytes).ok()? {
         Value::Array(items) => items,
         item => vec![item],
@@ -201,33 +226,37 @@ fn unary_reply(responder: Responder, bytes: &[u8]) -> Option<Reply> {
     if items.iter().any(|item| {
         item.get("error").is_none() && item.get("text").and_then(Value::as_str).is_none()
     }) {
-        return Some(Responder::malformed_output("text"));
+        return Some(Err(Responder::malformed_output("text")));
     }
-    let output = items
-        .into_iter()
-        .map(generate_result)
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    responder.unary(output)
+    let outputs = items.into_iter().map(generate_result);
+    Some(Ok(outputs.collect::<Result<Vec<_>, _>>().ok()?))
 }
 
-fn stream_data(responder: &mut Responder, data: &[u8]) -> Result<Vec<String>, Reply> {
+fn sse_frame(data: &[u8]) -> Frame {
     if data == b"[DONE]" {
-        return Ok(responder.stream_end());
+        return Frame::Done;
     }
     match serde_json::from_slice(data).and_then(generate_result) {
-        Ok(output) => responder.stream_data(output),
-        Err(_) => Ok(Vec::new()),
+        Ok(output) => Frame::Output(output),
+        Err(_) => Frame::Skip,
     }
 }
 
-/// What is left to read after `data`: more frames, the rest of a finished
+fn stream_frame(responder: &mut Responder, frame: Frame) -> Result<Vec<String>, Reply> {
+    match frame {
+        Frame::Output(output) => responder.stream_data(output),
+        Frame::Done => Ok(responder.stream_end()),
+        Frame::Skip => Ok(Vec::new()),
+    }
+}
+
+/// What is left to read after a frame: more frames, the rest of a finished
 /// stream (no responder), or nothing. Dropping the upstream aborts the engine
 /// request, which Python does at an abort or error but not after `[DONE]`.
-fn after<F>(frames: F, responder: Responder, data: &[u8]) -> Option<(F, Option<Responder>)> {
+fn after<F>(frames: F, responder: Responder, done: bool) -> Option<(F, Option<Responder>)> {
     if !responder.done() {
         Some((frames, Some(responder)))
-    } else if data == b"[DONE]" {
+    } else if done {
         Some((frames, None))
     } else {
         None
@@ -241,6 +270,12 @@ fn json_response(reply: Reply) -> Response<Body> {
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
+    response
+}
+
+fn empty_response(status: StatusCode) -> Response<Body> {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = status;
     response
 }
 
@@ -299,7 +334,10 @@ mod tests {
             (r#"{}"#, 500, "Internal server error: 'text'"),
             (r#"{"text":7}"#, 500, "Internal server error: 'text'"),
         ] {
-            let reply = unary_reply(responder(), body.as_bytes()).unwrap();
+            let reply = match unary_outputs(body.as_bytes()).unwrap() {
+                Ok(outputs) => responder().unary(outputs).unwrap(),
+                Err(reply) => reply,
+            };
             assert_eq!(reply.status, status);
             let body: Value = serde_json::from_str(&reply.body).unwrap();
             assert_eq!(body["message"], message);
@@ -308,6 +346,8 @@ mod tests {
 
     #[test]
     fn streaming_errors_keep_their_timing_and_end_once() {
+        let stream_data =
+            |responder: &mut Responder, data: &[u8]| stream_frame(responder, sse_frame(data));
         let error = br#"{"error":{"message":"busy"}}"#;
         assert_eq!(
             stream_data(&mut responder(), error).unwrap_err().status,

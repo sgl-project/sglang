@@ -11,13 +11,14 @@ use axum::http::{Request as HttpRequest, Response as HttpResponse};
 use futures::future::{ready, BoxFuture, Ready};
 use futures::stream::{self, BoxStream, StreamExt};
 use serde_json::{json, Value};
-use sgl_router::config::PolicyKind;
+use sgl_router::config::{Cli, PolicyKind};
 use sgl_router::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
 use sgl_router::policies::factory::build_registry_with_defaults;
 use sgl_router::policies_reorg::factory::build_resolver;
 use sgl_router::proxy::Proxy;
 use sgl_router::server::app::build_router;
 use sgl_router::server::app_context::{AppContext, ChatRouting};
+use sgl_router::server::routes::chat::Preprocessor;
 use sgl_router::state::kv_events::KvEventIndex;
 use sgl_router::tokenizer::TokenizerRegistry;
 use sgl_router::workers::{DecodeGate, EngineProfile, WireProtocol, WorkerRegistry};
@@ -1064,11 +1065,11 @@ async fn a_lowered_request_is_the_same_over_grpc_and_http() {
     }
 }
 
-/// A stream that fails before its first OpenAI chunk answers with the
+/// A stream that fails before the engine sent any output answers with the
 /// failure's status, not a 200 whose body breaks: as the engine's first
 /// reply, or after replies that carry no output.
 #[tokio::test]
-async fn a_lowered_stream_failing_before_its_first_chunk_is_an_error_response() {
+async fn a_lowered_stream_failing_before_any_output_is_an_error_response() {
     for empty_replies in [0, 1] {
         let engine = MockEngine::default()
             .stream(
@@ -1170,6 +1171,57 @@ async fn a_lowered_completion_orders_its_choices_by_index() {
     let response: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(response["choices"][0]["text"], "first");
     assert_eq!(response["choices"][1]["text"], "second");
+}
+
+/// The sampling contract's configured values reach the engine once: they are
+/// applied to the OpenAI request before it is lowered, not to the typed one.
+#[tokio::test]
+async fn configured_sampling_values_reach_a_lowered_completion_over_grpc() {
+    let seen = Seen::new();
+    let engine = MockEngine::default()
+        .stream("Generate", generate_rpc(&seen, vec![frame("ok", true)]))
+        .start()
+        .await;
+    let workers = [(WorkerMode::Plain, "http://127.0.0.1:1", Some(engine))];
+    let proxy = Proxy::new(Duration::from_secs(5)).unwrap();
+    let mut ctx = router_ctx_for(&workers, false, proxy, Some(Default::default()));
+    let ctx_mut = Arc::get_mut(&mut ctx).unwrap();
+    let overrides = r#"{"temperature": 1, "top_p": 0.95, "top_k": 1000}"#;
+    let flags = [
+        "sgl-router",
+        "--model-id",
+        MODEL,
+        "--worker-urls",
+        "http://placeholder:0",
+    ];
+    let flags = flags
+        .into_iter()
+        .chain(["--override-sampling-params", overrides]);
+    let parsed = <Cli as clap::Parser>::parse_from(flags)
+        .into_config()
+        .unwrap();
+    ctx_mut.config.model.sampling_overrides = parsed.model.sampling_overrides;
+    ctx_mut.preprocessor = Preprocessor::new(
+        &ctx_mut.config.model,
+        Arc::new(TokenizerRegistry::load_from_config(&ctx_mut.config).unwrap()),
+        Arc::clone(&ctx_mut.metrics),
+    );
+    let body = json!({"model": MODEL, "prompt": "hi"}).to_string();
+    let request = HttpRequest::post("/v1/completions")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body))
+        .unwrap();
+
+    let response = build_router(ctx).oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), 200);
+    let sent = seen.last().await.sampling_params.unwrap().value.unwrap();
+    let sampling_params_or_list::Value::One(sent) = sent else {
+        panic!("one prompt's sampling params");
+    };
+    assert_eq!(sent.temperature, Some(1.0));
+    assert_eq!(sent.top_p, Some(0.95));
+    assert_eq!(sent.top_k, Some(1000));
 }
 
 /// The typed request takes one prompt. A batch of one is that prompt; a
