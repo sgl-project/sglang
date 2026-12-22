@@ -5,10 +5,12 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.allocation_sizing import (
     fit_mamba_requests,
     full_context_kv_tokens,
 )
+from sglang.srt.runtime_context import get_context, get_parallel, get_schedule
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
@@ -94,6 +96,12 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
         ple=False,
         npu=False,
         kda=False,
+        dedup=False,
+        runtime_ratio=None,
+        draft_ring=False,
+        lossless=False,
+        allocate_ssm=True,
+        headroom=1.0,
     ):
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload import (
             config as sparse_config,
@@ -105,17 +113,6 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
         )
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-        schedule = SimpleNamespace(
-            max_running_requests=requested,
-            max_mamba_cache_size=explicit_size,
-            mamba_full_memory_ratio=explicit_ratio or model_ratio or 0.9,
-            _max_running_requests_explicitly_set=explicit_limit,
-            max_total_tokens=max_total_tokens,
-        )
-
-        def override(_source, **updates):
-            vars(schedule).update(updates)
-
         hybrid = SimpleNamespace(
             full_attention_layer_ids=[0],
             ple_layer_ids=[1] if ple else [],
@@ -126,21 +123,56 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
                 is_kda=kda,
                 shape=SimpleNamespace(
                     conv=[(3, 2) if kda else (2, 3)],
-                    disable_conv_window_dedup=True,
+                    temporal=(1, 2, 5),
+                    disable_conv_window_dedup=not dedup,
                 ),
-                dtype=SimpleNamespace(conv=torch.bfloat16),
+                dtype=SimpleNamespace(conv=torch.bfloat16, temporal=torch.bfloat16),
                 replayssm_ring_bytes_per_req=lambda *, record_len: replay_row_bytes,
             ),
         )
-        server_args = SimpleNamespace(
-            mamba_full_memory_ratio=explicit_ratio,
-            _resolved_overrides=(
-                [("model", {"mamba_full_memory_ratio": model_ratio})]
-                if model_ratio is not None
-                else []
-            ),
+        draft = (
+            SimpleNamespace(
+                hf_config={
+                    "architectures": ["DFlashDraftModel"],
+                    "num_hidden_layers": 1,
+                    "dflash_config": {"attention_mode": "mla"},
+                    "layer_types": ["sliding_attention"],
+                    "sliding_window": 12,
+                }
+            )
+            if draft_ring
+            else None
+        )
+        # The override fixture declares fields before publication, like model
+        # defaults. The topology fixture passes raw user arguments instead.
+        publish = (
+            get_context().override_server_args
+            if model_ratio is not None
+            else published_topology
         )
         with (
+            publish(
+                max_running_requests=requested,
+                max_mamba_cache_size=explicit_size,
+                mamba_full_memory_ratio=model_ratio
+                if model_ratio is not None
+                else explicit_ratio,
+                _max_running_requests_explicitly_set=explicit_limit,
+                max_total_tokens=max_total_tokens,
+                page_size=page_size,
+                speculative_num_draft_tokens=4 if speculative else None,
+                speculative_eagle_topk=1,
+                speculative_dflash_draft_kv_ring=draft_ring,
+                disable_radix_cache=disable_radix,
+                enable_unified_memory=False,
+                disaggregation_mode=mode,
+                enable_int8_mamba_checkpoint=int8_checkpoint,
+                enable_linear_replayssm=decode_replay,
+                enable_linear_replayssm_spec=bool(replay_row_bytes),
+                linear_replayssm_cache_len=4,
+            ) as server_args,
+            get_parallel().override(attn_dcp_size=dcp_size),
+            envs.SGLANG_DECODE_PROJECTION_HEADROOM.override(headroom),
             patch.object(kcc, "mambaish_config", return_value=hybrid),
             patch.object(
                 kcc, "hybrid_gdn_config", return_value=None if kda else hybrid
@@ -170,7 +202,8 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
                 ),
                 is_draft_worker=False,
                 post_capture_kv_active=post_capture,
-                spec_aux_config=SpecAuxHiddenStateConfig(),
+                spec_aux_config=SpecAuxHiddenStateConfig(draft_model_config=draft),
+                allocate_intermediate_ssm=allocate_ssm,
                 is_hybrid_swa=False,
                 is_hybrid_swa_compress=False,
                 use_mla_backend=False,
@@ -185,83 +218,82 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
                 extra_mamba_cache_bytes_per_request_row=extra_row_bytes,
             )
 
-        parallel = SimpleNamespace(attn_dcp_size=dcp_size)
-        disagg = SimpleNamespace(disaggregation_mode=mode, enable_pd_role_switch=False)
-        toggles = SimpleNamespace(
-            mamba=SimpleNamespace(
-                enable_int8_mamba_checkpoint=int8_checkpoint,
-                enable_linear_replayssm=decode_replay,
-                enable_linear_replayssm_spec=bool(replay_row_bytes),
-                decode_state_free_radix=False,
-                linear_replayssm_cache_len=4,
-            )
+            if runtime_ratio is not None:
+                get_context().override("runtime", mamba_full_memory_ratio=runtime_ratio)
+            if draft_ring:
+                configurator.dflash_draft_cell_size_per_token = 2
+            with (
+                patch("sglang.srt.mem_cache.memory_pool._is_cpu", not dedup),
+                patch.object(kcc, "get_decode_ahead", return_value=decode_ahead),
+                patch.object(kcc, "pp_spec_stable_rows_enabled", return_value=False),
+                patch.object(
+                    kcc, "_pd_prefill_skips_mamba_spec_state", return_value=False
+                ),
+                patch.multiple(
+                    pc,
+                    mambaish_config=lambda _: hybrid,
+                ),
+                patch.object(
+                    pc.DefaultPoolConfigurator,
+                    "_compute_cell_size",
+                    return_value=cell_size,
+                ),
+                patch.object(
+                    pc, "compute_page_shard_scratch_bytes", return_value=fixed_overhead
+                ),
+                patch.object(
+                    sparse_config,
+                    "is_fused_sparse_kv_offload_enabled",
+                    return_value=sparse,
+                ),
+                patch.object(
+                    kcc.KVCacheConfigurator, "fused_entry_bytes", return_value=None
+                ),
+                patch.object(
+                    kcc.KVCacheConfigurator, "_calculate_mamba_ratio", return_value=5
+                ),
+                patch.object(
+                    kcc.KVCacheConfigurator,
+                    "_linear_lossless_verify_enabled",
+                    return_value=lossless,
+                ),
+            ):
+                configurator.post_capture_mamba_active = (
+                    configurator._mamba_sized_after_capture()
+                )
+                remaining_gib = configurator._handle_max_mamba_cache(
+                    budget_bytes / (1 << 30),
+                    draft_bytes_for_requests=(
+                        configurator._draft_buffer_bytes
+                        if draft_ring
+                        else lambda _: reserved_kv_bytes
+                    ),
+                )
+            remaining_bytes = int(remaining_gib * (1 << 30))
+            return get_schedule().max_mamba_cache_size, remaining_bytes
+
+    def test_deduplicated_snapshot_convolution(self):
+        # D=4, width=3. Six shared columns instead of twelve save 24 bytes per row.
+        self.assertEqual(self._size(dedup=True, budget_bytes=7048), (120, 544))
+
+    def test_runtime_ratio_takes_precedence(self):
+        self.assertEqual(self._size(runtime_ratio=0.9), (60, 4000))
+        self.assertEqual(self._size(runtime_ratio=0.25), (23, 6208))
+
+    def test_draft_ring_scales_with_fitted_requests(self):
+        # 25 rows of 17 tokens, a sink token, page rounding, and a padding
+        # page consume 432 tokens at two bytes each. A 49-row charge fits only 21.
+        self.assertEqual(
+            self._size(requested=48, draft_ring=True, budget_bytes=8480), (120, 544)
         )
-        with (
-            patch.object(
-                kcc, "get_context", return_value=SimpleNamespace(override=override)
-            ),
-            patch.object(kcc, "get_schedule", return_value=schedule),
-            patch.object(kcc, "get_parallel", return_value=parallel),
-            patch.object(kcc, "get_disagg", return_value=disagg),
-            patch.object(kcc, "get_exec", return_value=toggles),
-            patch.object(
-                kcc,
-                "get_memory",
-                return_value=SimpleNamespace(
-                    disable_radix_cache=disable_radix, enable_unified_memory=False
-                ),
-            ),
-            patch.object(
-                kcc,
-                "get_spec",
-                return_value=SimpleNamespace(
-                    speculative_num_draft_tokens=4 if speculative else None,
-                    speculative_eagle_topk=1,
-                ),
-            ),
-            patch.object(
-                kcc,
-                "max_speculative_num_draft_tokens",
-                return_value=4 if speculative else None,
-            ),
-            patch.object(kcc, "get_decode_ahead", return_value=decode_ahead),
-            patch.object(kcc, "pp_spec_stable_rows_enabled", return_value=False),
-            patch.object(kcc, "_pd_prefill_skips_mamba_spec_state", return_value=False),
-            patch.multiple(
-                pc,
-                get_parallel=lambda: parallel,
-                get_schedule=lambda: schedule,
-                mambaish_config=lambda _: hybrid,
-            ),
-            patch.object(
-                pc.DefaultPoolConfigurator, "_compute_cell_size", return_value=cell_size
-            ),
-            patch.object(
-                pc, "compute_page_shard_scratch_bytes", return_value=fixed_overhead
-            ),
-            patch.object(
-                sparse_config, "is_fused_sparse_kv_offload_enabled", return_value=sparse
-            ),
-            patch.object(
-                kcc.KVCacheConfigurator, "fused_entry_bytes", return_value=None
-            ),
-            patch.object(
-                kcc.KVCacheConfigurator, "_calculate_mamba_ratio", return_value=5
-            ),
-            patch.object(
-                kcc.KVCacheConfigurator,
-                "_linear_lossless_verify_enabled",
-                return_value=False,
-            ),
-        ):
-            configurator.post_capture_mamba_active = (
-                configurator._mamba_sized_after_capture()
-            )
-            remaining_gib = configurator._handle_max_mamba_cache(
-                budget_bytes / (1 << 30), reserved_kv_bytes=reserved_kv_bytes
-            )
-        remaining_bytes = int(remaining_gib * (1 << 30)) - reserved_kv_bytes
-        return schedule.max_mamba_cache_size, remaining_bytes
+
+    def test_projection_headroom(self):
+        self.assertEqual(self._size(headroom=1.25), (115, 832))
+
+    def test_lossless_or_external_ssm_scratch(self):
+        # Per row, four dense windows cost 48 bytes, plus 128 bytes for fp32 tuples.
+        self.assertEqual(self._size(lossless=True, budget_bytes=8848), (120, 544))
+        self.assertEqual(self._size(allocate_ssm=False, budget_bytes=5648), (120, 544))
 
     def test_concurrency_allocates_slots_and_preserves_kv(self):
         # 120 + 1 state slots, 24 + 1 verify rows of four snapshots, and

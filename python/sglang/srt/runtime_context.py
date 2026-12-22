@@ -2128,6 +2128,22 @@ def override_platform(**facts: Any) -> _PlatformOverride:
 # Derived config accessors use the process model (the target during speculation).
 
 
+def mamba_ratio_uses_fallback() -> bool:
+    """An explicit or model-provided ratio can equal the generic fallback.
+
+    The published numeric value alone cannot distinguish these cases. Check
+    both the startup declarations and any subsequent runtime override.
+    """
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+
+    return resolving_view(
+        get_server_args()
+    ).mamba_full_memory_ratio is None and not any(
+        "mamba_full_memory_ratio" in fields
+        for _, fields in get_context().overrides_log()
+    )
+
+
 def mamba_cache_chunk_size() -> int:
     """The caching point granularity for mamba state: ``max(the model's mamba
     chunk size, page_size)``. Cached on the config after the first call."""
