@@ -1880,6 +1880,26 @@ class TestAllocationIntegration(CustomTestCase):
                     scheduler.send_kv.call_count, 1 if prefix_len == 0 else 2
                 )
 
+    def test_reset_for_resend_counts_only_the_rebuilt_sends_state_bytes(self):
+        """reset_for_resend cleared a never-read attribute instead of
+        _transfer_state_bytes, so a dropped speculative send's state bytes
+        survived the reset and transfer_total_bytes double-counted them after
+        the rebuild."""
+        self.prefill.kv_args.state_types = [StateType.MAMBA]
+        self.prefill.kv_args.state_item_lens = [[16]]
+        self.prefill.kv_item_lens_sum = 8
+        self.prefill.kv_shard_size = 1
+        self.prefill.get_kv_replica_factor = Mock(return_value=1)
+        sender = self.sender()
+
+        sender._record_transfer_indices(np.array([0, 1], dtype=np.int32), [[0, 1]])
+        sender.reset_for_resend()
+        sender._record_transfer_indices(np.array([1], dtype=np.int32), [[1]])
+
+        # One KV index (8 bytes) and one MAMBA row (16 bytes): the dropped
+        # send's 2 KV indices and 2 state rows must not be counted.
+        self.assertEqual(sender.get_transfer_metric().transfer_total_bytes, 24)
+
     def test_deferred_allocation_state_types_and_radix_cache_validation(self):
         check_deferred_allocation_state_types(
             (
