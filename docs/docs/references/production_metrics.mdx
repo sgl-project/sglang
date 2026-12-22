@@ -147,31 +147,34 @@ sglang:spec_num_draft_tokens{engine_type="unified",model_name="qwen/qwen2.5-0.5b
 
 ## Scheduler load and queueing
 
-Use these metrics alongside request latency to distinguish waiting requests from
-active work. This is a focused operational reference, not an exhaustive list.
-Availability depends on the enabled server features and workload.
+Compare the scheduler's waiting queues with its running batch to see where
+requests accumulate. Available metrics depend on server features and workload.
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
-| `sglang:num_running_reqs` | Gauge | Requests currently running in the scheduler. |
-| `sglang:num_queue_reqs` | Gauge | Requests waiting for scheduling. |
-| `sglang:gen_throughput` | Gauge | Reported generation rate in tokens per second. |
-| `sglang:cache_hit_rate` | Gauge | Reported prefix-cache hit rate. |
-| `sglang:num_used_tokens` | Gauge | Tokens currently using the KV pool. |
-| `sglang:token_usage` | Gauge | Reported KV token capacity usage. |
-| `sglang:queue_time_seconds` | Histogram | Time requests spend queued, in seconds. |
-| `sglang:num_retracted_reqs` | Gauge | Reported retracted-request count. |
-| `sglang:num_retracted_requests_total` | Counter | Cumulative request retractions. |
-| `sglang:num_grammar_cache_hit_total` | Counter | Grammar-cache hits. |
+| `sglang:num_running_reqs` | Gauge | Requests in the running batch. Disaggregated prefill workers count the current forward batch. |
+| `sglang:num_queue_reqs` | Gauge | Requests in the scheduler's waiting queue, excluding the separate grammar queue. |
+| `sglang:num_grammar_queue_reqs` | Gauge | Requests waiting for grammar compilation. |
+| `sglang:gen_throughput` | Gauge | Generated tokens per second over the latest decode reporting interval. Stale readings drop to zero. |
+| `sglang:cache_hit_rate` | Gauge | Fraction of prefill tokens served from the prefix cache in the latest prefill report, excluding reprocessed tokens. |
+| `sglang:num_used_tokens` | Gauge | Largest used token count across the full-attention and sliding-window KV pools. |
+| `sglang:token_usage` | Gauge | Highest fraction of capacity used across the scheduler's memory pools. On hybrid models this includes the Mamba state pool. |
+| `sglang:queue_time_seconds` | Histogram | Seconds from entering the waiting queue to the first forward pass. Later waits after retraction are excluded. |
+| `sglang:num_retracted_reqs` | Gauge | Requests retracted in the last retraction step since the previous scheduler report, or zero if none occurred. |
+| `sglang:num_retracted_requests_total` | Counter | Cumulative request retractions. Repeated retractions of the same request count separately. |
 
-Use `rate()` with counters to measure changes over time. Gauges describe reported
-state and must not be treated as cumulative counters. For example:
+With priority scheduling enabled, select `priority=""` for the total running or
+waiting count. Summing the total and the per-priority series double-counts requests.
+
+Use the counter to calculate the average number of retractions per second over
+the last five minutes.
 
 ```promql
 sum(rate(sglang:num_retracted_requests_total[5m]))
 ```
 
-To inspect queueing latency, aggregate histogram buckets while retaining `le`:
+To estimate the 95th percentile of the initial wait in seconds, group the
+histogram buckets by `le`.
 
 ```promql
 histogram_quantile(0.95, sum by (le) (rate(sglang:queue_time_seconds_bucket[5m])))
