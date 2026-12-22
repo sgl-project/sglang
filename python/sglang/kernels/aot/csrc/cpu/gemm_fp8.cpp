@@ -37,8 +37,8 @@ inline void unpack_B(
     __m256i b8_0 = _mm512_extracti32x8_epi32(b8, 0);
     __m256i b8_1 = _mm512_extracti32x8_epi32(b8, 1);
 
-    __m512bh bf16_0 = CVT_FP8_TO_BF16_EXT(b8_0);
-    __m512bh bf16_1 = CVT_FP8_TO_BF16_EXT(b8_1);
+    __m512bh bf16_0 = CVT_FP8_TO_BF16(b8_0);
+    __m512bh bf16_1 = CVT_FP8_TO_BF16(b8_1);
 
     // Apply scale
     __m512 f0_lo = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32((__m512i)bf16_0, 0));
@@ -175,8 +175,8 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, scale_mode, has_bias,
           if constexpr (PREFETCH_SIZE_K > 0) {
             _mm_prefetch(b_ptr + (k + PREFETCH_SIZE_K) * ldb2 + col * 16, _MM_HINT_T0);
           }
-          vb[col + 0] = CVT_FP8_TO_BF16_EXT(_mm512_extracti32x8_epi32(b8, 0));
-          vb[col + 1] = CVT_FP8_TO_BF16_EXT(_mm512_extracti32x8_epi32(b8, 1));
+          vb[col + 0] = CVT_FP8_TO_BF16(_mm512_extracti32x8_epi32(b8, 0));
+          vb[col + 1] = CVT_FP8_TO_BF16(_mm512_extracti32x8_epi32(b8, 1));
         }
       }
       vsum[i] = _mm512_dpbf16_ps(vsum[i], va, vb[col]);
@@ -306,7 +306,9 @@ struct brgemm<at::BFloat16, at::Float8_e4m3fn, scale_mode, has_bias> {
     constexpr PostOpScale post_scale = (scale_mode == FP8ScaleMode::BlockWise)    ? PostOpScale::None
                                        : (scale_mode == FP8ScaleMode::PerChannel) ? PostOpScale::PerChannel
                                                                                   : PostOpScale::PerTensor;
-    brgemm_with_post_op<out_t, post_scale, has_bias>(A, Btmp, C, Ctmp, scale, bias, M, N, K, lda, ldb_tmp, ldc);
+    constexpr float scale_bias = (scale_mode == FP8ScaleMode::BlockWise) ? 1.0f : kFP8_BIAS_F;
+    brgemm_with_post_op<out_t, post_scale, has_bias>(
+        A, Btmp, C, Ctmp, scale, bias, M, N, K, lda, ldb_tmp, ldc, scale_bias);
   }
 };
 

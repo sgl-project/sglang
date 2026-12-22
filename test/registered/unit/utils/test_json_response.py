@@ -1,6 +1,9 @@
+import json
 import sys
 import types
 import unittest
+from dataclasses import dataclass
+from enum import Enum
 from unittest import mock
 
 import meteorjson
@@ -23,6 +26,7 @@ from sglang.srt.utils.json_response import (
     ORJSONResponse,
     SGLangORJSONResponse,
     dumps_json,
+    loads_json,
     model_json_response,
     orjson_import_is_safe,
     orjson_response,
@@ -84,6 +88,59 @@ class TestJSONResponseUtils(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.media_type, "application/json")
         self.assertEqual(meteorjson.loads(response.body), {"1": 1.5, "value": None})
+
+    def test_json_roundtrip_preserves_number_types(self):
+        integers = [-(2**63) - 1, -(2**63), 2**64 - 1, 2**64, 10**399, 10**4299]
+        decoded = loads_json(dumps_json(integers))
+        self.assertEqual(decoded, integers)
+        self.assertTrue(all(type(value) is int for value in decoded))
+
+        floats = loads_json("[1e20, 1.5]")
+        self.assertEqual(floats, [1e20, 1.5])
+        self.assertTrue(all(type(value) is float for value in floats))
+
+    def test_loads_json_rejects_invalid_inputs(self):
+        for raw in (
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "1e400",
+            "9" * 4301,
+            r'"\ud800"',
+            '"\ud800"',
+            b"\xff",
+            "[" * 200_000,
+        ):
+            with self.subTest(raw=raw[:32]), self.assertRaises(json.JSONDecodeError):
+                loads_json(raw)
+        self.assertEqual(loads_json(r'"\ud83d\ude00"'), "\U0001f600")
+
+    def test_dumps_json_preserves_response_options_with_bigints(self):
+        class Mode(Enum):
+            FAST = "fast"
+
+        @dataclass
+        class Box:
+            value: int
+
+        big = 2**64 + 1
+        payload = {
+            2: np.array([1, 2]),
+            True: np.float32(1.5),
+            None: Mode.FAST,
+            big: Box(big),
+            "nonfinite": [float("nan"), float("inf"), float("-inf")],
+        }
+        self.assertEqual(
+            json.loads(dumps_json(payload)),
+            {
+                "2": [1, 2],
+                "true": 1.5,
+                "null": "fast",
+                str(big): {"value": big},
+                "nonfinite": [None, None, None],
+            },
+        )
 
 
 class TestOrjsonImportIsSafe(unittest.TestCase):

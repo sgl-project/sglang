@@ -17,6 +17,11 @@ from sglang.srt.arg_groups.arg_utils import (
 )
 from sglang.srt.arg_groups.choices import DISAGG_TRANSFER_BACKEND_CHOICES
 
+DEFERRED_DECODE_ALLOCATION_POLICIES: tuple[str, ...] = (
+    "prefill_complete",
+    "prefill_start",
+)
+
 
 class Disagg(msgspec.Struct):
     """Namespace ``disagg``."""
@@ -57,10 +62,13 @@ class Disagg(msgspec.Struct):
         'Only used for PD disaggregation. "prefill" for prefill-only server, and "decode" for decode-only server. If not specified, it is not PD disaggregated',
     ] = "null"
     disaggregation_decode_allocation_policy: A[
-        Literal["early", "prefill_complete"],
+        Literal["early", "prefill_complete", "prefill_start"],
         "When to reserve per-request decode KV in disaggregated serving. "
         "prefill_complete retains KV on prefill until prefill finishes, then "
-        "admits it on decode. Set the same policy on both roles. Default: early.",
+        "admits it on decode. prefill_start withholds decode KV while a "
+        "request waits in the prefill queue and signals decode readiness when "
+        "prefill first schedules it, overlapping handshake and transfer with "
+        "prefill compute. Set the same policy on both roles. Default: early.",
     ] = "early"
     disaggregation_decode_first_token_stream: A[
         Optional[str],
