@@ -244,7 +244,10 @@ class TestGlm4vDecodeImageSizes(CustomTestCase):
             video_end_token_id=53,
             vision_config=NS(spatial_merge_size=2),
             rope_parameters={"mrope_section": [8, 12, 12]},
-            to_dict=lambda: {"model_type": "glm4v", "architectures": ["Glm4vForConditionalGeneration"]},
+            to_dict=lambda: {
+                "model_type": "glm4v",
+                "architectures": ["Glm4vForConditionalGeneration"],
+            },
         )
         fake_proc = NS(
             tokenizer=_GlmFakeTokenizer(),
