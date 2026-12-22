@@ -12,6 +12,7 @@ import itertools
 import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -91,6 +92,8 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
     DynamicCudnnSDPAImpl,
 )
 from sglang.multimodal_gen.runtime.layers.attention.layer import (
+    get_pipeline_routing_decision,
+    reconcile_transient_verification_mismatch,
     supports_pipelined_attention,
 )
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
@@ -1028,31 +1031,87 @@ def _minimax_h3_pipelined_attention(
         attention_kwargs["first_segment_sparse_query_block_mask"] = (
             sparse_query_block_mask
         )
-    from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
-        ulysses_pipelined_attention,
+    from sglang.multimodal_gen.runtime.distributed.device_communicators import (
+        ipc_a2a_multi,
     )
+
+    route: str | None = None
+    h_local = 0
+    h_kv_local = 0
+    if hasattr(impl, "pipeline_routing_decision"):
+        world, _ = get_ulysses_ctx()
+        if world > 0 and q.shape[1] % world == 0 and k.shape[1] % world == 0:
+            h_local = q.shape[1] // world
+            h_kv_local = k.shape[1] // world
+            eff_batch = 1
+            if cu_seqlens_host is not None and len(cu_seqlens_host) > 1:
+                lengths = {
+                    stop - start for start, stop in itertools.pairwise(cu_seqlens_host)
+                }
+                if len(lengths) == 1 and 0 not in lengths:
+                    eff_batch = len(cu_seqlens_host) - 1
+            route = get_pipeline_routing_decision(
+                impl,
+                batch=eff_batch,
+                sq=max_seqlen,
+                skv=max_seqlen,
+                num_heads=h_local,
+                num_kv_heads=h_kv_local,
+                head_dim=q.shape[2],
+                value_head_dim=v.shape[2],
+                dtype=q.dtype,
+                device=q.device,
+            )
 
     attend = _minimax_h3_group_attend(
         impl,
         cu_seqlens=cu_seqlens,
         cu_seqlens_host=cu_seqlens_host,
         max_seqlen=max_seqlen,
+        routing_heads=(
+            (h_local, h_kv_local) if route == "flashinfer_cute_dsl" else None
+        ),
         **attention_kwargs,
     )
-    return ulysses_pipelined_attention(
-        q,
-        k,
-        v,
-        attend,
-        groups,
-        fill=fill,
-        sequential=sequential,
-        signature=(
-            type(impl).__name__,
-            fill is not None,
-            _minimax_h3_pad_only_tail(impl, cu_seqlens_host, max_seqlen),
-        ),
+    signature: tuple[Any, ...] = (
+        type(impl).__name__,
+        fill is not None,
+        _minimax_h3_pad_only_tail(impl, cu_seqlens_host, max_seqlen),
     )
+    if route is not None:
+        signature = (*signature, route)
+
+    track_fallback = sequential is not None and route == "flashinfer_cute_dsl"
+    ipc_state = ipc_a2a_multi.IPC_A2A_MULTI if track_fallback else None
+    prev_mismatched = frozenset(ipc_state.mismatched) if ipc_state is not None else None
+    if track_fallback:
+        from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+            track_transient_fallback,
+        )
+
+        fallback_ctx = track_transient_fallback()
+    else:
+        fallback_ctx = nullcontext()
+    with fallback_ctx as fallback_flag:
+        out = ipc_a2a_multi.ulysses_pipelined_attention(
+            q,
+            k,
+            v,
+            attend,
+            groups,
+            fill=fill,
+            sequential=sequential,
+            signature=signature,
+        )
+    if ipc_state is not None and prev_mismatched is not None:
+        newly_mismatched = ipc_state.mismatched - prev_mismatched
+        if newly_mismatched:
+            reconcile_transient_verification_mismatch(
+                ipc_state,
+                newly_mismatched,
+                had_transient_fallback=bool(fallback_flag and fallback_flag[0]),
+            )
+    return out
 
 
 def _minimax_h3_group_attend(
@@ -1061,6 +1120,7 @@ def _minimax_h3_group_attend(
     cu_seqlens: torch.Tensor,
     cu_seqlens_host: tuple[int, ...] | None,
     max_seqlen: int,
+    routing_heads: tuple[int, int] | None = None,
     **attention_kwargs,
 ):
     """One head group's attention over the gathered packed sequence.
@@ -1077,36 +1137,45 @@ def _minimax_h3_group_attend(
     )
 
     def attend(q_group, k_group, v_group):
-        if (
-            missing_sparse_mask
-            and cu_seqlens_host is not None
-            and impl._sparse_ready(q_group, k_group)
-            and any(
-                stop - start >= impl.schedule.min_seq_len
-                for start, stop in itertools.pairwise(cu_seqlens_host)
+        if routing_heads is not None:
+            from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+                pipeline_head_group_routing,
             )
-        ):
-            raise ValueError(
-                "MiniMax H3 requires subblock_sparse_query_block_mask "
-                "when SubBlock sparse attention is active"
-            )
-        if not pad_only_tail:
-            return impl.forward_varlen(
-                q_group,
-                k_group,
-                v_group,
-                cu_seqlens=cu_seqlens,
-                max_seqlen=max_seqlen,
-                cu_seqlens_host=cu_seqlens_host,
-                **attention_kwargs,
-            )
-        out = torch.empty_like(q_group)
-        real = [t[:used].unsqueeze(0) for t in (q_group, k_group, v_group)]
-        dst = out[:used].unsqueeze(0)
-        if not impl.forward_into(*real, dst, None):
-            dst.copy_(impl.forward(*real, None))
-        out[used:].zero_()
-        return out
+
+            routing_ctx = pipeline_head_group_routing(*routing_heads)
+        else:
+            routing_ctx = nullcontext()
+        with routing_ctx:
+            if (
+                missing_sparse_mask
+                and cu_seqlens_host is not None
+                and impl._sparse_ready(q_group, k_group)
+                and any(
+                    stop - start >= impl.schedule.min_seq_len
+                    for start, stop in itertools.pairwise(cu_seqlens_host)
+                )
+            ):
+                raise ValueError(
+                    "MiniMax H3 requires subblock_sparse_query_block_mask "
+                    "when SubBlock sparse attention is active"
+                )
+            if not pad_only_tail:
+                return impl.forward_varlen(
+                    q_group,
+                    k_group,
+                    v_group,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=max_seqlen,
+                    cu_seqlens_host=cu_seqlens_host,
+                    **attention_kwargs,
+                )
+            out = torch.empty_like(q_group)
+            real = [t[:used].unsqueeze(0) for t in (q_group, k_group, v_group)]
+            dst = out[:used].unsqueeze(0)
+            if not impl.forward_into(*real, dst, None):
+                dst.copy_(impl.forward(*real, None))
+            out[used:].zero_()
+            return out
 
     return attend
 
