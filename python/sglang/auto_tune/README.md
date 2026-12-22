@@ -36,7 +36,7 @@ flowchart TD
     worker --> backends["all_reduce_backends.py: open_backend -> AllReduceBackend adapter"]
     worker --> raw[("raw_results: one CSV + .meta.json per run, notes.jsonl, bug_reports/*.md")]
     raw --> summary["summary_round.py: last arrival, pool rounds, median/p90/median_error (stdlib only)"]
-    summary --> out[("summary_<mode>.csv and summary_<mode>.json (metadata, champions_by_size, notes)")]
+    summary --> out[("summary_<mode>.csv and summary_<mode>.json (metadata, champions_by_size, openers, notes)")]
     scan -. "backend_plan (library)" .-> round
     scan -. "backend_plan (library)" .-> worker
 ```
@@ -533,7 +533,7 @@ flowchart TD
     setup -- "no" --> stop(["exit, naming what differs: summarize one setup and one version at a time"])
     setup -- "yes" --> champ["_champions: per size champion, runner_up, timings, median_error_*, gain_pct (excluding lossy unless --allow-lossy)"]
     champ --> excl["_excluded: per lossy backend sizes, worst error, faster_at, best_gain_pct"]
-    excl --> write(["write summary_<mode>.csv and summary_<mode>.json (metadata, champions_by_size, notes)"])
+    excl --> write(["write summary_<mode>.csv and summary_<mode>.json (metadata, champions_by_size, openers, notes)"])
 ```
 
 For every CSV, size and call it takes the last arrival, `(max(t1) - max(t0)) / calls` over the ranks in microseconds per all-reduce, where `calls` is 1 in eager mode and the `ingraph_calls` of the meta file in graph mode. `summary_<mode>.csv` has the median and p90 over the calls and rounds of each backend and size, with `n_rounds`, `n_calls`, the worst `precision_error`, `median_error` over `(rank, round)`, and `lossy`. `summary_<mode>.json` holds `metadata` (`timestamp`, `mode`, `architecture`, `partition`, `tp_size`, `aiter_pin`, `sglang_pin`, `qr_env`, `allow_lossy`), `champions_by_size` (`size`, `champion`, `runner_up`, `timing_champion`, `timing_runner_up`, `median_error_champion`, `median_error_runner_up`, `gain_pct`), and `notes`. A lossy backend, such as `<class>@INT4` from a sweep at `--qr-quant INT4`, is left out of `champions_by_size` unless `--allow-lossy` is passed, and is printed under the table with how often it beat the champion anyway.
