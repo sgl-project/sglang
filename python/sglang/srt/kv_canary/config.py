@@ -65,9 +65,12 @@ class CanaryConfig:
         enable_verify_token_assert: bool. True = real-model token-id validator: build
             expected_tokens from each req's ``origin_input_ids + output_ids`` (snapshotted at
             ForwardBatch.init_new) and compare against the canary's stored tokens at verify time.
-            Independent of ``enable_write_input_assert``.
+            Independent of ``enable_write_input_assert`` except on multi-layer EAGLE draft steps
+            greater than zero, where ``enable_write_input_assert`` disables it with a warning.
         stats_print_every_n_steps: 0 disables periodic stats logging; positive N prints
             "canary protected N tokens, ran M sweep passes, K violations so far" every N forward steps.
+        fold_v_into_fingerprint: bool. True = a label's fingerprint covers the row's V bytes as well as
+            its K bytes (SGLANG_KV_CANARY_ENABLE_MHA_V); False = K only.
     """
 
     mode: CanaryMode
@@ -78,6 +81,7 @@ class CanaryConfig:
     enable_verify_token_assert: bool
     enable_info: bool = False
     stats_print_every_n_steps: int
+    fold_v_into_fingerprint: bool = False
 
     @classmethod
     def from_env(cls) -> CanaryConfig:
@@ -125,4 +129,5 @@ class CanaryConfig:
             enable_verify_token_assert=envs.SGLANG_KV_CANARY_ENABLE_VERIFY_TOKEN_ASSERT.get(),
             enable_info=enable_info,
             stats_print_every_n_steps=envs.SGLANG_KV_CANARY_STATS_PRINT_EVERY_N_STEPS.get(),
+            fold_v_into_fingerprint=envs.SGLANG_KV_CANARY_ENABLE_MHA_V.get(),
         )

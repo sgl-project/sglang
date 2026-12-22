@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.runtime_context import (
     get_buffer,
+    get_context,
     get_disagg,
     get_exec,
+    get_observability,
     get_parallel,
     get_platform,
     get_schedule,
@@ -236,6 +240,24 @@ class FlashInferMLAAttnBackend(AttentionBackend):
     # Set by the trtllm/flashmla/cutedsl multi-step drafts; this class's own one
     # leaves it None, since it passes each step lengths that hold its drafts.
     speculative_step_id: Optional[int] = None
+
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        if sub_pool != IdSpaceKind.FULL:
+            return None
+        meta = getattr(self, "forward_metadata", None)
+        if meta is None:
+            return None
+        if isinstance(meta, PrefillMetadata) and meta.use_ragged:
+            # Eager ragged MLA is only used for an empty prefix. The updater
+            # filled zero offsets but did not plan the paged wrapper.
+            ptr = self.kv_indptr[: batch.batch_size + 1]
+            return PhysicalRows.packed(ptr[:0], ptr)
+        wrapper = (
+            meta.decode_wrapper
+            if isinstance(meta, DecodeMetadata)
+            else meta.prefill_wrapper
+        )
+        return PhysicalRows.packed(wrapper._kv_indices_buf, wrapper._kv_indptr_buf)
 
     def __init__(
         self,
@@ -1468,6 +1490,14 @@ def fast_mla_decode_plan(
     self._causal = causal
     self._page_size = page_size
     self._sm_scale = sm_scale
+    if (
+        self._kv_indptr_buf is not None
+        and get_context().is_config_namespace_published("observability")
+        and get_observability().kv_canary != "none"
+    ):
+        self._kv_indptr_buf[: len(kv_indptr_cpu)].copy_(
+            kv_indptr_cpu, non_blocking=True
+        )
 
     try:
         # Standard version with just the required arguments (no use_profiler)

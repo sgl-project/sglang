@@ -16,6 +16,7 @@ from sglang.kernels.ops.attention.metadata_hip import (
 from sglang.kernels.ops.attention.mla_kv_pack_quantize_fp8 import (
     mla_kv_pack_quantize_fp8,
 )
+from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 from sglang.kernels.ops.speculative.cache_locs import generate_draft_decode_kv_indices
 from sglang.srt.configs.attention_execution import attention_dcp_size
 from sglang.srt.configs.hybrid_arch import mambaish_config
@@ -213,6 +214,30 @@ class TritonAttnBackend(AttentionBackend):
     # Every window rail this backend builds: the sub-pool the window layers
     # read, with the window they attend over; set per instance in __init__.
     window_lengths: Mapping[str, int] = MappingProxyType({})
+
+    draft_sink_tokens: int = 0
+    draft_suffix_tokens: int = 0
+
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        meta = getattr(self, "forward_metadata", None)
+        if meta is None:
+            return None
+        if sub_pool != IdSpaceKind.FULL:
+            rail = meta.windows.get(sub_pool)
+            if rail is None or rail.kv_offsets is None:
+                return None
+            return PhysicalRows.packed(
+                rail.kv_indices,
+                rail.kv_indptr,
+                origin=rail.kv_offsets,
+                stores=rail.out_cache_loc,
+            )
+        return PhysicalRows.packed(
+            meta.kv_indices,
+            meta.kv_indptr,
+            sink_tokens=self.draft_sink_tokens,
+            suffix_tokens=self.draft_suffix_tokens,
+        )
 
     def __init__(
         self,
@@ -3037,6 +3062,10 @@ class TritonMultiStepDraftBackend:
         self.draft_window_size, self.draft_sink_size = resolve_draft_decode_window(
             model_runner
         )
+        if self.draft_window_size:
+            for step, backend in enumerate(self.attn_backends):
+                backend.draft_sink_tokens = self.draft_sink_size
+                backend.draft_suffix_tokens = self.draft_window_size + step
         self.runner_ids = model_runner.runner_ids
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         # Each draft step's window layers read a window-clipped rail of their
@@ -3063,7 +3092,8 @@ class TritonMultiStepDraftBackend:
         call_fn: int,
         window_kv_indices_buffer: Optional[torch.Tensor] = None,
     ):
-        if kv_indices_buffer is None:
+        graph = kv_indices_buffer is None
+        if graph:
             kv_indices_buffer = self.cuda_graph_kv_indices
         if window_kv_indices_buffer is None:
             window_kv_indices_buffer = self.cuda_graph_window_kv_indices
@@ -3120,9 +3150,15 @@ class TritonMultiStepDraftBackend:
 
         for i in range(self.speculative_num_steps - 1):
             forward_batch.spec_info.kv_indptr = self.kv_indptr[i, : bs + 1]
-            forward_batch.spec_info.kv_indices = kv_indices_buffer[i][
-                : draft_kv_indices_used_len(seq_lens_sum, self.topk, bs, i + 1)
-            ]
+            # During capture seq_lens_sum only describes the warmup rows.
+            # Replay can fill the entire backing slice at the same address.
+            # The live length always comes from this step's indptr.
+            step_ids = kv_indices_buffer[i]
+            if not graph:
+                step_ids = step_ids[
+                    : draft_kv_indices_used_len(seq_lens_sum, self.topk, bs, i + 1)
+                ]
+            forward_batch.spec_info.kv_indices = step_ids
             if self.window_rail:
                 forward_batch.spec_info.window_kv_indptr = self.window_kv_indptr[
                     i, : bs + 1

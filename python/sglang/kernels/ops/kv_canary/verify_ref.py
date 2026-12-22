@@ -12,7 +12,9 @@ from sglang.kernels.ops.kv_canary.consts import (
     splitmix64,
     to_signed_int64,
 )
+from sglang.kernels.ops.kv_canary.label_rows import label_rows_on_host, num_label_rows
 from sglang.kernels.ops.kv_canary.verify import (
+    ForwardChecks,
     RealKvSource,
     VerifyOrWriteContext,
     VerifyPlan,
@@ -22,8 +24,10 @@ from sglang.kernels.ops.kv_canary.verify import (
 def launch_canary_verify_kernel_torch_reference(
     *,
     context: VerifyOrWriteContext,
-    plan: VerifyPlan,
+    plan: VerifyPlan | ForwardChecks,
     check_verify_expected_token: bool,
+    check_fingerprint: bool = True,
+    skip_unknown_stored_token: bool = False,
 ) -> None:
     canary_buf = context.canary_buf
     kernel_kind = context.kernel_kind
@@ -39,34 +43,85 @@ def launch_canary_verify_kernel_torch_reference(
     kernel_run_counter.add_(1)
 
     enable = int(plan.enable.detach().to("cpu").item())
-    if enable == 0:
+    if enable <= 0:
         return
 
     num_valid = int(
         plan.verify_slot_indices.new_empty(()).copy_(plan.verify_num_valid[0]).item()
     )
-    capacity = int(plan.verify_slot_indices.shape[0])
+    capacity = (
+        plan.reference_limit
+        if isinstance(plan, ForwardChecks)
+        else plan.verify_slot_indices.numel()
+    )
     active = max(0, min(num_valid, capacity))
     if active <= 0:
         return
 
-    slot_indices_host = plan.verify_slot_indices[:active].to(
-        device=work_device, dtype=torch.int64
-    )
-    if check_verify_expected_token:
-        expected_input_ids_host = plan.verify_expected_tokens[:active].to(
+    if isinstance(plan, ForwardChecks):
+        offsets = plan.offsets.to(work_device)
+        ids = torch.arange(active, device=work_device)
+        lanes = torch.searchsorted(offsets[1:], ids, right=True)
+        local = ids - offsets[lanes]
+        storage = plan.verify_slot_indices.to(work_device, torch.int64)
+        base, stop, offset, start, gap = plan.row_layout.to(work_device)[lanes].unbind(
+            1
+        )
+        sink = plan.rows.sink_tokens
+        expected_positions_host = start + local + torch.where(local >= sink, gap, 0)
+        relative = offset + local
+        col = base + relative // plan.rows.page_size
+        valid = (col >= base) & (col < stop) & (stop <= storage.numel()) & (base >= 0)
+        slot_indices_host = torch.full_like(ids, consts.UNBOUND_ROW)
+        blocks = storage[col[valid]]
+        limit = num_label_rows(canary_buf)
+        slots = blocks * plan.rows.page_size + relative[valid] % plan.rows.page_size
+        usable = (
+            (blocks >= 0)
+            & (blocks <= (limit - 1) // plan.rows.page_size)
+            & (slots >= plan.first)
+            & (slots < limit)
+        )
+        slot_indices_host[valid] = torch.where(usable, slots, consts.UNBOUND_ROW)
+        # Chain only consecutive positions. Position zero uses the anchor.
+        adjacent = (local > 0) & ((local != sink) | (gap == 0))
+        prev_slot_indices_host = torch.where(
+            adjacent,
+            slot_indices_host[ids - 1].clamp_min(0),
+            torch.where(expected_positions_host == 0, -1, 0),
+        )
+        expected_input_ids_host = torch.full_like(ids, -1)
+        if check_verify_expected_token:
+            bounds = plan.history_offsets.to(work_device)
+            history = plan.verify_expected_tokens.to(work_device)
+            positions = expected_positions_host + plan.token_shift
+            start = bounds[lanes]
+            end = bounds[lanes + 1]
+            mask = (
+                (start >= 0)
+                & (end <= history.numel())
+                & (positions >= 0)
+                & (positions < end - start)
+            )
+            expected_input_ids_host[mask] = history[(start + positions)[mask]]
+    else:
+        slot_indices_host = plan.verify_slot_indices[:active].to(
             device=work_device, dtype=torch.int64
         )
-    else:
-        expected_input_ids_host = torch.full(
-            (active,), -1, dtype=torch.int64, device=work_device
+        if check_verify_expected_token:
+            expected_input_ids_host = plan.verify_expected_tokens[:active].to(
+                device=work_device, dtype=torch.int64
+            )
+        else:
+            expected_input_ids_host = torch.full(
+                (active,), -1, dtype=torch.int64, device=work_device
+            )
+        expected_positions_host = plan.verify_expected_positions[:active].to(
+            device=work_device, dtype=torch.int64
         )
-    expected_positions_host = plan.verify_expected_positions[:active].to(
-        device=work_device, dtype=torch.int64
-    )
-    prev_slot_indices_host = plan.verify_prev_slot_indices[:active].to(
-        device=work_device, dtype=torch.int64
-    )
+        prev_slot_indices_host = plan.verify_prev_slot_indices[:active].to(
+            device=work_device, dtype=torch.int64
+        )
 
     slot_run_counter.add_(active)
 
@@ -91,17 +146,20 @@ def launch_canary_verify_kernel_torch_reference(
     expected_input_ids_list: list[int] = kept_expected_input_ids
     prev_slot_indices_list: list[int] = kept_prev_slots
 
-    buf_i64 = canary_buf.detach().to(device=work_device).contiguous().view(torch.int64)
-    slot_stride_i64 = int(buf_i64.shape[1])
-    if slot_stride_i64 < 4:
-        raise ValueError(
-            f"kv-canary: canary_buf slot stride must hold at least 4 int64 fields, got {slot_stride_i64}"
-        )
+    buf_i64 = label_rows_on_host(canary_buf)
+    slot_limit = int(buf_i64.shape[0])
+
+    def _is_bound(slot_idx: int, prev_slot: int) -> bool:
+        return 0 <= slot_idx < slot_limit and -1 <= prev_slot < slot_limit
 
     host_real_kv_sources = materialize_real_kv_sources(
         real_kv_sources=real_kv_sources,
         real_kv_hash_mode=real_kv_hash_mode,
-        slot_indices=slot_indices_list,
+        slot_indices=[
+            s
+            for s, prev in zip(slot_indices_list, prev_slot_indices_list, strict=True)
+            if _is_bound(s, prev)
+        ],
         work_device=work_device,
     )
 
@@ -112,6 +170,20 @@ def launch_canary_verify_kernel_torch_reference(
         expected_position = expected_positions_list[k]
         expected_input_id = expected_input_ids_list[k]
         prev_slot = prev_slot_indices_list[k]
+
+        if not _is_bound(slot_idx, prev_slot):
+            row = [0] * consts.VIOLATION_FIELDS
+            row[consts.VIOLATION_FIELD_KERNEL_KIND] = int(kernel_kind)
+            row[consts.VIOLATION_FIELD_SLOT_IDX] = slot_idx
+            row[consts.VIOLATION_FIELD_POSITION] = expected_position
+            row[consts.VIOLATION_FIELD_STORED_TOKEN] = -1
+            row[consts.VIOLATION_FIELD_EXPECTED_TOKEN] = expected_input_id
+            row[consts.VIOLATION_FIELD_EXPECTED_AUX] = prev_slot
+            row[consts.VIOLATION_FIELD_FAIL_REASON_BITS] = int(
+                consts.FailReason.VERIFY_ROW_UNBOUND
+            )
+            violation_rows.append(row)
+            continue
 
         stored_token = int(buf_i64[slot_idx, consts.CANARY_FIELD_TOKEN].item())
         stored_position = int(buf_i64[slot_idx, consts.CANARY_FIELD_POSITION].item())
@@ -136,11 +208,16 @@ def launch_canary_verify_kernel_torch_reference(
         if prev_reachable and stored_chain_hash != expected_chain_hash:
             fail_reason |= consts.FailReason.VERIFY_CHAIN_HASH_MISMATCH
         if check_verify_expected_token:
-            if expected_input_id != -1 and stored_token != expected_input_id:
+            guessed = skip_unknown_stored_token and stored_token == consts.UNKNOWN_TOKEN
+            if (
+                expected_input_id != consts.UNKNOWN_TOKEN
+                and not guessed
+                and stored_token != expected_input_id
+            ):
                 fail_reason |= consts.FailReason.VERIFY_TOKEN_MISMATCH
         if stored_position != expected_position:
             fail_reason |= consts.FailReason.VERIFY_POSITION_MISMATCH
-        if stored_real_kv_hash != expected_real_kv_hash:
+        if check_fingerprint and stored_real_kv_hash != expected_real_kv_hash:
             fail_reason |= consts.FailReason.VERIFY_REAL_KV_HASH_MISMATCH
 
         if fail_reason != consts.FailReason(0):
@@ -195,14 +272,17 @@ class _MaterializedRealKvSource(NamedTuple):
     """A ``RealKvSource`` narrowed to the rows one launch reads, on ``work_device``.
 
     ``row_lookup`` maps a source row (``slot_idx // page_size``) to its index in
-    ``tensor_u8``, which holds only the gathered rows.
+    ``tensor_u8``, which holds only the gathered rows. The ``effective_*`` fields
+    are what the launch's hash mode reads of each slot.
     """
 
     tensor_u8: torch.Tensor
     row_lookup: dict[int, int]
     page_size: int
-    num_bytes_per_token: int
+    token_stride_bytes: int
     effective_read_bytes: int
+    effective_num_segments: int
+    segment_stride_bytes: int
 
 
 def materialize_real_kv_sources(
@@ -236,16 +316,17 @@ def materialize_real_kv_sources(
             .contiguous()
             .view(torch.uint8)
         )
-        effective_read_bytes = (
-            16 if mode == int(consts.RealKvHashMode.PARTIAL) else source.read_bytes
-        )
+        # PARTIAL mode reads the first 16 bytes of a slot's first segment.
+        partial = mode == int(consts.RealKvHashMode.PARTIAL)
         materialized.append(
             _MaterializedRealKvSource(
                 tensor_u8=tensor_u8,
                 row_lookup={row: i for i, row in enumerate(rows)},
                 page_size=source.page_size,
-                num_bytes_per_token=source.num_bytes_per_token,
-                effective_read_bytes=effective_read_bytes,
+                token_stride_bytes=source.token_stride_bytes,
+                effective_read_bytes=16 if partial else source.read_bytes_per_segment,
+                effective_num_segments=1 if partial else source.num_segments,
+                segment_stride_bytes=source.segment_stride_bytes,
             )
         )
     return tuple(materialized)
@@ -264,11 +345,16 @@ def _compute_real_kv_hash_scalar(
     for source in host_sources:
         row = source.row_lookup[slot_idx // source.page_size]
         col_within_page = slot_idx % source.page_size
-        col_start = col_within_page * source.num_bytes_per_token
+        col_start = col_within_page * source.token_stride_bytes
 
-        raw_bytes = source.tensor_u8[
-            row, col_start : col_start + source.effective_read_bytes
-        ].tolist()
+        # A slot's segments fold as one run of bytes: each is a multiple of 16
+        # bytes, so no 8-byte word straddles two of them.
+        raw_bytes: list[int] = []
+        for segment in range(source.effective_num_segments):
+            start = segment * source.segment_stride_bytes + col_start
+            raw_bytes += source.tensor_u8[
+                row, start : start + source.effective_read_bytes
+            ].tolist()
 
         source_hash = _splitmix64_fold_bytes_scalar(raw_bytes=raw_bytes)
 

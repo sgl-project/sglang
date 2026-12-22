@@ -969,5 +969,250 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
         self.assertFalse(ab._kv_cache_is_vectorized_5d(static))
 
 
+@unittest.skipUnless(is_cuda(), "CUDA attention metadata")
+class TestPreparedRows(CustomTestCase):
+    def test_ragged_mla_has_no_paged_prefix(self):
+        from sglang.srt.layers.attention import flashinfer_mla_backend as mla
+
+        offsets = torch.zeros(5, dtype=torch.int32, device="cuda")
+        backend = SimpleNamespace(
+            kv_indptr=offsets,
+            forward_metadata=mla.PrefillMetadata(object(), True),
+        )
+        rows = mla.FlashInferMLAAttnBackend.physical_rows(
+            backend, SimpleNamespace(batch_size=2)
+        )
+        self.assertEqual(rows.ids.numel(), 0)
+        self.assertEqual(rows.indptr.tolist(), [0, 0, 0])
+
+    def test_full_prefill_rebinds_after_decode(self):
+        ptr = torch.tensor([0, 2], dtype=torch.int32, device="cuda")
+        ids = torch.tensor([15, 16], dtype=torch.int32, device="cuda")
+        window_ids = ids.new_tensor([3, 4])
+
+        class Backend(fb.FlashInferAttnBackend):
+            def __init__(self):
+                self.full_cg_prefill_wrappers = [
+                    SimpleNamespace(_paged_kv_indices_buf=row, _paged_kv_indptr_buf=ptr)
+                    for row in (window_ids, ids)
+                ]
+                self.use_sliding_window_kv_pool = True
+                self.dispatch_reason = fb.WrapperDispatch.SLIDING_WINDOW
+                self.full_cg_prefill_swa_out_cache_loc = ids.new_zeros(4)
+                self.forward_metadata = fb.DecodeMetadata([], swa_out_cache_loc=ids[:1])
+                self.runner_ids = SimpleNamespace(
+                    write_ids=lambda batch, kind: {
+                        IdSpaceKind.FULL: batch.out_cache_loc,
+                        IdSpaceKind.SLIDING_WINDOW: window_ids,
+                    }[kind]
+                )
+                self.indices_updater_prefill = SimpleNamespace(
+                    update=lambda *a, **kw: None
+                )
+
+        backend = Backend()
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=1,
+            positions=ids,
+            seq_lens=ptr[1:],
+            seq_lens_cpu=None,
+            seq_lens_sum=2,
+            spec_info=None,
+            encoder_lens=None,
+            ragged_verify_layout=None,
+            extend_prefix_lens=ptr[:1],
+            req_pool_indices=ptr[:1],
+            iteration_ids=None,
+            out_cache_loc=ids,
+        )
+        backend.init_forward_metadata_out_graph(batch, in_capture=False)
+        self.assertIs(backend.physical_rows(batch).ids, ids)
+        window = backend.physical_rows(batch, sub_pool=IdSpaceKind.SLIDING_WINDOW)
+        self.assertIs(window.ids, window_ids)
+        # The graph writes through the live slice of its own prefill buffer.
+        torch.testing.assert_close(window.stores, window_ids)
+        self.assertEqual(
+            window.stores.data_ptr(),
+            backend.full_cg_prefill_swa_out_cache_loc.data_ptr(),
+        )
+
+    def test_flashmla_capture_keeps_replay_width(self):
+        from sglang.srt.layers.attention.flashmla_backend import FlashMLABackend
+
+        class Backend(FlashMLABackend):
+            def __init__(self, translated):
+                # Static token slots still feed FlashMLA's 64-token block table.
+                self.page_size = 64 if translated else 1
+                self.runner_ids = SimpleNamespace(
+                    reads_are_translated=translated,
+                    copy_page_table=lambda plan, out: out.copy_(plan),
+                )
+                self.speculative_step_id = None
+                self.num_q_heads = 1
+                self.is_fp8_kvcache = False
+                self.cuda_graph_kv_indices = torch.zeros(
+                    (1, 3), dtype=torch.int32, device="cuda"
+                )
+                self.cuda_graph_mla_metadata = self.cuda_graph_kv_indices.new_zeros(
+                    (1, 8)
+                )
+                self.cuda_graph_mla_metadata_view = None
+                self.cuda_graph_num_splits = self.cuda_graph_kv_indices.new_zeros(2)
+                self._call_get_mla_metadata = lambda *a, **kw: (
+                    self.cuda_graph_mla_metadata.clone(),
+                    self.cuda_graph_num_splits.clone(),
+                )
+
+        for translated in (False, True):
+            with self.subTest(translated=translated):
+                backend = Backend(translated)
+                plan = backend.cuda_graph_kv_indices.clone()
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE,
+                    batch_size=1,
+                    iteration_ids=plan if translated else None,
+                    seq_lens=plan.new_ones(1),
+                    seq_lens_cpu=torch.ones(1),
+                    req_pool_indices=plan.new_zeros(1),
+                )
+                if not translated:
+                    backend.req_to_token = plan.new_zeros((1, 3 * 64))
+                backend.init_forward_metadata_out_graph(batch, in_capture=True)
+                captured = backend.physical_rows(batch)
+                batch.seq_lens.fill_(130)
+                batch.seq_lens_cpu.fill_(130)
+                blocks = plan.new_tensor([[5, 8, 3]])
+                if translated:
+                    plan.copy_(blocks)
+                else:
+                    offsets = torch.arange(64, dtype=plan.dtype, device=plan.device)
+                    backend.req_to_token.view(3, 64).copy_(blocks.T * 64 + offsets)
+                backend.init_forward_metadata_out_graph(batch, in_capture=False)
+                self.assertEqual(captured.page_size, 64)
+                self.assertEqual(captured.ids.tolist(), [[5, 8, 3]])
+
+    def test_triton_borrows_the_requested_window(self):
+        def window(i, *, with_offsets=True):
+            return SimpleNamespace(
+                kv_indices=torch.tensor([i]),
+                kv_indptr=torch.tensor([0, 1]),
+                kv_offsets=torch.tensor([0]) if with_offsets else None,
+                out_cache_loc=None,
+            )
+
+        windows = {
+            "swa": window(2),
+            "draft": window(9),
+            "no_origin": window(5, with_offsets=False),
+        }
+        full_ids = torch.tensor([7, 8])
+        full_ptr = torch.tensor([0, 2])
+        backend = SimpleNamespace(
+            draft_sink_tokens=0,
+            draft_suffix_tokens=0,
+            forward_metadata=SimpleNamespace(
+                windows=windows, kv_indices=full_ids, kv_indptr=full_ptr
+            ),
+        )
+        rows = tb.TritonAttnBackend.physical_rows(backend, None, sub_pool="draft")
+        self.assertIs(rows.ids, windows["draft"].kv_indices)
+        self.assertIsNone(
+            tb.TritonAttnBackend.physical_rows(backend, None, sub_pool="no_origin")
+        )
+        self.assertIsNone(
+            tb.TritonAttnBackend.physical_rows(backend, None, sub_pool="absent")
+        )
+        full_rows = tb.TritonAttnBackend.physical_rows(
+            backend, None, sub_pool=IdSpaceKind.FULL
+        )
+        self.assertEqual(full_rows.flat().tolist(), [7, 8])
+
+    def test_dsa_physical_rows_declines_sharded_cp_and_spec_modes(self):
+        from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+
+        table = torch.tensor([[3, 4]], dtype=torch.int32, device="cuda")
+
+        def make_backend(
+            *,
+            draft_decode_len=0,
+            prefill_cp_sharded=False,
+            indexer_logical_page_table=None,
+        ):
+            return SimpleNamespace(
+                dsa_index_kpool=1,
+                draft_decode_len=draft_decode_len,
+                real_page_span=64,
+                forward_metadata=SimpleNamespace(
+                    page_table_1=table,
+                    real_page_table=table,
+                    prefill_cp_sharded=prefill_cp_sharded,
+                    indexer_logical_page_table=indexer_logical_page_table,
+                ),
+            )
+
+        clean = DeepseekSparseAttnBackend.physical_rows(
+            make_backend(), SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        )
+        self.assertEqual(clean.flat().tolist(), [3, 4])
+        for label, backend, mode in (
+            ("cp_sharded", make_backend(prefill_cp_sharded=True), ForwardMode.EXTEND),
+            (
+                "sharded_scratch",
+                make_backend(indexer_logical_page_table=table),
+                ForwardMode.EXTEND,
+            ),
+            ("draft_chain", make_backend(draft_decode_len=2), ForwardMode.DECODE),
+            ("target_verify", make_backend(), ForwardMode.TARGET_VERIFY),
+            ("draft_extend_v2", make_backend(), ForwardMode.DRAFT_EXTEND_V2),
+        ):
+            with self.subTest(case=label):
+                self.assertIsNone(
+                    DeepseekSparseAttnBackend.physical_rows(
+                        backend, SimpleNamespace(forward_mode=mode)
+                    )
+                )
+
+    def test_flashinfer_physical_rows_rejects_cross_attention_and_missing_dispatch(
+        self,
+    ):
+        ptr = torch.tensor([0, 2], dtype=torch.int32, device="cuda")
+        ids = torch.tensor([11, 12], dtype=torch.int32, device="cuda")
+        w0 = SimpleNamespace(_paged_kv_indices_buf=ids, _paged_kv_indptr_buf=ptr)
+        w1 = SimpleNamespace(_paged_kv_indices_buf=ids, _paged_kv_indptr_buf=ptr)
+        meta = fb.DecodeMetadata([w0, w1], swa_out_cache_loc=ids)
+
+        for reason, sub_pool, expected in (
+            (fb.WrapperDispatch.CROSS_ATTENTION, IdSpaceKind.FULL, False),
+            (fb.WrapperDispatch.CROSS_ATTENTION, IdSpaceKind.SLIDING_WINDOW, False),
+            (None, IdSpaceKind.SLIDING_WINDOW, False),
+            (None, IdSpaceKind.FULL, True),
+            (fb.WrapperDispatch.SLIDING_WINDOW, IdSpaceKind.SLIDING_WINDOW, True),
+            (fb.WrapperDispatch.SLIDING_WINDOW, IdSpaceKind.FULL, True),
+        ):
+            with self.subTest(reason=reason, sub_pool=sub_pool):
+                backend = SimpleNamespace(
+                    dispatch_reason=reason,
+                    draft_sink_tokens=0,
+                    draft_suffix_tokens=0,
+                    forward_metadata=meta,
+                )
+                rows = fb.FlashInferAttnBackend.physical_rows(
+                    backend, None, sub_pool=sub_pool
+                )
+                self.assertEqual(rows is not None, expected)
+
+    def test_trtllm_mla_physical_rows_guards_missing_prefill_metadata(self):
+        from sglang.srt.layers.attention.trtllm_mla_backend import TRTLLMMLABackend
+
+        backend = SimpleNamespace(page_size=64)
+        batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+        self.assertIsNone(TRTLLMMLABackend.physical_rows(backend, batch))
+        backend.forward_prefill_metadata = SimpleNamespace(
+            fallback_to_flashinfer_impl=False
+        )
+        self.assertIsNone(TRTLLMMLABackend.physical_rows(backend, batch))
+
+
 if __name__ == "__main__":
     unittest.main()

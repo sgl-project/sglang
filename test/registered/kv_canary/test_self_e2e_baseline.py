@@ -41,5 +41,12 @@ class TestBaselineSwa(_BaselineBase):
     extra_server_args = SWA_POOL_SERVER_ARGS
 
 
+class TestBaselineEagle3(_BaselineBase):
+    """An EAGLE3 draft runs bracketed like an EAGLE draft: its rows hold the
+    next token, which the token check compares with the request's tokens."""
+
+    model_mode = "eagle3"
+
+
 if __name__ == "__main__":
     unittest.main()
