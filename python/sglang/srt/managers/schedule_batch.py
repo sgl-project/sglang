@@ -2,9 +2,7 @@ from __future__ import annotations
 
 from sglang.srt.runtime_context import (
     get_disagg,
-    get_exec,
     get_schedule,
-    mamba_track_grid,
 )
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
 from sglang.srt.utils.device import is_pin_memory_available
@@ -59,7 +57,6 @@ from sglang.srt.beam_search.batch_tail import (
 from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
     ScheduleBatchDisaggregationDecodeMixin,
 )
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
     build_prefill_track_metadata,
 )
@@ -72,27 +69,26 @@ from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
 from sglang.srt.mem_cache.allocation import (
     alloc_for_decode,
     alloc_for_extend,
-    alloc_tracking_slots,
-    retire_window,
 )
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.capacity import capacity_decision
-from sglang.srt.mem_cache.kv.advance import TrackingAdvance
-from sglang.srt.mem_cache.kv.alloc.demand import (
-    window_retire_interval,
-    window_retirement,
-    windows_retire_by_forward,
+from sglang.srt.mem_cache.decode_tracking import (
+    DecodeTracking,
+    prepare_decode_tracking,
+    prepare_mixed_tracking,
+    verify_tracking_for_launch,
 )
 from sglang.srt.mem_cache.kv.track_slots import (
-    resolve_request_track_slots,
+    EMPTY_TRACKING,
+    StateTrackMetadata,
     resolve_track_slots,
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.prefill_checkpoint import prepare_prefill_checkpoints
 from sglang.srt.mem_cache.prefill_match import PendingStateInit, take_pending_state_init
-from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.mem_cache.window_retirement import retire_batch_windows
 from sglang.srt.model_executor.encoder_swa_replay import prepare_prefill_replay_resets
 from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
@@ -162,30 +158,6 @@ def split_cached_prefix_by_tier(
         host = 0 if host_hit_is_storage else host_hit_len - storage_in_host
     device = prefix_len - host - storage
     return device, host, storage
-
-
-def mamba_lazy_spec_in_window(
-    req, mamba_track_interval: int, max_draft_tokens: int
-) -> bool:
-    """Whether a track-interval crossing is reachable by an in-flight verify.
-
-    kv_committed_len lags device seq_lens by up to one verify under overlap;
-    the 2x window absorbs it.
-    """
-    seq_len = req.kv.kv_committed_len
-    window = 2 * max_draft_tokens
-    return seq_len // mamba_track_interval != (seq_len + window) // mamba_track_interval
-
-
-def set_mamba_track_indices_from_reqs(
-    batch: ScheduleBatch, track_positions: Optional[List[int]] = None
-) -> None:
-    """Bind decode positions or the lazy verify plan to the current request rows."""
-    slots = resolve_request_track_slots(
-        batch.req_to_token_pool, batch.req_pool_indices, batch.reqs, track_positions
-    )
-    batch.mamba_track_buffer_indices = slots.positions
-    batch.mamba_track_indices = slots.indices
 
 
 def unresumable_abort_message(*, is_bidir: bool = False) -> str:
@@ -542,24 +514,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # DSV4NPUTokenToKVPoolAllocator (None elsewhere).
     out_cache_loc_dsv4: Optional[Any] = None
 
-    # For hybrid GDN prefix cache
-    mamba_track_indices: torch.Tensor = None  # shape: [b], int64
-    # Per-batch snapshot of the logical ping-pong positions selected for this
-    # forward (normally req.kv.mamba_next_track_idx; spec may override it). Result
-    # processing uses it to update req.kv.mamba_last_track_idx, since both req-level
-    # indices may advance under overlap.
-    mamba_track_buffer_indices: Optional[List[int]] = None  # shape: [b], 0 or 1
-    mamba_track_mask: torch.Tensor = None  # shape: [b], bool
-    mamba_track_seqlens: torch.Tensor = None  # shape: [b], int64
-    # TBO rejects Mamba tracking; enabling it must also slice these CPU lists.
-    mamba_track_seqlens_cpu: Optional[List[int]] = None
-    mamba_prefill_track_mask_cpu: Optional[List[bool]] = None
-    mamba_track_mask_cpu: Optional[List[bool]] = None  # shape: [b]
-    mamba_track_mask_next_cpu: Optional[List[bool]] = None  # shape: [b]
-    mamba_decode_batch_idx_cpu: Optional[List[int]] = None  # shape: [b]
-    # Lazy + spec: this iteration's per-req scatter positions, -1 for none
-    # (see mamba_lazy_spec_prepare).
-    mamba_lazy_spec_track_positions_cpu: Optional[List[int]] = None  # shape: [b]
+    # The forward inputs and the result's launch evidence have separate lifetimes.
+    state_track_metadata: StateTrackMetadata = EMPTY_TRACKING
+    decode_tracking: DecodeTracking | None = None
     pending_state_init: PendingStateInit = PendingStateInit()
 
     # Encoder-decoder device tensors (host fields in the host metadata group)
@@ -656,6 +613,27 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Speculative decoding
     # spec_info: Optional[SpecInput] = None
     spec_info: Optional[SpecInput] = None
+
+    # Read-only views for the existing forward and verify interfaces.
+    @property
+    def mamba_track_indices(self) -> torch.Tensor | None:
+        return self.state_track_metadata.indices
+
+    @property
+    def mamba_track_mask(self) -> torch.Tensor | None:
+        return self.state_track_metadata.mask
+
+    @property
+    def mamba_track_seqlens(self) -> torch.Tensor | None:
+        return self.state_track_metadata.seqlens
+
+    @property
+    def mamba_track_seqlens_cpu(self) -> list[int] | None:
+        return self.state_track_metadata.seqlens_cpu
+
+    @property
+    def mamba_prefill_track_mask_cpu(self) -> list[bool] | None:
+        return self.state_track_metadata.mask_cpu
 
     @classmethod
     def init_new(
@@ -1132,6 +1110,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         )
 
     def _prepare_prefill_tracking(self) -> None:
+        self._clear_tracking()
         checkpoints = prepare_prefill_checkpoints(
             self.reqs,
             tree_cache=self.tree_cache,
@@ -1142,16 +1121,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if checkpoints is None:
             return
 
-        self.mamba_track_indices = resolve_track_slots(
+        indices = resolve_track_slots(
             self.req_to_token_pool,
             self.req_pool_indices,
             [row.position for row in checkpoints.rows],
         )
-        metadata = build_prefill_track_metadata(checkpoints, self.reqs, self.device)
-        self.mamba_prefill_track_mask_cpu = metadata.mask_cpu
-        self.mamba_track_seqlens_cpu = metadata.seqlens_cpu
-        self.mamba_track_mask = metadata.mask
-        self.mamba_track_seqlens = metadata.seqlens
+        self.state_track_metadata = build_prefill_track_metadata(
+            checkpoints, self.reqs, self.device, indices=indices
+        )
 
     def mix_with_running(self, running_batch: ScheduleBatch):
         self.forward_mode = ForwardMode.MIXED
@@ -1207,38 +1184,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             merged_seq_lens_cpu = None
         out_cache_loc = torch.cat([self.out_cache_loc, running_out_cache_loc])
 
-        # merge_batch drops the Mamba track fields, but checkpoint_kv_cache still
-        # donates each prefill row's track slot after this forward, so keep the
-        # prefill rows' tracking. Decode tails are not tracked in a mixed step.
-        prefill_track = None
-        if self.mamba_track_indices is not None:
-            if get_exec().mamba.enable_mamba_extra_buffer_lazy:
-                running_batch.mamba_lazy_undo_prealloc_at_boundary()
-            prefill_track = (
-                self.mamba_track_indices,
-                self.mamba_track_mask,
-                self.mamba_track_seqlens,
-                self.mamba_prefill_track_mask_cpu,
-                self.mamba_track_seqlens_cpu,
-            )
-
-        self.merge_batch(running_batch)
+        self.decode_tracking = None
+        self.state_track_metadata = prepare_mixed_tracking(
+            self.state_track_metadata, running_batch
+        )
+        self._merge_rows(running_batch)
         self.out_cache_loc = out_cache_loc
-        if prefill_track is not None:
-            indices, mask, seqlens, mask_cpu, seqlens_cpu = prefill_track
-            # Decode rows track nothing here; their index is the reserved slot 0.
-            untracked = torch.zeros(
-                running_bs, dtype=torch.int64, device=indices.device
-            )
-            self.mamba_track_indices = torch.cat([indices, untracked])
-            self.mamba_track_mask = torch.cat(
-                [mask, torch.zeros_like(untracked, dtype=torch.bool)]
-            )
-            self.mamba_track_seqlens = torch.cat(
-                [seqlens, torch.full_like(untracked, -1)]
-            )
-            self.mamba_prefill_track_mask_cpu = mask_cpu + [False] * running_bs
-            self.mamba_track_seqlens_cpu = seqlens_cpu + [-1] * running_bs
         if merged_seq_lens_cpu is not None:
             self.seq_lens_cpu = merged_seq_lens_cpu
         if tail_base is not None:
@@ -1367,103 +1318,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             [], SamplingRows.empty(self.device), num_prefill_rows=0
         )
 
-    def _alloc_tracking_slots(self, candidates: List[Tuple[Req, int]]) -> List[bool]:
-        return alloc_tracking_slots(
-            kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator),
-            self.token_to_kv_pool_allocator.state,
-            candidates,
-            self.tree_cache,
-        )
-
-    def mamba_lazy_prealloc_at_boundary(
-        self, track_mask_cpu: torch.Tensor
-    ) -> torch.Tensor:
-        """Give each request at a track boundary a second ping-pong slot, so the
-        forward writes the new snapshot there and never into the keep slot;
-        mamba_lazy_post_decode_at_boundary frees the old one after the step.
-
-        A request that gets no slot even after eviction has its bit cleared in
-        the returned track mask: nothing is written, and the keep slot keeps the
-        checkpoint at mamba_last_track_seqlen.
-        """
-        track_mask_cpu = track_mask_cpu.clone()
-        rows = []
-        for i, (req, at_boundary) in enumerate(zip(self.reqs, track_mask_cpu.tolist())):
-            assert req.kv.mamba_ping_pong_track_buffer is not None
-            other_idx = 1 - req.kv.mamba_next_track_idx
-            if at_boundary and req.kv.mamba_ping_pong_empty[other_idx]:
-                rows.append((i, req, other_idx))
-            elif at_boundary:
-                # A held other slot means the previous boundary's
-                # post-processing (which frees it) has not run yet under overlap.
-                track_mask_cpu[i] = False
-        took = self._alloc_tracking_slots([(req, pos) for _, req, pos in rows])
-        storage = kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator)
-        for (i, req, other_idx), ok in zip(rows, took):
-            if ok:
-                storage.advance(req, tracking=TrackingAdvance(next_position=other_idx))
-            else:
-                track_mask_cpu[i] = False
-        return track_mask_cpu
-
-    def mamba_lazy_undo_prealloc_at_boundary(self):
-        """Give back the slots mamba_lazy_prealloc_at_boundary handed this decode
-        batch before it rides a mixed forward, which writes no decode track state
-        and whose result path never frees them."""
-        if self.mamba_track_mask_cpu is None:
-            return
-        storage = kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator)
-        for req, at_boundary in zip(self.reqs, self.mamba_track_mask_cpu):
-            if not at_boundary:
-                continue
-            next_idx = req.kv.mamba_next_track_idx
-            storage.advance(
-                req,
-                tracking=TrackingAdvance(
-                    next_position=1 - next_idx, release_positions=(next_idx,)
-                ),
-            )
-
-    def mamba_lazy_spec_prepare(self, mamba_track_interval: int, max_draft_tokens: int):
-        """Spec counterpart of mamba_lazy_prealloc_at_boundary.
-
-        The accept length is unknown here, so a request whose next boundary is
-        reachable gets a pending slot without moving mamba_next_track_idx; the
-        verify writes it only on a real crossing, and _mamba_lazy_spec_update
-        promotes it. The per-request positions are stored on the batch, which
-        the result queue copies.
-        """
-        track_positions: List[int] = []
-        rows = []
-        for i, req in enumerate(self.reqs):
-            assert req.kv.mamba_ping_pong_track_buffer is not None
-            if req.bidir_prefix_len >= 0:
-                # No slot (-1): a verify must not overwrite the state-block checkpoint.
-                track_positions.append(-1)
-                continue
-            if not mamba_lazy_spec_in_window(
-                req, mamba_track_interval, max_draft_tokens
-            ):
-                # No crossing reachable: the scatter mask stays -1, the
-                # position is never written.
-                track_positions.append(req.kv.mamba_next_track_idx)
-                continue
-            other_idx = 1 - req.kv.mamba_next_track_idx
-            if req.kv.mamba_ping_pong_empty[other_idx]:
-                rows.append((i, req, other_idx))
-            track_positions.append(other_idx)
-        took = self._alloc_tracking_slots([(req, pos) for _, req, pos in rows])
-        # On failure the crossing's snapshot has no slot (-1), so the keep slot
-        # still holds the checkpoint at mamba_last_track_seqlen.
-        for (i, _, _), ok in zip(rows, took):
-            if not ok:
-                track_positions[i] = -1
-        self.mamba_lazy_spec_track_positions_cpu = track_positions
-
     def prepare_for_decode(self):
         self.forward_mode = ForwardMode.DECODE
-        self.mamba_track_seqlens_cpu = None
-        self.mamba_prefill_track_mask_cpu = None
+        self._clear_tracking()
         # Decode embeds the last output token via embed_tokens; clear the stale
         # prefill-time tensors so they don't leak into ForwardBatch.
         self.input_embeds = None
@@ -1476,9 +1333,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # Spec decoding owns decode preparation (allocation, seq-lens bookkeeping).
             from sglang.srt.speculative.spec_utils import spec_prepare_for_decode
 
-            self.mamba_track_mask_cpu = None
-            self.mamba_track_mask_next_cpu = None
-            self.mamba_decode_batch_idx_cpu = None
+            self.decode_tracking = verify_tracking_for_launch(self)
             spec_prepare_for_decode(self)
             return
 
@@ -1517,56 +1372,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 self.req_pool_indices_cpu,
             )
 
-        if get_exec().mamba.enable_mamba_decode_tracking:
-            mamba_track_interval = mamba_track_grid(self.tree_cache.page_size)
-            track_remainders_cpu = self.seq_lens_cpu % mamba_track_interval
-            track_mask_cpu = track_remainders_cpu == 0
-            if self.has_bidir_reqs and track_mask_cpu.any():
-                for i, req in enumerate(self.reqs):
-                    if req.bidir_prefix_len >= 0:
-                        track_mask_cpu[i] = False
-
-            if len(self.reqs) == 0:
-                self.mamba_track_indices = torch.empty(
-                    (0,), dtype=torch.int64, device=self.device
-                )
-                self.mamba_track_buffer_indices = []
-            else:
-                if get_exec().mamba.enable_mamba_extra_buffer_lazy:
-                    track_mask_cpu = self.mamba_lazy_prealloc_at_boundary(
-                        track_mask_cpu
-                    )
-                set_mamba_track_indices_from_reqs(self)
-
-            self.mamba_track_mask_cpu = track_mask_cpu.tolist()
-            if get_schedule().launches_before_result:
-                track_mask_next = track_remainders_cpu == mamba_track_interval - 1
-                if self.has_bidir_reqs and track_mask_next.any():
-                    for i, req in enumerate(self.reqs):
-                        if req.bidir_prefix_len >= 0:
-                            track_mask_next[i] = False
-                self.mamba_track_mask_next_cpu = track_mask_next.tolist()
-            else:
-                self.mamba_track_mask_next_cpu = None
-            # ScheduleBatch.copy() snapshots the list of requests, but the Req
-            # objects remain shared. The next overlapped decode can therefore
-            # advance their counters before this batch's result is processed.
-            self.mamba_decode_batch_idx_cpu = [
-                req.decode_batch_idx for req in self.reqs
-            ]
-            # async H2D
-            self.mamba_track_mask = track_mask_cpu.pin_memory().to(
-                device=self.device, non_blocking=True
-            )
-        elif self.mamba_track_mask is not None or self.mamba_track_mask_cpu is not None:
-            # An intact prefill batch can still point at its prompt checkpoint.
-            self.mamba_track_mask = None
-            self.mamba_track_indices = None
-            self.mamba_track_seqlens = None
-            self.mamba_track_buffer_indices = None
-            self.mamba_track_mask_cpu = None
-            self.mamba_track_mask_next_cpu = None
-            self.mamba_decode_batch_idx_cpu = None
+        self.decode_tracking, self.state_track_metadata = prepare_decode_tracking(self)
 
     def filter_batch(
         self,
@@ -1591,6 +1397,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # Filter out all requests. Stale tensors are left as-is: is_empty()
             # keys off reqs, so callers drop the batch before a forward reads them.
             self.reqs = []
+            self._clear_tracking()
             self.has_bidir_reqs = False
             # Release the requests the decode rows hold.
             self.decode_rows = None
@@ -1627,16 +1434,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if self.seq_lens_cpu is not None:
             self.seq_lens_cpu = self.seq_lens_cpu[keep_indices]
 
-        self.mamba_track_indices = None
-        self.mamba_track_buffer_indices = None
-        self.mamba_track_mask = None
-        self.mamba_track_seqlens = None
-        self.mamba_track_seqlens_cpu = None
-        self.mamba_prefill_track_mask_cpu = None
-        self.mamba_track_mask_cpu = None
-        self.mamba_track_mask_next_cpu = None
-        self.mamba_decode_batch_idx_cpu = None
-        self.mamba_lazy_spec_track_positions_cpu = None
+        self._clear_tracking()
         self.pending_state_init = PendingStateInit()
         self.return_logprob = any(req.return_logprob for req in self.reqs)
         if self.return_logprob:
@@ -1659,7 +1457,16 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 new_indices_cpu=keep_indices,
             )
 
+    def _clear_tracking(self) -> None:
+        self.state_track_metadata = EMPTY_TRACKING
+        self.decode_tracking = None
+
     def merge_batch(self, other: ScheduleBatch):
+        self._clear_tracking()
+        self._merge_rows(other)
+
+    def _merge_rows(self, other: ScheduleBatch) -> None:
+        """Merge membership after the caller has prepared or dropped tracking."""
         strip_beam_tail(self)
         strip_beam_tail(other)
 
@@ -1691,16 +1498,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.seq_lens_cpu = None
         else:
             self.seq_lens_cpu = torch.cat([self.seq_lens_cpu, other.seq_lens_cpu])
-        self.mamba_track_indices = None
-        self.mamba_track_buffer_indices = None
-        self.mamba_track_mask = None
-        self.mamba_track_seqlens = None
-        self.mamba_track_seqlens_cpu = None
-        self.mamba_prefill_track_mask_cpu = None
-        self.mamba_track_mask_cpu = None
-        self.mamba_track_mask_next_cpu = None
-        self.mamba_decode_batch_idx_cpu = None
-        self.mamba_lazy_spec_track_positions_cpu = None
         if self.return_logprob and other.return_logprob:
             self.top_logprobs_nums = self.top_logprobs_nums + other.top_logprobs_nums
             self.token_ids_logprobs = self.token_ids_logprobs + other.token_ids_logprobs
@@ -1767,16 +1564,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             is_extend_in_batch=self.is_extend_in_batch,
             is_prefill_only=self.is_prefill_only,
             seq_lens_cpu=self.seq_lens_cpu,
-            mamba_track_indices=self.mamba_track_indices,
-            mamba_track_buffer_indices=self.mamba_track_buffer_indices,
-            mamba_track_mask=self.mamba_track_mask,
-            mamba_track_seqlens=self.mamba_track_seqlens,
-            mamba_track_seqlens_cpu=self.mamba_track_seqlens_cpu,
-            mamba_prefill_track_mask_cpu=self.mamba_prefill_track_mask_cpu,
-            mamba_track_mask_cpu=self.mamba_track_mask_cpu,
-            mamba_track_mask_next_cpu=self.mamba_track_mask_next_cpu,
-            mamba_decode_batch_idx_cpu=self.mamba_decode_batch_idx_cpu,
-            mamba_lazy_spec_track_positions_cpu=self.mamba_lazy_spec_track_positions_cpu,
+            state_track_metadata=self.state_track_metadata,
+            decode_tracking=self.decode_tracking,
             dp_cooperation_info=self.dp_cooperation_info,
             dp_balance_stats=self.dp_balance_stats,
             prefill_stats=self.prefill_stats,
@@ -1787,113 +1576,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             extend_num_tokens=self.extend_num_tokens,
         )
 
-    def _window_eviction_trigger(self, eviction_interval: int):
-        """Pick this forward's per-request window eviction trigger, and the
-        interval each window then checks its own cursor against.
-
-        Default: a window evicts only once >= eviction_interval tokens have
-        slid out of it, amortizing eviction work while keeping each request's
-        overshoot within the interval the pool budget reserves; every window
-        gates on its own cursor. Gating on accumulated tokens rather than an
-        iteration-counter phase cannot starve, because seqlen progress is
-        monotonic per KV handle.
-
-        Aiter MegaMoE DSV4 keeps the older forward-interval cadence instead:
-        per-request token gating synchronizes SWA pressure across DP ranks and
-        triggers a retraction / re-prefill storm at high concurrency.
-        """
-        if windows_retire_by_forward():
-            due_this_forward = (self.forward_iter or 0) % eviction_interval == 0
-            return (lambda req: due_this_forward), 1
-        windows = self.tree_cache.window_lengths()
-        return (
-            lambda req: any(
-                req.seqlen - 1 - window
-                >= req.kv.get_evicted_seqlen(sub_pool) + eviction_interval
-                for sub_pool, window in windows
-            )
-        ), eviction_interval
-
-    def maybe_evict_swa(self):
-        if self.tree_cache.supports_swa():
-            retain_window = self.tree_cache.swa_retain_window
-            # With several windows each checks its own cursors and prefix locks.
-            several_windows = len(self.tree_cache.window_sub_pools()) > 1
-
-            release_leaf_lock = envs.SGLANG_OPT_RELEASE_PREFILL_SWA.get() and hasattr(
-                self.tree_cache, "release_swa_prefix_lock"
-            )
-
-            eviction_interval = window_retire_interval()
-            window_evict_due, window_interval = self._window_eviction_trigger(
-                eviction_interval
-            )
-            retirement = (
-                window_retirement(
-                    shares_prefixes=self.tree_cache.supports_prefix_sharing()
-                )
-                if self.forward_mode.is_extend()
-                else None
-            )
-            self.token_to_kv_pool_allocator.free_group_begin()
-            for idx, req in enumerate(self.reqs):
-                if self.forward_mode.is_decode():
-                    # In overlap scheduler, we cannot evict swa when
-                    # req.decode_batch_idx == 0 since the prev extend batch is
-                    # still running. `_window_eviction_trigger` owns the rest.
-                    if (
-                        req.decode_batch_idx >= 1
-                        and req.kv.holds_kv
-                        and window_evict_due(req)
-                    ):
-                        # Each window rechecks its own cursor against
-                        # ``window_interval``.
-                        self._evict_swa(
-                            req, req.seqlen - 1, eviction_interval=window_interval
-                        )
-
-                    # Past the retain window the request no longer reads its prefill's
-                    # SWA; release that part of the tree lock so SWA LRU can reclaim it.
-                    if release_leaf_lock and (
-                        several_windows or req.decode_batch_idx >= retain_window
-                    ):
-                        self.tree_cache.release_swa_prefix_lock(req)
-                elif (
-                    self.forward_mode.is_extend()
-                    and not self.tree_cache.supports_prefix_sharing()
-                ):
-                    pre_len = self.prefix_lens[idx]
-                    if retirement.prefill_waits_for_result:
-                        # In chunked prefill case, when the second extend batch is scheduling, the first extend batch is still running, so we cannot evict swa tokens
-                        if req.extend_batch_idx < 2:
-                            continue
-                        pre_len -= retirement.prefill_retire_lag
-                    self._evict_swa(req, pre_len)
-                elif (
-                    self.forward_mode.is_extend()
-                    and req.kv.holds_kv
-                    and req.session is not None
-                    and req.session.streaming
-                ):
-                    # A streaming session chunk extends the session's own row on a
-                    # prefix-sharing cache; it retires SWA behind the window as decode
-                    # does, otherwise a long session holds every SWA row it wrote and
-                    # concurrent sessions exhaust the SWA pool. Later chunks of a plain
-                    # chunked prefill also hold their row but keep their SWA until
-                    # decode. Under overlap the previous extend of this row may still
-                    # be in flight.
-                    pre_len = self.prefix_lens[idx]
-                    chunk = get_schedule().chunked_prefill_size
-                    if retirement.prefill_waits_for_result and chunk > 0:
-                        pre_len -= chunk
-                    self._evict_swa(req, pre_len)
-            self.token_to_kv_pool_allocator.free_group_end()
-
-    def _evict_swa(self, req: Req, pre_len: int, *, eviction_interval: int = 1):
-        assert self.tree_cache.supports_swa(), "prefix cache must support swa"
-        retire_window(
-            req, pre_len, self.tree_cache, eviction_interval=eviction_interval
-        )
+    def maybe_evict_swa(self) -> None:
+        retire_batch_windows(self)
 
     def __str__(self):
         return (

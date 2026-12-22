@@ -318,7 +318,5 @@ PD transfer bookkeeping is covered by `test/registered/unit/disaggregation/test_
 
 ## Known limitations
 
-Each carries a `TODO` at the code named.
-
 - **PD failed transfers.** A failed or timed-out transfer's pages are released at its deferred-release timeout, or a failed send's at once (`disaggregation/prefill.py::_send_done`, `disaggregation/decode.py::DecodeTransferQueue._failed_receive_quiescent`), without proof that the remote transfer engine stopped touching them.
-- **The checkpoint retention bound.** `alloc/demand.py::request_demand` assumes the prefix tree takes every checkpoint (see [Windows, the prefix tree and checkpoints](#windows-the-prefix-tree-and-checkpoints)), so admission over that bound is an estimate when a checkpoint stalls: lazy tracking finds no second tracking slot free (`ScheduleBatch.mamba_lazy_prealloc_at_boundary`), or `MambaComponent.prepare_for_caching_req` finds no replacement state slot. The request then holds more window rows than it was priced for, and neither the memory clip nor admission guarantees that it finishes.
+- **The checkpoint retention bound.** `alloc/demand.py::request_demand` assumes the prefix tree takes every checkpoint (see [Windows, the prefix tree and checkpoints](#windows-the-prefix-tree-and-checkpoints)), so admission over that bound is an estimate when a checkpoint stalls. This can happen if lazy decode cannot reserve a second tracking slot or if `MambaComponent.prepare_for_caching_req` cannot find a replacement state slot. The request then holds more window rows than it was priced for, and neither the memory clip nor admission guarantees that it finishes.

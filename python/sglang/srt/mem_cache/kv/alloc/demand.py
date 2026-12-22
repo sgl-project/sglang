@@ -645,7 +645,7 @@ def window_retire_interval() -> int:
 def windows_retire_by_forward() -> bool:
     """Whether decode retires window rows every SGLANG_SWA_EVICTION_INTERVAL
     forwards rather than rows, as Aiter MegaMoE on ROCm does
-    (`ScheduleBatch._window_eviction_trigger`)."""
+    (`window_retirement._window_eviction_trigger`)."""
     from sglang.srt.utils import is_hip
 
     if not is_hip():

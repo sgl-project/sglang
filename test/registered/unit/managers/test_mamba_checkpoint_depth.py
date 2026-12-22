@@ -189,7 +189,7 @@ class TestMambaCheckpointDepth(unittest.TestCase):
                 )
                 self.assertEqual(batch.rows[0].depth, 576)
                 metadata = build_prefill_track_metadata(
-                    batch, [req], torch.device("cpu")
+                    batch, [req], torch.device("cpu"), indices=torch.tensor([0])
                 )
                 self.assertEqual(metadata.seqlens_cpu, [wire])
                 self.assertEqual(metadata.seqlens.tolist(), [wire])

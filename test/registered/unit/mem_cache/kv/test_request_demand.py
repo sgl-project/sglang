@@ -14,6 +14,7 @@ from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
 )
+from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.kv.alloc.demand import (
     WindowRetirement,
@@ -172,7 +173,7 @@ def _retired_peak(
         envs.SGLANG_SWA_EVICTION_INTERVAL.override(interval),
         envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(False),
         patch(
-            "sglang.srt.managers.schedule_batch.window_retirement",
+            "sglang.srt.mem_cache.window_retirement.window_retirement",
             return_value=WindowRetirement(
                 max(chunk or 0, 0) if overlap and not shares else 0,
                 0,
@@ -182,7 +183,7 @@ def _retired_peak(
             ),
         ),
         patch(
-            "sglang.srt.managers.schedule_batch.get_schedule",
+            "sglang.srt.mem_cache.window_retirement.get_schedule",
             return_value=SimpleNamespace(
                 chunked_prefill_size=chunk, launches_before_result=overlap
             ),
@@ -198,7 +199,7 @@ def _retired_peak(
             # The tree takes each chunk once it ran; with state checkpoints,
             # only up to the latest checkpoint, and nothing without one.
             if not checkpoint_grid:
-                batch._evict_swa(req, end)
+                retire_window(req, end, cache)
                 return
             boundary = prefill_checkpoint_boundary(
                 chunk_start, end - chunk_start, checkpoint_grid
@@ -210,7 +211,7 @@ def _retired_peak(
                 req.kv.mamba_last_track_seqlen = boundary if branch is None else branch
             cached = req.kv.mamba_last_track_seqlen or 0
             if cached > 0:
-                batch._evict_swa(req, cached - 1)
+                retire_window(req, cached - 1, cache)
 
         for idx, start in enumerate(range(0, prompt, chunk)):
             req.extend_batch_idx = idx
@@ -907,7 +908,9 @@ def _window_rows_beside_the_locked_prompt(
         envs.SGLANG_SWA_EVICTION_INTERVAL.override(interval),
         envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(release),
         _decode_reserve(1),
-        patch("sglang.srt.managers.schedule_batch.get_schedule", return_value=schedule),
+        patch(
+            "sglang.srt.mem_cache.window_retirement.get_schedule", return_value=schedule
+        ),
         patch("sglang.srt.runtime_context.get_schedule", return_value=schedule),
     ):
         budget = ChainPrefillBudget(a, cache)

@@ -287,7 +287,7 @@ from sglang.srt.managers.schedule_batch import (
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.schedule_policies.rankers.base import prefill_work
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
-    get_batch_result_processor_class,
+    SchedulerBatchResultProcessor,
 )
 from sglang.srt.managers.scheduler_components.checkpoint_manager import (
     SchedulerCheckpointManager,
@@ -398,11 +398,13 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.decode_tracking import decode_tracking_needs_sync
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
     ForwardLaunch,
     forward_steps_of,
+    record_forward_writes,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.mem_cache.prefill_match import PrefillScan, PrefixMatchMode
@@ -413,6 +415,7 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
     lender_hbm_segment_size,
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.mem_cache.window_retirement import protect_prefill_windows
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
@@ -2681,6 +2684,9 @@ class Scheduler(
             if last_batch_is_extend:
                 return True
 
+        if decode_tracking_needs_sync(last_batch):
+            return True
+
         # No sampling barrier hands the next sample this result's FSM or tokens.
         return (
             last_batch.grammar_needs_sync()
@@ -3572,8 +3578,8 @@ class Scheduler(
             )
 
     def init_batch_result_processor(self) -> None:
-        processor_class = get_batch_result_processor_class()
-        self.batch_result_processor = processor_class(
+        """Wire result processing to the scheduler's completion and release hooks."""
+        self.batch_result_processor = SchedulerBatchResultProcessor(
             is_generation=self.is_generation,
             model_config=self.model_config,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
@@ -6037,9 +6043,9 @@ class Scheduler(
         new_batch.prepare_for_extend()
         self.sampling_params_pool.admit(new_batch.reqs)
 
-        if self.tp_worker.model_runner.prefill_aware_swa:
-            for req in can_run_list:
-                req.kv.shield_window_prefill(req.extend_end)
+        protect_prefill_windows(
+            can_run_list, prefill_aware=self.tp_worker.model_runner.prefill_aware_swa
+        )
 
         # Record prefill stats for logging after forward.
         new_batch.prefill_stats = PrefillStats.from_adder(
@@ -6492,29 +6498,15 @@ class Scheduler(
         so that no page move races it, and return the event that marks its end.
 
         The write set is gathered on the schedule stream, where compaction
-        reads it. A speculative forward writes draft and verify slots past
-        ``written_tokens`` and produces its tracking slots on another stream,
-        so its token and state writes are recorded as unknown."""
+        reads it."""
         forward_done = self.device_module.Event()
         forward_done.record(stream=stream)
-        writes_unknown = not batch.spec_algorithm.is_none()
         with self.device_module.stream(self.schedule_stream):
-            kv_storage_of(
-                self.req_to_token_pool, self.token_to_kv_pool_allocator
-            ).record_forward(
+            record_forward_writes(
+                kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator),
+                batch,
                 forward_done,
-                written_tokens=written_tokens,
-                token_writes_unknown=writes_unknown,
-                req_pool_indices=batch.req_pool_indices,
-                state_slots=(
-                    ()
-                    if writes_unknown
-                    else (
-                        batch.mamba_track_indices,
-                        batch.pending_state_init.cow_destinations,
-                    )
-                ),
-                state_writes_unknown=writes_unknown,
+                written_tokens,
             )
         self._on_step_forward_recorded(forward_done)
         return forward_done
