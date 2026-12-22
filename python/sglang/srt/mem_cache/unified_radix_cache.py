@@ -1534,15 +1534,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 tracker[ct] -= pending_tokens
                 if node_id is None:
                     if not made_progress:
-                        if (
-                            declined_at_full_tokens is None
-                            or tracker[ct] >= walk_quota
-                            or tracker[BASE_COMPONENT_TYPE] == declined_at_full_tokens
+                        if not self._restart_walk_after_a_decline(
+                            ct, walk_quota, tracker, declined_at_full_tokens, pending
                         ):
                             break
-                        # A later leaf eviction may have made host space reclaimable.
-                        self.tree_core.evict_device_end(ct)
-                        self.tree_core.evict_device_start(ct, walk_quota)
                         declined_at_full_tokens = None
                         continue
                 elif (
@@ -1614,6 +1609,29 @@ class UnifiedRadixCache(BasePrefixCache):
                 self._demote_backed_up(pending, tracker)
             finally:
                 self.tree_core.evict_device_end(ct)
+
+    def _restart_walk_after_a_decline(
+        self,
+        ct: ComponentType,
+        walk_quota: int,
+        tracker: dict[ComponentType, int],
+        declined_at_full_tokens: Optional[int],
+        pending: list[NodeId],
+    ) -> bool:
+        """Restart a walk that ran out short of its quota after declining a leaf,
+        once a later leaf eviction freed Full KV, which may have made host space
+        reclaimable; returns whether it restarted."""
+        if (
+            declined_at_full_tokens is None
+            or tracker[ct] >= walk_quota
+            or tracker[BASE_COMPONENT_TYPE] == declined_at_full_tokens
+        ):
+            return False
+        # Only window walks decline, and they demote each victim before the next.
+        assert not pending
+        self.tree_core.evict_device_end(ct)
+        self.tree_core.evict_device_start(ct, walk_quota)
+        return True
 
     def _demote_backed_up(
         self, node_ids: list[NodeId], tracker: dict[ComponentType, int]

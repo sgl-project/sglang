@@ -203,8 +203,8 @@ impl SwaComponent {
     }
 
     /// Whether tombstoning `node_id` leaves a match point without a full window:
-    /// a leaf, a fork or a prompt-end checkpoint lies less than one window below it
-    /// on a live path, and the window behind that point is live.
+    /// a leaf, fork or prompt-end checkpoint less than one window below it on a live path,
+    /// with a live window behind that point.
     fn is_in_branch_tail_<K: ChildKeyType>(
         &self,
         tree_core: &UnifiedTreeCore<K>,
@@ -1004,8 +1004,8 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             "finish the pending internal SWA eviction before advancing"
         );
         let mut cursor = tree_core.component_state(SWA).evict_device_cursor;
-        // The cursor is re-validated (reset to the LRU end) if the previous
-        // node's eviction removed it; the first pass takes its candidate at the marker.
+        // A reclaim cursor the previous eviction removed restarts at the LRU end;
+        // the first pass takes its candidate at the marker.
         if !tree_core.component_state(SWA).evict_device_spares_tails
             && cursor.is_some_and(|c| !tree_core.device_lru_list(SWA).in_list(Some(c)))
         {

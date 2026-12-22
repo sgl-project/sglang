@@ -114,9 +114,11 @@ class SWAComponent(TreeComponent):
         self._swa_kv_pool_host = None
         # The running device-eviction walk's leaf-collapse mode.
         self._evict_device_collapse_leaves = True
+        # Whether the running walk still passes over branch tails.
+        self._evict_device_spares_tails = True
         # Spared nodes to recheck once the running walk ends.
         self._evict_device_pending_recheck: list[UnifiedTreeNode] = []
-        # The leaf the first pass last handed out, passed if the caller could not free it.
+        # The first pass's last offered leaf; passed if the caller could not free it.
         self._evict_device_offered: Optional[UnifiedTreeNode] = None
         # Candidates the caller could not free; the rest of the walk skips them.
         self._evict_device_declined: set[UnifiedTreeNode] = set()
@@ -782,12 +784,18 @@ class SWAComponent(TreeComponent):
         return 0 if is_leaf else 1
 
     def evict_device_start(
-        self, request_cnt: int, *, collapse_leaves: bool = True
+        self,
+        request_cnt: int,
+        *,
+        collapse_leaves: bool = True,
+        spare_tails: bool = True,
     ) -> None:
         """Begin a device-eviction walk. Without ``collapse_leaves``, evicting an
-        entry on a device leaf strips this component only, leaving Full."""
+        entry on a device leaf strips this component only, leaving Full; without
+        ``spare_tails``, branch tails go in plain LRU order."""
         super().evict_device_start(request_cnt)
         self._evict_device_collapse_leaves = collapse_leaves
+        self._evict_device_spares_tails = spare_tails
 
     def collapses_leaves(self) -> bool:
         return self._evict_device_collapse_leaves
@@ -815,7 +823,8 @@ class SWAComponent(TreeComponent):
         return False
 
     def _live_tokens_above(self, node: UnifiedTreeNode) -> int:
-        """Live SWA tokens above ``node``, up to one window; a full window at the root."""
+        """Live SWA tokens above ``node``, up to one window;
+        a full window at the root."""
         window = self.sliding_window_size
         tokens, x = 0, node.parent
         while tokens < window:
@@ -862,6 +871,17 @@ class SWAComponent(TreeComponent):
                 self._evict_device_cursor = x
                 return
 
+    def _skip_declined(self) -> None:
+        """Move the reclaim cursor past leaves the caller could not free."""
+        lru = self.tree_core.lru_lists[self.component_type]
+        enabled = self.tree_core.enable_session_radix_cache
+        while self._evict_device_cursor in self._evict_device_declined:
+            self._evict_device_cursor = (
+                lru.cursor_next()
+                if enabled
+                else lru.get_prev_no_lock(self._evict_device_cursor)
+            )
+
     def _evict_device_start(self, request_cnt: int) -> None:
         """Begin the device-eviction walk at the spare marker."""
         self._evict_device_request_cnt = request_cnt
@@ -903,12 +923,8 @@ class SWAComponent(TreeComponent):
             return None
         self._skip_branch_tails()
         reclaiming = not self._evict_device_spares_tails
-        while reclaiming and self._evict_device_cursor in self._evict_device_declined:
-            self._evict_device_cursor = (
-                lru.cursor_next()
-                if enabled
-                else lru.get_prev_no_lock(self._evict_device_cursor)
-            )
+        if reclaiming:
+            self._skip_declined()
         if self._evict_device_cursor is None or not lru.in_list(
             self._evict_device_cursor
         ):

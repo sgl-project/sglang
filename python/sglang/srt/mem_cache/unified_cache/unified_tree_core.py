@@ -1916,12 +1916,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         assert self.joint_lru is not None, "joint eviction needs a joint_lru tree"
         window = self.joint_window_type
         # Window victims evict through the window walk without collapsing
-        # token leaves.
+        # token leaves; the joint order picks each one, so the walk passes none over.
         self.components_by_type[window].evict_device_start(
-            2**63 - 1, collapse_leaves=False
+            2**63 - 1, collapse_leaves=False, spare_tails=False
         )
-        # The joint order picks each window victim, so the walk must not skip past one.
-        self.components_by_type[window]._evict_device_spares_tails = False
         heap = [
             self._joint_eviction_entry(node, BASE_COMPONENT_TYPE, node.id)
             for node in self.evictable_device_leaves
@@ -3788,7 +3786,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 continue
             if x.id not in lru.cache:
                 errors.append(f"[{label}][{ct}] node {x.id} in list not cache")
-            if (x.id in lru._spared_ids) != past_spared:
+            if lru.is_spared(x) != past_spared:
                 errors.append(f"[{label}][{ct}] node {x.id} spare flag mismatch")
             if x.id in visited:
                 errors.append(f"[{label}][{ct}] cycle at node {x.id}")

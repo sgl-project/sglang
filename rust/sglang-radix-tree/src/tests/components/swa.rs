@@ -3543,7 +3543,7 @@ fn device_walk_spares_the_window_behind_a_prompt_end() {
 }
 
 #[test]
-fn device_walk_starts_past_the_tails_an_earlier_walk_spared() {
+fn device_walk_leaves_the_tails_it_spared_behind_the_marker() {
     let mut tc = swa_core(/* window = */ 2, /* page_size = */ 1);
     let (mut idle, mut busy) = (vec![], vec![]);
     let idle_tail = swa_extend(&mut tc, &mut idle, &[1, 2]);
@@ -3599,7 +3599,7 @@ fn swa_walk(tc: &mut UnifiedTreeCore<Vec<i64>>, tokens: usize) {
     loop {
         let (leaf, step) = tc.evict_device_next_node(SWA, &tracker);
         let step = match leaf {
-            Some(leaf) => tc.evict_device_leaf(leaf, false).unwrap().1,
+            Some(leaf) => tc.evict_device_leaf(leaf, /* is_write_back = */ false).unwrap().1,
             None if step.tracker.is_empty() => break,
             None => step,
         };
@@ -7396,8 +7396,8 @@ fn joint_lru_pending_swa_backup_on_a_full_leaf_strips_only_swa() {
     }
 }
 
-// A joint walk evicts the SWA victim it picked, even a branch tail the SWA walk
-// alone would pass over.
+// A joint walk evicts the SWA victim it picked,
+// even a branch tail the SWA walk alone would pass over.
 #[test]
 fn joint_lru_evicts_the_picked_branch_tail() {
     let mut tc: UnifiedTreeCore<Vec<i64>> = UnifiedTreeCore::new(

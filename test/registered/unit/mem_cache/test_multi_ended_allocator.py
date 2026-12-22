@@ -1143,8 +1143,8 @@ class TestJointLRUEviction(unittest.TestCase):
         self.assertIsNone(self._node(cache, [30, 31]))
 
     def test_joint_walk_evicts_a_picked_window_above_a_fork(self):
-        """The SWA walk spares a window above a fork, but not one the joint order
-        picked: that entry goes, and the windows after it stay."""
+        """The SWA walk spares a window above a fork, unless the joint order picked it;
+        that entry goes, and the windows after it stay."""
         cache, allocator = self._cache("joint_lru")
         self._insert(cache, allocator, [1, 2, 3, 4])
         self._insert(cache, allocator, list(range(1, 11)))

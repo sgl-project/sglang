@@ -402,6 +402,7 @@ class TreeComponent(ABC):
 
     def on_leaf_removed(self, parent: UnifiedTreeNode) -> None:
         """React to a leaf leaving ``parent``; a no-op unless overridden."""
+        pass
 
     def discard_deleted_session_leaf(self, node: UnifiedTreeNode) -> None:
         cd = node.component_data[self.component_type]

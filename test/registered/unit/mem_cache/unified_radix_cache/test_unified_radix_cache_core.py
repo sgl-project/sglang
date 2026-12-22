@@ -951,8 +951,8 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
 
     @requires_swa_only
     def test_swa_evict_reclaims_branch_tails_last(self):
-        """SWA pressure tombstones windows no branch ends on before the tail of
-        an older branch, and still reclaims tails once nothing else is left."""
+        """SWA pressure tombstones windows no branch ends on first;
+        it reclaims an older branch's tail only once nothing else is left."""
         cache, allocator, req_to_token_pool = build_fixture(self.cfg)
         n_pages = (self.cfg.sliding_window_size // self.cfg.page_size) + 4
         idle = self._make_seq(1, n_pages)
@@ -971,8 +971,8 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
 
     @requires_swa_only
     def test_swa_evict_spares_the_window_above_a_fork(self):
-        """A window two branches fork from outlives the stale windows of those
-        branches, so a third branch still reuses the shared prefix."""
+        """A window two branches fork from outlives their stale windows,
+        so a third branch still reuses the shared prefix."""
         cache, allocator, req_to_token_pool = build_fixture(self.cfg)
         n_pages = (self.cfg.sliding_window_size // self.cfg.page_size) + 4
         shared = self._make_seq(1, n_pages)
@@ -1080,8 +1080,8 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
 
     @requires_swa_only
     def test_swa_evict_rechecks_a_fork_that_lost_a_branch(self):
-        """A spared fork whose other branch Full eviction deletes ends no branch any
-        more, so the next walk frees it before an older conversation's tail."""
+        """A spared fork ends no branch once Full eviction deletes its other branch,
+        so the next walk frees it before an older conversation's tail."""
         cache, allocator, req_to_token_pool = build_fixture(self.cfg)
         fork, dropped, idle, kept, chat = self._swa_window_seqs(
             allocator, (5000, 1), (6000, 1), (1000, 1), (7000, 1), (9000, 2)
@@ -2253,6 +2253,29 @@ class UnifiedLRUListBoundedRefreshTest(
     UnifiedLRUListBoundedRefreshFixtures, CustomTestCase
 ):
     components = (ComponentType.FULL, ComponentType.SWA)
+
+    def test_a_split_inside_the_spare_partition_stays_spared(self):
+        """A split's new node lands beside its child inside the spare partition and
+        stays spared; unspare returns only spared nodes, to the unspared LRU end."""
+        root, [a, b, c, other] = self._build_chain([2, 2, 2, 2])
+        lru = UnifiedLRUList(ComponentType.SWA, self.components, spare_partition=True)
+        for n in (a, b, c):
+            lru.insert_mru(n)
+        lru.spare(a)
+        lru.insert_after(a, other)
+        self.assertTrue(lru.is_spared(other))
+
+        def order():
+            return [n for n in self._lru_order(lru) if n is not lru.spared]
+
+        lru.unspare(c)
+        self.assertEqual(order(), [c, b, a, other])
+        lru.unspare(other)
+        self.assertEqual(order(), [c, b, other, a])
+        self.assertIs(lru.first_unspared(), other)
+        lru.unspare(a)
+        self.assertFalse(lru.is_spared(a))
+        self.assertEqual(order(), [c, b, other, a])
 
     def test_bounded_refresh_skips_non_included(self):
         root, [a, b, c, d] = self._build_chain([2, 2, 2, 2])
