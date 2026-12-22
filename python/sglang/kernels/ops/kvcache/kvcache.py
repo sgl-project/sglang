@@ -26,16 +26,16 @@ _WARP_THREADS = 32
 def _jit_kvcache_module(k_row_bytes: int, v_row_bytes: int, num_threads: int) -> Module:
     if num_threads == 0:
         num_threads = 32
-        # rare case. just don't optimize it
-        if k_row_bytes % num_threads != 0 or v_row_bytes % num_threads != 0:
-            return _jit_kvcache_module(k_row_bytes, v_row_bytes, num_threads)
-        k_bytes = k_row_bytes / num_threads
-        v_bytes = v_row_bytes / num_threads
-        # increase threads if row is too large
-        while k_bytes % 8 == 0 and v_bytes % 8 == 0 and (k_bytes + v_bytes) >= 64:
-            num_threads *= 2
-            k_bytes /= 2
-            v_bytes /= 2
+        if k_row_bytes % 16 == 0 and v_row_bytes % 16 == 0:
+            while num_threads > 1 and max(k_row_bytes, v_row_bytes) < num_threads * 16:
+                num_threads //= 2
+        if num_threads == 32 and k_row_bytes % 32 == 0 and v_row_bytes % 32 == 0:
+            k_bytes = k_row_bytes // num_threads
+            v_bytes = v_row_bytes // num_threads
+            while k_bytes % 8 == 0 and v_bytes % 8 == 0 and (k_bytes + v_bytes) >= 64:
+                num_threads *= 2
+                k_bytes //= 2
+                v_bytes //= 2
         logger.debug(f"Heuristic {num_threads = } for {k_row_bytes = }, {v_row_bytes}")
         return _jit_kvcache_module(k_row_bytes, v_row_bytes, num_threads)
 

@@ -234,11 +234,11 @@ struct Array : public DeviceArray<T, N> {
 
 }  // namespace details
 
-template <int64_t kBytes, int64_t kVecBytes>
+template <int64_t kBytes, int64_t kVecBytes, uint32_t kWidth = kWarpThreads>
 struct CopyTrait {
   static_assert(kBytes % kVecBytes == 0 && kBytes > 0);
   using vec_t = AlignedStorage<uint8_t, kVecBytes>;
-  static constexpr int64_t kLoopBytes = sizeof(vec_t) * kWarpThreads;
+  static constexpr int64_t kLoopBytes = sizeof(vec_t) * kWidth;
   static constexpr int64_t kLoopCount = kBytes / kLoopBytes;
   static constexpr int64_t kTailBytes = kBytes - kLoopCount * kLoopBytes;
   static constexpr int64_t kTailVecs = kTailBytes / sizeof(vec_t);
@@ -246,7 +246,7 @@ struct CopyTrait {
 
   template <typename F>
   SGL_DEVICE static void for_each(F&& f) {
-    const auto mem = tile::Memory<vec_t>::warp();
+    const auto mem = tile::Memory<vec_t>::warp(kWidth);
 #pragma unroll
     for (int64_t i = 0; i < kLoopCount; ++i) {
       f(mem, i);
@@ -280,14 +280,13 @@ struct LoadStorePattern {
     WARP_UNIFORM_32B = -32,
   };
 
-  template <int64_t kBytes, int64_t kMaxVecBytes>
+  template <int64_t kBytes, int64_t kMaxVecBytes, uint32_t kWidth = kWarpThreads>
   SGL_DEVICE_HOST static constexpr int64_t get_vec_bytes() {
-    if constexpr (kMaxVecBytes < 0) {  // best-effort warp uniform load/store
-      if constexpr (kBytes % (4 * device::kWarpThreads) != 0) {
-        // at least guarantee 128B coalesced for better performance
+    if constexpr (kMaxVecBytes < 0) {
+      if constexpr (kBytes % (4 * kWidth) != 0) {
         return std::gcd(kBytes, 4);
-      } else {  // kBytes is at least 128B coalesced
-        return std::gcd(kBytes / device::kWarpThreads, -kMaxVecBytes);
+      } else {
+        return std::gcd(kBytes / kWidth, -kMaxVecBytes);
       }
     } else {
       return std::gcd(kBytes, kMaxVecBytes);
@@ -298,17 +297,19 @@ struct LoadStorePattern {
 template <
     int64_t kBytes,
     int64_t kMaxVecBytes = LoadStorePattern::MAX_GMEM,
-    int64_t kVecBytes = LoadStorePattern::get_vec_bytes<kBytes, kMaxVecBytes>()>
+    uint32_t kWidth = kWarpThreads,
+    int64_t kVecBytes = LoadStorePattern::get_vec_bytes<kBytes, kMaxVecBytes, kWidth>()>
 SGL_DEVICE auto load_bytes(const void* src) {
-  return CopyTrait<kBytes, kVecBytes>::load(src);
+  return CopyTrait<kBytes, kVecBytes, kWidth>::load(src);
 }
 
 template <
     int64_t kBytes,
     int64_t kMaxVecBytes = LoadStorePattern::MAX_GMEM,
-    int64_t kVecBytes = LoadStorePattern::get_vec_bytes<kBytes, kMaxVecBytes>()>
+    uint32_t kWidth = kWarpThreads,
+    int64_t kVecBytes = LoadStorePattern::get_vec_bytes<kBytes, kMaxVecBytes, kWidth>()>
 SGL_DEVICE void store_bytes(void* dst, const auto& result) {
-  return CopyTrait<kBytes, kVecBytes>::store(dst, result);
+  return CopyTrait<kBytes, kVecBytes, kWidth>::store(dst, result);
 }
 
 }  // namespace device::warp

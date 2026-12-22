@@ -44,22 +44,23 @@ struct StoreKVCacheParams {
 template <int64_t kKBytes, int64_t kVBytes, uint32_t kNumThreads, bool kUsePDL, typename TLoc>
 __global__ void store_kvcache_kernel(const __grid_constant__ StoreKVCacheParams params) {
   using namespace device;
-  static_assert(kNumThreads % kWarpThreads == 0, "TODO: support sub-warp copy for small items");
-  constexpr uint32_t kNumSplit = kNumThreads / kWarpThreads;
-  // Integer division below would silently drop the remainder of every row.
+  constexpr bool kSubWarp = kNumThreads < kWarpThreads;
+  static_assert(
+      kSubWarp ? host::is_pow2(kNumThreads) : (kNumThreads % kWarpThreads == 0),
+      "kNumThreads must be a power-of-2 sub-warp size or a multiple of warp size");
+  constexpr uint32_t kGroupThreads = kSubWarp ? kNumThreads : kWarpThreads;
+  constexpr uint32_t kNumSplit = kSubWarp ? 1u : (kNumThreads / kWarpThreads);
+  constexpr uint32_t kItemsPerWarp = kWarpThreads / kGroupThreads;
   static_assert(kKBytes % kNumSplit == 0 && kVBytes % kNumSplit == 0, "the split must divide both rows exactly");
   constexpr uint32_t kKSplitBytes = static_cast<uint32_t>(kKBytes) / kNumSplit;
   constexpr uint32_t kVSplitBytes = static_cast<uint32_t>(kVBytes) / kNumSplit;
 
   const auto warp_id = blockIdx.x * blockDim.y + threadIdx.y;
-  const auto item_id = warp_id / kNumSplit;
-  const auto split_id = warp_id % kNumSplit;
+  const auto item_id = kSubWarp ? (warp_id * kItemsPerWarp + threadIdx.x / kGroupThreads) : (warp_id / kNumSplit);
+  const auto split_id = kSubWarp ? 0u : (warp_id % kNumSplit);
 
-  const auto& [
-    k_input, v_input, k_cache, v_cache, indices, // ptr
-    stride_k, stride_v, stride_k_cache, stride_v_cache, stride_indices, batch_size, // size
-    size_limit, reserved_skip_index // bounds and reserved sink
-  ] = params;
+  const auto& [k_input, v_input, k_cache, v_cache, indices, stride_k, stride_v, stride_k_cache, stride_v_cache, stride_indices, batch_size, size_limit, reserved_skip_index] =
+      params;
   if (item_id >= batch_size) return;
 
   PDLWaitPrimary<kUsePDL>();
@@ -68,16 +69,16 @@ __global__ void store_kvcache_kernel(const __grid_constant__ StoreKVCacheParams 
   const auto v_src = pointer::offset(v_input, item_id * stride_v, split_id * kVSplitBytes);
 
   using enum warp::LoadStorePattern::type;
-  const auto k = warp::load_bytes<kKSplitBytes, WARP_UNIFORM_16B>(k_src);
-  const auto v = warp::load_bytes<kVSplitBytes, WARP_UNIFORM_16B>(v_src);
+  const auto k = warp::load_bytes<kKSplitBytes, WARP_UNIFORM_16B, kGroupThreads>(k_src);
+  const auto v = warp::load_bytes<kVSplitBytes, WARP_UNIFORM_16B, kGroupThreads>(v_src);
 
   PDLTriggerSecondary<kUsePDL>();
   assert(index >= 0 && index < size_limit);
   if (index != reserved_skip_index) {
     const auto k_dst = pointer::offset(k_cache, index * stride_k_cache, split_id * kKSplitBytes);
     const auto v_dst = pointer::offset(v_cache, index * stride_v_cache, split_id * kVSplitBytes);
-    warp::store_bytes<kKSplitBytes, WARP_UNIFORM_16B>(k_dst, k);
-    warp::store_bytes<kVSplitBytes, WARP_UNIFORM_16B>(v_dst, v);
+    warp::store_bytes<kKSplitBytes, WARP_UNIFORM_16B, kGroupThreads>(k_dst, k);
+    warp::store_bytes<kVSplitBytes, WARP_UNIFORM_16B, kGroupThreads>(v_dst, v);
   }
 }
 
@@ -105,12 +106,11 @@ struct StoreKVCacheKernel {
 
     using device::warp::LoadStorePattern;
     using enum LoadStorePattern::type;
-    // Feed get_vec_bytes the SPLIT width, i.e. the exact value the kernel hands
-    // to load_bytes -- the full row can resolve to a narrower vector and would
-    // then under-constrain the strides.
-    constexpr uint32_t kNumSplit = kNumThreads / device::kWarpThreads;
-    constexpr int64_t kAlignK = LoadStorePattern::get_vec_bytes<kKBytes / kNumSplit, WARP_UNIFORM_16B>();
-    constexpr int64_t kAlignV = LoadStorePattern::get_vec_bytes<kVBytes / kNumSplit, WARP_UNIFORM_16B>();
+    constexpr bool kSubWarp = kNumThreads < device::kWarpThreads;
+    constexpr uint32_t kGroupThreads = kSubWarp ? kNumThreads : device::kWarpThreads;
+    constexpr uint32_t kNumSplit = kSubWarp ? 1u : (kNumThreads / device::kWarpThreads);
+    constexpr int64_t kAlignK = LoadStorePattern::get_vec_bytes<kKBytes / kNumSplit, WARP_UNIFORM_16B, kGroupThreads>();
+    constexpr int64_t kAlignV = LoadStorePattern::get_vec_bytes<kVBytes / kNumSplit, WARP_UNIFORM_16B, kGroupThreads>();
 
     TensorMatcher({B, DK})  //
         .with_strides({-1, 1})
@@ -167,7 +167,8 @@ struct StoreKVCacheKernel {
     };
 
     const auto kernel = idx_dtype.is_type<int32_t>() ? store_kernel<int32_t> : store_kernel<int64_t>;
-    const auto total_warps = batch_size * kNumSplit;
+    const auto total_warps =
+        kSubWarp ? div_ceil(batch_size, device::kWarpThreads / kGroupThreads) : (batch_size * kNumSplit);
     const auto num_warps = [&] {
       const auto sm_count = runtime::get_sm_count(device.device_id);
 #pragma unroll
