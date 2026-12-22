@@ -100,13 +100,13 @@ export const config = (() => {
 
     // Strategy-specific parameters
     if (strategyArray.includes('dp')) {
-      cmd += ` \\\n  --attn-dp-size 8`;
+      cmd += ` \\\n  --attn-dp-size ${tpValue}`;
       if (hardware === 'b300') {
         cmd += ` \\\n  --cuda-graph-max-bs-decode 256`;
       }
     }
     if (strategyArray.includes('ep')) {
-      cmd += ` \\\n  --ep 8`;
+      cmd += ` \\\n  --ep ${tpValue}`;
     }
     if (strategyArray.includes('mtp')) {
       cmd += ` \\\n  --speculative-algorithm EAGLE \\\n  --speculative-num-steps 3 \\\n  --speculative-eagle-topk 1 \\\n  --speculative-num-draft-tokens 4`;
