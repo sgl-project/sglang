@@ -15,6 +15,10 @@ from sglang.srt.managers.scheduler_components.batch_result_processor import (
 from sglang.srt.managers.scheduler_components.request_list import KeyedReqList, ListKind
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+from sglang.srt.mem_cache.decode_tracking import (
+    can_cache_finished_state,
+    settle_decode_tracking,
+)
 from sglang.srt.mem_cache.unified_cache.components.mamba import MambaComponent
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
@@ -99,51 +103,46 @@ class TestMambaNoBufferTruncatedDonate(unittest.TestCase):
         must not donate post-generation live state under a truncated prompt key."""
         processor = _make_processor(supports_mamba=True)
         req = _make_req(prompt_len=8, committed_len=16, reasoning_tokens=8)
-        result = GenerationBatchResult(
-            logits_output=LogitsProcessorOutput(next_token_logits=None),
-            next_token_ids=torch.tensor([99]),
-            num_correct_drafts_per_req_cpu=None,
-        )
         with get_context().override_server_args(strip_thinking_cache=True):
             self.assertEqual(req.owned_kv_len(), 8)
-            self.assertFalse(processor._mamba_can_cache_finished_req(req, result, 0))
+            self.assertFalse(can_cache_finished_state(processor.tree_cache, req))
+
+            req.finished_reason = MagicMock()
+            self.assertFalse(
+                settle_decode_tracking(
+                    processor.tree_cache,
+                    req,
+                    SimpleNamespace(decode_tracking=None),
+                    0,
+                    verify=None,
+                )
+            )
+            self.assertTrue(req.skip_radix_cache_insert)
 
     def test_no_buffer_prompt_only_pd_rejects_truncated_non_spec_req(self):
         processor = _make_processor(supports_mamba=True)
         req = _make_req(prompt_len=8, committed_len=14, reasoning_tokens=0)
-        result = GenerationBatchResult(
-            logits_output=LogitsProcessorOutput(next_token_logits=None),
-            next_token_ids=torch.tensor([99]),
-            num_correct_drafts_per_req_cpu=None,
-        )
         with get_context().override_server_args(
             disaggregation_decode_radix_cache_prompt_only=True
         ):
             self.assertEqual(req.owned_kv_len(), 8)
-            self.assertFalse(processor._mamba_can_cache_finished_req(req, result, 0))
+            self.assertFalse(can_cache_finished_state(processor.tree_cache, req))
 
     def test_no_buffer_untruncated_and_extra_buffer_allowed(self):
         processor = _make_processor(supports_mamba=True)
-        result = GenerationBatchResult(
-            logits_output=LogitsProcessorOutput(next_token_logits=None),
-            next_token_ids=torch.tensor([99]),
-            num_correct_drafts_per_req_cpu=None,
-        )
         req_untruncated = _make_req(prompt_len=8, committed_len=8, reasoning_tokens=1)
         req_extra = _make_req(
             prompt_len=8, committed_len=16, reasoning_tokens=8, extra_buffer=True
         )
         with get_context().override_server_args(strip_thinking_cache=True):
             self.assertTrue(
-                processor._mamba_can_cache_finished_req(req_untruncated, result, 0)
+                can_cache_finished_state(processor.tree_cache, req_untruncated)
             )
-            self.assertTrue(
-                processor._mamba_can_cache_finished_req(req_extra, result, 0)
-            )
+            self.assertTrue(can_cache_finished_state(processor.tree_cache, req_extra))
 
     def test_mixed_prefill_finish_sets_skip_radix_cache_insert(self):
         """A decoding request finishing inside process_batch_result_prefill must
-        also honor _mamba_can_cache_finished_req."""
+        also veto publication of a truncated live state."""
         released = []
         processor = _make_processor(
             supports_mamba=True,
