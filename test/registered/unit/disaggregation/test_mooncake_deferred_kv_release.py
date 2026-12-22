@@ -47,6 +47,7 @@ def _manager(
     manager.customized_info_enabled = False
     manager.exchange_aux_item_lens = False
     manager.enable_deferred_decode_kv_release = enabled
+    manager.enable_room_queue_sharding = False
     manager.request_status = {} if status is None else {ROOM: status}
     manager._deferred_ack_targets = {}
     manager._deferred_ack_poisoned_rooms = set()

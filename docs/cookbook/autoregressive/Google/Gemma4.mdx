@@ -4,10 +4,13 @@ metatags:
     description: "Deploy Gemma 4 with SGLang - Google's next-generation open models with MoE variants and multimodal support for text, vision, and audio."
 tag: NEW
 modalities: [text]
-capabilities: [vlm, mllm, vqa, video-understanding]
+capabilities: [vlm, mllm, vqa, video-understanding, moe, reasoning, tool-calling]
 ---
 
-import { Gemma4Deployment } from '/src/snippets/autoregressive/gemma4-deployment.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=video-understanding">Video Understanding</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/google/gemma4.jsx";
 
 ## 1. Model Introduction
 
@@ -103,7 +106,7 @@ The Gemma 4 series offers models in various sizes and architectures, optimized f
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform and model variant.
 
-<Gemma4Deployment />
+<Deployment config={config} />
 
 The **E2B + BMG** configuration serves text on one Intel Arc Pro B70 with the Intel XPU attention backend and decode graphs. Use an [Intel XPU installation](/docs/hardware-platforms/xpu). This configuration uses `--language-model-only` to omit the vision/audio encoders and rejects image, video, and audio requests. For multimodal requests, omit that flag and use `--attention-backend triton` for bidirectional image attention.
 
@@ -112,6 +115,20 @@ The **E2B + BMG** configuration serves text on one Intel Arc Pro B70 with the In
 - SGLang automatically selects the Triton attention backend for Gemma 4 models (required for bidirectional image-token attention during prefill).
 - **Attention backend on Blackwell (B200/sm100)**: SGLang defaults to the `trtllm_mha` backend on sm100, which is fastest for text but applies *causal* attention to image tokens. For multimodal (image) workloads on B200, pass `--attention-backend triton` to restore bidirectional image-token attention and full vision quality. Text-only and audio workloads are unaffected by the default.
 - **Attention backend on Intel XPU (BMG)**: for the 12B, 26B-A4B and 31B models (`use_bidirectional_attention: "vision"`), `--attention-backend intel_xpu` gives image tokens bidirectional attention within each image on the sliding-window layers, while full-attention layers stay causal, as in Hugging Face; E2B and E4B keep image tokens causal. The sgl-kernel-xpu mask has no sliding-window variant, so it applies only while the longest sequence in the prefill batch, counting its cached prefix, fits in the 1024-token window; otherwise image tokens fall back to causal attention for the whole batch. A short image request batched with a long prompt, or sent after a long chat history, loses it too. For document and OCR workloads, `--mm-process-config '{"image":{"max_soft_tokens":560}}'` keeps a single image with a short prompt inside the window; 1120 does not.
+- **Online FP8 on Intel XPU (BMG)**: 26B-A4B runs on two Arc Pro B-Series cards (TP=2) with `--quantization fp8`. Keep the vision and audio towers in BF16 with `SGLANG_FP8_IGNORED_LAYERS`; without it the server fails at startup.
+
+  ```bash
+  SGLANG_FP8_IGNORED_LAYERS=vision_tower,embed_vision,audio_tower,embed_audio \
+  sglang serve --model-path google/gemma-4-26B-A4B-it \
+    --tp 2 \
+    --reasoning-parser gemma4 \
+    --tool-call-parser gemma4 \
+    --device xpu \
+    --attention-backend intel_xpu \
+    --quantization fp8 \
+    --mem-fraction-static 0.75 \
+    --host 0.0.0.0 --port 30000
+  ```
 - **Gemma 4 26B-A4B on B200**: Use `--mem-fraction-static 0.75` to leave workspace headroom for the Triton MoE path.
 - For the 26B-A4B MoE model, consider `--tp 2` for high-throughput workloads.
 - **Speculative Decoding (MTP)**: Each Gemma 4 variant ships with a paired `*-assistant` draft model that enables NEXTN multi-token prediction. Enable it via the selector above, or pass `--speculative-algorithm NEXTN --speculative-draft-model-path google/gemma-4-<variant>-it-assistant --speculative-num-steps 5 --speculative-num-draft-tokens 6 --speculative-eagle-topk 1`. MTP can significantly reduce latency for interactive use cases. The 26B-A4B MoE model requires `--tp 2` when MTP is enabled.
@@ -1544,6 +1561,7 @@ The command above uses sgl-eval. Historical scores from other harnesses are not 
 ```json Config
 {"Overall-Art and Design": {"num": 120, "acc": 0.717}, "Art": {"num": 30, "acc": 0.733}, "Art_Theory": {"num": 30, "acc": 0.833}, "Design": {"num": 30, "acc": 0.867}, "Music": {"num": 30, "acc": 0.433}, "Overall-Business": {"num": 150, "acc": 0.493}, "Accounting": {"num": 30, "acc": 0.533}, "Economics": {"num": 30, "acc": 0.533}, "Finance": {"num": 30, "acc": 0.333}, "Manage": {"num": 30, "acc": 0.5}, "Marketing": {"num": 30, "acc": 0.567}, "Overall-Science": {"num": 150, "acc": 0.473}, "Biology": {"num": 30, "acc": 0.633}, "Chemistry": {"num": 30, "acc": 0.367}, "Geography": {"num": 30, "acc": 0.533}, "Math": {"num": 30, "acc": 0.267}, "Physics": {"num": 30, "acc": 0.567}, "Overall-Health and Medicine": {"num": 150, "acc": 0.62}, "Basic_Medical_Science": {"num": 30, "acc": 0.767}, "Clinical_Medicine": {"num": 30, "acc": 0.533}, "Diagnostics_and_Laboratory_Medicine": {"num": 30, "acc": 0.433}, "Pharmacy": {"num": 30, "acc": 0.7}, "Public_Health": {"num": 30, "acc": 0.667}, "Overall-Humanities and Social Science": {"num": 120, "acc": 0.758}, "History": {"num": 30, "acc": 0.8}, "Literature": {"num": 30, "acc": 0.833}, "Sociology": {"num": 30, "acc": 0.733}, "Psychology": {"num": 30, "acc": 0.667}, "Overall-Tech and Engineering": {"num": 210, "acc": 0.376}, "Agriculture": {"num": 30, "acc": 0.633}, "Architecture_and_Engineering": {"num": 30, "acc": 0.367}, "Computer_Science": {"num": 30, "acc": 0.533}, "Electronics": {"num": 30, "acc": 0.167}, "Energy_and_Power": {"num": 30, "acc": 0.367}, "Materials": {"num": 30, "acc": 0.367}, "Mechanical_Engineering": {"num": 30, "acc": 0.2}, "Overall": {"num": 900, "acc": 0.549}}
 ```
+</details>
 
 #### ASR
 
@@ -1691,5 +1709,3 @@ prefill logits (final) tensor([-2.1133,  1.2656, -7.4766,  ..., -2.1523, -2.2012
        device='cuda:0', dtype=torch.float16)
 ....
 ```
-
-</details>
