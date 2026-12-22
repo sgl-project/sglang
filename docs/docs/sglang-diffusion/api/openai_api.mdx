@@ -30,11 +30,11 @@ SERVER_ARGS=(
 sglang serve "${SERVER_ARGS[@]}"
 ```
 
-- **--model-path**: Path to the model or model ID.
-- **--served-model-name**: Stable model name exposed by the serving APIs. It defaults to `--model-id` when set, otherwise `--model-path`.
-- **--port**: HTTP port to listen on (default: `30000`).
-- **--api-key**: Require `Authorization: Bearer <key>` on every endpoint except the health, readiness, and metrics ones.
-- **--admin-api-key**: Unlock the admin endpoints (weight updates, LoRA loading, memory release and resume, profiling); they answer HTTP 403 until it is set. Defaults to `SGLANG_ADMIN_API_KEY`.
+- **`--model-path`**: Path to the model or model ID.
+- **`--served-model-name`**: Stable model name exposed by the serving APIs. It defaults to `--model-id` when set, otherwise `--model-path`.
+- **`--port`**: HTTP port to listen on (default: `30000`).
+- **`--api-key`**: Require `Authorization: Bearer <key>` on every endpoint except the health, readiness, and metrics ones.
+- **`--admin-api-key`**: Unlock the admin endpoints (weight updates, LoRA loading, memory release and resume, profiling). They answer HTTP 403 until it is set. Defaults to `SGLANG_ADMIN_API_KEY`.
 
 ### Served model name
 
@@ -254,7 +254,7 @@ curl -sS -X POST "http://localhost:30010/v1/images/edits" \
 Read `data[].url` from the response. A cloud storage URL can be downloaded directly;
 resolve a relative URL such as `/v1/images/<IMAGE_ID>/content` against the server address.
 
-**Endpoint:** `GET /v1/images/&#123;image_id&#125;/content`
+**Endpoint:** `GET /v1/images/{image_id}/content`
 
 **Curl Example:**
 
@@ -404,7 +404,7 @@ curl -sS -X GET "http://localhost:30010/v1/videos" \
 
 **Retrieve a video**
 
-**Endpoint:** `GET /v1/videos/&#123;video_id&#125;`
+**Endpoint:** `GET /v1/videos/{video_id}`
 
 A job is `queued` until the scheduler starts it, then `in_progress`, then
 `completed` or `failed`. `progress` estimates denoising progress and stays below
@@ -428,7 +428,7 @@ and generation. A timeout marks the job failed but does not cancel GPU work.
 On supported deployments, delete the job to request cancellation. Retrying
 generation creates another job, so retain and poll the returned ID.
 
-`DELETE /v1/videos/&#123;video_id&#125;` removes the API record and requests
+`DELETE /v1/videos/{video_id}` removes the API record and requests
 cancellation: a cancelled queued job does not start. Running jobs check at stage
 boundaries and between sampling steps, independently of progress reporting.
 All ranks of a replica stop together. If cancellation arrives during encoding or
@@ -468,7 +468,7 @@ curl -sS -X GET "http://localhost:30010/v1/videos/<VIDEO_ID>" \
 
 **Download video content**
 
-**Endpoint:** `GET /v1/videos/&#123;video_id&#125;/content`
+**Endpoint:** `GET /v1/videos/{video_id}/content`
 
 **Python Example:**
 
@@ -498,6 +498,31 @@ curl -sS -L "http://localhost:30010/v1/videos/<VIDEO_ID>/content" \
   -o output.mp4
 ```
 
+**Preview while generating**
+
+With a light decoder loaded (see
+[Light decoders](/docs/sglang-diffusion/api/cli#light-decoders)), a video request
+can set `preview_interval`. Every that many denoising steps, the server decodes
+its current estimate of the final latents with the light decoder. While the job
+runs, `GET /v1/videos/{video_id}` reports the latest preview in `preview`
+(`step`, `total_steps`, `mime_type`, `outputs`), and
+`GET /v1/videos/{video_id}/content?variant=preview` returns it: an MP4 for
+a video, a JPEG for an image, and `variant=preview_<n>` for output `n` of a
+multi-output job. The previews are dropped when the job finishes.
+
+Previews do not change the output. The denoising loop does not wait for them: a
+preview that comes due while the previous one is still being decoded or
+encoded is skipped. They travel with `progress` updates, so the same deployment
+limits apply. To decode the final output with the light decoder as well, set
+`"vae_decoder": "light"`.
+
+```bash curl
+curl -sS http://localhost:30010/v1/videos -H "Content-Type: application/json" \
+  -d '{"prompt": "A red fox trotting through fresh snow", "preview_interval": 5}'
+curl -sS -L "http://localhost:30010/v1/videos/<VIDEO_ID>/content?variant=preview" \
+  -o preview.mp4
+```
+
 ---
 
 ### Action generation (SGLang extension)
@@ -516,6 +541,17 @@ See the cookbook's [action policies](/cookbook/browse/by-modality#action) for Pi
 Praxis-1, and Motubrain 2.0 recipes, or [Cosmos3 policy and inverse dynamics](/cookbook/diffusion/Cosmos/Cosmos3#action-generation)
 for world-model action generation. Supported inputs, session behavior, and
 transports depend on the policy; consult its metadata and recipe before use.
+
+#### Action sessions
+
+For Praxis-1, set `input.observation.session_id` to a unique string per episode.
+Use the same ID for successive observations. Omitting it keeps requests stateless.
+Call `DELETE /v1/actions/sessions/{session_id}` when the episode ends.
+
+Each worker retains up to 32 sessions, evicting the least recently used first.
+`--action-session-gpu-budget-mib` optionally limits retained session tensors,
+not transient inference allocations. A failed worker forward does not advance
+the episode. Start a new episode after eviction or a worker restart.
 
 ### LoRA Management
 
@@ -565,7 +601,7 @@ image = client.images.generate(
 
 A request's list replaces the server's adapters for that request only, so list every adapter it needs, including a distilled one the server applies. Requests without `lora` keep the server's adapters, and their output is unchanged.
 
-Request adapters are always applied unmerged: a request with `{"name": "anime", "scale": 0.8}` produces the same bytes as a server started with `--lora-path <anime> --lora-scale 0.8 --lora-merge-mode dynamic`. Requests with different adapter lists never share a dynamic batch. Each adapter loads the first time a request uses it; `--max-loaded-loras` (default 8) caps how many stay in device memory, evicting the least recently used request adapter. The server's own adapters are never evicted.
+Request adapters are always applied unmerged: a request with `{"name": "anime", "scale": 0.8}` produces the same bytes as a server started with `--lora-path <anime> --lora-scale 0.8 --lora-merge-mode dynamic`. Requests with different adapter lists never share a dynamic batch. Each adapter loads the first time a request uses it; `--max-device-loras` (default 8) caps how many stay in device memory, evicting the least recently used request adapter. The server's own adapters are never evicted.
 
 Combinations the server rejects:
 
@@ -736,7 +772,7 @@ curl -sS -X GET "http://localhost:30010/v1/list_loras"
 Notes:
 - If LoRA is not enabled for the current pipeline, the server will return an error.
 - `num_lora_layers_with_weights` counts only layers that have LoRA weights applied for the active adapter.
-- `request_adapters` lists the adapters loaded for per-request LoRA, least recently used first, and `max_loaded_loras` the cap on loaded adapters.
+- `request_adapters` lists the adapters loaded for per-request LoRA, least recently used first, and `max_device_loras` the cap on loaded adapters.
 
 ### Example: Switching LoRAs
 

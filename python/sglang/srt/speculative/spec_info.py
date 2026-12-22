@@ -6,8 +6,9 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Type, Union
 
 import torch
 
-from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.runtime_context import get_spec as get_spec_config
+from sglang.srt.speculative.dfly_validation import dfly_targets_hy4_flash
 from sglang.srt.speculative.spec_registry import (
     _RESERVED_ALIASES,
     CustomSpecAlgo,
@@ -67,6 +68,8 @@ class SpeculativeAlgorithm(Enum):
         if name is None:
             return cls.NONE
         upper = name.upper()
+        if upper == "DSPINE":
+            return cls.DFLASH
         try:
             return cls[upper]
         except KeyError:
@@ -193,6 +196,10 @@ class SpeculativeAlgorithm(Enum):
         (per-request verify lengths); gates the token-bucket-keyed verify
         graphs in the decode cuda graph runner."""
         return self.is_dflash_family()
+
+    def supports_watermark_block_verify(self) -> bool:
+        """Whether this algorithm supports both Gumbel and SynthID block verification."""
+        return self.is_dflash()
 
     def supports_sampling_barrier(self) -> bool:
         # Whether verify() calls the sampling barrier. Needs a GPU draft phase to
@@ -367,7 +374,6 @@ class SpeculativeAlgorithm(Enum):
     def create_worker(
         self, server_args: ServerArgs
     ) -> Optional[Union[Type[BaseSpecWorker], Type[TpModelWorker], Type[NGRAMWorker]]]:
-
         cfg = resolving_view(server_args)
         assert not self.is_none(), (
             "Cannot create worker for NONE speculative algorithm."
@@ -380,14 +386,32 @@ class SpeculativeAlgorithm(Enum):
         if self.is_dflash():
             # V2 worker drives both overlap and non-overlap (scheduler runs it
             # synchronously when overlap is disabled), same as EAGLE.
+            from sglang.srt.hf_transformers import get_config
+            from sglang.srt.speculative.dflash_utils import is_dmtp_draft_config
             from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 
+            draft_hf_config = get_config(
+                cfg.speculative_draft_model_path,
+                trust_remote_code=cfg.trust_remote_code,
+                revision=cfg.speculative_draft_model_revision,
+            )
+            if is_dmtp_draft_config(draft_hf_config):
+                from sglang.srt.speculative.dmtp_worker import DMTPWorkerV2
+
+                return DMTPWorkerV2
             return DFlashWorkerV2
 
         if self.is_dfly():
-            from sglang.srt.speculative.dfly_worker_v2 import DFlyWorkerV2
+            from sglang.srt.speculative.dfly_worker_v2 import (
+                DFlyWorkerV2,
+                HY4DFlyWorkerV2,
+            )
 
-            return DFlyWorkerV2
+            if dfly_targets_hy4_flash(
+                model_config_of(server_args).hf_config.architectures
+            ):
+                return DFlyWorkerV2
+            return HY4DFlyWorkerV2
 
         if self.is_uno():
             from sglang.srt.speculative.uno_worker_v2 import UnoWorkerV2
@@ -395,7 +419,6 @@ class SpeculativeAlgorithm(Enum):
             return UnoWorkerV2
 
         if self.is_dspark():
-            from sglang.srt.arg_groups.model_override_base import model_config_of
             from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 
             if model_config_of(server_args).hf_config.architectures in [
