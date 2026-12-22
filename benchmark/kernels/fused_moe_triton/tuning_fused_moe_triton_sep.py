@@ -961,12 +961,14 @@ def main(args: argparse.Namespace):
         model_path=args.model, tp_size=args.tp_size, ep_size=args.ep_size
     )
 
+    use_fp8_w8a8 = args.dtype == "fp8_w8a8"
     model_config = get_model_config(
         args.model,
         args.tp_size,
         args.ep_size,
         args.disable_shared_experts_fusion,
         args.topk_ids_dir,
+        refine_hy4_fp8_blocks=use_fp8_w8a8,
     )
 
     E = model_config["num_experts"]
@@ -978,7 +980,6 @@ def main(args: argparse.Namespace):
     block_shape = model_config["block_shape"]
     w2_block_shape = model_config.get("w2_block_shape")
 
-    use_fp8_w8a8 = args.dtype == "fp8_w8a8"
     use_int8_w8a8 = args.dtype == "int8_w8a8"
     use_int8_w8a16 = args.dtype == "int8_w8a16"
     use_int4_w4a16 = args.dtype == "int4_w4a16"

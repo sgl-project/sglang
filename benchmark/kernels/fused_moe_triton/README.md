@@ -18,6 +18,10 @@ A unified tool for tuning the `fused_moe_triton` kernel. Adapted from [vllm's be
 #### 2. `tuning_fused_moe_triton_sep.py`
 A specialized tool for separate kernel tuning, optimizing the first and second MoE kernels independently with TMA (Tensor Memory Accelerator) support.
 
+For Hy4-Flash block-FP8 with `--dtype fp8_w8a8` and `--ep-size 1`, both tuners
+match serving's separate up and down scale grids when a TP shard splits a
+checkpoint block. The vLLM comparison benchmark still uses the checkpoint grid.
+
 ### Usage Examples
 
 #### Basic TP Mode Tuning

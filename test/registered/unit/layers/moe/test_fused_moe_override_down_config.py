@@ -150,7 +150,9 @@ class TestHy4FlashTunerModelConfig(CustomTestCase):
         common_utils = _load_tuner_common_utils()
         hf_cfg = self._make_config(routed_expert_hidden_size=1536)
         with mock.patch.object(common_utils, "get_config", return_value=hf_cfg):
-            mc = common_utils.get_model_config("tencent/Hy4-flash-FP8", tp_size=4)
+            mc = common_utils.get_model_config(
+                "tencent/Hy4-flash-FP8", tp_size=4, refine_hy4_fp8_blocks=True
+            )
 
         self.assertEqual(mc["num_experts"], 512)
         self.assertEqual(mc["topk"], 16)
@@ -165,12 +167,19 @@ class TestHy4FlashTunerModelConfig(CustomTestCase):
         self.assertEqual(mc["num_layers"], 42)
         self.assertEqual(mc["dense_layers"], 1)
 
-    def test_hy4_flash_tp8_refines_fp8_block_shapes(self):
+    def test_hy4_flash_tp8_refines_fp8_block_shapes_only_with_opt_in(self):
         common_utils = _load_tuner_common_utils()
         hf_cfg = self._make_config(routed_expert_hidden_size=1536)
         with mock.patch.object(common_utils, "get_config", return_value=hf_cfg):
-            mc = common_utils.get_model_config("tencent/Hy4-flash-FP8", tp_size=8)
+            default_mc = common_utils.get_model_config(
+                "tencent/Hy4-flash-FP8", tp_size=8
+            )
+            mc = common_utils.get_model_config(
+                "tencent/Hy4-flash-FP8", tp_size=8, refine_hy4_fp8_blocks=True
+            )
 
+        self.assertEqual(default_mc["block_shape"], [128, 128])
+        self.assertIsNone(default_mc["w2_block_shape"])
         self.assertEqual(mc["shard_intermediate_size"], 384)
         self.assertEqual(
             common_utils.get_config_n(mc["shard_intermediate_size"], True, False), 192
@@ -178,34 +187,49 @@ class TestHy4FlashTunerModelConfig(CustomTestCase):
         self.assertEqual(mc["block_shape"], [64, 128])
         self.assertEqual(mc["w2_block_shape"], [128, 64])
 
-    def test_block_refinement_skips_non_fp8_and_blockwise_tail_models(self):
+    def test_block_refinement_skips_non_fp8_checkpoint(self):
         common_utils = _load_tuner_common_utils()
         non_fp8_cfg = self._make_config(routed_expert_hidden_size=1536)
         non_fp8_cfg.quantization_config["quant_method"] = "compressed-tensors"
         with mock.patch.object(common_utils, "get_config", return_value=non_fp8_cfg):
-            mc = common_utils.get_model_config("tencent/Hy4-flash-FP8", tp_size=8)
+            mc = common_utils.get_model_config(
+                "tencent/Hy4-flash-FP8", tp_size=8, refine_hy4_fp8_blocks=True
+            )
         self.assertEqual(mc["block_shape"], [128, 128])
         self.assertIsNone(mc["w2_block_shape"])
 
-        bailing_cfg = SimpleNamespace(
-            architectures=["BailingMoeV3ForCausalLM"],
+    def test_block_refinement_skips_other_fp8_models(self):
+        common_utils = _load_tuner_common_utils()
+        other_cfg = SimpleNamespace(
+            architectures=["Qwen3MoeForCausalLM"],
             hidden_size=2048,
-            num_experts=256,
+            num_experts=128,
             num_experts_per_tok=8,
-            moe_intermediate_size=1536,
-            num_hidden_layers=32,
+            moe_intermediate_size=768,
             quantization_config={
                 "quant_method": "fp8",
                 "weight_block_size": [128, 128],
             },
         )
-        with (
-            mock.patch.object(common_utils, "get_config", return_value=bailing_cfg),
-            mock.patch.object(common_utils, "is_hip", return_value=False),
-        ):
-            mc_bailing = common_utils.get_model_config("inclusionAI/Ling", tp_size=8)
-        self.assertEqual(mc_bailing["block_shape"], [128, 128])
-        self.assertIsNone(mc_bailing["w2_block_shape"])
+        with mock.patch.object(common_utils, "get_config", return_value=other_cfg):
+            mc = common_utils.get_model_config(
+                "Qwen/Qwen3-30B-A3B-FP8", tp_size=8, refine_hy4_fp8_blocks=True
+            )
+        self.assertEqual(mc["block_shape"], [128, 128])
+        self.assertIsNone(mc["w2_block_shape"])
+
+    def test_block_refinement_skips_expert_parallelism(self):
+        common_utils = _load_tuner_common_utils()
+        hf_cfg = self._make_config()
+        with mock.patch.object(common_utils, "get_config", return_value=hf_cfg):
+            mc = common_utils.get_model_config(
+                "tencent/Hy4-flash-FP8",
+                tp_size=16,
+                ep_size=2,
+                refine_hy4_fp8_blocks=True,
+            )
+        self.assertEqual(mc["block_shape"], [128, 128])
+        self.assertIsNone(mc["w2_block_shape"])
 
     def test_hy4_flash_without_latent_falls_back_to_hidden_size(self):
         common_utils = _load_tuner_common_utils()

@@ -52,14 +52,11 @@ def get_moe_swiglu_limit(architecture: str, config) -> Optional[float]:
 def _tp_refined_triton_moe_block_sizes(
     block_shape: Optional[List[int]],
     quant_method: Optional[str],
-    architecture: str,
     intermediate_size: int,
     tp_size: int,
-    ep_size: int,
     hidden_size: int,
 ) -> Optional[Tuple[List[int], List[int]]]:
-    """Match `Fp8MoEMethod._tp_weight_block_sizes` on the Triton runner when a
-    TP shard splits serialized block-FP8 weights (e.g. Hy4-Flash-FP8 at TP8)."""
+    """Refine the Hy4-Flash Triton scale grids when TP splits a checkpoint block."""
     if (
         quant_method != "fp8"
         or block_shape is None
@@ -68,14 +65,9 @@ def _tp_refined_triton_moe_block_sizes(
         or block_shape[1] <= 0
     ):
         return None
-    # BailingMoeV3 enables `allow_fp8_blockwise_tail` on CUDA with ep_size=1,
-    # keeping the unrefined checkpoint block grid at runtime.
-    if architecture == "BailingMoeV3ForCausalLM" and not is_hip() and ep_size == 1:
-        return None
     block_n, block_k = block_shape
-    moe_tp_size = tp_size // ep_size
-    shard = intermediate_size // moe_tp_size
-    if shard % block_n == 0 and (moe_tp_size == 1 or shard % block_k == 0):
+    shard = intermediate_size // tp_size
+    if shard % block_n == 0 and (tp_size == 1 or shard % block_k == 0):
         return None
     if any(
         size % block
@@ -96,6 +88,8 @@ def get_model_config(
     ep_size: int = 1,
     disable_shared_experts_fusion: bool = False,
     topk_ids_dir: str = None,
+    *,
+    refine_hy4_fp8_blocks: bool = False,
 ) -> Dict:
     config = get_config(model_name, trust_remote_code=True)
     architecture = config.architectures[0]
@@ -281,17 +275,17 @@ def get_model_config(
         block_shape = [128, 128]
 
     w2_block_shape = None
-    refined_blocks = _tp_refined_triton_moe_block_sizes(
-        block_shape,
-        quant_method,
-        architecture,
-        intermediate_size,
-        tp_size,
-        ep_size,
-        hidden_size,
-    )
-    if refined_blocks is not None:
-        block_shape, w2_block_shape = refined_blocks
+    # Shared callers with a single scale grid still need the checkpoint shape.
+    if (
+        refine_hy4_fp8_blocks
+        and architecture == "HYV4FlashForConditionalGeneration"
+        and ep_size == 1
+    ):
+        refined_blocks = _tp_refined_triton_moe_block_sizes(
+            block_shape, quant_method, intermediate_size, tp_size, hidden_size
+        )
+        if refined_blocks is not None:
+            block_shape, w2_block_shape = refined_blocks
 
     # text_config may not carry torch_dtype; fall back to bf16.
     torch_dtype = getattr(config, "torch_dtype", None) or torch.bfloat16
