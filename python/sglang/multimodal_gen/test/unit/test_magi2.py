@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 import contextlib
 import json
+import os
 import tempfile
 import unittest
+from itertools import product
 from types import SimpleNamespace
 from unittest import mock
 
@@ -10,6 +12,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.multimodal_gen.configs.models.dits.magi2 import (
+    Magi2PreviewArchConfig,
+    Magi2RefinerArchConfig,
+)
 from sglang.multimodal_gen.configs.models.encoders.magi2 import (
     Magi2TextEncoderArchConfig,
 )
@@ -37,6 +43,7 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_loader import 
 )
 from sglang.multimodal_gen.runtime.models.dits import magi2_preview
 from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
+    MAGI2_COORD_COLUMNS,
     MAGI2_MODALITY_AUDIO,
     MAGI2_MODALITY_TEXT,
     MAGI2_MODALITY_VIDEO,
@@ -45,6 +52,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     Magi2ModalityRMSNorm,
     Magi2PostAdapter,
     Magi2PreAdapter,
+    Magi2SegmentLayout,
     apply_partial_rope,
     local_row_range,
     modality_runs,
@@ -71,6 +79,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_refiner import (
     build_mask_mod,
     cached_block_mask,
 )
+from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import pad_time_replicate
 from sglang.multimodal_gen.runtime.pipelines.magi2 import Magi2Pipeline
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
@@ -96,7 +105,28 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     build_timesteps,
 )
 from sglang.multimodal_gen.runtime.server_args import set_global_server_args
-from sglang.multimodal_gen.runtime.warmup_request_builder import lighten_warmup_req
+from sglang.multimodal_gen.runtime.warmup.request_builder import lighten_warmup_req
+
+
+class TestTurboVAEPadTimeReplicate(unittest.TestCase):
+    def test_matches_explicit_padding(self):
+        for t, kernel_t, dtype, contiguous in product(
+            (1, 2, 5), (1, 3, 5), (torch.float32, torch.bfloat16), (True, False)
+        ):
+            with self.subTest(
+                t=t, kernel_t=kernel_t, dtype=dtype, contiguous=contiguous
+            ):
+                x = torch.randn(2, t + 1, 3, 4, 5, dtype=dtype)[:, :t].transpose(1, 2)
+                if contiguous:
+                    x = x.contiguous()
+                out = pad_time_replicate(x, kernel_t)
+                if kernel_t == 1:
+                    self.assertIs(out, x)
+                    continue
+                pad = (kernel_t - 1) // 2
+                left = x[:, :, :1].repeat(1, 1, pad, 1, 1)
+                right = x[:, :, -1:].repeat(1, 1, pad, 1, 1)
+                self.assertTrue(torch.equal(out, torch.cat([left, x, right], dim=2)))
 
 
 class TestPerTokenTimesteps(unittest.TestCase):
@@ -303,6 +333,50 @@ class TestMagi2FourierRope(unittest.TestCase):
         rope = Magi2FourierRope(NUM_BANDS)
         embedding = rope(magi2_coords.video_coords(latent_shape=(1, 1, 1)))
         self.assertTrue(torch.isfinite(embedding).all())
+
+    def test_the_adapter_reuses_the_projection_across_steps(self):
+        """Slicing the coords in the caller makes a fresh view per step, which no
+        object-keyed cache can hit; the adapter passes the range instead."""
+        from types import SimpleNamespace
+
+        config = SimpleNamespace(
+            residual_stream_dim=8,
+            time_channel_dim=0,
+            video_in_channels=4,
+            audio_in_channels=2,
+            text_in_channels=3,
+            rope_bands=NUM_BANDS,
+        )
+        adapter = Magi2PreAdapter(config)
+        layout = Magi2SegmentLayout(
+            total_tokens=4,
+            video_index=torch.tensor([0, 1]),
+            audio_index=torch.tensor([2]),
+            text_index=torch.tensor([3]),
+            modality_ids=torch.tensor([0, 0, 1, 2]),
+            cu_seqlens=torch.tensor([0, 4], dtype=torch.int32),
+            max_seqlen=4,
+            video_latent_thw=(1, 2, 1),
+        )
+        inputs = dict(
+            video=torch.randn(2, 4),
+            audio=torch.randn(1, 2),
+            text=torch.randn(1, 3),
+            layout=layout,
+            coords=torch.randn(4, MAGI2_COORD_COLUMNS),
+            timestep=torch.zeros(1),
+        )
+        with torch.no_grad():
+            _, first = adapter(**inputs)
+            _, second = adapter(**inputs)
+        self.assertIs(second, first)
+
+    def test_a_parameter_built_under_inference_mode_still_caches(self):
+        """An inference tensor has no version counter; reading one unguarded raises."""
+        with torch.inference_mode():
+            rope = Magi2FourierRope(NUM_BANDS)
+            coords = magi2_coords.text_coords(num_tokens=3)
+            self.assertIs(rope(coords), rope(coords))
 
 
 class TestApplyPartialRope(unittest.TestCase):
@@ -742,6 +816,23 @@ class TestBlockMaskWidth(unittest.TestCase):
         mask = cached_block_mask(grid=grid, device=torch.device("cpu"))
         self.assertEqual(mask.kv_indices.shape[-1], grid.num_tiles)
 
+    def test_pure_padding_tiles_are_pruned(self):
+        device = torch.device("cpu")
+        # 256 video tokens, five tail tokens, then a mixed tile and two pure pad tiles.
+        grid = _grid(5, 379)
+        keep = cached_block_mask(grid=grid, device=device).to_dense()[0, 0].bool()
+        self.assertEqual(tuple(keep.shape), (5, 5))
+        self.assertFalse(keep[:, 3:].any())
+        self.assertTrue(keep[3:, 0].all())
+        self.assertFalse(keep[3:, 1:].any())
+
+        positions = torch.arange(grid.num_valid_tokens)
+        required = build_mask_mod(grid=grid, device=device)(
+            None, None, positions[:, None], positions[None, :]
+        )
+        kept = keep[positions[:, None] // 128, positions[None, :] // 128]
+        self.assertTrue(kept[required].all())
+
 
 class TestCompileRegions(unittest.TestCase):
     def test_preview_compiles_whole_blocks_only(self):
@@ -879,6 +970,107 @@ def _unbiased_scores(router, tokens):
         router.num_heads, router.num_experts, router.head_dim
     )
     return torch.einsum("thd,hed->the", tokens.float(), gate.float()).sigmoid()
+
+
+class TestMagi2PipelineGroups(unittest.TestCase):
+    def test_explicit_counts_reduce_to_a_divisor(self):
+        from sglang.multimodal_gen import envs
+        from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
+            resolve_pipeline_groups,
+        )
+
+        try:
+            for requested, local_heads, want in (
+                (0, 6, 1),
+                (1, 6, 1),
+                (2, 6, 2),
+                (5, 6, 3),
+                (6, 6, 6),
+                (4, 3, 3),
+                (2, 1, 1),
+            ):
+                envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS = requested
+                self.assertEqual(
+                    resolve_pipeline_groups(
+                        local_heads=local_heads, preferred=4, group=None
+                    ),
+                    want,
+                    f"requested={requested} local_heads={local_heads}",
+                )
+        finally:
+            # The module resolves this lazily; a restore would shadow the getter.
+            del envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
+
+    def test_a_group_spanning_hosts_is_not_one_nvlink_domain(self):
+        """Two ranks on each of two hosts report distinct ids, but NVML here sees
+        neither peer: uniqueness alone must not pass the group off as one host's."""
+        from sglang.multimodal_gen.runtime.models.dits.magi2_moe import _peer_devices
+
+        def peers(rows):
+            # Each row is (physical device id, host tag).
+            return [torch.tensor(row, dtype=torch.int64) for row in rows]
+
+        self.assertEqual(_peer_devices(peers([[0, 7], [1, 7]])), [0, 1])
+        self.assertEqual(_peer_devices(peers([[0, 7], [1, 7], [2, 9], [3, 9]])), [])
+        self.assertEqual(_peer_devices(peers([[0, 7], [2, 7], [0, 7]])), [])
+
+    def test_no_devices_reads_as_not_nvlink(self):
+        """An empty handle list has no pair to check, so the probe would say yes."""
+        from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
+            _peers_are_nvlink,
+        )
+
+        asked = []
+
+        def always_full(devices):
+            asked.append(devices)
+            return True
+
+        peers = [torch.tensor(row, dtype=torch.int64) for row in ([0, 7], [1, 9])]
+        self.assertFalse(_peers_are_nvlink(peers, always_full))
+        self.assertEqual(asked, [])
+
+
+class TestMagi2WeightDerivedCaches(unittest.TestCase):
+    def test_the_update_hook_clears_a_sink_attention_at_its_real_nesting(self):
+        """The block owns ``attention.attn``, so a hook that guesses another path
+        leaves every sink cache serving the previous checkpoint."""
+        from sglang.multimodal_gen.runtime.models.dits.magi2_preview import (
+            Magi2PreviewDiT,
+        )
+
+        class Attention(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.attn = Magi2SinkAttention(
+                    num_heads=2, head_dim=8, sink_token_num=1
+                )
+                self.rope = Magi2FourierRope(NUM_BANDS)
+
+        class Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.attention = Attention()
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.blocks = nn.ModuleList([Block()])
+                self.pre_adapter = nn.Module()
+                self.pre_adapter.rope = Magi2FourierRope(NUM_BANDS)
+
+        model = Model()
+        attention = model.blocks[0].attention.attn
+        attention._impl = object()
+        attention._group_impls = ((), [])
+        coords = magi2_coords.text_coords(num_tokens=3)
+        model.pre_adapter.rope._cache[coords] = ("fingerprint", coords)
+
+        Magi2PreviewDiT.refresh_weight_derived_caches(model, weights_path=None)
+
+        self.assertIsNone(attention._impl)
+        self.assertIsNone(attention._group_impls)
+        self.assertEqual(len(model.pre_adapter.rope._cache), 0)
 
 
 class TestMagi2MoERouterSelection(unittest.TestCase):
@@ -1432,6 +1624,206 @@ class TestSyntheticWarmup(unittest.TestCase):
         server_args.pipeline_class_name = None
         req = Req(sampling_params=Magi2SamplingParams(prompt="x"))
         self.assertIsNone(lighten_warmup_req(server_args, req))
+
+
+def _checkpoint_shapes_for(arch) -> dict[str, tuple[int, ...]]:
+    """The tensor shapes a MAGI-2 DiT checkpoint built for ``arch`` has (keys the
+    structure check reads only)."""
+    hidden, head_dim, heads = arch.hidden_size, arch.head_dim, arch.num_attention_heads
+    kv_heads = getattr(arch, "num_query_groups", heads)
+    moe = hasattr(arch, "moe_num_heads")
+    ffn = arch.dense_intermediate_size if moe else arch.ffn_hidden_size
+    shapes = {}
+    for i in range(arch.num_layers):
+        mods = arch.num_modality if i in arch.mm_layers else 1
+        p = f"block.layers.{i}."
+        shapes[p + "attention.linear_qkv.weight"] = (
+            mods * (heads + 2 * kv_heads) * head_dim,
+            hidden,
+        )
+        shapes[p + "attention.pre_norm.weight"] = (mods * hidden,)
+        shapes[p + "attention.q_norm.weight"] = (mods * head_dim,)
+        shapes[p + "attention.linear_g.weight"] = (mods * heads, hidden)
+        if moe:
+            shapes[p + "attention.sinks"] = (arch.sink_token_num, heads)
+            shapes[p + "mhc_bias_pre_attn"] = (arch.num_stream,)
+        if i in arch.mm_layers or not moe:
+            shapes[p + "mlp.down_proj.weight"] = (mods * hidden, ffn)
+        else:
+            shapes[p + "mlp.moe_mlp.W_gate"] = (
+                arch.moe_num_heads * arch.moe_num_experts,
+                hidden // arch.moe_num_heads,
+                arch.moe_expert_intermediate_size,
+            )
+            shapes[p + "mlp.shared_expert_fc1.weight"] = (
+                2 * arch.moe_shared_expert_intermediate_size,
+                hidden,
+            )
+            shapes[p + "mlp.modality_specific_shared_expert_fc1.weight"] = (
+                2 * arch.num_modality * arch.moe_modality_expert_intermediate_size,
+                hidden,
+            )
+    stream = arch.residual_stream_dim
+    shapes["pre_adapter.video_embedder.weight"] = (stream, arch.video_in_channels)
+    shapes["pre_adapter.audio_embedder.weight"] = (stream, arch.audio_in_channels)
+    shapes["pre_adapter.text_embedder.weight"] = (stream, arch.text_in_channels)
+    shapes["pre_adapter.rope.bands"] = (arch.rope_bands,)
+    return shapes
+
+
+def _small_preview_arch():
+    return Magi2PreviewArchConfig(
+        num_layers=6,
+        hidden_size=512,
+        num_attention_heads=4,
+        num_stream=2,
+        mm_layers=(0, 5),
+        dense_intermediate_size=1024,
+        moe_num_heads=4,
+        moe_num_experts=16,
+        moe_expert_intermediate_size=320,
+        moe_shared_expert_intermediate_size=256,
+        moe_modality_expert_intermediate_size=192,
+        sink_token_num=2,
+    )
+
+
+class TestArchMatchesCheckpoint(unittest.TestCase):
+    """The loader checks the arch config against the checkpoint's shapes, so a
+    structure change fails at load naming the field instead of building a model
+    that half-loads or computes with the wrong sizes."""
+
+    def _archs(self):
+        return {
+            "preview": Magi2PreviewArchConfig(),
+            "refiner": Magi2RefinerArchConfig(),
+            "small preview": _small_preview_arch(),
+        }
+
+    def test_shapes_give_back_every_structure_field(self):
+        for name, arch in self._archs().items():
+            with self.subTest(arch=name):
+                inferred = magi2_loader.infer_magi2_arch(_checkpoint_shapes_for(arch))
+                for field, value in inferred.items():
+                    if hasattr(arch, field):
+                        self.assertEqual(
+                            magi2_loader._as_tuple(getattr(arch, field)),
+                            magi2_loader._as_tuple(value),
+                            field,
+                        )
+
+    def test_mismatch_names_each_field(self):
+        checkpoint = _checkpoint_shapes_for(_small_preview_arch())
+        arch = _small_preview_arch()
+        arch.moe_num_experts = 32
+        arch.mm_layers = (0, 1, 4, 5)
+        with mock.patch.object(
+            magi2_loader, "_checkpoint_shapes", return_value=checkpoint
+        ):
+            with self.assertRaises(ValueError) as caught:
+                magi2_loader.check_magi2_arch(arch, "/ckpt")
+        message = str(caught.exception)
+        self.assertIn("moe_num_experts: config 32, checkpoint 16", message)
+        self.assertIn("mm_layers: config (0, 1, 4, 5), checkpoint (0, 5)", message)
+
+    def test_shapes_come_from_safetensors_headers(self):
+        from safetensors.torch import save_file
+
+        with tempfile.TemporaryDirectory() as ckpt:
+            save_file(
+                {"a": torch.zeros(3, 5), "b": torch.zeros(7)},
+                os.path.join(ckpt, "model.safetensors"),
+            )
+            self.assertEqual(
+                magi2_loader._checkpoint_shapes(ckpt), {"a": (3, 5), "b": (7,)}
+            )
+
+
+class TestStageInvariants(unittest.TestCase):
+    """fps, audio alignment and RoPE constants are written for the preview's
+    strides; other strides must fail at startup instead of decoding wrong."""
+
+    def test_shipped_configs_hold(self):
+        Magi2PipelineConfig().check_stage_invariants()
+
+    def test_changed_strides_are_named(self):
+        cases = {
+            "preview temporal stride": (
+                lambda c: setattr(c.dit_config.arch_config, "vae_stride", (4, 16, 16)),
+                ["MAGI2_PREVIEW_FPS", "AUDIO_TIME_COMPRESSION"],
+            ),
+            "VAE spatial compression": (
+                lambda c: setattr(c.vae_config.arch_config, "scale_factor_spatial", 8),
+                ["spatial vae_stride"],
+            ),
+            "rotary span": (
+                lambda c: setattr(c.refiner_dit_config.arch_config, "rotary_dim", 64),
+                ["rotary_dim"],
+            ),
+        }
+        for name, (change, expected) in cases.items():
+            with self.subTest(change=name):
+                config = Magi2PipelineConfig()
+                change(config)
+                with self.assertRaises(ValueError) as caught:
+                    config.check_stage_invariants()
+                for text in expected:
+                    self.assertIn(text, str(caught.exception))
+
+
+class TestKernelEntryGuards(unittest.TestCase):
+    """Shapes the fused kernels cannot cover fall back or raise before launch."""
+
+    def test_router_falls_back_for_unsupported_head_dim_or_expert_count(self):
+        from sglang.kernels.ops.diffusion.routing.magi2_route_triton import (
+            magi2_route_tokens,
+        )
+
+        for dim, experts in ((32, 16), (64, 24)):
+            with self.subTest(dim=dim, experts=experts):
+                tokens = torch.zeros(4, 2, dim, dtype=torch.bfloat16)
+                gate3 = torch.zeros(3, 2 * experts, dim, dtype=torch.bfloat16)
+                self.assertIsNone(
+                    magi2_route_tokens(tokens, gate3, None, 2, 1.0, True, 1e-12)
+                )
+
+
+class TestGuidanceOffPipeline(unittest.TestCase):
+    """A pipeline config without guidance (a distilled checkpoint) must serve
+    requests whose sampling params still carry a guidance scale above 1."""
+
+    def test_no_guidance_pipeline_clears_the_cfg_flag(self):
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
+            DenoisingStage,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.encoding import (
+            Magi2TextEncodingStage,
+        )
+
+        stage = Magi2TextEncodingStage(
+            text_encoder=None, tokenizer=None, tokenizer_kwargs={}, skip_layer=0
+        )
+        batch = SimpleNamespace(
+            prompt="a cat on a sofa",
+            negative_prompt="blurry",
+            negative_prompt_embeds=[],
+            do_classifier_free_guidance=True,
+            extra={"magi2_ref_patch_counts": []},
+        )
+        server_args = SimpleNamespace(
+            pipeline_config=SimpleNamespace(should_use_guidance=False)
+        )
+        with mock.patch.object(
+            stage, "_encode_and_share", return_value=[torch.zeros(3, 4)]
+        ) as encode:
+            stage.forward(batch, server_args)
+
+        encode.assert_called_once_with(["a cat on a sofa"])
+        self.assertFalse(batch.do_classifier_free_guidance)
+        self.assertEqual(batch.negative_prompt_embeds, [])
+        # the denoise stage's negative-prompt check then accepts the request
+        validator = DenoisingStage._get_negative_prompt_embeds_validator(None, batch)
+        self.assertTrue(validator(batch.negative_prompt_embeds))
 
 
 if __name__ == "__main__":

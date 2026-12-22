@@ -19,6 +19,9 @@ from sglang.multimodal_gen.configs.sample.ideogram import Ideogram4SamplingParam
 from sglang.multimodal_gen.configs.sample.longcat_image import (
     LongCatImageSamplingParams,
 )
+from sglang.multimodal_gen.configs.sample.ming_image import (
+    MingImageLayerSamplingParams,
+)
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.entrypoints.openai import image_api
 from sglang.multimodal_gen.runtime.entrypoints.openai.image_api import (
@@ -85,6 +88,52 @@ def test_image_edits_forwards_request_options(monkeypatch):
             data={"cache_dit_params": "not json"},
         )
         assert response.status_code == 422
+
+
+@pytest.mark.parametrize("route", ["generations", "edits"])
+@pytest.mark.parametrize(
+    "params_cls,sent,expected",
+    [
+        (SamplingParams, None, "cuda"),
+        (MingImageLayerSamplingParams, None, "cpu"),
+        (MingImageLayerSamplingParams, "cuda", "cuda"),
+    ],
+)
+def test_image_generator_device_default_is_model_owned(
+    monkeypatch, route, params_cls, sent, expected
+):
+    monkeypatch.setattr(
+        image_api,
+        "get_global_server_args",
+        lambda: SimpleNamespace(input_save_path=None, output_path=None),
+    )
+    monkeypatch.setattr(image_api, "resolve_sampling_params_cls", lambda _: params_cls)
+    monkeypatch.setattr(image_api, "maybe_enhance_prompt", AsyncMock(return_value="p"))
+    captured = {}
+
+    def capture(request_id, **kwargs):
+        captured.update(kwargs)
+        raise HTTPException(status_code=400, detail="captured before inference")
+
+    monkeypatch.setattr(image_api, "_build_request_sampling_params", capture)
+    app = FastAPI()
+    app.include_router(image_api.router)
+    fields = {"prompt": "p", "response_format": "b64_json"}
+    if sent is not None:
+        fields["generator_device"] = sent
+    with TestClient(app) as client:
+        if route == "generations":
+            response = client.post("/v1/images/generations", json=fields)
+        else:
+            image = BytesIO()
+            Image.new("RGB", (16, 16)).save(image, format="PNG")
+            response = client.post(
+                "/v1/images/edits",
+                data=fields,
+                files={"image": ("reference.png", image.getvalue(), "image/png")},
+            )
+    assert response.json()["detail"] == "captured before inference"
+    assert captured["generator_device"] == expected
 
 
 def test_image_edits_rejects_a_mask():

@@ -26,29 +26,33 @@ from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
+from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
 from sglang.srt.layers.quantization.quark.quark import QuarkConfig
+from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_v2 import DeepseekV3ForCausalLM
 from sglang.srt.models.kimi_vl_moonvit import MLP2, tpool_patch_merger
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.mm_utils import (
     concat_or_single,
     materialize_multimodal_features,
-    run_dp_sharded_mrope_vision_model,
+    run_dp_sharded_vision_model_on_items,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_exec,
     get_mm,
+    should_skip_vision_tower,
 )
-from sglang.srt.utils import is_cuda, is_npu
+from sglang.srt.utils import is_cuda, is_npu, is_sail
 
 logger = logging.getLogger(__name__)
 
@@ -636,6 +640,7 @@ def _fused_moe_text_config(hf_config):
 
 class KimiK25ForConditionalGeneration(nn.Module):
     supports_cuda_vmm_feature_transport = True
+    vision_weight_prefixes = ("vision_tower.", "mm_projector.")
 
     # Support nvidia/Kimi-K2.5-NVFP4 naming: language_model.layers.*.
     # Ref: HF config.json for nvidia/Kimi-K2.5-NVFP4
@@ -673,33 +678,45 @@ class KimiK25ForConditionalGeneration(nn.Module):
         self.config = config
         self.quant_config = quant_config
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
-        # Create vision tower
-        self.vision_tower = MoonViT3dPretrainedModel(
-            config.vision_config,
-            use_data_parallel=self.use_data_parallel,
-            quant_config=(
-                quant_config if isinstance(quant_config, ModelSlimConfig) else None
-            ),
-            prefix="vision_tower",
-        )
-        # Create mm projector
-        self.mm_projector = K2VLMultiModalProjector(config.vision_config)
+        if should_skip_vision_tower(config):
+            self.vision_tower = None
+            self.mm_projector = None
+        else:
+            # Create vision tower
+            self.vision_tower = MoonViT3dPretrainedModel(
+                config.vision_config,
+                use_data_parallel=self.use_data_parallel,
+                quant_config=(
+                    quant_config if isinstance(quant_config, ModelSlimConfig) else None
+                ),
+                prefix="vision_tower",
+            )
+            # Create mm projector
+            self.mm_projector = K2VLMultiModalProjector(config.vision_config)
 
         self.language_model = None
         if not config.encoder_only:
+            # ModelSlim / Quark quant configs match layers by the checkpoint's
+            # full names, so the language model must carry the same prefix.
+            # SAIL's MXFP4 and W8A8-INT8 configs follow the same convention.
+            prefix_config = (ModelSlimConfig, QuarkConfig)
+            if is_sail():
+                prefix_config += (Mxfp4Config, W8A8Int8Config)
             self.language_model = DeepseekV3ForCausalLM(
                 config.text_config,
                 quant_config,
                 prefix=(
-                    "language_model"
-                    if isinstance(quant_config, (ModelSlimConfig, QuarkConfig))
-                    else ""
+                    "language_model" if isinstance(quant_config, prefix_config) else ""
                 ),
             )
 
         # Ensure that the dtype of the vision_tower and mm_projector matches that of the language_model.
         # This solves the dtype mismatch issue when using device_map="auto" and torch_dtype.
-        if self.language_model is not None and hasattr(self.language_model, "dtype"):
+        if (
+            self.vision_tower is not None
+            and self.language_model is not None
+            and hasattr(self.language_model, "dtype")
+        ):
             target_dtype = self.language_model.dtype
             self.vision_tower = self.vision_tower.to(dtype=target_dtype)
             self.mm_projector = self.mm_projector.to(dtype=target_dtype)
@@ -718,6 +735,7 @@ class KimiK25ForConditionalGeneration(nn.Module):
         super().__setattr__(name, value)
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        require_vision_tower(self.vision_tower, type(self).__name__)
         device = self.vision_tower.device
         target_dtype = self.vision_tower.patch_embed.proj.weight.dtype
         image_grid_thws = []
@@ -733,8 +751,8 @@ class KimiK25ForConditionalGeneration(nn.Module):
 
             CUDA IPC features are intentionally reconstructed after the image
             assignment.  Each image therefore crosses the tokenizer/scheduler
-            boundary once instead of once per TP rank. Unused ranks keep their
-            lease until request cleanup so cache eviction can re-run the encoder.
+            boundary once instead of once per TP rank. The other ranks release
+            their lease once it is encoded; a re-run of the encoder stays on its rank.
             """
             device_index = device.index
             if device.type == "cuda" and device_index is None:
@@ -757,9 +775,9 @@ class KimiK25ForConditionalGeneration(nn.Module):
             )
 
         if self.use_data_parallel:
-            image_embeds = run_dp_sharded_mrope_vision_model(
+            image_embeds = run_dp_sharded_vision_model_on_items(
+                items,
                 self.vision_tower,
-                None,
                 grid_thws.tolist(),
                 # MoonViT3d uses 2D RoPE and returns packed patch embeddings.
                 # Its grid metadata is a positional argument, unlike Kimi-VL.
@@ -863,13 +881,13 @@ class KimiK25ForConditionalGeneration(nn.Module):
 
         vision_params = (
             None
-            if self.config.language_only
+            if self.config.language_only or self.vision_tower is None
             else dict(self.named_parameters(remove_duplicate=False))
         )
 
         def stream_language_weights():
             for name, loaded_weight in weights:
-                if "vision_tower" in name or "mm_projector" in name:
+                if name.startswith(self.vision_weight_prefixes):
                     if vision_params is None:
                         continue
                     vname = (

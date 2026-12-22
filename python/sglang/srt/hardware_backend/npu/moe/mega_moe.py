@@ -8,6 +8,10 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.runtime_context import get_buffer, get_resources
+from sglang.srt.utils.device import is_npu
+
+if is_npu():
+    from sgl_kernel_npu.operators.data_move import format_cast
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
@@ -102,8 +106,6 @@ def prepare_mega_moe_arch22_weights(
     if config is None or not config.uses_fused_op:
         return False
 
-    import torch_npu
-
     from sglang.srt.hardware_backend.npu.utils import NPUACLFormat, is_npu_arch35
 
     if is_npu_arch35():
@@ -114,10 +116,12 @@ def prepare_mega_moe_arch22_weights(
     name = f"_mega_moe_{prefix}_weights"
     previous = getattr(layer, name, None)
     experts = []
-    for expert in weight.unbind(0):
-        expert = torch_npu.npu_format_cast(
-            expert.contiguous(), int(NPUACLFormat.ACL_FORMAT_FRACTAL_NZ)
-        )
+    for source_expert in weight.unbind(0):
+        # A contiguous expert view can still share the full stack's storage.
+        # Give format_cast an expert-sized base for its NZ allocation.
+        expert = weight.new_empty(source_expert.shape)
+        expert.copy_(source_expert)
+        expert = format_cast(expert, int(NPUACLFormat.ACL_FORMAT_FRACTAL_NZ))
         if packed_int4:
             expert = expert.view(torch.int32)
         experts.append(expert)

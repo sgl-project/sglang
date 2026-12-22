@@ -10,6 +10,7 @@ import pickle
 import unittest
 from array import array
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import torch
@@ -40,8 +41,11 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.multi_tokenizer_mixin import (
     _send_output_to_tokenizer_workers,
 )
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.scheduler_components.batch_result_processor import (
+    SchedulerBatchResultProcessor,
+)
 from sglang.srt.managers.scheduler_components.logprob_result_processor import (
     SchedulerLogprobResultProcessor,
 )
@@ -60,7 +64,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.json_response import dumps_json
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 # Synthetic per-position top-k rows (k=2). The leading None mirrors the first
 # prompt position, which has no top logprobs.
@@ -106,6 +110,28 @@ def _add_logprob_meta_info(state: ReqState, top_logprobs_num: int = 2) -> dict:
         finished=False,
     )
     return meta_info
+
+
+def _convert_logprobs(
+    meta_info,
+    state,
+    recv_obj,
+    *,
+    finished,
+    top_logprobs_num=2,
+    token_ids_logprob=None,
+    index=0,
+):
+    return _TokenizerManagerStub().convert_logprob_style(
+        meta_info,
+        state,
+        top_logprobs_num=top_logprobs_num,
+        token_ids_logprob=token_ids_logprob,
+        return_text_in_logprobs=False,
+        recv_obj=recv_obj,
+        recv_obj_index=index,
+        finished=finished,
+    )
 
 
 class TestFlatAssembly(CustomTestCase):
@@ -415,15 +441,26 @@ class TestSchedulerFlatAssembly(CustomTestCase):
             return_flat_raw_top_logprobs=flat,
         )
 
-    def _run_prefill(self, req: Req, chunk_sizes, finish: bool = True) -> None:
+    def _run_prefill(
+        self, req: Req, chunk_sizes, finish: bool = True, spans=()
+    ) -> None:
+        """Prefill ``req`` in chunks of ``chunk_sizes``; the chunks numbered in
+        ``spans`` give the request's top logprobs as the ``[rows, k]`` CPU
+        spans ``finalize_input_logprobs`` keeps for a flat request, the rest
+        as rows."""
         processor = _make_logprob_processor()
         token_logprobs = [row[0] for row in _SCHED_VAL_ROWS]
         pt = 0
         for chunk_idx, size in enumerate(chunk_sizes):
+            val = _SCHED_VAL_ROWS[pt : pt + size]
+            idx = _SCHED_IDX_ROWS[pt : pt + size]
+            if chunk_idx in spans:
+                val = [torch.tensor(val, dtype=torch.float32)]
+                idx = [torch.tensor(idx, dtype=torch.int32)]
             output = SimpleNamespace(
                 input_token_logprobs=tuple(token_logprobs[pt : pt + size]),
-                input_top_logprobs_val=[_SCHED_VAL_ROWS[pt : pt + size]],
-                input_top_logprobs_idx=[_SCHED_IDX_ROWS[pt : pt + size]],
+                input_top_logprobs_val=[val],
+                input_top_logprobs_idx=[idx],
             )
             if req.logprob.input_candidate_selector is not None:
                 output.input_top_logprobs_weights = [[_SCHED_WEIGHTS[pt : pt + size]]]
@@ -486,23 +523,81 @@ class TestSchedulerFlatAssembly(CustomTestCase):
         self.assertEqual(weights.dtype, np.float32)
         np.testing.assert_array_equal(weights, _SCHED_WEIGHTS[:-1].numpy())
 
+        # Weights short of the rows fail the length check, flat or nested.
+        for flat in (False, True):
+            req = self._make_req(flat=flat, num_tokens=3)
+            req.logprob.input_candidate_selector = object()
+            output = SimpleNamespace(
+                input_token_logprobs=(-0.5, -0.25, -0.125),
+                input_top_logprobs_val=[[torch.tensor(_SCHED_VAL_ROWS[:3])]],
+                input_top_logprobs_idx=[
+                    [torch.tensor(_SCHED_IDX_ROWS[:3], dtype=torch.int32)]
+                ],
+                input_top_logprobs_weights=[[_SCHED_WEIGHTS[:2]]],
+            )
+            with self.subTest(flat=flat), self.assertRaises(AssertionError):
+                _make_logprob_processor().add_input_logprob_return_values(
+                    0, req, output, 0, 3, last_prefill_chunk=True
+                )
+
     def test_chunked_matches_one_shot(self):
+        """Chunked prefills give the one-shot rows' arrays, whether the chunks
+        give rows, kept spans (assembled with no list per row), or a mix (which
+        falls back to the rows); a nested request reads kept spans as rows."""
         one_shot = self._make_req(flat=True)
         self._run_prefill(one_shot, [5])
-        chunked = self._make_req(flat=True)
-        self._run_prefill(chunked, [2, 2, 1])
-        np.testing.assert_array_equal(
-            one_shot.logprob.input_top_logprobs_val_flat,
-            chunked.logprob.input_top_logprobs_val_flat,
-        )
-        np.testing.assert_array_equal(
-            one_shot.logprob.input_top_logprobs_idx_flat,
-            chunked.logprob.input_top_logprobs_idx_flat,
+        for chunks, spans in (
+            ([2, 2, 1], ()),
+            ([5], (0,)),
+            ([2, 2, 1], (0, 1, 2)),
+            ([2, 2, 1], (1,)),
+        ):
+            chunked = self._make_req(flat=True)
+            with mock.patch.object(
+                SchedulerLogprobResultProcessor,
+                "_flatten_input_top_logprobs",
+                autospec=True,
+                side_effect=SchedulerLogprobResultProcessor._flatten_input_top_logprobs,
+            ) as flatten_rows:
+                self._run_prefill(chunked, chunks, spans=spans)
+            label = f"chunks={chunks} spans={spans}"
+            # Only all-span prefills skip the rows.
+            self.assertEqual(flatten_rows.called, len(spans) < len(chunks), label)
+            for name in ("input_top_logprobs_val_flat", "input_top_logprobs_idx_flat"):
+                want = getattr(one_shot.logprob, name)
+                got = getattr(chunked.logprob, name)
+                self.assertEqual(got.dtype, want.dtype, label)
+                np.testing.assert_array_equal(got, want, err_msg=label)
+            self.assertEqual(chunked.logprob.input_top_logprobs_flat_null_prefix, 1)
+            self.assertEqual(chunked.logprob.input_top_logprobs_val, [], label)
+        nested = self._make_req(flat=False)
+        self._run_prefill(nested, [2, 3], spans=(1,))
+        self.assertEqual(
+            nested.logprob.input_top_logprobs_val, [None] + _SCHED_VAL_ROWS[:-1]
         )
         self.assertEqual(
-            one_shot.logprob.input_top_logprobs_flat_null_prefix,
-            chunked.logprob.input_top_logprobs_flat_null_prefix,
+            nested.logprob.input_top_logprobs_idx, [None] + _SCHED_IDX_ROWS[:-1]
         )
+
+    def test_move_logprobs_to_cpu_keeps_flat_requests_top_logprob_spans(self):
+        # Top-logprob spans become rows, except a flat request's, which the
+        # scheduler assembles into arrays.
+        rows = [torch.tensor([[1.0], [2.0]]), torch.tensor([[3.0]])]
+        output = LogitsProcessorOutput(
+            next_token_logits=None,
+            input_top_logprobs_val=[[rows[0][:1], rows[0][1:]], [rows[1]]],
+            input_top_logprobs_idx=[[rows[0]], [rows[1]]],
+        )
+        reqs = [SimpleNamespace(return_flat_raw_top_logprobs=f) for f in (False, True)]
+        SchedulerBatchResultProcessor.move_logprobs_to_cpu(
+            None,
+            batch=SimpleNamespace(return_logprob=True, reqs=reqs),
+            logits_output=output,
+        )
+        self.assertEqual(output.input_top_logprobs_val[0], [[1.0], [2.0]])
+        self.assertEqual(output.input_top_logprobs_idx[0], [[1.0], [2.0]])
+        self.assertIs(output.input_top_logprobs_val[1][0], rows[1])
+        self.assertIs(output.input_top_logprobs_idx[1][0], rows[1])
 
 
 class TestFromArraysMatchesFromRows(CustomTestCase):
@@ -583,15 +678,8 @@ class TestTokenizerManagerLogprobs(CustomTestCase):
         )
         meta_info = {}
 
-        _TokenizerManagerStub().convert_logprob_style(
-            meta_info,
-            state,
-            top_logprobs_num=0,
-            token_ids_logprob=None,
-            return_text_in_logprobs=False,
-            recv_obj=recv_obj,
-            recv_obj_index=0,
-            finished=False,
+        _convert_logprobs(
+            meta_info, state, recv_obj, finished=False, top_logprobs_num=0
         )
 
         self.assertEqual(meta_info["input_token_logprobs"], [])
@@ -616,15 +704,8 @@ class TestTokenizerManagerLogprobs(CustomTestCase):
         )
         meta_info = {}
 
-        _TokenizerManagerStub().convert_logprob_style(
-            meta_info,
-            state,
-            top_logprobs_num=2,
-            token_ids_logprob=[42],
-            return_text_in_logprobs=False,
-            recv_obj=recv_obj,
-            recv_obj_index=0,
-            finished=True,
+        _convert_logprobs(
+            meta_info, state, recv_obj, finished=True, token_ids_logprob=[42]
         )
 
         for key in (
@@ -866,15 +947,12 @@ def _receive_batch(states, recv_obj) -> dict:
         if rid not in states:
             continue
         meta_infos[rid] = {}
-        _TokenizerManagerStub().convert_logprob_style(
+        _convert_logprobs(
             meta_infos[rid],
             states[rid],
-            top_logprobs_num=2,
-            token_ids_logprob=None,
-            return_text_in_logprobs=False,
-            recv_obj=recv_obj,
-            recv_obj_index=index,
+            recv_obj,
             finished=recv_obj.finished_reasons[index] is not None,
+            index=index,
         )
     return meta_infos
 
@@ -1306,16 +1384,7 @@ class TestCandidateWeights(_WithServerArgs):
         ):
             state = _make_state(return_logprob=True, top_logprobs_num=2, **obj_kwargs)
             meta_info = {}
-            _TokenizerManagerStub().convert_logprob_style(
-                meta_info,
-                state,
-                top_logprobs_num=2,
-                token_ids_logprob=None,
-                return_text_in_logprobs=False,
-                recv_obj=recv_obj,
-                recv_obj_index=0,
-                finished=True,
-            )
+            _convert_logprobs(meta_info, state, recv_obj, finished=True)
             self.assertEqual(
                 {key: meta_info[key] for key in meta_info if "weights" in key}, want
             )

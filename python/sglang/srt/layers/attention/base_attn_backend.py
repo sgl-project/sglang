@@ -114,6 +114,7 @@ class AttentionBackend(ABC):
     decode_attention_backend_str: Optional[str] = None
 
     supports_ragged_verify_graph: bool = False
+    supports_retained_recurrent_state: bool = False
     # Bind-time cap on the window sub-pools one runner's layers attend through.
     max_window_sub_pools: int = 1
 
@@ -121,6 +122,10 @@ class AttentionBackend(ABC):
         """The backends a wrapper runs its layers' attention through, whose
         window capacity binds in its place; none for a leaf."""
         return []
+
+    def resolve(self, forward_mode: ForwardMode) -> AttentionBackend:
+        """The full-attention backend that serves a forward in this mode."""
+        return self
 
     # Whether target verify runs correctly under decode context parallelism:
     # each rank reads its shard of the DCP-widened pages with the global causal
@@ -179,10 +184,8 @@ class AttentionBackend(ABC):
         """Whether metadata preparation has host work required on every replay."""
         return False
 
-    def glue_target_verify_metadata(self) -> str:
-        """Empty if the target verify prep may be captured into the metadata glue graph
-        (reads only runner slots and backend buffers), else the reason it may not."""
-        return "the attention backend declares no host-free target verify prep"
+    def requires_eager_metadata_for(self, forward_mode: ForwardMode) -> bool:
+        return self.requires_eager_metadata
 
     def glue_draft_metadata(self) -> str:
         """Empty if the draft prep may be captured into the metadata glue graph (host
@@ -231,6 +234,14 @@ class AttentionBackend(ABC):
         """Allocate backend-owned stable buffers before prefill capture."""
 
     supports_draft_extend_metadata_staging: bool = False
+
+    def stage_draft_extend_metadata(self, forward_batch: ForwardBatch):
+        """Fill the DRAFT_EXTEND_V2 metadata a draft chain's captured steps read,
+        once before the chain's first replay. Called only when
+        ``supports_draft_extend_metadata_staging`` holds."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not stage draft-extend metadata"
+        )
 
     def draft_extend_metadata_captured_in_graph(self) -> bool:
         """True when :py:meth:`init_forward_metadata_in_graph` fully rebuilds
@@ -482,6 +493,16 @@ class AttentionBackend(ABC):
     ):
         """Run a forward for mix."""
         raise NotImplementedError()
+
+    def low_ratio_decode_index_positions(
+        self, *, layer, positions: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """The positions whose indexer queries this backend wants projected ahead of
+        its low-ratio scoring, passed back as ``index_q`` of
+        ``forward_low_ratio_sources``. None means the backend scores its own queries,
+        which is the default and what every backend without a DeepGEMM decode path
+        does, ROCm among them."""
+        return None
 
     def get_indexer_metadata(
         self,

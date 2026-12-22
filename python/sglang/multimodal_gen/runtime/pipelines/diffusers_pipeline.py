@@ -20,10 +20,10 @@ from PIL import Image
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     resolve_diffusers_pipeline_offload,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     ComponentResidencyStrategy,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
@@ -293,11 +293,24 @@ class DiffusersExecutionStage(PipelineStage):
         if batch.num_outputs_per_prompt > 1:
             kwargs["num_images_per_prompt"] = batch.num_outputs_per_prompt
 
-        # Extra diffusers-specific kwargs
+        # Extra diffusers-specific kwargs. Validated batch values above win:
+        # diffusers_kwargs is for pipeline-specific extras and must not
+        # silently override the validated request fields.
         if batch.extra:
             diffusers_kwargs = batch.extra.get("diffusers_kwargs", {})
-            if diffusers_kwargs:
-                kwargs.update(diffusers_kwargs)
+            if isinstance(diffusers_kwargs, dict) and diffusers_kwargs:
+                ignored = []
+                for key, value in diffusers_kwargs.items():
+                    if key in kwargs:
+                        ignored.append(key)
+                    else:
+                        kwargs[key] = value
+                if ignored:
+                    logger.warning(
+                        "Ignoring diffusers_kwargs keys that duplicate "
+                        "validated request fields: %s",
+                        ", ".join(sorted(ignored)),
+                    )
 
         return kwargs
 
@@ -394,7 +407,9 @@ class DiffusersPipeline(ComposedPipelineBase):
         """
 
         original_model_path = model_path  # Keep original for custom_pipeline
-        model_path = maybe_download_model(model_path, force_diffusers_model=True)
+        model_path = maybe_download_model(
+            model_path, force_diffusers_model=True, revision=server_args.revision
+        )
         self.model_path = model_path
 
         dtype = self._get_dtype(server_args)

@@ -111,7 +111,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.utils import use_intel_amx_backend
+from sglang.srt.utils import is_device_stream_capturing, use_intel_amx_backend
 
 logger = init_logger(__name__)  # pylint: disable=invalid-name
 _QWEN_NORM_OUT = BitExactFusionGate("Qwen-Image fused norm_out", per_signature=True)
@@ -155,7 +155,13 @@ def _qwen_norm_out(
         norm_out.norm.eps,
     )
     verified = sig in _QWEN_NORM_OUT_SIGS
-    if not verified and torch.cuda.is_current_stream_capturing():
+    if not verified and (
+        (
+            hidden_states.device.type == "cuda"
+            and torch.cuda.is_current_stream_capturing()
+        )
+        or is_device_stream_capturing(hidden_states.device)
+    ):
         return (
             norm_out.norm(hidden_states) * (1 + scale)[:, None, :] + shift[:, None, :]
         )
@@ -316,6 +322,7 @@ def _qwen_modulation_cache_key(
         or torch.compiler.is_compiling()
         or is_in_breakable_cuda_graph()
         or (timestep.device.type == "cuda" and torch.cuda.is_current_stream_capturing())
+        or is_device_stream_capturing(timestep.device)
     ):
         return None
 
@@ -1534,7 +1541,13 @@ class QwenImageTransformerBlock(nn.Module):
             not nunchaku_enabled
             and dim == 3072
             and capability is not None
-            and capability.major == 10
+            and (
+                capability.major == 10
+                or (
+                    current_platform.is_cuda()
+                    and (capability.major, capability.minor) == (12, 0)
+                )
+            )
         ):
             img_fc1 = self.img_mlp.net[0].proj
             txt_fc1 = self.txt_mlp.net[0].proj
@@ -1685,6 +1698,12 @@ class QwenImageTransformerBlock(nn.Module):
 
         shift, scale, gate = mod_params.chunk(3, dim=-1)
         fc1 = mlp.net[0].proj
+        if x_bias is None and (
+            type(fc1) not in (ColumnParallelLinear, ReplicatedLinear)
+            or not isinstance(fc1.quant_method, ModelOptFp4LinearMethod)
+            or fc1.quant_method.quant_config.dynamic_input_scale
+        ):
+            return None
         result = try_fused_scale_residual_norm_scale_shift_nvfp4(
             residual,
             x,
