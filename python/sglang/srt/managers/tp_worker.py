@@ -620,6 +620,15 @@ class TpModelWorker(BaseTpWorker):
             kv_page_overhead = allocator.page_size * kv_shard_size
             if is_cp_sharded_padded():
                 kv_page_overhead = from_cp_sharded(kv_page_overhead)
+        kv_output_reserve = 0
+        # CP pads to a logical page group; its capacity is left as it is.
+        if (
+            isinstance(allocator, BaseTokenToKVPoolAllocator)
+            and not is_cp_sharded_padded()
+        ):
+            kv_output_reserve = allocator.request_length_reserve(
+                shard_size=kv_shard_size
+            )
         max_req_len, max_req_input_len = get_request_length_limits(
             self.model_config.context_len,
             kv_capacity,
@@ -629,6 +638,7 @@ class TpModelWorker(BaseTpWorker):
             num_reserved_tokens=compute_num_reserved_tokens(),
             single_token_read=single_token_read,
             kv_page_overhead=kv_page_overhead,
+            kv_output_reserve=kv_output_reserve,
         )
         if (
             is_beam_classifier

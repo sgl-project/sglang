@@ -484,6 +484,7 @@ def get_request_length_limits(
     num_reserved_tokens: int,
     single_token_read: bool = False,
     kv_page_overhead: int = 1,
+    kv_output_reserve: int = 0,
 ) -> tuple[int, int]:
     """(max_req_len, max_req_input_len): prompt + output cap, and the longest prompt (inclusive).
 
@@ -491,6 +492,9 @@ def get_request_length_limits(
     reserved tokens. General generation keeps its existing five-token margin,
     while single-token reads reserve one KV alignment page on the pool side so
     an idle fixed-pool scheduler can admit the advertised maximum.
+    `kv_output_reserve` is the pool capacity the scheduler withholds from a
+    lone request's prompt and output; general generation leaves it out of
+    max_req_len, so an accepted max_new_tokens is never lowered for memory.
     """
     max_req_len = min(context_len, kv_capacity)
     if single_token_read:
@@ -500,6 +504,7 @@ def get_request_length_limits(
             min(context_len - 1, kv_input_limit) - dllm_block_size - num_reserved_tokens
         )
     else:
+        max_req_len = min(context_len, kv_capacity - kv_output_reserve)
         max_req_input_len = max_req_len - 1 - 5 - dllm_block_size - num_reserved_tokens
     return max_req_len, max_req_input_len
 
