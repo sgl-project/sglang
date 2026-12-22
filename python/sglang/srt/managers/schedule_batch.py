@@ -204,17 +204,17 @@ def set_mamba_track_indices_from_reqs(
     # A request with no ping-pong buffer (none given yet in spec v2 verify, or
     # freed under overlap, when it may already belong to another request) has
     # no slot.
-    positions = async_h2d(
-        [
-            -1 if req.kv.mamba_next_track_idx is None else position
-            for req, position in zip(batch.reqs, track_positions)
-        ],
-        dtype=torch.int64,
-        device=mapping.device,
-    )
-    batch.mamba_track_indices = _gather_mamba_track_indices(
-        mapping, batch.req_pool_indices, positions
-    )
+    host_positions = [
+        -1 if req.kv.mamba_next_track_idx is None else position
+        for req, position in zip(batch.reqs, track_positions)
+    ]
+    positions = async_h2d(host_positions, dtype=torch.int64, device=mapping.device)
+    if min(host_positions, default=0) >= 0:
+        batch.mamba_track_indices = mapping[batch.req_pool_indices, positions]
+    else:
+        batch.mamba_track_indices = _gather_mamba_track_indices(
+            mapping, batch.req_pool_indices, positions
+        )
 
 
 def unresumable_abort_message(req: Req) -> str:

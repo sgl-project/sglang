@@ -21,7 +21,6 @@ from typing import (
 )
 
 import jinja2
-import meteorjson
 import msgspec
 import openai.types.responses as openai_responses_types
 from fastapi import Request
@@ -147,7 +146,7 @@ from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
 )
 from sglang.srt.utils import random_uuid
-from sglang.srt.utils.json_response import ORJSONResponse
+from sglang.srt.utils.json_response import ORJSONResponse, dumps_json, loads_json
 
 if TYPE_CHECKING:
     from sglang.srt.entrypoints.openai.chat_encoding_adapters import NativePrompt
@@ -200,8 +199,8 @@ def _complete_function_arguments(raw: Any) -> bool:
     if not raw.strip():
         return True
     try:
-        return isinstance(meteorjson.loads(raw), dict)
-    except meteorjson.JSONDecodeError:
+        return isinstance(loads_json(raw), dict)
+    except json.JSONDecodeError:
         return False
 
 
@@ -1886,7 +1885,7 @@ class OpenAIServingResponses(OpenAIServingChat):
     def _parse_required_tool_json(content: str) -> tuple[str, list[ToolCallItem]]:
         calls = []
         try:
-            tool_call_data = meteorjson.loads(content)
+            tool_call_data = loads_json(content)
             if isinstance(tool_call_data, dict):
                 tool_call_data = [tool_call_data]
             if isinstance(tool_call_data, list):
@@ -2507,18 +2506,18 @@ class OpenAIServingResponses(OpenAIServingChat):
         msg_type = message.get("type")
         if msg_type == "function_call":
             # Coerce ``arguments`` to a valid JSON-object string so the chat
-            # template's unconditional ``meteorjson.loads`` survives truncated or
+            # template's unconditional ``loads_json`` survives truncated or
             # dict-shaped echoes.
             raw = message.get("arguments")
             if isinstance(raw, str):
                 try:
-                    parsed = meteorjson.loads(raw) if raw else None
-                except meteorjson.JSONDecodeError:
+                    parsed = loads_json(raw) if raw else None
+                except json.JSONDecodeError:
                     parsed = None
                 if not isinstance(parsed, dict):
                     raw = "{}"
             elif isinstance(raw, dict):
-                raw = meteorjson.dumps(raw).decode("utf-8")
+                raw = dumps_json(raw).decode("utf-8")
             else:
                 raw = "{}"
             name = message.get("name")
@@ -2834,8 +2833,8 @@ class OpenAIServingResponses(OpenAIServingChat):
     @staticmethod
     def _error_from_json_response(response: ORJSONResponse) -> dict[str, str]:
         try:
-            payload = meteorjson.loads(response.body)
-        except (meteorjson.JSONDecodeError, TypeError, ValueError):
+            payload = loads_json(response.body)
+        except (TypeError, ValueError):
             return {"code": "server_error", "message": ""}
         if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
             payload = payload["error"]
@@ -2938,9 +2937,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             nonlocal sequence_number
             payload = {"type": event_type, "sequence_number": sequence_number, **fields}
             sequence_number += 1
-            return (
-                f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n"
-            )
+            return f"event: {event_type}\ndata: {dumps_json(payload).decode()}\n\n"
 
         def _update_item(item, *, done=False, status="completed"):
             nonlocal active_item, active_model
@@ -3195,7 +3192,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 if not can_call_tools:
                     yield event
                     continue
-                payload = meteorjson.loads(event.split("data: ", 1)[1])
+                payload = loads_json(event.split("data: ", 1)[1])
                 event_type = payload["type"]
                 item_type = payload.get("item", {}).get("type")
                 opens_item = event_type == "response.output_item.added"
@@ -3212,7 +3209,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         for buffered in pending:
                             if buffered.get("item", {}).get("type") == "message":
                                 buffered["item"]["phase"] = phase
-                            yield f"event: {buffered['type']}\ndata: {meteorjson.dumps(buffered).decode()}\n\n"
+                            yield f"event: {buffered['type']}\ndata: {dumps_json(buffered).decode()}\n\n"
                         pending.clear()
                 else:
                     yield event
@@ -3261,9 +3258,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     return ""
                 event_type = payload["type"]
             sequence_number += 1
-            return (
-                f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n"
-            )
+            return f"event: {event_type}\ndata: {dumps_json(payload).decode()}\n\n"
 
         initial_response = ResponsesResponse.from_request(
             request,
@@ -4658,7 +4653,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     return
                 event_type = payload["type"]
             sequence_number += 1
-            yield f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n"
+            yield f"event: {event_type}\ndata: {dumps_json(payload).decode()}\n\n"
 
         def lifecycle_response(status: str, output: list) -> ResponsesResponse:
             return ResponsesResponse.from_request(

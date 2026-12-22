@@ -151,6 +151,7 @@ from sglang.srt.hf_transformers import (
     get_tokenizer,
     get_tokenizer_from_processor,
 )
+from sglang.srt.kernel_plugins.nvidia.binding import install_megakernel_hooks
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
 from sglang.srt.layers.dp_attention import get_dp_tp_group, require_mlp_sync
@@ -4597,7 +4598,16 @@ class Scheduler(
         return not (
             is_health_check_generate_req(recv_req)
             or recv_req.session_params is not None
-            or recv_req.session_id is not None
+            # Without the session radix cache, a valid top-level ID only tags
+            # inserts and KV events. It does not change the prefix match.
+            or (
+                recv_req.session_id is not None
+                and (
+                    self.enable_session_radix_cache
+                    or not isinstance(recv_req.session_id, str)
+                    or not recv_req.session_id.strip()
+                )
+            )
             or recv_req.mm_inputs is not None
             or recv_req.input_embeds is not None
             or recv_req.positional_embed_overrides is not None
@@ -8596,6 +8606,7 @@ def run_scheduler_process(
     scheduler = None
     hit_exception = False
     try:
+        install_megakernel_hooks(server_args, gpu_id=gpu_id)
         scheduler = Scheduler(server_args, port_args)
         get_foundry_adapter().log_init_summary()
 
