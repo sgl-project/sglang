@@ -2103,7 +2103,8 @@ __global__ __launch_bounds__(256) void quant_mxfp8_dec_kernel(
     uint8_t* __restrict__ a_scale,
     uint16_t* __restrict__ out_bf16,
     int T,
-    int H) {
+    int H,
+    int64_t ldx) {
   const int tok = blockIdx.x;
   if (tok >= T) return;
   const int tid = threadIdx.x;
@@ -2115,7 +2116,7 @@ __global__ __launch_bounds__(256) void quant_mxfp8_dec_kernel(
     for (int c = tid; c < nchunks16; c += 256) out16[c] = z;
   }
   for (int g = tid; g < ng; g += 256) {
-    const u32x4* src = reinterpret_cast<const u32x4*>(x + (size_t)tok * H + g * 32);
+    const u32x4* src = reinterpret_cast<const u32x4*>(x + (size_t)tok * ldx + g * 32);
     float v[32];
     float amax = 0.f;
 #pragma unroll
@@ -3384,7 +3385,7 @@ struct K3A8W4MoE {
     auto V_ = SymbolicSize{"num_valid"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
-    TensorMatcher({T_, H_}).with_dtype<bf16_t>().with_device(device_).verify(x);
+    TensorMatcher({T_, H_}).with_strides({-1, 1}).with_dtype<bf16_t>().with_device(device_).verify(x);
     TensorMatcher({T_, H_}).with_dtype<uint8_t>().with_device(device_).verify(a_fp8);
     TensorMatcher({T_, HG_}).with_dtype<uint8_t>().with_device(device_).verify(a_scale);
     TensorMatcher({E_, N2_, HP_}).with_dtype<uint8_t>().with_device(device_).verify(w13);
@@ -3403,6 +3404,7 @@ struct K3A8W4MoE {
     const int I = static_cast<int>(IP_.unwrap() * 2);
     const int E = static_cast<int>(E_.unwrap());
     RuntimeCheck(H == 3584 && I == 384, "fused_decode_a8w4 requires H=3584, I=384");
+    RuntimeCheck(x.stride(0) % 8 == 0, "x row stride must be 16-byte aligned");
     RuntimeCheck(N2_.unwrap() == 2 * I && HG_.unwrap() * 32 == H && HP_.unwrap() * 2 == H, "H/I packing");
     RuntimeCheck(GP_.unwrap() == 16 && EN2_.unwrap() == E_.unwrap() * N2_.unwrap() && EH_.unwrap() == E_.unwrap() * H, "scale shapes");
     RuntimeCheck(K_.unwrap() == 16 && E <= 1024, "topk=16, E<=1024");
@@ -3410,6 +3412,7 @@ struct K3A8W4MoE {
     RuntimeCheck(SW_.unwrap() == 0 || SW_.unwrap() >= B_.unwrap() * 16, "sorted_wts size");
     if (T == 0) return;
 
+    const int64_t ldx = x.stride(0);
     const auto stream = LaunchKernel::resolve_device(device_.unwrap());
     if (out_already_zeroed) {
       hipLaunchKernelGGL(
@@ -3423,7 +3426,8 @@ struct K3A8W4MoE {
           static_cast<uint8_t*>(a_scale.data_ptr()),
           static_cast<uint16_t*>(out.data_ptr()),
           T,
-          H);
+          H,
+          ldx);
     } else {
       hipLaunchKernelGGL(
           (k3_a8w4::quant_mxfp8_dec_kernel<true>),
@@ -3436,7 +3440,8 @@ struct K3A8W4MoE {
           static_cast<uint8_t*>(a_scale.data_ptr()),
           static_cast<uint16_t*>(out.data_ptr()),
           T,
-          H);
+          H,
+          ldx);
     }
 
     k3_a8w4::FusedDecParams p{};

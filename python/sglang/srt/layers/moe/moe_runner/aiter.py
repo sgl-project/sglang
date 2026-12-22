@@ -350,6 +350,7 @@ class AiterRunnerCore(MoeRunnerCore):
         if (
             is_gfx95
             and self.config.activation == "situ"
+            and quant_info.quant_type == AiterQuantType.PER_1X32
             and not self.config.no_combine
             and not quant_info.doweight_stage1
             and quant_info.b13 is None
@@ -360,8 +361,13 @@ class AiterRunnerCore(MoeRunnerCore):
             and quant_info.intermediate_pad == 0
             and a1_scale is None
             and quant_info.a2_scale is None
+            and quant_info.w13_scale is not None
+            and quant_info.w2_scale is not None
+            and quant_info.w13_weight.element_size() == 1
+            and quant_info.w2_weight.element_size() == 1
             and runner_input.hidden_states.dtype == torch.bfloat16
-            and runner_input.hidden_states.is_contiguous()
+            and runner_input.hidden_states.stride(-1) == 1
+            and runner_input.hidden_states.stride(0) % 8 == 0
             and runner_input.output_dtype in (None, torch.bfloat16)
             and 36 <= runner_input.hidden_states.shape[0] <= 640
             and runner_input.hidden_states.shape[1] == 3584
@@ -378,9 +384,10 @@ class AiterRunnerCore(MoeRunnerCore):
             from aiter import dtypes as _aiter_dtypes
             from aiter.ops.flydsl.moe_common import GateMode as _GateMode
 
-            if (
-                extra.get("gate_mode") == _GateMode.INTERLEAVE.value
-                and extra.get("quant_dtype_a") == _aiter_dtypes.fp8
+            _q_a = extra.get("quant_dtype_a")
+            if extra.get("gate_mode") == _GateMode.INTERLEAVE.value and (
+                _q_a == _aiter_dtypes.fp8
+                or (_q_a is None and get_bool_env_var("AITER_SITUV2_A8W4", "false"))
             ):
                 from sglang.kernels.ops.moe.k3_a8w4_gfx950 import (
                     k3_fused_decode_a8w4_moe,
