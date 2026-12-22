@@ -410,7 +410,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
             scheduler
         )
         manager = LoRAManager.__new__(LoRAManager)
-        manager.max_loras_per_batch = 5
+        manager.max_device_loras = 5
         manager.num_pinned_loras = 0
         scheduler.tp_worker.model_runner.lora_manager = manager
 
@@ -521,6 +521,7 @@ class TestDecodePreallocQueueRebootstrapPayload(unittest.TestCase):
             skip_special_tokens=True,
             spaces_between_special_tokens=True,
             no_stop_trim=False,
+            watermark=None,
         )
 
     def _new_req(self):
@@ -625,6 +626,49 @@ class TestCommonKVManagerPrefillRecompute(unittest.TestCase):
             "input_ids": [1, 2, 3, 4],
             "rid": "rid-0",
         }
+
+    def test_run_splits_connect_and_read_timeout(self):
+        from sglang.srt.disaggregation.common.conn import (
+            REBOOTSTRAP_CONNECT_TIMEOUT_S,
+        )
+
+        mgr = self._new_manager()
+        session = MagicMock()
+        session.post.return_value = SimpleNamespace(status_code=200, text="")
+        mgr._prefill_recompute_sessions.session = session
+        receiver = MagicMock(bootstrap_room=7)
+
+        mgr._run_prefill_recompute(receiver, "http://prefill", self._payload())
+
+        kwargs = session.post.call_args.kwargs
+        self.assertEqual(
+            kwargs["timeout"],
+            (REBOOTSTRAP_CONNECT_TIMEOUT_S, mgr.waiting_timeout),
+        )
+        self.assertLess(REBOOTSTRAP_CONNECT_TIMEOUT_S, mgr.waiting_timeout)
+        # The one-shot JSON body is deliberate; no streaming workaround.
+        self.assertEqual(kwargs["json"], self._payload())
+        self.assertNotIn("data", kwargs)
+
+    def test_run_connect_budget_never_exceeds_waiting_timeout(self):
+        from sglang.srt.disaggregation.common.conn import (
+            REBOOTSTRAP_CONNECT_TIMEOUT_S,
+        )
+
+        mgr = self._new_manager()
+        mgr.waiting_timeout = 3
+        self.assertLess(mgr.waiting_timeout, REBOOTSTRAP_CONNECT_TIMEOUT_S)
+        session = MagicMock()
+        session.post.return_value = SimpleNamespace(status_code=200, text="")
+        mgr._prefill_recompute_sessions.session = session
+        receiver = MagicMock(bootstrap_room=7)
+
+        mgr._run_prefill_recompute(receiver, "http://prefill", self._payload())
+
+        self.assertEqual(
+            session.post.call_args.kwargs["timeout"],
+            (mgr.waiting_timeout, mgr.waiting_timeout),
+        )
 
 
 class TestDecodePrebuilt(unittest.TestCase):
