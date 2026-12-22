@@ -1171,10 +1171,9 @@ class PrefillAdder:
 
             self._commit_prefill_admission(req, admission)
 
-        outcome = _ADMITTED[self.budget_state()]
         if match is not None:
             match.keep()
-        return outcome
+        return _ADMITTED[self.budget_state()]
 
     def _prefill_charge(
         self, req: Req, input_tokens: int, output_tokens: int
@@ -1386,8 +1385,7 @@ class PrefillAdder:
             len(req.full_untruncated_fill_ids)
             - req.prefix_len
             + min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
-            + self.memory_budget.request_slot_reserve(req)
-            - self.rem_total_tokens
+            - self.memory_budget.remaining_for_preemption(req)
         )
         for running_req in sorted_valid_running_reqs:
             # Priority difference needs to meet the threshold to be preemptible.
