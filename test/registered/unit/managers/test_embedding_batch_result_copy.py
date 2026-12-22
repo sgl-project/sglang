@@ -257,6 +257,7 @@ class TestEmbeddingBatchResultCopy(CustomTestCase):
             forward_stream_ctx=nullcontext(),
             forward_stream=_Stream(),
             schedule_stream=_Stream(),
+            _sched_to_fwd_event=None,
             resolve_forward_inputs=lambda *args: None,
             future_map=None,
             tp_worker=SimpleNamespace(
