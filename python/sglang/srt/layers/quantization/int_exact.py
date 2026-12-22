@@ -324,6 +324,8 @@ def cos_sin_table(rope: torch.nn.Module, device: torch.device) -> torch.Tensor:
     cache past it."""
     tab = rope.int_exact_cos_sin
     if tab is None or tab.shape[0] < rope.cos_sin_cache.shape[0]:
+        if tab is not None:
+            rope.int_exact_retired_tables = rope.int_exact_retired_tables + (tab,)
         tab = rope.int_exact_cos_sin = _build_cos_sin_table(rope).to(device)
     return tab
 

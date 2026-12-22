@@ -97,6 +97,8 @@ class RotaryEmbedding(BaseFusedOp):
     # quantization="int_exact": forward is the exact RoPE over this CPU-built fp32 table.
     int_exact: bool = False
     int_exact_cos_sin: Optional[torch.Tensor] = None
+    # Tables replaced by a longer one, kept alive: captured CUDA graphs may still read them.
+    int_exact_retired_tables: Tuple[torch.Tensor, ...] = ()
 
     def __init__(
         self,

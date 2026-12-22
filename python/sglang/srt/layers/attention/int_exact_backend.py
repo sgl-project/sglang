@@ -21,29 +21,6 @@ from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 # not the backend: every backend over the same pool shares the codes and scales.
 _INT8_CACHES: Dict[Tuple[int, int], Tuple[torch.Tensor, ...]] = {}
 
-# per device: the decode sums and counts (int32), zero between calls
-_DECODE_WORKSPACES: Dict[torch.device, Tuple[torch.Tensor, ...]] = {}
-
-
-def _decode_workspace(
-    device: torch.device, rows: int, head_dim: int, cells: int
-) -> Optional[Tuple[torch.Tensor, ...]]:
-    """The zeroed decode workspace, grown outside CUDA-graph capture (the capture's warm-up
-    runs the largest batch first); None when a capture would need a larger one."""
-    sizes = decode_workspace_sizes(rows, head_dim, cells)
-    ws = _DECODE_WORKSPACES.get(device)
-    if ws is None or any(w.numel() < n for w, n in zip(ws, sizes)):
-        if torch.cuda.is_current_stream_capturing():
-            return None
-        old = (0, 0, 0) if ws is None else tuple(w.numel() for w in ws)
-        ws = tuple(
-            torch.zeros(max(n, o), dtype=torch.int32, device=device)
-            for n, o in zip(sizes, old)
-        )
-        _DECODE_WORKSPACES[device] = ws
-    return ws
-
-
 class IntExactAttnBackend(TritonAttnBackend):
     """Integer-exact attention: TritonAttnBackend's metadata, the int8 cache and the exact
     kernel. Causal decoder attention (GQA / MHA) with sliding windows and sinks."""
@@ -52,6 +29,28 @@ class IntExactAttnBackend(TritonAttnBackend):
         super().__init__(*args, **kwargs)
         # [last layer id, (q_start, q_lens, int32 seq_lens)] of the current decode forward
         self._decode_meta_memo = None
+        # The decode sums and counts (int32, zero between calls), allocated once and never
+        # replaced: captured CUDA graphs keep their addresses.
+        self._decode_ws: Optional[Tuple[torch.Tensor, ...]] = None
+
+    def _decode_workspace(
+        self, batch: int, num_heads: int, head_dim: int, num_kv_heads: int
+    ) -> Optional[Tuple[torch.Tensor, ...]]:
+        """The zeroed decode workspace, sized once for the request pool's largest batch on
+        first use outside capture; None (the kernel zero-fills its own sums) otherwise."""
+        if self._decode_ws is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            reqs = self.req_to_token.shape[0]
+            sizes = decode_workspace_sizes(reqs * num_heads, head_dim, reqs * num_kv_heads)
+            self._decode_ws = tuple(
+                torch.zeros(n, dtype=torch.int32, device=self.req_to_token.device)
+                for n in sizes
+            )
+        needed = decode_workspace_sizes(batch * num_heads, head_dim, batch * num_kv_heads)
+        if any(w.numel() < n for w, n in zip(self._decode_ws, needed)):
+            return None
+        return self._decode_ws
 
     def _decode_meta(self, forward_batch, layer_id: int):
         """Decode's query starts, query lengths and int32 key counts, made once per forward
@@ -189,8 +188,6 @@ class IntExactAttnBackend(TritonAttnBackend):
     ):
         self._save(k, v, layer, forward_batch, save_kv_cache)
         q_start, q_lens, seq_lens = self._decode_meta(forward_batch, layer.layer_id)
-        rows = q.shape[0] * layer.tp_q_head_num
-        cells = forward_batch.seq_lens.shape[0] * layer.tp_k_head_num
         return self._attend(
             q,
             layer,
@@ -200,5 +197,10 @@ class IntExactAttnBackend(TritonAttnBackend):
             max_qlen=1,
             seq_lens=seq_lens,
             sinks=sinks,
-            decode_workspace=_decode_workspace(q.device, rows, layer.v_head_dim, cells),
+            decode_workspace=self._decode_workspace(
+                forward_batch.seq_lens.shape[0],
+                layer.tp_q_head_num,
+                layer.v_head_dim,
+                layer.tp_k_head_num,
+            ),
         )
