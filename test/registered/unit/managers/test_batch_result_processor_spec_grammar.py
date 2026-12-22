@@ -25,7 +25,7 @@ from sglang.srt.layers.logits_processor import (
 )
 from sglang.srt.managers.io_struct import row_output_ids, unwrap_from_pickle
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import FINISH_ABORT
+from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -39,6 +39,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.common import release_kv_cache
+from sglang.srt.mem_cache.decode_tracking import settle_decode_tracking
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import (
@@ -46,6 +47,7 @@ from sglang.srt.sampling.sampling_params import (
     SamplingParams,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.verify_progress import VerifyProgress
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import (
     make_inflight_steps,
@@ -96,7 +98,7 @@ class _FakeBatch:
         self.return_logprob = False
         self.is_prefill_only = False
         self.forward_iter = 1
-        self.mamba_track_mask_cpu = None
+        self.decode_tracking = None
 
     def batch_size(self) -> int:
         return len(self.reqs)
@@ -529,6 +531,28 @@ class TestReasoningTokenAccounting(CustomTestCase):
         self.assertFalse(req._is_reasoning_over)
 
 
+class TestVerifyProgress(CustomTestCase):
+    def test_verify_range_excludes_the_root_and_grammar_suffix(self):
+        # Two correct drafts, the bonus token and a clean root before verify.
+        for retained, expected in (
+            (0, (2, 2, False)),
+            (1, (3, 3, False)),
+            (2, (3, 4, False)),
+            (4, (3, 6, True)),
+        ):
+            with self.subTest(retained=retained):
+                req = _make_req(1)
+                req.output_ids = [4, 5, 6, 7][:retained]
+                result = _make_result(3, [4], [4, 5, 6, 7])
+                result.num_correct_drafts_per_req_cpu = [2]
+                result.num_non_draft_tokens_per_req = 2
+                result.output_ids = [req.output_ids]
+                self.assertEqual(
+                    VerifyProgress.from_result(req, result, 0),
+                    VerifyProgress(*expected),
+                )
+
+
 class TestFinishedMambaSpecCheckpoint(CustomTestCase):
     def test_finished_checkpoint_boundaries(self):
         processor = replace(
@@ -569,9 +593,58 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
                     req.grammar = None
                 else:
                     result.output_ids = [retained]
-                self.assertEqual(
-                    processor._mamba_can_cache_finished_req(req, result, 0), expected
+                req.finished_reason = FINISH_LENGTH(length=finish_len)
+                batch = _FakeBatch([req])
+                batch.token_to_kv_pool_allocator = SimpleNamespace(
+                    state=SimpleNamespace(tracks_decode_state=False)
                 )
+                checkpoint = settle_decode_tracking(
+                    processor.tree_cache,
+                    req,
+                    batch,
+                    0,
+                    verify=VerifyProgress.from_result(req, result, 0),
+                )
+                self.assertEqual(checkpoint, expected)
+                self.assertEqual(req.skip_radix_cache_insert, not expected)
+
+    def test_stateless_verify_skips_progress_even_on_finish(self):
+        retire = _DecodeRetire(self)
+        finished = _make_running_req("finished", terminate_after=2)
+        live = _make_running_req("live", terminate_after=None)
+        batch = _FakeBatch([finished, live])
+        result = _make_result(4, [3, 2], [101, 102, 103, 0, 201, 202, 0, 0])
+        with patch.object(VerifyProgress, "from_result") as progress:
+            retire.processor.process_batch_result_decode(batch, result)
+            progress.assert_not_called()
+        self.assertTrue(finished.finished())
+        self.assertFalse(live.finished())
+
+    def test_existing_request_veto_is_preserved(self):
+        req = _make_req(1)
+        req.finished_reason = FINISH_ABORT()
+        req.skip_radix_cache_insert = True
+        self.assertFalse(
+            settle_decode_tracking(
+                None,
+                req,
+                _FakeBatch([req]),
+                0,
+                verify=None,
+            )
+        )
+        self.assertTrue(req.skip_radix_cache_insert)
+
+    def test_uncommitted_abort_finishes_pending_copies_without_offloading(self):
+        with get_context().override_server_args(
+            disaggregation_decode_enable_offload_kvcache=True
+        ):
+            req = _make_req(1)
+            offload = Mock()
+            processor = replace(_make_processor(), decode_offload_manager=offload)
+            processor._release_uncommitted_abort(req)
+            offload.offload_kv_cache.assert_not_called()
+            offload.finalize_release_on_finish.assert_called_once_with(req)
 
     def test_skip_checkpoint_survives_deferred_release(self):
         with get_context().override_server_args(
@@ -587,7 +660,7 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
             req.kv.req_pool_idx = 0
             result = _make_result(3, [3], [4, 5, 6])
             batch = _FakeBatch([req])
-            batch.mamba_track_mask_cpu = None
+            batch.decode_tracking = None
             tree = MagicMock()
             tree.supports_mamba.return_value = True
             tree.request_mamba_only = False
@@ -597,18 +670,27 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
             processor = replace(
                 _make_processor(),
                 tree_cache=tree,
-                decode_offload_manager=SimpleNamespace(
-                    offload_kv_cache=lambda req: True,
-                    finalize_release_on_finish=lambda req: None,
-                ),
+                decode_offload_manager=Mock(),
             )
             tokens = _decode_output_ids(processor, result, batch)[0]
             req.output_ids.extend(tokens)
             req.update_finish_state(len(tokens))
             self.assertTrue(req.finished())
 
-            processor._handle_finish_state_updated_req(req, batch, result, 0, None)
+            releases = []
+            processor._handle_finish_state_updated_req(
+                req, batch, result, 0, None, release_ops=releases
+            )
             self.assertTrue(req.skip_radix_cache_insert)
+            processor.decode_offload_manager.offload_kv_cache.assert_not_called()
+            self.assertEqual(len(releases), 1)
+            releases[0]()
+            processor.decode_offload_manager.offload_kv_cache.assert_called_once_with(
+                req
+            )
+            processor.decode_offload_manager.finalize_release_on_finish.assert_called_once_with(
+                req
+            )
             self.assertFalse(req.kv.is_kv_released)
             release_kv_cache(req, tree, checkpoint=True)
             tree.checkpoint.assert_not_called()
