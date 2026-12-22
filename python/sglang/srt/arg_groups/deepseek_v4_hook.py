@@ -363,6 +363,13 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "--enable-encoder-swa-bounded-replay requires DeepSeek-V4.1"
             )
         return
+    # Engram gathers IDs over CP before reducing embeddings over the full TP group.
+    if is_npu() and cfg.enable_prefill_cp and cfg.attn_dp_size != 1:
+        raise ValueError(
+            "DeepSeek-V4.1 prefill CP on NPU requires --attn-dp-size 1 "
+            f"(got {cfg.attn_dp_size}). Disable --enable-prefill-cp "
+            "to use multiple attention DP replicas."
+        )
     if (
         cfg.dsv4_attn_backend == "trtllm"
         and cfg.cuda_graph_config.prefill.backend

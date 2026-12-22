@@ -3160,8 +3160,8 @@ class DeepseekV4AscendAttnBackend(
         self.use_graph_swa_mask = False
         cfg = model_runner.model_config
         self._dsv4_config = cfg
-        parallel = get_parallel()
-        self._dsv4_q_head_num = cfg.num_attention_heads // parallel.attn_tp_size
+        tp_size = get_parallel().attn_tp_size
+        self._dsv4_q_head_num = cfg.num_attention_heads // tp_size
         self._dsv4_kv_head_num = 1  # V4 MQA / latent
         self._dsv4_head_dim = cfg.head_dim
         hf = getattr(cfg, "hf_config", cfg)
@@ -3184,17 +3184,6 @@ class DeepseekV4AscendAttnBackend(
         # Generation, read from the model's own ratios: a draft worker empties
         # the list below, while the spec-support gate must still classify it.
         self._dsv4_is_v41_model = any(ratio in (1, 2) for ratio in hf.compress_ratios)
-        # Engram gathers IDs over CP before reducing embeddings over the full TP group.
-        if (
-            self._dsv4_is_v41_model
-            and parallel.enable_prefill_cp
-            and parallel.attn_dp_size != 1
-        ):
-            raise ValueError(
-                "DeepSeek-V4.1 prefill CP on NPU requires --attn-dp-size 1 "
-                f"(got {parallel.attn_dp_size}). Disable --enable-prefill-cp "
-                "to use multiple attention DP replicas."
-            )
         if getattr(model_runner, "is_draft_worker", False):
             self._dsv4_compress_ratios = type(hf.compress_ratios)()
         self._dsv4_has_c4 = 4 in self._dsv4_compress_ratios
