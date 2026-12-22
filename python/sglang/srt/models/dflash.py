@@ -2582,6 +2582,34 @@ class DFlash2BeamDraftModel(DFlash2DraftModel):
     """Alias for checkpoints declaring architectures=["DFlash2BeamDraftModel"]."""
 
 
+class DFlash2DraftLfm3(DFlash2DraftModel):
+    """DFlash2 drafter for Liquid LFM3 checkpoints (`LFM3-*-DFlash2`).
+
+    The LFM3 drafter uses the generic DFlash2 backbone, grouped block
+    convolution, and candidate selector; only its native checkpoint tensor
+    names differ (q_layernorm/k_layernorm, out_proj, and mlp.w1/w2/w3 instead
+    of q_norm/k_norm, o_proj, and gate/up/down_proj).
+    """
+
+    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        renamed = []
+        for name, weight in weights:
+            if name.endswith("self_attn.q_layernorm.weight"):
+                name = name[: -len("q_layernorm.weight")] + "q_norm.weight"
+            elif name.endswith("self_attn.k_layernorm.weight"):
+                name = name[: -len("k_layernorm.weight")] + "k_norm.weight"
+            elif name.endswith("self_attn.out_proj.weight"):
+                name = name[: -len("out_proj.weight")] + "o_proj.weight"
+            elif name.endswith("mlp.w1.weight"):
+                name = name[: -len("mlp.w1.weight")] + "mlp.gate_proj.weight"
+            elif name.endswith("mlp.w3.weight"):
+                name = name[: -len("mlp.w3.weight")] + "mlp.up_proj.weight"
+            elif name.endswith("mlp.w2.weight"):
+                name = name[: -len("mlp.w2.weight")] + "mlp.down_proj.weight"
+            renamed.append((name, weight))
+        return super().load_weights(renamed)
+
+
 EntryClass = [
     DFlashDraftModel,
     DFlashLagunaForCausalLM,
@@ -2590,4 +2618,5 @@ EntryClass = [
     DFlash2DominoDraftModel,
     DFlash2BeamDraftModel,
     MiniMaxDFlash2DraftModel,
+    DFlash2DraftLfm3,
 ]
