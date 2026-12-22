@@ -58,6 +58,13 @@ _EXPORTS: dict[str, str] = {
     "flux2_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
     "qwen21_gated_resnorm_output_only_raw": "norm.flux2_gated_resnorm_jit",
     "qwen21_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
+    "can_defer_moss_gated_residual": "norm.moss_image_fusions_jit",
+    "can_use_moss_gated_resnorm": "norm.moss_image_fusions_jit",
+    "can_use_moss_norm_modulate": "norm.moss_image_fusions_jit",
+    "can_use_moss_qk_rmsnorm_rope": "norm.moss_image_fusions_jit",
+    "moss_gated_resnorm_modulate_raw": "norm.moss_image_fusions_jit",
+    "moss_norm_modulate_raw": "norm.moss_image_fusions_jit",
+    "moss_qk_rmsnorm_rope_raw": "norm.moss_image_fusions_jit",
     "can_use_fused_scale_residual_norm_scale_shift_sycl": "norm.scale_residual_norm_scale_shift_sycl",
     "can_use_fused_scale_residual_norm_scale_shift_triton": "norm.scale_residual_norm_scale_shift_triton",
     "flydsl_norm_supports": "norm.fused_residual_norm_flydsl",
@@ -574,6 +581,13 @@ _register(
     KernelBackend.JIT,
     op="qwen21_gated_resnorm_output_only",
 )
+_register(
+    "moss_gated_resnorm_modulate_raw",
+    KernelBackend.JIT,
+    op="moss_gated_resnorm_modulate",
+)
+_register("moss_norm_modulate_raw", KernelBackend.JIT, op="moss_norm_modulate")
+_register("moss_qk_rmsnorm_rope_raw", KernelBackend.JIT, op="moss_qk_rmsnorm_rope")
 _register("pixel_norm_silu", KernelBackend.TRITON)
 _register("vdn_delta_factors", KernelBackend.JIT)
 for _symbol in (
