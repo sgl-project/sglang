@@ -780,6 +780,8 @@ class NPUMiniMaxSparseKVPool(MiniMaxSparseKVPool):
 class NPUMLATokenToKVPool(MLATokenToKVPool):
     rows_are_dcp_collapsed = False
     pd_host_pool: Optional["HostKVPool"] = None
+    pd_index_k_with_kv = False
+    shard_index_k = False
 
     # Quantization tile of the packed one-byte DSA record, under the name the
     # CUDA DSATokenToKVPool exposes (pool wrappers forward it). The packer,
@@ -1031,7 +1033,11 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         self.use_combined_kv_buffer = use_combined_kv_buffer
         global_page_padding = self.dcp_size if self.dcp_size > 1 else 1
         kv_page_padding = global_page_padding if is_draft_worker else 1
-        index_page_padding = global_page_padding if index_head_dim is not None else 1
+        index_page_padding = (
+            global_page_padding
+            if index_head_dim is not None and not self.shard_index_k
+            else 1
+        )
         if kv_page_padding < 1 or index_page_padding < 1:
             raise ValueError("NPU MLA page padding must be positive")
         self.kv_page_padding = kv_page_padding
@@ -1149,7 +1155,6 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                 )
             self.index_k_buffer = None
             if self.index_head_dim is not None:
-                # index_size, not self.size: the indexer is replicated.
                 self.index_k_buffer = torch.zeros(
                     (
                         self.num_indexer_layers,
@@ -1441,7 +1446,6 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         """Return (buffer, uses_global_slots, layer_id) entries in PD transfer order."""
         kv_layer_ids = self._kv_buffer_layer_ids()
         if self.pd_host_pool is not None:
-            # Indexer buffers are registered separately as DSA state.
             entries = [
                 (buffer, True, layer_id)
                 for component in self.pd_host_pool.buffers
@@ -1468,6 +1472,13 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                         self.v_buffer, kv_layer_ids, strict=True
                     )
                 ]
+        if self.pd_index_k_with_kv:
+            entries += [
+                (buffer, False, layer_id)
+                for buffer, layer_id in zip(
+                    self.index_k_buffer, self.indexer_layer_ids, strict=True
+                )
+            ]
         return entries
 
     # for disagg
@@ -1486,7 +1497,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         if self.is_draft_worker:
             return
         kv_args.kv_buf_groups = self._pd_kv_buffer_groups
-        # This pool keeps Index-K in allocator-global slots on Decode.
+        # Index-K sent as separate DSA state uses allocator-global slots.
         kv_args.dsa_index_k_replicated_on_decode = self.index_head_dim is not None
 
     @property
@@ -1654,14 +1665,11 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         loc: torch.Tensor,
         index_k: torch.Tensor,
     ):
-        # The indexer writes at the raw, untranslated loc.
         maybe_detect_oob(
             loc,
-            0,
-            # Virtual pages start at 1 and span attn_dcp_size index pages, so the
-            # top is index_size plus one virtual page (index_page_padding pages).
+            -1 if self.shard_index_k else 0,
             self.index_size + self.index_page_size * self.index_page_padding,
-            "set_index_k_buffer (NPU MLA, raw virtual loc)",
+            "set_index_k_buffer (NPU MLA)",
         )
 
         if self.indexer_kv_store_int8:
@@ -1798,8 +1806,12 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             ]
         return buffers
 
+    def _index_cache_copy_rows(self, indices):
+        rows = torch.unique_consecutive(indices // self.index_kpool)
+        return self._copy_indices_for_buffer(rows, not self.shard_index_k)
+
     def _get_index_cache_cpu_copy(self, indices):
-        index_indices = torch.unique_consecutive(indices // self.index_kpool)
+        index_indices = self._index_cache_copy_rows(indices)
         chunk_size = self.cpu_offloading_chunk_size
         index_cpu = []
         for local_layer_id in range(self.layer_num):  # each layer
@@ -1815,7 +1827,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         return index_cpu
 
     def _load_index_cache_cpu_copy(self, index_cpu, indices):
-        index_indices = torch.unique_consecutive(indices // self.index_kpool)
+        index_indices = self._index_cache_copy_rows(indices)
         chunk_size = self.cpu_offloading_chunk_size
         for local_layer_id in range(self.layer_num):  # each layer
             buffers = self._get_index_cache_layer_buffers(local_layer_id)
@@ -1899,6 +1911,7 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
         kv_scale_ue8m0: bool = False,
         fp8_cast_on_write: bool = False,
         use_fp4_indexer: bool = False,
+        enable_index_k_sharding: bool = False,
     ):
         # Accepted for signature compatibility with the in-tree DSATokenToKVPool
         # contract; the NPU indexer kernels manage fp8 latent + fp32 per-tile
@@ -1911,6 +1924,11 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
         assert index_kpool == 1, (
             "The Ascend hybrid DSA pool does not support index_kpool > 1 yet"
         )
+        unquantized_kv = dtype in (torch.bfloat16, torch.float16)
+        self.shard_index_k = (
+            enable_index_k_sharding and get_parallel().attn_dcp_size > 1
+        )
+        self.pd_index_k_with_kv = enable_index_k_sharding and unquantized_kv
         # Hybrid PD registration also queries the optional compressed-tail state.
         # Ascend currently only supports the uncompressed index layout above.
         self.kpool_use_compress = False

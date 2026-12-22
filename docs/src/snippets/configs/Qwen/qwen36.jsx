@@ -11,7 +11,7 @@ export const config = (() => {
         { id: 'b200', label: 'B200', default: false },
         { id: 'b300', label: 'B300', default: false },
         { id: 'xeon', label: 'XEON', default: false },
-        { id: 'rtx-spark', label: 'RTX Spark', default: false },
+        { id: 'rtx-spark', label: 'DGX Spark', default: false },
         { id: 'a3', label: 'A3 (NPU)', default: false },
         { id: 'arc_b', label: 'BMG', default: false },
       ],
@@ -29,11 +29,11 @@ export const config = (() => {
     modelSize: {
       name: 'modelSize',
       title: 'Model Size',
-      // RTX Spark only has a validated recipe for 35B-A3B NVFP4.
+      // DGX Spark only has a validated recipe for 35B-A3B NVFP4.
       getDynamicItems: (values) => [
         { id: '35b-a3b', label: '35B-A3B (MoE)', default: true },
         { id: '27b', label: '27B (Dense)', default: false, disabled: values.hardware === 'rtx-spark',
-          disabledReason: values.hardware === 'rtx-spark' ? 'Only 35B-A3B NVFP4 is validated on RTX Spark' : '' },
+          disabledReason: values.hardware === 'rtx-spark' ? 'Only 35B-A3B NVFP4 is validated on DGX Spark' : '' },
       ],
     },
     quantization: {
@@ -41,13 +41,16 @@ export const config = (() => {
       title: 'Quantization',
       // NVFP4 checkpoints are available for both model sizes on Blackwell (B200/B300).
       // Ascend NPU deployment offers BF16 for both model sizes.
-      // RTX Spark only has a validated NVFP4 recipe (35B-A3B).
+      // DGX Spark only has a validated NVFP4 recipe (35B-A3B).
       getDynamicItems: (values) => {
         if (values.hardware === 'a3') {
           return [{ id: 'bf16', label: 'BF16', default: true }];
         }
         if (values.hardware === 'arc_b') {
-          return [{ id: 'bf16', label: 'BF16', default: true }];
+          return [
+            { id: 'bf16', label: 'BF16', default: true },
+            { id: 'fp8', label: 'FP8', default: false },
+          ];
         }
         if (values.hardware === 'rtx-spark') {
           return [{ id: 'nvfp4', label: 'NVFP4', default: true }];
@@ -92,7 +95,7 @@ export const config = (() => {
         return [
           { id: 'disabled', label: 'Disabled', default: noSpec },
           { id: 'enabled', label: 'Enabled', default: !noSpec, disabled: noSpec,
-            disabledReason: isXeon ? 'Speculative decoding is not supported on Xeon' : isSpark ? 'Speculative decoding is not validated on RTX Spark' : isArcB ? 'Speculative decoding is not enabled for this BMG recipe' : '' },
+            disabledReason: isXeon ? 'Speculative decoding is not supported on Xeon' : isSpark ? 'Speculative decoding is not validated on DGX Spark' : isArcB ? 'Speculative decoding is not enabled for this BMG recipe' : '' },
         ];
       },
       commandRule: (value, values) => {
@@ -111,7 +114,7 @@ export const config = (() => {
         if (values.hardware === 'rtx-spark') {
           return [
             { id: 'v1', label: 'V1', default: false, disabled: true,
-              disabledReason: 'The validated RTX Spark recipe uses extra_buffer (V2)' },
+              disabledReason: 'The validated DGX Spark recipe uses extra_buffer (V2)' },
             { id: 'v2', label: 'V2', default: true },
           ];
         }
@@ -138,7 +141,7 @@ export const config = (() => {
       b200: { bf16: { tp: 1, mem: 0.8 }, fp8: { tp: 1, mem: 0.8 }, nvfp4: { tp: 1 } },
       b300: { bf16: { tp: 1, mem: 0.8 }, fp8: { tp: 1, mem: 0.8 }, nvfp4: { tp: 1 } },
       xeon: { bf16: { tp: 3 },           fp8: { tp: 3 } },
-      arc_b: { bf16: { tp: 4, mem: 0.8 } },
+      arc_b: { bf16: { tp: 4, mem: 0.8 }, fp8: { tp: 2, mem: 0.8 } },
       'rtx-spark': { nvfp4: { tp: 1, mem: 0.8 } },
     },
     '27b': {
@@ -148,7 +151,7 @@ export const config = (() => {
       b200: { bf16: { tp: 1, mem: 0.8 }, fp8: { tp: 1, mem: 0.8 }, nvfp4: { tp: 1 } },
       b300: { bf16: { tp: 1, mem: 0.8 }, fp8: { tp: 1, mem: 0.8 }, nvfp4: { tp: 1 } },
       xeon: { bf16: { tp: 6 },           fp8: { tp: 6 } },
-      arc_b: { bf16: { tp: 4, mem: 0.8 } },
+      arc_b: { bf16: { tp: 4, mem: 0.8 }, fp8: { tp: 2, mem: 0.8 } },
     },
   };
 
@@ -245,7 +248,9 @@ export const config = (() => {
     if (hardware === 'xeon') {
       cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule`;
     } else if (hardware === 'arc_b') {
-      cmd += ` \\\n  --device xpu \\\n  --linear-attn-backend intel_xpu \\\n  --attention-backend intel_xpu`;
+      // Per-phase GDN backends: the umbrella --linear-attn-backend intel_xpu resolves the Mamba
+      // radix cache to no_buffer (page 1, overlap off); per-phase flags keep extra_buffer.
+      cmd += ` \\\n  --device xpu \\\n  --linear-attn-decode-backend intel_xpu \\\n  --linear-attn-prefill-backend intel_xpu \\\n  --attention-backend intel_xpu`;
     }
     if (hwConfig.tp > 1) {
       cmd += ` \\\n  --tp ${hwConfig.tp}`;

@@ -17,6 +17,7 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components import weight_updater as updater
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -38,6 +39,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import torch_memory_saver_adapter as saver
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
@@ -50,10 +52,19 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
         enter_scope(self, published_topology())
         tree_cache = SimpleNamespace(
             lease_checkpoint_state_slots=lambda reqs: nullcontext(),
+            supports_swa=lambda: False,
+            supports_prefix_sharing=lambda: False,
         )
         processor = SchedulerBatchResultProcessor(
             is_generation=True,
-            model_config=SimpleNamespace(think_end_ids=None),
+            model_config=SimpleNamespace(
+                think_end_ids=None,
+                think_end_lookahead_id=None,
+                self_opened_think_start_ids=None,
+                think_start_ids=None,
+                think_implicit_end_ids=None,
+                request_selectable_think_end_id_sequences=None,
+            ),
             token_to_kv_pool_allocator=MagicMock(),
             tree_cache=tree_cache,
             hisparse_coordinator=None,
@@ -614,6 +625,64 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
         self.assertFalse(unknown.success)
         self.assertIn("nccl", unknown.message)
         self.assertEqual(called, [])
+
+
+class TestReleaseMemoryOccupation(_WeightUpdaterManagerTestBase):
+    def test_sync_before_each_pause(self):
+        kv = ["release_queue", "release_sync", "pause_sync", "kv_cache", "flush"]
+        weights = ["export", "barrier", "pause_sync", "weights"]
+        graph = ["pause_sync", "cuda_graph"]
+        for tags, expected in (
+            (["kv_cache", "weights", "cuda_graph"], kv + weights + graph),
+            (["kv_cache"], kv),
+            (["weights"], weights),
+            (["cuda_graph"], graph),
+        ):
+            with self.subTest(tags=tags):
+                events = []
+                manager = self._manager(Mock(), session=False)
+                manager.scheduler = SimpleNamespace(
+                    pause_state=SimpleNamespace(paused=False),
+                    request_lists=dict,
+                    disaggregation_mode=updater.DisaggregationMode.DECODE,
+                    disagg_decode_prealloc_queue=SimpleNamespace(
+                        release_memory_occupation=lambda: events.append("release_queue")
+                    ),
+                )
+                manager.flush_cache = lambda: events.append("flush") or True
+                manager.memory_saver_adapter = saver._TorchMemorySaverAdapterReal()
+                backend = Mock(enabled=True)
+                backend.pause.side_effect = lambda tag: events.append(tag)
+                with (
+                    patch.object(saver, "_memory_saver", backend, create=True),
+                    patch.object(saver, "get_device_module") as device,
+                    patch("torch.get_device_module") as release_device,
+                    patch.object(updater, "_export_static_state") as export,
+                    patch.object(updater, "control_request_barrier") as barrier,
+                ):
+                    export.side_effect = lambda model: events.append("export")
+                    barrier.side_effect = lambda: events.append("barrier")
+                    release_device.return_value.synchronize.side_effect = lambda: (
+                        events.append("release_sync")
+                    )
+                    device.return_value.synchronize.side_effect = lambda: events.append(
+                        "pause_sync"
+                    )
+                    result = manager.release_memory_occupation(
+                        ReleaseMemoryOccupationReqInput(tags=tags)
+                    )
+                self.assertTrue(result.success)
+                self.assertEqual(events, expected + ["release_sync", "barrier"])
+
+    def test_disabled_saver_delegates_without_sync(self):
+        backend = Mock(enabled=False)
+        with (
+            patch.object(saver, "_memory_saver", backend, create=True),
+            patch.object(saver, "get_device_module") as device,
+        ):
+            saver._TorchMemorySaverAdapterReal().pause("weights")
+        device.assert_not_called()
+        backend.pause.assert_called_once_with(tag="weights")
 
 
 class TestReleaseMemoryRefusal(_WeightUpdaterManagerTestBase):
