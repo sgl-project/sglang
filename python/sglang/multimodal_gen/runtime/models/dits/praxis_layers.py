@@ -30,6 +30,9 @@ logger = init_logger(__name__)
 
 _GATED_ATTN_QK_GATE = BitExactFusionGate("Praxis GatedAttention RoPE+Fp32RMSNorm")
 _ACTION_EXPERT_QK_GATE = BitExactFusionGate("Praxis ActionExpert RoPE+RMSNorm")
+# Allocation failures depend on the request, not on the kernel, so they propagate
+# without disabling a gate.
+_TRANSIENT_ERRORS = (torch.OutOfMemoryError, MemoryError)
 
 # One compiled callable for the process; each new sequence length compiles once more.
 _compiled_flex_attention = torch.compile(flex_attention)
@@ -233,6 +236,7 @@ class GatedAttention(nn.Module):
                     lambda: self._eager_qk(q, k, rope),
                     equal=tensors_equal,
                     logger=logger,
+                    reraise=_TRANSIENT_ERRORS,
                 )
         return self._eager_qk(q, k, rope)
 
@@ -706,6 +710,7 @@ class ActionExpertBlock(nn.Module):
                     lambda: praxis_rope_rmsnorm(t, table),
                     lambda: self._eager_qk_tensor(t, table),
                     logger=logger,
+                    reraise=_TRANSIENT_ERRORS,
                 )
         return self._eager_qk_tensor(t, table)
 

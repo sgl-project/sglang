@@ -322,5 +322,52 @@ def test_praxis_gate_skips_first_sight_verify_during_graph_capture(
         assert torch.equal(a, b)
 
 
+@torch.inference_mode()
+def test_praxis_oom_propagates_and_keeps_fusion(fresh_gates):
+    from sglang.kernels.ops import diffusion as diffusion_ops
+
+    torch.manual_seed(4)
+    device = torch.device("cuda")
+    q = torch.randn(1, 16, 3072, device=device, dtype=torch.bfloat16)
+    k = torch.randn(1, 16, 1024, device=device, dtype=torch.bfloat16)
+    rope128 = praxis_rope_table(1, 16, 128, device)
+    rope64 = praxis_rope_table(1, 16, 64, device)
+    with _worker_rms_norm():
+        attn = GatedAttention(
+            dim=3072, head_dim=128, num_kv_heads=8, backend="triton"
+        ).to(device=device, dtype=torch.bfloat16)
+        block = ActionExpertBlock(
+            dim=1024, num_heads=16, head_dim=64, is_cross=False
+        ).to(device=device, dtype=torch.bfloat16)
+        for gate, op, prepare in (
+            (
+                _GATED_ATTN_QK_GATE,
+                "praxis_qk_rope_rmsnorm",
+                lambda: attn._prepare_qk(q, k, rope128),
+            ),
+            (
+                _ACTION_EXPERT_QK_GATE,
+                "praxis_rope_rmsnorm",
+                lambda: block._prepare_qk_tensor(k, rope64),
+            ),
+        ):
+            # An OOM before the first-sight check, then one after it.
+            for verified in (False, True):
+                assert gate.verified is verified
+                with (
+                    patch.object(
+                        diffusion_ops,
+                        op,
+                        side_effect=torch.OutOfMemoryError("simulated OOM"),
+                    ),
+                    pytest.raises(torch.OutOfMemoryError),
+                ):
+                    prepare()
+                assert gate.verified is verified
+                assert not gate.disabled
+                prepare()
+                assert gate.verified
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
