@@ -218,9 +218,13 @@ class TestInTreeTables(CustomTestCase):
                 )
             }
             rows = tables.read_intree_rows(table, [csv_path])
+            self.assertGreater(len(rows), 0, csv_name)
             for key, (_, row) in zip(
                 tables.row_keys(rows, table.key_cols), rows.iterrows()
             ):
+                # every in-tree key reaches the merged table, run by our kernel or aiter's
+                # newer one: a key-format mismatch would otherwise skip every row silently
+                self.assertIn(key, resolved_kernels, (table.name, key))
                 # rows aiter superseded (possibly all of them) are aiter's business
                 if resolved_kernels.get(key) == tables.norm_kernel(
                     row, table.kernel_cols
