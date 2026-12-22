@@ -18,6 +18,7 @@ from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
     track_mamba_states_all_layers,
     track_mamba_states_if_needed,
 )
+from sglang.srt.configs.mamba_utils import SnapshotGrid
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
@@ -283,9 +284,9 @@ class MambaAttnBackendBase(AttentionBackend):
     @property
     def mamba_chunk_size(self) -> int:
         if self._mamba_chunk_size is None:
-            self._mamba_chunk_size = getattr(
-                self._model_runner.model_config.hf_text_config, "mamba_chunk_size", 64
-            )
+            self._mamba_chunk_size = SnapshotGrid.for_model(
+                self._model_runner.model_config
+            ).chunk_size
         return self._mamba_chunk_size
 
     def _translate_mamba_indices(self, mamba_indices: torch.Tensor) -> torch.Tensor:
@@ -571,6 +572,11 @@ class MambaAttnBackendBase(AttentionBackend):
                     (req_slots,), dtype=torch.int64, device=self.device
                 )
                 m.mamba_track_mask_indices = torch.arange(req_slots, device=self.device)
+                # Set eagerly: graphs share this metadata, so a value that
+                # track_conv_states_extend caches lazily is computed only in the
+                # first captured graph. With arange mask indices it equals
+                # mamba_track_indices, which every replay refills.
+                m.conv_states_mask_indices = m.mamba_track_indices
                 m.track_conv_indices = torch.zeros(
                     (req_slots, self.conv_states_shape[-1]),
                     dtype=torch.int64,
