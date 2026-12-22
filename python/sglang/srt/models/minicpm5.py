@@ -579,6 +579,12 @@ class MiniCPM5ForCausalLM(nn.Module):
 
     @classmethod
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
+        if quant_config is not None and not quant_config.can_fuse_shared_expert():
+            return (
+                "Quantization keeps shared experts at a higher precision than the "
+                "routed experts, so they cannot be fused into the quantized "
+                "routed-expert path."
+            )
         cuda_supported = _is_cuda and torch.cuda.get_device_capability("cuda") >= (8, 0)
         hip_supported = _is_hip and torch.cuda.get_device_capability("cuda") >= (9, 4)
         if not (cuda_supported or hip_supported):

@@ -95,6 +95,12 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
         the loader before any layer is built."""
         if not getattr(hf_config, "n_shared_experts", None):
             return "No shared experts are defined in the config."
+        if quant_config is not None and not quant_config.can_fuse_shared_expert():
+            return (
+                "Quantization keeps shared experts at a higher precision than the "
+                "routed experts, so they cannot be fused into the quantized "
+                "routed-expert path."
+            )
         if not _is_cuda:
             return "Shared experts fusion currently requires CUDA devices."
         if _is_cuda and (_device_sm is not None) and (_device_sm < 80):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from copy import deepcopy
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Union
@@ -56,6 +57,9 @@ def check_marlin_format(hf_quant_cfg: Dict[str, Any]) -> bool:
 
 
 _MOE_EXPERT_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+_SHARED_EXPERT_MODULE = re.compile(r"(.*\.layers\.\d+\.mlp)\.shared_experts?\.")
+# Layers probed when only the `dynamic` rules are known.
+_FUSION_PROBE_LAYERS = 256
 
 
 def _moe_expert_modules(quant_config, layer: torch.nn.Module, prefix: str) -> List[str]:
@@ -228,6 +232,43 @@ class _GPTQCheckpointMixin:
         return get_dynamic_override(
             self, layer_name=prefix
         ) is False or self.is_checkpoint_module_unquantized(prefix)
+
+    def can_fuse_shared_expert(self) -> bool:
+        """Whether shared experts can fuse into the routed-expert FusedMoE.
+
+        Not where a layer's shared expert is stored dense beside quantized
+        routed experts, or the other way round. The checkpoint's tensor names
+        decide; without them, the `dynamic` exclusions of each layer do.
+        """
+        manifest = self._checkpoint_tensor_manifest
+        if manifest is None:
+            blocks = [f"model.layers.{i}.mlp" for i in range(_FUSION_PROBE_LAYERS)]
+        else:
+            modules = manifest.weight_modules | manifest.qweight_modules
+            blocks = {
+                m.group(1) for m in map(_SHARED_EXPERT_MODULE.match, modules) if m
+            }
+
+        def dense(name: str) -> Optional[bool]:
+            if manifest is None:
+                return get_dynamic_override(self, layer_name=name) is False
+            state = manifest.classify_module(name)
+            return None if state is None else state == "dense"
+
+        for block in blocks:
+            for proj in _MOE_EXPERT_PROJECTIONS:
+                routed = dense(f"{block}.experts.0.{proj}")
+                shared = {
+                    dense(f"{block}.{name}.{proj}")
+                    for name in ("shared_experts", "shared_expert")
+                }
+                # A model names its shared expert one way: with tensor names the
+                # other is unknown (None), without them one exclusion is enough.
+                if manifest is None:
+                    shared = {any(shared)}
+                if routed is not None and (not routed) in shared:
+                    return False
+        return True
 
     def _resolve_unquantized_linear_method(
         self, layer: torch.nn.Module, prefix: str
