@@ -2163,7 +2163,12 @@ def setup_state_kv_args(
         and isinstance(owner_view, MLAKVView)
         and owner_view.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
     ):
-        encoding = FP8_DS_MLA if owner_view.dsa_kv_cache_store_fp8 else "raw_fp8"
+        if owner_view.dsa_kv_nvfp4:
+            encoding = "nvfp4_ds_mla"
+        elif owner_view.dsa_kv_cache_store_fp8:
+            encoding = FP8_DS_MLA
+        else:
+            encoding = "raw_fp8"
         kv_args.dsa_kv_format = (
             f"{encoding}:{owner_view.kv_lora_rank}:{owner_view.qk_rope_head_dim}"
         )

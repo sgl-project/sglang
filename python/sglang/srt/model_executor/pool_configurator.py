@@ -456,6 +456,10 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                             calculate_mla_kv_cache_dim(
                                 model_config=kvc.model_config,
                                 kv_cache_dtype=draft_kv_cache_dtype,
+                                kv_cache_dtype_str=(
+                                    get_spec().speculative_draft_kv_cache_dtype
+                                    or kvc.kv_cache_dtype_str
+                                ),
                             )
                             * torch._utils._element_size(draft_kv_cache_dtype)
                             * draft_num_layers
