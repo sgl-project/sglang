@@ -11,6 +11,7 @@ import torch
 from PIL import ExifTags, Image, ImageOps
 
 from sglang.srt.multimodal.media_io import _load_image, load_image
+from sglang.srt.utils import use_muse_gfx95_kernels
 from sglang.srt.utils.common import flatten_arrays_to_int64_tensor
 from sglang.srt.utils.device import (
     _get_device_sm_via_nvml,
@@ -294,6 +295,32 @@ class TestHipProbes(CustomTestCase):
             for probe in self.PROBES:
                 with self.subTest(probe=probe.__name__):
                     self.assertFalse(probe())
+            self.assertFalse(use_muse_gfx95_kernels())
+
+    def test_muse_gfx95_kernel_eligibility(self):
+        key = "SGLANG_ROCM_MUSE_GFX1250_TRY_GFX95"
+        for arch, setting, enabled in (
+            ("gfx950", "0", True),
+            ("gfx1250", None, True),
+            ("gfx1250", "1", True),
+            ("gfx1250", "0", False),
+            ("gfx1250", "true", False),
+            ("gfx942", "1", False),
+        ):
+            for probe in self.PROBES:
+                probe.cache_clear()
+            with (
+                self.subTest(arch=arch, setting=setting),
+                mock.patch.dict(os.environ),
+                mock.patch("sglang.srt.utils.device.is_hip", return_value=True),
+                mock.patch.object(torch.cuda, "get_device_properties") as props,
+            ):
+                props.return_value.gcnArchName = arch
+                if setting is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = setting
+                self.assertEqual(use_muse_gfx95_kernels(), enabled)
 
 
 class TestDeclaredBoolEnvSpellings(CustomTestCase):

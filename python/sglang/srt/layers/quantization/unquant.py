@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Callable, Iterable, List, Mapping, Optional, S
 
 logger = logging.getLogger(__name__)
 
-import os
 
 import torch
 import torch.nn.functional as F
@@ -65,6 +64,7 @@ from sglang.srt.utils import (
     is_sail,
     is_xpu,
     use_intel_amx_backend,
+    use_muse_gfx95_kernels,
 )
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
@@ -102,17 +102,8 @@ def aiter_unquantized_moe_preshuffle_enabled(runner_backend=None) -> bool:
     return runner_backend.is_auto() or runner_backend.is_aiter()
 
 
-def _gfx1250_try_gfx95() -> bool:
-    if os.environ.get("SGLANG_ROCM_MUSE_GFX1250_TRY_GFX95", "1") != "1" or not _is_hip:
-        return False
-    try:
-        return "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName
-    except Exception:
-        return False
-
-
 # gfx1250: the row-major small-M GEMM with its gfx1250 ROW_MAJOR table (tiled / FP8 copies stay gfx950-only).
-_rowmajor_ok = _is_gfx95 or _gfx1250_try_gfx95()
+_rowmajor_ok = use_muse_gfx95_kernels()
 
 if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight

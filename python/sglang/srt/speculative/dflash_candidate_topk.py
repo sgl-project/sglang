@@ -21,25 +21,12 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.dflash_utils import is_dense_head_weight
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, use_muse_gfx95_kernels
 
-_is_gfx95 = is_hip() and is_gfx95_supported()
-
-
-def _gfx1250_try_gfx95():
-    import os as _os
-
-    if _os.environ.get("SGLANG_ROCM_MUSE_GFX1250_TRY_GFX95", "1") != "1":
-        return False
-    try:
-        import torch as _t
-
-        return "gfx1250" in _t.cuda.get_device_properties(0).gcnArchName
-    except Exception:
-        return False
+_is_gfx95 = is_gfx95_supported()
 
 
-muse_gfx95_like = _is_gfx95 or (is_hip() and _gfx1250_try_gfx95())
+muse_gfx95_like = use_muse_gfx95_kernels()
 if muse_gfx95_like:
     from sglang.kernels.ops.speculative.dflash_candidates import (
         merge_candidates,

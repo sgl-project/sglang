@@ -29,7 +29,12 @@ from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
 from sglang.kernels.ops.attention.dflash_block_splitkv import dflash_block_splitkv
 from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
 from sglang.srt.environ import envs
-from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
+from sglang.srt.utils import (
+    is_gfx95_supported,
+    is_gfx1250_supported,
+    is_hip,
+    use_muse_gfx95_kernels,
+)
 
 _is_hip = is_hip()
 _is_gfx95 = _is_hip and is_gfx95_supported()
@@ -39,20 +44,7 @@ logger = logging.getLogger(__name__)
 
 
 # DFlash draft blocks (Muse Spark DFlash2 at TP8) on gfx950 take the split-KV kernel.
-def _gfx1250_try_gfx95():
-    import os as _os
-
-    if _os.environ.get("SGLANG_ROCM_MUSE_GFX1250_TRY_GFX95", "1") != "1":
-        return False
-    try:
-        import torch as _t
-
-        return "gfx1250" in _t.cuda.get_device_properties(0).gcnArchName
-    except Exception:
-        return False
-
-
-_use_dflash_block_splitkv = (_is_gfx95 or _gfx1250_try_gfx95()) and envs.kernel_enabled(
+_use_dflash_block_splitkv = use_muse_gfx95_kernels() and envs.kernel_enabled(
     "rocm_muse_dflash_splitkv"
 )
 _dflash_block_splitkv_logged: set = set()
