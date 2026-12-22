@@ -673,7 +673,8 @@ class TestMmRoutingLabels(CustomTestCase):
             key=RadixKey(toks, mm_routing_spans=spans), parent=None, hash_value=hashes
         )
         rec = events.KVCacheEventRecorder(enabled=True, page_size=2, dynamo_format=True)
-        evts = list(rec._page_stores(node, StorageMedium.GPU, None, routing_spans=True))
+        kw = dict(medium=StorageMedium.GPU, session_id=None, routing_spans=True)
+        evts = list(rec._page_stores(node, **kw))
         got = [e.mm_routing_spans for e in evts]
         eq(got, [[[(0, 2, f"lbl-{i}")]] for i in range(16)])
         self.assertLessEqual(spans.reads, 64)

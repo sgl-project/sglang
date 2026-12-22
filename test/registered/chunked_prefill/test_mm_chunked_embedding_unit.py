@@ -350,7 +350,7 @@ def test_embed_mm_inputs_limits_pad_table_to_overlapping_slices(monkeypatch):
         g = {"video_grid_thw": torch.tensor([[len(offs), 2, 2]])}
         f = torch.full((rows, 2), float(val), dtype=torch.float32)
         it = MultimodalDataItem(
-            Modality.VIDEO, offsets=offs, feature=f, model_specific_data=g
+            modality=Modality.VIDEO, offsets=offs, feature=f, model_specific_data=g
         )
         it.set_pad_value()
         return it
@@ -375,9 +375,9 @@ def test_embed_mm_inputs_limits_pad_table_to_overlapping_slices(monkeypatch):
     counts, ov_calls, cnt_calls, enc_calls = [], [0], [0], []
     real_sorted = mm_utils._sorted_pad_values_tensor
 
-    def spy_sorted(its, dev):
-        counts.append(len(its))
-        return real_sorted(its, dev)
+    def spy_sorted(items, device):
+        counts.append(len(items))
+        return real_sorted(items, device)
 
     monkeypatch.setattr(mm_utils, "_sorted_pad_values_tensor", spy_sorted)
     emb = torch.nn.Embedding(128, 2)
@@ -465,7 +465,7 @@ def test_embed_mm_inputs_limits_pad_table_to_overlapping_slices(monkeypatch):
     assert enc_calls == [[ia, is_, ib]]
     # Inactive item with offsets=None alongside an active single-span item must not raise.
     none_it = MultimodalDataItem(
-        Modality.VIDEO, offsets=None, feature=torch.zeros(2, 2)
+        modality=Modality.VIDEO, offsets=None, feature=torch.zeros(2, 2)
     )
     args = (enc_vid, [none_it, ws], [0, 2], [0], [4], [[(1, 2)]])
     mm_schedule._get_chunked_prefill_embedding(
