@@ -5312,9 +5312,26 @@ class OpenAIServingChat(OpenAIServingBase):
         if not self.supports_image_input_ids:
             return None
         template = self._default_chat_template()
-        if not isinstance(template, str) or not template:
+        if template is None or template == "":
             return None
-        return hashlib.sha256(template.encode("utf-8")).hexdigest()
+        canonical_template = (
+            template
+            if isinstance(template, str)
+            else json.dumps(template, sort_keys=True, default=str)
+        )
+        rendering_kwargs = {
+            k: v
+            for k, v in (self.default_chat_template_kwargs or {}).items()
+            if k != "chat_template"
+        }
+        if not rendering_kwargs:
+            return hashlib.sha256(canonical_template.encode("utf-8")).hexdigest()
+        payload = json.dumps(
+            {"template": canonical_template, "kwargs": rendering_kwargs},
+            sort_keys=True,
+            default=str,
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def _input_ids_media(
         self, request: ChatCompletionRequest, is_multimodal: bool
