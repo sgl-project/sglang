@@ -249,6 +249,8 @@ def _prefill_case(extend, prefix, nan_block=None):
     [
         ([1000], [0], "trivial_dense"),
         ([17] * 45, [1900] * 45, "trivial_inreg"),
+        ([17], [0], "trivial_inreg"),  # one block: nothing to split
+        ([20], [300], "split"),  # 3 blocks: 3 splits
         ([100, 100, 100], [1500, 0, 0], "split"),
         ([600], [30000], "split"),
         ([1100], [40000], "inreg"),
@@ -278,6 +280,7 @@ def test_fp8_prefill_matches_generic_path(extend, prefix, path):
         num_sms=_num_sms(),
     )
     assert plan.path == path
+    assert plan.nsplit <= plan.nblk  # no split without a block
     workspace = Sm90Fp8PrefillWorkspace(
         max_tokens=8192, max_context_tokens=140000, device="cuda"
     )
