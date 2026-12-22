@@ -189,6 +189,7 @@ class TestShardFallback(_CheckpointCase):
         for fmt, expected in (
             (LoadFormat.SHARDED_STATE, loader_mod.ShardedStateLoader),
             (LoadFormat.PRESHARDED, loader_mod.PreshardedModelLoader),
+            (LoadFormat.RUNAI_STREAMER, loader_mod.RunaiModelStreamerLoader),
         ):
             with self.subTest(fmt=fmt):
                 config = _engine_load_config("client", fmt)

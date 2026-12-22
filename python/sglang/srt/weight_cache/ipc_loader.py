@@ -66,6 +66,19 @@ _DAEMON_LIVENESS_POLL_INTERVAL = 5.0
 _LOADED_MODEL_TRANSPORTS: List[WeightCacheTransportBackend] = []
 
 
+_DEFAULT_LOADER_FORMATS = frozenset(
+    {
+        LoadFormat.AUTO,
+        LoadFormat.PT,
+        LoadFormat.SAFETENSORS,
+        LoadFormat.FASTSAFETENSORS,
+        LoadFormat.INSTANTTENSOR,
+        LoadFormat.MISTRAL,
+        LoadFormat.NPCACHE,
+    }
+)
+
+
 class WeightCacheModelLoader(BaseModelLoader):
     """Load model weights from a Weight Cache Daemon through the transport the
     daemon serves: CUDA IPC handles (torch_ipc) or CUDA VMM allocations passed
@@ -703,13 +716,10 @@ class WeightCacheModelLoader(BaseModelLoader):
         )
         if self._fallback_loader_cls is not None:
             fallback = self._fallback_loader_cls(fallback_config)
-        elif fallback_config.load_format in (
-            LoadFormat.SHARDED_STATE,
-            LoadFormat.PRESHARDED,
-        ):
-            fallback = get_model_loader(fallback_config, model_config)
-        else:
+        elif fallback_config.load_format in _DEFAULT_LOADER_FORMATS:
             fallback = DefaultModelLoader(fallback_config)
+        else:
+            fallback = get_model_loader(fallback_config, model_config)
         return fallback.load_model(
             model_config=model_config, device_config=device_config
         )
