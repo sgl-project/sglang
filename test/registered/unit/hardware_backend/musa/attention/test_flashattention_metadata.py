@@ -59,6 +59,7 @@ with patch.dict(
         from sglang.srt.hardware_backend.musa.attention import (
             flashattention_backend as fa_backend,
         )
+        from sglang.srt.layers.attention import flashattention_backend as parent_backend
         from sglang.srt.model_executor.forward_mode import ForwardMode
 
 
@@ -470,42 +471,64 @@ class TestMusaFlashAttentionMetadata(unittest.TestCase):
         backend = self._backend()
         backend.use_mla = backend.has_swa = backend.has_local_attention = False
         backend.use_sliding_window_kv_pool = backend.fa_skip_kv_cache = False
+        backend.is_prefill_aware_swa = False
+        backend.runner_ids.is_translating = False
+        backend.local_attn_builder = None
+        backend.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.arange(4, dtype=torch.int32).view(1, 4)
+        )
         backend.kv_cache_dtype_str = "auto"
         backend.token_to_kv_pool = Mock()
         backend.token_to_kv_pool.get_kv_buffer.return_value = torch.zeros(2, 4, 2, 64)
         batch = self._forward_batch()
         batch.forward_mode = ForwardMode.DLLM_EXTEND
         batch.mha_return_lse = False
+        batch.encoder_lens = None
+        batch.attn_cp_metadata = None
+        batch.req_pool_indices = torch.tensor([0])
+        batch.extend_seq_lens_cpu = [4]
+        batch.seq_lens = batch.seq_lens_cpu = torch.tensor([4], dtype=torch.int32)
         pads = torch.tensor([1], dtype=torch.int32)
-        backend.forward_metadata = fa_backend.MusaFlashAttentionMetadata(
-            cache_leftpad=pads,
-            cache_seqlens_int32=torch.tensor([4], dtype=torch.int32),
-            cu_seqlens_q=torch.tensor([0, 4], dtype=torch.int32),
-            cu_seqlens_k=torch.tensor([0, 4], dtype=torch.int32),
-            max_seq_len_q=4,
-            max_seq_len_k=4,
-            page_table=torch.arange(4, dtype=torch.int32).view(1, 4),
-        )
-        layer = fa_backend.RadixAttention(
-            8, 64, 0.125, 2, 0, attn_type=fa_backend.AttentionType.ENCODER_ONLY
-        )
+        layer = fa_backend.RadixAttention(8, 64, 0.125, 2, 0)
         q = torch.arange(4 * 8 * 64, dtype=torch.float32).view(4, 8, 64)
         lse = torch.arange(32, dtype=torch.float32).view(8, 4)
         backend.flash_attn_varlen_func = Mock()
-        backend.flash_attn_with_kvcache = Mock(return_value=(q, lse, None, None))
+        backend.flash_attn_with_kvcache = fa_backend.flash_attn_with_kvcache
         with (
+            patch.object(parent_backend, "is_cp_sharded_padded", return_value=False),
+            patch.object(
+                fa_backend,
+                "mate_flash_attn_with_kvcache",
+                return_value=(q, lse, None, None),
+            ) as kernel,
             patch.object(fa_backend, "get_scheduler_metadata") as plan,
             patch.object(fa_backend, "get_exec") as execution,
         ):
             execution.return_value.deterministic.enable_deterministic_inference = False
-            backend._init_scheduler_metadata(batch)
+            backend.init_forward_metadata(batch, cache_leftpad=pads)
             output, actual_lse = backend.forward_extend(
                 q, None, None, layer, batch, return_lse=True
             )
-        call = backend.flash_attn_with_kvcache.call_args.kwargs
+            call = kernel.call_args.kwargs
+            planned = plan.call_args.kwargs
+            batch.forward_mode = ForwardMode.EXTEND
+            batch.extend_prefix_lens_cpu = [1]
+            batch.extend_seq_lens_cpu = [3]
+            batch.extend_seq_lens = torch.tensor([3])
+            backend.init_forward_metadata(batch)
+            kernel.return_value = q[:3]
+            result = backend.forward_extend(
+                q[:3], None, None, layer, batch, return_lse=True
+            )
+            self.assertTrue(torch.equal(result, q[:3].flatten(1)))
+            self.assertIsNone(kernel.call_args.kwargs["cache_leftpad"])
+            self.assertFalse(kernel.call_args.kwargs["return_softmax_lse"])
+            self.assertTrue(kernel.call_args.kwargs["causal"])
         self.assertIs(call["scheduler_metadata"], plan.return_value)
-        for args in (plan.call_args.kwargs, call):
+        for args in (planned, call):
             self.assertIs(args["cache_leftpad"], pads)
+            self.assertEqual(args["cache_seqlens"].tolist(), [4])
+            self.assertIsNone(args["cu_seqlens_k_new"])
             self.assertFalse(args["causal"])
         self.assertTrue(call["return_softmax_lse"])
         self.assertTrue(torch.equal(output, q.flatten(1)))

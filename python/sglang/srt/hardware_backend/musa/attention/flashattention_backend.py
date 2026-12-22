@@ -215,6 +215,8 @@ def flash_attn_with_kvcache(
 
 
 class MusaFlashAttentionBackend(FlashAttentionBackend):
+    supports_dllm_extend = True
+
     @property
     def fa3_upgrades_to_fa4(self) -> bool:
         """MUSA FA3 always runs the MATE kernels; the FA4 upgrade is CUDA-only.
@@ -1342,14 +1344,15 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
         needs_encoder_kvcache_metadata = (
             needs_kvcache_metadata or metadata.encoder_lens_int32 is not None
         )
-        cu_seqlens_k_new = None if is_decode else metadata.cu_seqlens_k
+        is_dllm = forward_batch.forward_mode.is_dllm_extend()
+        cu_seqlens_k_new = None if is_decode or is_dllm else metadata.cu_seqlens_k
         full_num_splits = self.num_splits
         self._init_full_attention_metadata(
             metadata,
             needs_kvcache_metadata=needs_kvcache_metadata,
             cu_seqlens_k_new=cu_seqlens_k_new,
             max_seqlen_k=metadata.max_seq_len_k,
-            causal=not use_cascade and not forward_batch.forward_mode.is_dllm_extend(),
+            causal=not use_cascade and not is_dllm,
             num_splits=full_num_splits,
         )
         self._init_swa_attention_metadata(
@@ -1382,6 +1385,7 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
             or self.has_swa
             or self.has_local_attention
             or self.fa_skip_kv_cache
+            or self._attention_layouts.has_cross_attention
         ):
             raise NotImplementedError(
                 "MUSA FA3 dLLM requires full paged self-attention."
@@ -1437,7 +1441,12 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
         self._init_scheduler_metadata(forward_batch_for_init)
         self._copy_fresh_metadata_to_graph_tensors(bs, forward_mode, spec_info)
 
-    def init_forward_metadata(self, forward_batch: ForwardBatch):
+    def init_forward_metadata(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        cache_leftpad: Optional[torch.Tensor] = None,
+    ):
         super().init_forward_metadata(forward_batch)
         self._ensure_metadata_types()
         if (
@@ -1453,16 +1462,29 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
             # kvcache wrapper raises on the missing scheduler_metadata instead
             # of silently reusing another batch's plan.
             return
+        if forward_batch.forward_mode.is_dllm_extend():
+            self.forward_metadata.cache_leftpad = cache_leftpad
         self._init_scheduler_metadata_for_batch(forward_batch)
 
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
         in_capture: bool = False,
+        *,
+        cache_leftpad: Optional[torch.Tensor] = None,
     ):
         """Prepare MUSA scheduler metadata through the v0.5.16 graph hook."""
         super().init_forward_metadata_out_graph(forward_batch, in_capture)
         self._ensure_metadata_types()
+        if forward_batch.forward_mode.is_dllm_extend():
+            metadata = self.forward_metadata
+            if in_capture:
+                metadata.cache_leftpad = cache_leftpad
+                self.decode_cuda_graph_metadata[forward_batch.batch_size] = metadata
+            elif (metadata.cache_leftpad is None) != (cache_leftpad is None):
+                raise ValueError("dLLM cache_leftpad must match graph capture.")
+            elif cache_leftpad is not None:
+                metadata.cache_leftpad.copy_(cache_leftpad)
         if in_capture:
             self._prepare_graph_capture_scheduler_metadata(
                 forward_batch.batch_size,
@@ -1986,6 +2008,8 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
             elif self._needs_no_mla_kvcache_scheduler_metadata(
                 forward_batch, is_cross_attention=layer.is_cross_attention
             ):
+                is_dllm = forward_batch.forward_mode.is_dllm_extend()
+                dllm_lse = is_dllm and return_lse
                 result = flash_attn_with_kvcache(
                     q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
                     k_cache=key_cache,
@@ -1994,7 +2018,9 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
                     cache_seqlens=cache_seqlens,
                     cache_leftpad=metadata.cache_leftpad,
                     cu_seqlens_q=cu_seqlens_q,
-                    cu_seqlens_k_new=cu_seqlens_k if not use_local_attn else None,
+                    cu_seqlens_k_new=None
+                    if use_local_attn or is_dllm
+                    else cu_seqlens_k,
                     max_seqlen_q=max_seqlen_q,
                     softmax_scale=layer.scaling,
                     causal=False if use_cascade_attn else causal,
@@ -2002,12 +2028,12 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
                     softcap=layer.logit_cap,
                     k_descale=k_descale,
                     v_descale=v_descale,
-                    return_softmax_lse=use_cascade_attn or return_lse,
+                    return_softmax_lse=use_cascade_attn or dllm_lse,
                     scheduler_metadata=scheduler_metadata,
                     num_splits=num_splits,
                     **kwargs,
                 )
-                if return_lse and not use_cascade_attn:
+                if dllm_lse:
                     output, lse, *_ = result
                     return output.flatten(1), lse.T.contiguous()
             else:
