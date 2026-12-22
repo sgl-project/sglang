@@ -8,12 +8,15 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.configs.mamba_utils import SnapshotGrid
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
+from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
@@ -21,12 +24,16 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
+from sglang.srt.mem_cache.prefill_checkpoint import prepare_checkpoint
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows, kv_storage_of
 from sglang.srt.mem_cache.unified_cache.cache_action import FreeComponentDeviceSlot
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.session.session_controller import Session
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     _verify_commit_step_indices,
     prepare_mamba_track_for_verify,
@@ -66,9 +73,9 @@ def _build(
         return build_fixture(cfg, mamba_cache_chunk_size=4)
 
 
-def _running_req(cache, allocator, pool, up_to, prompt=PROMPT):
+def _running_req(cache, allocator, pool, up_to, prompt=PROMPT, *, rid="running"):
     req = Req(
-        rid="running",
+        rid=rid,
         origin_input_text="",
         origin_input_ids=array("q", prompt),
         sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
@@ -98,6 +105,88 @@ def _cached_len(cache, tokens):
 
 
 class TestRequestEndCheckpoints(CustomTestCase):
+    def test_branch_prefill_keeps_tail_after_short_decode(self):
+        """A branch must not consume the only snapshot of a short response's
+        prompt, leaving the next turn to recompute beyond the branch."""
+        shapes = [
+            (prompt_len, chunk_limit, None)
+            for prompt_len, chunk_limit in itertools.product((15, 16), (None, 64, 12))
+        ] + [(16, 64, 16)]
+        for level, lazy, (prompt_len, chunk_limit, alignment) in itertools.product(
+            (2, 3), (False, True), shapes
+        ):
+            with self.subTest(
+                level=level,
+                lazy=lazy,
+                prompt_len=prompt_len,
+                chunk_limit=chunk_limit,
+                alignment=alignment,
+            ):
+                cache, allocator, pool = _build(
+                    level, enable_mamba_extra_buffer_lazy=lazy
+                )
+                req = _running_req(cache, allocator, pool, up_to=0)
+                req.origin_input_ids = array("q", PROMPT[:prompt_len])
+                req.refresh_fill_ids()
+                req.mamba_branching_seqlen = 8
+                req.kv.mamba_last_track_seqlen = None
+                with get_context().override_server_args(
+                    mamba_radix_cache_strategy=(
+                        "extra_buffer_lazy" if lazy else "extra_buffer"
+                    ),
+                    _mamba_cache_chunk_size=4,
+                    mamba_track_interval=32,
+                    hybrid_cache_checkpoints_level=level,
+                ):
+                    continued = False
+                    for _ in range(4):
+                        adder = PrefillAdder(
+                            page_size=4,
+                            tree_cache=cache,
+                            token_to_kv_pool_allocator=allocator,
+                            running_batch=None,
+                            new_token_ratio=1.0,
+                            rem_input_tokens=64,
+                            rem_chunk_tokens=chunk_limit,
+                        )
+                        if continued:
+                            adder.add_chunked_req(req, adder.chunk_budget(req))
+                        else:
+                            adder.add_one_req(
+                                req,
+                                has_chunked_req=False,
+                                truncation_align_size=alignment,
+                            )
+                        self.assertIn(req, adder.can_run_list)
+                        prepare_checkpoint(
+                            req,
+                            tree_page=cache.page_size,
+                            snapshots=SnapshotGrid(4),
+                            pool=pool,
+                            allocator=allocator,
+                        )
+                        req.kv.kv_committed_len = req.extend_end
+                        cache.checkpoint(req, up_to=req.extend_end)
+                        req.prefix_len = req.extend_end
+                        if req.extend_end == prompt_len:
+                            break
+                        continued = True
+                    self.assertEqual(req.extend_end, prompt_len)
+                    # Finish before another decode tracking boundary is reached.
+                    req.output_ids.append(99)
+                    req.refresh_fill_ids()
+                    req.finished_reason = FINISH_LENGTH(length=1)
+                    cache.checkpoint(req, up_to=prompt_len)
+                    self.assertEqual(
+                        _cached_len(cache, PROMPT[:prompt_len]), prompt_len // 4 * 4
+                    )
+                    self.assertEqual(
+                        _cached_len(cache, PROMPT[:8] + [999]),
+                        8 if alignment is None else 0,
+                    )
+                    cache.unlock(req.lock)
+                    cache.sanity_check()
+
     def test_level3_publishes_running_checkpoint(self):
         cache, allocator, pool = _build(3)
         req = _running_req(cache, allocator, pool, up_to=8)
@@ -220,10 +309,46 @@ class TestRequestEndCheckpoints(CustomTestCase):
         cache.unlock(req.lock)
         cache.sanity_check()
 
+    def test_level2_preserves_unaligned_branching_checkpoint_on_finish(self):
+        cache, allocator, pool = _build(2, page_size=1, enable_mamba_extra_buffer=True)
+        shared = [1, 2, 3, 4, 5, 6]  # 6 % 4 == 2 -> branching depth 4
+        t0 = shared + [101, 102, 103, 104, 105, 106]
+        t1 = shared + [201, 202, 203, 204, 205, 206]
+        t1_ext = t1 + [207, 208, 209, 210]
+        t2 = shared + [301, 302, 303, 304, 305, 306]
+
+        req0 = _running_req(cache, allocator, pool, up_to=12, prompt=t0, rid="r0")
+        req0.finished_reason = FINISH_LENGTH(length=0)
+        cache.checkpoint(req0, up_to=12)
+        cache.unlock(req0.lock)
+
+        m1 = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", t1))))
+        self.assertEqual(m1.mamba_branching_seqlen, 4)
+
+        req1 = _running_req(cache, allocator, pool, up_to=4, prompt=t1, rid="r1")
+        req1.mamba_branching_seqlen = m1.mamba_branching_seqlen
+        cache.checkpoint(req1, up_to=12)
+
+        req1.kv.mamba_last_track_seqlen = 12
+        req1.finished_reason = FINISH_LENGTH(length=0)
+        cache.checkpoint(req1, up_to=12)
+        cache.unlock(req1.lock)
+
+        # Follow up on t1 after req1 unlocks so eviction runs with the depth-4
+        # branching checkpoint unlocked.
+        req1_followup = _running_req(
+            cache, allocator, pool, up_to=16, prompt=t1_ext, rid="r1_followup"
+        )
+        req1_followup.finished_reason = FINISH_LENGTH(length=0)
+        cache.checkpoint(req1_followup, up_to=16)
+        cache.unlock(req1_followup.lock)
+
+        self.assertEqual(_cached_len(cache, t2), 4)
+        cache.sanity_check()
+
 
 # The decode checkpoint grid is lcm(chunk, page, interval) = the interval. It is
-# twice the draft length so two verifies in a row never both cross a boundary,
-# as with a served model, whose grid is at least the 64-token FLA chunk.
+# twice the default draft width, just small enough to allow overlap.
 SPEC_PAGE = 4
 SPEC_GRID = 8
 SPEC_DRAFT = 4
@@ -343,7 +468,7 @@ class _SpecRequest:
         req.refresh_fill_ids()
         self.cache.checkpoint(req, up_to=len(self.prompt))
 
-    def plan(self, device_seq_len):
+    def launch(self, device_seq_len, accept_len):
         """Launch a verify: pick the slot its boundary crossing writes."""
         batch = ScheduleBatch(reqs=[self.req])
         batch.req_to_token_pool = self.pool
@@ -351,13 +476,12 @@ class _SpecRequest:
         batch.tree_cache = self.cache
         batch.req_pool_indices = torch.tensor([self.req.kv.req_pool_idx])
         batch.seq_lens = torch.tensor([device_seq_len])
-        batch.mamba_track_mask_cpu = None
-        batch.spec_algorithm = SimpleNamespace(
-            is_none=lambda: False, is_dflash=lambda: False
-        )
-        if self.lazy:
-            batch.mamba_lazy_spec_prepare(SPEC_GRID, SPEC_DRAFT)
-        prepare_mamba_track_for_verify(batch)
+        batch.spec_algorithm = SpeculativeAlgorithm.DFLASH
+        batch.spec_info = SimpleNamespace(prepare_for_decode=lambda batch: None)
+        batch.prepare_for_decode()
+        with Scheduler._forward_isolation(self.scheduler, batch, overlap=self.overlap):
+            prepare_mamba_track_for_verify(batch)
+            self.commit(batch, accept_len)
         return batch
 
     def commit(self, batch, accept_len):
@@ -401,20 +525,25 @@ class _SpecRequest:
     def run(self, accept_lens, stop_at):
         self.prefill()
         device_seq_len = len(self.prompt)
-        batch = self.plan(device_seq_len)
+        self.scheduler = SimpleNamespace(
+            record_batch_in_overlap=lambda batch: None,
+            require_mlp_sync=False,
+            is_mixed_chunk=False,
+        )
+        batch = self.launch(device_seq_len, accept_lens[0])
         for step, accept_len in enumerate(accept_lens):
-            self.commit(batch, accept_len)
             device_seq_len += accept_len
             last = step == len(accept_lens) - 1
-            # The overlap scheduler launches the next verify before this result.
-            in_flight = self.plan(device_seq_len) if self.overlap else None
-            self.process(batch, accept_len, stop_at if last else None)
+            next_len = SPEC_DRAFT if last else accept_lens[step + 1]
+            in_flight = None
+            if self.overlap and not Scheduler.should_process_last_batch_early(
+                self.scheduler, batch
+            ):
+                in_flight = self.launch(device_seq_len, next_len)
+            self.process(batch.copy(), accept_len, stop_at if last else None)
             if last:
-                if in_flight is not None:
-                    # It still runs for the finished request.
-                    self.commit(in_flight, SPEC_DRAFT)
                 return
-            batch = in_flight or self.plan(device_seq_len)
+            batch = in_flight or self.launch(device_seq_len, next_len)
 
     def tree_states(self):
         """(key length, tokens the slot's state consumed) for each state on the
@@ -438,19 +567,24 @@ class _SpecRequest:
         return states
 
 
-def _spec_request_states(level, strategy, overlap, prompt_len, accept_lens, stop_at):
-    req = _SpecRequest(level, strategy, overlap, prompt_len)
+def _spec_request_states(
+    level, strategy, overlap, prompt_len, accept_lens, stop_at, *, strip_thinking=False
+):
+    case = _SpecRequest(level, strategy, overlap, prompt_len)
+    if strip_thinking:
+        case.req.reasoning_tokens = 1
     with get_context().override_server_args(
         mamba_radix_cache_strategy=strategy,
         mamba_track_interval=SPEC_GRID,
         _mamba_cache_chunk_size=SPEC_PAGE,
-        speculative_algorithm="EAGLE",
+        speculative_algorithm="DFLASH",
         speculative_num_draft_tokens=SPEC_DRAFT,
         disable_overlap_schedule=not overlap,
         hybrid_cache_checkpoints_level=level,
+        strip_thinking_cache=strip_thinking,
     ):
-        req.run(accept_lens, stop_at)
-    return req.tree_states()
+        case.run(accept_lens, stop_at)
+    return case.tree_states()
 
 
 class TestSpecDecodeRequestEndState(CustomTestCase):
@@ -458,6 +592,118 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
     until it finishes, and a stop inside a verify's accepted run finishes it
     mid-run. A state the tree keeps under one length but written at another
     resumes the next turn from the wrong state, with no error."""
+
+    def _process_early(
+        self, algorithm, width, *, mode=ForwardMode.IDLE, sync=False, tracks=True
+    ):
+        sched = SimpleNamespace(require_mlp_sync=sync, is_mixed_chunk=False)
+        batch = ScheduleBatch(
+            reqs=[],
+            tree_cache=SimpleNamespace(page_size=64),
+            token_to_kv_pool_allocator=SimpleNamespace(
+                state=SimpleNamespace(tracks_decode_state=tracks)
+            ),
+            spec_algorithm=algorithm,
+            forward_mode=mode,
+        )
+        with (
+            get_context().override_server_args(
+                mamba_radix_cache_strategy="extra_buffer",
+                mamba_track_interval=64,
+                _mamba_cache_chunk_size=64,
+                speculative_algorithm=algorithm.name,
+                speculative_num_draft_tokens=width,
+            ),
+            patch(
+                "sglang.srt.managers.scheduler.envs.SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.get",
+                return_value=False,
+            ),
+        ):
+            return Scheduler.should_process_last_batch_early(sched, batch)
+
+    def test_overlap_bound_includes_the_root_and_idle_ranks(self):
+        # A pair of windows spanning exactly one grid can cross only once.
+        for algorithm, width, early in (
+            (SpeculativeAlgorithm.DFLASH, 32, False),
+            (SpeculativeAlgorithm.DFLASH, 33, True),
+            (SpeculativeAlgorithm.UNO, 31, False),
+            (SpeculativeAlgorithm.UNO, 32, True),
+        ):
+            with self.subTest(algorithm=algorithm, width=width):
+                self.assertEqual(self._process_early(algorithm, width), early)
+
+    def test_wide_verify_sync_depends_on_the_pool_even_after_prefill(self):
+        modes = (ForwardMode.IDLE, ForwardMode.EXTEND, ForwardMode.DECODE)
+        for mode, sync, tracks in itertools.product(
+            modes, (False, True), (False, True)
+        ):
+            with self.subTest(mode=mode, tracks=tracks, sync=sync):
+                early = self._process_early(
+                    SpeculativeAlgorithm.DFLASH, 33, mode=mode, sync=sync, tracks=tracks
+                )
+                self.assertEqual(early, tracks)
+
+    def test_overlap_uses_the_largest_possible_verify(self):
+        for bound, early in ((32, False), (33, True), (None, True)):
+            with (
+                self.subTest(bound=bound),
+                patch(
+                    "sglang.srt.speculative.verify_progress.max_speculative_num_draft_tokens",
+                    return_value=bound,
+                ),
+            ):
+                self.assertEqual(
+                    self._process_early(SpeculativeAlgorithm.EAGLE, 4), early
+                )
+
+    def test_consecutive_verify_crossings_preserve_the_stop_checkpoint(self):
+        """A later verify must not overwrite a pending write or move its key."""
+        for strategy in ("extra_buffer", "extra_buffer_lazy"):
+            with self.subTest(strategy=strategy), patch(__name__ + ".SPEC_DRAFT", 5):
+                # 15 -> 20 -> 24 can cross two grids on successive verifies.
+                for runs, expected in (((5,), 16), ((5, 4), 24)):
+                    states = _spec_request_states(
+                        2, strategy, True, 15, runs, runs[-1] - 1
+                    )
+                    if strategy == "extra_buffer_lazy":
+                        # Lazy finish donates the previous, unmodified keep slot.
+                        expected -= SPEC_GRID
+                    self.assertEqual(states, [(expected, expected)])
+
+    def test_in_flight_verify_preserves_the_prompt_checkpoint(self):
+        # 11 -> 15 -> 19 publishes 16 after the prompt checkpoint at 8.
+        # While processing the stop at 20, the next verify can already write 24.
+        states = _spec_request_states(
+            2, "extra_buffer", True, 11, (4, 4, 1), 0, strip_thinking=True
+        )
+        self.assertEqual(states, [(8, 8)])
+
+    def test_streaming_turn_resumes_past_the_prompt_cap(self):
+        """Preserving the prompt checkpoint at 8 used to strand the session at 16."""
+        case = _SpecRequest(2, "extra_buffer", True, 11)
+        session = Session(128, streaming=True)
+        case.req.session = session
+        case.req.reasoning_tokens = 1
+        with get_context().override_server_args(
+            mamba_radix_cache_strategy="extra_buffer",
+            mamba_track_interval=SPEC_GRID,
+            _mamba_cache_chunk_size=SPEC_PAGE,
+            speculative_algorithm="DFLASH",
+            speculative_num_draft_tokens=SPEC_DRAFT,
+            disable_overlap_schedule=False,
+            hybrid_cache_checkpoints_level=2,
+            strip_thinking_cache=True,
+        ):
+            case.cache.maybe_hand_to_session(case.req)
+            case.run((4, 4, 4, 4), stop_at=2)
+            # The turn ends at 27. The next turn copies the state at 24.
+            tokens = case.req.origin_input_ids + case.req.output_ids
+            turn = Req("next", None, tokens, SamplingParams(), session=session)
+            match = case.cache.match_prefix(
+                MatchPrefixParams(key=RadixKey(tokens), req=turn, cow_mamba=True)
+            )
+            self.assertEqual(match.device_prefix_len, 24)
+            self.assertEqual(case.written[turn.kv.mamba_cow_src_index.item()], 24)
 
     def test_every_kept_state_holds_its_key(self):
         for level, strategy, overlap in SPEC_CONFIGS:

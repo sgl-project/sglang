@@ -31,7 +31,7 @@ export const config = {
   curl: `curl http://{{CURL_HOST}}:{{CURL_PORT}}/v1/chat/completions \\
   -H 'Content-Type: application/json' \\
   -d '{"model":"{{MODEL_NAME}}","messages":[{"role":"user","content":"What is 15% of 240?"}]}'`,
-  dockerImages: { h200: "lmsysorg/sglang:dev" },
+  dockerImages: { h200: "lmsysorg/sglang-nightly:dev" },
   dockerMounts: ["\"{{MODEL_ROOT}}:/model:ro\""],
   github: { cookbookModel: "IQuestLab/IQuest-Q1" },
   cells: [
