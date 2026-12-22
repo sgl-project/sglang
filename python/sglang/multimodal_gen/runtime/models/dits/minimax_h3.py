@@ -150,9 +150,13 @@ from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
     native_adaln_weight_files,
     validate_native_adaln_weights,
 )
-from sglang.multimodal_gen.runtime.models.dits.minimax_h3_npu_triton import (
+from sglang.multimodal_gen.runtime.models.dits.minimax_h3_npu import (
+    can_use_mindiesd_indexed_gate_rms_norm_scale_shift,
     can_use_npu_triton_split_qkv_norm_rope_pack,
+    get_mindiesd_modulate_op,
     npu_triton_split_qkv_norm_rope_pack,
+    try_mindiesd_indexed_gate_rms_norm_scale_shift,
+    try_mindiesd_rms_norm_indexed_scale_shift,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn_attention import (
     MiniMaxH3VDNHybridAttention,
@@ -473,164 +477,6 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x2, x1), dim=-1)
 
 
-_MINDIESD_MODULATE_OPS: dict[str, Callable[..., Any] | None] = {}
-_MINDIESD_MODULATE_DISABLED: set[str] = set()
-_MINDIESD_MAX_RMS_NORM_HIDDEN_SIZE = 8192
-_MINDIESD_MAX_INDEXED_GATE_HIDDEN_SIZE = 7168
-
-
-def _get_mindiesd_modulate_op(name: str) -> Callable[..., Any] | None:
-    if name in _MINDIESD_MODULATE_DISABLED:
-        return None
-    if name in _MINDIESD_MODULATE_OPS:
-        return _MINDIESD_MODULATE_OPS[name]
-    try:
-        import mindiesd
-    except ImportError:
-        _MINDIESD_MODULATE_OPS[name] = None
-        return None
-    op = getattr(mindiesd, name, None)
-    resolved = op if callable(op) else None
-    _MINDIESD_MODULATE_OPS[name] = resolved
-    return resolved
-
-
-def _norm_eps(norm: nn.RMSNorm | RMSNorm, dtype: torch.dtype) -> float:
-    eps = getattr(norm, "variance_epsilon", getattr(norm, "eps", None))
-    return float(eps) if eps is not None else float(torch.finfo(dtype).eps)
-
-
-def _can_use_mindiesd_rms_norm_indexed_scale_shift(
-    x: torch.Tensor,
-    weight: torch.Tensor | None,
-    shift: torch.Tensor,
-    scale: torch.Tensor,
-    indices: torch.Tensor,
-) -> bool:
-    if _get_mindiesd_modulate_op("rms_norm_indexed_scale_shift") is None:
-        return False
-    if x.device.type != "npu" or x.ndim != 2:
-        return False
-    rows, hidden = x.shape
-    return (
-        0 < hidden <= _MINDIESD_MAX_RMS_NORM_HIDDEN_SIZE
-        and weight is not None
-        and weight.shape == (hidden,)
-        and shift.ndim == 2
-        and shift.shape[0] > 0
-        and shift.shape[1] == hidden
-        and scale.shape == shift.shape
-        and indices.shape == (rows,)
-        and indices.dtype in (torch.int32, torch.int64)
-        and x.dtype == weight.dtype == shift.dtype == scale.dtype == _BF16_DTYPE
-        and weight.device == shift.device == scale.device == indices.device == x.device
-        and x.stride(-1)
-        == weight.stride(-1)
-        == shift.stride(-1)
-        == scale.stride(-1)
-        == 1
-    )
-
-
-def _try_mindiesd_rms_norm_indexed_scale_shift(
-    x: torch.Tensor,
-    weight: torch.Tensor | None,
-    shift: torch.Tensor,
-    scale: torch.Tensor,
-    indices: torch.Tensor,
-    eps: float,
-) -> torch.Tensor | None:
-    if not _can_use_mindiesd_rms_norm_indexed_scale_shift(
-        x, weight, shift, scale, indices
-    ):
-        return None
-    op = _get_mindiesd_modulate_op("rms_norm_indexed_scale_shift")
-    if op is None:
-        return None
-    try:
-        return op(x, weight, shift, scale, indices, eps)
-    except RuntimeError as exc:
-        _MINDIESD_MODULATE_DISABLED.add("rms_norm_indexed_scale_shift")
-        logger.warning_once(
-            "MindIE-SD rms_norm_indexed_scale_shift failed (%s); "
-            "falling back to unfused BF16 modulation.",
-            exc,
-        )
-        return None
-
-
-def _can_use_mindiesd_indexed_gate_rms_norm_scale_shift(
-    residual: torch.Tensor,
-    gate: torch.Tensor,
-    branch: torch.Tensor,
-    weight: torch.Tensor | None,
-    shift: torch.Tensor,
-    scale: torch.Tensor,
-    indices: torch.Tensor,
-) -> bool:
-    if _get_mindiesd_modulate_op("indexed_gate_rms_norm_scale_shift") is None:
-        return False
-    if residual.device.type != "npu" or residual.ndim != 2:
-        return False
-    rows, hidden = residual.shape
-    return (
-        0 < hidden <= _MINDIESD_MAX_INDEXED_GATE_HIDDEN_SIZE
-        and branch.shape == residual.shape
-        and weight is not None
-        and weight.shape == (hidden,)
-        and gate.ndim == 2
-        and gate.shape[0] > 0
-        and gate.shape[1] == hidden
-        and shift.shape == gate.shape
-        and scale.shape == gate.shape
-        and indices.shape == (rows,)
-        and indices.dtype in (torch.int32, torch.int64)
-        and residual.dtype
-        == gate.dtype
-        == branch.dtype
-        == weight.dtype
-        == shift.dtype
-        == scale.dtype
-        == _BF16_DTYPE
-        and gate.device
-        == branch.device
-        == weight.device
-        == shift.device
-        == scale.device
-        == indices.device
-        == residual.device
-    )
-
-
-def _try_mindiesd_indexed_gate_rms_norm_scale_shift(
-    residual: torch.Tensor,
-    gate: torch.Tensor,
-    branch: torch.Tensor,
-    weight: torch.Tensor | None,
-    shift: torch.Tensor,
-    scale: torch.Tensor,
-    indices: torch.Tensor,
-    eps: float,
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    if not _can_use_mindiesd_indexed_gate_rms_norm_scale_shift(
-        residual, gate, branch, weight, shift, scale, indices
-    ):
-        return None
-    op = _get_mindiesd_modulate_op("indexed_gate_rms_norm_scale_shift")
-    if op is None:
-        return None
-    try:
-        return op(residual, gate, branch, weight, shift, scale, indices, eps)
-    except RuntimeError as exc:
-        _MINDIESD_MODULATE_DISABLED.add("indexed_gate_rms_norm_scale_shift")
-        logger.warning_once(
-            "MindIE-SD indexed_gate_rms_norm_scale_shift failed (%s); "
-            "falling back to unfused BF16 modulation.",
-            exc,
-        )
-        return None
-
-
 def _modulate_rmsnorm_scale_shift(
     x: torch.Tensor,
     norm: nn.RMSNorm | RMSNorm,
@@ -650,19 +496,19 @@ def _modulate_rmsnorm_scale_shift(
     """
     if fused and x.dtype == dtype == _BF16_DTYPE and norm.weight is not None:
         if x.device.type == "npu" and not torch.is_grad_enabled():
-            out = _try_mindiesd_rms_norm_indexed_scale_shift(
+            out = try_mindiesd_rms_norm_indexed_scale_shift(
                 x,
                 norm.weight,
                 shift,
                 scale,
                 indices,
-                _norm_eps(norm, x.dtype),
+                float(norm.variance_epsilon),
             )
             if out is not None:
                 return out
         elif can_use_rmsnorm_indexed_scale_shift(x, norm.weight, shift, scale, indices):
             return rmsnorm_indexed_scale_shift(
-                x, norm.weight, shift, scale, indices, _norm_eps(norm, x.dtype)
+                x, norm.weight, shift, scale, indices, norm.eps
             )
     return _modulate_scale_shift(norm(x), shift, scale, indices, dtype=dtype, runs=runs)
 
@@ -1332,9 +1178,9 @@ def _minimax_h3_group_attend(
 # aiter's varlen kernel gives a head group the same bytes as those heads inside
 # the full call (checked at H3's shapes on MI355X)
 _COLLECTIVE_PIPELINED_ATTENTION_BACKENDS = (AttentionBackendEnum.AITER,)
-# Minimum global sequence length for NPU LaserAttention 2-group collective
+# Minimum global sequence length for NPU Ulysses 2-group collective
 # pipelining (below this threshold the extra attention launch outweighs overlap).
-_NPU_LASER_PIPELINE_MIN_SEQ_LEN = 8192
+_NPU_ULYSSES_PIPELINE_MIN_SEQ_LEN = 8192
 # packed kernels that return the softmax LSE the ring merge needs
 _RING_ATTENTION_BACKENDS = (AttentionBackendEnum.FA, AttentionBackendEnum.AITER)
 
@@ -1361,19 +1207,8 @@ def _minimax_h3_collective_pipelined_attention(
     if groups < 0:
         groups = 2
     world_size, _ = get_ulysses_ctx()
-    # NPU LaserAttention enables 2-group HCCL/AICore overlap only on long
-    # sequences under lossless quality (on short sequences the extra launch
-    # outweighs the overlap gain).
-    npu_laser_pipeline_supported = (
-        current_platform.is_npu()
-        and attention._attention_backend_enum is AttentionBackendEnum.LASER_ATTN
-        and q.shape[0] * world_size >= _NPU_LASER_PIPELINE_MIN_SEQ_LEN
-        and MINIMAX_H3_NORM_MODULATE.is_enabled(attention)
-        and not is_in_breakable_cuda_graph()
-    )
     backend_supported = (
         attention._attention_backend_enum in _COLLECTIVE_PIPELINED_ATTENTION_BACKENDS
-        or npu_laser_pipeline_supported
     )
     if (
         envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
@@ -2097,7 +1932,7 @@ class MiniMaxH3Attention(nn.Module):
         torch.mps.empty_cache()
         return out
 
-    def _forward_npu_triton_laser_attention(
+    def _forward_npu_triton_ulysses_attention(
         self,
         qkv: torch.Tensor,
         *,
@@ -2109,7 +1944,7 @@ class MiniMaxH3Attention(nn.Module):
         ring_active: bool,
         project_out: bool = True,
     ) -> torch.Tensor | None:
-        """Fused NPU Triton QKV-norm-RoPE-pack + Ulysses LaserAttention path."""
+        """Fused NPU Triton QKV-norm-RoPE-pack + Ulysses attention path."""
         if not (
             current_platform.is_npu()
             and ulysses_active
@@ -2142,7 +1977,8 @@ class MiniMaxH3Attention(nn.Module):
         )
         world_size, _ = get_ulysses_ctx()
         if not (
-            self._attention_backend_enum is AttentionBackendEnum.LASER_ATTN
+            self._attention_backend_enum
+            in (AttentionBackendEnum.LASER_ATTN, AttentionBackendEnum.FA)
             and q_eps is not None
             and q_eps == k_eps
             and self.num_heads % world_size == 0
@@ -2157,7 +1993,7 @@ class MiniMaxH3Attention(nn.Module):
             pipe_groups
             if (
                 pipe_groups > 1
-                and total * world_size >= _NPU_LASER_PIPELINE_MIN_SEQ_LEN
+                and total * world_size >= _NPU_ULYSSES_PIPELINE_MIN_SEQ_LEN
                 and self.num_heads % (world_size * pipe_groups) == 0
             )
             else 1
@@ -2253,7 +2089,7 @@ class MiniMaxH3Attention(nn.Module):
 
         total = x.shape[0]
         qkv, _ = self.qkv_proj(x if x_prequant is None else x_prequant)
-        npu_out = self._forward_npu_triton_laser_attention(
+        npu_out = self._forward_npu_triton_ulysses_attention(
             qkv,
             rope_cache=rope_cache,
             cu_seqlens=cu_seqlens,
@@ -2774,7 +2610,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             # (defaults to norm_in_fp32=False, norm_out_fp32=True, matching CUDA
             # #50391). When unavailable or unsupported on the active SoC, fall
             # through to the unfused BF16 path below rather than CANN add_rms_norm.
-            fused_gate_norm2 = _try_mindiesd_indexed_gate_rms_norm_scale_shift(
+            fused_gate_norm2 = try_mindiesd_indexed_gate_rms_norm_scale_shift(
                 residual,
                 gate_msa,
                 h,
@@ -2782,7 +2618,7 @@ class MiniMaxH3DiTBlock(nn.Module):
                 shift_mlp,
                 scale_mlp,
                 combined_indices,
-                _norm_eps(self.norm2, residual.dtype),
+                float(self.norm2.variance_epsilon),
             )
             if fused_gate_norm2 is not None:
                 residual, h = fused_gate_norm2
@@ -2791,7 +2627,7 @@ class MiniMaxH3DiTBlock(nn.Module):
                     next_norm1 is not None
                     and next_msa_adaln is not None
                     and next_norm1.weight is not None
-                    and _can_use_mindiesd_indexed_gate_rms_norm_scale_shift(
+                    and can_use_mindiesd_indexed_gate_rms_norm_scale_shift(
                         residual,
                         gate_mlp,
                         mlp_out,
@@ -2801,7 +2637,7 @@ class MiniMaxH3DiTBlock(nn.Module):
                         combined_indices,
                     )
                 ):
-                    fused_next = _try_mindiesd_indexed_gate_rms_norm_scale_shift(
+                    fused_next = try_mindiesd_indexed_gate_rms_norm_scale_shift(
                         residual,
                         gate_mlp,
                         mlp_out,
@@ -2809,7 +2645,7 @@ class MiniMaxH3DiTBlock(nn.Module):
                         next_msa_adaln[0],
                         next_msa_adaln[1],
                         combined_indices,
-                        _norm_eps(next_norm1, residual.dtype),
+                        float(next_norm1.variance_epsilon),
                     )
                     if fused_next is not None:
                         return fused_next
@@ -2946,12 +2782,13 @@ class MiniMaxH3DiTBlock(nn.Module):
     ) -> bool:
         """Whether attention's gated residual + norm2 runs via MindIE-SD."""
         return (
-            not torch.is_grad_enabled()
+            residual.device.type == "npu"
+            and not torch.is_grad_enabled()
             and not self.preserve_input_for_cache_dit
             and not _accepts_mxfp8_input(self.mlp.fc1)
             and MINIMAX_H3_NORM_MODULATE.is_enabled(self)
             and self.norm2.weight is not None
-            and _can_use_mindiesd_indexed_gate_rms_norm_scale_shift(
+            and can_use_mindiesd_indexed_gate_rms_norm_scale_shift(
                 residual, gate, branch, self.norm2.weight, shift, scale, indices
             )
         )
@@ -4520,7 +4357,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 and not torch.is_grad_enabled()
                 and not spectrum_on
                 and not is_layerwise_offloaded_module(self)
-                and _get_mindiesd_modulate_op("indexed_gate_rms_norm_scale_shift")
+                and get_mindiesd_modulate_op("indexed_gate_rms_norm_scale_shift")
                 is not None
                 and len(self.blocks) > 1
                 and all(

@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Ascend NPU Triton-Ascend fused QKV/RoPE/Ulysses-pack kernel for MiniMax-H3.
+"""Ascend NPU helpers (Triton QKV/RoPE/pack and optional MindIE-SD modulation)
+for MiniMax-H3.
 
-The kernel is guarded by runtime detection of ``triton`` with the Ascend
-backend and falls back cleanly when unavailable.
+All optional dependencies (``triton`` with the Ascend backend and ``mindiesd``)
+are guarded by runtime detection and fall back cleanly when unavailable.
 """
 
 from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
 
 import torch
 
@@ -323,8 +327,170 @@ def npu_triton_split_qkv_norm_rope_pack(
     return packed
 
 
+_BF16_DTYPE = torch.bfloat16
+_MINDIESD_MODULATE_OPS: dict[str, Callable[..., Any] | None] = {}
+_MINDIESD_MODULATE_DISABLED: set[str] = set()
+_MINDIESD_MAX_RMS_NORM_HIDDEN_SIZE = 8192
+_MINDIESD_MAX_INDEXED_GATE_HIDDEN_SIZE = 7168
+
+
+def get_mindiesd_modulate_op(name: str) -> Callable[..., Any] | None:
+    if name in _MINDIESD_MODULATE_DISABLED:
+        return None
+    if name in _MINDIESD_MODULATE_OPS:
+        return _MINDIESD_MODULATE_OPS[name]
+    try:
+        import mindiesd
+    except ImportError:
+        _MINDIESD_MODULATE_OPS[name] = None
+        return None
+    op = getattr(mindiesd, name, None)
+    resolved = op if callable(op) else None
+    _MINDIESD_MODULATE_OPS[name] = resolved
+    return resolved
+
+
+def can_use_mindiesd_rms_norm_indexed_scale_shift(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+) -> bool:
+    if x.device.type != "npu" or x.ndim != 2 or x.dtype != _BF16_DTYPE:
+        return False
+    rows, hidden = x.shape
+    if not (
+        0 < hidden <= _MINDIESD_MAX_RMS_NORM_HIDDEN_SIZE
+        and weight is not None
+        and weight.shape == (hidden,)
+        and shift.ndim == 2
+        and shift.shape[0] > 0
+        and shift.shape[1] == hidden
+        and scale.shape == shift.shape
+        and indices.shape == (rows,)
+        and indices.dtype in (torch.int32, torch.int64)
+        and weight.dtype == shift.dtype == scale.dtype == _BF16_DTYPE
+        and weight.device == shift.device == scale.device == indices.device == x.device
+        and x.stride(-1)
+        == weight.stride(-1)
+        == shift.stride(-1)
+        == scale.stride(-1)
+        == 1
+    ):
+        return False
+    return get_mindiesd_modulate_op("rms_norm_indexed_scale_shift") is not None
+
+
+def try_mindiesd_rms_norm_indexed_scale_shift(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    eps: float,
+) -> torch.Tensor | None:
+    if not can_use_mindiesd_rms_norm_indexed_scale_shift(
+        x, weight, shift, scale, indices
+    ):
+        return None
+    op = get_mindiesd_modulate_op("rms_norm_indexed_scale_shift")
+    if op is None:
+        return None
+    try:
+        return op(x, weight, shift, scale, indices, eps)
+    except RuntimeError as exc:
+        _MINDIESD_MODULATE_DISABLED.add("rms_norm_indexed_scale_shift")
+        logger.warning_once(
+            "MindIE-SD rms_norm_indexed_scale_shift failed (%s); "
+            "falling back to unfused BF16 modulation.",
+            exc,
+        )
+        return None
+
+
+def can_use_mindiesd_indexed_gate_rms_norm_scale_shift(
+    residual: torch.Tensor,
+    gate: torch.Tensor,
+    branch: torch.Tensor,
+    weight: torch.Tensor | None,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+) -> bool:
+    if (
+        residual.device.type != "npu"
+        or residual.ndim != 2
+        or residual.dtype != _BF16_DTYPE
+    ):
+        return False
+    rows, hidden = residual.shape
+    if not (
+        0 < hidden <= _MINDIESD_MAX_INDEXED_GATE_HIDDEN_SIZE
+        and branch.shape == residual.shape
+        and weight is not None
+        and weight.shape == (hidden,)
+        and gate.ndim == 2
+        and gate.shape[0] > 0
+        and gate.shape[1] == hidden
+        and shift.shape == gate.shape
+        and scale.shape == gate.shape
+        and indices.shape == (rows,)
+        and indices.dtype in (torch.int32, torch.int64)
+        and gate.dtype
+        == branch.dtype
+        == weight.dtype
+        == shift.dtype
+        == scale.dtype
+        == _BF16_DTYPE
+        and gate.device
+        == branch.device
+        == weight.device
+        == shift.device
+        == scale.device
+        == indices.device
+        == residual.device
+    ):
+        return False
+    return get_mindiesd_modulate_op("indexed_gate_rms_norm_scale_shift") is not None
+
+
+def try_mindiesd_indexed_gate_rms_norm_scale_shift(
+    residual: torch.Tensor,
+    gate: torch.Tensor,
+    branch: torch.Tensor,
+    weight: torch.Tensor | None,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    if not can_use_mindiesd_indexed_gate_rms_norm_scale_shift(
+        residual, gate, branch, weight, shift, scale, indices
+    ):
+        return None
+    op = get_mindiesd_modulate_op("indexed_gate_rms_norm_scale_shift")
+    if op is None:
+        return None
+    try:
+        return op(residual, gate, branch, weight, shift, scale, indices, eps)
+    except RuntimeError as exc:
+        _MINDIESD_MODULATE_DISABLED.add("indexed_gate_rms_norm_scale_shift")
+        logger.warning_once(
+            "MindIE-SD indexed_gate_rms_norm_scale_shift failed (%s); "
+            "falling back to unfused BF16 modulation.",
+            exc,
+        )
+        return None
+
+
 __all__ = [
+    "can_use_mindiesd_indexed_gate_rms_norm_scale_shift",
+    "can_use_mindiesd_rms_norm_indexed_scale_shift",
     "can_use_npu_triton",
     "can_use_npu_triton_split_qkv_norm_rope_pack",
+    "get_mindiesd_modulate_op",
     "npu_triton_split_qkv_norm_rope_pack",
+    "try_mindiesd_indexed_gate_rms_norm_scale_shift",
+    "try_mindiesd_rms_norm_indexed_scale_shift",
 ]

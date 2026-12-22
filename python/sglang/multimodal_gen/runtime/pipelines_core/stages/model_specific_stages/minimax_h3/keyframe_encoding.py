@@ -28,6 +28,9 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_replica_group,
     model_parallel_is_initialized,
 )
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    vae_fast_path_state,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_tokens import (
     minimax_h3_patchify_video_latent,
 )
@@ -154,6 +157,7 @@ def minimax_h3_encode_keyframe_cond_rows(
             tuple(arch_config.latents_mean),
             tuple(arch_config.latents_std),
             crop_to_even,
+            vae_fast_path_state(video_vae),
         ),
         lambda: _encode_keyframe_cond_rows(
             video_vae, image, arch_config, crop_to_even=crop_to_even

@@ -586,15 +586,11 @@ def ulysses_head_group_pipelined_attention(
         device = q.device
         dtype = q.dtype
     if device.type == "npu":
-        if prepacked_qkv is not None:
-            packed = prepacked_qkv
-        else:
-            packed = (
-                torch.cat((q, k, v), dim=-1)
-                .view(rows, world_size, groups, group_heads, 3 * head_size)
-                .permute(2, 1, 0, 3, 4)
-                .contiguous()
+        if prepacked_qkv is None:
+            raise ValueError(
+                "NPU ulysses_head_group_pipelined_attention requires prepacked_qkv"
             )
+        packed = prepacked_qkv
         received = torch.empty_like(packed)
         exchanges = [
             dist.all_to_all_single(received[g], packed[g], group=group, async_op=True)

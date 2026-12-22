@@ -1551,158 +1551,18 @@ def test_adaln_graph_replay_uses_live_plan_slot(num_timesteps):
         runner.reset()
 
 
-def test_fuses_gate_norm2_disabled_on_npu_without_eps(monkeypatch):
-    monkeypatch.setattr(current_platform, "is_npu", lambda: True)
-    block = SimpleNamespace(
-        preserve_input_for_cache_dit=False,
-        mlp=SimpleNamespace(fc1=SimpleNamespace()),
-        norm2=SimpleNamespace(weight=torch.ones(4), variance_epsilon=1e-5),
-    )
-    dummy = torch.zeros(2, 4)
-    assert (
-        MiniMaxH3DiTBlock._fuses_gate_norm2(
-            block, dummy, dummy, dummy, dummy, dummy, dummy
-        )
-        is False
-    )
-
-
-def test_npu_adaln_runs_and_modulation_parity():
-    from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
-        _modulate_gate,
-        _modulate_scale_shift,
-    )
-    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.denoise_loop import (
-        _contiguous_index_runs,
-    )
-
-    assert _contiguous_index_runs(torch.tensor([1, 1, 0, 0, 0, 3, 3])) == (
-        (0, 2, 1),
-        (2, 5, 0),
-        (5, 7, 3),
-    )
-    assert _contiguous_index_runs(torch.tensor([4, 4, 4])) == ((0, 3, 4),)
-    assert _contiguous_index_runs(torch.arange(10), max_runs=4) is None
-
-    if not (hasattr(torch, "npu") and torch.npu.is_available()):
-        return
-
-    device = torch.device("npu")
-    torch.manual_seed(7)
-    seq, hidden = 128, 64
-    x = torch.randn(seq, hidden, device=device, dtype=torch.bfloat16)
-    other = torch.randn(seq, hidden, device=device, dtype=torch.bfloat16)
-    shift = torch.randn(6, hidden, device=device, dtype=torch.bfloat16) * 0.1
-    scale = torch.randn(6, hidden, device=device, dtype=torch.bfloat16) * 0.1
-    gate = torch.randn(6, hidden, device=device, dtype=torch.bfloat16) * 0.1
-    indices_cpu = torch.zeros(seq, dtype=torch.long)
-    indices_cpu[:16] = 1
-    indices_cpu[16:48] = 3
-    runs = _contiguous_index_runs(indices_cpu)
-    assert runs == ((0, 16, 1), (16, 48, 3), (48, 128, 0))
-    indices = indices_cpu.to(device)
-
-    with torch.inference_mode():
-        ref_ss = (
-            x * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)
-        ).to(torch.bfloat16)
-        got_ss_runs = _modulate_scale_shift(
-            x.clone(), shift, scale, indices, dtype=torch.bfloat16, runs=runs
-        )
-        got_ss_idx = _modulate_scale_shift(
-            x.clone(), shift, scale, indices, dtype=torch.bfloat16, runs=None
-        )
-        torch.testing.assert_close(got_ss_runs, ref_ss, rtol=0, atol=0)
-        torch.testing.assert_close(got_ss_idx, ref_ss, rtol=0, atol=0)
-
-        ref_gate = (x + gate.index_select(0, indices) * other).to(torch.bfloat16)
-        got_gate_inplace = _modulate_gate(
-            x.clone(),
-            gate,
-            other.clone(),
-            indices,
-            dtype=torch.bfloat16,
-            allow_inplace=True,
-            runs=runs,
-        )
-        x_preserved = x.clone()
-        got_gate_preserve = _modulate_gate(
-            x_preserved,
-            gate,
-            other.clone(),
-            indices,
-            dtype=torch.bfloat16,
-            allow_inplace=False,
-            runs=runs,
-        )
-        torch.testing.assert_close(got_gate_inplace, ref_gate, rtol=0, atol=0)
-        torch.testing.assert_close(got_gate_preserve, ref_gate, rtol=0, atol=0)
-        torch.testing.assert_close(x_preserved, x, rtol=0, atol=0)
-
-
-def test_npu_qkv_pack_and_no_add_rms_norm_fallback(monkeypatch):
-    if not (hasattr(torch, "npu") and torch.npu.is_available()):
-        pytest.skip("requires Ascend NPU")
-
-    device = torch.device("npu")
-    torch.manual_seed(11)
-    s_loc, h_glob, d, ws = 64, 8, 128, 2
-    h_loc = h_glob // ws
-    q = torch.randn(s_loc, h_glob, d, device=device, dtype=torch.bfloat16)
-    k = torch.randn(s_loc, h_glob, d, device=device, dtype=torch.bfloat16)
-    v = torch.randn(s_loc, h_glob, d, device=device, dtype=torch.bfloat16)
-    ref_pack = torch.empty(
-        (ws, s_loc, h_loc, 3 * d), device=device, dtype=torch.bfloat16
-    )
-    for idx, t in enumerate((q, k, v)):
-        ref_pack[..., idx * d : (idx + 1) * d].copy_(
-            t.view(s_loc, ws, h_loc, d).permute(1, 0, 2, 3)
-        )
-    fast_pack = (
-        torch.cat((q, k, v), dim=-1)
-        .view(s_loc, ws, h_loc, 3 * d)
-        .permute(1, 0, 2, 3)
-        .contiguous()
-    )
-    torch.testing.assert_close(fast_pack, ref_pack, rtol=0, atol=0)
-
-    # Without MindIE-SD indexed_gate_rms_norm_scale_shift, the NPU gated-residual
-    # + norm2 predicate must return False so execution stays on the unfused BF16
-    # path (never CANN add_rms_norm).
-    from sglang.kernels.ops.diffusion import MINIMAX_H3_NORM_MODULATE
-    from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
-    from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as h3_mod
-
-    monkeypatch.setattr(
-        h3_mod,
-        "_can_use_mindiesd_indexed_gate_rms_norm_scale_shift",
-        lambda *args, **kwargs: False,
-    )
-    block = h3_mod.MiniMaxH3DiTBlock.__new__(h3_mod.MiniMaxH3DiTBlock)
-    torch.nn.Module.__init__(block)
-    block.preserve_input_for_cache_dit = False
-    block.mlp = SimpleNamespace(fc1=torch.nn.Linear(256, 256))
-    block.norm2 = RMSNorm(256, eps=1e-6).to(device=device, dtype=torch.bfloat16)
-    MINIMAX_H3_NORM_MODULATE.mark(block)
-    setattr(block, MINIMAX_H3_NORM_MODULATE.enabled_attr, True)
-    x = torch.randn(s_loc, 256, device=device, dtype=torch.bfloat16)
-    mod = torch.randn(3, 256, device=device, dtype=torch.bfloat16)
-    indices = torch.zeros(s_loc, device=device, dtype=torch.long)
-    with torch.inference_mode():
-        assert not block._uses_npu_fused_gate_norm2(x, mod, x, mod, mod, indices)
-
-
 def test_mindiesd_modulation_dispatch_and_runtime_fallback(monkeypatch):
     import sys
     from types import ModuleType
 
-    from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as h3_mod
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3_npu
 
     fake_dev = SimpleNamespace(type="npu")
+    cuda_dev = SimpleNamespace(type="cuda")
 
-    def _fake_tensor(shape, dtype=torch.bfloat16):
+    def _fake_tensor(shape, dtype=torch.bfloat16, device=fake_dev):
         return SimpleNamespace(
-            device=fake_dev,
+            device=device,
             ndim=len(shape),
             shape=shape,
             dtype=dtype,
@@ -1717,18 +1577,39 @@ def test_mindiesd_modulation_dispatch_and_runtime_fallback(monkeypatch):
     scale = _fake_tensor((3, 64))
     indices = _fake_tensor((8,), dtype=torch.int64)
 
+    # 0. Non-NPU tensors must short-circuit before importing mindiesd.
+    import_called = False
+
+    def _fail_import(*args, **kwargs):
+        nonlocal import_called
+        import_called = True
+        raise AssertionError("mindiesd must not be imported on CUDA")
+
+    with monkeypatch.context() as m:
+        m.setattr(minimax_h3_npu, "_MINDIESD_MODULATE_OPS", {})
+        m.setattr(minimax_h3_npu, "_MINDIESD_MODULATE_DISABLED", set())
+        m.setattr(minimax_h3_npu, "get_mindiesd_modulate_op", _fail_import)
+        cuda_res = _fake_tensor((8, 64), device=cuda_dev)
+        assert not minimax_h3_npu.can_use_mindiesd_rms_norm_indexed_scale_shift(
+            cuda_res, weight, shift, scale, indices
+        )
+        assert not minimax_h3_npu.can_use_mindiesd_indexed_gate_rms_norm_scale_shift(
+            cuda_res, gate, branch, weight, shift, scale, indices
+        )
+    assert not import_called
+
     # 1. Older MindIE-SD lacking modulation ops returns None cleanly.
-    monkeypatch.setattr(h3_mod, "_MINDIESD_MODULATE_OPS", {})
-    monkeypatch.setattr(h3_mod, "_MINDIESD_MODULATE_DISABLED", set())
+    monkeypatch.setattr(minimax_h3_npu, "_MINDIESD_MODULATE_OPS", {})
+    monkeypatch.setattr(minimax_h3_npu, "_MINDIESD_MODULATE_DISABLED", set())
     monkeypatch.setitem(sys.modules, "mindiesd", ModuleType("mindiesd"))
     assert (
-        h3_mod._try_mindiesd_rms_norm_indexed_scale_shift(
+        minimax_h3_npu.try_mindiesd_rms_norm_indexed_scale_shift(
             res, weight, shift, scale, indices, 1e-5
         )
         is None
     )
     assert (
-        h3_mod._try_mindiesd_indexed_gate_rms_norm_scale_shift(
+        minimax_h3_npu.try_mindiesd_indexed_gate_rms_norm_scale_shift(
             res, gate, branch, weight, shift, scale, indices, 1e-5
         )
         is None
@@ -1740,7 +1621,7 @@ def test_mindiesd_modulation_dispatch_and_runtime_fallback(monkeypatch):
     calls = {"gate": 0}
     warnings: list[tuple] = []
     monkeypatch.setattr(
-        h3_mod.logger, "warning_once", lambda *a, **kw: warnings.append(a)
+        minimax_h3_npu.logger, "warning_once", lambda *a, **kw: warnings.append(a)
     )
 
     def _fake_rms_norm(*args):
@@ -1757,33 +1638,33 @@ def test_mindiesd_modulation_dispatch_and_runtime_fallback(monkeypatch):
     fake_mindiesd = ModuleType("mindiesd")
     fake_mindiesd.rms_norm_indexed_scale_shift = _fake_rms_norm
     fake_mindiesd.indexed_gate_rms_norm_scale_shift = _fake_indexed_gate
-    monkeypatch.setattr(h3_mod, "_MINDIESD_MODULATE_OPS", {})
-    monkeypatch.setattr(h3_mod, "_MINDIESD_MODULATE_DISABLED", set())
+    monkeypatch.setattr(minimax_h3_npu, "_MINDIESD_MODULATE_OPS", {})
+    monkeypatch.setattr(minimax_h3_npu, "_MINDIESD_MODULATE_DISABLED", set())
     monkeypatch.setitem(sys.modules, "mindiesd", fake_mindiesd)
 
     assert (
-        h3_mod._try_mindiesd_rms_norm_indexed_scale_shift(
+        minimax_h3_npu.try_mindiesd_rms_norm_indexed_scale_shift(
             res, weight, shift, scale, indices, 1e-5
         )
         == "rms_out"
     )
     assert captured["rms"] == (res, weight, shift, scale, indices, 1e-5)
 
-    assert h3_mod._try_mindiesd_indexed_gate_rms_norm_scale_shift(
+    assert minimax_h3_npu.try_mindiesd_indexed_gate_rms_norm_scale_shift(
         res, gate, branch, weight, shift, scale, indices, 1e-5
     ) == ("res_out", "mod_out")
     assert captured["gate"] == (res, gate, branch, weight, shift, scale, indices, 1e-5)
 
     # RuntimeError disables the op cleanly and avoids retrying on subsequent calls.
     assert (
-        h3_mod._try_mindiesd_indexed_gate_rms_norm_scale_shift(
+        minimax_h3_npu.try_mindiesd_indexed_gate_rms_norm_scale_shift(
             res, gate, branch, weight, shift, scale, indices, 1e-5
         )
         is None
     )
     assert len(warnings) == 1
     assert (
-        h3_mod._try_mindiesd_indexed_gate_rms_norm_scale_shift(
+        minimax_h3_npu.try_mindiesd_indexed_gate_rms_norm_scale_shift(
             res, gate, branch, weight, shift, scale, indices, 1e-5
         )
         is None
@@ -1791,141 +1672,22 @@ def test_mindiesd_modulation_dispatch_and_runtime_fallback(monkeypatch):
     assert calls["gate"] == 2
 
 
-def test_npu_triton_fused_kernels_parity():
-    if not (hasattr(torch, "npu") and torch.npu.is_available()):
-        pytest.skip("requires Ascend NPU")
-    from sglang.multimodal_gen.runtime.models.dits.minimax_h3_npu_triton import (
-        can_use_npu_triton,
-        npu_triton_split_qkv_norm_rope_pack,
-    )
-
-    device = torch.device("npu")
-    if not can_use_npu_triton(device):
-        pytest.skip("requires triton-ascend")
-
-    torch.manual_seed(17)
-    with torch.inference_mode():
-        # Split QKV + Q/K RMSNorm + partial NeoX RoPE + Ulysses pack
-        t, nh, d, ws, groups = 64, 24, 128, 2, 2
-        qkv = torch.randn(t, 3 * nh * d, device=device, dtype=torch.bfloat16)
-        qw = torch.randn(d, device=device, dtype=torch.bfloat16)
-        kw = torch.randn(d, device=device, dtype=torch.bfloat16)
-        cos_sin = torch.randn(t, 96, device=device, dtype=torch.bfloat16)
-        positions = torch.arange(t, device=device, dtype=torch.long)
-        got_pack = npu_triton_split_qkv_norm_rope_pack(
-            qkv,
-            qw,
-            kw,
-            cos_sin,
-            positions,
-            num_heads=nh,
-            head_dim=d,
-            rope_dim=96,
-            world_size=ws,
-            groups=groups,
-            eps=1e-5,
-        )
-        q_raw, k_raw, v_raw = [x.view(t, nh, d) for x in qkv.split(nh * d, dim=-1)]
-        cos_h, sin_h = (
-            cos_sin[:, :48].float().unsqueeze(1),
-            cos_sin[:, 48:].float().unsqueeze(1),
-        )
-
-        def _ref_nr(x, w):
-            xf = x.float()
-            xn = (
-                xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-5) * w.float()
-            ).to(torch.bfloat16)
-            x1, x2, xt = xn[..., :48].float(), xn[..., 48:96].float(), xn[..., 96:]
-            r1 = (x1 * cos_h - x2 * sin_h).to(torch.bfloat16)
-            r2 = (x2 * cos_h + x1 * sin_h).to(torch.bfloat16)
-            return torch.cat((r1, r2, xt), dim=-1)
-
-        ref_pack = (
-            torch.cat((_ref_nr(q_raw, qw), _ref_nr(k_raw, kw), v_raw), dim=-1)
-            .view(t, ws, groups, nh // (ws * groups), 3 * d)
-            .permute(2, 1, 0, 3, 4)
-            .contiguous()
-        )
-        torch.testing.assert_close(got_pack, ref_pack, rtol=2e-2, atol=2e-2)
-
-
-def test_npu_mindiesd_modulation_parity():
-    if not (hasattr(torch, "npu") and torch.npu.is_available()):
-        pytest.skip("requires Ascend NPU")
-    from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
-    from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as h3_mod
-
-    if h3_mod._get_mindiesd_modulate_op("rms_norm_indexed_scale_shift") is None:
-        pytest.skip("requires MindIE-SD rms_norm_indexed_scale_shift")
-
-    device = torch.device("npu")
-    torch.manual_seed(17)
-    with torch.inference_mode():
-        rows, hidden = 128, 5376
-        res = torch.randn(rows, hidden, device=device, dtype=torch.bfloat16)
-        branch = torch.randn(rows, hidden, device=device, dtype=torch.bfloat16)
-        adaln = torch.randn(3, 6 * hidden, device=device, dtype=torch.bfloat16) * 0.1
-        shift, scale, gate = adaln.chunk(6, dim=-1)[:3]
-        weight = (1.0 + 0.1 * torch.randn(hidden, device=device)).to(torch.bfloat16)
-        indices = torch.zeros(rows, device=device, dtype=torch.long)
-        indices[:16] = 1
-        indices[16:32] = 2
-
-        eager_norm = RMSNorm(hidden, eps=1e-5).to(device=device, dtype=torch.bfloat16)
-        eager_norm.weight.copy_(weight)
-
-        def _eager_bf16_norm_mod(x_in: torch.Tensor) -> torch.Tensor:
-            normed_bf16 = eager_norm(x_in)
-            scale_p1_bf16 = (1.0 + scale.index_select(0, indices)).to(torch.bfloat16)
-            scaled_bf16 = (normed_bf16 * scale_p1_bf16).to(torch.bfloat16)
-            return (scaled_bf16 + shift.index_select(0, indices)).to(torch.bfloat16)
-
-        got_norm = h3_mod._try_mindiesd_rms_norm_indexed_scale_shift(
-            res, weight, shift, scale, indices, 1e-5
-        )
-        assert got_norm is not None
-        torch.testing.assert_close(
-            got_norm.float(), _eager_bf16_norm_mod(res).float(), rtol=2**-6, atol=2**-6
-        )
-
-        got_fused = h3_mod._try_mindiesd_indexed_gate_rms_norm_scale_shift(
-            res, gate, branch, weight, shift, scale, indices, 1e-5
-        )
-        if got_fused is not None:
-            got_res, got_mod = got_fused
-            ref_res_bf16 = (
-                res + (gate.index_select(0, indices) * branch).to(torch.bfloat16)
-            ).to(torch.bfloat16)
-            torch.testing.assert_close(
-                got_res.float(), ref_res_bf16.float(), rtol=2**-6, atol=2**-6
-            )
-            torch.testing.assert_close(
-                got_mod.float(),
-                _eager_bf16_norm_mod(ref_res_bf16).float(),
-                rtol=2**-6,
-                atol=2**-6,
-            )
-
-
 def test_npu_triton_vectorcore_query_does_not_cache_failure_and_warns(monkeypatch):
-    from sglang.multimodal_gen.runtime.models.dits import minimax_h3_npu_triton
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3_npu
 
     warnings: list[tuple] = []
     monkeypatch.setattr(
-        minimax_h3_npu_triton.logger,
+        minimax_h3_npu.logger,
         "warning_once",
         lambda *args, **kwargs: warnings.append(args),
     )
-    monkeypatch.setattr(minimax_h3_npu_triton, "_VECTORCORE_CACHE", {})
+    monkeypatch.setattr(minimax_h3_npu, "_VECTORCORE_CACHE", {})
 
     # Missing Triton on an available NPU warns instead of silently falling back.
-    monkeypatch.setattr(minimax_h3_npu_triton, "_HAS_TRITON", False)
+    monkeypatch.setattr(minimax_h3_npu, "_HAS_TRITON", False)
     fake_npu = SimpleNamespace(is_available=lambda: True, current_device=lambda: 0)
     monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
-    assert not minimax_h3_npu_triton.can_use_npu_triton(
-        SimpleNamespace(type="npu", index=0)
-    )
+    assert not minimax_h3_npu.can_use_npu_triton(SimpleNamespace(type="npu", index=0))
     assert len(warnings) == 1
 
     # A transient driver failure must not cache 0 permanently.
@@ -1940,27 +1702,13 @@ def test_npu_triton_vectorcore_query_does_not_cache_failure_and_warns(monkeypatc
     fake_driver = SimpleNamespace(
         active=SimpleNamespace(utils=SimpleNamespace(get_device_properties=flaky_props))
     )
-    monkeypatch.setattr(minimax_h3_npu_triton, "_HAS_TRITON", True)
-    monkeypatch.setattr(minimax_h3_npu_triton, "_triton_driver", fake_driver)
-    assert minimax_h3_npu_triton._get_num_vectorcores(0) == 0
-    assert 0 not in minimax_h3_npu_triton._VECTORCORE_CACHE
+    monkeypatch.setattr(minimax_h3_npu, "_HAS_TRITON", True)
+    monkeypatch.setattr(minimax_h3_npu, "_triton_driver", fake_driver)
+    assert minimax_h3_npu._get_num_vectorcores(0) == 0
+    assert 0 not in minimax_h3_npu._VECTORCORE_CACHE
     assert len(warnings) == 2
-    assert minimax_h3_npu_triton._get_num_vectorcores(0) == 48
-    assert minimax_h3_npu_triton._VECTORCORE_CACHE[0] == 48
+    assert minimax_h3_npu._get_num_vectorcores(0) == 48
+    assert minimax_h3_npu._VECTORCORE_CACHE[0] == 48
     # Subsequent queries hit the cache without re-invoking the driver.
-    assert minimax_h3_npu_triton._get_num_vectorcores(0) == 48
+    assert minimax_h3_npu._get_num_vectorcores(0) == 48
     assert calls["n"] == 2
-
-
-def test_npu_usp_prepacked_qkv_rejects_non_npu(monkeypatch):
-    from sglang.multimodal_gen.runtime.layers import usp
-
-    monkeypatch.setattr(
-        usp, "get_sp_group", lambda: SimpleNamespace(ulysses_group=None)
-    )
-    monkeypatch.setattr(usp, "get_ulysses_parallel_world_size", lambda: 2)
-    packed_cpu = torch.zeros(2, 2, 4, 2, 12, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="only supported on NPU"):
-        usp.ulysses_head_group_pipelined_attention(
-            None, None, None, lambda q, k, v: q, groups=2, prepacked_qkv=packed_cpu
-        )

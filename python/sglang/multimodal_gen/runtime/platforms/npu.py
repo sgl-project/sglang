@@ -16,25 +16,6 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 
-_MINDIESD_PRELOADED = False
-
-
-def _ensure_mindiesd_opp_registered() -> None:
-    global _MINDIESD_PRELOADED
-    if _MINDIESD_PRELOADED:
-        return
-    _MINDIESD_PRELOADED = True
-    try:
-        import mindiesd  # noqa: F401
-    except ImportError:
-        pass
-
-
-# Register optional MindIE-SD OPP vendor paths as soon as the NPU platform is
-# loaded (before worker/SRT imports initialize CANN custom operator tiling).
-if hasattr(torch, "npu") and torch.npu.is_available():
-    _ensure_mindiesd_opp_registered()
-
 
 class NPUPlatformBase(Platform):
     _enum = PlatformEnum.NPU
@@ -49,14 +30,6 @@ class NPUPlatformBase(Platform):
 
     def tensor_on_device(self, t: torch.Tensor) -> bool:
         return t.is_npu
-
-    @classmethod
-    def set_device(cls, device: torch.device) -> None:
-        # Register optional MindIE-SD OPP vendor paths before the first NPU
-        # device init so CANN loads both sgl_kernel_npu and MindIE-SD tiling
-        # tables into the custom operator registry.
-        _ensure_mindiesd_opp_registered()
-        super().set_device(device)
 
     @classmethod
     def get_local_torch_device(cls) -> torch.device:

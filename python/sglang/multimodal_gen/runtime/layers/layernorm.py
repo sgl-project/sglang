@@ -301,12 +301,17 @@ class RMSNorm(CustomOp):
         x: torch.Tensor,
         residual: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        weight = self.weight.data
+        # aclnnRmsNorm rejects FP32 activations paired with BF16/FP16 weights
+        # (e.g., MiniMax-H3 Image VAE ViT decoder with FP32 norm and BF16 weights).
+        if x.dtype == torch.float32 and weight.dtype != torch.float32:
+            weight = weight.to(torch.float32)
         if residual is not None:
             out, _, residual_out = npu_norm_ops.add_rms_norm(
-                residual, x, self.weight.data, self.variance_epsilon
+                residual, x, weight, self.variance_epsilon
             )
             return out, residual_out
-        return npu_norm_ops.rms_norm(x, self.weight.data, self.variance_epsilon)[0]
+        return npu_norm_ops.rms_norm(x, weight, self.variance_epsilon)[0]
 
     def forward_hip(
         self,

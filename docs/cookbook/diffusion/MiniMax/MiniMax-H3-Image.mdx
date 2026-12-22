@@ -111,8 +111,6 @@ FlashAttention. Keep these precision and attention settings when reproducing
 the release. ROCm has no FA3 build, so on AMD GPUs the DiT runs the same dense
 packed attention through AITER. It is selected automatically and `fa` is
 rejected there. Ring parallelism requires FA; use Ulysses or TP on AMD.
-On Ascend NPUs, pass `--attention-backend laser_attn` for the lowest latency
-(or `fa` if Ring parallelism is required, as LaserAttention rejects `ring_degree > 1`).
 
 On discrete GPUs, Auto keeps all components resident when each GPU has at least
 130 GiB available at startup, as tested on H200, B300, MI325X and MI350X. Otherwise it retains
