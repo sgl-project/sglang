@@ -38,6 +38,7 @@ from sglang.srt.configs.model_config import (
     AttentionArch,
     ModelConfig,
     ModelImpl,
+    is_deepseek_dsa,
     is_kimi_k31,
 )
 from sglang.srt.configs.model_execution import (
@@ -344,6 +345,38 @@ def _prefill_cuda_graph_allows_context_parallel(
     )
 
 
+def _prefill_cuda_graph_allows_pooled_positions(
+    prefill_runner, forward_batch: ForwardBatch
+) -> bool:
+    """Replay a read at token_indices_to_pool only where the LM head runs on the
+    live batch with every token's hidden state."""
+    if forward_batch.token_indices_to_pool is None:
+        return True
+    parallel = get_parallel()
+    return (
+        # A packed decision read plans its attention per batch, outside the graph.
+        forward_batch.decision_layouts is None
+        and isinstance(prefill_runner, PrefillCudaGraphRunner)
+        and prefill_runner.model_runner.is_generation
+        # The breakable graph runs the head on its static batch, without the positions.
+        and prefill_runner._is_full_backend
+        # A sequence-sharded body returns one rank's share of the hidden states;
+        # tp_size, not the attention TP size, which is 1 under attention DP and CP.
+        and parallel.tp_size == 1
+        # Not validated under pipeline parallelism.
+        and parallel.pp_size == 1
+    )
+
+
+def _all_ranks(values: list[int], *, op: dist.ReduceOp) -> list[int]:
+    """``values`` reduced with ``op`` over every launch rank (identity alone)."""
+    if get_parallel().launch_world_size == 1 or get_exec().moe.is_ep_offset_joiner:
+        return list(values)
+    reduced = torch.tensor([int(v) for v in values], dtype=torch.int64)
+    dist.all_reduce(reduced, op=op, group=get_parallel().world_group.cpu_group)
+    return reduced.tolist()
+
+
 @dataclass
 class ModelRunnerOutput:
     logits_output: Union[LogitsProcessorOutput, PPProxyTensors]
@@ -518,6 +551,8 @@ class ModelRunner:
         self.sampling_prewarm_result = SamplingPrewarmResult()
         self.post_capture_transient_bytes = 0
         self.post_capture_unreplayable_shapes: list[tuple[str, int]] = []
+        # Largest captured decode batch size, recorded with the transient.
+        self.post_capture_decode_max_bs: Optional[int] = None
 
         self.init_startup_observability()
 
@@ -1289,28 +1324,40 @@ class ModelRunner:
             ),
         )
 
-    def replay_post_capture_shape(self, phase: str) -> None:
+    def replay_post_capture_shape(
+        self, phase: str, *, replay_graph: bool = True
+    ) -> None:
         """Replay the largest captured ``"decode"`` batch or ``"prefill"`` bucket once
-        as a served batch."""
+        as a served batch.
+
+        ``replay_graph=False`` replays the prefill chunk eagerly (under DP
+        attention, one rank that cannot replay the prefill graph makes every
+        rank run that step eagerly). Every rank replays a graph probe only when
+        every rank can (MIN over launch ranks), so no rank waits in a
+        collective another skipped."""
         pp_proxy_tensors = None
         if phase == "decode":
             runner = self.decode_cuda_graph_runner
             if not isinstance(runner, DecodeCudaGraphRunner):
                 return
             size = runner.max_bs
-            forward_batch, _, pp_proxy_tensors = runner.capture_prepare(size)
+            self.post_capture_decode_max_bs = size
+            forward_batch, pp_proxy_tensors = runner.served_replay_batch(size)
         else:
             runner = self.prefill_cuda_graph_runner
             if not isinstance(runner, PrefillCudaGraphRunner):
                 return
             size = max(runner.capture_num_tokens)
-            forward_batch, _ = runner.capture_prepare(size)
-            # A served text batch carries token ids only. The capture batch points
-            # input_embeds at the runner's static slot (multimodal-classified
-            # models), which the replay fills itself and which marks the batch
-            # as not replayable.
-            forward_batch.input_embeds = None
-        if not runner.can_run_graph(forward_batch):
+            forward_batch = runner.served_replay_batch(size, replay_graph=replay_graph)
+            if not replay_graph:
+                self.forward(forward_batch)
+                return
+        # A rank that skips a probe the others replay would leave them waiting
+        # in its collectives; replay a shape only where every rank can.
+        (can_run,) = _all_ranks(
+            [runner.can_run_graph(forward_batch)], op=dist.ReduceOp.MIN
+        )
+        if not can_run:
             # Post-capture sizing assumes every shape replays a graph; this one
             # does not, so the resize keeps the eager activation reserve.
             self.post_capture_unreplayable_shapes.append((phase, size))
@@ -1455,6 +1502,21 @@ class ModelRunner:
         dcp_group = get_parallel().dcp_group
         if dcp_group.world_size <= 1:
             return
+        if _is_npu:
+            if self.is_draft_worker:
+                return
+
+            from sglang.srt.hardware_backend.npu.attention import dcp as npu_dcp
+            from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
+                NPUFusedMLAPreprocess,
+                is_mla_preprocess_enabled,
+            )
+
+        use_mla_preprocess = _is_npu and is_mla_preprocess_enabled()
+        if use_mla_preprocess and not is_deepseek_dsa(self.model_config.hf_config):
+            # Only the DSA preprocessing path consumes replicated Q weights.
+            return
+
         fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
 
         def absorb_weight_16bit(w: torch.Tensor, w_scale) -> Optional[torch.Tensor]:
@@ -1482,6 +1544,10 @@ class ModelRunner:
             if (
                 not getattr(m, "supports_dcp_replicated_q_proj", False)
                 or m.w_kc is None
+                or (
+                    use_mla_preprocess
+                    and not npu_dcp.can_replicate_q_with_mla_preprocess(m)
+                )
             ):
                 continue
             qp = m.q_b_proj if m.has_q_b_proj else m.q_proj
@@ -1494,21 +1560,30 @@ class ModelRunner:
             if isinstance(qp.quant_method, UnquantizedLinearMethod):
                 local = qp.weight.data
                 m.q_b_proj_qrep_weight = dcp_group.all_gather(local.contiguous(), dim=0)
-                # The local q_b_proj rows are this rank's slice of the replica;
-                # alias them so the replica does not double the q_b_proj
-                # footprint.
-                rows = local.shape[0]
-                r = dcp_group.rank_in_group
-                qp.weight.data = m.q_b_proj_qrep_weight[r * rows : (r + 1) * rows]
+                # Keep local ND for prefill when MLAProlog will pack the replica.
+                if not (
+                    use_mla_preprocess and NPUFusedMLAPreprocess.uses_bf16_mlaprolog(m)
+                ):
+                    rows = local.shape[0]
+                    r = dcp_group.rank_in_group
+                    qp.weight.data = m.q_b_proj_qrep_weight[r * rows : (r + 1) * rows]
             elif _is_block_fp8(qp):
                 m.q_b_proj_qrep = _gather_block_fp8_linear(qp, dcp_group)
+            elif _is_npu:
+                if not (
+                    npu_dcp.is_modelslim_dynamic_int8(qp)
+                    or npu_dcp.is_modelslim_mxfp8(qp)
+                ):
+                    continue
+                m.q_b_proj_qrep = npu_dcp.gather_modelslim_q_proj(qp, dcp_group)
             else:
                 logger.warning("dcp_replicate_q_proj: skipping unsupported q-proj")
                 continue
             m.w_kc_qrep = gather_absorb_weight(w_kc)
-            w_vc = absorb_weight_16bit(m.w_vc, m.w_scale)
-            if w_vc is not None:
-                m.w_vc_qrep = gather_absorb_weight(w_vc)
+            if not _is_npu:
+                w_vc = absorb_weight_16bit(m.w_vc, m.w_scale)
+                if w_vc is not None:
+                    m.w_vc_qrep = gather_absorb_weight(w_vc)
             n_prepared += 1
         logger.info(
             "dcp_replicate_q_proj: prepared full-head Q weights for %d MLA layers",
@@ -2493,7 +2568,9 @@ class ModelRunner:
                 and not isinstance(self.prefill_cuda_graph_runner, EagerRunner)
                 and self.prefill_cuda_graph_runner is not None
                 and self.prefill_cuda_graph_runner.can_run_graph(forward_batch)
-                and forward_batch.token_indices_to_pool is None
+                and _prefill_cuda_graph_allows_pooled_positions(
+                    self.prefill_cuda_graph_runner, forward_batch
+                )
                 and _prefill_cuda_graph_allows_context_parallel(
                     self.prefill_cuda_graph_runner, forward_batch
                 )
