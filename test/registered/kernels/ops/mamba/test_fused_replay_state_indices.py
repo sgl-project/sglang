@@ -27,6 +27,7 @@ import torch
 
 from sglang.kernels.ops.mamba.mamba_state_indices_triton import (
     fused_replay_state_indices,
+    unified_decode_state_indices,
 )
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -95,6 +96,69 @@ def _run_pair(
         total_bs=total_bs,
         **options,
     )
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA (triton kernel)")
+class TestUnifiedDecodeGraph(CustomTestCase):
+    def test_live_tables_and_padding(self):
+        req = torch.tensor([1, 2, 3, 4, 5], device="cuda")
+        mapping = torch.arange(6, device="cuda", dtype=torch.int32)
+        v2p = torch.arange(6, device="cuda") + 10
+        v2p[0] = 0
+        track = torch.tensor([3, 4, 1, -1, 99], device="cuda")
+        out = torch.empty_like(mapping[:5])
+        dest = torch.empty_like(req)
+        starts = torch.empty_like(mapping)
+
+        def prepare():
+            unified_decode_state_indices(
+                req_pool_indices=req,
+                mamba_index_mapping=mapping,
+                v2p=v2p,
+                track_indices=track,
+                out_state_indices=out,
+                out_track_indices=dest,
+                query_start_loc=starts,
+            )
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            prepare()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            prepare()
+        graph.replay()
+        self.assertEqual(out.tolist(), [11, 12, 13, 14, 15])
+        self.assertEqual(dest.tolist(), [13, 14, 11, -1, -1])
+        self.assertEqual(starts.tolist(), [0, 1, 2, 3, 4, 5])
+        req[2:].zero_()
+        mapping[1] = 3
+        v2p[3] = 27
+        v2p[4] = -1
+        graph.replay()
+        self.assertEqual(out.tolist(), [27, 12, -1, -1, -1])
+        # The checkpoint scatter must skip the freed destination. Match
+        # the live state table gather, including its negative sentinel.
+        torch.testing.assert_close(dest[:2], v2p[track[:2]])
+        self.assertEqual(dest.tolist(), [27, -1, 0, 0, 0])
+        self.assertEqual(starts.tolist(), [0, 1, 2, 2, 2, 2])
+        self.assertEqual(track.tolist(), [3, 4, 1, -1, 99])
+        req.zero_()
+        graph.replay()
+        self.assertEqual(out.tolist(), [-1] * 5)
+        self.assertEqual(starts.tolist(), [0] * 6)
+        unified_decode_state_indices(
+            req_pool_indices=req,
+            mamba_index_mapping=mapping,
+            v2p=v2p,
+            track_indices=None,
+            out_state_indices=out,
+            out_track_indices=None,
+            query_start_loc=starts,
+        )
+        self.assertEqual(out.tolist(), [-1] * 5)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA (triton kernel)")
