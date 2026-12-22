@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline image + keyboard actions to video for ABot-World 0.5 Iris."""
+"""Offline and interactive image + keyboard actions to video for ABot-World 0.5 Iris."""
 
 from pathlib import Path
 
@@ -33,6 +33,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.a
     IrisDenoisingStage,
     IrisFirstFrameStage,
     IrisInputStage,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.realtime import (
+    RealtimeTextEncodingStage,
 )
 
 
@@ -118,7 +121,12 @@ class ABotWorldIrisPipeline(WanCausalDMDPipeline):
 
     def create_pipeline_stages(self, server_args):
         self.add_stage(IrisInputStage())
-        self.add_standard_text_encoding_stage()
+        self.add_stage(
+            RealtimeTextEncodingStage(
+                text_encoders=[self.get_module("text_encoder")],
+                tokenizers=[self.get_module("tokenizer")],
+            )
+        )
         self.add_stage(IrisFirstFrameStage(self.get_module("vae")))
         self.add_stage(
             IrisDenoisingStage(

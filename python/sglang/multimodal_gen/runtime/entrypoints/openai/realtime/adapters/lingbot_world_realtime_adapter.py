@@ -26,6 +26,9 @@ from sglang.multimodal_gen.runtime.realtime.lingbot_world import (
 from sglang.multimodal_gen.runtime.realtime.states import (
     RealtimeCameraControlState,
 )
+from sglang.multimodal_gen.runtime.realtime.states.camera_control import (
+    CameraActionNormalizer,
+)
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.generate_session import (
@@ -41,11 +44,12 @@ COMPOSITE_INPUT_EVENT_KIND = "composite_input"
 
 
 class LingBotWorldRealtimeState(RealtimeCameraControlState):
-    def __init__(self):
+    def __init__(self, *, normalize_actions: CameraActionNormalizer = list):
         super().__init__(
             min_pulse_items=1,
             script_maxlen=512,
             max_transitions=512,
+            normalize_state_actions=normalize_actions,
         )
         self.prompt_queue = ControlSignalQueue(max_events={"prompt": 1})
 
@@ -67,8 +71,18 @@ class LingBotWorldRealtimeState(RealtimeCameraControlState):
             event_id=event_id,
             kind="camera_actions",
             normalize_state_payload=self._normalize_state_actions,
-            validate_script_payload=LingBotWorldRealtimeAdapter._validate_camera_actions,
+            validate_script_payload=self.validate_camera_actions,
         )
+
+    def validate_camera_actions(self, payload: Any) -> list[list[str]]:
+        if not isinstance(payload, list):
+            raise ValueError("camera_actions event payload must be list[list[str]]")
+        normalized = []
+        for frame_actions in payload:
+            if not isinstance(frame_actions, list):
+                raise ValueError("camera_actions event payload must be list[list[str]]")
+            normalized.append(self._normalize_state_actions(frame_actions))
+        return normalized
 
     def receive_parsed_camera_control_event_payload(
         self,
@@ -127,21 +141,10 @@ class LingBotWorldRealtimeAdapter(BaseRealtimeModelAdapter):
         if camera_actions is not None:
             state = self._state(session)
             state.receive_camera_action_script(
-                self._validate_camera_actions(camera_actions)
+                state.validate_camera_actions(camera_actions)
             )
 
         await save_realtime_first_frame(session, request)
-
-    @staticmethod
-    def _validate_camera_actions(payload: Any) -> list[list[str]]:
-        if not isinstance(payload, list):
-            raise ValueError("camera_actions event payload must be list[list[str]]")
-        normalized = []
-        for frame_actions in payload:
-            if not isinstance(frame_actions, list):
-                raise ValueError("camera_actions event payload must be list[list[str]]")
-            normalized.append(list(frame_actions))
-        return normalized
 
     def ingest_event(
         self,

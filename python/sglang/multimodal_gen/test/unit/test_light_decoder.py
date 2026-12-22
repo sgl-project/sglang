@@ -70,6 +70,27 @@ def test_vae_space_checkpoint_and_unexpected_weights(tmp_path):
         )
 
 
+def test_taew22_streaming_matches_one_shot(light_stage):
+    from sglang.multimodal_gen.runtime.realtime.session import RealtimeSession
+
+    stage, _, args = light_stage
+    decoder = ld.LightDecoder("taew2_2", TinyVideoDecoder(48).eval())
+    latents = torch.randn(1, 48, 7, 2, 3)
+    session = RealtimeSession()
+
+    def stream(z, session):
+        batch = _batch("light", z)
+        batch.session = session
+        return stage._decode_light(batch, args, decoder)[0]
+
+    first = stream(latents[:, :, :4], session)
+    other = stream(latents[:, :, :4], RealtimeSession())
+    second = stream(latents[:, :, 4:], session)
+    assert first.shape[2] == 13 and second.shape[2] == 12
+    torch.testing.assert_close(first, other)
+    torch.testing.assert_close(torch.cat([first, second], 2), decoder.decode(latents))
+
+
 def test_light_decoder_rejects_mismatched_channels():
     decoder = ld.LightDecoder("taeh3", TinyVideoDecoder(24))
     with pytest.raises(ValueError, match="24-channel"):
@@ -222,7 +243,9 @@ def light_stage():
     light.is_video = False  # skip the channel check of the stand-in network
     ld.register_light_decoder("vae", light)
     config = PipelineConfig(light_decoder_path="unused.pth")
-    args = SimpleNamespace(pipeline_config=config, model_loaded={"vae": True})
+    args = SimpleNamespace(
+        pipeline_config=config, model_loaded={"vae": True}, component_precisions={}
+    )
     stage = DecodingStage(_ExplodingVAE())
     yield stage, light, args
     ld.register_light_decoder("vae", None)
@@ -238,6 +261,7 @@ def _batch(vae_decoder, latents):
 
 def test_stage_light_request_skips_the_vae(light_stage):
     stage, light, args = light_stage
+    assert not stage.component_uses(args)[0].start_at_stage_entry
     z = torch.full((1, 1, 2, 1, 1), 0.25)
     frames, paths, trajectory = stage._decode_light(_batch("light", z), args, light)
     assert torch.equal(light.net.input, z)

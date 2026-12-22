@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+import asyncio
+
 import pytest
 import torch
 from fastapi import HTTPException
@@ -11,7 +13,15 @@ from sglang.multimodal_gen.configs.pipeline_configs.abot_world_iris import (
 from sglang.multimodal_gen.configs.sample.abot_world_iris import IrisSamplingParams
 from sglang.multimodal_gen.registry import get_model_info
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
+    RealtimeEvent,
+    RealtimeVideoGenerationsRequest,
     VideoGenerationsRequest,
+)
+from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.generate_session import (
+    GenerateSession,
+)
+from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
+    get_realtime_model_adapter,
 )
 from sglang.multimodal_gen.runtime.entrypoints.openai.video_api import (
     _build_video_sampling_params,
@@ -33,6 +43,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.abot_world_iris import (
     IrisDenoisingStage,
 )
+from sglang.multimodal_gen.runtime.realtime.session import RealtimeSession
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, set_global_server_args
 
 
@@ -107,6 +118,116 @@ def test_iris_video_request_duration(cuda_platform, iris_model_path):
         build(seconds=1)
     with pytest.raises(HTTPException, match="Expected 25 frames"):
         build(num_frames=13)
+
+
+def test_iris_realtime_controls(cuda_platform, iris_model_path, tmp_path):
+    args = ServerArgs.from_kwargs(
+        model_path=iris_model_path, input_save_path=str(tmp_path)
+    )
+    args.pipeline_config.light_decoder_path = "taew2_2.pth"
+    set_global_server_args(args)
+    adapter = get_realtime_model_adapter(args)
+    session = GenerateSession()
+    session.set_adapter(adapter)
+    request = RealtimeVideoGenerationsRequest(type="init", prompt="day", num_frames=81)
+    with pytest.raises(ValueError, match="first_frame"):
+        asyncio.run(adapter.on_init(session, request))
+    request.first_frame = b"image"
+    request.condition_inputs = {"camera_actions": [["w", "j"], ["D"]]}
+    asyncio.run(adapter.on_init(session, request))
+    session.set_request(request)
+
+    def sample():
+        batch = adapter.prepare_next_request(session, args, session.new_chunk())
+        session.generate_chunk_completed()
+        assert batch.sampling_params.vae_decoder == "light"
+        return (
+            batch.prompt,
+            batch.sampling_params.action_sequence,
+            batch.realtime_event_id,
+        )
+
+    def send(kind, payload, event_id):
+        adapter.ingest_event(
+            session,
+            RealtimeEvent(type="event", kind=kind, payload=payload, event_id=event_id),
+        )
+
+    assert sample() == ("day", ["WJ"], None)
+    assert sample() == ("day", ["D"], None)
+    assert sample() == ("day", [""], None)
+    send("camera_actions", {"mode": "state", "transitions": [{"actions": ["i"]}]}, 1)
+    assert sample() == ("day", ["I"], 1)
+    send("prompt", "night", 2)
+    assert sample() == ("night", ["I"], 2)
+    assert sample() == ("night", ["I"], 2)
+    send("camera_actions", {"mode": "state", "transitions": [{"actions": []}]}, 3)
+    assert sample() == ("night", [""], 3)
+    with pytest.raises(ValueError, match="WASD/IJKL"):
+        send("camera_actions", [["x"]], 4)
+    send(
+        "composite_input",
+        {
+            "input_types": ["prompt", "camera_actions"],
+            "prompt": "snow",
+            "camera_actions": [["s", "L"]],
+        },
+        5,
+    )
+    assert sample() == ("snow", ["SL"], 5)
+
+
+def test_iris_realtime_denoising(cuda_platform, iris_model_path):
+    args = ServerArgs.from_kwargs(model_path=iris_model_path)
+    set_global_server_args(args)
+    commits = []
+
+    class Transformer:
+        blocks = [None]
+
+        def act_control_adapter(self, keys, height, width):
+            return keys
+
+        def __call__(self, latent, timestep, context, action, cache, *, commit=False):
+            layer = cache[0]
+            if layer.text_kv is None:
+                layer.text_kv = context
+            assert torch.equal(layer.text_kv, context)
+            if commit:
+                commits.append((latent.shape[2], action, layer.keys is None))
+                layer.keys = latent
+            return torch.ones_like(latent) * context.mean()
+
+    stage = IrisDenoisingStage(
+        Transformer(), SelfForcingFlowMatchScheduler(num_inference_steps=1000)
+    )
+    generator = torch.Generator().manual_seed(42)
+
+    def generate(actions, session=None, index=0, prompt="day"):
+        batch = Req(
+            sampling_params=IrisSamplingParams(action_sequence=actions, prompt=prompt),
+            prompt_embeds=[torch.full((1, 3, 4), 1.0 if prompt == "day" else 2.0)],
+            image_latent=torch.ones(1, 2, 1, 2, 2),
+            generator=[generator],
+            session=session,
+            block_idx=index,
+        )
+        return stage(batch, args).latents
+
+    expected = generate(["W", "D"])
+    commits.clear()
+    generator.manual_seed(42)
+    session = RealtimeSession()
+    first = generate(["W"], session)
+    second = generate(["D"], session, 1)
+    torch.testing.assert_close(torch.cat([first, second], 2), expected)
+    generate(["L"], session, 2, "night")
+    assert commits == [
+        (1, "W", True),
+        (3, "W", False),
+        (3, "D", False),
+        (3, "L", False),
+    ]
 
 
 def test_iris_multi_output_denoising(cuda_platform, iris_model_path):

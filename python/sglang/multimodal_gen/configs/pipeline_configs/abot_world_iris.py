@@ -58,7 +58,7 @@ class IrisPipelineConfig(Wan2_2_TI2V_5B_Config):
     def validate_server_args(self, server_args: Any) -> None:
         super().validate_server_args(server_args)
         if server_args.tp_size != 1 or server_args.sp_degree != 1:
-            raise ValueError("Offline Iris requires --tp-size 1 and --sp-degree 1")
+            raise ValueError("Iris requires --tp-size 1 and --sp-degree 1")
 
     def get_decode_scale_and_shift(self, device, dtype, vae):
         arch = self.vae_config.arch_config

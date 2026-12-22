@@ -27,6 +27,10 @@ const CONTROL_KEY_ACTIONS = new Map([
   ["a", "a"],
   ["s", "s"],
   ["d", "d"],
+  ["i", "i"],
+  ["j", "j"],
+  ["k", "k"],
+  ["l", "l"],
   ["arrowup", "i"],
   ["arrowleft", "j"],
   ["arrowdown", "k"],
@@ -178,6 +182,18 @@ const reactorPresets = [
 ];
 
 const examplePresets = [
+  {
+    name: "Iris Hiker",
+    model: "ABot-World-0-5-5B-Iris",
+    tone: "green",
+    size: "384x256",
+    fps: 12,
+    prompt: "The hiker moves forward along the path, then steps to the right.",
+    referenceUrl: "https://raw.githubusercontent.com/amap-cvlab/ABot-World/ad97aac0bf68ad3751e8927da2699f42fc5637b7/examples/first_frames/37ff0564314c12d4.png",
+    source: "ABot-World Iris",
+    uploadReference: true,
+    mime: "image/png",
+  },
   { name: "Dragon Dolly", tone: "green", size: "832x480", fps: 25, prompt: "A stable first-person dolly from the same dragon-rider viewpoint, keeping the black dragon head, horns, wings, jungle canopy, and distant castle consistent; slow forward camera motion, natural parallax, no creature morphing, no scene replacement.", referenceUrl: "https://raw.githubusercontent.com/robbyant/lingbot-world/main/examples/00/image.jpg", source: "LingBot example 00" },
   { name: "Stone Orbit", tone: "blue", size: "832x480", fps: 25, prompt: "A controlled look-around of the stone monument, overcast daylight, consistent geometry, subtle camera arc.", referenceUrl: "https://raw.githubusercontent.com/robbyant/lingbot-world/main/examples/01/image.jpg", source: "LingBot example 01" },
   { name: "Urban Tilt", tone: "accent", size: "832x480", fps: 25, prompt: "A cinematic urban wall shot with a slow tilt and slight forward movement, warm backlight, stable architecture.", referenceUrl: "https://raw.githubusercontent.com/robbyant/lingbot-world/main/examples/02/image.jpg", source: "LingBot example 02" },
@@ -194,6 +210,7 @@ const presets = [
 ];
 
 let ws = null;
+let isIris = false;
 let selectedPreset = null;
 let selectedReferenceBytes = null;
 let selectedReferenceUrl = "";
@@ -1207,6 +1224,12 @@ function renderLoop(now) {
 async function readFirstFrame() {
   const file = $("firstFrame").files[0];
   if (file) return new Uint8Array(await file.arrayBuffer());
+  // Send the preset image as an upload so the GPU server can stay offline.
+  if (selectedPreset?.uploadReference && selectedReferenceUrl) {
+    const response = await fetch(selectedReferenceUrl);
+    if (!response.ok) throw new Error("Preset image unavailable. Upload a first frame.");
+    return new Uint8Array(await response.arrayBuffer());
+  }
   return selectedReferenceBytes || selectedReferenceUrl || undefined;
 }
 
@@ -1340,12 +1363,12 @@ async function connect() {
       prompt: $("prompt").value,
       size: $("size").value,
       fps: Number($("fps").value || DEFAULT_TARGET_FPS),
-      num_frames: Number($("numFrames").value),
+      num_frames: isIris ? undefined : Number($("numFrames").value),
       seed: Number($("seed").value),
       num_inference_steps: Number($("steps").value),
       guidance_scale: Number($("guidance").value),
-      realtime_causal_sink_size: readOptionalInteger("sinkSize"),
-      realtime_causal_kv_cache_num_frames: readOptionalInteger("windowFrames"),
+      realtime_causal_sink_size: isIris ? undefined : readOptionalInteger("sinkSize"),
+      realtime_causal_kv_cache_num_frames: isIris ? undefined : readOptionalInteger("windowFrames"),
       max_chunks: $("continuous").checked ? undefined : 1,
       first_frame: firstFrame,
       ...previewTransportParams,
@@ -1588,6 +1611,7 @@ function describeControlActions(actions) {
 function describeControlAction(action, samples = 1) {
   const meta = CONTROL_ACTION_META[action];
   if (!meta) return `${action} (custom)`;
+  if (isIris) return meta.label;
   const distance = describeControlDistance(meta.amount, samples);
   return `${meta.label} [${meta.type}, ${meta.axis}, ${distance}]`;
 }
@@ -1650,6 +1674,12 @@ async function queryServerModelInfo(options = {}) {
   if (!info) return null;
 
   const modelId = servedModelId(info);
+  isIris = info.pipeline_name === "ABotWorldIrisPipeline";
+  $("modelTitle").textContent = isIris ? "ABot-World Iris" : "LingBot";
+  $("targetFps").textContent = isIris ? "12 fps" : "25 fps";
+  $("streamSize").textContent = isIris ? "12 frames/block" : "480p/720p";
+  $("numFrames").closest("label").style.display = isIris ? "none" : "";
+  $("sinkSize").closest(".split").style.display = isIris ? "none" : "";
   const preset = presetForModelInfo(info);
   if (preset && applyPresetForModel && preset !== selectedPreset) {
     await applyPreset(preset, { sendRuntimeEvents: false });

@@ -242,7 +242,7 @@ class TinyVideoDecoder(nn.Module):
         x = F.pixel_shuffle(x, self.patch_size)
         return x.unflatten(0, (b, -1))
 
-    def decode(self, latents, chunk_frames=None):
+    def decode(self, latents, chunk_frames=None, *, carry=None):
         if (
             latents.ndim != 5
             or latents.shape[1] != self.latent_channels
@@ -253,7 +253,11 @@ class TinyVideoDecoder(nn.Module):
             )
         frames = latents.transpose(1, 2)
         chunk_frames = chunk_frames or frames.shape[1]
-        carry = {}
+        # A live session carries the previous MemBlock inputs across calls.
+        # Drop causal startup frames only once, just as in one-shot decoding.
+        trim = 0 if carry else self.temporal_ratio - 1
+        if carry is None:
+            carry = {}
         x = torch.cat(
             [
                 self._decode_chunk(chunk, carry)
@@ -261,7 +265,6 @@ class TinyVideoDecoder(nn.Module):
             ],
             dim=1,
         )
-        trim = self.temporal_ratio - 1
         if self.is_h3 and latents.shape[2] != 1:
             # MiniMax-H3 decodes 17-frame clips, 5 latent frames each.
             x = F.pad(x, (0, 0, 0, 0, 0, 0, 0, -x.shape[1] % 20))

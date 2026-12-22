@@ -123,14 +123,18 @@ class LightDecoder(nn.Module):
 
     @torch.no_grad()
     def decode(
-        self, latents: torch.Tensor, *, chunk_bytes: int = _VIDEO_CHUNK_BYTES
+        self,
+        latents: torch.Tensor,
+        *,
+        chunk_bytes: int = _VIDEO_CHUNK_BYTES,
+        carry: dict[int, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Unit-range pixels; ``chunk_bytes`` bounds one activation of a video chunk."""
         # in its own dtype, also when called inside the denoising loop's autocast
         with torch.autocast(self.device.type, enabled=False):
-            return self._decode(latents, chunk_bytes)
+            return self._decode(latents, chunk_bytes, carry)
 
-    def _decode(self, latents: torch.Tensor, chunk_bytes: int) -> torch.Tensor:
+    def _decode(self, latents: torch.Tensor, chunk_bytes: int, carry) -> torch.Tensor:
         if self.latents_mean is not None:
             shape = (1, -1) + (1,) * (latents.ndim - 2)
             latents = latents.to(self.device, torch.float32)
@@ -151,7 +155,7 @@ class LightDecoder(nn.Module):
             64 * 64 * h * w * self.net.temporal_ratio * latents.element_size()
         )
         return self.net.decode(
-            latents, chunk_frames=max(1, chunk_bytes // per_latent_frame)
+            latents, chunk_frames=max(1, chunk_bytes // per_latent_frame), carry=carry
         )
 
 

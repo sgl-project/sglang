@@ -27,6 +27,9 @@ def _register_builtin_realtime_model_adapters() -> None:
     if _BUILTIN_ADAPTERS_REGISTERED:
         return
 
+    from sglang.multimodal_gen.configs.pipeline_configs.abot_world_iris import (
+        IrisPipelineConfig,
+    )
     from sglang.multimodal_gen.configs.pipeline_configs.cosmos_dreams import (
         CosmosDreamsRealtimeConfig,
     )
@@ -39,6 +42,9 @@ def _register_builtin_realtime_model_adapters() -> None:
     )
     from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import (
         ViduS3PipelineConfig,
+    )
+    from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.abot_world_iris_realtime_adapter import (
+        IrisRealtimeAdapter,
     )
     from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.cosmos_dreams_realtime_adapter import (
         CosmosDreamsRealtimeAdapter,
@@ -56,6 +62,7 @@ def _register_builtin_realtime_model_adapters() -> None:
         ViduS3RealtimeAdapter,
     )
 
+    register_realtime_model_adapter(IrisPipelineConfig, IrisRealtimeAdapter)
     register_realtime_model_adapter(
         CosmosDreamsRealtimeConfig,
         CosmosDreamsRealtimeAdapter,

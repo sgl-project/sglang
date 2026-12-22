@@ -30,6 +30,7 @@ also register a realtime adapter and implement the WebSocket session lifecycle.
 
 | Model family | Pipeline | Live controls | QVG KV-cache quantization |
 | --- | --- | --- | --- |
+| [ABot-World Iris](#abot-world-iris) | `ABotWorldIrisPipeline` | WASD/IJKL and prompt updates | Not supported |
 | Cosmos-Dreams (Bimanual) | `CosmosDreamsRealtimePipeline` | Camera or robot action blocks | Not supported |
 | HY-Nomas | `NomasPipeline` | Event captions, frame counts, and optional camera poses | Not supported |
 | LingBot World | `LingBotWorldCausalDMDPipeline` | Camera actions and prompt updates | Supported |
@@ -45,6 +46,49 @@ details:
 - [SANA-WM](/cookbook/diffusion/SANA-WM/SANA-WM)
 
 For other model families, see the [Diffusion Cookbook](/cookbook/diffusion/intro).
+
+## ABot-World Iris
+
+Use one NVIDIA GPU with TP and SP set to 1. The following configuration keeps
+the DiT on the GPU and streams the text encoder layers from CPU memory to leave
+room for prompt changes on a 24 GB GPU. The Iris checkpoint includes the
+TAEW2.2 weights used by the WebSocket endpoint.
+
+```bash
+MODEL_PATH=acvlab/ABot-World-0-5-5B-Iris
+sglang serve --model-type diffusion --model-path "$MODEL_PATH" \
+  --light-decoder-path "$MODEL_PATH/taew2_2.pth" \
+  --dit-cpu-offload false --vae-cpu-offload true \
+  --layerwise-offload-components text_encoder \
+  --attention-backend torch_sdpa --warmup-mode off \
+  --host 127.0.0.1 --port 30000
+```
+
+Open `python/sglang/multimodal_gen/apps/realtime_webui/index.html` in a browser.
+Use the **Iris Hiker** preset or upload your own first frame and enter a prompt.
+Start at 384×256 and 12 FPS with 4 steps and guidance scale 1. Enable
+**Continuous session** and select **Generate**. Hold WASD to move and IJKL
+or the arrow keys to look around. To change the scene, edit the prompt and
+select **Send prompt update**. Controls take effect on the next block the
+server starts.
+
+For a MessagePack client, send `first_frame` and `prompt` in the `init` message.
+Each entry in `condition_inputs.camera_actions` holds a set of simultaneous
+keys for one block. For example, `[["w"], ["d", "j"], []]` moves forward,
+then moves right while looking left, then releases all keys. You can also
+send live events over the same connection.
+
+```json
+{"type":"event","kind":"camera_actions","event_id":1,"payload":{"mode":"state","transitions":[{"actions":["w","j"]}]}}
+```
+
+```json
+{"type":"event","kind":"prompt","event_id":2,"payload":"The hiker enters a snowy forest."}
+```
+
+Send an empty `actions` list to release held keys. Use `max_chunks` to limit
+the session. The first chunk includes the initial frame and 12 new frames.
+Each later chunk adds 12 frames. Offline requests keep their usual VAE default.
 
 ## Causal Cache Controls
 

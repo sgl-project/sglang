@@ -63,16 +63,16 @@ class RealtimeImageVAEEncodingStage(ImageVAEEncodingStage):
                 batch.image_latent = state.image_latent
                 return batch
 
-        if batch.condition_image is None:
-            if state is not None and state.image_latent is not None:
-                batch.image_latent = state.image_latent
-            return batch
-
-        batch = super().forward(batch, server_args)
+        batch = self._encode_condition_image(batch, server_args)
 
         if state is not None and batch.image_latent is not None:
             state.image_latent = batch.image_latent
         return batch
+
+    def _encode_condition_image(self, batch: Req, server_args: ServerArgs) -> Req:
+        if batch.condition_image is None:
+            return batch
+        return super().forward(batch, server_args)
 
 
 class CausalVaeDecodingStage(DecodingStage):
