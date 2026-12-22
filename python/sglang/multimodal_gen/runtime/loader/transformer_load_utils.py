@@ -49,7 +49,7 @@ from sglang.multimodal_gen.runtime.loader.gguf_weights import (
     read_gguf_tensor_meta,
 )
 from sglang.multimodal_gen.runtime.loader.utils import _list_safetensors_files
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
     SNAPSHOT_OFFLOAD,
     ComponentResidencyError,
@@ -592,12 +592,23 @@ def _validate_gguf_runtime_support(
     # H3's AdaLN paths read the transformer's safetensors directly -- the cache
     # builder needs unquantized weights, and the online rebuild is handed the
     # safetensors file list, which is empty for a GGUF load.
-    if server_args.minimax_h3_adaln_online:
-        raise ValueError(
-            "--minimax-h3-adaln-online rebuilds AdaLN outputs from the "
-            "safetensors checkpoint and cannot read a GGUF transformer."
-        )
-    if server_args.minimax_h3_adaln_cache_path is not None:
+    if getattr(server_args, "minimax_h3_adaln_online", None):
+        if (
+            isinstance(server_args, ServerArgs)
+            and server_args.minimax_h3_adaln_online_auto
+        ):
+            logger.info(
+                "Disabling auto-enabled MiniMax H3 online AdaLN for GGUF "
+                "transformer checkpoint; keeping resident AdaLN weights."
+            )
+            server_args.minimax_h3_adaln_online = False
+            server_args.minimax_h3_adaln_online_auto = False
+        else:
+            raise ValueError(
+                "--minimax-h3-adaln-online rebuilds AdaLN outputs from the "
+                "safetensors checkpoint and cannot read a GGUF transformer."
+            )
+    if getattr(server_args, "minimax_h3_adaln_cache_path", None) is not None:
         raise ValueError(
             "--minimax-h3-adaln-cache-path requires the unquantized "
             "transformer and cannot be combined with a GGUF checkpoint."
@@ -880,7 +891,15 @@ def _needs_device_weight_postprocess(
 
 def _config_needs_device_weight_postprocess(quant_config: QuantizationConfig) -> bool:
     quant_name = _get_quant_config_name(quant_config)
-    if quant_name in ("modelopt_fp8", "comfy_fp8", "auto-round", "mxfp8", "nvfp4"):
+    if quant_name in (
+        "modelopt_fp8",
+        "comfy_fp8",
+        "auto-round",
+        "mxfp8",
+        "nvfp4",
+        "mxfp6",
+        "a6w4",
+    ):
         return True
     # convrot_int8 is deliberately absent: both backends quantize each layer
     # through their own CUDA round trip, so an offloaded DiT stays on the host.
@@ -1160,9 +1179,9 @@ def _resolve_quant_config(
             and server_args.quantization_overrides
         ):
             return _build_mixed_precision_config(server_args=server_args)
-        # Online-quant convention: for `fp8`, `mxfp4`, `convrot_int8` and
-        # `nvfp4`, a no-arg QuantizationConfig() selects the post-load path --
-        # weights load in source dtype and are quantized in
+        # Online-quant convention: for `fp8`, `mxfp4`, `mxfp6`, `mxfp8`, `a6w4`,
+        # `convrot_int8` and `nvfp4`, a no-arg QuantizationConfig() selects the
+        # post-load path -- weights load in source dtype and are quantized in
         # process_weights_after_loading. Only those configs take
         # --quantization-ignored-layers.
         quant_cls = get_quantization_config(server_args.quantization)

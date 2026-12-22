@@ -26,7 +26,9 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_world_size,
     model_parallel_is_initialized,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.utils import is_device_stream_capturing
 
 logger = init_logger(__name__)
 _active_cache: ContextVar["ConditioningCache | None"] = ContextVar(
@@ -167,7 +169,62 @@ def _gpu_tensor_digest(tensor):
     return gpu_tensor_blake3(tensor)
 
 
+@dataclass(frozen=True, slots=True)
+class DeferredCudaInput:
+    """Contiguous CPU source, fingerprinted in the dtype consumed on CUDA."""
+
+    host: torch.Tensor
+    device: torch.device
+    dtype: torch.dtype
+
+    def digest(self):
+        from blake3 import blake3
+
+        source = self.host.view(-1)
+        if source.dtype == self.dtype:
+            return blake3(source.view(torch.uint8).numpy(), max_threads=4).digest()
+        # Never keep a feature-sized BF16 staging buffer alive during the
+        # forward. A blocking upload performs the same host-side conversion.
+        digest = blake3(max_threads=4)
+        for block in source.split(1 << 20):
+            digest.update(block.to(self.dtype).view(torch.uint8).numpy())
+        return digest.digest()
+
+    @staticmethod
+    def enabled(model):
+        # HIP also uses torch.device("cuda"). Only NVIDIA copy/cast parity is tested.
+        if torch.version.hip is not None or torch.version.cuda is None:
+            return False
+        cache = _inference_cache(model)
+        return (
+            cache is not None
+            and cache.max_bytes > 0
+            and model is not _stage_encoder.get()
+            and cache._gpu_conditioning_hash.get()
+        )
+
+    @staticmethod
+    def upload(kwargs):
+        return {
+            k: v.host.to(v.device, v.dtype) if isinstance(v, DeferredCudaInput) else v
+            for k, v in kwargs.items()
+        }
+
+
+def _tensor_key(t, dtype, device, digest):
+    return (
+        "tensor",
+        str(dtype),
+        str(device),
+        tuple(t.shape),
+        tuple(t.stride()),
+        digest,
+    )
+
+
 def _fingerprint(value):
+    if isinstance(value, DeferredCudaInput):
+        return _tensor_key(value.host, value.dtype, value.device, value.digest())
     if isinstance(value, torch.Tensor):
         if (
             type(value) is not torch.Tensor
@@ -176,15 +233,13 @@ def _fingerprint(value):
         ):
             raise Uncacheable("only dense inference tensors can be cached")
         cache = _active_cache.get()
-        return (
-            "tensor",
-            str(value.dtype),
-            str(value.device),
-            tuple(value.shape),
-            tuple(value.stride()),
-            _gpu_tensor_digest(value.detach().contiguous())
+        digest = (
+            _gpu_tensor_digest
             if cache is not None and cache._gpu_conditioning_hash.get()
-            else _tensor_digest(value.detach().contiguous()),
+            else _tensor_digest
+        )
+        return _tensor_key(
+            value, value.dtype, value.device, digest(value.detach().contiguous())
         )
     if isinstance(value, Image.Image):
         return (
@@ -779,8 +834,12 @@ def _inference_cache(model, *, share_in_group=False, cross_request=True):
         not share_in_group or cache._group_entries.get() is None
     ):
         return None
-    # graph capture cannot hash or copy CUDA values through host memory
+    # graph capture cannot hash or copy device values through host memory
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return None
+    if current_platform.is_npu() and is_device_stream_capturing(
+        current_platform.get_local_torch_device()
+    ):
         return None
     return cache
 
