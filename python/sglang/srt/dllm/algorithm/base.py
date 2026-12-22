@@ -35,6 +35,7 @@ class DllmAlgorithm:
 
     supported_architectures: Tuple[str, ...] = ()
     requires_separate_context_encoding = False
+    min_block_size = 1
     required_attention_backend: Optional[str] = None
     reuse_forward_metadata: bool = False
     supported_attention_backends: Tuple[str, ...] = ()
@@ -44,6 +45,17 @@ class DllmAlgorithm:
         self.block_size = config.block_size
         self.mask_id = config.mask_id
         self.fdfo = config.first_done_first_out_mode
+
+    @classmethod
+    def validate_block_size(cls, block_size: int) -> None:
+        if (
+            isinstance(block_size, bool)
+            or not isinstance(block_size, int)
+            or block_size < cls.min_block_size
+        ):
+            raise ValueError(
+                f"{cls.__name__} block_size must be an integer >= {cls.min_block_size}"
+            )
 
     @staticmethod
     def from_server_args(server_args: ServerArgs):

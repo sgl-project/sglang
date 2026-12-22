@@ -284,6 +284,10 @@ class ExecKernel(msgspec.Struct):
         bool,
         "Enable the AMD monokernels from the sgl-amd-mono package. Supported decode and verify steps use persistent kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",
     ] = False
+    enable_xpu_monokernel: A[
+        bool,
+        "Enable the Intel XPU monokernels from the sgl-kernel-xpu package. Supported decode and verify steps use persistent kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",
+    ] = False
     prefill_attention_backend: A[
         Optional[str],
         Arg(
@@ -1010,6 +1014,7 @@ class ExecMoe(msgspec.Struct):
             "ascend_ops",
             "pplx",
             "flashinfer_megamoe",
+            "mscclpp",
         ]
         | None,
         Arg(
@@ -1029,6 +1034,7 @@ class ExecMoe(msgspec.Struct):
                 "pplx",
                 "ascend_ops",
                 "flashinfer_megamoe",
+                "mscclpp",
             ],
             resolvable=True,
             fallback="none",
@@ -1073,6 +1079,18 @@ class ExecMoe(msgspec.Struct):
         Literal["auto", "normal", "low_latency"],
         "Select the mode when enable DeepEP or MoriEP MoE, could be `normal`, `low_latency` or `auto`. Default is `auto`, which means `low_latency` for decode batch and `normal` for prefill batch.",
     ] = "auto"
+    mscclpp_mode: A[
+        Literal["latency", "throughput"],
+        "Select the transport mode for the `mscclpp` MoE A2A backend. "
+        "The current SGLang integration requires `--ep-size` to equal "
+        "`--tp-size`. "
+        "`throughput` is reserved for future support.",
+    ] = "latency"
+    mscclpp_ep_layout: A[
+        Literal["rank_major", "expert_major", "token_major"],
+        "Select the MSCCL++ EP dispatch layout. "
+        "`token_major` is reserved for future throughput support.",
+    ] = "expert_major"
     fuseep_mode: A[
         Literal[1, 2],
         "Select the mode when enable Ascend FuseEP MoE, 1 -> dispatch_gmm_combine_decode is executed；2 -> dispatch_ffn_combine is executed (support hybrid deployment when 2).",

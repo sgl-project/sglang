@@ -99,7 +99,7 @@ class Cosmos3ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         # The vision encoder weights live in a separate ``vision_encoder/``
         # subfolder, so load them as a secondary weight source.
         self.secondary_weights = []
-        if not self.language_model_only:
+        if self.visual is not None:
             self.secondary_weights.append(
                 DefaultModelLoader.Source(
                     model_or_path=get_model().model_path,
