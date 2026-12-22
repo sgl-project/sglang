@@ -177,9 +177,9 @@ pub struct ServerArgs {
     /// retried on a worker it has not tried yet. 1 disables retries.
     #[arg(long, default_value_t = ProxyConfig::default().max_attempts)]
     pub retry_max_attempts: NonZeroU32,
-    /// gRPC connections to each worker. Every request to a worker shares one
-    /// connection by default, which delays a burst of large requests; more
-    /// connections carry them side by side.
+    /// gRPC connections to each worker, 1 to 64, used in turn. Every request to
+    /// a worker shares one connection by default, which delays a burst of large
+    /// requests; more connections carry them side by side.
     #[arg(long, default_value_t = ProxyConfig::default().worker_grpc_connections)]
     pub worker_grpc_connections: NonZeroU32,
     /// Backoff before the first retry, in milliseconds; doubles per retry, with
@@ -699,6 +699,10 @@ impl Cli {
         let cache_aware = self.cache.into_config(self.routing.policy)?;
         // Peer bootstrap grafts into this router's own radix tree, so it needs
         // cache-aware over a local tree; checked here because it spans groups.
+        ensure!(
+            self.server.worker_grpc_connections.get() <= 64,
+            "--worker-grpc-connections must be at most 64"
+        );
         let has_peer_selector = discovery.peer_selector().is_some();
         ensure!(
             has_peer_selector
@@ -1558,6 +1562,21 @@ mod tests {
     fn into_config_owned(args: Vec<String>) -> Result<Config> {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         into_config(&refs)
+    }
+
+    #[test]
+    fn worker_grpc_connections_is_bounded() {
+        let config = |connections: &str| {
+            let flags = [
+                "--worker-urls",
+                "http://w:1",
+                "--worker-grpc-connections",
+                connections,
+            ];
+            into_config_owned(with_model(&flags))
+        };
+        assert_eq!(config("8").unwrap().proxy.worker_grpc_connections.get(), 8);
+        assert!(config("65").is_err());
     }
 
     #[test]

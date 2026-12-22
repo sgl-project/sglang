@@ -1007,9 +1007,11 @@ cannot serve gRPC calls: registration warns, and calls fail with `UNAVAILABLE`.
 
 The router keeps one connection to each engine's gRPC port by default. One
 connection carries every request to that engine, so a burst of large prompts
-queues behind it. `--worker-grpc-connections N` keeps `N` connections per
-engine and spreads requests over them; latency outside such bursts does not
-change.
+queues behind it. `--worker-grpc-connections N` (at most 64) keeps `N`
+connections per engine and uses them in turn; latency outside such bursts does
+not change. Each router then holds `N` connections to every engine, each with
+its own keepalive, and after an engine restarts up to `N` requests can meet a
+closed connection where one would before.
 
 ## Upgrading from `cache_aware_zmq`
 
