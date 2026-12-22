@@ -17,10 +17,6 @@ from sglang.kernels.ops.attention.int_exact_attention import (
 from sglang.kernels.ops.kvcache.int_exact_store import int_exact_store_kv
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 
-# (pool key buffer address, layer id) -> (k8, k_scale, v8, v_scale). Keyed by the pool,
-# not the backend: every backend over the same pool shares the codes and scales.
-_INT8_CACHES: Dict[Tuple[int, int], Tuple[torch.Tensor, ...]] = {}
-
 class IntExactAttnBackend(TritonAttnBackend):
     """Integer-exact attention: TritonAttnBackend's metadata, the int8 cache and the exact
     kernel. Causal decoder attention (GQA / MHA) with sliding windows and sinks."""
@@ -32,6 +28,8 @@ class IntExactAttnBackend(TritonAttnBackend):
         # The decode sums and counts (int32, zero between calls), allocated once and never
         # replaced: captured CUDA graphs keep their addresses.
         self._decode_ws: Optional[Tuple[torch.Tensor, ...]] = None
+        # layer id -> (k8, k_scale, v8, v_scale) over this backend's KV pool
+        self._int8_caches: Dict[int, Tuple[torch.Tensor, ...]] = {}
 
     def _decode_workspace(
         self, batch: int, num_heads: int, head_dim: int, num_kv_heads: int
@@ -74,8 +72,8 @@ class IntExactAttnBackend(TritonAttnBackend):
         """The layer's int8 keys and values with fp32 scales. With a one-byte pool (the
         int_exact quantization's default) the codes live in the pool's own storage."""
         kb, vb = self.kv_layers.read(layer.layer_id).kv()
-        key = (kb.data_ptr(), layer.layer_id)
-        if key not in _INT8_CACHES:
+        key = layer.layer_id
+        if key not in self._int8_caches:
             if layer.qk_head_dim != layer.v_head_dim:
                 raise NotImplementedError("int_exact attention: MLA")
             rows, KV, D = kb.shape
@@ -87,13 +85,13 @@ class IntExactAttnBackend(TritonAttnBackend):
                     torch.zeros(rows, KV, D, dtype=torch.int8, device=dev)
                     for _ in range(2)
                 )
-            _INT8_CACHES[key] = (
+            self._int8_caches[key] = (
                 k8,
                 torch.ones(rows, KV, dtype=torch.float32, device=dev),
                 v8,
                 torch.ones(rows, KV, dtype=torch.float32, device=dev),
             )
-        return _INT8_CACHES[key]
+        return self._int8_caches[key]
 
     def _save(self, k, v, layer, forward_batch, save_kv_cache: bool) -> None:
         if k is None:

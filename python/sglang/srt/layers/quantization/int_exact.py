@@ -49,10 +49,6 @@ from sglang.srt.layers.utils.common import set_weight_attrs
 # kernel; head-size QK-norms (at most 256 wide) feed none.
 _NORM_CODES_MIN_WIDTH = 257
 
-# per device: (two-launch split-K workspace, atomic split-K workspace kept zero)
-_GEMM_WORKSPACES: Dict[torch.device, Tuple[torch.Tensor, torch.Tensor]] = {}
-
-
 # --- int8 codes handed from a producer (norm, activation) to the next linear layer ---
 
 
@@ -85,18 +81,26 @@ def quantize_weight(w: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     return q.to(torch.int8).contiguous(), s
 
 
-def _reserve_gemm_workspace(device: torch.device, n: int) -> None:
-    """Grow the split-K workspaces for outputs up to n wide; called at weight loading,
-    outside CUDA-graph capture."""
-    split, atomic = _GEMM_WORKSPACES.get(device, (None, None))
-    if split is None or split.numel() < split_k_workspace_numel(n):
-        split = torch.empty(
-            split_k_workspace_numel(n), dtype=torch.int32, device=device
-        )
-    shape = atomic_split_k_workspace_shape(n)
-    if atomic is None or atomic.shape[1] < shape[1]:
-        atomic = torch.zeros(shape, dtype=torch.int32, device=device)
-    _GEMM_WORKSPACES[device] = (split, atomic)
+class _GemmWorkspaces:
+    """One model's split-K workspaces per device: (two-launch workspace, atomic workspace
+    kept zero). Grown only at weight loading, before any CUDA graph is captured."""
+
+    def __init__(self):
+        self._by_device: Dict[torch.device, Tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def reserve(self, device: torch.device, n: int) -> None:
+        split, atomic = self._by_device.get(device, (None, None))
+        if split is None or split.numel() < split_k_workspace_numel(n):
+            split = torch.empty(
+                split_k_workspace_numel(n), dtype=torch.int32, device=device
+            )
+        shape = atomic_split_k_workspace_shape(n)
+        if atomic is None or atomic.shape[1] < shape[1]:
+            atomic = torch.zeros(shape, dtype=torch.int32, device=device)
+        self._by_device[device] = (split, atomic)
+
+    def get(self, device: torch.device) -> Tuple[Optional[torch.Tensor], ...]:
+        return self._by_device.get(device, (None, None))
 
 
 class IntExactConfig(QuantizationConfig):
@@ -107,6 +111,7 @@ class IntExactConfig(QuantizationConfig):
         # A one-byte KV pool (FP8 under --kv-cache-dtype auto): the attention backend keeps
         # its int8 codes in that storage. Nothing is ever written to the pool as FP8.
         self.kv_cache_quant_algo = "FP8"
+        self._gemm_workspaces = _GemmWorkspaces()
 
     def get_name(self) -> str:
         return "int_exact"
@@ -134,9 +139,10 @@ class IntExactConfig(QuantizationConfig):
         from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 
         if isinstance(layer, LinearBase):
-            return IntExactLinearMethod(fp32_out=False)
+            return IntExactLinearMethod(fp32_out=False, workspaces=self._gemm_workspaces)
         if isinstance(layer, ParallelLMHead):
-            return IntExactLinearMethod(fp32_out=True)  # logits stay fp32
+            # logits stay fp32
+            return IntExactLinearMethod(fp32_out=True, workspaces=self._gemm_workspaces)
         if isinstance(layer, FusedMoE):
             # Without a method it would run the bf16 fused MoE, whose tiling follows the batch.
             raise NotImplementedError(f"int_exact: mixture-of-experts layer {prefix}")
@@ -147,8 +153,9 @@ class IntExactConfig(QuantizationConfig):
 
 
 class IntExactLinearMethod(LinearMethodBase):
-    def __init__(self, fp32_out: bool):
+    def __init__(self, fp32_out: bool, workspaces: _GemmWorkspaces):
         self.fp32_out = fp32_out
+        self.workspaces = workspaces
 
     def create_weights(
         self,
@@ -189,7 +196,7 @@ class IntExactLinearMethod(LinearMethodBase):
         q, s = quantize_weight(layer.weight.data)
         layer.weight = Parameter(q, requires_grad=False)
         layer.weight_scale = Parameter(s, requires_grad=False)
-        _reserve_gemm_workspace(q.device, q.shape[0])
+        self.workspaces.reserve(q.device, q.shape[0])
 
     def apply(
         self,
@@ -199,7 +206,7 @@ class IntExactLinearMethod(LinearMethodBase):
     ) -> torch.Tensor:
         codes = _codes_of(x)
         xq, sx = codes if codes is not None else int_exact_quant8(x)
-        split, atomic = _GEMM_WORKSPACES.get(x.device, (None, None))
+        split, atomic = self.workspaces.get(x.device)
         y = int_exact_gemm(
             xq,
             sx,
