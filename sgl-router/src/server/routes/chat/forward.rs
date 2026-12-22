@@ -244,13 +244,8 @@ async fn dispatch_once<T: Transport>(
     // `dispatch` runs directly under the request's root span: the spans of
     // the stages before it are entered only inside their own futures.
     let request_span = tracing::Span::current();
-    let response_worker = workers.decode.as_ref().unwrap_or(&workers.prefill);
     if !span.is_none() {
         span.set_attribute("gen_ai.request.model", request.model.0.clone());
-        span.set_attribute("sgl_router.worker.url", response_worker.url.clone());
-        if workers.decode.is_some() {
-            span.set_attribute("sgl_router.prefill.worker.url", workers.prefill.url.clone());
-        }
     }
     let dispatched = match dispatch_attempt(
         transport,
@@ -262,6 +257,7 @@ async fn dispatch_once<T: Transport>(
         duration,
         pd_closed,
         &request_span,
+        &span,
     )
     .instrument(span.clone())
     .await
@@ -294,6 +290,7 @@ async fn dispatch_attempt<T: Transport>(
     duration: &Arc<RequestDurationGuard>,
     pd_closed: ClosedConnection,
     request_span: &tracing::Span,
+    span: &tracing::Span,
 ) -> Result<Dispatched<T::Response>, ApiError> {
     let SelectedWorkers {
         cold_prefill_dp_rank,
@@ -303,6 +300,16 @@ async fn dispatch_attempt<T: Transport>(
         track_dispatch_timestamps,
     } = workers;
     let decode = decode.filter(|_| !prefill_answers_alone(ctx, request, &prefill));
+    if !span.is_none() {
+        // After the filter: a request the prefill answers alone never reaches decode.
+        span.set_attribute(
+            "sgl_router.worker.url",
+            decode.as_deref().unwrap_or(&prefill).url.clone(),
+        );
+        if decode.is_some() {
+            span.set_attribute("sgl_router.prefill.worker.url", prefill.url.clone());
+        }
+    }
     let decode_url_header = decode
         .as_ref()
         .and_then(|worker| parse_decode_url_header(&worker.url));
