@@ -12,6 +12,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
     use_mla_backend,
 )
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -57,8 +58,6 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
             "exchange the global QSA layer metadata needed to pair compact "
             "state descriptors across pipeline stages."
         )
-    if cfg.enable_unified_memory:
-        raise ValueError("Qwen4-Exp does not support --enable-unified-memory yet")
     overrides: Dict[str, Any] = {}
 
     if cfg.ple_offload_embedding is None:
@@ -97,6 +96,68 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     )
 
     profile = parse_qsa_profile(hf_config)
+    if cfg.enable_unified_memory:
+        if not get_platform().is_cuda:
+            raise ValueError(
+                "Qwen4-Exp --enable-unified-memory is only supported on CUDA platforms."
+            )
+        if "fp4_e4m3_block16" in (
+            cfg.kv_cache_dtype,
+            cfg.speculative_draft_kv_cache_dtype,
+        ):
+            raise ValueError(
+                "Qwen4-Exp --enable-unified-memory does not support "
+                "--kv-cache-dtype fp4_e4m3_block16 or "
+                "--speculative-draft-kv-cache-dtype fp4_e4m3_block16."
+            )
+        if cfg.enable_mixed_chunk or cfg.enable_streaming_session:
+            raise ValueError(
+                "Qwen4-Exp unified memory does not support --enable-mixed-chunk or --enable-streaming-session."
+            )
+        spec_algo = (
+            cfg.speculative_algorithm.upper()
+            if cfg.speculative_algorithm is not None
+            else None
+        )
+        if (
+            profile is None
+            or cfg.disaggregation_mode != "null"
+            or cfg.pp_size > 1
+            or cfg.dcp_size > 1
+            or cfg.enable_prefill_cp
+            or cfg.attn_cp_size > 1
+            or cfg.enable_hierarchical_cache
+            or spec_algo not in (None, "NEXTN", "EAGLE")
+        ):
+            raise ValueError(
+                "Qwen4-Exp --enable-unified-memory requires compressed QSA and colocated "
+                "inference, with optional NEXTN/EAGLE and without PP, prefill CP, DCP, or HiCache."
+            )
+        if spec_algo is not None and cfg.speculative_draft_model_path not in (
+            None,
+            cfg.model_path,
+        ):
+            from sglang.srt.arg_groups.speculative_hook import _load_draft_hf_config
+
+            # Explicit draft checkpoints are available at argument validation time;
+            # path-less NEXTN reuses the already validated target checkpoint.
+            if parse_qsa_profile(_load_draft_hf_config(cfg)) is None:
+                raise ValueError(
+                    "QSA unified memory requires the fused draft model to use QSA attention"
+                )
+        if cfg.speculative_algorithm is not None and cfg.enable_multi_layer_eagle:
+            raise ValueError(
+                "Qwen4-Exp unified memory does not support --enable-multi-layer-eagle."
+            )
+        if cfg.kv_cache_dtype == "mxfp8":
+            raise ValueError(
+                "Qwen4-Exp unified memory does not support --kv-cache-dtype mxfp8."
+            )
+        if (
+            cfg.cuda_graph_config.decode.backend != Backend.DISABLED
+            or cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
+        ):
+            raise ValueError("Qwen4-Exp unified memory requires eager inference.")
     if cfg.qsa_indexer_dtype == "fp8_e4m3":
         # fp8 scoring runs on TileLang fp8 GEMMs, validated on Hopper and Blackwell.
         platform = get_platform()
@@ -121,6 +182,7 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         or cfg.disaggregation_mode != "null"
         or cfg.enable_hierarchical_cache
         or cfg.enable_lmcache
+        or cfg.enable_unified_memory
     )
     draft_kv_cache_dtype = cfg.speculative_draft_kv_cache_dtype
     if draft_kv_cache_dtype == "auto":
@@ -154,7 +216,7 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
             raise ValueError(
                 "--kv-cache-dtype fp4_e4m3_block16 does not support prefill context "
                 "parallelism, --enable-megakernel, PD disaggregation or host "
-                "KV tiers yet"
+                "KV tiers, or --enable-unified-memory yet"
             )
     if dflash_draft == "dmtp" and kv_cache_dtype == "fp4_e4m3_block16":
         raise ValueError(
