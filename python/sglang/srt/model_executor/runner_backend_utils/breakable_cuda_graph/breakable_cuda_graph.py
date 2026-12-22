@@ -42,7 +42,15 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.capture
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
     checkCudaErrors,
 )
-from sglang.srt.utils import get_device_module, is_hip, is_mlu, is_musa, is_npu, is_xpu
+from sglang.srt.utils import (
+    get_device_module,
+    is_cuda_alike,
+    is_hip,
+    is_mlu,
+    is_musa,
+    is_npu,
+    is_xpu,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
@@ -376,6 +384,7 @@ class BreakableCUDAGraph:
     ) -> None:
         self._segments: list[Any] = []
         self._break_fns: list[Callable[[], Any]] = []
+        self._last_pool = None
         self._deduped_cuda_graph = deduped_cuda_graph
         self._hicache_graph_events = hicache_graph_events
         self._hicache_wait_nodes = []
@@ -407,6 +416,17 @@ class BreakableCUDAGraph:
                 self._hicache_graph_events.find_wait_nodes(graph)
             )
 
+    def reset(self) -> None:
+        """Release segments even when cyclic GC is frozen."""
+        for seg in self._segments:
+            # A closed dedup registry already reset and dropped original_graph.
+            graph = seg if self._deduped_cuda_graph is None else seg.original_graph
+            if graph is not None:
+                graph.reset()
+        self._segments.clear()
+        self._break_fns.clear()
+        self._hicache_wait_nodes.clear()
+
 
 class BreakableCUDAGraphCapture:
     """Context manager that captures the enclosed code as one or more
@@ -426,6 +446,9 @@ class BreakableCUDAGraphCapture:
         stream: torch.Stream | None = None,
         capture_error_mode: str = "global",
         segment_capture: Optional[Callable[..., AbstractContextManager]] = None,
+        segment_graph_factory: Optional[Callable[[], Any]] = None,
+        *,
+        flush_cache: bool = False,
     ):
         assert isinstance(cuda_graph, BreakableCUDAGraph), (
             "cuda_graph must be a BreakableCUDAGraph"
@@ -434,6 +457,7 @@ class BreakableCUDAGraphCapture:
         self._pool = pool if pool is not None else (0, 0)
         self._stream = stream
         self._capture_error_mode = capture_error_mode
+        self._flush_cache = flush_cache
         # A torch.cuda.graph-compatible context factory that captures each
         # segment, such as the memory saver's pauseable capture; None calls
         # capture_begin/capture_end directly.
@@ -446,8 +470,20 @@ class BreakableCUDAGraphCapture:
         self._current_graph = None
         self._current_graph_needs_instantiate = False
         self._arc_capture_ctx = None
+        # Makes each segment's graph on the plain path; None: the device graph class.
+        self._segment_graph_factory = segment_graph_factory
 
     def __enter__(self):
+        # A reset graph needs both allocators to drop its drained pool. On a
+        # retained pool, flush after each shape's warmups to limit fragmentation.
+        reuse_after_reset = (
+            self._pool != (0, 0)
+            and self._pool == self.cuda_graph._last_pool
+            and not self.cuda_graph._segments
+        )
+        if (self._flush_cache or reuse_after_reset) and is_cuda_alike():
+            get_device_module().empty_cache()
+            torch._C._host_emptyCache()
         _install_wait_stream_hook()
         if self._stream is not None:
             self._stream_ctx = get_device_module().stream(self._stream)
@@ -459,6 +495,7 @@ class BreakableCUDAGraphCapture:
         )
         self._forked_token = _forked_streams_var.set(set())
         self._begin_new_segment()
+        self.cuda_graph._last_pool = self._pool
         return self
 
     def __exit__(self, *args: object):
@@ -502,6 +539,9 @@ class BreakableCUDAGraphCapture:
             except TypeError:
                 graph = graph_cls()
                 self._current_graph_needs_instantiate = False
+        elif self._segment_graph_factory is not None:
+            graph = self._segment_graph_factory()
+            self._current_graph_needs_instantiate = False
         else:
             graph = graph_cls()
             self._current_graph_needs_instantiate = False

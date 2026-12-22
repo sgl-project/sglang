@@ -64,6 +64,15 @@ pub enum ResponseItem {
     Data(Bytes),
     /// Reply to `RequestKind::Tokenize`: the encoded token ids.
     TokenIds(TokenIds),
+    /// Reply to `RequestKind::ProcessMultimodal`: the placeholder-expanded
+    /// ids and the feature buffers, laid out as for the scheduler, and the
+    /// request's acceptance count, which they carry on until the scheduler
+    /// takes them.
+    Processed {
+        input_ids: TokenIds,
+        buffers: Vec<crate::message::buffers::Buffer>,
+        unpushed: Option<crate::tokenizer_manager::channel::Unpushed>,
+    },
     /// Terminal runtime failure; the core maps it to a semantic error.
     Error(Error),
 }
@@ -1229,12 +1238,7 @@ mod tests {
         // The whole reason survives msgpack (type + matched), not just the type.
         assert_eq!(
             events[1].finish_reason,
-            Some(
-                FinishKind::Stop {
-                    matched: Some(Matched::Token(5))
-                }
-                .into()
-            )
+            Some(FinishKind::stop(Some(Matched::Token(5))).into())
         );
         assert_eq!(events[2].rid, Rid::from("3"));
         assert_eq!(events[2].token_ids, vec![12]);
