@@ -259,10 +259,19 @@ def handle_xpu_backends(server_args: Any):
         elif cfg.cuda_graph_config.decode.backend not in (
             Backend.DISABLED,
             Backend.FULL,
+            Backend.BREAKABLE,
         ):
-            raise ValueError(
-                "XPU decode graph only supports 'full', got "
-                f"'{cfg.cuda_graph_config.decode.backend}'"
+            logger.warning(
+                "XPU platform only supports decode backends 'full' and 'breakable'; "
+                "disabling unsupported decode backend '%s'.",
+                cfg.cuda_graph_config.decode.backend,
+            )
+            declare_resolution(
+                server_args,
+                "_handle_xpu_backends",
+                cuda_graph_config=with_phase(
+                    cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
+                ),
             )
 
         # Prefill graph is also opt-in on XPU unless explicitly configured.
@@ -317,7 +326,9 @@ def handle_sail_backends(server_args: Any):
     if not get_platform().is_sail:
         return
     from sglang.srt.configs.model_config import is_deepseek_dsa
+    from sglang.srt.hardware_backend.sail.kernels.kda import configure_pla
 
+    configure_pla()
     _disable_sail_unsupported_mhc_paths()
 
     if not envs.SGLANG_SAIL_DEEPGEMM_DENSE.is_set():
