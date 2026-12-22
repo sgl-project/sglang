@@ -26,20 +26,10 @@ def protect_prefill_windows(reqs, *, prefill_aware: bool) -> None:
 def _window_eviction_trigger(
     tree_cache, forward_iter: int | None, eviction_interval: int
 ):
-    """Pick this forward's per-request window eviction trigger, and the
-    interval each window then checks its own cursor against.
-
-    Default: a window evicts only once >= eviction_interval tokens have
-    slid out of it, amortizing eviction work while keeping each request's
-    overshoot within the interval the pool budget reserves; every window
-    gates on its own cursor. Gating on accumulated tokens rather than an
-    iteration-counter phase cannot starve, because seqlen progress is
-    monotonic per KV handle.
-
-    Aiter MegaMoE DSV4 keeps the older forward-interval cadence instead:
-    per-request token gating synchronizes SWA pressure across DP ranks and
-    triggers a retraction / re-prefill storm at high concurrency.
-    """
+    """The pool reserves one eviction interval of slack per window.
+    Use token progress so a request cannot miss every eviction pass."""
+    # On Aiter MegaMoE DSV4, token gating synchronizes pressure across DP
+    # ranks and can cause repeated retractions at high concurrency.
     if windows_retire_by_forward():
         due_this_forward = (forward_iter or 0) % eviction_interval == 0
         return (lambda req: due_this_forward), 1

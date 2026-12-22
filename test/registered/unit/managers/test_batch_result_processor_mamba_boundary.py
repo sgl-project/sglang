@@ -268,19 +268,18 @@ class TestMambaDecodeTrackingPolicy(unittest.TestCase):
             ),
             patch.object(torch.Tensor, "pin_memory", lambda self: self),
         ):
-            # A non-boundary pass should not even inspect the per-row prefix.
-            req.bidir_prefix_len = MagicMock()
-            batch.decode_tracking, batch.state_track_metadata = prepare_decode_tracking(
-                batch
-            )
-            self.assertEqual(batch.decode_tracking.boundaries.mask, (False,))
-            batch.seq_lens_cpu.fill_(TRACK_INTERVAL)
-            for prefix, expected in ((1, False), (-1, True)):
-                req.bidir_prefix_len = prefix
-                batch.decode_tracking, batch.state_track_metadata = (
-                    prepare_decode_tracking(batch)
-                )
-                self.assertEqual(batch.decode_tracking.boundaries.mask, (expected,))
+            # Non-boundary steps must skip the prefix comparison.
+            for length, prefix, expected in (
+                (2, object(), False),
+                (TRACK_INTERVAL, 1, False),
+                (TRACK_INTERVAL, -1, True),
+            ):
+                with self.subTest(length=length, expected=expected):
+                    batch.seq_lens_cpu.fill_(length)
+                    req.bidir_prefix_len = prefix
+                    plan, metadata = prepare_decode_tracking(batch)
+                    self.assertEqual(plan.boundaries.mask, (expected,))
+                    self.assertEqual(metadata.mask.tolist(), [expected])
 
     def test_prefill_extra_buffer_remains_enabled_when_decode_tracking_is_disabled(
         self,

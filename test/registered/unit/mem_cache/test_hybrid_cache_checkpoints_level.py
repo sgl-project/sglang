@@ -587,99 +587,68 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
     mid-run. A state the tree keeps under one length but written at another
     resumes the next turn from the wrong state, with no error."""
 
-    def test_overlap_bound_includes_the_root_and_idle_ranks(self):
-        # A pair of windows spanning exactly one grid can cross only once.
-        sched = SimpleNamespace(require_mlp_sync=False, is_mixed_chunk=False)
+    def _process_early(
+        self, algorithm, width, *, mode=ForwardMode.IDLE, sync=False, tracks=True
+    ):
+        sched = SimpleNamespace(require_mlp_sync=sync, is_mixed_chunk=False)
         batch = ScheduleBatch(
             reqs=[],
             tree_cache=SimpleNamespace(page_size=64),
             token_to_kv_pool_allocator=SimpleNamespace(
-                state=SimpleNamespace(tracks_decode_state=True)
+                state=SimpleNamespace(tracks_decode_state=tracks)
             ),
-        )
-        for algorithm, width, early in (
-            (SpeculativeAlgorithm.DFLASH, 32, False),
-            (SpeculativeAlgorithm.DFLASH, 33, True),
-            (SpeculativeAlgorithm.UNO, 31, False),
-            (SpeculativeAlgorithm.UNO, 32, True),
-        ):
-            batch.spec_algorithm = algorithm
-            with (
-                self.subTest(algorithm=algorithm, width=width),
-                get_context().override_server_args(
-                    mamba_radix_cache_strategy="extra_buffer",
-                    mamba_track_interval=64,
-                    _mamba_cache_chunk_size=64,
-                    speculative_algorithm=algorithm.name,
-                    speculative_num_draft_tokens=width,
-                ),
-            ):
-                self.assertEqual(
-                    Scheduler.should_process_last_batch_early(sched, batch), early
-                )
-
-    def test_wide_verify_sync_depends_on_the_pool_even_after_prefill(self):
-        sched = SimpleNamespace(require_mlp_sync=False, is_mixed_chunk=False)
-        state = SimpleNamespace(tracks_decode_state=False)
-        batch = ScheduleBatch(
-            reqs=[],
-            tree_cache=SimpleNamespace(page_size=64),
-            token_to_kv_pool_allocator=SimpleNamespace(state=state),
-            spec_algorithm=SpeculativeAlgorithm.DFLASH,
+            spec_algorithm=algorithm,
+            forward_mode=mode,
         )
         with (
             get_context().override_server_args(
                 mamba_radix_cache_strategy="extra_buffer",
                 mamba_track_interval=64,
                 _mamba_cache_chunk_size=64,
-                speculative_algorithm="DFLASH",
-                speculative_num_draft_tokens=33,
+                speculative_algorithm=algorithm.name,
+                speculative_num_draft_tokens=width,
             ),
             patch(
                 "sglang.srt.managers.scheduler.envs.SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.get",
                 return_value=False,
             ),
         ):
-            for mode in (ForwardMode.IDLE, ForwardMode.EXTEND, ForwardMode.DECODE):
-                batch.forward_mode = mode
-                for sync in (False, True):
-                    sched.require_mlp_sync = sync
-                    for tracks in (False, True):
-                        with self.subTest(mode=mode, tracks=tracks, sync=sync):
-                            state.tracks_decode_state = tracks
-                            self.assertEqual(
-                                Scheduler.should_process_last_batch_early(sched, batch),
-                                tracks,
-                            )
+            return Scheduler.should_process_last_batch_early(sched, batch)
+
+    def test_overlap_bound_includes_the_root_and_idle_ranks(self):
+        # A pair of windows spanning exactly one grid can cross only once.
+        for algorithm, width, early in (
+            (SpeculativeAlgorithm.DFLASH, 32, False),
+            (SpeculativeAlgorithm.DFLASH, 33, True),
+            (SpeculativeAlgorithm.UNO, 31, False),
+            (SpeculativeAlgorithm.UNO, 32, True),
+        ):
+            with self.subTest(algorithm=algorithm, width=width):
+                self.assertEqual(self._process_early(algorithm, width), early)
+
+    def test_wide_verify_sync_depends_on_the_pool_even_after_prefill(self):
+        modes = (ForwardMode.IDLE, ForwardMode.EXTEND, ForwardMode.DECODE)
+        for mode, sync, tracks in itertools.product(
+            modes, (False, True), (False, True)
+        ):
+            with self.subTest(mode=mode, tracks=tracks, sync=sync):
+                early = self._process_early(
+                    SpeculativeAlgorithm.DFLASH, 33, mode=mode, sync=sync, tracks=tracks
+                )
+                self.assertEqual(early, tracks)
 
     def test_overlap_uses_the_largest_possible_verify(self):
-        sched = SimpleNamespace(require_mlp_sync=False, is_mixed_chunk=False)
-        batch = ScheduleBatch(
-            reqs=[],
-            tree_cache=SimpleNamespace(page_size=64),
-            token_to_kv_pool_allocator=SimpleNamespace(
-                state=SimpleNamespace(tracks_decode_state=True)
-            ),
-            spec_algorithm=SpeculativeAlgorithm.EAGLE,
-        )
-        with get_context().override_server_args(
-            mamba_radix_cache_strategy="extra_buffer",
-            mamba_track_interval=64,
-            _mamba_cache_chunk_size=64,
-            speculative_algorithm="EAGLE",
-            speculative_num_draft_tokens=4,
-        ):
-            for bound, early in ((32, False), (33, True), (None, True)):
-                with (
-                    self.subTest(bound=bound),
-                    patch(
-                        "sglang.srt.speculative.verify_progress.max_speculative_num_draft_tokens",
-                        return_value=bound,
-                    ),
-                ):
-                    self.assertEqual(
-                        Scheduler.should_process_last_batch_early(sched, batch), early
-                    )
+        for bound, early in ((32, False), (33, True), (None, True)):
+            with (
+                self.subTest(bound=bound),
+                patch(
+                    "sglang.srt.speculative.verify_progress.max_speculative_num_draft_tokens",
+                    return_value=bound,
+                ),
+            ):
+                self.assertEqual(
+                    self._process_early(SpeculativeAlgorithm.EAGLE, 4), early
+                )
 
     def test_consecutive_verify_crossings_preserve_the_stop_checkpoint(self):
         """A later verify must not overwrite a pending write or move its key."""

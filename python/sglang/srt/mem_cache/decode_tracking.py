@@ -37,11 +37,8 @@ class DecodeBoundaries(msgspec.Struct, frozen=True):
 
 
 class DecodeTracking(msgspec.Struct, frozen=True):
-    """Logical destinations of one launch, shared by its result copy.
-
-    A verify only has positions (-1 means no slot). Its actual crossings
-    depend on how many tokens the request accepts.
-    """
+    """Launch positions copied with the result. Verify resolves crossings
+    after forward, and -1 means no write destination."""
 
     positions: tuple[int, ...]
     boundaries: DecodeBoundaries | None = None
@@ -66,12 +63,8 @@ def needs_verify_progress(
 
 
 def decode_tracking_needs_sync(batch: ScheduleBatch) -> bool:
-    """Settle before another launch if both steps could write a checkpoint.
-
-    The keep slot and one pending write occupy both positions. Two launches
-    spanning at most one interval cannot cross twice. Use only rank-invariant
-    bounds so idle and busy attention ranks make the same decision.
-    """
+    """Only one pending write fits beside the retained checkpoint. Use a
+    rank-invariant bound so idle ranks make the same scheduling decision."""
     if (
         not get_exec().mamba.enable_mamba_decode_tracking
         or not _pool_tracks_decode_state(batch)
@@ -139,14 +132,7 @@ def _alloc_tracking_slots(
 def _reserve_boundary_slots(
     batch: ScheduleBatch, track_mask_cpu: torch.Tensor
 ) -> torch.Tensor:
-    """Give each request at a track boundary a second ping-pong slot, so the
-    forward writes the new snapshot there and never into the keep slot;
-    _settle_lazy_boundary frees the old one after the step.
-
-    A request that gets no slot even after eviction has its bit cleared in
-    the returned track mask: nothing is written, and the keep slot keeps the
-    checkpoint at mamba_last_track_seqlen.
-    """
+    """Skip a boundary if no spare slot can protect the retained checkpoint."""
     rows = []
     for i, (req, at_boundary) in enumerate(zip(batch.reqs, track_mask_cpu.tolist())):
         assert req.kv.mamba_ping_pong_track_buffer is not None
@@ -154,8 +140,7 @@ def _reserve_boundary_slots(
         if at_boundary and req.kv.mamba_ping_pong_empty[other_idx]:
             rows.append((i, req, other_idx))
         elif at_boundary:
-            # A held other slot means the previous boundary's
-            # post-processing (which frees it) has not run yet under overlap.
+            # The previous result still owns the spare slot under overlap.
             track_mask_cpu[i] = False
     took = _alloc_tracking_slots(batch, [(req, pos) for _, req, pos in rows])
     storage = _storage(batch)
@@ -227,14 +212,8 @@ def prepare_verify_tracking(
 def plan_verify_tracking(
     batch: ScheduleBatch, mamba_track_interval: int, max_span: int | None
 ) -> DecodeTracking:
-    """Spec counterpart of _reserve_boundary_slots.
-
-    The accept length is unknown here, so a request whose next boundary is
-    reachable gets a pending slot without moving mamba_next_track_idx; the
-    verify writes it only on a real crossing, and _settle_lazy_verify
-    promotes it. The per-request positions are stored on the batch, which
-    the result queue copies.
-    """
+    """Reserve a reachable slot without rotating it. Only a confirmed
+    crossing promotes the pending slot."""
     track_positions: list[int] = []
     rows = []
     for i, req in enumerate(batch.reqs):
@@ -244,8 +223,7 @@ def plan_verify_tracking(
             track_positions.append(-1)
             continue
         if not verify_can_cross_boundary(req, mamba_track_interval, max_span):
-            # No crossing reachable: the scatter mask stays -1, the
-            # position is never written.
+            # The scatter mask prevents a write to this position.
             track_positions.append(req.kv.mamba_next_track_idx)
             continue
         other_idx = 1 - req.kv.mamba_next_track_idx
@@ -253,8 +231,7 @@ def plan_verify_tracking(
             rows.append((i, req, other_idx))
         track_positions.append(other_idx)
     took = _alloc_tracking_slots(batch, [(req, pos) for _, req, pos in rows])
-    # On failure the crossing's snapshot has no slot (-1), so the keep slot
-    # still holds the checkpoint at mamba_last_track_seqlen.
+    # Allocation failure must leave the retained checkpoint intact.
     for (i, _, _), ok in zip(rows, took):
         if not ok:
             track_positions[i] = -1
@@ -264,11 +241,7 @@ def plan_verify_tracking(
 def verify_can_cross_boundary(
     req, mamba_track_interval: int, max_span: int | None
 ) -> bool:
-    """Whether a track-interval crossing is reachable by an in-flight verify.
-
-    kv_committed_len lags device seq_lens by up to one verify under overlap;
-    the 2x window absorbs it.
-    """
+    """Allow two spans because the host can lag the device by one verify."""
     if max_span is None:
         return True
     seq_len = req.kv.kv_committed_len
@@ -294,11 +267,8 @@ def settle_decode_tracking(
     *,
     verify: VerifyProgress | None,
 ) -> bool:
-    """Settle this launch and return whether a finished row can be checkpointed.
-
-    A deferred release can outlive the result. Persist a veto on the request
-    without ever clearing a prohibition from the request or the cache.
-    """
+    """Keep publication vetoes on the request so they survive deferred release.
+    Return whether the finished row is safe to cache."""
     plan = batch.decode_tracking
     if plan is not None and plan.boundaries is not None:
         _settle_decode_row(tree_cache, req, batch, plan, i)
