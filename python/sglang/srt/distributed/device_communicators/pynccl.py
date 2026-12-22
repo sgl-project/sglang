@@ -351,11 +351,24 @@ class PyNcclCommunicator:
             f"all_to_all_single: input numel ({input_tensor.numel()}) not "
             f"divisible by world_size ({self.world_size})"
         )
+        if input_tensor.dtype != output_tensor.dtype:
+            raise ValueError(
+                "all_to_all_single requires matching input and output dtypes"
+            )
+
+        # NCCL counts elements, while narrow(0, ...) counts rows on a shaped view.
+        # Resolve all layouts before entering the NCCL group.
+        send = input_tensor.contiguous().flatten()
+        recv = (
+            output_tensor.flatten()
+            if output_tensor.is_contiguous()
+            else output_tensor.new_empty((output_tensor.numel(),))
+        )
         chunk_size = input_tensor.numel() // self.world_size
         dtype = ncclDataTypeEnum.from_torch(input_tensor.dtype)
         self.nccl.ncclGroupStart()
         for i in range(self.world_size):
-            send_buf = input_tensor.narrow(0, i * chunk_size, chunk_size)
+            send_buf = send.narrow(0, i * chunk_size, chunk_size)
             self.nccl.ncclSend(
                 buffer_type(send_buf.data_ptr()),
                 chunk_size,
@@ -364,7 +377,7 @@ class PyNcclCommunicator:
                 self.comm,
                 cudaStream_t(stream.cuda_stream),
             )
-            recv_buf = output_tensor.narrow(0, i * chunk_size, chunk_size)
+            recv_buf = recv.narrow(0, i * chunk_size, chunk_size)
             self.nccl.ncclRecv(
                 buffer_type(recv_buf.data_ptr()),
                 chunk_size,
@@ -374,6 +387,8 @@ class PyNcclCommunicator:
                 cudaStream_t(stream.cuda_stream),
             )
         self.nccl.ncclGroupEnd()
+        if not output_tensor.is_contiguous():
+            output_tensor.copy_(recv.view_as(output_tensor))
 
     def broadcast(self, tensor: torch.Tensor, src: int):
         if self.disabled:

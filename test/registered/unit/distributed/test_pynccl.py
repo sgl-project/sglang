@@ -3,6 +3,8 @@
 import unittest
 from unittest.mock import Mock, patch
 
+import torch
+
 from sglang.srt.distributed.device_communicators import pynccl
 from sglang.srt.distributed.device_communicators.pynccl import PyNcclCommunicator
 from sglang.srt.distributed.utils import StatelessProcessGroup
@@ -60,6 +62,25 @@ class TestPyNcclCommunicatorState(CustomTestCase):
 
         self.assertTrue(communicator.available)
         self.assertTrue(communicator.disabled)
+
+    def test_all_to_all_splits_shaped_tensors_by_element(self):
+        """Each peer must receive exactly its chunk, including trailing dimensions."""
+        comm = self.make_available_communicator(disabled=False)
+        comm.device = torch.device("cpu")
+        comm.world_size = 2
+        comm.nccl = Mock()
+        comm.comm = None
+        source = torch.arange(24, dtype=torch.float32).view(4, 2, 3)
+        dest = torch.empty_like(source)
+        with patch.object(comm, "_resolve_stream", return_value=Mock(cuda_stream=0)):
+            comm.all_to_all_single(dest, source)
+
+        for op, tensor in ((comm.nccl.ncclSend, source), (comm.nccl.ncclRecv, dest)):
+            chunks = tensor.chunk(comm.world_size)
+            self.assertEqual(
+                [(c.args[0].value, c.args[1], c.args[3]) for c in op.call_args_list],
+                [(part.data_ptr(), part.numel(), i) for i, part in enumerate(chunks)],
+            )
 
 
 if __name__ == "__main__":
