@@ -155,7 +155,17 @@ def maybe_int4_moe_m1(
         vals[0] = ctypes.c_void_p(x.data_ptr())
         ptrs[0] = ctypes.cast(ctypes.byref(vals[0]), ctypes.c_void_p)
     r = _hip().hipModuleLaunchKernel(
-        fn, 304 if inter == 512 else 256, 1, 1, 512, 1, 1, 0, ctypes.c_void_p(stream), ptrs, None
+        fn,
+        304 if inter == 512 else 256,
+        1,
+        1,
+        512,
+        1,
+        1,
+        0,
+        ctypes.c_void_p(stream),
+        ptrs,
+        None,
     )
     if r != 0:
         raise RuntimeError(f"hipModuleLaunchKernel failed: {r}")
