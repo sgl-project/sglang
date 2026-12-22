@@ -19,6 +19,7 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.arg_groups.model_overrides.gemma4 import gemma4_attention_backends
 from sglang.srt.arg_groups.overrides import (
+    _DEEPSEEK_FAMILY_ARCHS,
     _deepseek_moe_quant_resolution,
     _deepseek_spec_moe_resolution,
     _dsa_kv_cache_dtype_default,
@@ -27,7 +28,6 @@ from sglang.srt.arg_groups.overrides import (
     _flashinfer_allreduce_fusion_auto_enable,
     _hrm_text_attention_force,
     _mamba_radix_cache_resolution,
-    _sparse_head_overlap_disable,
     collect_model_override_declarations,
     declare_resolution,
     mamba_cache_chunk_size,
@@ -36,7 +36,7 @@ from sglang.srt.arg_groups.overrides import (
 )
 from sglang.srt.arg_groups.resolution_hooks import run_hook
 from sglang.srt.configs.embedding_model_spec import BCGPrefillPolicy
-from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_spec
+from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
@@ -53,9 +53,13 @@ logger = logging.getLogger(__name__)
 
 
 def _validate_dsa_tbo_index_sharing(server_args: Any, hf_config: Any) -> None:
+    from sglang.srt.configs.model_config import get_dsa_config
+
     cfg = resolving_view(server_args)
     if not cfg.enable_two_batch_overlap:
         return
+
+    hf_config = get_dsa_config(hf_config)
 
     index_topk_freq = getattr(hf_config, "index_topk_freq", 1) or 1
     index_topk_pattern = getattr(hf_config, "index_topk_pattern", None)
@@ -142,6 +146,8 @@ def handle_model_specific_adjustments(server_args: Any):
     cfg = resolving_view(server_args)
     from sglang.srt.configs.model_config import (
         NONCAUSAL_FULL_ATTENTION,
+        _hf_arch,
+        get_dsa_config,
         get_mimo_v2_fused_qkv_expected_tp_size,
         is_deepseek_dsa,
         is_deepseek_v4,
@@ -167,7 +173,10 @@ def handle_model_specific_adjustments(server_args: Any):
 
     model_config = model_config_of(server_args)
     hf_config = model_config.hf_config
-    model_arch = hf_config.architectures[0]
+    nemotron_decision = is_nemotron_decision(hf_config)
+    model_arch = (
+        "NemotronForDecision" if nemotron_decision else hf_config.architectures[0]
+    )
 
     if (
         get_platform().is_npu
@@ -206,24 +215,49 @@ def handle_model_specific_adjustments(server_args: Any):
                 "compressed-KV family is only implemented on NPU."
             )
 
-    if cfg.enable_cp_decode_attn_tp:
+    if cfg.cp_decode_attn_mode is not None:
+        if not cfg.enable_prefill_cp:
+            raise ValueError("--cp-decode-attn-mode requires --enable-prefill-cp")
+        if cfg.cp_decode_attn_mode == "dp":
+            if not (
+                hf_config.model_type == "deepseek_v41"
+                and get_platform().is_sm90
+                and cfg.cp_strategy in (None, "interleave")
+                and cfg.tp_size > 1
+                and cfg.nnodes == 1
+                and cfg.dp_size == cfg.attn_dp_size == 1
+                and cfg.cp_kv_layout is None
+                and not cfg.enable_dsa_cache_layer_split
+                and not cfg.enable_kv_cache_sharding
+            ):
+                raise ValueError(
+                    "CP decode attention DP requires single-node SM90 DeepSeek-V4.1 "
+                    "with interleave CP, tp_size>1, dp_size=attn_dp_size=1, "
+                    "and replicated KV/index-K caches"
+                )
         from sglang.srt.layers.cp.cp_decode_attn_tp import (
             CP_DECODE_ATTN_TP_SUPPORTED_ARCHS,
         )
 
         if model_arch not in CP_DECODE_ATTN_TP_SUPPORTED_ARCHS:
             raise ValueError(
-                "--enable-cp-decode-attn-tp is only supported for models "
+                "--cp-decode-attn-mode is only supported for models "
                 "whose attention linears are replicated across CP ranks "
                 f"(attn_tp_size=1). Got {model_arch}; supported: "
                 f"{sorted(CP_DECODE_ATTN_TP_SUPPORTED_ARCHS)}."
             )
 
     decision_config = model_config.decision_config
+    if nemotron_decision:
+        from sglang.srt.arg_groups.model_overrides.nemotron_decision import (
+            apply_nemotron_decision_prefill_defaults,
+        )
+
+        apply_nemotron_decision_prefill_defaults(server_args, model_config)
     if (
         decision_config is not None
         and decision_config.get("attention_mode") == NONCAUSAL_FULL_ATTENTION
-    ):
+    ) or nemotron_decision:
         # A cached prefix or a prefill chunk would attend to only part of its prompt.
         logger.info(
             "Radix cache and chunked prefill are disabled for a decision "
@@ -236,9 +270,15 @@ def handle_model_specific_adjustments(server_args: Any):
             chunked_prefill_size=-1,
         )
 
-    _hybrid_spec = get_linear_attn_spec(hf_config)
-    if _hybrid_spec is not None and _hybrid_spec.uses_mamba_radix_cache:
-        handle_mamba_radix_cache(server_args, hf_config)
+    if nemotron_decision:
+        # Decision requests finish in prefill and never enter decode.
+        declare_resolution(
+            server_args,
+            "_handle_model_specific_adjustments",
+            cuda_graph_config=with_phase(
+                cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
+            ),
+        )
 
     # Collect the declarative model overrides (registry) on the
     # pristine config and stash them for publish-time flags resolution;
@@ -292,16 +332,30 @@ def handle_model_specific_adjustments(server_args: Any):
 
         apply_deepseek_v4_defaults(server_args, model_arch)
 
+    dsa_config = get_dsa_config(hf_config)
+    if (
+        dsa_config is not hf_config
+        and is_deepseek_dsa(hf_config)
+        and model_arch not in _DEEPSEEK_FAMILY_ARCHS
+    ):
+        raise ValueError(
+            f"{model_arch} hosts the DeepSeek sparse-attention text model "
+            f"{_hf_arch(dsa_config)} but is not registered for the "
+            "DeepSeek-family argument overrides that configure its DSA backends."
+        )
+
     if model_arch in [
         "DeepseekV3ForCausalLM",
         "DeepseekV32ForCausalLM",
         "KimiK25ForConditionalGeneration",
         "MistralLarge3ForCausalLM",
+        "MistralLarge4ForCausalLM",
         "PixtralForConditionalGeneration",
         "GlmMoeDsaForCausalLM",
         "Glm5NextForConditionalGeneration",
         "HYV4ForCausalLM",
         "HYV4ForCausalLMNextN",
+        "HYV4VLForConditionalGeneration",
         "HYV4FlashForConditionalGeneration",
         "LongcatFlashForCausalLM",
         "Dots3NoteForCausalLM",
@@ -667,15 +721,8 @@ def handle_model_specific_adjustments(server_args: Any):
         )
 
     # Hybrid-mamba radix cache handling for the per-arch branch call sites
-    # dissolved above: the resolution pass self-guards on the arch union
-    # (and the Granite layer_types probe), so one call covers them all.
-    # Hybrid-spec archs already resolved at the pre-dispatch call above;
-    # for them this re-invocation is an idempotent no-op plus validation.
-    # Kept ahead of the sparse-head pass: the legacy per-branch calls
-    # resolved before that tail write of disable_overlap_schedule.
-    handle_mamba_radix_cache(server_args, hf_config)
-
-    run_post_process_pass(server_args, _sparse_head_overlap_disable)
+    # Mamba cache and sparse-head overlap resolve in the pipeline after the
+    # platform has finalized the attention backends.
 
     # The FlashInfer AllReduce Fusion auto-enable and the enforce-disable
     # terminal moved to the resolution pipeline (arg_groups/overrides.py:
@@ -999,9 +1046,8 @@ def handle_model_capability_adjustments(server_args: Any):
 
 
 def handle_mamba_radix_cache(server_args: Any, hf_config: Any):
-    # Resolution moved to the resolution pipeline (arg_groups/overrides.py:
-    # _mamba_radix_cache_resolution), invoked here at each legacy call
-    # slot; this handler keeps the validation.
+    # Called once after platform attention compatibility; resolve from the
+    # final backends before validating the selected cache strategy.
     from sglang.srt.arg_groups.mamba_hook import (
         validate_mamba_extra_buffer,
         validate_mamba_no_buffer,
