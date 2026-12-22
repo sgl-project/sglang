@@ -20,7 +20,7 @@ from sglang.kernels.ops.kvcache.cache_move import (
 from sglang.kernels.ops.kvcache.mla_buffer import set_mla_kv_scale_buffer_triton
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 ROW_BYTES = 2048
 INT32_MAX = 2**31 - 1

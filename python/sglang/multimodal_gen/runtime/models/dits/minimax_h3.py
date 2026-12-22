@@ -7,11 +7,12 @@ contract accepts packed inference keyword arguments and returns packed logits.
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import math
-import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -91,6 +92,8 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
     DynamicCudnnSDPAImpl,
 )
 from sglang.multimodal_gen.runtime.layers.attention.layer import (
+    get_pipeline_routing_decision,
+    reconcile_transient_verification_mismatch,
     supports_pipelined_attention,
 )
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
@@ -122,9 +125,11 @@ from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
 from sglang.multimodal_gen.runtime.layers.usp import (
     _ring_attention_varlen,
     _usp_all_gather,
+    _usp_exchange_prepacked_qkv,
     _usp_input_all_to_all_packed_qkv,
     _usp_output_all_to_all,
     ulysses_head_group_pipelined_attention,
+    ulysses_head_group_pipelined_prepacked_attention,
     uncached_a2a_staging,
 )
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
@@ -145,7 +150,17 @@ from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
     _plan_key as _adaln_plan_key,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
+    any_active_parallel_rank_flag,
     native_adaln_weight_files,
+    validate_native_adaln_weights,
+)
+from sglang.multimodal_gen.runtime.models.dits.minimax_h3_npu import (
+    can_use_mindiesd_indexed_gate_rms_norm_scale_shift,
+    can_use_npu_triton_split_qkv_norm_rope_pack,
+    get_mindiesd_modulate_op,
+    npu_triton_split_qkv_norm_rope_pack,
+    try_mindiesd_indexed_gate_rms_norm_scale_shift,
+    try_mindiesd_rms_norm_indexed_scale_shift,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn_attention import (
     MiniMaxH3VDNHybridAttention,
@@ -305,6 +320,7 @@ _FORWARD_SUPPORTED_KWARGS = frozenset(
         "token_tags",
         "block_token_tags",
         "block_combined_indices",
+        "block_combined_runs",
         "subblock_sparse_query_block_mask",
         "skip_mask_out_condition",
         "prompt_embeds",
@@ -474,6 +490,7 @@ def _modulate_rmsnorm_scale_shift(
     *,
     dtype: torch.dtype,
     fused: bool = False,
+    runs: tuple[tuple[int, int, int], ...] | None = None,
 ) -> torch.Tensor:
     """RMSNorm + indexed AdaLN.
 
@@ -481,16 +498,23 @@ def _modulate_rmsnorm_scale_shift(
     ``fused`` (quality lossless / high) runs one fp32 pass with one rounding,
     which moves the denoising trajectory at rounding level.
     """
-    if (
-        fused
-        and not current_platform.is_npu()
-        and x.dtype == dtype == _BF16_DTYPE
-        and norm.weight is not None
-        and can_use_rmsnorm_indexed_scale_shift(x, norm.weight, shift, scale, indices)
-    ):
-        eps = norm.eps if norm.eps is not None else torch.finfo(x.dtype).eps
-        return rmsnorm_indexed_scale_shift(x, norm.weight, shift, scale, indices, eps)
-    return _modulate_scale_shift(norm(x), shift, scale, indices, dtype=dtype)
+    if fused and x.dtype == dtype == _BF16_DTYPE and norm.weight is not None:
+        if x.device.type == "npu" and not torch.is_grad_enabled():
+            out = try_mindiesd_rms_norm_indexed_scale_shift(
+                x,
+                norm.weight,
+                shift,
+                scale,
+                indices,
+                float(norm.variance_epsilon),
+            )
+            if out is not None:
+                return out
+        elif can_use_rmsnorm_indexed_scale_shift(x, norm.weight, shift, scale, indices):
+            return rmsnorm_indexed_scale_shift(
+                x, norm.weight, shift, scale, indices, norm.eps
+            )
+    return _modulate_scale_shift(norm(x), shift, scale, indices, dtype=dtype, runs=runs)
 
 
 def _accepts_mxfp8_input(linear: nn.Module) -> bool:
@@ -509,8 +533,9 @@ def _modulate_scale_shift(
     indices: torch.Tensor,
     *,
     dtype: torch.dtype,
+    runs: tuple[tuple[int, int, int], ...] | None = None,
 ) -> torch.Tensor:
-    """Apply indexed affine modulation, reusing disposable CUDA BF16 input."""
+    """Apply indexed affine modulation, reusing disposable BF16 norm output."""
     # Apply per-index affine modulation: x * (1 + scale[idx]) + shift[idx].
     if (
         x.is_cuda
@@ -525,9 +550,46 @@ def _modulate_scale_shift(
             return indexed_scale_shift_bf16_(x, shift, scale, indices)
         if shift.dtype == _FP32_DTYPE:
             return indexed_scale_shift_fp32_(x, shift, scale, indices)
+    if (
+        x.device.type == "npu"
+        and x.dtype == dtype == _BF16_DTYPE
+        and scale.dtype == shift.dtype == _BF16_DTYPE
+        and not torch.is_grad_enabled()
+    ):
+        # Add 1.0 on the tiny [M*3, H] AdaLN table instead of the full sequence,
+        # and update the disposable norm output in place via contiguous slice
+        # broadcast when available (avoiding full-sequence index_select copies).
+        scale_p1 = 1.0 + scale
+        if runs is not None and not is_in_breakable_cuda_graph():
+            if len(runs) == 1:
+                idx = runs[0][2]
+                return x.mul_(scale_p1[idx]).add_(shift[idx])
+            for start, stop, idx in runs:
+                x[start:stop].mul_(scale_p1[idx]).add_(shift[idx])
+            return x
+        return x.mul_(scale_p1.index_select(0, indices)).add_(
+            shift.index_select(0, indices)
+        )
     return (
         x * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)
     ).to(dtype)
+
+
+def _inplace_apply_indexed_gate_npu(
+    other: torch.Tensor,
+    gate: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    runs: tuple[tuple[int, int, int], ...] | None = None,
+) -> None:
+    if runs is not None and not is_in_breakable_cuda_graph():
+        if len(runs) == 1:
+            other.mul_(gate[runs[0][2]])
+            return
+        for start, stop, idx in runs:
+            other[start:stop].mul_(gate[idx])
+        return
+    other.mul_(gate.index_select(0, indices))
 
 
 def _modulate_gate(
@@ -538,6 +600,7 @@ def _modulate_gate(
     *,
     dtype: torch.dtype,
     allow_inplace: bool = True,
+    runs: tuple[tuple[int, int, int], ...] | None = None,
 ) -> torch.Tensor:
     """Apply an indexed gated residual, optionally reusing the input buffer.
     ``other`` may be a two-rank row-parallel ``PartialSum``: the BF16 gate
@@ -563,6 +626,13 @@ def _modulate_gate(
         if allow_inplace:
             return indexed_gate_fp32_(x, gate, other, indices)
         return indexed_gate_fp32(x, gate, other, indices)
+    if (
+        x.device.type == "npu"
+        and x.dtype == other.dtype == gate.dtype == dtype == _BF16_DTYPE
+        and not torch.is_grad_enabled()
+    ):
+        _inplace_apply_indexed_gate_npu(other, gate, indices, runs=runs)
+        return x.add_(other) if allow_inplace else other.add_(x)
     return (x + gate.index_select(0, indices) * other).to(dtype)
 
 
@@ -772,6 +842,99 @@ def _apply_rope(
     return _apply_rope_cos_sin(x, cos, sin)
 
 
+_TENSOR_SIGNATURE_CHUNK_BYTES = 4 * 1024 * 1024
+
+
+def _tensor_value_signature(tensor: torch.Tensor | None) -> tuple | None:
+    """Exact bit-level digest of a tensor for scoping AdaLN invalidation."""
+    if tensor is None:
+        return None
+    if isinstance(tensor, DTensor):
+        tensor = tensor.to_local()
+    shape = tuple(tensor.shape)
+    dtype = tensor.dtype
+    if tensor.device.type == "meta":
+        return (shape, dtype, "meta")
+    flat = tensor.detach().contiguous().reshape(-1)
+    if flat.numel() == 0:
+        return (shape, dtype, b"")
+    raw = flat.view(torch.uint8)
+    h = hashlib.blake2b(digest_size=16)
+    # Hash every raw byte in bounded chunks so no two distinct weights or LoRA
+    # factors can collide while keeping host scratch capped at 4 MiB.
+    for start in range(0, raw.numel(), _TENSOR_SIGNATURE_CHUNK_BYTES):
+        chunk = raw[start : start + _TENSOR_SIGNATURE_CHUNK_BYTES].cpu()
+        h.update(memoryview(chunk.numpy()))
+    return (shape, dtype, h.digest())
+
+
+def _time_embedder_signature(module: nn.Module | None) -> tuple | None:
+    """Snapshot base weights and active LoRA state of ``time_embedder``.
+
+    Attention-only LoRA switches bump the global conditioning epoch without
+    touching ``time_embedder``; comparing this signature keeps both AdaLN
+    cache tiers warm across those switches while invalidating on any
+    ``time_embedder`` weight mutation or LoRA apply/change/remove.
+    """
+    if module is None:
+        return None
+    from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
+
+    params = tuple(
+        (
+            name.replace(".base_layer.", "."),
+            _tensor_value_signature(param),
+        )
+        for name, param in module.named_parameters()
+        if not name.endswith((".lora_A", ".lora_B", ".lora_output_offset"))
+    )
+    lora_entries = []
+    for name, submod in module.named_modules():
+        if not isinstance(submod, BaseLayerWithLoRA) or submod.disable_lora:
+            continue
+        lora_list = submod._active_lora_list()
+        if (
+            not submod.merged
+            and len(lora_list) == 1
+            and submod.lora_A is not None
+            and submod.lora_B is not None
+        ):
+            # Mirror BaseLayerWithLoRA._add_lora_delta: single-adapter
+            # attributes are authoritative when updated directly.
+            lora_list = [
+                (
+                    submod.lora_A,
+                    submod.lora_B,
+                    submod.lora_path,
+                    submod.strength,
+                    submod.lora_rank,
+                    submod.lora_alpha,
+                    submod.lora_output_offset,
+                )
+            ]
+        active = []
+        for lora_a, lora_b, lora_path, strength, rank, alpha, offset in lora_list:
+            effective_offset = offset if submod.has_lora_output_offset else None
+            # When merged, only an unmerged output offset still adds to
+            # forward; the merged base weight change is captured in ``params``.
+            if submod.merged and effective_offset is None:
+                continue
+            active.append(
+                (
+                    lora_path,
+                    float(strength),
+                    rank,
+                    alpha,
+                    None if submod.merged else _tensor_value_signature(lora_a),
+                    None if submod.merged else _tensor_value_signature(lora_b),
+                    _tensor_value_signature(effective_offset),
+                )
+            )
+        if active:
+            lora_entries.append((name, tuple(active)))
+    return (params, tuple(lora_entries))
+
+
 class MiniMaxH3TimeEmbedder(nn.Module):
     def __init__(
         self,
@@ -933,31 +1096,87 @@ def _minimax_h3_pipelined_attention(
         attention_kwargs["first_segment_sparse_query_block_mask"] = (
             sparse_query_block_mask
         )
-    from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
-        ulysses_pipelined_attention,
+    from sglang.multimodal_gen.runtime.distributed.device_communicators import (
+        ipc_a2a_multi,
     )
+
+    route: str | None = None
+    h_local = 0
+    h_kv_local = 0
+    if hasattr(impl, "pipeline_routing_decision"):
+        world, _ = get_ulysses_ctx()
+        if world > 0 and q.shape[1] % world == 0 and k.shape[1] % world == 0:
+            h_local = q.shape[1] // world
+            h_kv_local = k.shape[1] // world
+            eff_batch = 1
+            if cu_seqlens_host is not None and len(cu_seqlens_host) > 1:
+                lengths = {
+                    stop - start for start, stop in itertools.pairwise(cu_seqlens_host)
+                }
+                if len(lengths) == 1 and 0 not in lengths:
+                    eff_batch = len(cu_seqlens_host) - 1
+            route = get_pipeline_routing_decision(
+                impl,
+                batch=eff_batch,
+                sq=max_seqlen,
+                skv=max_seqlen,
+                num_heads=h_local,
+                num_kv_heads=h_kv_local,
+                head_dim=q.shape[2],
+                value_head_dim=v.shape[2],
+                dtype=q.dtype,
+                device=q.device,
+            )
 
     attend = _minimax_h3_group_attend(
         impl,
         cu_seqlens=cu_seqlens,
         cu_seqlens_host=cu_seqlens_host,
         max_seqlen=max_seqlen,
+        routing_heads=(
+            (h_local, h_kv_local) if route == "flashinfer_cute_dsl" else None
+        ),
         **attention_kwargs,
     )
-    return ulysses_pipelined_attention(
-        q,
-        k,
-        v,
-        attend,
-        groups,
-        fill=fill,
-        sequential=sequential,
-        signature=(
-            type(impl).__name__,
-            fill is not None,
-            _minimax_h3_pad_only_tail(impl, cu_seqlens_host, max_seqlen),
-        ),
+    signature: tuple[Any, ...] = (
+        type(impl).__name__,
+        fill is not None,
+        _minimax_h3_pad_only_tail(impl, cu_seqlens_host, max_seqlen),
     )
+    if route is not None:
+        signature = (*signature, route)
+
+    track_fallback = sequential is not None and route == "flashinfer_cute_dsl"
+    ipc_state = ipc_a2a_multi.IPC_A2A_MULTI if track_fallback else None
+    prev_mismatched = frozenset(ipc_state.mismatched) if ipc_state is not None else None
+    if track_fallback:
+        from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+            track_transient_fallback,
+        )
+
+        fallback_ctx = track_transient_fallback()
+    else:
+        fallback_ctx = nullcontext()
+    with fallback_ctx as fallback_flag:
+        out = ipc_a2a_multi.ulysses_pipelined_attention(
+            q,
+            k,
+            v,
+            attend,
+            groups,
+            fill=fill,
+            sequential=sequential,
+            signature=signature,
+        )
+    if ipc_state is not None and prev_mismatched is not None:
+        newly_mismatched = ipc_state.mismatched - prev_mismatched
+        if newly_mismatched:
+            reconcile_transient_verification_mismatch(
+                ipc_state,
+                newly_mismatched,
+                had_transient_fallback=bool(fallback_flag and fallback_flag[0]),
+            )
+    return out
 
 
 def _minimax_h3_group_attend(
@@ -966,6 +1185,7 @@ def _minimax_h3_group_attend(
     cu_seqlens: torch.Tensor,
     cu_seqlens_host: tuple[int, ...] | None,
     max_seqlen: int,
+    routing_heads: tuple[int, int] | None = None,
     **attention_kwargs,
 ):
     """One head group's attention over the gathered packed sequence.
@@ -982,36 +1202,45 @@ def _minimax_h3_group_attend(
     )
 
     def attend(q_group, k_group, v_group):
-        if (
-            missing_sparse_mask
-            and cu_seqlens_host is not None
-            and impl._sparse_ready(q_group, k_group)
-            and any(
-                stop - start >= impl.schedule.min_seq_len
-                for start, stop in itertools.pairwise(cu_seqlens_host)
+        if routing_heads is not None:
+            from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+                pipeline_head_group_routing,
             )
-        ):
-            raise ValueError(
-                "MiniMax H3 requires subblock_sparse_query_block_mask "
-                "when SubBlock sparse attention is active"
-            )
-        if not pad_only_tail:
-            return impl.forward_varlen(
-                q_group,
-                k_group,
-                v_group,
-                cu_seqlens=cu_seqlens,
-                max_seqlen=max_seqlen,
-                cu_seqlens_host=cu_seqlens_host,
-                **attention_kwargs,
-            )
-        out = torch.empty_like(q_group)
-        real = [t[:used].unsqueeze(0) for t in (q_group, k_group, v_group)]
-        dst = out[:used].unsqueeze(0)
-        if not impl.forward_into(*real, dst, None):
-            dst.copy_(impl.forward(*real, None))
-        out[used:].zero_()
-        return out
+
+            routing_ctx = pipeline_head_group_routing(*routing_heads)
+        else:
+            routing_ctx = nullcontext()
+        with routing_ctx:
+            if (
+                missing_sparse_mask
+                and cu_seqlens_host is not None
+                and impl._sparse_ready(q_group, k_group)
+                and any(
+                    stop - start >= impl.schedule.min_seq_len
+                    for start, stop in itertools.pairwise(cu_seqlens_host)
+                )
+            ):
+                raise ValueError(
+                    "MiniMax H3 requires subblock_sparse_query_block_mask "
+                    "when SubBlock sparse attention is active"
+                )
+            if not pad_only_tail:
+                return impl.forward_varlen(
+                    q_group,
+                    k_group,
+                    v_group,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=max_seqlen,
+                    cu_seqlens_host=cu_seqlens_host,
+                    **attention_kwargs,
+                )
+            out = torch.empty_like(q_group)
+            real = [t[:used].unsqueeze(0) for t in (q_group, k_group, v_group)]
+            dst = out[:used].unsqueeze(0)
+            if not impl.forward_into(*real, dst, None):
+                dst.copy_(impl.forward(*real, None))
+            out[used:].zero_()
+            return out
 
     return attend
 
@@ -1019,6 +1248,9 @@ def _minimax_h3_group_attend(
 # aiter's varlen kernel gives a head group the same bytes as those heads inside
 # the full call (checked at H3's shapes on MI355X)
 _COLLECTIVE_PIPELINED_ATTENTION_BACKENDS = (AttentionBackendEnum.AITER,)
+# Minimum global sequence length for NPU Ulysses 2-group collective
+# pipelining (below this threshold the extra attention launch outweighs overlap).
+_NPU_ULYSSES_PIPELINE_MIN_SEQ_LEN = 8192
 # packed kernels that return the softmax LSE the ring merge needs
 _RING_ATTENTION_BACKENDS = (AttentionBackendEnum.FA, AttentionBackendEnum.AITER)
 
@@ -1045,14 +1277,16 @@ def _minimax_h3_collective_pipelined_attention(
     if groups < 0:
         groups = 2
     world_size, _ = get_ulysses_ctx()
+    backend_supported = (
+        attention._attention_backend_enum in _COLLECTIVE_PIPELINED_ATTENTION_BACKENDS
+    )
     if (
         envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
         or groups in (0, 1)
-        or attention._attention_backend_enum
-        not in _COLLECTIVE_PIPELINED_ATTENTION_BACKENDS
+        or not backend_supported
         or q.shape[1] % (world_size * groups)
         or torch.compiler.is_compiling()
-        or torch.cuda.is_current_stream_capturing()
+        or (not current_platform.is_npu() and torch.cuda.is_current_stream_capturing())
     ):
         return None
     impl = attention._attention_impl
@@ -1441,6 +1675,7 @@ class MiniMaxH3Attention(nn.Module):
     ) -> None:
         super().__init__()
         self.bcg_breakpoint = bcg_breakpoint
+        MINIMAX_H3_NORM_MODULATE.mark(self)
         self.tp_size = get_tp_world_size()
         if arch.num_attention_heads % self.tp_size:
             raise ValueError(
@@ -1767,6 +2002,119 @@ class MiniMaxH3Attention(nn.Module):
         torch.mps.empty_cache()
         return out
 
+    def _forward_npu_triton_ulysses_attention(
+        self,
+        qkv: torch.Tensor,
+        *,
+        rope_cache: tuple[torch.Tensor, torch.Tensor] | None,
+        cu_seqlens: torch.Tensor,
+        cu_seqlens_host: tuple[int, ...] | None,
+        max_seqlen: int,
+        ulysses_active: bool,
+        ring_active: bool,
+        project_out: bool = True,
+    ) -> torch.Tensor | None:
+        """Fused NPU Triton QKV-norm-RoPE-pack + Ulysses attention path."""
+        if not (
+            current_platform.is_npu()
+            and ulysses_active
+            and not ring_active
+            and rope_cache is not None
+            and self.hybrid is None
+            and self.to_gate_compress is None
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not is_in_breakable_cuda_graph()
+            and MINIMAX_H3_NORM_MODULATE.is_enabled(self)
+        ):
+            return None
+        cos_sin_cache, positions = rope_cache
+        if not can_use_npu_triton_split_qkv_norm_rope_pack(
+            qkv,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            cos_sin_cache,
+            positions,
+            head_dim=self.head_dim,
+        ):
+            return None
+        _minimax_h3_bind_attention_backend(self, qkv.dtype)
+        q_eps = getattr(
+            self.q_norm, "variance_epsilon", getattr(self.q_norm, "eps", None)
+        )
+        k_eps = getattr(
+            self.k_norm, "variance_epsilon", getattr(self.k_norm, "eps", None)
+        )
+        world_size, _ = get_ulysses_ctx()
+        if not (
+            self._attention_backend_enum
+            in (AttentionBackendEnum.LASER_ATTN, AttentionBackendEnum.FA)
+            and q_eps is not None
+            and q_eps == k_eps
+            and self.num_heads % world_size == 0
+        ):
+            return None
+
+        total = qkv.shape[0]
+        pipe_groups = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
+        if pipe_groups < 0:
+            pipe_groups = 2
+        groups = (
+            pipe_groups
+            if (
+                pipe_groups > 1
+                and total * world_size >= _NPU_ULYSSES_PIPELINE_MIN_SEQ_LEN
+                and self.num_heads % (world_size * pipe_groups) == 0
+            )
+            else 1
+        )
+        packed = npu_triton_split_qkv_norm_rope_pack(
+            qkv,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            cos_sin_cache,
+            positions,
+            num_heads=self.num_heads,
+            head_dim=self.head_dim,
+            rope_dim=cos_sin_cache.shape[-1],
+            world_size=world_size,
+            groups=groups,
+            eps=float(q_eps),
+        )
+        impl = self._attention_impl
+        if groups > 1:
+
+            def _attend_group(q_g, k_g, v_g):
+                return impl.forward_varlen(
+                    q_g,
+                    k_g,
+                    v_g,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=max_seqlen,
+                    cu_seqlens_host=cu_seqlens_host,
+                )
+
+            out = ulysses_head_group_pipelined_prepacked_attention(
+                packed,
+                _attend_group,
+            )
+        else:
+            q_g, k_g, v_g = _usp_exchange_prepacked_qkv(packed[0])
+            out = impl.forward_varlen(
+                q_g,
+                k_g,
+                v_g,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                cu_seqlens_host=cu_seqlens_host,
+            )
+            out = _usp_output_all_to_all(out[None], head_dim=2)[0]
+        out = out.reshape(total, self.num_heads * self.head_dim)
+        if not project_out:
+            return out
+        out, _ = self.out_proj(out)
+        return out
+
     def forward(
         self,
         x: torch.Tensor,
@@ -1807,6 +2155,18 @@ class MiniMaxH3Attention(nn.Module):
 
         total = x.shape[0]
         qkv, _ = self.qkv_proj(x if x_prequant is None else x_prequant)
+        npu_out = self._forward_npu_triton_ulysses_attention(
+            qkv,
+            rope_cache=rope_cache,
+            cu_seqlens=cu_seqlens,
+            cu_seqlens_host=cu_seqlens_host,
+            max_seqlen=max_seqlen,
+            ulysses_active=ulysses_active,
+            ring_active=ring_active,
+            project_out=project_out,
+        )
+        if npu_out is not None:
+            return npu_out
         q, k, v = qkv.split(self.local_inner_dim, dim=-1)
         q = q.view(total, self.num_heads, self.head_dim)
         k = k.view(total, self.num_heads, self.head_dim)
@@ -2219,7 +2579,11 @@ class MiniMaxH3DiTBlock(nn.Module):
         ring_active: bool = False,
         adaln_params: tuple[torch.Tensor, ...] | None = None,
         block_adaln_params: tuple[tuple[torch.Tensor, ...], ...] | None = None,
-    ) -> torch.Tensor:
+        combined_runs: tuple[tuple[int, int, int], ...] | None = None,
+        pre_msa_hidden: torch.Tensor | None = None,
+        next_norm1: RMSNorm | nn.RMSNorm | None = None,
+        next_msa_adaln: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """x: [T, H]; adaln_input: [M, t_dim]; combined_indices: [T]
         (= inverse_indices * modality_num + token_tags.clamp(min=0)).
 
@@ -2251,8 +2615,15 @@ class MiniMaxH3DiTBlock(nn.Module):
                 h_prequant = (h_fp8, h_scales)
             else:
                 h = _modulate_scale_shift(
-                    h, shift_msa, scale_msa, combined_indices, dtype=_BF16_DTYPE
+                    h,
+                    shift_msa,
+                    scale_msa,
+                    combined_indices,
+                    dtype=_BF16_DTYPE,
+                    runs=combined_runs,
                 )
+        elif pre_msa_hidden is not None:
+            h = pre_msa_hidden
         else:
             h = _modulate_rmsnorm_scale_shift(
                 x,
@@ -2262,6 +2633,7 @@ class MiniMaxH3DiTBlock(nn.Module):
                 combined_indices,
                 dtype=_BF16_DTYPE,
                 fused=MINIMAX_H3_NORM_MODULATE.is_enabled(self),
+                runs=combined_runs,
             )
         peer = self._takes_peer_partials(x)
         h = self.attn(
@@ -2297,6 +2669,64 @@ class MiniMaxH3DiTBlock(nn.Module):
             return self._mlp_gated_residual(
                 residual, gate_mlp, h, combined_indices, peer
             )
+        if not isinstance(h, PartialSum) and self._uses_npu_fused_gate_norm2(
+            residual, gate_msa, h, shift_mlp, scale_mlp, combined_indices
+        ):
+            # Delegate gated residual + RMSNorm + indexed modulation to MindIE-SD
+            # (defaults to norm_in_fp32=False, norm_out_fp32=True, matching CUDA
+            # #50391). When unavailable or unsupported on the active SoC, fall
+            # through to the unfused BF16 path below rather than CANN add_rms_norm.
+            fused_gate_norm2 = try_mindiesd_indexed_gate_rms_norm_scale_shift(
+                residual,
+                gate_msa,
+                h,
+                self.norm2.weight,
+                shift_mlp,
+                scale_mlp,
+                combined_indices,
+                float(self.norm2.variance_epsilon),
+            )
+            if fused_gate_norm2 is not None:
+                residual, h = fused_gate_norm2
+                mlp_out = self.mlp(h)
+                if (
+                    next_norm1 is not None
+                    and next_msa_adaln is not None
+                    and next_norm1.weight is not None
+                    and can_use_mindiesd_indexed_gate_rms_norm_scale_shift(
+                        residual,
+                        gate_mlp,
+                        mlp_out,
+                        next_norm1.weight,
+                        next_msa_adaln[0],
+                        next_msa_adaln[1],
+                        combined_indices,
+                    )
+                ):
+                    fused_next = try_mindiesd_indexed_gate_rms_norm_scale_shift(
+                        residual,
+                        gate_mlp,
+                        mlp_out,
+                        next_norm1.weight,
+                        next_msa_adaln[0],
+                        next_msa_adaln[1],
+                        combined_indices,
+                        float(next_norm1.variance_epsilon),
+                    )
+                    if fused_next is not None:
+                        return fused_next
+                gate_run_kwargs = (
+                    {"runs": combined_runs} if combined_runs is not None else {}
+                )
+                return _modulate_gate(
+                    residual,
+                    gate_mlp,
+                    mlp_out,
+                    combined_indices,
+                    dtype=_BF16_DTYPE,
+                    **gate_run_kwargs,
+                )
+        gate_run_kwargs = {"runs": combined_runs} if combined_runs is not None else {}
         x = _modulate_gate(
             residual,
             gate_msa,
@@ -2304,6 +2734,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             combined_indices,
             dtype=_BF16_DTYPE,
             allow_inplace=not self.preserve_input_for_cache_dit,
+            **gate_run_kwargs,
         )
 
         residual = x
@@ -2316,7 +2747,12 @@ class MiniMaxH3DiTBlock(nn.Module):
                 h = self.mlp((h_fp8, h_scales))
             else:
                 h = _modulate_scale_shift(
-                    h, shift_mlp, scale_mlp, combined_indices, dtype=_BF16_DTYPE
+                    h,
+                    shift_mlp,
+                    scale_mlp,
+                    combined_indices,
+                    dtype=_BF16_DTYPE,
+                    runs=combined_runs,
                 )
                 h = self.mlp(h)
         else:
@@ -2328,11 +2764,12 @@ class MiniMaxH3DiTBlock(nn.Module):
                 combined_indices,
                 dtype=_BF16_DTYPE,
                 fused=MINIMAX_H3_NORM_MODULATE.is_enabled(self),
+                runs=combined_runs,
             )
             # `residual` is block-local here (see above), so this stays
             # in-place even while Cache-DiT is attached.
             return self._mlp_gated_residual(
-                residual, gate_mlp, h, combined_indices, peer
+                residual, gate_mlp, h, combined_indices, peer, **gate_run_kwargs
             )
         return _modulate_gate(
             residual,
@@ -2340,6 +2777,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             h,
             combined_indices,
             dtype=_BF16_DTYPE,
+            **gate_run_kwargs,
         )
 
     def _takes_peer_partials(self, x: torch.Tensor) -> bool:
@@ -2361,13 +2799,18 @@ class MiniMaxH3DiTBlock(nn.Module):
         h: torch.Tensor,
         indices: torch.Tensor,
         peer: bool,
+        *,
+        runs: tuple[tuple[int, int, int], ...] | None = None,
     ) -> torch.Tensor:
         """``residual`` updated in place with ``gate[indices] * mlp(h)``."""
         if peer:
             out = row_parallel_deferred(self.mlp.fc2, self.mlp.fc2_input(h), residual)
         else:
             out = self.mlp(h)
-        return _modulate_gate(residual, gate, out, indices, dtype=_BF16_DTYPE)
+        gate_run_kwargs = {"runs": runs} if runs is not None else {}
+        return _modulate_gate(
+            residual, gate, out, indices, dtype=_BF16_DTYPE, **gate_run_kwargs
+        )
 
     def _fuses_gate_norm2(
         self,
@@ -2380,6 +2823,8 @@ class MiniMaxH3DiTBlock(nn.Module):
     ) -> bool:
         """Whether the attention's gated residual (in place) and the fused
         norm2 modulation run as one kernel."""
+        # The fused kernel is CUDA-only; NPU's RMSNorm also exposes eps as
+        # variance_epsilon, so reading self.norm2.eps would fail there.
         return (
             not current_platform.is_npu()
             and not self.preserve_input_for_cache_dit
@@ -2389,6 +2834,28 @@ class MiniMaxH3DiTBlock(nn.Module):
             and self.norm2.eps is not None
             and can_use_indexed_gate_rmsnorm_scale_shift(
                 x, gate, other, self.norm2.weight, shift, scale, indices
+            )
+        )
+
+    def _uses_npu_fused_gate_norm2(
+        self,
+        residual: torch.Tensor,
+        gate: torch.Tensor,
+        branch: torch.Tensor,
+        shift: torch.Tensor,
+        scale: torch.Tensor,
+        indices: torch.Tensor,
+    ) -> bool:
+        """Whether attention's gated residual + norm2 runs via MindIE-SD."""
+        return (
+            residual.device.type == "npu"
+            and not torch.is_grad_enabled()
+            and not self.preserve_input_for_cache_dit
+            and not _accepts_mxfp8_input(self.mlp.fc1)
+            and MINIMAX_H3_NORM_MODULATE.is_enabled(self)
+            and self.norm2.weight is not None
+            and can_use_mindiesd_indexed_gate_rms_norm_scale_shift(
+                residual, gate, branch, self.norm2.weight, shift, scale, indices
             )
         )
 
@@ -2716,6 +3183,22 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         cache = self.adaln_cache
         if cache is None:
             return None
+        if cache.weight_files is not None:
+            # Runtime LoRAs or weight mutations advance the global conditioning
+            # epoch. Only drop both AdaLN tiers when time_embedder's effective
+            # weights or active LoRA state actually changed so alternating
+            # attention-only request LoRAs keep GPU and host tiers warm.
+            epoch = conditioning_weights_epoch()
+            last_epoch = self.__dict__.get("_adaln_conditioning_epoch")
+            if last_epoch is None or last_epoch != epoch:
+                sig = _time_embedder_signature(getattr(self, "time_embedder", None))
+                last_sig = self.__dict__.get("_adaln_time_embedder_sig")
+                if last_epoch is not None:
+                    local_changed = sig is None or last_sig is None or sig != last_sig
+                    if any_active_parallel_rank_flag(local_changed):
+                        cache.invalidate()
+                self.__dict__["_adaln_conditioning_epoch"] = epoch
+                self.__dict__["_adaln_time_embedder_sig"] = sig
         # Keying costs one D2H sync per plan; compute the keys once and share
         # them between build and resolve.
         keys = [_adaln_plan_key(timesteps) for timesteps in step_timesteps]
@@ -2736,16 +3219,10 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         if self._adaln_precomputed:
             _reject_adaln_lora(layer_names)
 
-    def validate_weight_update_source(self, *, weights_path: str | None) -> None:
-        """Reject a weight update the AdaLN cache cannot follow.
-
-        Runs before any weight is written: cached AdaLN outputs are derived
-        from adaln_proj, so an update this cache cannot follow would pair new
-        transformer weights with the previous checkpoint's conditioning.
-        """
-        cache = self.adaln_cache
-        if cache is None:
-            return
+    def _resolve_validated_adaln_weight_files(
+        self, cache: MiniMaxH3AdalnCache, *, weights_path: str | None
+    ) -> list[str]:
+        """Validate ``weights_path`` and return the selected rebuild shards."""
         if cache.weight_files is None:
             raise ValueError(
                 "MiniMax H3 was started with a prebuilt AdaLN sidecar "
@@ -2762,9 +3239,8 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 "adaln_proj tensors have no resident modules to land in); "
                 "use update_weights_from_disk instead"
             )
-        if not (
-            os.path.isdir(weights_path) and native_adaln_weight_files(weights_path)
-        ):
+        files = native_adaln_weight_files(weights_path)
+        if not files:
             # The rebuild streams native tensor names; a Diffusers-layout or
             # quantized export would defer a KeyError to the next request.
             raise ValueError(
@@ -2773,6 +3249,32 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 "safetensors there), and rebuilding from the original "
                 "checkpoint would serve stale conditioning"
             )
+        adaln_err = validate_native_adaln_weights(
+            files,
+            num_layers=cache.num_layers,
+            hidden_size=cache.hidden_size,
+            time_embed_dim=cache.time_embed_dim,
+        )
+        if adaln_err is not None:
+            raise ValueError(
+                "MiniMax H3 --minimax-h3-adaln-online cannot retarget its "
+                f"AdaLN rebuild at {weights_path!r} ({adaln_err}), and "
+                "rebuilding from the original checkpoint would serve stale "
+                "conditioning"
+            )
+        return files
+
+    def validate_weight_update_source(self, *, weights_path: str | None) -> None:
+        """Reject a weight update the AdaLN cache cannot follow.
+
+        Runs before any weight is written: cached AdaLN outputs are derived
+        from adaln_proj, so an update this cache cannot follow would pair new
+        transformer weights with the previous checkpoint's conditioning.
+        """
+        cache = self.adaln_cache
+        if cache is None:
+            return
+        self._resolve_validated_adaln_weight_files(cache, weights_path=weights_path)
 
     def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
         """Drop cached AdaLN plans after a weight swap; retarget the rebuild.
@@ -2786,9 +3288,14 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         # validate_weight_update_source ran before the weights were written and
         # rejected every source this cannot follow; anything else is a broken
         # call order rather than a deployment the cache can degrade through.
-        self.validate_weight_update_source(weights_path=weights_path)
-        cache.weight_files = native_adaln_weight_files(weights_path)
+        cache.weight_files = self._resolve_validated_adaln_weight_files(
+            cache, weights_path=weights_path
+        )
         cache.invalidate()
+        self.__dict__["_adaln_conditioning_epoch"] = conditioning_weights_epoch()
+        self.__dict__["_adaln_time_embedder_sig"] = _time_embedder_signature(
+            getattr(self, "time_embedder", None)
+        )
 
     def _adaln_memo_params(
         self, adaln_input: torch.Tensor, timestep_bits: tuple[int, ...] | None
@@ -3849,12 +4356,14 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                     f"({local_seq_len}), got {block_token_tags.shape[0]}."
                 )
         block_combined = kwargs.get("block_combined_indices")
+        block_combined_runs = kwargs.get("block_combined_runs")
         if block_combined is None:
             block_combined = torch.add(
                 block_token_tags,
                 block_inverse,
                 alpha=MINIMAX_H3_ADALN_MODALITY_NUM,
             )
+            block_combined_runs = None
 
         hidden = decoder_input
         cu_seqlens = cu_seqlens.to(device)
@@ -3909,8 +4418,41 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             # (Ulysses) and/or ring-rotates KV across ring ranks; everything
             # else, including the final layer, is row-local. Only the narrow
             # video/audio logits are gathered after the final layer.
-            for block in self.blocks:
-                hidden = block(
+            fuse_cross_block_norm1 = (
+                current_platform.is_npu()
+                and not torch.is_grad_enabled()
+                and not spectrum_on
+                and not is_layerwise_offloaded_module(self)
+                and get_mindiesd_modulate_op("indexed_gate_rms_norm_scale_shift")
+                is not None
+                and len(self.blocks) > 1
+                and all(
+                    isinstance(b, MiniMaxH3DiTBlock)
+                    and not b.preserve_input_for_cache_dit
+                    for b in self.blocks
+                )
+            )
+            pre_msa_hidden: torch.Tensor | None = None
+            num_blocks = len(self.blocks)
+            for block_idx, block in enumerate(self.blocks):
+                next_block = (
+                    self.blocks[block_idx + 1]
+                    if fuse_cross_block_norm1 and block_idx + 1 < num_blocks
+                    else None
+                )
+                has_next = next_block is not None and not _accepts_mxfp8_input(
+                    next_block.attn.qkv_proj
+                )
+                next_norm1 = next_block.norm1 if has_next else None
+                next_msa_adaln = (
+                    (
+                        block_adaln_params[next_block.layer_index][0],
+                        block_adaln_params[next_block.layer_index][1],
+                    )
+                    if has_next and block_adaln_params is not None
+                    else None
+                )
+                block_out = block(
                     hidden,
                     adaln_input=adaln_input,
                     combined_indices=block_combined,
@@ -3922,7 +4464,16 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                     ulysses_active=ulysses_ws > 1,
                     ring_active=ring_ws > 1,
                     block_adaln_params=block_adaln_params,
+                    combined_runs=block_combined_runs,
+                    pre_msa_hidden=pre_msa_hidden,
+                    next_norm1=next_norm1,
+                    next_msa_adaln=next_msa_adaln,
                 )
+                if isinstance(block_out, tuple):
+                    hidden, pre_msa_hidden = block_out
+                else:
+                    hidden = block_out
+                    pre_msa_hidden = None
             if spectrum_on:
                 self._h3_spectrum_record_targets(
                     hidden, audio_pos, infer_out_pos, row_start, row_stop
