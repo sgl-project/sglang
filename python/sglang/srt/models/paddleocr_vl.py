@@ -58,14 +58,18 @@ _is_npu = is_npu()
 
 
 def _vision_attention_backend() -> Optional[str]:
-    """`sdpa` on SM8x, else None (the platform default); --mm-attention-backend wins.
+    """`fa2` on SM8x, else None (the platform default); --mm-attention-backend wins.
 
     Below SM90 the platform default is `triton_attn`, whose kernel pads this tower's
-    head_dim of 72 to 128 and runs 64-row tiles without pipelining there. SDPA runs
-    PyTorch's flash kernel per image instead.
+    head_dim of 72 to 128 and runs 64-row tiles without pipelining there. `fa2` runs
+    PyTorch's flash kernel in one call for all images; it takes half precision only.
     """
-    if is_cuda() and get_device_capability()[0] == 8:
-        return "sdpa"
+    if (
+        is_cuda()
+        and get_device_capability()[0] == 8
+        and torch.get_default_dtype() in (torch.float16, torch.bfloat16)
+    ):
+        return "fa2"
     return None
 
 

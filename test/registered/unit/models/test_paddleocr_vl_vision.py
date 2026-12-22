@@ -224,24 +224,27 @@ def test_packed_2d_position_ids_match_per_image_reference():
 
 
 @pytest.mark.parametrize(
-    "cuda, capability, expected",
+    "cuda, capability, dtype, expected",
     [
-        (True, (8, 0), "sdpa"),
-        (True, (8, 6), "sdpa"),
-        (True, (8, 9), "sdpa"),
+        (True, (8, 0), torch.bfloat16, "fa2"),
+        (True, (8, 6), torch.bfloat16, "fa2"),
+        (True, (8, 9), torch.float16, "fa2"),
+        # PyTorch's FA2 kernels take half precision only.
+        (True, (8, 6), torch.float32, None),
         # None keeps the platform default: fa3 on SM90, fa4 on SM100/SM120.
-        (True, (9, 0), None),
-        (True, (10, 0), None),
-        (True, (12, 0), None),
-        (True, (7, 5), None),
-        (False, (None, None), None),
+        (True, (9, 0), torch.bfloat16, None),
+        (True, (10, 0), torch.bfloat16, None),
+        (True, (12, 0), torch.bfloat16, None),
+        (True, (7, 5), torch.bfloat16, None),
+        (False, (None, None), torch.bfloat16, None),
     ],
 )
-def test_vision_attention_backend_prefers_sdpa_on_sm8x(
-    monkeypatch, cuda, capability, expected
+def test_vision_attention_backend_prefers_fa2_on_sm8x(
+    monkeypatch, cuda, capability, dtype, expected
 ):
     monkeypatch.setattr(paddleocr_vl, "is_cuda", lambda: cuda)
     monkeypatch.setattr(paddleocr_vl, "get_device_capability", lambda: capability)
+    monkeypatch.setattr(torch, "get_default_dtype", lambda: dtype)
     assert paddleocr_vl._vision_attention_backend() == expected
 
 
@@ -255,10 +258,10 @@ def test_encoder_layer_passes_the_backend_to_its_attention(monkeypatch):
 
     monkeypatch.setattr(paddleocr_vl, "VisionAttention", _Attention)
     monkeypatch.setattr(paddleocr_vl, "SiglipMLP", lambda *a, **k: nn.Identity())
-    monkeypatch.setattr(paddleocr_vl, "_vision_attention_backend", lambda: "sdpa")
+    monkeypatch.setattr(paddleocr_vl, "_vision_attention_backend", lambda: "fa2")
     config = SimpleNamespace(hidden_size=32, num_attention_heads=4, layer_norm_eps=1e-6)
     paddleocr_vl.SiglipEncoderLayer(config)
-    assert seen == ["sdpa"]
+    assert seen == ["fa2"]
 
 
 if __name__ == "__main__":
