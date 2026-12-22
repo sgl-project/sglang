@@ -18,6 +18,9 @@ Attention heads and MoE experts stay TP-sharded and run on all rows:
   (the bits fused_moe would compute); router and top-k run on the local
   rows; the MXFP8 rows, scales and top-k are all-gathered bit-exactly; experts
   and the fused shared expert run on all rows; INT4 reduce-scatter after.
+  Layers below SGLANG_DSV4_TOKEN_PARALLEL_LOCAL_MOE_LAYERS hold a second,
+  unsharded expert set and run it on the local rows instead: no gather and no
+  INT4 reduce-scatter in that layer's MoE.
 - Engram: the table lookup runs on all rows (as off), the wkv GEMM and the gate
   on the local rows.
 - exit: under decoder SWA bounded replay the region ends at late_layer_start.
@@ -50,6 +53,9 @@ ROW_ALIGN = 16
 # Byte alignment of every piece in a packed gather row (AITER's custom all-gather
 # copies 16-byte vectors).
 PACK_ALIGN = 16
+
+# DeepSeek-V4.1 with and without the vision tower: the layer loop this path knows.
+_MODEL_TYPES = ("deepseek_v41", "deepseek_v41_text")
 
 _ACTIVE: Optional[TokenParallelState] = None
 # Built by check_at_start_up, where the static check accepts the model.
@@ -278,7 +284,9 @@ def check_at_start_up(model) -> None:
     collectives and run the reduce-scatter preflight, so an AITER without a working
     INT4 reduce-scatter fails the start instead of a prefill."""
     global _COMM
-    if _static_ineligible(model) is not None:
+    reason = _static_ineligible(model)
+    if reason is not None:
+        _warn_unused_local_experts(model, reason)
         return
     from sglang.srt.runtime_context import get_parallel
 
@@ -292,6 +300,21 @@ def check_at_start_up(model) -> None:
             "ROCm/aiter#7444 (FlyQuickAllReduce.reduce_scatter, mesh algorithm), "
             "which failed to build or to pass its preflight"
         ) from e
+
+
+def _warn_unused_local_experts(model, reason: str) -> None:
+    """keeps_local_experts decides from the config before the model exists; the static
+    check can still refuse the built model, and the copies then only take memory."""
+    num_layers = sum(layer.mlp.experts_local is not None for layer in model.layers)
+    if num_layers:
+        logger.warning(
+            "%s %d layers hold unsharded experts "
+            "(SGLANG_DSV4_TOKEN_PARALLEL_LOCAL_MOE_LAYERS) that will not run: "
+            "token-parallel prefill is off for this model (%s)",
+            LOG_PREFIX,
+            num_layers,
+            reason,
+        )
 
 
 _INT4_RS_ENGINE = None
@@ -483,6 +506,33 @@ def _config(model) -> TokenParallelConfig:
     return config
 
 
+def keeps_local_experts(config, layer_id: int) -> bool:
+    """Whether layer_id holds a second, unsharded expert set (run_moe's local path):
+    the switch covers it, and it lies in the region a pure-TP gfx950 server with
+    decoder SWA bounded replay can run token-parallel."""
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.moe import get_moe_a2a_backend
+    from sglang.srt.runtime_context import get_exec, get_parallel
+    from sglang.srt.utils import is_gfx95_supported, is_hip
+
+    num_layers = envs.SGLANG_DSV4_TOKEN_PARALLEL_LOCAL_MOE_LAYERS.get()
+    if num_layers <= 0 or not envs.SGLANG_DSV4_TOKEN_PARALLEL_PREFILL.get():
+        return False
+    if not (is_hip() and is_gfx95_supported()):
+        return False
+    if config.model_type not in _MODEL_TYPES:
+        return False
+    par = get_parallel()
+    # Under expert parallelism a rank's module holds only its slice of the experts.
+    if par.moe_tp_size < 2 or par.moe_ep_size != 1:
+        return False
+    if not get_moe_a2a_backend().is_none():
+        return False
+    if not get_exec().features.enable_decoder_swa_bounded_replay:
+        return False
+    return layer_id < min(num_layers, max(config.kv_source_layer_ids))
+
+
 def _static_ineligible(model) -> Optional[str]:
     """Model-level reasons token-parallel prefill cannot run (checked once per model)."""
     cached = model.__dict__.get("_dsv4_tp_static")
@@ -504,7 +554,7 @@ def _static_check(model) -> Optional[str]:
 
     if not (is_hip() and is_gfx95_supported()):
         return "needs ROCm gfx950"
-    if model.config.model_type not in ("deepseek_v41", "deepseek_v41_text"):
+    if model.config.model_type not in _MODEL_TYPES:
         return f"model_type {model.config.model_type}"
     par = get_parallel()
     if par.tp_size < 2:
@@ -1125,12 +1175,36 @@ def _routed_scale_needed(moe) -> bool:
     return need or isinstance(moe.experts.quant_method, dv2.KTEPWrapperMethod)
 
 
+def _run_moe_local(moe, x_local: torch.Tensor, pair, topk) -> torch.Tensor:
+    """The MoE block on this rank's rows with the layer's unsharded expert set:
+    the whole sum is local, so nothing is gathered or reduce-scattered."""
+    from sglang.srt.layers.moe.token_dispatcher.standard import GatheredMxfp8Scale
+    from sglang.srt.runtime_context import get_forward
+
+    if pair is None:
+        hidden, pre_quant = x_local, None
+    else:
+        hidden, e8_local = pair
+        pre_quant = GatheredMxfp8Scale(e8_local.contiguous().view(torch.float8_e8m0fnu))
+    _log_once(
+        "moe:local",
+        "MoE of the layers with unsharded experts runs on the local rows (%s input)",
+        "bf16" if pair is None else "MXFP8",
+    )
+    with get_forward().scoped(mlp_reduce_scatter=False, defer_moe_finalize=False):
+        out = moe.experts_local(hidden, topk, pre_quant_input=pre_quant)
+    if _routed_scale_needed(moe):
+        out *= moe.routed_scaling_factor
+    return out
+
+
 def run_moe(
     moe, x_local: torch.Tensor, pair, forward_batch, state: TokenParallelState
 ) -> torch.Tensor:
     """The MoE block of this rank's rows: route the local rows, gather the expert
     input and the top-k bit-exactly, run the experts (and the fused shared expert)
-    on all rows without their all-reduce, and reduce-scatter the partial sums."""
+    on all rows without their all-reduce, and reduce-scatter the partial sums.
+    A layer with an unsharded expert set runs it on the local rows instead."""
     from sglang.srt.layers.moe.token_dispatcher.standard import GatheredMxfp8Scale
     from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKOutputChecker
     from sglang.srt.models.deepseek_common.amd import deepseek_v2_hip_moe as _hip_moe
@@ -1150,18 +1224,21 @@ def run_moe(
             f"token-parallel MoE needs a standard top-k output, got {topk.format}"
         )
     w, ids = topk.topk_weights, topk.topk_ids
+    experts = moe.experts if moe.experts_local is None else moe.experts_local
+    if pair is not None and not (
+        getattr(experts.dispatcher, "use_aiter_moe_runner", False)
+        and getattr(experts, "fp8_activations", False)
+    ):
+        raise RuntimeError(
+            "token-parallel MXFP8 MoE input needs the AITER runner with MXFP8 activations"
+        )
+    if moe.experts_local is not None:
+        return _run_moe_local(moe, x_local, pair, topk)
     side_specs = [
         ("w", tuple(w.shape[1:]), w.dtype),
         ("ids", tuple(ids.shape[1:]), ids.dtype),
     ]
     if pair is not None:
-        if not (
-            getattr(moe.experts.dispatcher, "use_aiter_moe_runner", False)
-            and getattr(moe.experts, "fp8_activations", False)
-        ):
-            raise RuntimeError(
-                "token-parallel MXFP8 MoE input needs the AITER runner with MXFP8 activations"
-            )
         q_local, e8_local = pair
         hidden = state.gather(q_local)
         side = RowPacker(

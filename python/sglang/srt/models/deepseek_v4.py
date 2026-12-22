@@ -3488,6 +3488,10 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         if _use_aiter:
             # V4.1 runs its FP4 routed experts on MXFP8 activations
             self.mlp.experts.fp8_activations = config.model_type == "deepseek_v41"
+            if self.mlp.experts_local is not None:
+                self.mlp.experts_local.fp8_activations = (
+                    self.mlp.experts.fp8_activations
+                )
 
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
@@ -6089,6 +6093,28 @@ class DeepseekV4ForCausalLM(
                                 },
                             )
                             loaded_params.add(resolved_name)
+                            # the unsharded copy of token-parallel prefill, if any
+                            local_name = resolved_name.replace(
+                                ".mlp.experts.", ".mlp.experts_local."
+                            )
+                            if local_name in params_dict:
+                                local_param = params_dict[local_name]
+                                maybe_executor_submit(
+                                    executor=executor,
+                                    futures=futures,
+                                    use_async=use_async_loading,
+                                    func=local_param.weight_loader,
+                                    func_args=(
+                                        local_param,
+                                        loaded_weight,
+                                        local_name,
+                                    ),
+                                    func_kwargs={
+                                        "shard_id": shard_id,
+                                        "expert_id": expert_id,
+                                    },
+                                )
+                                loaded_params.add(local_name)
                             break
                         else:
                             if skip_unmaterialized_expert_param:
