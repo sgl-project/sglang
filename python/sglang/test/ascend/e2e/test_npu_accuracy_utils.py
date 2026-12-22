@@ -18,6 +18,7 @@ from sglang.test.ascend.e2e.test_npu_multi_node_utils import (
     kill_process_group,
 )
 from sglang.test.ascend.test_ascend_utils import maybe_start_hicache_storage_service
+from sglang.test.ascend.visible_device_utils import parse_visible_device_index
 from sglang.test.test_utils import (
     CustomTestCase,
     dump_metric,
@@ -73,13 +74,7 @@ def _visible_device_index() -> int:
     value = os.environ.get("ASCEND_RT_VISIBLE_DEVICES") or os.environ.get(
         "ASCEND_VISIBLE_DEVICES", ""
     )
-    first = value.split(",", 1)[0].strip()
-    if not first:
-        return 0
-    if first[0].isdigit():
-        return int(first[0])
-    match = re.search(r"(\d+)$", first)
-    return int(match.group(1)) if match else 0
+    return parse_visible_device_index(value, first_char_for_numeric=True)
 
 
 DEFAULT_SERVER_PORT_FOR_TEST = 20000 + _visible_device_index() * 100
