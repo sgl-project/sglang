@@ -43,6 +43,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InitLoadBackParams,
     InsertParams,
     InsertResult,
+    LoadBackOwner,
+    LoadBackSubmission,
     MatchPrefixParams,
 )
 from sglang.srt.mem_cache.buffer_mode.stream_restore import (
@@ -2143,7 +2145,7 @@ class BufferModePipeline:
                 )
 
         state, failure_pool = self._allocate_and_queue_load_back(
-            req, f, plan, load_back_id, load_xfers
+            req, f, plan, load_back_id, load_xfers, submission=params.submission
         )
         if state is None:
             # load() allocates all pools atomically before queueing H2D, so the
@@ -2277,6 +2279,8 @@ class BufferModePipeline:
         plan: StagedPrefetchPlan,
         load_back_id: int,
         load_xfers: list[PoolTransfer],
+        *,
+        submission: LoadBackSubmission | None,
     ) -> tuple[Optional[_OngoingBufferLoadBack], str]:
         if not self._ensure_full_capacity(plan.full_tokens):
             return None, "full"
@@ -2297,6 +2301,8 @@ class BufferModePipeline:
             node_id=load_back_id,
             extra_pools=load_xfers or None,
         )
+        if device_indices is not None and submission is not None:
+            submission.commit(LoadBackOwner.CACHE)
         for load_context in load_contexts:
             load_context.finalize_allocation(success=device_indices is not None)
         if device_indices is None:

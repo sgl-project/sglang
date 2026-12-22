@@ -46,6 +46,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     DecLockRefParams,
     InsertParams,
+    LoadBackOwner,
+    LoadBackSubmission,
     MatchResult,
 )
 from sglang.srt.mem_cache.hicache_storage import (
@@ -1282,7 +1284,9 @@ class UnifiedCacheLinkerWrapper:
 
     # ---- init_load_back: remote -> request-private device slots ----
 
-    def load_back(self, req: Req) -> tuple[int, NodeId]:
+    def load_back(
+        self, req: Req, *, submission: LoadBackSubmission | None = None
+    ) -> tuple[int, NodeId]:
         """Queue the external hit into device slots owned by ``req``.
 
         The loaded tail extends the request's prefix but stays out of the
@@ -1351,6 +1355,8 @@ class UnifiedCacheLinkerWrapper:
                 )
                 return 0, req.last_node
             self.rejected_pp_loads.add(req.rid)
+        if submission is not None:
+            submission.commit(LoadBackOwner.REQUEST, queued=queued)
         self._update_load(
             ExternalLinkerLoadPhase.PREPARE,
             req,

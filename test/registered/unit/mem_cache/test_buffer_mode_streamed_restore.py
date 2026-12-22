@@ -24,6 +24,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     CacheRequestOutcome,
     InitLoadBackParams,
+    LoadBackOwner,
+    LoadBackSubmission,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_parallel, reset_context
@@ -229,11 +231,17 @@ class TestBufferModeStreamedRestore(
         req = self._prepare_prefetch(cons, req_id, seq)
         if not req.needs_host_load_back():
             return req, 0, req.last_node
+        submission = LoadBackSubmission()
         spliced_len, spliced_node = cons.init_load_back(
             InitLoadBackParams(
-                best_match_node=None, host_hit_length=req.host_hit_length, req=req
+                best_match_node=None,
+                host_hit_length=req.host_hit_length,
+                req=req,
+                submission=submission,
             )
         )
+        self.assertTrue(submission.queued)
+        self.assertIs(submission.full_owner, LoadBackOwner.CACHE)
         cons.ready_to_load_host_cache()
         self._pump_hicache_until(
             cons,

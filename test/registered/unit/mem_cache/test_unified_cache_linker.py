@@ -20,6 +20,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
     InitLoadBackParams,
     InsertParams,
+    LoadBackOwner,
+    LoadBackSubmission,
     MatchPrefixParams,
     MatchResult,
 )
@@ -2458,7 +2460,10 @@ def test_linker_load_preserves_swa_boundaries(
         priority=0,
         swa_branching_seqlen=2,  # inside the loaded tail
     )
-    restored_len, last_node = wrapper.load_back(req)
+    submission = LoadBackSubmission()
+    restored_len, last_node = wrapper.load_back(req, submission=submission)
+    assert submission.queued is (not load_refused)
+    assert submission.full_owner is (None if load_refused else LoadBackOwner.REQUEST)
 
     assert last_node == 0
     if load_refused:
@@ -2483,6 +2488,44 @@ def test_linker_load_preserves_swa_boundaries(
     if not participates:
         swa.build_external_linker_transfer.assert_not_called()
         swa.update_external_linker_load.assert_not_called()
+
+
+@pytest.mark.parametrize("queued,pp_size", [(True, 1), (False, 2), (None, 1)])
+def test_linker_commits_before_binding_private_destinations(
+    full_linker_component, queued, pp_size
+):
+    full = full_linker_component
+    cache = _cache_for_wrapper(
+        _components_tuple=(full,),
+        components={ComponentType.FULL: full},
+        page_size=2,
+        pp_size=pp_size,
+    )
+    backend = _FakeLinker()
+    backend.load = MagicMock(return_value=queued)
+    wrapper = UnifiedCacheLinkerWrapper(cache, backend)
+    wrapper.hit_markers["r"] = ExternalCacheHitMarker(
+        tail_hashes=["one"], device_hit_len=0
+    )
+    req = SimpleNamespace(rid="r", last_node=0)
+    submission = LoadBackSubmission()
+
+    if queued is None:
+        backend.load.side_effect = RuntimeError("submit failed")
+        with pytest.raises(RuntimeError, match="submit failed"):
+            wrapper.load_back(req, submission=submission)
+        assert submission.full_owner is None
+        assert not submission.queued
+        return
+
+    full.update_external_linker_load = MagicMock(
+        side_effect=RuntimeError("bind failed")
+    )
+    with pytest.raises(RuntimeError, match="bind failed"):
+        wrapper.load_back(req, submission=submission)
+    assert submission.queued is queued
+    assert submission.full_owner is LoadBackOwner.REQUEST
+    assert ("r" in wrapper.rejected_pp_loads) is (not queued)
 
 
 def test_bidir_linker_rejects_partial_and_preserves_complete_split_state(

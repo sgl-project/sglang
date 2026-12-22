@@ -52,6 +52,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InitLoadBackParams,
     InsertParams,
     InsertResult,
+    LoadBackOwner,
+    LoadBackSubmission,
     MatchPrefixParams,
     MatchResult,
     TreeLock,
@@ -2963,6 +2965,8 @@ class UnifiedRadixCache(BasePrefixCache):
         node_id: NodeId,
         mem_quota: Optional[int] = None,
         req=None,
+        *,
+        submission: LoadBackSubmission | None = None,
     ) -> bool:
         """Load evicted KV data from host back to device (H→D)."""
         if self.cache_controller is None:
@@ -2986,6 +2990,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 node_id=node_id,
                 mem_quota=mem_quota,
                 req=req,
+                submission=submission,
                 result=result,
                 ancestor_lock_params=ancestor_lock_params,
                 host_anchor_params=host_anchor_params,
@@ -3001,6 +3006,7 @@ class UnifiedRadixCache(BasePrefixCache):
         node_id: NodeId,
         mem_quota: Optional[int],
         req,
+        submission: LoadBackSubmission | None,
         result: IncLockRefResult,
         ancestor_lock_params: DecLockRefParams,
         host_anchor_params: DecLockRefParams,
@@ -3058,6 +3064,8 @@ class UnifiedRadixCache(BasePrefixCache):
             node_id=node_id,
             extra_pools=aux_xfers or None,
         )
+        if device_indices is not None and submission is not None:
+            submission.commit(LoadBackOwner.CACHE)
 
         self.dec_lock_ref(node_id, ancestor_lock_params)
         if device_indices is None:
@@ -5560,7 +5568,7 @@ class UnifiedRadixCache(BasePrefixCache):
         req = params.req
         assert req is not None
         if self.linker is not None and self.linker.has_hit(req.rid):
-            return self.linker.load_back(req)
+            return self.linker.load_back(req, submission=params.submission)
         last_best_match_device_node_id = req.last_node
 
         if (
@@ -5589,7 +5597,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 and not self.tree_core.is_full_device_evicted(best_match_node_id)
             ):
                 return None
-            if self.load_back(best_match_node_id, mem_quota, req=req):
+            if self.load_back(
+                best_match_node_id, mem_quota, req=req, submission=params.submission
+            ):
                 req.load_back_refusals = 0
                 new_indices = self.tree_core.collect_full_device_indices(
                     best_match_node_id, last_best_match_device_node_id

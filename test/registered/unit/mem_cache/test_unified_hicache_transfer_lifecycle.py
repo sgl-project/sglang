@@ -42,6 +42,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     EvictParams,
     InsertParams,
+    LoadBackOwner,
+    LoadBackSubmission,
     MatchPrefixParams,
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -782,6 +784,26 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
         # the load and its new tokens together, not just for the full rows.
         self._insert(list(range(5000, 5048)), 500)
         return match_tokens + list(range(17, 25)), expected
+
+    def test_submission_precedes_tree_publication(self):
+        cache = self._cache()
+        tokens = list(range(1, 17))
+        self._insert(tokens, 100)
+        cache.flush_pending_backups()
+        cache.writing_check()
+        node = self._match(tokens).last_device_node
+        cache.evict(EvictParams(num_tokens=len(tokens)))
+        submission = LoadBackSubmission()
+        with (
+            mock.patch.object(
+                cache, "_commit_load_back", side_effect=RuntimeError("publish failed")
+            ),
+            self.assertRaisesRegex(RuntimeError, "publish failed"),
+        ):
+            cache.load_back(node, submission=submission)
+        self.assertEqual(len(self.controller.load_queue), 1)
+        self.assertTrue(submission.queued)
+        self.assertIs(submission.full_owner, LoadBackOwner.CACHE)
 
     def test_host_match_stays_pinned_while_reclaim_evicts_host_leaves(self):
         tokens, expected = self._host_pressure()

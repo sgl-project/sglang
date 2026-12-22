@@ -20,6 +20,7 @@ from typing import (
     runtime_checkable,
 )
 
+import msgspec
 import torch
 
 from sglang.srt.layers.cp.base import is_cp_sharded_padded
@@ -349,6 +350,26 @@ class DecLockRefResult:
     delta: Optional[int] = None
 
 
+class LoadBackOwner(Enum):
+    CACHE = auto()
+    REQUEST = auto()
+
+
+class LoadBackSubmission(msgspec.Struct, kw_only=True):
+    """One restore attempt. FULL ownership commits even on a PP-bound failure.
+
+    A queued state-only copy can expose zero additional FULL tokens.
+    The request's working state stays private regardless of FULL ownership.
+    """
+
+    full_owner: LoadBackOwner | None = None
+    queued: bool = False
+
+    def commit(self, owner: LoadBackOwner, *, queued: bool = True) -> None:
+        self.full_owner = owner
+        self.queued = queued
+
+
 @dataclasses.dataclass
 class InitLoadBackParams:
     """Unified parameters for init_load_back across different cache types."""
@@ -357,6 +378,7 @@ class InitLoadBackParams:
     host_hit_length: int
     mem_quota: Optional[int] = None
     req: Optional[Req] = None
+    submission: LoadBackSubmission | None = None
 
 
 class MatchResult(NamedTuple):

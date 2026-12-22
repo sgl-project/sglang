@@ -17,6 +17,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
     InitLoadBackParams,
     InsertParams,
+    LoadBackOwner,
+    LoadBackSubmission,
     MatchPrefixParams,
 )
 from sglang.srt.mem_cache.hicache_storage import (
@@ -657,15 +659,19 @@ class UnifiedRadixCacheLoadBackSuite(UnifiedRadixCacheLoadBackFixtures):
         req.kv.mamba_pool_idx = None
         avail_before = req_to_token_pool.mamba_allocator.available_size()
         with mock.patch.object(cache.cache_controller, "load", return_value=None):
+            submission = LoadBackSubmission()
             loaded_len, new_node = cache.init_load_back(
                 InitLoadBackParams(
                     best_match_node=req.best_match_node,
                     host_hit_length=req.host_hit_length,
                     req=req,
                     mem_quota=None,
+                    submission=submission,
                 )
             )
 
+        self.assertIsNone(submission.full_owner)
+        self.assertFalse(submission.queued)
         self.assertEqual(loaded_len, 0)
         self._assert_extends_from_anchor_state(req, cache, new_node, avail_before)
 
@@ -1123,12 +1129,19 @@ class UnifiedRadixCacheLoadBackSuite(UnifiedRadixCacheLoadBackFixtures):
                 req_to_token_pool.mamba_allocator.available_size(), mamba_avail
             )
             # A state-only fetch loads its own slot beside it, with its own receipt.
+            state_only.last_node = leaf
+            submission = LoadBackSubmission()
             loaded = cache.init_load_back(
                 InitLoadBackParams(
-                    best_match_node=leaf, host_hit_length=0, req=state_only
+                    best_match_node=leaf,
+                    host_hit_length=0,
+                    req=state_only,
+                    submission=submission,
                 )
             )
-            self.assertEqual(loaded[1], leaf)
+            self.assertEqual(loaded, (0, leaf))
+            self.assertTrue(submission.queued)
+            self.assertIs(submission.full_owner, LoadBackOwner.CACHE)
             self.assertIsNotNone(state_only.kv.mamba_pool_idx)
             self.assertLess(
                 req_to_token_pool.mamba_allocator.available_size(), mamba_avail
