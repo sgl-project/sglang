@@ -148,6 +148,7 @@ class FractionalQ4Config(QuantizationConfig):
         self, layer: torch.nn.Module, prefix: str
     ) -> Optional[QuantizeMethodBase]:
         from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
         from sglang.srt.layers.vocab_parallel_embedding import (
             ParallelLMHead,
             VocabParallelEmbedding,
@@ -158,6 +159,9 @@ class FractionalQ4Config(QuantizationConfig):
         if isinstance(layer, VocabParallelEmbedding):
             return FractionalQ4EmbeddingMethod(self)
         if isinstance(layer, LinearBase):
+            # DFlash2 candidate_selector.hidden_projection ships dense in BF16.
+            if "candidate_selector" in prefix.split("."):
+                return UnquantizedLinearMethod()
             return FractionalQ4LinearMethod(self)
         return None
 
