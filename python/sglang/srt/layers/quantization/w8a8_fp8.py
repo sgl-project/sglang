@@ -28,9 +28,9 @@ from sglang.srt.layers.quantization.fp8_utils import (
 )
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     check_lora_marlin_fp8_moe_layer,
-    repack_moe_fp8_layer_for_marlin,
+    prepare_moe_fp8_layer_for_marlin,
 )
-from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.layers.quantization.utils import register_w8a8_moe_weights
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -222,63 +222,20 @@ class W8A8FP8MoEMethod(FusedMoEMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
-        from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
-
         if self.use_marlin:
             check_lora_marlin_fp8_moe_layer(
                 params_dtype, with_bias=extra_weight_attrs.get("with_bias", False)
             )
 
         # WEIGHTS
-        w13_weight = torch.nn.Parameter(
-            torch.empty(
-                num_experts,
-                2 * intermediate_size_per_partition,
-                hidden_size,
-                dtype=fp8_dtype,
-            ),
-            requires_grad=False,
+        register_w8a8_moe_weights(
+            layer,
+            num_experts,
+            hidden_size,
+            intermediate_size_per_partition,
+            fp8_dtype,
+            extra_weight_attrs,
         )
-        layer.register_parameter("w13_weight", w13_weight)
-        set_weight_attrs(w13_weight, extra_weight_attrs)
-
-        w2_weight = torch.nn.Parameter(
-            torch.empty(
-                num_experts,
-                hidden_size,
-                intermediate_size_per_partition,
-                dtype=fp8_dtype,
-            ),
-            requires_grad=False,
-        )
-        layer.register_parameter("w2_weight", w2_weight)
-        set_weight_attrs(w2_weight, extra_weight_attrs)
-
-        w13_weight_scale = torch.nn.Parameter(
-            torch.ones(
-                num_experts, 2 * intermediate_size_per_partition, 1, dtype=torch.float32
-            ),
-            requires_grad=False,
-        )
-        w2_weight_scale = torch.nn.Parameter(
-            torch.ones(num_experts, hidden_size, 1, dtype=torch.float32),
-            requires_grad=False,
-        )
-        layer.register_parameter("w13_weight_scale", w13_weight_scale)
-        layer.register_parameter("w2_weight_scale", w2_weight_scale)
-
-        extra_weight_attrs.update(
-            {"quant_method": FusedMoeWeightScaleSupported.CHANNEL.value}
-        )
-
-        set_weight_attrs(w13_weight_scale, extra_weight_attrs)
-        set_weight_attrs(w2_weight_scale, extra_weight_attrs)
-
-        w13_input_scale = None
-        layer.register_parameter("w13_input_scale", w13_input_scale)
-
-        w2_input_scale = None
-        layer.register_parameter("w2_input_scale", w2_input_scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.w13_weight = Parameter(layer.w13_weight, requires_grad=False)
@@ -290,7 +247,9 @@ class W8A8FP8MoEMethod(FusedMoEMethodBase):
             layer.w2_weight_scale.data, requires_grad=False
         )
         if self.use_marlin:
-            repack_moe_fp8_layer_for_marlin(layer, "channel")
+            prepare_moe_fp8_layer_for_marlin(
+                layer, [1, 128], torch.bfloat16, scales="weight_scale"
+            )
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig

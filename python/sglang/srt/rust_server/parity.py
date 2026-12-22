@@ -63,6 +63,7 @@ RUST_SERVER_IGNORED_BY_DESIGN: Dict[str, str] = {
     "SGLANG_CPU_WORKERS": "Sizes Python's multimodal process pool; Rust MM workers follow --mm-processor-worker-num.",
     "SGLANG_IO_WORKERS": "Sizes Python's media-loading pool; the Rust MM workers load media themselves.",
     "mm_io_worker_num": "Sizes Python's media-loading pool; the Rust MM workers load media themselves.",
+    "mm_decode_slots": "Bounds the decoded media Python's multimodal processors hold; the Rust MM workers decode media themselves.",
     "rl_on_policy_target": "Puts Python's fast image processor on CPU and caps its workers; the Rust resize runs on CPU.",
     "SGLANG_USE_IPC_POOL_HANDLE_CACHE": "Python's CUDA IPC feature transport; Rust pipelines pick their own.",
     "mm_feature_transport": "Python's feature transport; Rust pipelines pick their own.",
@@ -90,12 +91,11 @@ RUST_SERVER_IGNORED_BY_DESIGN: Dict[str, str] = {
     "asr_max_concurrent_sessions": "/v1/realtime is not served.",
     "enable_response_store": "The Rust frontend serves /v1/responses without a store; stateful requests get Python's store-disabled refusal.",
     "tool_server": "The Rust /v1/responses skips built-in tools, which only a tool server would run.",
-    "enable_mis": "/v1/decisions is not served.",
     "dllm_algorithm": "/v1/decisions is not served.",
     "chunked_prefill_size": "Only read by /v1/score's score_extraction_token path, which the Rust frontend refuses.",
     # Settings of features Rust-server mode refuses.
     "SGLANG_WAIT_WEIGHTS_READY_TIMEOUT": "Only with --checkpoint-engine-wait-weights-before-ready, which is refused.",
-    "max_loaded_loras": "LoRA (--enable-lora, --lora-paths) is refused.",
+    "max_host_loras": "LoRA (--enable-lora, --lora-paths) is refused.",
     "tokenizer_metrics_custom_labels_header": "Only with --tokenizer-metrics-allowed-custom-labels, which is refused.",
     "otlp_service_name": "Only with --enable-trace, which is refused.",
     "otlp_traces_endpoint": "Only with --enable-trace, which is refused.",
@@ -118,6 +118,7 @@ RUST_SERVER_IGNORED_BY_DESIGN: Dict[str, str] = {
 # dedicated guard refuses in Rust-server mode. Each reason names that code in
 # parentheses.
 RUST_SERVER_HANDLED_ELSEWHERE: Dict[str, str] = {
+    "enable_dp_lm_head": "Checks raw token_indices_to_pool on generation models. Rust refuses that field (check_refused_body_fields).",
     "SGLANG_TOOL_STRICT_LEVEL": "Refused above OFF: the Rust chat route applies only each tool's own strict (rust_server_unsupported_args).",
     "context_length": "Passed as model_config.context_len (_build_server_args).",
     "language_model_only": "Passed as model_config.is_multimodal (_build_server_args).",

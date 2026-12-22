@@ -39,6 +39,8 @@ import msgspec
 from sglang.srt.arg_groups.prefill_buffer_ceiling import prefill_buffer_ceiling_of
 
 if TYPE_CHECKING:
+    from weakref import WeakSet
+
     from sglang.srt.configs.model_execution import ModelExecutionConfig, ModelRole
     from sglang.srt.model_executor.runner_utils.pool import GraphPoolBorrowState
     from sglang.srt.server_args import ServerArgs
@@ -182,6 +184,18 @@ def launch_world_size_of(cfg: Any):
 def max_world_size_of(cfg: Any):
     """Return the WORLD capacity: ``max_ep_size`` or the launch width."""
     return cfg.max_ep_size or launch_world_size_of(cfg)
+
+
+def should_use_elastic_mooncake_ep(
+    *,
+    max_ep_size: Optional[int],
+    elastic_ep_initial_size: Optional[int],
+    tp_size: int,
+) -> bool:
+    """Whether Mooncake EP uses its elastic Buffer for configured expansion."""
+    return max_ep_size is not None and max_ep_size > (
+        elastic_ep_initial_size or tp_size
+    )
 
 
 def attn_tp_size_of(cfg: Any):
@@ -532,6 +546,34 @@ def is_control_broadcast_local() -> bool:
     )
 
 
+def is_pure_pd_decode() -> bool:
+    """Whether this worker is a PD decode-only server that cannot switch roles.
+
+    Returns False when runtime context has not been published (e.g. standalone
+    unit tests that instantiate models directly).
+    """
+    try:
+        disagg = get_disagg()
+    except ValueError:
+        return False
+    return disagg.disaggregation_mode == "decode" and not disagg.enable_pd_role_switch
+
+
+def should_skip_vision_tower(config: Any = None) -> bool:
+    """Whether a VLM should skip constructing and loading its vision tower.
+
+    True for ``--language-model-only`` checkpoints and pure PD decode workers
+    (which receive prefilled KV cache and never run vision encoding), while
+    keeping ``--encoder-only`` servers intact.
+    """
+    if config is not None and getattr(config, "encoder_only", False):
+        return False
+    if config is not None and getattr(config, "language_model_only", False):
+        return True
+    # shortcut: positional NCCL remote_instance loading assumes symmetric seed/client roles (Decode->Decode and Prefill->Prefill stay aligned; heterogeneous Prefill->Decode NCCL transfer is deferred to a follow-up PR)
+    return is_pure_pd_decode()
+
+
 class _FlagGroupBase(msgspec.Struct):
     """Shared flag-group behavior: typo-safe writes + transactional ``override()``.
 
@@ -584,15 +626,10 @@ class CaptureFlags(_FlagGroupBase):
 
 
 class MoeFlags(_FlagGroupBase):
-    """MoE runtime flags, materialized by ``initialize_moe_config`` (scheduler
-    init, after distributed setup). ``a2a_backend`` / ``runner_backend`` /
-    ``disable_fp4_allgather`` are the served model's choices as configured;
-    each model's resolved choices (``get_model().moe_backends``) start from
-    them. The accessors in ``layers.moe.utils`` read these fields only in a
-    process that installed no execution configs (tools and tests); once they
-    are installed, a read outside every model scope raises. Values are the
-    parsed enums from ``layers.moe.utils``; ``None`` means "not initialized
-    yet" and the accessors fall back lazily.
+    """Process-seeded MoE choices used only when no execution configs are installed.
+
+    Once installed, per-model reads require a model scope. None means the parsed
+    enum has not been initialized and accessors resolve it lazily.
     """
 
     a2a_backend: Any = None
@@ -606,7 +643,6 @@ class MoeFlags(_FlagGroupBase):
     sbo_enabled: bool | None = None
     tbo_token_distribution_threshold: float | None = None
     disable_fp4_allgather: bool | None = None
-    quantization: str | None = None
 
 
 class DpFlags(_FlagGroupBase):
@@ -667,6 +703,10 @@ class Resources(_FlagGroupBase):
     # CUDA graph memory pool shared across the prefill and decode graph
     # backends (created lazily by model_executor.runner_utils.pool).
     graph_memory_pool: Any = None
+    # For a live pool, None means at least one user has no release hook.
+    graph_memory_pool_holders: WeakSet[object] | None = None
+    # A peer kept this pool alive across a breakable backend's cleanup.
+    graph_pool_had_bcg_cleanup: bool = False
     graph_pool_borrow: GraphPoolBorrowState | None = None
     # EPLB: per-process recorder and the publish-once location metadata
     # (owning accessors live in sglang.srt.eplb).
@@ -688,8 +728,18 @@ class Resources(_FlagGroupBase):
     experts_capturer: Any = None
     # The shared TCPStore created during distributed initialization.
     tcp_store: Any = None
+    # The FlashInfer managed autotune store this process tunes into and serves
+    # from, as its target runner decided: a root, or False for the per-rank JSON
+    # cache (owning accessor in model_executor.runner.flashinfer_autotune).
+    flashinfer_autotune_root: Any = None
+    # With autotune cache reuse off, the run that names this process's fresh
+    # managed store, drawn once so every lookup in the process finds the same
+    # store (owning accessor in model_executor.runner.flashinfer_autotune).
+    flashinfer_autotune_run_id: str | None = None
     # Trace verbosity; the accessor seeds it lazily from SGLANG_TRACE_LEVEL.
     trace_level: Any = None
+    # Attention-TP2 symmetric-memory push comm (sglang.srt.layers.attn_tp_push_comm).
+    attn_tp_push_comm: Any = None
 
 
 class LoRABatchLayout(Enum):
@@ -1045,7 +1095,9 @@ class RuntimeContext:
                 if self._server_args
                 else "cuda"
             )
-            stream = torch.get_device_module(device).Stream()
+            stream = torch.get_device_module(device).Stream(
+                **_named_stream_kwargs(name=name, device=device)
+            )
             self.resources.streams[name] = stream
         return stream
 
@@ -1326,6 +1378,28 @@ def get_context() -> RuntimeContext:
 
 def get_parallel() -> ParallelContext:
     return _PARALLEL
+
+
+def uses_multimodal_ipc() -> bool:
+    """Select the same request protocol on every process in an MM deployment."""
+    args = _CONTEXT._server_args
+    if args is None:
+        return False
+    config = getattr(args, "_model_config", None)
+    if config is not None and getattr(config, "is_multimodal", False) is True:
+        return True
+    # A split encoder can serve a language rank with no local vision tower.
+    # The standalone --language-model-only mode rejects multimodal input.
+    disagg = (_CONTEXT._config_bags or {}).get("disagg")
+    if disagg is not None and (disagg.encoder_only or disagg.language_only):
+        return True
+    # Instance connectors skip local hf_config resolution at publish time, so
+    # pin every process to MessagePack instead of risking a late mismatch.
+    model = (_CONTEXT._config_bags or {}).get("model")
+    model_path = (
+        model.model_path if model is not None else getattr(args, "model_path", None)
+    )
+    return isinstance(model_path, str) and model_path.startswith("instance://")
 
 
 def get_server_args() -> ServerArgs:
@@ -1695,11 +1769,9 @@ def publish_role() -> str | None:
 def install_model_execution_configs(
     table: Mapping[ModelRole, ModelExecutionConfig],
 ) -> None:
-    """Install every model's resolved execution config, once per publish.
+    """Install the per-role execution table once per publish.
 
-    The ``model`` namespace keeps the table until the next ``publish``
-    re-projects the bags; a second install in between is a bug, because a
-    runner built before it would have selected a different entry.
+    A second install could make earlier runners select a different entry.
     """
     from types import MappingProxyType
 
@@ -1729,6 +1801,33 @@ def set_stream(name: str, stream: Any) -> Any:
 
 def get_buffer(name: str, factory: Any) -> Any:
     return _CONTEXT.get_buffer(name, factory)
+
+
+# Named streams that CUDA graph kernels are captured on: the shared capture
+# stream and the model's alt stream.
+_GRAPH_STREAM_NAMES = frozenset({"cuda_graph_capture", "alt"})
+
+
+def _named_stream_kwargs(*, name: str, device: Any) -> Dict[str, int]:
+    """On the cuda device type, graph streams take SGLANG_PLB_STREAM_PRIORITY."""
+    if name not in _GRAPH_STREAM_NAMES or str(device).split(":")[0] != "cuda":
+        return {}
+    from sglang.srt.environ import envs
+
+    priority = envs.SGLANG_PLB_STREAM_PRIORITY.get()
+    # 0 is the stream constructor's default; keep the stock call there.
+    if priority == 0:
+        return {}
+    _log_graph_stream_priority(priority)
+    return {"priority": priority}
+
+
+@functools.lru_cache(maxsize=None)
+def _log_graph_stream_priority(priority: int) -> None:
+    logger.info(
+        "CUDA graph capture streams created at SGLANG_PLB_STREAM_PRIORITY=%d",
+        priority,
+    )
 
 
 _GLOBAL_DWDP_MANAGER: Any = None
@@ -1907,6 +2006,7 @@ _PLATFORM_PROBES: Dict[str, str] = {
     "is_blackwell": "is_blackwell_supported",
     "is_integrated_gpu": "is_integrated_gpu",
     "is_gfx95": "is_gfx95_supported",
+    "is_gfx942": "is_gfx942_supported",
     "is_hopper_with_cuda_12_3": "is_hopper_with_cuda_12_3",
     "has_amx": "cpu_has_amx_support",
     "has_flashinfer": "is_flashinfer_available",
@@ -2100,6 +2200,22 @@ def process_model_config():
     from sglang.srt.arg_groups.model_override_base import model_config_of
 
     return model_config_of(get_server_args())
+
+
+def requested_model_path(*, is_draft_model: bool) -> str:
+    """Return the launch path before ModelScope or GGUF resolution localizes it."""
+    args = get_server_args()
+    if is_draft_model and args.speculative_draft_model_path is not None:
+        return args.speculative_draft_model_path
+    return args.model_path
+
+
+def published_quantization() -> Optional[str]:
+    """The launch's resolved quantization method, independent of model scope.
+    Unlike ``get_model().quantization``, this never answers for a draft."""
+    from sglang.srt.arg_groups.overrides import resolution_result
+
+    return resolution_result(get_server_args(), "quantization")
 
 
 def reports_expert_balancedness() -> bool:
