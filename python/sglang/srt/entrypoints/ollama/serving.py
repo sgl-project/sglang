@@ -66,11 +66,31 @@ class OllamaServing:
 
         return sampling_params
 
+    @staticmethod
+    def _empty_stream(
+        response: Union[OllamaChatResponse, OllamaGenerateResponse],
+    ) -> StreamingResponse:
+        async def frames() -> AsyncIterator[bytes]:
+            yield dumps_json(response.model_dump()) + b"\n"
+
+        return StreamingResponse(frames(), media_type="application/x-ndjson")
+
     async def handle_chat(
         self, request: OllamaChatRequest, raw_request: Request
     ) -> Union[OllamaChatResponse, StreamingResponse]:
         """Handle /api/chat endpoint."""
         model_name = self.tokenizer_manager.served_model_name
+
+        # Ollama clients probe an already served model without a conversation.
+        if not request.messages:
+            empty_response = OllamaChatResponse(
+                model=model_name,
+                created_at=self._get_timestamp(),
+                message=OllamaMessage(role="assistant", content=""),
+            )
+            return (
+                self._empty_stream(empty_response) if request.stream else empty_response
+            )
 
         # Convert messages to SGLang format
         messages = [
@@ -202,16 +222,9 @@ class OllamaServing:
                 done=True,
                 done_reason="stop",
             )
-            if request.stream:
-                # Return streaming response with done=True
-                async def empty_stream() -> AsyncIterator[bytes]:
-                    yield dumps_json(empty_response.model_dump()) + b"\n"
-
-                return StreamingResponse(
-                    empty_stream(),
-                    media_type="application/x-ndjson",
-                )
-            return empty_response
+            return (
+                self._empty_stream(empty_response) if request.stream else empty_response
+            )
 
         # Convert options to sampling params
         sampling_params = self._convert_options_to_sampling_params(request.options)

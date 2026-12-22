@@ -22,7 +22,7 @@ class OllamaChatRequest(BaseModel):
     """Ollama /api/chat request format."""
 
     model: str
-    messages: List[OllamaMessage]
+    messages: List[OllamaMessage] = Field(default_factory=list)
     stream: bool = True
     format: Optional[Union[Literal["json"], Dict[str, Any]]] = None
     options: Optional[Dict[str, Any]] = None
@@ -60,7 +60,7 @@ class OllamaGenerateRequest(BaseModel):
     """Ollama /api/generate request format."""
 
     model: str
-    prompt: str
+    prompt: str = ""
     suffix: Optional[str] = None
     system: Optional[str] = None
     template: Optional[str] = None
