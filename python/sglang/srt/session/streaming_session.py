@@ -63,6 +63,9 @@ class SessionSlot:
     tree_namespace: Optional[tuple] = None
     # Captured before trimming the row. KV truncation cannot rewind a state.
     working_depth: Optional[int] = None
+    # A parked recurrent row promises this depth until acceptance. The
+    # source still has to prove it, even if the new key reaches this far.
+    retained_depth: Optional[int] = None
     # Set only by admission and consumed at the first row handoff.
     pending_copy: Optional[int] = None
 
@@ -145,6 +148,7 @@ class SessionOffer(msgspec.Struct, kw_only=True):
         slot.kv = self.projected
         slot.in_use = True
         slot.pending_copy = self.point.position
+        slot.retained_depth = None
         slot.working_depth = None
         if slot.kv.mamba_ping_pong_track_buffer is not None:
             self.session._storage().advance(
@@ -197,7 +201,13 @@ class StreamingSession:
         if not _is_streaming(req) or req.to_finish is not None:
             return None
         slot = self.slots.get(req.session.session_id)
-        return slot if slot is not None and slot.kv.holds_kv else None
+        if slot is not None and not slot.kv.holds_kv:
+            if slot.retained_depth is not None:
+                raise RuntimeError(
+                    f"Streaming prefix at depth {slot.retained_depth} lost its KV row"
+                )
+            return None
+        return slot
 
     def find_parked_slot(self, req: Optional[Req]) -> Optional[SessionSlot]:
         """Only a parked row can supply a prefix or be replaced at admission."""
@@ -213,7 +223,8 @@ class StreamingSession:
         if slot is None:
             if req.session.eviction_state.physical_tokens:
                 raise ValueError(
-                    "Attention eviction lost its retained state. Close this session."
+                    f"Attention eviction lost its retained state at depth "
+                    f"{req.eviction_request.previous_committed_len}. Close this session."
                 )
             return
         self.resume_point(slot, req, len(req.origin_input_ids) - 1)
@@ -229,19 +240,50 @@ class StreamingSession:
         if req.eviction_request is not None:
             # Eviction carries the state of the consumed history across a
             # shorter KV tail, including a deliberately empty tail.
+            expected = req.eviction_request.previous_committed_len
+            if end != kv.kv_committed_len or end != expected or end % alignment:
+                raise ValueError(
+                    f"Attention eviction cannot rewind its KV prefix at depth {expected}."
+                )
             if (
-                end != kv.kv_committed_len
-                or end % alignment
-                or not kv.holds_mamba
-                or req.eviction_request.previous_committed_len != end
+                not kv.holds_mamba
+                or kv.mamba_needs_clear
+                or kv.mamba_cow_src_index is not None
                 or kv.restore_done_event is not None
-                or not self.cache.session_windows_cover(kv, slot.lock, end)
             ):
                 raise ValueError(
-                    f"Attention eviction cannot rewind or reconstruct consumed history at {kv.kv_committed_len} tokens."
+                    f"Attention eviction lost its recurrent state at depth {expected}."
+                )
+            if not self.cache.session_windows_cover(kv, slot.lock, end):
+                raise ValueError(
+                    f"Attention eviction lost window coverage at depth {expected}."
                 )
             return ResumePoint(end)
 
+        point = self._readable_prefix(slot, end, alignment)
+        retained = slot.retained_depth
+        if (
+            retained is not None
+            and retained <= key_limit
+            and retained % alignment == 0
+            and (point is None or point.depth < retained)
+        ):
+            if end < retained or kv.cache_protected_len > retained:
+                missing = "KV coverage"
+            elif kv.cache_protected_len and slot.lock is None:
+                missing = "tree lock"
+            elif not self.cache.session_windows_cover(kv, slot.lock, retained):
+                missing = "window coverage"
+            else:
+                missing = "readable recurrent state"
+            raise RuntimeError(f"Streaming prefix at depth {retained} lost {missing}")
+        return point
+
+    def _readable_prefix(
+        self, slot: SessionSlot, end: int, alignment: int
+    ) -> Optional[ResumePoint]:
+        kv = slot.kv
+        page = self.cache.page_size
         if kv.restore_done_event is not None or (
             kv.cache_protected_len and slot.lock is None
         ):
@@ -452,18 +494,19 @@ class StreamingSession:
             get_context().is_config_namespace_published("disagg")
             and get_disagg().disaggregation_mode == "decode"
         )
+        if receiver:
+            self.release_session(req.session.session_id)
+            return True
         # No later key can restore a missing state. Keeping this row would
         # pin its tree prefix against the very replay that needs those pages.
-        if receiver or (
-            req.eviction_request is None
-            and slot.kv.holds_mamba
-            and self.resume_point(slot, req, slot.kv.kv_committed_len) is None
-        ):
-            self.release_session(req.session.session_id)
-        else:
-            self._storage().park_row(slot)
-            slot.in_use = False
-
+        if req.eviction_request is None and slot.kv.holds_mamba:
+            point = self.resume_point(slot, req, slot.kv.kv_committed_len)
+            if point is None:
+                self.release_session(req.session.session_id)
+                return True
+            slot.retained_depth = point.depth
+        self._storage().park_row(slot)
+        slot.in_use = False
         return True
 
     def checkpoints_into_tree(self, req: Req) -> bool:

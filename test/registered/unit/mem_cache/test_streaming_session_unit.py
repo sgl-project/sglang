@@ -739,6 +739,56 @@ def test_replay_ring_needs_a_complete_working_state(decode_steps):
         reset_context()
 
 
+def test_parked_checkpoint_survives_a_shorter_probe_until_acceptance(monkeypatch):
+    cache, slot, turn = _recurrent_slot()
+    monkeypatch.setattr("sglang.srt.session.streaming_session.is_npu", lambda: True)
+    cache.session.slots.clear()
+    previous = _FakeReq("session-a", 0, 15, 15)
+    previous.kv = slot.kv
+    previous.decode_batch_idx = 0
+    reset_context()
+    publish(ServerArgs(model_path="dummy"), role="scheduler")
+    try:
+        parked = _finished_turn(cache, previous)
+        assert parked.retained_depth == 12
+        with _scan(cache, turn, 9).match(turn):
+            assert turn.prefix_len == 8
+        assert parked.retained_depth == 12
+        assert cache.session.resume_point(parked, turn, 15) == ResumePoint(12, 1)
+
+        parked.kv.mamba_ping_pong_empty[1] = True
+        with pytest.raises(RuntimeError, match="depth 12.*recurrent state"):
+            cache.session.resume_point(parked, turn, 15)
+        parked.kv.mamba_ping_pong_empty[1] = False
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                cache, "session_windows_cover", lambda kv, lock, depth: depth != 12
+            )
+            with pytest.raises(RuntimeError, match="depth 12.*window coverage"):
+                cache.session.resume_point(parked, turn, 15)
+        with _scan(cache, turn, 9).match(turn) as scope:
+            scope.keep()
+        assert parked.retained_depth is None
+        assert parked.kv.kv_allocated_len == 8
+    finally:
+        reset_context()
+
+
+def test_eviction_requires_readable_state_even_with_an_empty_tail():
+    cache, slot, turn = _recurrent_slot()
+    slot.kv.truncate(0)
+    turn.eviction_request = SimpleNamespace(previous_committed_len=0)
+    turn.session.eviction_state = SimpleNamespace(physical_tokens=15)
+    turn.origin_input_ids = [5]
+    assert cache.session.resume_point(slot, turn, 0) == ResumePoint(0)
+    slot.kv.mamba_needs_clear = True
+    with pytest.raises(ValueError, match="recurrent state at depth 0"):
+        cache.session.validate_eviction_resume(turn)
+    cache.session.slots.clear()
+    with pytest.raises(ValueError, match="retained state at depth 0"):
+        cache.session.validate_eviction_resume(turn)
+
+
 def test_page_rewind_never_relabels_consumed_state(monkeypatch):
     cache, slot, turn = _recurrent_slot()
     monkeypatch.setattr("sglang.srt.session.streaming_session.is_npu", lambda: True)
