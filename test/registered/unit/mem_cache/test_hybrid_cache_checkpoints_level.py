@@ -32,6 +32,7 @@ from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.session.session_controller import Session
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     _verify_commit_step_indices,
@@ -566,8 +567,12 @@ class _SpecRequest:
         return states
 
 
-def _spec_request_states(level, strategy, overlap, prompt_len, accept_lens, stop_at):
-    req = _SpecRequest(level, strategy, overlap, prompt_len)
+def _spec_request_states(
+    level, strategy, overlap, prompt_len, accept_lens, stop_at, *, strip_thinking=False
+):
+    case = _SpecRequest(level, strategy, overlap, prompt_len)
+    if strip_thinking:
+        case.req.reasoning_tokens = 1
     with get_context().override_server_args(
         mamba_radix_cache_strategy=strategy,
         mamba_track_interval=SPEC_GRID,
@@ -576,9 +581,10 @@ def _spec_request_states(level, strategy, overlap, prompt_len, accept_lens, stop
         speculative_num_draft_tokens=SPEC_DRAFT,
         disable_overlap_schedule=not overlap,
         hybrid_cache_checkpoints_level=level,
+        strip_thinking_cache=strip_thinking,
     ):
-        req.run(accept_lens, stop_at)
-    return req.tree_states()
+        case.run(accept_lens, stop_at)
+    return case.tree_states()
 
 
 class TestSpecDecodeRequestEndState(CustomTestCase):
@@ -663,6 +669,41 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
                         # Lazy finish donates the previous, unmodified keep slot.
                         expected -= SPEC_GRID
                     self.assertEqual(states, [(expected, expected)])
+
+    def test_in_flight_verify_preserves_the_prompt_checkpoint(self):
+        # 11 -> 15 -> 19 publishes 16 after the prompt checkpoint at 8.
+        # While processing the stop at 20, the next verify can already write 24.
+        states = _spec_request_states(
+            2, "extra_buffer", True, 11, (4, 4, 1), 0, strip_thinking=True
+        )
+        self.assertEqual(states, [(8, 8)])
+
+    def test_streaming_turn_resumes_past_the_prompt_cap(self):
+        """Preserving the prompt checkpoint at 8 used to strand the session at 16."""
+        case = _SpecRequest(2, "extra_buffer", True, 11)
+        session = Session(128, streaming=True)
+        case.req.session = session
+        case.req.reasoning_tokens = 1
+        with get_context().override_server_args(
+            mamba_radix_cache_strategy="extra_buffer",
+            mamba_track_interval=SPEC_GRID,
+            _mamba_cache_chunk_size=SPEC_PAGE,
+            speculative_algorithm="DFLASH",
+            speculative_num_draft_tokens=SPEC_DRAFT,
+            disable_overlap_schedule=False,
+            hybrid_cache_checkpoints_level=2,
+            strip_thinking_cache=True,
+        ):
+            case.cache.maybe_hand_to_session(case.req)
+            case.run((4, 4, 4, 4), stop_at=2)
+            # The turn ends at 27. The next turn copies the state at 24.
+            tokens = case.req.origin_input_ids + case.req.output_ids
+            turn = Req("next", None, tokens, SamplingParams(), session=session)
+            match = case.cache.match_prefix(
+                MatchPrefixParams(key=RadixKey(tokens), req=turn, cow_mamba=True)
+            )
+            self.assertEqual(match.device_prefix_len, 24)
+            self.assertEqual(case.written[turn.kv.mamba_cow_src_index.item()], 24)
 
     def test_every_kept_state_holds_its_key(self):
         for level, strategy, overlap in SPEC_CONFIGS:

@@ -26,10 +26,15 @@ from sglang.srt.mem_cache.decode_tracking import (
     DecodeTracking,
     plan_verify_tracking,
     prepare_decode_tracking,
+    prepare_verify_tracking,
     resolve_verify_track_indices,
     settle_decode_tracking,
 )
-from sglang.srt.mem_cache.kv.advance import advance_tracking, retire_window_rows
+from sglang.srt.mem_cache.kv.advance import (
+    advance_tracking,
+    retire_window_rows,
+    tracking_up_to,
+)
 from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_TOKEN
 from sglang.srt.mem_cache.kv.track_slots import StateTrackMetadata
 from sglang.srt.mem_cache.unified_cache.components import (
@@ -333,6 +338,120 @@ class TestMambaDecodeTrackingPolicy(unittest.TestCase):
 
 
 class TestMambaPrevTrackSeqlen(unittest.TestCase):
+    def _with_previous_checkpoint(self):
+        req, batch = _make_batch()
+        req.origin_input_ids = array("q", range(4))
+        req.kv.kv_committed_len = 12
+        req.kv.mamba_ping_pong_track_buffer = torch.tensor([10, 11])
+        req.kv.mamba_ping_pong_empty = [False, False]
+        req.kv.mamba_last_track_idx = 1
+        req.kv.mamba_next_track_idx = 0
+        req.kv.mamba_prev_track_seqlen = 4
+        req.kv.mamba_last_track_seqlen = 8
+        batch.req_pool_indices = torch.tensor([0])
+        batch.seq_lens_cpu.fill_(12)
+        batch.req_to_token_pool = SimpleNamespace(
+            req_index_to_mamba_ping_pong_track_buffer_mapping=torch.tensor([[10, 11]]),
+            get_mamba_ping_pong_other_idx=lambda pos: 1 - pos,
+            get_mamba_ping_pong_keep_idx=lambda r: r.kv.mamba_last_track_idx,
+            mamba_ping_pong_track_buffer_size=2,
+        )
+        batch.tree_cache.req_to_token_pool = batch.req_to_token_pool
+        batch.tree_cache.is_session_owned = lambda row: False
+        return req, batch
+
+    def test_decode_reserves_the_slot_before_finish_or_session_trim(self):
+        with (
+            get_context().override_server_args(
+                mamba_radix_cache_strategy="extra_buffer",
+                mamba_track_interval=TRACK_INTERVAL,
+                _mamba_cache_chunk_size=TRACK_INTERVAL,
+                strip_thinking_cache=True,
+            ),
+            patch.object(torch.Tensor, "pin_memory", lambda self: self),
+        ):
+            for capped, window in ((True, False), (True, True), (False, False)):
+                with self.subTest(capped=capped, window=window):
+                    req, batch = self._with_previous_checkpoint()
+                    req.reasoning_tokens = int(capped)
+                    batch.tree_cache.window_slots = lambda: (
+                        (ComponentType.SWA,) if window else ()
+                    )
+                    batch.decode_tracking, batch.state_track_metadata = (
+                        prepare_decode_tracking(batch)
+                    )
+                    write = window or not capped
+                    self.assertEqual(batch.decode_tracking.boundaries.mask, (write,))
+                    self.assertEqual(batch.mamba_track_mask.tolist(), [write])
+                    # Both consumers can run before this launch settles.
+                    selected = MambaComponent._select_finished_checkpoint(
+                        SimpleNamespace(cache=batch.tree_cache), req, 4
+                    )
+                    self.assertEqual(selected, None if write else (4, 0))
+                    trim = tracking_up_to(batch.req_to_token_pool, req.kv, 4)
+                    self.assertEqual(trim.boundary, None if write else 4)
+
+    def test_streaming_turn_claims_the_next_slot_despite_the_prompt_cap(self):
+        """A session can reuse a later checkpoint even if the tree cannot."""
+        with (
+            get_context().override_server_args(
+                mamba_radix_cache_strategy="extra_buffer",
+                mamba_track_interval=TRACK_INTERVAL,
+                _mamba_cache_chunk_size=TRACK_INTERVAL,
+                strip_thinking_cache=True,
+            ),
+            patch.object(torch.Tensor, "pin_memory", lambda self: self),
+        ):
+            for verify in (False, True):
+                with self.subTest(verify=verify):
+                    req, batch = self._with_previous_checkpoint()
+                    req.shares_history = True
+                    req.reasoning_tokens = 1
+                    batch.tree_cache.is_session_owned = lambda row: row is req
+                    batch.tree_cache.window_slots = lambda: ()
+                    if verify:
+                        batch.decode_tracking = prepare_verify_tracking(
+                            batch, max_span=2
+                        )
+                    else:
+                        batch.decode_tracking, batch.state_track_metadata = (
+                            prepare_decode_tracking(batch)
+                        )
+                        self.assertEqual(batch.decode_tracking.boundaries.mask, (True,))
+                    self.assertEqual(batch.decode_tracking.positions, (0,))
+                    self.assertIsNone(req.kv.mamba_prev_track_seqlen)
+                    self.assertEqual(req.kv.mamba_last_track_seqlen, 8)
+
+    def test_prompt_only_verify_keeps_the_only_reusable_slot(self):
+        req, batch = self._with_previous_checkpoint()
+        batch.tree_cache.window_slots = lambda: ()
+        with get_context().override_server_args(
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+            disaggregation_decode_radix_cache_prompt_only=True,
+            mamba_radix_cache_strategy="extra_buffer",
+            mamba_track_interval=TRACK_INTERVAL,
+            _mamba_cache_chunk_size=TRACK_INTERVAL,
+        ):
+            batch.decode_tracking = prepare_verify_tracking(batch, max_span=None)
+            self.assertEqual(batch.decode_tracking.positions, (-1,))
+            self.assertEqual(req.kv.mamba_prev_track_seqlen, 4)
+            self.assertEqual(req.kv.mamba_next_track_idx, 0)
+
+    def test_verify_reserves_only_a_reachable_checkpoint(self):
+        req, batch = self._with_previous_checkpoint()
+        with get_context().override_server_args(
+            mamba_radix_cache_strategy="extra_buffer",
+            mamba_track_interval=TRACK_INTERVAL,
+            _mamba_cache_chunk_size=TRACK_INTERVAL,
+        ):
+            batch.decode_tracking = prepare_verify_tracking(batch, max_span=1)
+            self.assertEqual(req.kv.mamba_prev_track_seqlen, 4)
+            batch.decode_tracking = prepare_verify_tracking(batch, max_span=2)
+            self.assertEqual(batch.decode_tracking.positions, (0,))
+            self.assertIsNone(req.kv.mamba_prev_track_seqlen)
+            self.assertEqual(req.kv.mamba_last_track_seqlen, 8)
+
     def test_flip_names_the_checkpoint_in_the_other_slot(self):
         req, batch = _make_batch()
         processor = _make_processor()

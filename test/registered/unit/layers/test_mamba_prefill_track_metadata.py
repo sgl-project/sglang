@@ -14,6 +14,7 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     ForwardMetadata,
     Mamba2Metadata,
 )
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.decode_tracking import DecodeTracking, prepare_verify_tracking
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
@@ -475,10 +476,10 @@ def make_verify_batch():
     mapping = torch.tensor([[10, 11], [20, 21], [30, 31]])
     return ScheduleBatch(
         reqs=[
-            SimpleNamespace(kv=SimpleNamespace(mamba_next_track_idx=p))
-            for p in (0, None, 1)
+            SimpleNamespace(kv=ReqKvInfo(mamba_next_track_idx=p)) for p in (0, None, 1)
         ],
         has_bidir_reqs=False,
+        tree_cache=SimpleNamespace(page_size=1),
         req_pool_indices=torch.tensor([2, 0, 1]),
         req_to_token_pool=SimpleNamespace(
             req_index_to_mamba_ping_pong_track_buffer_mapping=mapping
@@ -526,16 +527,13 @@ class TestVerifyTrackIndexReuse(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def _prepare(self, batch, reuse, lazy=False, *, plan=None):
-        settings = SimpleNamespace(
-            mamba=SimpleNamespace(
-                enable_mamba_extra_buffer=True, enable_mamba_extra_buffer_lazy=lazy
-            )
-        )
-        # reuse: the process's indices under SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS, None without it
         with (
-            patch.object(spec_utils, "get_exec", return_value=settings),
-            patch(
-                "sglang.srt.mem_cache.decode_tracking.get_exec", return_value=settings
+            get_context().override_server_args(
+                mamba_radix_cache_strategy="extra_buffer_lazy"
+                if lazy
+                else "extra_buffer",
+                _mamba_cache_chunk_size=4,
+                mamba_track_interval=8,
             ),
             patch.object(spec_utils, "_VERIFY_TRACK_INDICES", reuse),
         ):
