@@ -211,7 +211,10 @@ def test_multi_rank_transport_exports_only_ipc_shareable_buffers():
         patch(f"{_MULTI}.dist.get_rank", return_value=0),
         patch(f"{_MULTI}.dist.get_world_size", return_value=2),
         patch(f"{_MULTI}.dist.all_reduce"),
-        patch(f"{_MULTI}._member_devices", return_value=[0, 1]),
+        patch(
+            f"{_MULTI}._member_devices_and_profile",
+            return_value=([0, 1], (132, (9, 0))),
+        ),
         patch(f"{_MULTI}._StreamMemOps"),
         patch(f"{_MULTI}.load_ipc_a2a_sync"),
         patch("ctypes.CDLL"),
@@ -267,7 +270,10 @@ def test_multi_rank_transport_requires_a_peer_write_that_lands(lands):
         patch(f"{_MULTI}.dist.get_world_size", return_value=2),
         patch(f"{_MULTI}.dist.all_reduce"),
         patch(f"{_MULTI}.dist.barrier"),
-        patch(f"{_MULTI}._member_devices", return_value=[0, 1]),
+        patch(
+            f"{_MULTI}._member_devices_and_profile",
+            return_value=([0, 1], (132, (9, 0))),
+        ),
         patch(f"{_MULTI}._StreamMemOps", return_value=memops),
         patch(f"{_MULTI}.load_ipc_a2a_sync"),
         patch("ctypes.CDLL"),
@@ -347,11 +353,18 @@ def test_multi_rank_tile_floor_follows_topology_and_max_sm(
     local_waves, peer_waves = waves
     state, world, reduces = IpcA2AMultiState(), len(visible.split(",")), []
 
+    def gather_profiles(members, local, group):
+        host, device, profile = local
+        assert device == 0 and profile == (local_sms, (12, 0))
+        members[0] = local
+        for rank in range(1, world):
+            members[rank] = (host, rank, (peer_sms, (12, 0)))
+
     def reduce_min(tensor, op, group):
         assert op == torch.distributed.ReduceOp.MIN
         reduces.append(tensor.tolist())
-        if tensor.numel() == 3:
-            peer = torch.as_tensor([1, -peer_waves, -peer_sms], dtype=tensor.dtype)
+        if tensor.numel() == 2:
+            peer = torch.as_tensor([1, -peer_waves], dtype=tensor.dtype)
             tensor.copy_(torch.minimum(tensor, peer))
 
     get_p2p = MagicMock(
@@ -363,7 +376,7 @@ def test_multi_rank_tile_floor_follows_topology_and_max_sm(
             _MULTI,
             IPC_A2A_MULTI=state,
             ipc_shareable_zeros=MagicMock(),
-            _member_devices=MagicMock(return_value=list(range(world))),
+            _device_capability=MagicMock(return_value=(12, 0)),
             _StreamMemOps=MagicMock(),
             load_ipc_a2a_sync=MagicMock(),
             _sm_count=MagicMock(return_value=local_sms),
@@ -385,6 +398,7 @@ def test_multi_rank_tile_floor_follows_topology_and_max_sm(
             f"{_MULTI}.dist",
             get_rank=MagicMock(return_value=0),
             get_world_size=MagicMock(return_value=world),
+            all_gather_object=MagicMock(side_effect=gather_profiles),
             all_reduce=MagicMock(side_effect=reduce_min),
         ),
         patch("ctypes.CDLL"),
@@ -401,6 +415,8 @@ def test_multi_rank_tile_floor_follows_topology_and_max_sm(
         ),
     ):
         assert ipc_a2a_multi_ready(object(), enabled=True) is True
+        assert state.plan_device_profile == (max(sms), (12, 0))
+        assert state.min_waves == max(waves)
         q = SimpleNamespace(
             shape=(1, 4096 // world, 16 * world, 128), dtype=torch.bfloat16
         )
@@ -410,7 +426,7 @@ def test_multi_rank_tile_floor_follows_topology_and_max_sm(
     assert get_p2p.call_args_list == [
         call(a, b, pynvml.NVML_P2P_CAPS_INDEX_NVLINK) for a, b in pairs
     ]
-    assert reduces == [[1], [1, -local_waves, -local_sms]]
+    assert reduces == [[1], [1, -local_waves]]
 
 
 @pytest.mark.parametrize(
