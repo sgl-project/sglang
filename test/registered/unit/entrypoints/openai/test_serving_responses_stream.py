@@ -96,8 +96,20 @@ class NonHarmonyStreamTestCase(CustomTestCase):
         think = " to=self<|message|>"
         update = " to=commentary<|message|>Checking."
         answer = " to=user<|message|>Done."
-        for messages, expected in (
+        nonempty = {"force_nonempty_content": True}
+        for messages, expected, *template_kwargs in (
             ([update], [("commentary", "Checking.")]),
+            ([think + "A"], [("reasoning", "A"), ("final_answer", "A")], nonempty),
+            (
+                [update, answer],
+                [("commentary", "Checking."), ("final_answer", "Done.")],
+                nonempty,
+            ),
+            (
+                [call, think + "A", call],
+                [("function_call", None), ("reasoning", "A"), ("function_call", None)],
+                nonempty,
+            ),
             ([answer, call], [("commentary", "Done."), ("function_call", None)]),
             (
                 [answer, think + "A", call, answer],
@@ -114,6 +126,9 @@ class NonHarmonyStreamTestCase(CustomTestCase):
             ),
         ):
             text = "<|eom|><|start|>assistant".join(messages)
+            request_args["chat_template_kwargs"] = (
+                template_kwargs[0] if template_kwargs else None
+            )
             buffered = serving._make_response_output_items(
                 ResponsesRequest(**request_args),
                 text,

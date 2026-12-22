@@ -1705,10 +1705,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             if required_json and content:
                 content, calls = self._parse_required_tool_json(content)
             incomplete_calls = set()
-        elif (
-            self.reasoning_parser == "muse"
-            and self.tool_call_parser in (None, "muse")
-            and not (request.chat_template_kwargs or {}).get("force_nonempty_content")
+        elif self.reasoning_parser == "muse" and self.tool_call_parser in (
+            None,
+            "muse",
         ):
             return self._muse_output_items(
                 request, final_output, chat_tools, output_logprobs
@@ -1749,14 +1748,14 @@ class OpenAIServingResponses(OpenAIServingChat):
             if self.tool_call_parser and self._tool_parsing_active(request, chat_tools)
             else None
         )
+        reasoner = ReasoningParser(
+            "muse", request=request, tool_call_parser_active=parser is not None
+        )
         items = []
         last_text = None
         messages = final_output.split(muse.EOM)
         for index, message in enumerate(messages):
             last = index == len(messages) - 1
-            reasoner = ReasoningParser(
-                "muse", request=request, tool_call_parser_active=parser is not None
-            )
             thought, text = reasoner.parse_stream_chunk(
                 message if last else message + muse.EOM
             )
@@ -1773,9 +1772,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     calls.extend(more_calls)
             for item in self._output_items(request, thought, text, calls, set(), None):
                 if isinstance(item, ResponseOutputMessage):
-                    if message.partition(muse.MESSAGE)[0].endswith(
-                        f"to={muse.COMMENTARY_RECIPIENT}"
-                    ):
+                    if reasoner.detector.is_commentary:
                         item.phase = "commentary"
                     last_text = item.content[0]
                 elif calls:
@@ -1784,6 +1781,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         if isinstance(earlier, ResponseOutputMessage):
                             earlier.phase = "commentary"
                 items.append(item)
+            reasoner.detector.end_message()
         # Logprobs cover the entire generation. Return them once.
         if last_text is not None:
             last_text.logprobs = output_logprobs
