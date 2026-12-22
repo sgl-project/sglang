@@ -729,21 +729,20 @@ class TestFdfoOverlap(CustomTestCase):
                 self.config.requires_separate_context_encoding = separate
                 req = self.req([2] * prompt, limit=limit, incoming=True)
                 cache = RadixCache.create_simulated(page_size=4)
+                # The physical output and one guard page must leave a spare token.
+                charge = physical_end + cache.page_size
                 adder = self._make_prefill_adder(
-                    available_size=512, rem_input_tokens=128, tree_cache=cache
+                    available_size=charge, rem_input_tokens=128, tree_cache=cache
                 )
                 req.init_next_round_input(cache)
-                with patch.object(
-                    adder.memory_budget,
-                    "check_prefill",
-                    wraps=adder.memory_budget.check_prefill,
-                ) as pricing:
-                    outcome = DllmAdmission(self.config, adder).add_incoming(
-                        req, truncation_align_size=None
-                    )
-                self.assertTrue(outcome.admitted)
-                self.assertEqual(
-                    pricing.call_args.kwargs["total_tokens"], physical_end + 4
+                admission = DllmAdmission(self.config, adder)
+                blocked = admission.add_incoming(req, truncation_align_size=None)
+                self.assertFalse(blocked.admitted)
+                self.assertEqual(blocked.scan_verdict, AddReqResult.NO_TOKEN)
+
+                adder.memory_budget.allocator.available_size.return_value = charge + 1
+                self.assertTrue(
+                    admission.add_incoming(req, truncation_align_size=None).admitted
                 )
 
     def test_blocked_incoming_prefill_allows_the_next_decode_block(self):
@@ -859,36 +858,25 @@ class TestFdfoOverlap(CustomTestCase):
         self.assertEqual(adder.can_run_list, [req])
         self.assertEqual(req.extend_end, 4)
 
-    def test_blocked_incoming_does_not_wait_forever_for_parked_rows(self):
+    def _assert_parked_session_stall(self, *, tokens, rows, reason):
         req = self.req([1] * 8, incoming=True)
         cache = RadixCache.create_simulated()
         cache.session_records = Mock(
             return_value={"idle": SimpleNamespace(holds_kv=True)}
         )
-        adder = self._make_prefill_adder(available_size=4, tree_cache=cache)
-        self.scheduler._abort_unavailable = Mock()
+        adder = self._make_prefill_adder(available_size=tokens, tree_cache=cache)
+        self.scheduler.get_num_allocatable_reqs.return_value = rows
+        abort = self.scheduler._abort_unavailable = Mock()
         self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
-        self.scheduler._abort_unavailable.assert_called_once()
-        self.assertIs(self.scheduler._abort_unavailable.call_args.args[0], req)
+        abort.assert_called_once()
+        self.assertIs(abort.call_args.args[0], req)
+        self.assertIn(reason, abort.call_args.kwargs["message"])
 
-        self.assertIn(
-            "KV memory", self.scheduler._abort_unavailable.call_args.kwargs["message"]
-        )
+    def test_blocked_incoming_does_not_wait_forever_for_parked_rows(self):
+        self._assert_parked_session_stall(tokens=4, rows=2, reason="KV memory")
 
     def test_parked_sessions_can_exhaust_rows_even_with_free_kv(self):
-        req = self.req([1] * 8, incoming=True)
-        cache = RadixCache.create_simulated()
-        cache.session_records = Mock(
-            return_value={"idle": SimpleNamespace(holds_kv=True)}
-        )
-        adder = self._make_prefill_adder(available_size=128, tree_cache=cache)
-        self.scheduler.get_num_allocatable_reqs.return_value = 0
-        self.scheduler._abort_unavailable = Mock()
-        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
-        self.assertIs(self.scheduler._abort_unavailable.call_args.args[0], req)
-        self.assertIn(
-            "request row", self.scheduler._abort_unavailable.call_args.kwargs["message"]
-        )
+        self._assert_parked_session_stall(tokens=128, rows=0, reason="request row")
 
     def test_stalled_session_turns_cannot_be_parked_to_recover_space(self):
         """Prefer a releasable row. Parking a session would keep its KV live."""
