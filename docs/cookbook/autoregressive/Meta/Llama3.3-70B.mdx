@@ -37,9 +37,10 @@ This section provides deployment configurations optimized for AMD GPUs (MI300X, 
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your AMD GPU, Intel Arc Pro B-Series GPUs or Intel Xeon CPUs setup.
 
-import { Llama33Deployment } from "/src/snippets/autoregressive/llama33-70b-deployment.jsx";
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/meta-llama/llama33-70b.jsx";
 
-<Llama33Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
