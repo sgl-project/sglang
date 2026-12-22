@@ -5,7 +5,6 @@ import torch
 import torch.nn as nn
 
 from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
-from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.dits.zimage import ZImageDitConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_zimage_layer
 from sglang.multimodal_gen.runtime.distributed import (
@@ -71,7 +70,6 @@ except Exception:
 logger = init_logger(__name__)
 _is_cuda = current_platform.is_cuda()
 _is_xpu = current_platform.is_xpu()
-_is_rocm = current_platform.is_rocm()
 
 ADALN_EMBED_DIM = 256
 SEQ_MULTI_OF = 32
@@ -479,14 +477,10 @@ class ZImageAttention(nn.Module):
                 q, k, self.norm_q, self.norm_k, self.head_dim
             )
 
-        # CUDA/XPU/ROCm eligible Q/K shapes take the fused QKNorm+RoPE kernel;
-        # the 2D table generates positions inside apply_qk_norm_rope.
-        rope_in_qk_norm = (
-            _is_cuda
-            or _is_xpu
-            or (_is_rocm and envs.SGLANG_ENABLE_FUSED_QKNORM_ROPE)
-            or rope_positions is not None
-        )
+        # Off CUDA only the batched 3D table (the one with positions) may take the
+        # fused QKNorm+RoPE kernels; a 2D table gets qk-norm, then the class.
+        # Eligible XPU 2D tables with matching Q/K shapes may also fuse.
+        rope_in_qk_norm = _is_cuda or _is_xpu or rope_positions is not None
         if self.qk_norm and fused_qk is None and rope_in_qk_norm:
             q, k = apply_qk_norm_with_optional_rope(
                 q=q.contiguous(),
