@@ -63,7 +63,12 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
-from sglang.srt.utils import empty_context, get_free_cpu_memory, log_info_on_rank0
+from sglang.srt.utils import (
+    ceil_div,
+    empty_context,
+    get_free_cpu_memory,
+    log_info_on_rank0,
+)
 from sglang.srt.utils.patch_torch import monkey_patch_torch_compile
 
 logger = logging.getLogger(__name__)
@@ -1096,6 +1101,7 @@ class CPUGraphRunner:
     model_is_mrope: bool = False
     is_generation: bool = True
     capture_num_tokens: list = []
+    prefill_max_seq_len: Optional[int] = None
     prefill_graphs: dict = {}
     prefill_graphs_bs1: dict = {}
     prefill_dynamic_graph: Optional[Callable] = None
@@ -1294,12 +1300,13 @@ class CPUGraphRunner:
         # can_run_graph then simply rejects EXTEND batches and callers fall
         # back to eager, exactly like today.
         prefill_disabled = check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+        prefill_config = get_exec().graph.cuda_graph_config.prefill
         self.capture_num_tokens = (
-            sorted(get_exec().graph.cuda_graph_config.prefill.bs or [])
+            sorted(prefill_config.bs or [])
             if not self.is_encoder_decoder and not prefill_disabled
             else []
         )
-        if get_exec().graph.cuda_graph_config.prefill.bs and self.is_encoder_decoder:
+        if prefill_config.bs and self.is_encoder_decoder:
             log_info_on_rank0(
                 logger,
                 "Skipping CPU prefill graph for encoder-decoder model "
@@ -1321,7 +1328,19 @@ class CPUGraphRunner:
         )
         if self.capture_num_tokens:
             self.prefill_max_num_tokens = self.capture_num_tokens[-1]
-            self.prefill_max_bs = model_runner.req_to_token_pool.size
+            req_to_token_pool = model_runner.req_to_token_pool
+            self.prefill_max_bs = req_to_token_pool.size
+            if prefill_config.max_seq_len is not None:
+                self.prefill_max_seq_len = min(
+                    prefill_config.max_seq_len, model_runner.model_config.context_len
+                )
+                max_capture_tokens = self.prefill_max_bs * self.prefill_max_seq_len
+                if self.prefill_max_num_tokens > max_capture_tokens:
+                    raise ValueError(
+                        f"CPU prefill graph bucket {self.prefill_max_num_tokens} exceeds "
+                        f"the capture capacity of {max_capture_tokens} tokens "
+                        f"({self.prefill_max_bs} requests, max_seq_len={self.prefill_max_seq_len})."
+                    )
             # bs values used to warm up every bucket / the dynamic fallback so
             # the request axis is established as a symbolic range before
             # serving starts (design notes doc, section 9.4). Two
@@ -2040,9 +2059,18 @@ class CPUGraphRunner:
         track / multimodal / pp_proxy support (v1 scope, see class docstring).
         """
         assert bs <= num_tokens, f"{bs=} must be <= {num_tokens=}"
-        base = num_tokens // bs
-        lens_cpu = [base] * bs
-        lens_cpu[-1] += num_tokens - base * bs  # remainder goes to the last request
+        if self.prefill_max_seq_len is None:
+            base, remainder = divmod(num_tokens, bs)
+            lens_cpu = [base] * bs
+            lens_cpu[-1] += remainder
+        else:
+            lens_cpu = [1] * bs
+            remaining_tokens = num_tokens - bs
+            for request_index in range(bs):
+                extra_tokens = min(remaining_tokens, self.prefill_max_seq_len - 1)
+                lens_cpu[request_index] += extra_tokens
+                remaining_tokens -= extra_tokens
+            assert remaining_tokens == 0
         start_loc_cpu = [0]
         for l in lens_cpu[:-1]:
             start_loc_cpu.append(start_loc_cpu[-1] + l)
@@ -2216,7 +2244,16 @@ class CPUGraphRunner:
         save_dynamic_template: bool = True,
     ) -> None:
         warmup_kwargs = {} if self.is_generation else {"get_embedding": True}
-        for bs in warmup_bs_values or self.prefill_warmup_bs_values:
+        warmup_bs_values = warmup_bs_values or self.prefill_warmup_bs_values
+        if mark_request_axis_dynamic and self.prefill_max_seq_len is not None:
+            min_bs = ceil_div(num_tokens, self.prefill_max_seq_len)
+            shift = max(0, min_bs - min(warmup_bs_values))
+            warmup_bs_values = list(
+                dict.fromkeys(
+                    min(bs + shift, self.prefill_max_bs) for bs in warmup_bs_values
+                )
+            )
+        for bs in warmup_bs_values:
             if bs > num_tokens:
                 continue
             fb = self._build_prefill_dummy_forward_batch(num_tokens, bs)
@@ -2355,6 +2392,9 @@ class CPUGraphRunner:
         return forward
 
     def _compile_prefill_dynamic_batch_one(self) -> Callable:
+        num_tokens = self.prefill_max_num_tokens
+        if self.prefill_max_seq_len is not None:
+            num_tokens = min(num_tokens, self.prefill_max_seq_len)
         with patch_model(
             self._prefill_graph_model,
             self.enable_torch_compile,
@@ -2368,7 +2408,7 @@ class CPUGraphRunner:
         ) as forward:
             self._warmup_prefill_callable(
                 forward,
-                self.prefill_max_num_tokens,
+                num_tokens,
                 mark_token_axis_dynamic=True,
                 warmup_bs_values=[1],
                 mark_request_axis_dynamic=False,
@@ -2433,9 +2473,13 @@ class CPUGraphRunner:
                 self.prefill_graphs[num_tokens] = self._compile_prefill_bucket(
                     num_tokens
                 )
-            self.prefill_graphs_bs1[num_tokens] = self._compile_prefill_bucket_bs1(
-                num_tokens
-            )
+            if (
+                self.prefill_max_seq_len is None
+                or num_tokens <= self.prefill_max_seq_len
+            ):
+                self.prefill_graphs_bs1[num_tokens] = self._compile_prefill_bucket_bs1(
+                    num_tokens
+                )
 
         if self.enable_dynamic_graph:
             log_info_on_rank0(logger, "Compiling CPU prefill dynamic fallback graph")
@@ -2467,6 +2511,16 @@ class CPUGraphRunner:
             return False
         if forward_batch.batch_size > self.prefill_max_bs:
             return False
+        if self.prefill_max_seq_len is not None:
+            seq_lens = forward_batch.seq_lens_cpu
+            if seq_lens is None:
+                seq_lens = forward_batch.seq_lens
+            if (
+                seq_lens is None
+                or seq_lens.numel() == 0
+                or seq_lens.max().item() > self.prefill_max_seq_len
+            ):
+                return False
 
         raw_num_tokens = forward_batch.input_ids.shape[0]
         if forward_batch.contains_mm_inputs():
@@ -2478,8 +2532,9 @@ class CPUGraphRunner:
         if forward_batch.batch_size == 1:
             if raw_num_tokens in self.prefill_graphs_bs1:
                 return True
+            padded_num_tokens = self._get_prefill_padding_bucket(raw_num_tokens)
             return (
-                self._get_prefill_padding_bucket(raw_num_tokens) is not None
+                padded_num_tokens in self.prefill_graphs_bs1
                 or self.prefill_dynamic_graph_bs1 is not None
             )
 
