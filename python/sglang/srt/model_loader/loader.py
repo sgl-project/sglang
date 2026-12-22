@@ -1030,14 +1030,18 @@ class DefaultModelLoader(BaseModelLoader):
         cannot run forward. For a trainer that binds its own buffers before loading weights in this rank's layout
         (p2p weight updates).
         """
+        from sglang.srt.runtime_context import get_model as get_model_config
+
+        shared_experts = resolve_model_shared_experts(model_config, self.load_config)
         quant_config = _get_quantization_config(model_config, self.load_config)
-        with set_default_torch_dtype(model_config.dtype):
-            with torch.device("meta"):
-                model = _initialize_model(
-                    model_config,
-                    self.load_config,
-                    quant_config,
-                )
+        with get_model_config().override(shared_experts=shared_experts):
+            with set_default_torch_dtype(model_config.dtype):
+                with torch.device("meta"):
+                    model = _initialize_model(
+                        model_config,
+                        self.load_config,
+                        quant_config,
+                    )
         built_shapes_by_name = {
             name: param.shape for name, param in model.named_parameters()
         }
