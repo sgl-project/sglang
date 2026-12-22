@@ -1237,6 +1237,14 @@ def fused_topk_cpu(
             renormalize=renormalize,
             correction_bias=correction_bias,
         )
+    elif scoring_func == "sqrtsoftplus":
+        topk_weights, topk_ids = torch.ops.sgl_kernel.topk_sqrtsoftplus_cpu(
+            hidden_states=hidden_states,
+            gating_output=gating_output,
+            topk=topk,
+            renormalize=renormalize,
+            correction_bias=correction_bias,
+        )
     else:
         # Fall back to the torch-native impl for the rest
         return fused_topk_torch_native(
@@ -2556,6 +2564,10 @@ def biased_grouped_topk_cpu(
         routed_scaling_factor if apply_routed_scaling_factor_on_output else None,
         # num_token_non_padded must be None since it is not supported in kernel
         num_token_non_padded=None,
+        shared_expert_weight=fused_shared_expert_weight(
+            routed_scaling_factor=routed_scaling_factor,
+            fused_in_topk=bool(apply_routed_scaling_factor_on_output),
+        ),
     )
 
 
@@ -3241,10 +3253,11 @@ def select_experts(
             scoring_func=scoring_func,
         )
     elif custom_routing_function is None:
-        fold_scale_after_routing = scoring_func not in ("sqrtsoftplus", "sigmoid")
-
         # The JIT route depends on GPU-only topk_sigmoid/topk_softmax imports
         _can_use_jit_kernel = not _is_cpu
+        fold_scale_after_routing = not (
+            _can_use_jit_kernel and scoring_func in ("sqrtsoftplus", "sigmoid")
+        )
 
         if _can_use_jit_kernel and (
             scoring_func == "sqrtsoftplus" or scoring_func == "sigmoid"

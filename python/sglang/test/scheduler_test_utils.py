@@ -35,6 +35,7 @@ class FakeReq(SimpleNamespace):
     __hash__ = object.__hash__
 
     owner_list = None
+    inflight_steps = 0
     media_prefix_identity = EMPTY_MEDIA_PREFIX
     spec_target_only_ct = 0
     # Req's exit_ledger fields.

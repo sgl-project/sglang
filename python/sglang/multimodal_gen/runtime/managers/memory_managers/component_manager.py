@@ -8,13 +8,20 @@ import torch
 import torch.nn as nn
 
 from sglang.multimodal_gen import envs
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+    HostPinBudget,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    is_layerwise_offloaded_module,
+    is_resident_layerwise_module,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
     LAYERWISE_OFFLOAD,
     SNAPSHOT_OFFLOAD,
     ComponentResidencyError,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     ComponentOffloadStrategy,
     ComponentResidencyStrategy,
     LayerwiseOffloadStrategy,
@@ -22,17 +29,12 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_
     SnapshotOffloadStrategy,
     is_fsdp_managed_module,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
-    HostPinBudget,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
-    is_layerwise_offloaded_module,
-    is_resident_layerwise_module,
+from sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks import (
+    DiffusionNvtxHooks,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import DiffusionNvtxHooks
 
 logger = init_logger(__name__)
 
@@ -879,7 +881,7 @@ class ComponentResidencyManager:
                 # requests is page cache the next request's streamed encoder cannot use.
                 torch.get_device_module().empty_cache()
                 if envs.SGLANG_DIFFUSION_DEBUG_HOST_MEMORY:
-                    from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_breakdown import (
+                    from sglang.multimodal_gen.runtime.managers.memory_managers.budget.breakdown import (
                         log_host_memory_breakdown,
                     )
 
