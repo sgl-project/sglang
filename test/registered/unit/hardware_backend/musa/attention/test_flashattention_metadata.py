@@ -59,6 +59,7 @@ with patch.dict(
         from sglang.srt.hardware_backend.musa.attention import (
             flashattention_backend as fa_backend,
         )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
 
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -139,6 +140,7 @@ class TestMusaFlashAttentionMetadata(unittest.TestCase):
         forward_mode = Mock()
         forward_mode.is_decode_or_idle.return_value = decode
         forward_mode.is_target_verify.return_value = target_verify
+        forward_mode.is_dllm_extend.return_value = False
         forward_mode.is_draft_extend_v2.return_value = draft_extend
         forward_mode.is_extend_or_draft_extend_or_mixed.return_value = has_prefix
         forward_mode.is_context_parallel_extend.return_value = context_parallel_extend
@@ -463,6 +465,51 @@ class TestMusaFlashAttentionMetadata(unittest.TestCase):
                 self.assertTrue(
                     backend._needs_no_mla_kvcache_scheduler_metadata(forward_batch)
                 )
+
+    def test_dllm_paged_attention_uses_the_planned_left_padding(self):
+        backend = self._backend()
+        backend.use_mla = backend.has_swa = backend.has_local_attention = False
+        backend.use_sliding_window_kv_pool = backend.fa_skip_kv_cache = False
+        backend.kv_cache_dtype_str = "auto"
+        backend.token_to_kv_pool = Mock()
+        backend.token_to_kv_pool.get_kv_buffer.return_value = torch.zeros(2, 4, 2, 64)
+        batch = self._forward_batch()
+        batch.forward_mode = ForwardMode.DLLM_EXTEND
+        batch.mha_return_lse = False
+        pads = torch.tensor([1], dtype=torch.int32)
+        backend.forward_metadata = fa_backend.MusaFlashAttentionMetadata(
+            cache_leftpad=pads,
+            cache_seqlens_int32=torch.tensor([4], dtype=torch.int32),
+            cu_seqlens_q=torch.tensor([0, 4], dtype=torch.int32),
+            cu_seqlens_k=torch.tensor([0, 4], dtype=torch.int32),
+            max_seq_len_q=4,
+            max_seq_len_k=4,
+            page_table=torch.arange(4, dtype=torch.int32).view(1, 4),
+        )
+        layer = fa_backend.RadixAttention(
+            8, 64, 0.125, 2, 0, attn_type=fa_backend.AttentionType.ENCODER_ONLY
+        )
+        q = torch.arange(4 * 8 * 64, dtype=torch.float32).view(4, 8, 64)
+        lse = torch.arange(32, dtype=torch.float32).view(8, 4)
+        backend.flash_attn_varlen_func = Mock()
+        backend.flash_attn_with_kvcache = Mock(return_value=(q, lse, None, None))
+        with (
+            patch.object(fa_backend, "get_scheduler_metadata") as plan,
+            patch.object(fa_backend, "get_exec") as execution,
+        ):
+            execution.return_value.deterministic.enable_deterministic_inference = False
+            backend._init_scheduler_metadata(batch)
+            output, actual_lse = backend.forward_extend(
+                q, None, None, layer, batch, return_lse=True
+            )
+        call = backend.flash_attn_with_kvcache.call_args.kwargs
+        self.assertIs(call["scheduler_metadata"], plan.return_value)
+        for args in (plan.call_args.kwargs, call):
+            self.assertIs(args["cache_leftpad"], pads)
+            self.assertFalse(args["causal"])
+        self.assertTrue(call["return_softmax_lse"])
+        self.assertTrue(torch.equal(output, q.flatten(1)))
+        self.assertTrue(torch.equal(actual_lse, lse.T))
 
     def test_metadata_uses_parent_num_splits_policy(self):
         # No model-specific split tuning: metadata and call sites must both come

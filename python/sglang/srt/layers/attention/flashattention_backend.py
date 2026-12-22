@@ -1631,9 +1631,7 @@ class FlashAttentionBackend(AttentionBackend):
                         metadata, metadata_expand
                     )
 
-        elif forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed(
-            include_draft_extend_v2=True
-        ):
+        elif forward_batch.forward_mode.is_extend(include_draft_extend_v2=True):
             metadata.cache_seqlens_int32 = seqlens_in_batch.to(torch.int32)
             metadata.max_seq_len_k = eager_max_k
             metadata.cu_seqlens_k = torch.nn.functional.pad(
@@ -3484,7 +3482,7 @@ class FlashAttentionBackend(AttentionBackend):
         metadata = FlashAttentionMetadata()
         metadata_expand = FlashAttentionMetadata()
 
-        if forward_mode.is_decode_or_idle():
+        if forward_mode.is_decode_or_idle() or forward_mode.is_dllm_extend():
             if spec_info is not None:
                 if self.topk <= 1:
                     # Draft Decode topk=1
@@ -3550,9 +3548,17 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata.cache_seqlens_int32 = self.decode_cuda_graph_metadata[
                     "cache_seqlens"
                 ][:bs]
-                metadata.cu_seqlens_q = self.decode_cuda_graph_metadata["cu_seqlens_q"][
-                    : bs + 1
-                ]
+                buffers = self.decode_cuda_graph_metadata
+                if forward_mode.is_dllm_extend():
+                    assert num_tokens > 0 and num_tokens % bs == 0
+                    metadata.max_seq_len_q = num_tokens // bs
+                    if "dllm_cu_seqlens_q" not in buffers:
+                        buffers["dllm_cu_seqlens_q"] = (
+                            buffers["cu_seqlens_q"] * metadata.max_seq_len_q
+                        )
+                    metadata.cu_seqlens_q = buffers["dllm_cu_seqlens_q"][: bs + 1]
+                else:
+                    metadata.cu_seqlens_q = buffers["cu_seqlens_q"][: bs + 1]
                 metadata.cu_seqlens_k = self.decode_cuda_graph_metadata["cu_seqlens_k"][
                     : bs + 1
                 ]
@@ -3779,7 +3785,7 @@ class FlashAttentionBackend(AttentionBackend):
         metadata = None
         metadata_expand = None
 
-        if forward_mode.is_decode_or_idle():
+        if forward_mode.is_decode_or_idle() or forward_mode.is_dllm_extend():
             if spec_info is not None:
                 # Draft Decode
                 if self.topk <= 1:

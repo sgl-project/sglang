@@ -2121,6 +2121,8 @@ def _dllm_attention_backend(view: Any) -> dict:
             )
             return {"attention_backend": "ascend"}
     elif view.cuda_graph_config.decode.backend != Backend.DISABLED:
+        if view.attention_backend == "fa3" and get_platform().is_musa:
+            return {}
         if view.attention_backend != "flashinfer":
             logger.warning(
                 "Attention backend is set to flashinfer because of enabling cuda graph in diffusion LLM inference"
