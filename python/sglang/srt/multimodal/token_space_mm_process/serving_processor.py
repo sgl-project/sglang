@@ -286,8 +286,9 @@ class TokenSpaceSGLangProcessor:
             mm_items=mm_items,
             has_causal_image_positions=self._serving_spec.supports_causal_image_positions,
             causal_media_prefix=(
-                bool(offsets)
-                and offsets.keys() <= self._serving_spec.causal_media_prefix_modalities
+                bool(media_offsets)
+                and media_offsets.keys()
+                <= self._serving_spec.causal_media_prefix_modalities
                 and output.get("mrope_positions") is not None
             ),
             **{
