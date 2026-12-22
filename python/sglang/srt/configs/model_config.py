@@ -2669,6 +2669,7 @@ class ModelConfig:
             "experts_int8",
             "w8a8_int8",
             "w8a8_fp8",
+            "w4a16_marlin_online",
             "moe_wna16",
             "w4afp8",
             "petit_nvfp4",
