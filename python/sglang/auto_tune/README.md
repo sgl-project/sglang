@@ -65,7 +65,7 @@ Options:
 | `--skip` | Class names to mark as skipped, as a full name or the class name alone.  |
 | `--output` | CSV file to write, or a directory to write `scan_comms.csv` into; a missing directory is created. Default `scan_comms.csv` in the current directory. |
 
-A tree is parsed only when its option names it, so the example above, which names both, lists the classes of AITER and SGLang together. Drop `--aiter-dir` and only the SGLang classes are listed; giving neither option is refused, because there is nothing to scan. In each tree the scan reads the fixed `SCAN_DIRS` (`aiter/dist/device_communicators`, `aiter/ops/flydsl`, and `sglang/srt/distributed/device_communicators`), skips `kernels/` and `__pycache__/`, and filters out private classes (`_*`) and non-competitors in `SKIP_CLASSES` (`CudaCommunicator`, `DeviceCommunicatorBase`, `FlyDSLQuickAllReduce`). A class that declares no collective method of its own takes the one of its first base class defined in the same module, so `QuickAllReduceInt4` is planned with the `allreduce` it inherits from `FlyQuickAllReduce`. A base imported from another module is not followed: the scan reads one file at a time and does not resolve imports.
+A tree is parsed only when its option names it, so the example above, which names both, lists the classes of AITER and SGLang together. Drop `--aiter-dir` and only the SGLang classes are listed; giving neither option is refused, because there is nothing to scan. In each tree the scan reads the fixed `SCAN_DIRS` (`aiter/dist/device_communicators`, `aiter/ops/flydsl`, and `sglang/srt/distributed/device_communicators`), skips `kernels/` and `__pycache__/`, and filters out private classes (`_*`) and non-competitors in `SKIP_CLASSES` (`CudaCommunicator`, `DeviceCommunicatorBase`, `FlyDSLQuickAllReduce`, `DpxHierAllReduce`, `HierRingSimpleAllReduce`, `RingSimpleAllReduce`). A class that declares no collective method of its own takes the one of its first base class defined in the same module, so `QuickAllReduceInt4` is planned with the `allreduce` it inherits from `FlyQuickAllReduce`. A base imported from another module is not followed: the scan reads one file at a time and does not resolve imports.
 
 The script prints the scan (the communicators of each tree with the commit that tree is checked out at, the QuickReduce regimes and the FlyDSL quantizations), then a table with one row per class, then the number of rows written.
 
@@ -162,6 +162,8 @@ FlyDSL's INT8 is not in this AITER pin, so `INT8` never runs on FlyDSL. `--skip`
 ### Who is left out
 
 A manager that defines no collective method at all is `not opened`, see the status table.
+
+Three gfx1250 helpers, `DpxHierAllReduce`, `HierRingSimpleAllReduce` and `RingSimpleAllReduce`, are skipped by name in `SKIP_CLASSES`. `CustomAllReduceV2` builds them on gfx1250, and their constructors need `pairs` or `num_channels`, which the tuner does not pass.
 
 A backend that declines a message size (for example one below its minimum) is not timed at that size and has no rows there, so the other backends decide that size.
 

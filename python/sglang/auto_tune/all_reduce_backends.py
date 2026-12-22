@@ -65,6 +65,9 @@ SKIP_CLASSES = frozenset(
         "FlyDSLQuickAllReduce",  # wrapper around ops.flydsl.quick_allreduce.FlyQuickAllReduce
         "CudaCommunicator",  # dispatcher: calls the first of the other AITER classes that accepts
         "DeviceCommunicatorBase",  # base class of CudaCommunicator, plain torch.distributed
+        "DpxHierAllReduce",  # gfx1250-only helper instantiated by CustomAllReduceV2 (requires pairs)
+        "HierRingSimpleAllReduce",  # gfx1250-only helper instantiated by CustomAllReduceV2 (requires pairs)
+        "RingSimpleAllReduce",  # gfx1250-only helper instantiated by CustomAllReduceV2 (requires num_channels)
     }
 )
 
