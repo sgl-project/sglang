@@ -231,6 +231,7 @@ class RadixAttention(nn.Module):
                     from sglang.kernels.ops.attention.qknorm_rope_store import (
                         apply_qknorm_rope_inplace,
                         apply_qknorm_rope_inplace_with_kvcache,
+                        apply_qknorm_rope_with_fp8_kvcache,
                     )
 
                     batch_size = positions.size(0)
@@ -258,17 +259,85 @@ class RadixAttention(nn.Module):
                         )
                         save_kv_cache = False
                     else:
-                        apply_qknorm_rope_inplace(
-                            q_3d,
-                            k_3d,
-                            self.q_norm.weight,
-                            self.k_norm.weight,
-                            self.rotary_emb.cos_sin_cache,
-                            positions,
-                            eps=self.q_norm.variance_epsilon,
-                            is_neox=self.rotary_emb.is_neox_style,
-                            head_dim=self.head_dim,
-                        )
+                        fp8_target = None
+                        if (
+                            self.allow_fused_kv_store
+                            and save_kv_cache
+                            and self.rope_output_dtype is None
+                            and v is not None
+                            and v.dtype == q.dtype
+                            and getattr(forward_batch, "dcp_kv_mask", None) is None
+                            and forward_batch.out_cache_loc is not None
+                            and self.rotary_emb.can_fuse_kv_store(self.head_dim)
+                            and not (
+                                forward_batch.forward_mode.is_extend()
+                                and (
+                                    (
+                                        self.use_prefill_attention_wrapper
+                                        and is_in_prefill_graph_scope()
+                                        and (
+                                            is_in_breakable_cuda_graph()
+                                            or is_in_full_prefill_graph()
+                                        )
+                                    )
+                                    or padded_extend_real_tokens(
+                                        batch_size, forward_batch
+                                    )
+                                    is not None
+                                )
+                            )
+                        ):
+                            backend = get_attn_backend()
+                            resolve = getattr(backend, "resolve", None)
+                            if resolve is not None:
+                                backend = resolve(forward_batch.forward_mode)
+                            get_target = getattr(backend, "fused_kv_write_target", None)
+                            if get_target is not None:
+                                fp8_target = get_target(
+                                    self, forward_batch, allow_extend=True
+                                )
+                        if (
+                            fp8_target is not None
+                            and fp8_target.cache_loc.shape == (batch_size,)
+                            and fp8_target.cache_loc.is_contiguous()
+                            and fp8_target.cache_loc.dtype in (torch.int32, torch.int64)
+                            and fp8_target.k_cache.device == q.device
+                            and fp8_target.v_cache.device == q.device
+                            and fp8_target.cache_loc.device == q.device
+                            and fp8_target.k_scale.device == q.device
+                            and fp8_target.v_scale.device == q.device
+                        ):
+                            q = apply_qknorm_rope_with_fp8_kvcache(
+                                q_3d,
+                                k_3d,
+                                v,
+                                self.q_norm.weight,
+                                self.k_norm.weight,
+                                fp8_target.k_cache,
+                                fp8_target.v_cache,
+                                self.rotary_emb.cos_sin_cache,
+                                positions,
+                                fp8_target.cache_loc,
+                                fp8_target.k_scale,
+                                fp8_target.v_scale,
+                                eps=self.q_norm.variance_epsilon,
+                                is_neox=self.rotary_emb.is_neox_style,
+                                head_dim=self.head_dim,
+                                quantize_q=fp8_target.quantize_q,
+                            )
+                            save_kv_cache = False
+                        else:
+                            apply_qknorm_rope_inplace(
+                                q_3d,
+                                k_3d,
+                                self.q_norm.weight,
+                                self.k_norm.weight,
+                                self.rotary_emb.cos_sin_cache,
+                                positions,
+                                eps=self.q_norm.variance_epsilon,
+                                is_neox=self.rotary_emb.is_neox_style,
+                                head_dim=self.head_dim,
+                            )
                 else:
                     from sglang.srt.layers.qk_norm import apply_qk_norm
 
