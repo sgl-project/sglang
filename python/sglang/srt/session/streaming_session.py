@@ -221,6 +221,9 @@ class StreamingSession:
             # Hand the record and the tree lock back; the caller releases them.
             del self.slots[req.session.session_id]
             req.lock, slot.lock = slot.lock, None
+            # The release looks up tree state at last_node: point it at the
+            # locked node again instead of the slot's placeholder.
+            req.last_node = req.lock.node
             req.release_mm_inputs_on_abort()
             req.session.abort_req(req)
             return False

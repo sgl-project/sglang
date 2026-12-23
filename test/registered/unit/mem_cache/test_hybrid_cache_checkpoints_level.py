@@ -10,7 +10,11 @@ import torch
 
 from sglang.srt.configs.mamba_utils import SnapshotGrid
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
+from sglang.srt.managers.req_types import (
+    FINISH_ABORT,
+    FINISH_LENGTH,
+    FINISH_MATCHED_TOKEN,
+)
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
@@ -23,6 +27,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+from sglang.srt.mem_cache.common import release_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.prefill_checkpoint import prepare_checkpoint
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -295,6 +300,37 @@ class TestRequestEndCheckpoints(CustomTestCase):
         self.assertEqual(_cached_len(cache, PROMPT), 8)
         cache.unlock(req.lock)
         cache.sanity_check()
+
+    def test_aborted_streaming_turn_without_a_new_checkpoint(self):
+        """The release looks up the state at the request's tree node, which the
+        session replaces with a placeholder while the turn runs."""
+        for published_len in (0, 8):
+            with self.subTest(published_len=published_len):
+                cache, allocator, pool = _build(3)
+                free_tokens = allocator.available_size()
+                free_states = pool.mamba_allocator.available_size()
+                req = _running_req(cache, allocator, pool, up_to=published_len or None)
+                req.lock = cache.lock(req.last_node)
+                req.session = Session(128, session_id="s", streaming=True)
+                cache.maybe_hand_to_session(req)
+                if published_len:
+                    cache.checkpoint(req, up_to=published_len)
+                self.assertIsNone(req.kv.mamba_last_track_seqlen)
+
+                req.finished_reason = FINISH_ABORT()
+                release_kv_cache(req, cache, checkpoint=True)
+
+                self.assertEqual(cache.session.slots, {})
+                self.assertIsNone(req.lock)
+                self.assertEqual(_cached_len(cache, PROMPT), published_len)
+                self.assertEqual(
+                    allocator.available_size(), free_tokens - published_len
+                )
+                self.assertEqual(
+                    pool.mamba_allocator.available_size(),
+                    free_states - bool(published_len),
+                )
+                cache.sanity_check()
 
     def test_level2_keeps_every_chunk_with_sliding_window(self):
         cache, allocator, pool = _build(
