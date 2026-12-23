@@ -10,9 +10,9 @@ import torch
 
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
-    alloc_for_decode_prealloc,
 )
 from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.mem_cache.decode_allocation import alloc_for_decode_prealloc
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
     MHAGeometry,

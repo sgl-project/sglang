@@ -124,14 +124,10 @@ from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.hisparse import (
     DeepSeekV4HiSparseTokenToKVPoolAllocator,
 )
-from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     TreeLock,
     window_sub_pool_of,
-)
-from sglang.srt.mem_cache.capacity import (
-    shares_memory,
 )
 from sglang.srt.mem_cache.common import (
     RetractionBackup,
@@ -145,6 +141,7 @@ from sglang.srt.mem_cache.common import (
     start_restore_kv_cache,
     suffix_page_indices,
 )
+from sglang.srt.mem_cache.decode_allocation import allocate_decode_receive
 from sglang.srt.mem_cache.decode_prealloc import (
     DecodeLoad,
     DecodePreallocator,
@@ -156,7 +153,6 @@ from sglang.srt.mem_cache.decode_prealloc import (
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
-from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv_cache_builder import decode_retraction_max_tokens
 from sglang.srt.mem_cache.memory_pool import (
@@ -165,7 +161,7 @@ from sglang.srt.mem_cache.memory_pool import (
     ReqToTokenPool,
 )
 from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
-from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage, kv_storage_of
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.step_span_utils import detailed_annotations_enabled
 from sglang.srt.observability.req_time_stats import (
     set_schedule_time_batch,
@@ -190,7 +186,6 @@ from sglang.srt.sampling.watermarking.runtime import (
     seed_pd_watermark,
 )
 from sglang.srt.utils import ceil_align, is_npu, rank_consensus_checker
-from sglang.srt.utils.device import async_h2d
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -206,7 +201,6 @@ if TYPE_CHECKING:
         RequestRetirer,
     )
     from sglang.srt.mem_cache.decode_prealloc import PreallocBudget
-    from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
     from sglang.srt.speculative.domino_corrector import CorrectorContext
 
@@ -680,7 +674,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 if scheduler.enable_hisparse
                 else None
             ),
-            hisparse=scheduler.enable_hisparse,
+            hisparse=scheduler.hisparse_coordinator,
             bind_window_tails=binds_window_tails(
                 self.token_to_kv_pool, token_to_kv_pool_allocator
             ),
@@ -1563,10 +1557,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 indices_to_remove.add(i)
 
         # Waiting requests already have their device buffers.
-        if self.scheduler.enable_hisparse:
-            scan.remaining = self.preallocator.device_limit(
-                self.scheduler.hisparse_coordinator, len(self.transfer_queue.queue)
-            )
+        limit = self.preallocator.device_limit()
+        if limit is not None:
+            scan.remaining = max(0, limit - len(self.transfer_queue.queue))
 
         if self.scheduler.enable_lora:
             running_batches = (
@@ -2489,14 +2482,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             return len(last_batch.reqs)
         return 0
 
-    def _alloc_for_decode_prealloc(
-        self, allocator: BaseTokenToKVPoolAllocator, **kwargs
-    ) -> torch.Tensor:
-        storage = kv_storage_of(self.req_to_token_pool, allocator)
-        return alloc_for_decode_prealloc(
-            storage, allocator, tree_cache=self.tree_cache, **kwargs
-        )
-
     def _transfer_page_indices(
         self, decode_req: DecodeRequest, kv_indices: torch.Tensor, page_size: int
     ) -> np.ndarray:
@@ -2528,132 +2513,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if total_prefix_len is None:
             total_prefix_len = prefix_len
 
-        req_pool_indices = kv_storage_of(
-            self.req_to_token_pool, self.token_to_kv_pool_allocator
-        ).acquire([req])
-
-        assert req_pool_indices is not None, (
-            "req_pool_indices is full! There is a bug in memory estimation."
+        destination = allocate_decode_receive(
+            self.preallocator,
+            req,
+            prefix_indices=prefix_indices,
+            prefix_len=prefix_len,
+            total_prefix_len=total_prefix_len,
         )
-
-        fill_len = pre_alloc_fill_len(req)
-        req.kv.commit_prealloc(fill_len)
-
-        if prefix_len > 0:
-            self.req_to_token_pool.write(
-                (req.kv.req_pool_idx, slice(0, prefix_len)), prefix_indices
-            )
-
-        # TODO(retraction): when retraction is implemented with radix cache
-        # awareness, a retracted request should re-match the tree here
-        # instead of re-allocating from scratch. See move_resumed.
-        delta_len = fill_len - total_prefix_len
-        required_alloc_tokens = self.preallocator.alloc_tokens(
-            fill_len=fill_len, prefix_len=prefix_len
-        )
-
-        allocator = self.token_to_kv_pool_allocator
-        uses_swa_tail = self.preallocator.bind_window_tails
-        window_tails = self.preallocator.window_tails(fill_len)
-        swa_pages_charged = (
-            uses_swa_tail
-            and not is_swa_req_ring(allocator)
-            and not self.scheduler.enable_hisparse
-        )
-        shared = shares_memory(self.token_to_kv_pool_allocator)
-        # Admission includes evictable pages; allocation needs free pages.
-        # Every admission path has already reclaimed what it credited, so this
-        # is a safety net for a shortfall that appeared since, e.g. state taken
-        # from a shared memory. Each path reclaims and logs at most once here.
-        if get_disagg().disaggregation_decode_enable_radix_cache:
-            if swa_pages_charged or shared:
-                # Reclaims the take's whole demand: the window, then the full side.
-                reclaim_error = self.preallocator.reclaim(
-                    self.preallocator.demand(
-                        req,
-                        ceil_align(required_alloc_tokens, allocator.page_size),
-                        reserved=False,
-                    ),
-                    req.rid,
-                )
-                if reclaim_error is not None:
-                    logger.warning("%s", reclaim_error)
-            elif self.preallocator.full_available() < required_alloc_tokens:
-                result = self.tree_cache.evict_for_alloc(
-                    KVDemand(full_tokens=required_alloc_tokens)
-                )
-                if self.preallocator.full_available() < required_alloc_tokens:
-                    logger.warning(
-                        f"Eviction insufficient: needed {required_alloc_tokens} tokens, "
-                        f"available {self.preallocator.full_available()} "
-                        f"after evicting {result.num_tokens_evicted} tokens. "
-                        f"evictable_size={self.preallocator.full_evictable()}, "
-                        f"protected_size={self.preallocator.full_protected()}, "
-                        f"fill_len={fill_len}, prefix_len={prefix_len}, "
-                        f"total_prefix_len={total_prefix_len}, delta_len={delta_len}, "
-                        f"page_size={self.token_to_kv_pool_allocator.page_size}, "
-                        f"req={req.rid}"
-                    )
-
-        if self.scheduler.enable_hisparse:
-            # HiSparse is incompatible with decode-side L1 radix cache. Keep
-            # this path on the upstream full-allocation semantics.
-            assert prefix_len == 0
-
-            # Direct-to-host path: only allocate logical indices (no hisparse
-            # device indices) and allocate host indices for RDMA destination.
-            coordinator = self.scheduler.hisparse_coordinator
-            kv_loc = alloc_for_decode_prealloc_hisparse(
-                allocator,
-                req=req,
-                fill_len=fill_len,
-                uses_swa_tail=uses_swa_tail,
-                # HiSparse pools keep one window.
-                swa_tail_len=next(iter(window_tails.values()), fill_len),
-            )
-            # Allocate host indices for the RDMA transfer target.
-            host_indices = coordinator.mem_pool_host.alloc_paged_token_slots(
-                coordinator.req_to_host_pool,
-                coordinator.req_to_host_pool_allocated_len,
-                req.kv.req_pool_idx,
-                0,
-                coordinator.host_token_len(fill_len),
-            )
-        else:
-            kv_loc = self._alloc_for_decode_prealloc(
-                allocator,
-                req=req,
-                fill_len=fill_len,
-                delta_len=delta_len,
-                prefix_len=prefix_len,
-                total_prefix_len=total_prefix_len,
-                prefix_indices=prefix_indices,
-                uses_swa_tail=uses_swa_tail,
-                window_tails=window_tails,
-                req_to_token_pool=self.req_to_token_pool,
-            )
-        assert kv_loc is not None, (
-            f"KV cache is full! Bug in memory estimation. "
-            f"available={self.preallocator.full_available()}, "
-            f"evictable={self.preallocator.full_evictable()}, "
-            f"protected={self.preallocator.full_protected()}, "
-            f"required_alloc={required_alloc_tokens}, delta={delta_len}, "
-            f"fill={fill_len}, prefix={prefix_len}, total_prefix={total_prefix_len}, "
-            f"window_available={self.preallocator.window_available_sizes() if swa_pages_charged else -1}, "
-            f"window_evictable={self.preallocator.window_evictable_sizes() if swa_pages_charged else -1}, "
-            f"window_tails={window_tails}, "
-            f"page_size={allocator.page_size}, "
-            f"req={req.rid}"
-        )
-
-        self.req_to_token_pool.write(
-            (
-                req.kv.req_pool_idx,
-                slice(total_prefix_len, total_prefix_len + len(kv_loc)),
-            ),
-            kv_loc,
-        )
-
         # Truncate fill_len to kv_committed_len so checkpoint only
         # inserts committed KV into the radix tree. The last output token
         # hasn't had KV committed yet (output_ids is 1 ahead).
@@ -2664,176 +2530,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         req.extend_end = req.kv.kv_committed_len
         self.tree_cache.maybe_hand_to_session(req)
 
-        # Return the transfer destination indices:
-        if self.scheduler.enable_hisparse:
-            return host_indices
-        return kv_loc
-
-
-def alloc_for_decode_prealloc_hisparse(
-    allocator: BaseTokenToKVPoolAllocator,
-    *,
-    req: Req,
-    fill_len: int,
-    uses_swa_tail: bool,
-    swa_tail_len: int,
-) -> torch.Tensor:
-    req.kv.allocate_prealloc(fill_len)
-    device = allocator.device
-    prefix_lens = async_h2d([0], dtype=torch.int64, device=device)
-    prefix_lens_cpu = torch.tensor([0], dtype=torch.int64)
-    seq_lens = async_h2d([fill_len], dtype=torch.int64, device=device)
-    seq_lens_cpu = torch.tensor([fill_len], dtype=torch.int64)
-    last_loc = async_h2d([-1], dtype=torch.int64, device=device)
-    if uses_swa_tail:
-        kv_loc = allocator.alloc_extend_swa_tail(
-            prefix_lens=prefix_lens,
-            prefix_lens_cpu=prefix_lens_cpu,
-            seq_lens=seq_lens,
-            seq_lens_cpu=seq_lens_cpu,
-            last_loc=last_loc,
-            extend_num_tokens=fill_len,
-            swa_tail_len=swa_tail_len,
-        )
-        swa_evicted_seqlen = fill_len - swa_tail_len
-        assert swa_evicted_seqlen >= 0 and swa_evicted_seqlen % allocator.page_size == 0
-        req.kv.set_evicted_seqlen(window_sub_pool_of(allocator), swa_evicted_seqlen)
-    else:
-        kv_loc = allocator.alloc_logical_only(
-            prefix_lens=prefix_lens,
-            prefix_lens_cpu=prefix_lens_cpu,
-            seq_lens=seq_lens,
-            seq_lens_cpu=seq_lens_cpu,
-            last_loc=last_loc,
-            extend_num_tokens=fill_len,
-        )
-    return kv_loc
-
-
-def _evicted_by_caller(num_tokens: int) -> None:
-    """A pre-allocation's room was made before it: by the radix eviction in
-    `_pre_alloc`, or by admission."""
-
-
-def alloc_for_decode_prealloc(
-    storage: KVStorage | StaticKVStorage,
-    allocator: BaseTokenToKVPoolAllocator,
-    *,
-    req: Req,
-    fill_len: int,
-    delta_len: int,
-    prefix_len: int,
-    total_prefix_len: int,
-    prefix_indices: Optional[torch.Tensor],
-    uses_swa_tail: bool,
-    window_tails: Dict[str, int],
-    req_to_token_pool: Optional[ReqToTokenPool] = None,
-    tree_cache=None,
-) -> torch.Tensor:
-    """``window_tails`` maps each window pool to its live tail, the only part of
-    the new pages it binds with ``uses_swa_tail``; ``tree_cache`` is the step's."""
-    req.kv.allocate_prealloc(fill_len)
-    if allocator.page_size == 1:
-        return storage.take_tokens(
-            delta_len, make_room=_evicted_by_caller, receive=True
-        )
-    device = allocator.device
-    last_loc = (
-        prefix_indices[-1:].to(dtype=torch.int64, device=device)
-        if prefix_len > 0
-        else async_h2d([-1], dtype=torch.int64, device=device)
-    )
-    if hasattr(allocator, "c128_attn_allocator"):
-        # NPU DeepSeek-V4 pre-allocates its c4/c128 pages with the tokens.
-        return _alloc_for_decode_prealloc_dsv4(
-            allocator,
-            req=req,
-            fill_len=fill_len,
-            delta_len=delta_len,
-            total_prefix_len=total_prefix_len,
-            last_loc=last_loc,
-            uses_swa_tail=uses_swa_tail,
-            # The NPU pool keeps one window.
-            swa_tail_len=next(iter(window_tails.values()), fill_len),
-            req_to_token_pool=req_to_token_pool,
-        )
-    kv_loc = storage.take_extend(
-        rows=None,
-        prefix_lens=async_h2d([total_prefix_len], dtype=torch.int64, device=device),
-        prefix_lens_cpu=torch.tensor([total_prefix_len], dtype=torch.int64),
-        seq_lens=async_h2d([fill_len], dtype=torch.int64, device=device),
-        seq_lens_cpu=torch.tensor([fill_len], dtype=torch.int64),
-        last_loc=last_loc,
-        num_tokens=delta_len,
-        make_room=_evicted_by_caller,
-        # Full-attention layers reuse prefix KV; window layers allocate only
-        # the live tail of their own window.
-        window_tails=window_tails if uses_swa_tail else None,
-        tree_cache=tree_cache,
-        # The rows a peer's KV lands in: the receive writes them first.
-        receive=True,
-    )
-    if uses_swa_tail and kv_loc is not None:
-        for name, tail in window_tails.items():
-            evicted_seqlen = fill_len - tail
-            assert evicted_seqlen >= 0 and evicted_seqlen % allocator.page_size == 0
-            req.kv.set_evicted_seqlen(name, evicted_seqlen)
-    return kv_loc
-
-
-def _alloc_for_decode_prealloc_dsv4(
-    allocator: BaseTokenToKVPoolAllocator,
-    *,
-    req: Req,
-    fill_len: int,
-    delta_len: int,
-    total_prefix_len: int,
-    last_loc: torch.Tensor,
-    uses_swa_tail: bool,
-    swa_tail_len: int,
-    req_to_token_pool: Optional[ReqToTokenPool],
-) -> torch.Tensor:
-    assert req_to_token_pool is not None
-    from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
-        dsv4_prealloc_kwargs,
-        dsv4_unwrap_prealloc,
-    )
-
-    device = allocator.device
-    extra_kwargs = dsv4_prealloc_kwargs(
-        allocator,
-        req,
-        fill_len,
-        req_to_token_pool,
-        device=device,
-    )
-    if uses_swa_tail:
-        kv_loc = allocator.alloc_extend_swa_tail(
-            prefix_lens=async_h2d([total_prefix_len], dtype=torch.int64, device=device),
-            prefix_lens_cpu=torch.tensor([total_prefix_len], dtype=torch.int64),
-            seq_lens=async_h2d([fill_len], dtype=torch.int64, device=device),
-            seq_lens_cpu=torch.tensor([fill_len], dtype=torch.int64),
-            last_loc=last_loc,
-            extend_num_tokens=delta_len,
-            swa_tail_len=swa_tail_len,
-            **extra_kwargs,
-        )
-        swa_evicted_seqlen = fill_len - swa_tail_len
-        assert swa_evicted_seqlen >= 0 and swa_evicted_seqlen % allocator.page_size == 0
-        req.kv.set_evicted_seqlen(window_sub_pool_of(allocator), swa_evicted_seqlen)
-    else:
-        kv_loc = allocator.alloc_extend(
-            prefix_lens=async_h2d([total_prefix_len], dtype=torch.int64, device=device),
-            prefix_lens_cpu=torch.tensor([total_prefix_len], dtype=torch.int64),
-            seq_lens=async_h2d([fill_len], dtype=torch.int64, device=device),
-            seq_lens_cpu=torch.tensor([fill_len], dtype=torch.int64),
-            last_loc=last_loc,
-            extend_num_tokens=delta_len,
-            **extra_kwargs,
-        )
-    return dsv4_unwrap_prealloc(
-        kv_loc, req_to_token_pool, req, total_prefix_len, fill_len
-    )
+        return destination
 
 
 def _generate_fake_prefill_handoff_output_id(req: Req) -> int:

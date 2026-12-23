@@ -32,6 +32,7 @@ from sglang.srt.runtime_context import get_disagg, get_memory
 from sglang.srt.utils import ceil_align
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
@@ -118,7 +119,7 @@ class DecodePreallocator:
         bind_window_tails: bool,
         tree_cache: Optional[BasePrefixCache] = None,
         full_counters: bool = False,
-        hisparse: bool = False,
+        hisparse: Optional[HiSparseCoordinator] = None,
         logical_capacity: Optional[Callable[[], int]] = None,
     ):
         self.requests = requests
@@ -303,7 +304,7 @@ class DecodePreallocator:
 
     def _separate_pool_full_capacity(self) -> int:
         allocator = self.allocator
-        if self.hisparse:
+        if self.hisparse is not None:
             logical = allocator.logical_attn_allocator
             if self.bind_window_tails and hasattr(logical, "full_available_size"):
                 return logical.full_available_size()
@@ -509,14 +510,15 @@ class DecodePreallocator:
             self.tree_cache.release_swa(req.lock)
         return self.alloc_tokens(fill_len=fill, prefix_len=resident)
 
-    def device_limit(self, coordinator, transfers: int) -> int | float:
-        if not self.hisparse:
-            return float("inf")
+    def device_limit(self) -> Optional[int]:
+        coordinator = self.hisparse
+        if coordinator is None:
+            return None
         per_request = (
             coordinator.padded_buffer_size + coordinator.spec_swap.scratch_capacity
         )
         available = self.allocator.hisparse_attn_allocator.available_size()
-        return max(0, available // per_request - transfers)
+        return available // per_request
 
     @capacity_decision
     def admit_receive(
@@ -548,7 +550,8 @@ class DecodePreallocator:
         if not budget.admits(admission):
             return ReceiveStatus.NO_ROOM
         if self.prices_windows or (
-            get_disagg().disaggregation_decode_enable_radix_cache and not self.hisparse
+            get_disagg().disaggregation_decode_enable_radix_cache
+            and self.hisparse is None
         ):
             take = self.demand(
                 req,
