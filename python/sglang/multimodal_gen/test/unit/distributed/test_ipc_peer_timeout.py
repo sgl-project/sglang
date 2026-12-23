@@ -26,6 +26,9 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_mult
     describe_peer_timeouts,
 )
 from sglang.multimodal_gen.runtime.entrypoints import http_server
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    AsyncSchedulerClient,
+)
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
 from sglang.multimodal_gen.runtime.pipelines_core.executors.parallel_executor import (
     ParallelExecutor,
@@ -38,7 +41,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
     StageParallelismType,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.multimodal_gen.runtime.scheduler_client import AsyncSchedulerClient
 
 RANKS = list(range(8))
 

@@ -20,7 +20,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     RESIDENT,
 )
 from sglang.multimodal_gen.runtime.platforms import (
@@ -129,11 +129,11 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         cached = self.__dict__.get("_release_metadata_cache")
         if cached is not None and cached[0] == self.model_path:
             return cached[1]
+        from sglang.multimodal_gen.runtime.loader.weights.hub import (
+            maybe_download_model_index,
+        )
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.release_metadata import (
             MiniMaxH3ReleaseMetadata,
-        )
-        from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-            maybe_download_model_index,
         )
 
         metadata = MiniMaxH3ReleaseMetadata.from_model_index(
@@ -160,11 +160,11 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         if cached is not None and cached[0] == self.model_path:
             return cached[1]
         from sglang.multimodal_gen import envs
+        from sglang.multimodal_gen.runtime.loader.weights.hub import (
+            maybe_download_model,
+        )
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.time_request import (
             minimax_h3_image_pdd_grid,
-        )
-        from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-            maybe_download_model,
         )
 
         if envs.SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS:
@@ -230,15 +230,18 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         supported_backends = (None, dense_backend)
         if dense_backend is AttentionBackendEnum.FA:
             supported_backends += (AttentionBackendEnum.FP8_FA_SM120,)
+        if current_platform.is_npu():
+            supported_backends += (AttentionBackendEnum.LASER_ATTN,)
         if selected_backend not in supported_backends:
             raise ValueError(
                 "MiniMax H3 image requires dense FlashAttention "
-                f"(--attention-backend {dense_backend.name.lower()} on this platform); "
-                "CUDA also supports explicit fp8_fa_sm120 attention"
+                f"(--attention-backend {dense_backend.name.lower()} on this platform)"
+                + (" or laser_attn on NPU" if current_platform.is_npu() else "")
+                + "; CUDA also supports explicit fp8_fa_sm120 attention"
             )
-        if (
-            server_args.ring_degree > 1
-            and selected_backend is AttentionBackendEnum.FP8_FA_SM120
+        if server_args.ring_degree > 1 and selected_backend in (
+            AttentionBackendEnum.FP8_FA_SM120,
+            AttentionBackendEnum.LASER_ATTN,
         ):
             raise ValueError(
                 "MiniMax H3 image Ring parallelism requires FlashAttention"

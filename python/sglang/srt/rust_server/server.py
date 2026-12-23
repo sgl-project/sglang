@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import meteorjson
 import msgspec
+import numpy as np
 import psutil
 
 from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
@@ -83,6 +84,7 @@ from sglang.srt.utils.flatten import (
     NestedRowColumns,
     OptionalArrayColumn,
     RaggedPairColumns,
+    is_prompt_column_name,
 )
 from sglang.srt.utils.json_response import ORJSON_RESPONSE_OPTIONS
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
@@ -106,6 +108,57 @@ _EXTRAS_HEADER_COLS = 12
 DRAIN_DRAINING = 1
 DRAIN_FORCE_REQUESTED = 2
 DRAIN_CLOSED = 4
+
+
+# Preserve the precision of selector-produced values; narrower NumPy types
+# use the next lossless wire type. All scheduler buffers are little-endian.
+_PROMPT_COLUMN_TYPES = {
+    "b": {1: ("bool", "?")},
+    "f": {2: ("f32", "<f4"), 4: ("f32", "<f4"), 8: ("f64", "<f8")},
+    "i": {1: ("i32", "<i4"), 2: ("i32", "<i4"), 4: ("i32", "<i4"), 8: ("i64", "<i8")},
+    "u": {1: ("i32", "<i4"), 2: ("i32", "<i4"), 4: ("i64", "<i8"), 8: ("u64", "<u8")},
+}
+
+
+def _pack_input_logprob_columns(columns, batch_size: int, buffers: list) -> list:
+    """Header per request: (name, dtype, scored rows, width), zero width for a scalar."""
+    if columns is None:
+        return []
+    if len(columns) != batch_size:
+        raise ValueError("input_logprob_columns must have one entry per request")
+    layouts = []
+    for request in columns:
+        fields = []
+        rows = None
+        if request and len(request) > 32:
+            raise ValueError("at most 32 prompt columns per request")
+        for name, values in (request or {}).items():
+            if not isinstance(name, str) or not 1 <= len(name.encode("utf-8")) <= 128:
+                raise ValueError("prompt column names must be 1 to 128 UTF-8 bytes")
+            if not is_prompt_column_name(name):
+                continue
+            array = np.asarray(values)
+            wire_type = _PROMPT_COLUMN_TYPES.get(array.dtype.kind, {}).get(
+                array.dtype.itemsize
+            )
+            if wire_type is None:
+                raise ValueError(f"unsupported prompt column dtype {array.dtype}")
+            if array.ndim not in (1, 2) or (
+                array.ndim == 2 and not 1 <= array.shape[1] <= 1024
+            ):
+                raise ValueError(
+                    "a prompt column must have shape [rows] or [rows, width] (width 1 to 1024)"
+                )
+            if rows is not None and len(array) != rows:
+                raise ValueError(
+                    "prompt columns for a request must score the same positions"
+                )
+            rows = len(array)
+            tag, dtype = wire_type
+            fields.append((name, tag, rows, 0 if array.ndim == 1 else array.shape[1]))
+            buffers.append(array.astype(dtype, copy=False).tobytes())
+        layouts.append(fields)
+    return layouts if any(layouts) else []
 
 
 class AdmissionAbortError(Exception):
@@ -1437,6 +1490,9 @@ class RustServer:
             stats,
             weights_lens,
             payload.spec_verify_ct or [],
+            _pack_input_logprob_columns(
+                payload.input_logprob_columns, len(rids), data_cols
+            ),
         ]
         while trailing and not trailing[-1]:
             trailing.pop()
