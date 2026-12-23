@@ -123,6 +123,10 @@ class HybridAttnBackend(AttentionBackend):
         return self.prefill_backend.supports_full_cuda_graph_chunked_prefix
 
     @property
+    def supports_full_cuda_graph_split_prefix(self) -> bool:
+        return self.prefill_backend.supports_full_cuda_graph_split_prefix
+
+    @property
     def dllm_attention(self):
         return self.prefill_backend.dllm_attention
 

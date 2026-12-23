@@ -635,6 +635,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     can_run_dp_draft_cuda_graph: bool = False
     can_run_dp_prefill_cuda_graph: bool = False
     dp_prefill_cuda_graph_max_prefix_len: int = 0
+    # True when a FullCG split-prefix runner captures or replays the fresh
+    # (no-prefix) graph variant, letting the backend skip paged planning/merge.
+    full_cg_prefill_no_prefix: bool = False
     global_forward_mode: Optional[ForwardMode] = None
 
     # Current layer-stack invocation; each TBO child owns a separate stream.
