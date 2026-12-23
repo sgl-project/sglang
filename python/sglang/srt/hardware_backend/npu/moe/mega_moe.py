@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import weakref
 from typing import TYPE_CHECKING, Optional
 
@@ -29,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 _BUFFER_NAME = "ascend_ops_mega_moe"
 _MX_DISPATCH_QUANT_MODE = 4
+_COMPACT_INDEX_DISABLED = False
 _ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
 _DUMMY_IDS: dict[tuple[torch.device, int], torch.Tensor] = {}
 _MASK_CACHE: dict[tuple[int, torch.device, int, torch.dtype], torch.Tensor] = {}
@@ -380,13 +380,6 @@ def _resolve_num_token_non_padded() -> Optional[torch.Tensor]:
     return get_bound() if get_bound is not None else None
 
 
-def _is_arch22_ascendc_active(mega_moe_fn) -> bool:
-    if not getattr(mega_moe_fn, "__module__", "").startswith("sgl_kernel_npu"):
-        return False
-    choice = os.environ.get("SGL_MEGA_MOE_ARCH22_IMPL", "ascendc").strip().lower()
-    return choice in ("ascendc", "auto", "1")
-
-
 def _can_fast_prepare(
     x: torch.Tensor,
     state: _MegaMoEState,
@@ -423,7 +416,6 @@ def _supports_compact_index_rows(
     is_arch35: bool,
     quantized: bool,
     int4: bool,
-    arch22_ascendc: bool,
 ) -> bool:
     # Mirrors ConfigureA3CompactIndexWindow / SupportsA3CompactIndexShape
     # (batched=False). Legacy A3 offsets depend on local M and need capacity padding.
@@ -431,7 +423,6 @@ def _supports_compact_index_rows(
         not is_arch35
         and quantized
         and not int4
-        and arch22_ascendc
         and state.ep_size <= 16
         and 0 < num_experts <= 1024
         and 0 < topk <= 8
@@ -540,6 +531,7 @@ def _prepare_inputs_fast(
 def run_mega_moe(
     x: torch.Tensor, config: MoeRunnerConfig, state: _MegaMoEState
 ) -> torch.Tensor:
+    global _COMPACT_INDEX_DISABLED
     mega_moe, _ = _mega_moe_ops()
 
     from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
@@ -597,15 +589,16 @@ def run_mega_moe(
         if state.valid_topk_ids and state.ep_size >= 2
         else None
     )
+    raw_x = x
+    compact_index = False
     if _can_fast_prepare(x, state, config, is_arch35, num_token_non_padded):
-        compact_index = _supports_compact_index_rows(
+        compact_index = not _COMPACT_INDEX_DISABLED and _supports_compact_index_rows(
             state,
             config.num_experts,
             state.topk_ids.shape[1],
             is_arch35=is_arch35,
             quantized=quantized,
             int4=int4,
-            arch22_ascendc=not is_arch35 and _is_arch22_ascendc_active(mega_moe),
         )
         x, ids, weights, mask = _prepare_inputs_fast(
             x,
@@ -631,10 +624,7 @@ def run_mega_moe(
         quant_mode,
         quant_dtype,
     )
-    output, _ = mega_moe(
-        x=x,
-        topk_ids=ids,
-        topk_weights=weights,
+    megamoe_kwargs = dict(
         l1_weights=w13,
         l2_weights=w2,
         sym_buffer=sym_buffer,
@@ -646,4 +636,34 @@ def run_mega_moe(
         **_activation_args(config),
         **weight_types,
     )
+    try:
+        output, _ = mega_moe(
+            x=x,
+            topk_ids=ids,
+            topk_weights=weights,
+            **megamoe_kwargs,
+        )
+    except Exception:
+        if not compact_index:
+            raise
+        _COMPACT_INDEX_DISABLED = True
+        logger.warning(
+            "MegaMoE compact-index fast path failed; falling back to "
+            "capacity-padded inputs.",
+            exc_info=True,
+        )
+        x, ids, weights, mask = _prepare_inputs(
+            raw_x,
+            state.topk_ids,
+            state.topk_weights,
+            state.buffer_capacity,
+            is_arch35,
+        )
+        megamoe_kwargs["x_active_mask"] = mask
+        output, _ = mega_moe(
+            x=x,
+            topk_ids=ids,
+            topk_weights=weights,
+            **megamoe_kwargs,
+        )
     return output[:rows]
