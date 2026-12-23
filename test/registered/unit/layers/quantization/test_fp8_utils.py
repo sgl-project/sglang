@@ -15,6 +15,7 @@ from sglang.srt.layers.quantization.fp8 import (
 from sglang.srt.layers.quantization.fp8_utils import (
     Fp8GemmRunnerBackend,
     Mxfp8DenseGemmBackend,
+    block_fp8_mxfp8_k_alignment,
     block_fp8_scale_to_mxfp8_e8m0,
     can_serve_block_fp8_as_mxfp8,
     inverse_transform_scale_ue8m0,
@@ -271,6 +272,77 @@ class TestBlockFp8AsMxfp8(CustomTestCase):
                 self.assertFalse(can_serve_block_fp8_as_mxfp8([32, 32], None))
                 platform.is_blackwell = False
                 self.assertFalse(can_serve_block_fp8_as_mxfp8([32, 32], "ue8m0"))
+
+    @patch.object(fp8_utils, "_raw_flashinfer_mm_mxfp8", MagicMock(), create=True)
+    def test_block_fp8_mxfp8_k_alignment_and_prepare_gate(self):
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+        with (
+            patch.object(fp8_utils, "get_device_sm", return_value=120),
+            patch.object(
+                fp8_utils._raw_flashinfer_mm_mxfp8,
+                "is_backend_supported",
+                return_value=True,
+            ),
+        ):
+            self.assertEqual(
+                block_fp8_mxfp8_k_alignment(Mxfp8DenseGemmBackend.FLASHINFER_CUTLASS),
+                128,
+            )
+            self.assertEqual(
+                block_fp8_mxfp8_k_alignment(Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL),
+                32,
+            )
+            self.assertEqual(
+                block_fp8_mxfp8_k_alignment(Mxfp8DenseGemmBackend.GFX95_DOT_SCALED),
+                32,
+            )
+
+        with (
+            patch.object(fp8_utils, "get_device_sm", return_value=100),
+            patch.object(
+                fp8_utils._raw_flashinfer_mm_mxfp8,
+                "is_backend_supported",
+                return_value=False,
+            ),
+        ):
+            self.assertEqual(
+                block_fp8_mxfp8_k_alignment(Mxfp8DenseGemmBackend.FLASHINFER_CUTLASS),
+                32,
+            )
+
+        for sm, b12x_supported, k, expected_ready in (
+            (120, True, 288, False),
+            (120, True, 576, False),
+            (120, True, 256, True),
+            (100, False, 288, True),
+        ):
+            with (
+                self.subTest(sm=sm, k=k),
+                patch.object(fp8_utils, "get_device_sm", return_value=sm),
+                patch.object(
+                    fp8_utils._raw_flashinfer_mm_mxfp8,
+                    "is_backend_supported",
+                    return_value=b12x_supported,
+                ),
+            ):
+                method = object.__new__(Fp8LinearMethod)
+                method.weight_block_size = [32, 32]
+                method.mxfp8_dense_backend = Mxfp8DenseGemmBackend.FLASHINFER_CUTLASS
+                method._process_mxfp8_linear_weight_scale = MagicMock()
+
+                n = 64
+                layer = SimpleNamespace(
+                    weight=torch.empty((n, k), dtype=torch.float8_e4m3fn),
+                    weight_scale_inv=torch.ones(
+                        (n // 32, k // 32), dtype=torch.float32
+                    ),
+                )
+                method._prepare_block_fp8_as_mxfp8(layer)
+                self.assertEqual(layer.block_fp8_mxfp8_ready, expected_ready)
+                self.assertEqual(
+                    method._process_mxfp8_linear_weight_scale.called, expected_ready
+                )
 
 
 class TestApplyFp8LinearScaleDispatch(CustomTestCase):
