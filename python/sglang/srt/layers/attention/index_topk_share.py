@@ -85,12 +85,13 @@ class IndexTopKShareState:
             meta = batch.attn_cp_metadata
             size = get_parallel().attn_cp_size
             # Only a regular, dense interleave has owner=i%size, row=i//size.
-            # A ragged tail or a custom mapping needs the normal reorder.
+            # A padded shard would wrap negative indices past the last live row.
             if (
                 is_interleave_extend(batch)
                 and select is not None
                 and select.ndim == 1
                 and meta.total_seq_lens % size == 0
+                and topk_indices.shape[0] * size == meta.total_seq_lens
                 and 0 < select.numel() < meta.total_seq_lens // size
                 and meta.per_rank_actual_token == [meta.total_seq_lens // size] * size
                 and meta.gather_index is None

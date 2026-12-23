@@ -196,13 +196,18 @@ def test_publish_nextn_preserves_carry_and_selected_seed():
     assert torch.equal(buf, rows[[1, 3]])
 
 
-@pytest.mark.parametrize("ragged", [False, True])
-def test_publish_nextn_selects_dense_interleave_only(ragged):
+@pytest.mark.parametrize(
+    "total,local_rows,expect_compact",
+    [(16, 8, True), (15, 8, False), (16, 9, False)],
+    ids=["dense", "ragged", "padded-shard"],
+)
+def test_publish_nextn_selects_dense_interleave_only(total, local_rows, expect_compact):
     # Simulate the NPU device tag on CPU. Rank 0 owns even rows.
-    total = 15 if ragged else 16
-    source = torch.arange(total * 3, dtype=torch.int32).view(total, 3)
-    local = source[::2]
-    select = torch.tensor([1, 8, total - 1])
+    padded = torch.arange(local_rows * 2 * 3, dtype=torch.int32).view(-1, 3)
+    source = padded[:total]
+    local = padded[::2]
+    # -1 must select the last logical row, even when each shard has padding.
+    select = torch.tensor([1, 8, -1])
     shard = SimpleNamespace(
         device=SimpleNamespace(type="npu"),
         shape=local.shape,
@@ -216,8 +221,9 @@ def test_publish_nextn_selects_dense_interleave_only(ragged):
     )
 
     def gather(rows):
-        assert torch.equal(rows, local[select // 2])
-        return torch.cat([rows, source[1::2][select // 2]])
+        offsets = select.remainder(local_rows * 2) // 2
+        assert torch.equal(rows, local[offsets])
+        return torch.cat([rows, padded[1::2][offsets]])
 
     with (
         patch.object(index_topk_share, "is_cp_active", return_value=True),
@@ -238,7 +244,8 @@ def test_publish_nextn_selects_dense_interleave_only(ragged):
         IndexTopKShareState.from_mtp_carry(batch).publish_nextn(shard)
 
     assert torch.equal(buf, source[select])
-    assert (compact.call_count, full.call_count) == ((0, 1) if ragged else (1, 0))
+    expected_calls = (1, 0) if expect_compact else (0, 1)
+    assert (compact.call_count, full.call_count) == expected_calls
 
 
 if __name__ == "__main__":
