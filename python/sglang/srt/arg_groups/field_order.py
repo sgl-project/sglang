@@ -624,5 +624,6 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_token_map_record_path",
     "mscclpp_mode",
     "mscclpp_ep_layout",
+    "swa_kv_cache_dtype",
 )
 # fmt: on

@@ -1,4 +1,4 @@
-"""--kv-cache-dtype-skip-layers keeps sliding-window KV rows in the model dtype."""
+"""Sliding-window KV dtype overrides for FP8 and NVFP4 caches."""
 
 import unittest
 from types import SimpleNamespace
@@ -9,7 +9,7 @@ import torch
 from sglang.srt.arg_groups import kv_cache_hook
 from sglang.srt.arg_groups.kv_cache_hook import handle_cache_compatibility
 from sglang.srt.configs.model_config import AttentionArch
-from sglang.srt.mem_cache.kv_cache_dtype import kv_cache_dtype_skip_layers_swa_dtype
+from sglang.srt.mem_cache.kv_cache_dtype import swa_kv_dtype_override
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_context, override_platform
 from sglang.srt.server_args import ServerArgs
@@ -83,6 +83,25 @@ class TestKVCacheDtypeSkipLayersArgs(CustomTestCase):
 
     def test_sliding_window_accepted(self):
         handle_cache_compatibility(self._make_args())
+
+    def test_fp8_windows_require_native_nvfp4_and_a_separate_pool(self):
+        fields = dict(
+            skip_layers=(), kv_cache_dtype="nvfp4", swa_kv_cache_dtype="fp8_e4m3"
+        )
+        handle_cache_compatibility(self._make_args(**fields))
+        for changes, message in (
+            (dict(kv_cache_dtype="fp8_e4m3"), "requires --kv-cache-dtype nvfp4"),
+            (dict(skip_layers=["sliding_window"]), "cannot be combined"),
+            (dict(disable_hybrid_swa_memory=True), "disable-hybrid-swa-memory"),
+            (dict(enable_unified_memory=True), "enable-unified-memory"),
+            (dict(prefill_attention_backend="flashinfer"), "backend"),
+            (
+                dict(model_config=_model_config(is_hybrid_swa=False)),
+                "hybrid sliding-window",
+            ),
+        ):
+            with self.subTest(**changes), self.assertRaisesRegex(ValueError, message):
+                handle_cache_compatibility(self._make_args(**(fields | changes)))
 
     def test_exact_sliding_window_layer_indices_accepted(self):
         handle_cache_compatibility(
@@ -191,11 +210,22 @@ class TestKVCacheDtypeSkipLayersPool(CustomTestCase):
         self.addCleanup(override.restore)
 
     def _swa_dtype(self, kv_cache_dtype=torch.float8_e4m3fn, is_draft_worker=False):
-        return kv_cache_dtype_skip_layers_swa_dtype(
+        return swa_kv_dtype_override(
             kv_cache_dtype=kv_cache_dtype,
             model_dtype=torch.bfloat16,
             is_draft_worker=is_draft_worker,
         )
+
+    def test_fp8_window_override_follows_nvfp4_storage(self):
+        override = get_context().override_server_args(swa_kv_cache_dtype="fp8_e4m3")
+        override.install()
+        self.addCleanup(override.restore)
+        for draft in (False, True):
+            self.assertEqual(
+                self._swa_dtype(torch.float4_e2m1fn_x2, draft), torch.float8_e4m3fn
+            )
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            self.assertIsNone(self._swa_dtype(dtype, is_draft_worker=True))
 
     def test_swa_dtype_is_the_model_dtype(self):
         self._publish(["sliding_window"])

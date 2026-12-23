@@ -94,26 +94,90 @@ def _fa4_draft_reads_kv_dtype(
 KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW = "sliding_window"
 
 
-def kv_cache_dtype_skip_layers_swa_dtype(
+def swa_kv_dtype_override(
     *,
     kv_cache_dtype: torch.dtype,
     model_dtype: torch.dtype,
     is_draft_worker: bool,
 ) -> Optional[torch.dtype]:
-    """KV dtype of the sliding-window sub-pool under --kv-cache-dtype-skip-layers.
+    """Return None when both pools share storage dtype and quantization.
 
-    The skipped layers keep the model dtype while the full-attention layers use
-    ``kv_cache_dtype``. None means the flag does not apply and both sub-pools
-    share ``kv_cache_dtype``: the flag is unset, the runner is a draft (the flag
-    covers the target model only), or the cache already stores the model dtype.
+    A draft inherits FP8 windows only when it also inherits NVFP4 storage.
+    Skipping quantization is a target-only option.
     """
     from sglang.srt.runtime_context import get_model
 
-    if is_draft_worker or not get_model().kv_cache_dtype_skip_layers:
-        return None
-    if kv_cache_dtype == model_dtype:
-        return None
-    return model_dtype
+    cfg = get_model()
+    if (
+        cfg.swa_kv_cache_dtype == "fp8_e4m3"
+        and kv_cache_dtype == torch.float4_e2m1fn_x2
+    ):
+        return torch.float8_e4m3fn
+    if (
+        not is_draft_worker
+        and cfg.kv_cache_dtype_skip_layers
+        and kv_cache_dtype != model_dtype
+    ):
+        return model_dtype
+    return None
+
+
+def swa_shares_full_kv_geometry(model_config: "ModelConfig") -> bool:
+    """Whether sliding-window layers store K/V rows shaped like the full
+    layers'. The hybrid pool allocates both sub-pools with the full geometry."""
+    return (
+        model_config.get_swa_num_kv_heads(1) == model_config.get_num_kv_heads(1)
+        and model_config.swa_head_dim == model_config.head_dim
+        and model_config.swa_v_head_dim == model_config.v_head_dim
+    )
+
+
+def check_fp4_hybrid_swa_supported(
+    model_config: "ModelConfig", *, native: bool
+) -> None:
+    """Check the native GenMHA contract before weight loading and pool allocation."""
+    if not native:
+        # FlashInfer's workspace and page table describe only one pool.
+        raise NotImplementedError(
+            "Hybrid SWA needs native FP4 attention (--kv-cache-dtype nvfp4 "
+            "with trtllm_mha prefill and decode on SM100)."
+        )
+    text = model_config.hf_text_config
+    if model_config.attention_chunk_size:
+        raise NotImplementedError(
+            "Hybrid SWA NVFP4 does not support chunk-local attention (e.g. Llama 4)."
+        )
+    if (getattr(text, "attn_logit_softcapping", None) or 0) > 0:
+        raise NotImplementedError(
+            "Hybrid SWA NVFP4 does not support attention logit softcapping."
+        )
+
+    # The native output buffer has one width, even on models with per-layer
+    # query heads (Laguna) or a separate sliding-window setting (Step3p5).
+    q_heads = {model_config.num_attention_heads}
+    q_heads.update(getattr(text, "num_attention_heads_per_layer", None) or ())
+    other = getattr(text, "attention_other_setting", None)
+    if isinstance(other, dict) and other.get("num_attention_heads") is not None:
+        q_heads.add(other["num_attention_heads"])
+    if len(q_heads) > 1:
+        raise NotImplementedError(
+            f"Hybrid SWA NVFP4 does not support different query head counts {q_heads}."
+        )
+
+    if model_config.is_hybrid_swa_compress or not swa_shares_full_kv_geometry(
+        model_config
+    ):
+        raise NotImplementedError(
+            "Hybrid SWA NVFP4 requires the same KV head layout for full and sliding-window layers."
+        )
+    if (
+        model_config.head_dim != model_config.v_head_dim
+        or model_config.head_dim not in (64, 128, 256)
+    ):
+        raise NotImplementedError(
+            "Hybrid SWA NVFP4 needs equal K/V head dimensions of 64, 128 or 256, "
+            f"got {model_config.head_dim}/{model_config.v_head_dim}."
+        )
 
 
 def mxfp8_kv_via_bf16(*, platform) -> bool:

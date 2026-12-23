@@ -92,7 +92,9 @@ def _draft_pool(*, hnd=False):
     )
 
 
-def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
+def _construct_backend(
+    runner, *, configured=0, xqa=False, native_fp4=False, window_pool=None
+):
     """Build a TRTLLMHAAttnBackend on CPU; returns it and the mocked
     ``_init_full_attn_kv_splits``."""
     access = (
@@ -148,7 +150,7 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
         )
         stack.enter_context(
             patch.object(
-                trtllm_mha_backend, "resolve_window_kv_pool", return_value=None
+                trtllm_mha_backend, "resolve_window_kv_pool", return_value=window_pool
             )
         )
         stack.enter_context(
@@ -203,10 +205,56 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
         initialize = stack.enter_context(
             patch.object(TRTLLMHAAttnBackend, "_init_full_attn_kv_splits")
         )
-        return TRTLLMHAAttnBackend(runner), initialize
+        return TRTLLMHAAttnBackend(
+            runner, skip_prefill=window_pool is not None
+        ), initialize
 
 
 class TestTRTLLMHAPagedKV(CustomTestCase):
+    def test_window_dtype_controls_fused_writes_and_bmm_scales(self):
+        fp4, fp8 = torch.float4_e2m1fn_x2, torch.float8_e4m3fn
+        for full, window, draft in (
+            (fp4, fp8, False),
+            (fp4, fp8, True),
+            (fp8, torch.bfloat16, False),
+        ):
+            with self.subTest(full=full, window=window, draft=draft):
+                runner = _fake_runner(req_to_token_row_width=64, kv_cache_dtype=full)
+                runner.is_draft_worker = draft
+                pool = SWAKVPool(
+                    size=64,
+                    size_swa=32,
+                    page_size=16,
+                    dtype=full,
+                    swa_dtype=window,
+                    head_num=2,
+                    head_dim=64,
+                    swa_attention_layer_ids=[0],
+                    full_attention_layer_ids=[1],
+                    device="cpu",
+                )
+                pool.register_mapping(torch.arange(64))
+                runner.token_to_kv_pool = pool
+                backend, _ = _construct_backend(
+                    runner, native_fp4=full == fp4, window_pool=pool
+                )
+                layer = SimpleNamespace(
+                    layer_id=0, scaling=0.5, k_scale_float=0.25, v_scale_float=0.75
+                )
+                self.assertEqual(backend._layer_kv_dtype(layer), window)
+                self.assertEqual(
+                    backend._should_use_fused_fp8_path(
+                        True, torch.ones(1), None, layer
+                    ),
+                    window == fp8,
+                )
+                self.assertEqual(
+                    backend._get_bmm_scales(layer),
+                    (0.125, 0.75) if window == fp8 else (0.5, 1.0),
+                )
+                layer.layer_id = 1
+                self.assertEqual(backend._layer_kv_dtype(layer), full)
+
     def test_draft_splits_logical_pages_without_moving_slots(self):
         runner = _fake_runner(req_to_token_row_width=512)
         runner.page_size = 256

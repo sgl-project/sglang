@@ -78,6 +78,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 )
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
+from sglang.srt.mem_cache.kv_cache_dtype import check_fp4_hybrid_swa_supported
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     HybridLinearKVPool,
@@ -2595,22 +2596,21 @@ class KVCacheConfigurator:
                 "Choose another --kv-cache-dtype."
             )
 
-    def _kv_cache_dtype_skip_layers_swa_dtype(self) -> Optional[torch.dtype]:
-        """SWA sub-pool dtype under --kv-cache-dtype-skip-layers, else None."""
+    def _swa_kv_dtype_override(self) -> Optional[torch.dtype]:
         from sglang.srt.mem_cache.kv_cache_dtype import (
-            kv_cache_dtype_skip_layers_swa_dtype,
+            swa_kv_dtype_override,
         )
 
-        return kv_cache_dtype_skip_layers_swa_dtype(
+        return swa_kv_dtype_override(
             kv_cache_dtype=self.kv_cache_dtype,
             model_dtype=self.model_dtype,
             is_draft_worker=self.is_draft_worker,
         )
 
-    def _reject_kv_cache_dtype_skip_layers(self, *, pool: str) -> None:
-        if self._kv_cache_dtype_skip_layers_swa_dtype() is not None:
+    def _reject_swa_dtype_override(self, *, pool: str) -> None:
+        if self._swa_kv_dtype_override() is not None:
             raise NotImplementedError(
-                f"--kv-cache-dtype-skip-layers does not support {pool}."
+                f"A separate sliding-window KV dtype does not support {pool}."
             )
 
     def _build_ascend_swa_kv_pool(
@@ -2619,7 +2619,7 @@ class KVCacheConfigurator:
         full_max_total_num_tokens: Optional[int],
         swa_max_total_num_tokens: Optional[int],
     ) -> KVCache:
-        self._reject_kv_cache_dtype_skip_layers(pool="the Ascend KV pool")
+        self._reject_swa_dtype_override(pool="the Ascend KV pool")
         from sglang.srt.hardware_backend.npu.memory_pool_npu import (
             NPUMHATokenToKVPool,
         )
@@ -3005,7 +3005,7 @@ class KVCacheConfigurator:
                 use_fp4_indexer=get_exec().kernel.enable_fp4_indexer,
             )
 
-        self._reject_kv_cache_dtype_skip_layers(pool="MLA sliding-window KV pools")
+        self._reject_swa_dtype_override(pool="MLA sliding-window KV pools")
         return SWAKVPool(
             size=full_max_total_num_tokens,
             size_swa=swa_max_total_num_tokens,
@@ -3112,19 +3112,26 @@ class KVCacheConfigurator:
             if self.kv_cache_dtype_str == "mxfp8"
             else mha_pool_class
         )
-        # --kv-cache-dtype-skip-layers: the sliding-window sub-pool keeps the
-        # model dtype while the full-attention sub-pool stores FP8.
-        swa_dtype = self._kv_cache_dtype_skip_layers_swa_dtype()
-        if swa_dtype is not None and (
-            self.is_hybrid_swa_compress or self.kv_cache_dtype != torch.float8_e4m3fn
-        ):
-            raise NotImplementedError(
-                "--kv-cache-dtype-skip-layers needs an FP8 E4M3 KV cache and "
-                "sliding-window layers with the full layers' head geometry."
+        # FP4 sub-pools share one method indexed by global layer id.
+        quant_method = self._build_fp4_quant_method(
+            num_layers=self.layer_info.num_effective_layers
+        )
+        if quant_method is not None:
+            check_fp4_hybrid_swa_supported(
+                self.model_config,
+                native=quant_method.needs_native_fp4_scales()
+                and not quant_method.needs_dequant_workspace(),
             )
+            kwargs["quant_method"] = quant_method
+        swa_dtype = self._swa_kv_dtype_override()
         if swa_dtype is not None:
-            # Passed only when set, so a custom hybrid_pool_class needs to
-            # accept it only when it supports the flag.
+            if self.is_hybrid_swa_compress or (
+                quant_method is None and self.kv_cache_dtype != torch.float8_e4m3fn
+            ):
+                raise NotImplementedError(
+                    "A separate sliding-window KV dtype requires FP8 E4M3 or native "
+                    "NVFP4 and matching head geometry."
+                )
             kwargs["swa_dtype"] = swa_dtype
         swa_attention_layer_ids = self.layer_info.swa_attention_layer_ids
         full_attention_layer_ids = self.layer_info.full_attention_layer_ids
@@ -3139,7 +3146,7 @@ class KVCacheConfigurator:
             size_swa=size_swa,
             page_size=self.pool_page_size,
             dtype=self.kv_cache_dtype,
-            post_capture_active=self.post_capture_kv_active,
+            post_capture_active=self.post_capture_kv_active and quant_method is None,
             head_num=self.model_config.get_num_kv_heads(
                 get_parallel().attn_tp_size, get_parallel().attn_dcp_size
             ),

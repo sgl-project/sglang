@@ -20,7 +20,9 @@ from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv_cache_dtype import (
     KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW,
+    check_fp4_hybrid_swa_supported,
     mxfp8_kv_via_bf16,
+    swa_shares_full_kv_geometry,
 )
 from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
@@ -277,6 +279,22 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                 "the prefill dequant workspace."
             )
 
+        if cfg.dcp_size > 1:
+            raise ValueError("FP4 KV cache does not support --dcp-size > 1.")
+        if envs.SGLANG_USE_HND_KVCACHE.get():
+            raise ValueError("FP4 KV cache does not support SGLANG_USE_HND_KVCACHE.")
+        if not uses_mla:
+            model_config = model_config_of(server_args)
+            if model_config.is_hybrid_swa:
+                check_fp4_hybrid_swa_supported(
+                    model_config,
+                    native=(
+                        cfg.kv_cache_dtype == "nvfp4"
+                        and get_platform().is_sm100
+                        and prefill_backend == decode_backend == "trtllm_mha"
+                    ),
+                )
+
         # SM100 trtllm_mha owns physical, kernel-native NVFP4 scales. The
         # transfer and host-tier pools do not preserve that layout yet. Keep
         # these combinations fail-fast while allowing target verification to
@@ -403,6 +421,19 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                 "hierarchical KV cache or LMCache because their host pools do "
                 "not preserve the physical block-scale layout."
             )
+        # Native NVFP4 prefill raises on a CP batch (trtllm_mha forward_extend);
+        # stop here instead of on the first prompt long enough to shard.
+        if (
+            uses_sm100_trtllm_nvfp4
+            and prefill_backend == "trtllm_mha"
+            and cfg.enable_prefill_cp
+            and cfg.attn_cp_size > 1
+        ):
+            raise ValueError(
+                "SM100 native NVFP4 prefill with trtllm_mha does not yet support "
+                "prefill context parallelism (--enable-prefill-cp with "
+                f"--attn-cp-size {cfg.attn_cp_size})."
+            )
 
         if prefill_backend != decode_backend and prefill_backend != "fa4":
             # NVFP4 with FP8 prefill is a supported mixed-storage recipe.
@@ -515,31 +546,28 @@ def handle_prefill_only_disable_kv_cache(server_args: Any) -> None:
         )
 
 
-# Attention backends that read the KV dtype per layer, as
-# --kv-cache-dtype-skip-layers needs. A backend that reads one dtype for all
-# layers would treat the unquantized sliding-window rows as FP8.
-KV_CACHE_DTYPE_SKIP_LAYERS_BACKENDS: frozenset = frozenset({"trtllm_mha"})
+# Backends that select the KV dtype per layer.
+SWA_KV_DTYPE_BACKENDS: frozenset = frozenset({"trtllm_mha"})
 
 
-def _swa_shares_full_kv_geometry(model_config: Any) -> bool:
-    """Whether sliding-window layers store K/V rows shaped like the full
-    layers'. The hybrid pool allocates both sub-pools with the full geometry."""
-    return (
-        model_config.get_swa_num_kv_heads(1) == model_config.get_num_kv_heads(1)
-        and model_config.swa_head_dim == model_config.head_dim
-        and model_config.swa_v_head_dim == model_config.v_head_dim
-    )
-
-
-def _validate_kv_cache_dtype_skip_layers(server_args: Any) -> None:
+def _validate_swa_kv_dtype(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     skip_layers = cfg.kv_cache_dtype_skip_layers
-    if not skip_layers:
+    if cfg.swa_kv_cache_dtype != "auto":
+        flag = "--swa-kv-cache-dtype"
+        required_dtype = "nvfp4"
+        if skip_layers:
+            raise ValueError(
+                f"{flag} cannot be combined with --kv-cache-dtype-skip-layers."
+            )
+    elif skip_layers:
+        flag = "--kv-cache-dtype-skip-layers"
+        required_dtype = "fp8_e4m3"
+    else:
         return
-    flag = "--kv-cache-dtype-skip-layers"
 
     layer_ids = set()
-    for entry in skip_layers:
+    for entry in skip_layers or ():
         if entry == KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW:
             continue
         if str(entry).isdecimal():
@@ -550,11 +578,9 @@ def _validate_kv_cache_dtype_skip_layers(server_args: Any) -> None:
                 f"0-based layer indices, got {entry!r}."
             )
 
-    if cfg.kv_cache_dtype != "fp8_e4m3":
-        # trtllm_mha, the only backend that supports the flag, quantizes Q and
-        # applies the k/v descales for E4M3 only.
+    if cfg.kv_cache_dtype != required_dtype:
         raise ValueError(
-            f"{flag} requires --kv-cache-dtype fp8_e4m3, got {cfg.kv_cache_dtype!r}."
+            f"{flag} requires --kv-cache-dtype {required_dtype}, got {cfg.kv_cache_dtype!r}."
         )
     if cfg.disable_hybrid_swa_memory:
         raise ValueError(
@@ -579,7 +605,7 @@ def _validate_kv_cache_dtype_skip_layers(server_args: Any) -> None:
         or use_mla_backend(server_args)
         or mambaish_config(model_config) is not None
         or model_config.is_hybrid_swa_compress
-        or not _swa_shares_full_kv_geometry(model_config)
+        or not swa_shares_full_kv_geometry(model_config)
     ):
         raise ValueError(
             f"{flag} supports only hybrid sliding-window models with "
@@ -594,14 +620,12 @@ def _validate_kv_cache_dtype_skip_layers(server_args: Any) -> None:
         )
 
     backends = set(attention_backends_of(resolved_view(server_args)))
-    unsupported = sorted(
-        str(backend) for backend in backends - KV_CACHE_DTYPE_SKIP_LAYERS_BACKENDS
-    )
+    unsupported = sorted(str(backend) for backend in backends - SWA_KV_DTYPE_BACKENDS)
     if unsupported:
         raise ValueError(
             f"{flag} is not supported by attention backend(s) "
             f"{', '.join(unsupported)}; supported: "
-            f"{sorted(KV_CACHE_DTYPE_SKIP_LAYERS_BACKENDS)}."
+            f"{sorted(SWA_KV_DTYPE_BACKENDS)}."
         )
     # trtllm_mha picks its kernels from the platform probe and runs XQA /
     # FMHA-v2 off SM100, which this flag has not been validated on. The GPUs
@@ -648,7 +672,7 @@ def _local_worker_gpu_sms(cfg: Any) -> list[int]:
 
 def handle_cache_compatibility(server_args: Any) -> None:
     cfg = resolving_view(server_args)
-    _validate_kv_cache_dtype_skip_layers(server_args)
+    _validate_swa_kv_dtype(server_args)
     if (
         cfg.disaggregation_decode_retraction_backup == "host_pool"
         and cfg.disaggregation_mode != "decode"

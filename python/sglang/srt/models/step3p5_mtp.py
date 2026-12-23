@@ -89,6 +89,10 @@ class Step3p5AMultiTokenPredictor(nn.Module):
             )
         self.lm_head = self.shared_head.head
 
+    def get_layers(self):
+        """Expose the draft decoder for KV scale loading."""
+        return (self.mtp_block,)
+
     def forward(
         self,
         input_ids: torch.Tensor,

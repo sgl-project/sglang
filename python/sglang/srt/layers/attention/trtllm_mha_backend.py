@@ -244,8 +244,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     # via the full->SWA lookup; see _fill_page_table_device), so we never need the
     # seq_lens_cpu D2H sync; opt out of it, matching trtllm_mla / triton.
     needs_cpu_seq_lens: bool = False
-    # Layers that --kv-cache-dtype-skip-layers keeps in the model dtype.
-    _model_dtype_kv_layer_ids: frozenset = frozenset()
+    _swa_kv_dtype: Optional[torch.dtype] = None
 
     supports_ragged_verify_graph: bool = True
     # Set in __init__ when decode length-group plans are reused within a forward.
@@ -420,18 +419,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # SWA hybrid models split the KV cache into full and SWA pools with
         # separate index spaces; SWA layers need a translated page_table.
         self._swa_kv_pool = resolve_window_kv_pool(model_runner)
-        # --kv-cache-dtype-skip-layers: these layers store model-dtype K/V in
-        # their own sub-pool and take the unquantized path; the rest read the
-        # cache dtype.
-        self._model_dtype_kv_layer_ids = frozenset()
         if (
-            not model_runner.is_draft_worker
-            and isinstance(self._swa_kv_pool, SWAKVPool)
+            isinstance(self._swa_kv_pool, SWAKVPool)
             and self._swa_kv_pool.swa_dtype != self._swa_kv_pool.dtype
         ):
-            self._model_dtype_kv_layer_ids = frozenset(
-                self._swa_kv_pool.swa_kv_pool.model_layer_ids
-            )
+            self._swa_kv_dtype = self._swa_kv_pool.swa_dtype
         # Raw full->swa index mapping tensor for the fused cuda-graph
         # metadata kernel (gather + // page_size happen on device). The unified
         # pool has no token-level mapping, so this is a static-pool mechanism.
@@ -1042,10 +1034,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         return scale if scale > 0.0 else 1.0
 
     def _layer_kv_dtype(self, layer: RadixAttention) -> torch.dtype:
-        """KV storage dtype of ``layer``: the model dtype for the layers that
-        --kv-cache-dtype-skip-layers keeps unquantized, else the cache dtype."""
-        if layer.layer_id in self._model_dtype_kv_layer_ids:
-            return self.q_data_type
+        if self._swa_kv_dtype is not None and self._is_window_layer(layer):
+            return self._swa_kv_dtype
         return self.data_type
 
     def _get_bmm_scales(
@@ -1546,14 +1536,15 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         mode = forward_batch.forward_mode
         if not (mode.is_decode() or mode.is_target_verify()):
             return None
-        if is_cp_active(forward_batch) or self.data_type != torch.float8_e4m3fn:
+        kv_dtype = self._layer_kv_dtype(layer)
+        if is_cp_active(forward_batch) or kv_dtype != torch.float8_e4m3fn:
             return None
         kv_dim = layer.tp_k_head_num * layer.head_dim
         if layer.tp_v_head_num * layer.v_head_dim != kv_dim:
             return None
         k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
         for cache in (k_cache, v_cache):
-            if not cache.is_contiguous() or cache.dtype != self.data_type:
+            if not cache.is_contiguous() or cache.dtype != kv_dtype:
                 return None
             if cache.dim() == 3:
                 if cache.shape[1:] != (layer.tp_k_head_num, layer.head_dim):
@@ -2172,13 +2163,10 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     *self._kv_write_scales(layer),
                 )
 
-        # For XQA, q_dtype should be bf16. For trtllm-gen,
-        # q_dtype should be FP8 when KV is in FP8.
+        is_nvfp4 = self.is_nvfp4_kvcache and kv_dtype == self.data_type
+        native_fp4 = is_nvfp4 and self.decode_uses_native_fp4 and not self.is_xqa_impl
         q_scale = 1.0
-        if self.decode_uses_native_fp4 and not self.is_xqa_impl:
-            # SM100 TRT-LLM GenMHA requires FP8 Q for native NVFP4 KV.
-            q = q.to(torch.float8_e4m3fn)
-        elif (
+        if native_fp4 or (
             kv_dtype == torch.float8_e4m3fn
             and not self.is_xqa_impl
             and not use_fused_qkv
@@ -2189,29 +2177,22 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         else:
             q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
 
-        if self.is_nvfp4_kvcache:
+        if is_nvfp4:
             kv_cache, kv_cache_block_scales = self._get_nvfp4_decode_kv_cache(layer)
+            k_scale, v_scale = self._get_nvfp4_bmm_scales(layer)
+            bmm1_scale = q_scale * k_scale * layer.scaling
+            bmm2_scale = v_scale
         else:
             k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
             kv_cache = self._reshape_paged_kv_cache(
                 k_cache, v_cache, layer, layer.head_dim
             )
             kv_cache_block_scales = None
-
-        if self.is_nvfp4_kvcache:
-            k_scale, v_scale = self._get_nvfp4_bmm_scales(layer)
-            bmm1_scale = q_scale * k_scale * layer.scaling
-            bmm2_scale = v_scale
-        else:
             bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, q_scale, kv_dtype)
         attention_sink = kwargs.get("sinks", None)
 
         page_table = self._get_layer_page_table(layer, forward_batch)
-        native_out = (
-            self._nvfp4_output_view(q)
-            if self.decode_uses_native_fp4 and not self.is_xqa_impl
-            else None
-        )
+        native_out = self._nvfp4_output_view(q) if native_fp4 else None
         o = self._run_fixed_q_len_decode(
             q,
             kv_cache,
@@ -2222,14 +2203,10 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             window_left=layer.sliding_window_size,
             sinks=attention_sink,
             out=native_out,
-            out_dtype=(
-                None
-                if self.decode_uses_native_fp4 and not self.is_xqa_impl
-                else self.q_data_type
-            ),
+            out_dtype=(None if native_fp4 else self.q_data_type),
             kv_cache_sf=kv_cache_block_scales,
         )
-        if self.decode_uses_native_fp4 and not self.is_xqa_impl:
+        if native_fp4:
             o = self._finalize_nvfp4_output(o, forward_batch)
 
         return o.view(-1, layer.tp_q_head_num * layer.head_dim)
@@ -2273,7 +2250,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         **kwargs,
     ):
         cp_active = is_cp_active(forward_batch)
-        uses_native_fp4 = self._forward_extend_uses_native_fp4(forward_batch)
+        kv_dtype = self._layer_kv_dtype(layer)
+        uses_native_fp4 = (
+            self._forward_extend_uses_native_fp4(forward_batch)
+            and kv_dtype == self.data_type
+        )
         if uses_native_fp4 and cp_active:
             raise NotImplementedError(
                 "Native NVFP4 TRT-LLM prefill does not yet support context parallelism."
@@ -2281,7 +2262,6 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         # The fused path writes rank-local K/V directly to cache. CP needs
         # the strategy to gather K/V into full logical token order first.
-        kv_dtype = self._layer_kv_dtype(layer)
         use_fused_fp8_path = self._should_use_fused_fp8_path(
             save_kv_cache, k, forward_batch, layer, kv_dtype
         )
