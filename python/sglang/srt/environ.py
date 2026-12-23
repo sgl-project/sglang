@@ -1203,10 +1203,6 @@ class Envs:
     # gfx950 ROCm Muse Spark: FP32 MoE router logits outside the shared router + pooler front run the vendored
     # tlx.ops.router_gemm (plain Triton) on an [E, K] copy of each router weight, 8 MiB per MoE layer.
     SGLANG_USE_TLX_ROUTER_GEMM = EnvBool(False)
-    # gfx950 ROCm Muse Spark fused split-K projections (SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK): the GEMM main loop on
-    # TLX direct-to-LDS loads; =0 runs the Triton tl.dot loop. Same bits either way, so this is a pure A/B switch.
-    # Falls back to Triton without TLX (uTLX or fbtriton).
-    SGLANG_USE_TLX_SPLITK_LOOP = EnvBool(True)
     # gfx950 ROCm, 2/4/8-rank groups: bf16 out-of-place all-reduces up to SGLANG_TLX_ALLREDUCE_MAX_BYTES run the
     # vendored tlx.ops one-stage all-reduce (srt/distributed/device_communicators/tlx_all_reduce.py) instead of
     # aiter's custom all-reduce (ar_ll_gfx9 / cross_device_reduce_1stage / 2stage). Larger messages stay on aiter.
@@ -2568,10 +2564,6 @@ class Envs:
     # of the packed captures and the group gathers [N, hidden] rows instead of [N, captures x hidden] (not bitwise
     # the projection of the gathered captures; draft context only).
     SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD = EnvBool(True)
-    # gfx950: the attention QKV + gate projection (1-32 rows) and the joint router / pooler front (8 and 16 rows) as
-    # one launch each, the split-K GEMM fused with its epilogue (sglang.kernels.ops.gemm.splitk_tile); bitwise equal
-    # to the two-launch path. Main loop: SGLANG_USE_TLX_SPLITK_LOOP.
-    SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK = EnvBool(True)
     # FP8-weight small-M GEMMs (activations quantized in-kernel per row and K group) for the attention QKV / O
     # projections and the MoE unpooler at decode / verify widths; =0 keeps BF16 weights.
     SGLANG_ROCM_MUSE_DENSE_FP8 = EnvBool(True)
@@ -2936,6 +2928,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_ENABLE_QWEN4_PLE_FUSION",
             "SGLANG_ENABLE_QWEN_DEEPEP_SHARED_OVERLAP",
             "SGLANG_ENABLE_QWEN_MOE_FINALIZE_GATE_FUSION",
+            "SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK",
             "SGLANG_ENABLE_SINGLE_CG_DRAFT",
             "SGLANG_ENABLE_SM103_MHC_MIX",
             "SGLANG_ENABLE_UOCR_DOC_PREFETCH",
@@ -3014,6 +3007,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_ROCM_MUSE_VERIFY_SWA_SPLITKV",
             "SGLANG_SAIL_SILU_MUL_MASKED_QUANT_FP8_CHANNEL_CUDA",
             "SGLANG_TRITON_COMPACT_EXTEND_ATTENTION",
+            "SGLANG_USE_TLX_SPLITK_LOOP",
             "SGLANG_VIT_ENABLE_VECTORIZED_POS_EMBED",
         ),
         _DeprecatedEnv(

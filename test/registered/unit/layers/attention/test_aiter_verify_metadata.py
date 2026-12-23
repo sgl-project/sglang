@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention import aiter_backend
 from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.layers.dcp import planner as dcp_planner
@@ -121,6 +122,22 @@ class TestUnifiedAttentionPaths(CustomTestCase):
         self.assertFalse(
             self._backend(kv_cache_is_vectorized_5d=True)._use_unified_draft_extend
         )
+
+    def test_muse_tlx_requires_gfx950(self):
+        with (
+            envs.SGLANG_ROCM_MUSE_VERIFY_TLX.override(True),
+            envs.SGLANG_ROCM_MUSE_EXTEND_TLX.override(True),
+            envs.SGLANG_ROCM_MUSE_EXTEND_FP8_Q.override(True),
+            patch.object(aiter_backend, "muse_extend_attention", object()),
+            patch.object(aiter_backend, "muse_extend_tlx", object()),
+        ):
+            for arch in ("gfx950", "gfx1250"):
+                backend = self._backend(arch=arch)
+                self.assertEqual(backend.muse_verify_tlx, arch == "gfx950")
+                self.assertEqual(backend.muse_extend_tlx, arch == "gfx950")
+            self.assertFalse(self._backend(topk=2).muse_verify_tlx)
+            with patch.object(aiter_backend, "muse_extend_tlx", None):
+                self.assertFalse(self._backend().muse_extend_tlx)
 
     def test_muse_metadata(self):
         for arch in ("gfx950", "gfx1250"):
