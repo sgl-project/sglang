@@ -50,18 +50,22 @@ class TestAttentionSteps(CustomTestCase):
             attend=Mock(
                 side_effect=lambda *a, **kw: calls.append("attend") or attended
             ),
-            o_norm_gate=Mock(side_effect=lambda o, g: calls.append("gate") or o + g),
+            o_norm_gate=Mock(
+                side_effect=lambda o, g, gate_ready=True: calls.append("gate") or o + g
+            ),
         )
         fb = object()
         out = MuseSpark1xAttention.gated_attention(attn, "pos", "qkv", fb)
         self.assertEqual(calls, ["qk", "attend", "gate"])
         attn.qk_norm_store.assert_called_once_with("pos", "qkv", fb)
         attn.attend.assert_called_once_with(q, k, v, fb, kv_stored=True)
+        self.assertEqual(attn.o_norm_gate.call_args.kwargs, {})
         torch.testing.assert_close(out, attended + gate)
 
         rows = torch.tensor([2])
         out = MuseSpark1xAttention.gated_attention(attn, "pos", "qkv", fb, rows)
         output, o_gate = attn.o_norm_gate.call_args.args
+        self.assertEqual(attn.o_norm_gate.call_args.kwargs, {"gate_ready": False})
         torch.testing.assert_close(output, attended[rows])
         torch.testing.assert_close(o_gate, gate[rows])
 
@@ -97,7 +101,7 @@ class TestAttentionSteps(CustomTestCase):
                 )
                 attn.fused_kv_store.assert_called_once_with(fb)
                 attn._fused_qk_norm.assert_called_once_with(
-                    qkv, "pos", "cos_sin", kv_store=kv_store
+                    qkv, "pos", "cos_sin", kv_store=kv_store, indices_ready=True
                 )
                 self.assertIs(q, normed[0])
                 self.assertEqual(stored, kv_store is not None)
@@ -482,7 +486,7 @@ class TestPluginFacingNames(CustomTestCase):
             MuseSparkTextForCausalLM.exit_gather_taps: {"num_tokens"},
             MuseSpark1xAttention.qk_norm_store: set(),
             MuseSpark1xAttention.attend: {"kv_stored"},
-            MuseSpark1xAttention.o_norm_gate: set(),
+            MuseSpark1xAttention.o_norm_gate: {"gate_ready"},
             MuseSpark1xAttention.output_projection: set(),
             MuseSpark1xAttention.fused_kv_store: set(),
             MuseSpark1xMoE.router_input: set(),

@@ -132,8 +132,13 @@ template <
     typename TB,
     bool kBias,
     bool kMuseSpark>
-SGL_DEVICE RouteSlot route_warp_token(
-    const Params& p, const TB* bias, const uint32_t token, const uint32_t lane_id, float* s_val, uint32_t* s_key) {
+SGL_DEVICE RouteSlot route_warp_token_with_bias(
+    const Params& p,
+    const device::AlignedVector<TB, kVecSize<TB, E / 32>> (&bv)[(E / 32) / kVecSize<TB, E / 32>],
+    const uint32_t token,
+    const uint32_t lane_id,
+    float* s_val,
+    uint32_t* s_key) {
   using namespace device;
   constexpr bool kSoftmax = kScoring == Scoring::SOFTMAX;
   constexpr uint32_t L = E / 32;          // experts per lane
@@ -153,13 +158,6 @@ SGL_DEVICE RouteSlot route_warp_token(
 #pragma unroll
   for (uint32_t i = 0; i < L / V; ++i) {
     xv[i].load(row, i);
-  }
-  AlignedVector<TB, VB> bv[L / VB];
-  if constexpr (kBias) {
-#pragma unroll
-    for (uint32_t i = 0; i < L / VB; ++i) {
-      bv[i].load(assume_global(bias + base), i);
-    }
   }
 
   float val[L];
@@ -307,6 +305,33 @@ template <
     typename T,
     typename TB,
     bool kBias,
+    bool kMuseSpark>
+SGL_DEVICE RouteSlot route_warp_token(
+    const Params& p, const TB* bias, const uint32_t token, const uint32_t lane_id, float* s_val, uint32_t* s_key) {
+  using namespace device;
+  constexpr uint32_t L = E / 32;
+  constexpr uint32_t VB = kVecSize<TB, L>;
+  const uint32_t base = lane_id * L;
+  AlignedVector<TB, VB> bv[L / VB];
+  if constexpr (kBias) {
+#pragma unroll
+    for (uint32_t i = 0; i < L / VB; ++i) {
+      bv[i].load(assume_global(bias + base), i);
+    }
+  }
+  return route_warp_token_with_bias<E, K, G, TG, kScoring, T, TB, kBias, kMuseSpark>(
+      p, bv, token, lane_id, s_val, s_key);
+}
+
+template <
+    uint32_t E,
+    uint32_t K,
+    uint32_t G,
+    uint32_t TG,
+    Scoring kScoring,
+    typename T,
+    typename TB,
+    bool kBias,
     bool kUsePDL,
     bool kMuseSpark,
     bool kTokenBias,
@@ -316,13 +341,16 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
   static_assert(!kTokenBias || (kBias && !kMuseSpark));
 
   // Lane rows padded so 128-bit accesses stay conflict-free.
-  constexpr uint32_t kPitch = smem_pitch(E / 32);
+  constexpr uint32_t L = E / 32;
+  constexpr uint32_t VB = kVecSize<TB, L>;
+  constexpr uint32_t kPitch = smem_pitch(L);
   __shared__ float s_val[kNumWarps][32 * kPitch];     // weights (sigmoid) or logits (softmax)
   __shared__ uint32_t s_key[kNumWarps][32 * kPitch];  // unsorted keys, for the id lookup
 
   const uint32_t lane_id = threadIdx.x % 32;
   const uint32_t warp_id = threadIdx.x / 32;
   const uint32_t token = blockIdx.x * kNumWarps + warp_id;
+  const uint32_t base = lane_id * L;
   const uint32_t k_total = K + p.num_shared;
 
   if (token >= p.num_tokens) return;
@@ -333,7 +361,27 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
       bias = static_cast<const TB*>(p.bias_alt);
     }
   }
+  // Before the wait: MuseSpark passes its static expert_bias parameter directly,
+  // independent of the preceding router GEMM. Generic callers (e.g. fused_topk
+  // sigmoid) may allocate or cast bias right before the kernel, so load post-wait.
+  AlignedVector<TB, VB> bv[L / VB];
+  if constexpr (kBias && kMuseSpark) {
+#pragma unroll
+    for (uint32_t i = 0; i < L / VB; ++i) {
+      bv[i].load(assume_global(bias + base), i);
+    }
+  }
   PDLWaitPrimary<kUsePDL>();
+  if constexpr (kBias && !kMuseSpark) {
+#pragma unroll
+    for (uint32_t i = 0; i < L / VB; ++i) {
+      bv[i].load(assume_global(bias + base), i);
+    }
+  }
+  // Keep non-MuseSpark paths without an explicit trigger (see note at kernel end).
+  if constexpr (kMuseSpark) {
+    PDLTriggerSecondary<kUsePDL>();
+  }
 
   const auto out_w = p.out_w + static_cast<int64_t>(token) * k_total;
   const auto out_i = p.out_i + static_cast<int64_t>(token) * k_total;
@@ -355,8 +403,8 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
     return;
   }
 
-  const auto [expert, w] = route_warp_token<E, K, G, TG, kScoring, T, TB, kBias, kMuseSpark>(
-      p, bias, token, lane_id, s_val[warp_id], s_key[warp_id]);
+  const auto [expert, w] = route_warp_token_with_bias<E, K, G, TG, kScoring, T, TB, kBias, kMuseSpark>(
+      p, bv, token, lane_id, s_val[warp_id], s_key[warp_id]);
   if (lane_id < k_total) {
     out_w[lane_id] = w;
     out_i[lane_id] = static_cast<int32_t>(expert);

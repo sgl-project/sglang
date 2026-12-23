@@ -682,6 +682,7 @@ class MuseSpark1xAttention(nn.Module):
         output = self.attend(q, k, v, forward_batch, kv_stored=kv_stored)
         if rows is not None:
             output, o_gate = output[rows], o_gate[rows]
+            return self.o_norm_gate(output, o_gate, gate_ready=False)
         return self.o_norm_gate(output, o_gate)
 
     def qk_norm_store(
@@ -706,10 +707,14 @@ class MuseSpark1xAttention(nn.Module):
         )
         if fuse_rope:
             q, k = self._fused_qk_norm(
-                qkv, positions, self.rotary_emb.cos_sin_cache, kv_store=kv_store
+                qkv,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                kv_store=kv_store,
+                indices_ready=True,
             )
         elif self._fused_qk_norm is not None:
-            q, k = self._fused_qk_norm(qkv, kv_store=kv_store)
+            q, k = self._fused_qk_norm(qkv, kv_store=kv_store, indices_ready=True)
         if self.rotary_emb is not None and not fuse_rope:
             q, k = self.rotary_emb(positions, q, k)
         return q, k, v, o_gate, kv_store is not None
@@ -727,10 +732,14 @@ class MuseSpark1xAttention(nn.Module):
         return self.attn(q, k, v, forward_batch, save_kv_cache=not kv_stored)
 
     def o_norm_gate(
-        self, output: torch.Tensor, o_gate: Optional[torch.Tensor]
+        self,
+        output: torch.Tensor,
+        o_gate: Optional[torch.Tensor],
+        *,
+        gate_ready: bool = True,
     ) -> torch.Tensor:
         """Plugin hook point; keep the signature stable."""
-        return self._fused_o_norm_gate(output, o_gate)
+        return self._fused_o_norm_gate(output, o_gate, gate_ready=gate_ready)
 
     def output_projection(self, attn_output: torch.Tensor) -> torch.Tensor:
         """Plugin hook point; keep the signature stable."""
@@ -1549,6 +1558,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
             attn_output,
             branch_dtype=self.operator_dtype,
             router_dtype=router_dtype,
+            stream_ready=rows is None,
         )
         if self.is_moe_layer:
             ffn_output = self.mlp(ffn_input, router_input, forward_batch)
@@ -1580,10 +1590,11 @@ class MuseSpark1xDecoderLayer(nn.Module):
                     stream,
                     **self._fused_ffn_boundary.jit_kernel_kwargs(),
                     output=staged,
+                    stream_ready=True,
                 )
                 return stream, next_attn_input
         next_attn_input, stream, _ = self._fused_ffn_boundary(
-            stream, ffn_output, branch_dtype=self.operator_dtype
+            stream, ffn_output, branch_dtype=self.operator_dtype, stream_ready=True
         )
         return stream, next_attn_input
 
