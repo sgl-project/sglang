@@ -93,11 +93,11 @@ jobs:
             echo "ref=${{ inputs.ref }}" >> $GITHUB_OUTPUT
           fi
           JOB_FILTER="$(echo "${JOB_FILTER}" | tr -d '[:space:]')"
-          # TEMP: pull_request runs carry no inputs, so pin the PR rerun to the
-          # Qwen3.6-27B 1P GPQA accuracy case in nightly-acc-test-2-npu-a3 only;
-          # every other test job is disabled in this temporary pipeline.
+          # TEMP: pull_request runs carry no inputs, so pin the PR rerun to
+          # nightly-test-{1,2,8,16}-npu-a3 and nightly-acc-test-2-npu-a3; every
+          # other test job is disabled in this temporary pipeline.
           if [ -z "${JOB_FILTER}" ] && [ "${{ github.event_name }}" = "pull_request" ]; then
-            JOB_FILTER="nightly-acc-test-2-npu-a3"
+            JOB_FILTER="nightly-test-1-npu-a3,nightly-test-2-npu-a3,nightly-test-8-npu-a3,nightly-test-16-npu-a3,nightly-acc-test-2-npu-a3"
           fi
           echo "job_filter=${JOB_FILTER:-all}" | tee -a $GITHUB_OUTPUT
           if [ -z "${{ inputs.image_a3 }}" ]; then
@@ -162,7 +162,7 @@ jobs:
 
   nightly-test-1-npu-a3:
     name: nightly-test-1-npu-a3
-    if: false
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
@@ -178,7 +178,7 @@ jobs:
 
   nightly-test-2-npu-a3:
     name: nightly-test-2-npu-a3
-    if: false
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
@@ -214,7 +214,7 @@ jobs:
 
   nightly-test-8-npu-a3:
     name: nightly-test-8-npu-a3
-    if: false
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
@@ -230,7 +230,7 @@ jobs:
 
   nightly-test-16-npu-a3:
     name: nightly-test-16-npu-a3
-    if: false
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
@@ -304,8 +304,8 @@ jobs:
       run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
       test_timeout_minutes: '180'
 
-  # TEMP: enabled in the temporary PR rerun pipeline for the failed Qwen3.6-27B
-  # 1P GPQA accuracy case from nightly-acc-test-2-npu-a3.
+  # TEMP: kept enabled in this rerun for the failed Qwen3.6-27B 1P GPQA accuracy
+  # case, together with nightly-test-{1,2,8,16}-npu-a3.
   nightly-acc-test-2-npu-a3:
     name: nightly-acc-test-2-npu-a3
     if: true
