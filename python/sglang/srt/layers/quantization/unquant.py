@@ -153,9 +153,9 @@ _A16W16_TRITON_NARROW_K_MAX_M = 512
 # (the ROCm Muse Spark model registers its attention O projection and its DFlash
 # draft's MLP; see register_gfx950_unquantized_gemm_shapes):
 # * weight shapes (N, K) whose 17..64-row GEMMs run from a tile-contiguous copy
-#   made in process_weights_after_loading (SGLANG_ROCM_MUSE_DENSE_TILED);
+#   made in process_weights_after_loading;
 # * weight shapes (N, K) whose tuned 17..128-row GEMMs read the stored weight
-#   through the same split-K kernel (row-major, no copy; same switch);
+#   through the same split-K kernel (row-major, no copy);
 # * weight shapes (N, K) that also keep a per-channel FP8 copy for the FP8 small-M
 #   GEMM a model calls itself with pre-quantized activations (SGLANG_ROCM_MUSE_DENSE_FP8);
 # * exact (M, N, K) GEMMs routed to the aiter Triton a16w16 kernel (wide K, where
@@ -1135,7 +1135,6 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
         if (
             _is_gfx95
             and _gfx950_tiled_weight_shapes
-            and envs.SGLANG_ROCM_MUSE_DENSE_TILED.get()
             and type(layer.weight.data) is torch.Tensor
             and tuple(layer.weight.shape) in _gfx950_tiled_weight_shapes
         ):
@@ -1143,7 +1142,6 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
             layer.small_m_tiled_weight = prepare_tiled_weight(layer.weight.data)
         layer.small_m_rowmajor = (
             _rowmajor_ok
-            and envs.SGLANG_ROCM_MUSE_DENSE_TILED.get()
             and type(layer.weight.data) is torch.Tensor
             and tuple(layer.weight.shape) in _gfx950_rowmajor_weight_shapes
         )

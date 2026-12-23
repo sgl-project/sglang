@@ -186,6 +186,7 @@ from sglang.srt.utils import (
 )
 
 _is_npu = is_npu()
+_is_hip = is_hip()
 
 
 if TYPE_CHECKING:
@@ -1034,9 +1035,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._bonus_tokens_bufs: List[torch.Tensor] = []
         self._accept_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
-        self._sharded_greedy_logits = (
-            is_hip() and envs.SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS.get()
-        )
         self._target_logits_processor = self._defer_target_verify_gather()
         # LiLiCorr stages the same candidate ids and q rows as the selector.
         self._sparse_verify = DFlashSparseVerify.create(
@@ -1182,9 +1180,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         return None if self._sparse_verify is None else self._sparse_verify.verify_ct
 
     def _maybe_build_fused_select(self) -> Optional[FusedSelect]:
-        """The fused selection (SM100), or None when it is off. Runs here: both models are loaded, and neither the
+        """The fused selection (SM100), or None when unsupported. Runs here: both models are loaded, and neither the
         KV cache sizing nor any graph capture has happened yet (it merges the head's weights)."""
-        if self.selector is None or envs.SGLANG_DISABLE_DFLASH2_FUSED_SELECT.get():
+        if self.selector is None:
             return None
         if megakernel_enabled():
             # The megakernel was built on the target before this runs and may hold the head's
@@ -1243,7 +1241,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             return False
         if sampling_info.facts.all_greedy:
             return self._selector_sample is None
-        if not self._sharded_greedy_logits:
+        if not _is_hip:
             return False
         # A sampling batch whose accept is the argmax anyway: a simulated acceptance
         # overrides it, and without a sampling verify kernel it falls back to greedy.

@@ -573,12 +573,8 @@ def validate_dflash_mla_draft_config(draft_hf_config: Any) -> None:
 def mla_draft_compact_window_narrows(
     *, dcp_size: int, page_size: int, megakernel: bool
 ) -> bool:
-    return (
-        megakernel
-        # dcp_size must divide page_size so each compact slot keeps its owner.
-        and (dcp_size == 1 or page_size % dcp_size == 0)
-        and not envs.SGLANG_DISABLE_DFLASH_COMPACT_SWA_WINDOW.get()
-    )
+    # dcp_size must divide page_size so each compact slot keeps its owner.
+    return megakernel and (dcp_size == 1 or page_size % dcp_size == 0)
 
 
 def resolve_mla_draft_compact_window(

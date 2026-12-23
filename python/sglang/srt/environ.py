@@ -2134,9 +2134,6 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
-    # Kill switch for the DFlash2 fused selection (speculative/dflash_fused_select.py),
-    # on by default wherever it is supported.
-    SGLANG_DISABLE_DFLASH2_FUSED_SELECT = EnvBool(False)
     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
     # startup to off where it does not fit, unless set explicitly (also on for
     # Mistral Large 4 DSpark on SM100 trtllm_mha outside PD).
@@ -2145,8 +2142,6 @@ class Envs:
     # target's vocab shards instead of the full logits; batches the support
     # cannot reproduce (max top_k > 64, top-p, penalties, ...) keep the dense path.
     SGLANG_OPT_DFLASH_SPARSE_VERIFY = EnvBool(_nv_mega_default)
-    # Disable the compact-slot SWA window lookup for compact MLA drafts.
-    SGLANG_DISABLE_DFLASH_COMPACT_SWA_WINDOW = EnvBool(False)
     # Gather DFLASH candidate top-k in one multicast all-gather.
     SGLANG_OPT_DFLASH_FUSED_CANDIDATE_AG = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
@@ -2739,30 +2734,14 @@ class Envs:
     # ===================================================================
     # Muse Spark Hopper (SM90) kernels; off: the stock paths.
     SGLANG_MUSE_SPARK_HOPPER_KERNELS = EnvBool(True)
-    # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
-    SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
     # FP8 Q (per-tensor dynamic scale) for full-layer extend of >= 256 tokens.
     SGLANG_ROCM_MUSE_EXTEND_FP8_Q = EnvBool(True)
-    # Target verify: merge the split-KV attention partials inside the output norm-gate kernel (one launch for both).
-    SGLANG_ROCM_MUSE_VERIFY_REDUCE_NORM_GATE = EnvBool(True)
     # Target verify full layers on FP8 Q / K MFMA and FP8 P (the prefill FP8 path's numerics); =0 keeps exact BF16.
     SGLANG_ROCM_MUSE_VERIFY_FP8 = EnvBool(True)
-    # DFlash draft grouped conv: kernel projection on the row-major split-K GEMM with its partials summed inside
-    # the input conv kernel; the output conv runs inside the next residual add + RMSNorm.
-    SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV = EnvBool(True)
-    # DFlash draft dense GEMMs up to 128 rows: TP4 QKV / MLP down / gate-up on the row-major split-K GEMM where it
-    # is tuned, gate/up from 33 rows on hipBLASLt instead of aiter's tuned table.
-    SGLANG_ROCM_MUSE_DFLASH_DENSE = EnvBool(True)
-    # DFlash selector candidates under TP: each rank's top-k values and global ids share one FP32 all-gather, and
-    # one kernel merges them into the global top-k with the unary-logit transform.
-    SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES = EnvBool(True)
     # DFlash context projection (fc) under a sequence-parallel Muse Spark prefill: each rank projects its token rows
     # of the packed captures and the group gathers [N, hidden] rows instead of [N, captures x hidden] (not bitwise
     # the projection of the gathered captures; draft context only).
     SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD = EnvBool(True)
-    # Split-K 17..128-row GEMMs (tiled copy or row-major) for the weight shapes the
-    # ROCm Muse Spark model registers (O projection, MoE pooler / unpooler, DFlash draft MLP).
-    SGLANG_ROCM_MUSE_DENSE_TILED = EnvBool(True)
     # FP8-weight small-M GEMMs (activations quantized in-kernel per row and K group) for the attention QKV / O
     # projections and the MoE unpooler at decode / verify widths; =0 keeps BF16 weights.
     SGLANG_ROCM_MUSE_DENSE_FP8 = EnvBool(True)
@@ -2771,55 +2750,28 @@ class Envs:
     # one Triton pass; the Ulysses gathered projections are then kept in FP8 only. Needs SGLANG_ROCM_MUSE_DENSE_FP8;
     # =0 keeps BF16 hipBLASLt.
     SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8 = EnvBool(True)
-    # Those FP8 GEMMs at the fixed prefill widths in fp8_prefill_gemm.HIPBLASLT_ROWS on hipBLASLt's row-wise FP8
-    # GEMM (warmed at load); =0, a GPU other than gfx950, or torch < 2.7 keeps aiter's CK a8w8 GEMM. A copy in the
-    # FlyDSL preshuffle layout (SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE) stays on FlyDSL.
-    SGLANG_ROCM_MUSE_PREFILL_FP8_HIPBLASLT = EnvBool(True)
     # The full-width QKV / O projections of a prefill (the gathered Ulysses ones, and a pipeline stage's) and a
     # pipeline stage's pooler / unpooler on aiter's FlyDSL preshuffle a8w8 GEMM with a launch tuned per weight
     # shape (aiter's CK kernel has no tuned config for them); their FP8 copies are then kept in its preshuffle
     # layout. Same FP8 operands, not the CK kernel's bits.
     SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE = EnvBool(False)
-    # Greedy / simulated target verify keeps the logits vocab-sharded: each rank all-gathers its per-row
-    # softcapped argmax ([rows, 2]), not the full logits.
-    SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS = EnvBool(True)
-    # DSpark sampling accept on ROCm: split the vocabulary over CTAs, with the softmax folded in.
-    SGLANG_ROCM_DSPARK_SPLIT_ACCEPT = EnvBool(True)
-    # ROCm Muse Spark model (sglang.srt.rocm_muse_spark): fused QKV projection /
-    # QK norm / RoPE / FP8 cache write, QK norm / RoPE / cache write, unpooler +
-    # FFN-boundary fusion, compact A4 verify MoE, a4w4 prefill MoE, sequence-
-    # parallel prefill, Ulysses attention, tuned verify-width dense GEMMs, shared
-    # and joint router/pooler projections.
-    SGLANG_ROCM_MUSE_FUSED_QKV_CACHE = EnvBool(True)
-    SGLANG_ROCM_MUSE_QK_ROPE_CACHE = EnvBool(True)
     # Row cap of the fused QK norm / RoPE / cache-write kernel (one program per row and Q head, no limit of its own).
     SGLANG_ROCM_MUSE_QK_ROPE_CACHE_MAX_ROWS = EnvInt(512)
     # Row cap of the joint router + pooler GEMM; above 64 rows only the joint form (BM 128 row-major tile) serves.
     SGLANG_ROCM_MUSE_JOINT_ROUTER_MAX_ROWS = EnvInt(128)
-    SGLANG_ROCM_MUSE_FUSED_UNPOOL_BOUNDARY = EnvBool(True)
     SGLANG_ROCM_MUSE_COMPACT_A4_VERIFY = EnvBool(True)
     SGLANG_ROCM_MUSE_A4W4_MOE = EnvBool(True)
     # gfx1250: every Quark MXFP4 expert batch on aiter's A8W4 TDM fused MoE (FP8 activations).
     SGLANG_ROCM_MUSE_GFX1250_A8W4 = EnvBool(True)
     SGLANG_ROCM_MUSE_PREFILL_SP = EnvBool(True)
     SGLANG_ROCM_MUSE_PREFILL_ULYSSES = EnvBool(True)
-    # Ulysses keeps the attention output gate on the token shard: the QKV all-to-all carries only q|k|v and the
-    # per-head norm-gate runs after the output all-to-all (same kernel, same values); =0 sends the gate along.
-    SGLANG_ROCM_MUSE_ULYSSES_LOCAL_GATE = EnvBool(True)
-    # Ulysses all-to-alls in row chunks on a side stream, overlapped with the chunks' QKV / O projections
-    # (needs SGLANG_ROCM_MUSE_ULYSSES_LOCAL_GATE).
+    # Overlap the Ulysses all-to-all chunks with QKV / O projections on a side stream.
     SGLANG_ROCM_MUSE_ULYSSES_PIPELINE = EnvBool(True)
-    # TP4 / TP8 compact A4 verify: one kernel runs the MoE finalize and pushes the all-reduce over xGMI (bitwise the
-    # FlyDSL finalize + aiter two-stage all-reduce).
-    SGLANG_ROCM_MUSE_FINALIZE_AR_PUSH = EnvBool(True)
     # gfx950, TP = EP: re-place the MXFP4 experts across the EP ranks, per layer, from the counted load
     # (rocm_muse_spark/expert_placement). Off by default: it changes the summation order of the MoE output.
     SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT = EnvBool(False)
     # Target-verify rows counted before the re-placement on the verify load.
     SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT_VERIFY_ROWS = EnvInt(262144)
-    SGLANG_ROCM_MUSE_DENSE_TUNED = EnvBool(True)
-    SGLANG_ROCM_MUSE_SHARED_ROUTER_POOLER = EnvBool(True)
-    SGLANG_ROCM_MUSE_JOINT_ROUTER_POOLER = EnvBool(True)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBool(False)
 
     # ===================================================================

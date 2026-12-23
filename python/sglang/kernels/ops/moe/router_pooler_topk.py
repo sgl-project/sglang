@@ -208,7 +208,6 @@ def router_pooler_topk(
     scale,
     eps,
     pooler_tiled=None,
-    pooler_rowmajor=False,
     quant_out=None,
 ):
     """Return (top-8 scores FP32 [M, 8], expert ids int32 [M, 8], normalized expert input BF16 [M, 4096]).
@@ -227,7 +226,6 @@ def router_pooler_topk(
             scale,
             eps,
             pooler_tiled,
-            pooler_rowmajor,
             quant_out,
         )
     n = pooler_weight.shape[0]
@@ -289,7 +287,6 @@ def _router_topk_completed_pooler(
     scale,
     eps,
     pooler_tiled,
-    pooler_rowmajor,
     quant_out,
 ):
     """Share the norm/routing epilogue with a completed BF16 pooler output (tiled GEMM or hipBLASLt)."""
@@ -315,7 +312,7 @@ def _router_topk_completed_pooler(
         num_warps=4,
         num_stages=2,
     )
-    if pooler_rowmajor and rowmajor_gemm_applies(x, pooler_weight):
+    if rowmajor_gemm_applies(x, pooler_weight):
         # the epilogue sums the split-K partials itself (no separate sum kernel)
         dp = rowmajor_gemm_partials(x, pooler_weight)
     elif tiled_gemm_applies(x, pooler_tiled):
