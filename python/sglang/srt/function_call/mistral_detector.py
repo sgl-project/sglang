@@ -59,6 +59,11 @@ class MistralDetector(BaseFormatDetector):
         """Return True if the text contains either supported tool-call marker."""
         return self._tool_calls_marker in text
 
+    def supports_json_answer_or_tools(self) -> bool:
+        # Parallel Mistral calls share one JSON array (`[TOOL_CALLS] [{a}, {b}]`),
+        # which cannot be composed by repeating per-call `structure_info()` blocks.
+        return False
+
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         """
         One-time parsing: Detects and parses tool calls in the provided text.
