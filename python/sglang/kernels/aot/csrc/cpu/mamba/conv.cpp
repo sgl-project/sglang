@@ -809,6 +809,8 @@ at::Tensor causal_conv1d_fwd_cpu(
   return out;
 }
 
+namespace {
+
 // Parent of each draft token, from the first-child and next-sibling links of
 // the draft tree. The root keeps parent 0, as in the Triton kernel, and the
 // table is also handed back for the linear-attention verify kernel to follow.
@@ -842,6 +844,8 @@ void build_parent_table(
     }
   }
 }
+
+}  // anonymous namespace
 
 // API aligned with GPUs
 //
@@ -1005,6 +1009,9 @@ at::Tensor causal_conv1d_update_cpu(
   CHECK_CONTIGUOUS(weight);
   TORCH_CHECK(x.dim() == 2 || x.dim() == 3, "causal_conv1d_update_cpu: expect x to be 2D or 3D tensor.");
   TORCH_CHECK(!cache_seqlens.has_value(), "causal_conv1d_update_cpu: don't support cache_seqlens.");
+  TORCH_CHECK(
+      !retrieve_parent_token.has_value() || retrieve_next_token.has_value(),
+      "causal_conv1d_update_cpu: retrieve_parent_token requires retrieve_next_token");
 
   int64_t batch = x.size(0);
   int64_t dim = x.size(1);

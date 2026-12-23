@@ -883,7 +883,8 @@ def _conv1d_verify_reference(
 
 
 @pytest.mark.parametrize("link_dtype", [None, torch.int32, torch.int64])
-def test_causal_conv1d_update_cpu_verify(link_dtype):
+@pytest.mark.parametrize("window_contiguous", [False, True])
+def test_causal_conv1d_update_cpu_verify(link_dtype, window_contiguous):
     from sgl_kernel.mamba import causal_conv1d_update_cpu
 
     torch.manual_seed(101)
@@ -901,6 +902,9 @@ def test_causal_conv1d_update_cpu_verify(link_dtype):
     inter_window = torch.zeros(
         4, seqlen, width - 1, dim, dtype=torch.bfloat16
     ).transpose(-1, -2)
+    if window_contiguous:
+        # the layout of the state pool
+        inter_window = inter_window.contiguous()
 
     retrieve_next_token = None
     retrieve_next_sibling = None
@@ -947,6 +951,23 @@ def test_causal_conv1d_update_cpu_verify(link_dtype):
     torch.testing.assert_close(inter_window, inter_window_ref, atol=0, rtol=0)
     if link_dtype is not None:
         assert retrieve_parent_token.tolist() == [[0, 0, 1, 0], [0, 0, 1, 1]]
+
+
+def test_causal_conv1d_update_cpu_verify_rejects_parents_without_links():
+    from sgl_kernel.mamba import causal_conv1d_update_cpu
+
+    batch, dim, seqlen, width = 1, 64, 2, 4
+    weight = torch.randn(dim, width, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="requires retrieve_next_token"):
+        causal_conv1d_update_cpu(
+            torch.randn(batch, dim, seqlen, dtype=torch.bfloat16),
+            torch.randn(batch, dim, width - 1, dtype=torch.bfloat16),
+            torch.ops.sgl_kernel.causal_conv1d_weight_pack(weight),
+            None,
+            activation="silu",
+            conv_state_indices=None,
+            retrieve_parent_token=torch.zeros(batch, seqlen, dtype=torch.int64),
+        )
 
 
 def _make_kda_prefill_inputs(

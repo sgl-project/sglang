@@ -7,8 +7,11 @@ import torch.nn.functional as F
 from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
     fused_conv_window_scatter_with_mask,
     fused_mamba_state_scatter_with_mask,
+    scatter_mamba_states_after_mtp_verify,
 )
 from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
+from sglang.srt.layers.amx_utils import _init_amx_conv_state
+from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.speculative.eagle_utils import organize_draft_results
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.cpu_test_utils import precision
@@ -1599,6 +1602,60 @@ class TestMambaStateScatterWithMask(CustomTestCase):
 
                     scatter(dst, src, dst_indices, step_indices, rows)
                     torch.testing.assert_close(dst, dst_ref, atol=0, rtol=0)
+
+    def test_scatter_after_mtp_verify(self):
+        # what the server calls after a verify: commit the accepted step, then
+        # snapshot the tracked step. Each SSM entry spans more than one block.
+        layers, cache_size, requests, steps = 2, 6, 3, 4
+        dim, win = 48, 3
+        accept = (torch.tensor([4, 0, 2]), torch.tensor([3, 0, 2]))
+        track = (torch.tensor([1, 3, 5]), torch.tensor([1, -1, 0]))
+
+        for amx_layout in (False, True):
+            with self.subTest(amx_layout=amx_layout):
+                conv = [torch.zeros(layers, cache_size, dim, win, dtype=torch.bfloat16)]
+                if amx_layout:
+                    conv = _init_amx_conv_state(conv)
+                conv[0].copy_(torch.randn(layers, cache_size, dim, win))
+                state = MambaPool.SpeculativeState(
+                    conv=conv,
+                    temporal=torch.randn(layers, cache_size, 3, 80, 80),
+                    intermediate_ssm=torch.randn(layers, requests, steps, 3, 80, 80),
+                    intermediate_conv_window=[
+                        torch.randn(
+                            layers, requests, steps, dim, win, dtype=torch.bfloat16
+                        )
+                    ],
+                )
+                conv_ref, ssm_ref = conv[0].clone(), state.temporal.clone()
+                for indices in (accept, track):
+                    _ref_state_scatter_with_mask(
+                        conv_ref, state.intermediate_conv_window[0], *indices
+                    )
+                    _ref_state_scatter_with_mask(
+                        ssm_ref, state.intermediate_ssm, *indices
+                    )
+
+                scatter_mamba_states_after_mtp_verify(state, *accept, *track)
+                torch.testing.assert_close(conv[0], conv_ref, atol=0, rtol=0)
+                torch.testing.assert_close(state.temporal, ssm_ref, atol=0, rtol=0)
+
+    def test_empty_input_is_a_no_op(self):
+        for requests, entry in ((0, (4, 8)), (2, (4, 0)), (2, (2, 4, 0))):
+            with self.subTest(requests=requests, entry=entry):
+                dst = torch.randn(2, 3, *entry)
+                src = torch.randn(2, 2, 4, *entry)
+                indices = torch.zeros(requests, dtype=torch.int32)
+                self._run_and_check(dst, src, indices, indices)
+
+    def test_rejects_strided_entries_that_are_not_2d(self):
+        dst = torch.randn(2, 3, 4, 8, 8).transpose(3, 4)
+        src = torch.randn(2, 2, 4, 4, 8, 8)
+        indices = torch.zeros(1, dtype=torch.int32)
+        with self.assertRaisesRegex(RuntimeError, "expect contiguous entries"):
+            torch.ops.sgl_kernel.mamba_state_scatter_with_mask_cpu(
+                dst, src, indices, indices, None
+            )
 
     def test_out_of_range_indices_are_skipped(self):
         # the torch reference raises on these, so the kernel is checked directly
