@@ -4,9 +4,12 @@ import base64
 import copy
 import hashlib
 import io
+import itertools
 import json
 import sys
 from contextlib import contextmanager
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -18,11 +21,13 @@ from safetensors.torch import load, save
 from torch import nn
 
 from sglang.srt.configs.inkling2 import Inkling2ModelConfig
+from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers import logits_processor as logits_module
 from sglang.srt.layers.logits_processor import LogitsMetadata
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_loader.loader import PreshardedModelLoader
 from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.models.inkling2 import (
     Inkling2ForConditionalGeneration,
@@ -40,7 +45,12 @@ from sglang.srt.multimodal.inkling2 import Inkling2ImageProcessor
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.parser.inkling_renderer import render_inkling_messages
 from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
-from sglang.srt.runtime_context import SpawnRanks, override_platform, reset_context
+from sglang.srt.runtime_context import (
+    SpawnRanks,
+    get_context,
+    override_platform,
+    reset_context,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.device import is_host_cpu_arm64
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
@@ -48,7 +58,7 @@ from sglang.test.inkling2_test_utils import precision_group
 from sglang.test.inkling_mxfp8_utils import build_mxfp8_decode_prologue as build
 from sglang.test.parallel_groups import publish
 
-register_cpu_ci(est_time=22, suite="base-a-test-cpu")
+register_cpu_ci(est_time=32, suite="base-a-test-cpu")
 register_cuda_ci(est_time=37, stage="base-c", runner_config="4-gpu-gb300")
 
 # The released checkpoint's config.json.
@@ -185,6 +195,7 @@ def _target(
     precision=("mxfp8", "mxfp8"),
     ep_size=1,
     ep_rank=0,
+    expert_slots=None,
 ):
     monkeypatch.setattr(
         moe,
@@ -227,7 +238,11 @@ def _target(
     target.llm.layers = nn.ModuleList([layer])
     with set_default_torch_dtype(torch.bfloat16):
         layer.mlp.experts = moe.Inkling2Experts(
-            config, 4, "model.llm.layers.0.mlp.experts.", precision
+            config,
+            4,
+            "model.llm.layers.0.mlp.experts.",
+            precision,
+            expert_slots=expert_slots,
         )
     return target
 
@@ -285,7 +300,9 @@ def _weights(target):
 def test_packed_checkpoint_loads_bitwise_without_requantizing(
     monkeypatch, tp_size, ep_size, scales_first, precision
 ):
-    for rank in range(max(tp_size, ep_size)):
+    # Under EP, also load a placement that moves every expert to another slot.
+    placements = [None] if ep_size == 1 else [None, torch.tensor([2, 0, 3, 1])]
+    for slots, rank in itertools.product(placements, range(max(tp_size, ep_size))):
         target = _target(
             monkeypatch,
             tp_size=tp_size,
@@ -293,6 +310,7 @@ def test_packed_checkpoint_loads_bitwise_without_requantizing(
             ep_size=ep_size,
             ep_rank=rank if ep_size > 1 else 0,
             precision=precision,
+            expert_slots=slots,
         )
         weights = load(save(_weights(target)))
         weights = sorted(
@@ -305,7 +323,11 @@ def test_packed_checkpoint_loads_bitwise_without_requantizing(
             actual = getattr(target.llm.layers[0].mlp.experts, leaf)
             expected = value
             if ep_size > 1 and not leaf.endswith("outer_scale_denominator"):
-                expected = value.chunk(ep_size, dim=0)[rank]
+                expected = (
+                    value.chunk(ep_size, dim=0)[rank]
+                    if slots is None
+                    else value[slots.chunk(ep_size)[rank]]
+                )
             if tp_size > 1 and value.ndim == 3:
                 expected = value.chunk(tp_size, dim=1 if leaf.startswith("w13") else 2)[
                     rank
@@ -1567,7 +1589,9 @@ def _peer_digest_group(monkeypatch, peer_digest):
     def fake_all_reduce(tensor, op, group):
         assert op == torch.distributed.ReduceOp.MAX
         joined.append(tensor.clone())
-        peer = torch.tensor([peer_digest, -peer_digest], dtype=torch.int64)
+        peer = torch.tensor(
+            [peer_digest, -peer_digest], dtype=torch.int64, device="cpu"
+        )
         tensor.copy_(torch.maximum(tensor, peer))
 
     monkeypatch.setattr(placement, "_ep_cpu_group", lambda: object())
@@ -1618,6 +1642,113 @@ def test_placement_unreadable_file_fails_every_rank(
                 layer_id=0, num_experts=PLACE_EXPERTS, ep_size=PLACE_EP
             )
         assert joined[0].tolist() == [-1, 1]
+
+
+def test_placement_loads_under_meta_device(tmp_path, placement_cache, monkeypatch):
+    """The presharded loader builds the model under torch.device("meta") for its cache key,
+    where the slots and the digest check still need real tensors."""
+    path = _write_identity_placement(tmp_path)
+    joined = _peer_digest_group(monkeypatch, _file_digest(path))
+    with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(str(path)):
+        with torch.device("meta"):
+            slots = placement.expert_slots_for_layer(
+                layer_id=0, num_experts=PLACE_EXPERTS, ep_size=PLACE_EP
+            )
+    assert slots.tolist() == list(range(PLACE_EXPERTS))
+    assert len(joined) == 1
+
+
+def _placement_rank(rank: int, init_file: str, path: str):
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=Path(init_file).as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    load = lambda: placement.expert_slots_for_layer(
+        layer_id=0, num_experts=PLACE_EXPERTS, ep_size=2
+    )
+    env = envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE
+    try:
+        with patch.object(
+            placement, "_ep_cpu_group", return_value=torch.distributed.group.WORLD
+        ):
+            with env.override(None):
+                assert load() is None
+            placement._load_placement.cache_clear()
+            # Only rank 0 has the variable, as when a single node exports it.
+            with env.override(path if rank == 0 else None):
+                with pytest.raises(RuntimeError, match="different contents"):
+                    load()
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_placement_variable_on_some_ranks_fails_every_rank(tmp_path):
+    """A rank without the variable still joins the digest check,
+    so the ranks that have it raise instead of waiting; unset everywhere stays off."""
+    path = _write_identity_placement(tmp_path)
+    torch.multiprocessing.spawn(
+        _placement_rank,
+        args=(str(tmp_path / "gloo-init"), str(path)),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_moe_gives_gate_and_experts_the_same_placement(
+    tmp_path, placement_cache, monkeypatch
+):
+    """Gate rows and expert shards are permuted by separate loaders:
+    a layer that places only one of them routes tokens to other experts' weights."""
+    order = [2, 0, 3, 1]
+    path = tmp_path / "placement.json"
+    path.write_text(json.dumps({"slots": {"0": order}}))
+    parallel = SimpleNamespace(
+        moe_dp_size=1, moe_tp_rank=0, moe_tp_size=1, moe_ep_rank=0, moe_ep_size=2
+    )
+    monkeypatch.setattr(moe, "get_parallel", lambda: parallel)
+    config = SimpleNamespace(
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        hidden_size=64,
+        intermediate_size=128,
+        mlp_gate_softcap=0,
+        mlp_up_softcap=0,
+        route_scale=8.0,
+        use_gate_bias=True,
+    )
+    with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(str(path)):
+        layer = moe.Inkling2MoE(
+            config=config, layer_id=0, prefix="llm.layers.0.mlp", quant_config=None
+        )
+    assert layer.gate.expert_slots.tolist() == order
+    assert layer.experts.expert_slots.tolist() == order
+
+
+def test_presharded_cache_key_follows_the_placement_file(tmp_path, monkeypatch):
+    """Presharded dumps hold expert rows in slot order: another placement must not reuse them,
+    and a launch without one keeps its key."""
+    loader = PreshardedModelLoader(LoadConfig(load_format="presharded"))
+    monkeypatch.setattr(loader, "_compute_structural_signature", lambda _: "sig")
+    model_config = SimpleNamespace(quantization=None, dtype=torch.bfloat16)
+    path = tmp_path / "placement.json"
+
+    def key():
+        config = loader._collect_shard_config(model_config)
+        return loader._build_subfolder_name(config), config
+
+    with get_context().override_server_args(model_path="dummy", tp_size=4, ep_size=4):
+        with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(None):
+            unset_key, unset_config = key()
+        with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(str(path)):
+            path.write_text(json.dumps({"slots": {"0": [0, 1, 2, 3]}}))
+            first_key, _ = key()
+            path.write_text(json.dumps({"slots": {"0": [2, 0, 3, 1]}}))
+            second_key, _ = key()
+    assert "inkling2_expert_placement" not in unset_config
+    assert len({unset_key, first_key, second_key}) == 3
 
 
 def test_balance_keeps_shard_size_and_lowers_max_load():
