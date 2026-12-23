@@ -1321,10 +1321,13 @@ class Req(ReqDllmMixin):
             avail,
         )
 
-    def _stop_match_tail_len(self, new_accepted_len: int) -> int:
-        return self._stop_window_tail_len(
-            len(self.output_ids), new_accepted_len, self._stop_search_start_idx()
+    def _stop_token_window(
+        self, new_accepted_len: int, start_idx: Optional[int]
+    ) -> Optional[array[int]]:
+        tail_len = self._stop_window_tail_len(
+            len(self.output_ids), new_accepted_len, start_idx
         )
+        return self.output_ids[-tail_len:] if tail_len else None
 
     def _preview_stop_search_start_idx(
         self, accepted_tokens: List[int], model_config: Any
@@ -1419,10 +1422,10 @@ class Req(ReqDllmMixin):
         ):
             return ""
 
-        tail_len = self._stop_match_tail_len(new_accepted_len)
-        if tail_len <= 0:
-            return ""
-        return self.tokenizer.decode(self.output_ids[-tail_len:])
+        token_window = self._stop_token_window(
+            new_accepted_len, self._stop_search_start_idx()
+        )
+        return self.tokenizer.decode(token_window) if token_window else ""
 
     def check_match_stop_str_prefix(self) -> bool:
         if not self.sampling_params.stop_strs:
@@ -1493,6 +1496,7 @@ class Req(ReqDllmMixin):
         self,
         new_accepted_len: int,
         *,
+        token_window: array[int],
         tail_str: str,
         stop_str: Optional[str] = None,
         stop_regex: Optional[str] = None,
@@ -1511,11 +1515,7 @@ class Req(ReqDllmMixin):
                 return None
             return match.group(0), len(text) - match.end()
 
-        tail_len = self._stop_match_tail_len(new_accepted_len)
-        if tail_len <= 0:
-            return None
-        start = len(self.output_ids) - tail_len
-        token_window = self.output_ids[start:]
+        start = len(self.output_ids) - len(token_window)
 
         # Old prefixes were checked in the previous step.
         for token_count in range(
@@ -1553,21 +1553,24 @@ class Req(ReqDllmMixin):
             len(self.sampling_params.stop_strs) > 0
             or len(self.sampling_params.stop_regex_strs) > 0
         ):
-            matcher = self._incremental_stop_regex
             # The matcher reads all output. The boundary can change after a restart.
-            reasoning_fallback = (
-                matcher is not None and self._stop_search_start_idx() != 0
-            )
+            start_idx = self._stop_search_start_idx()
+            if start_idx is None:
+                return False
+            matcher = self._incremental_stop_regex
             if (
                 matcher is not None
-                and not reasoning_fallback
+                and start_idx == 0
                 and not matcher.may_match(self.output_ids, new_accepted_len)
             ):
                 return False
-            tail_str = self.tail_str(new_accepted_len)
+            token_window = self._stop_token_window(new_accepted_len, start_idx)
+            if not token_window:
+                return False
+            tail_str = self.tokenizer.decode(token_window)
             if not tail_str:
                 return False
-            if reasoning_fallback:
+            if matcher is not None and start_idx != 0:
                 print_info_once(
                     "Falling back from incremental stop_regex matching to "
                     "answer-only matching at a reasoning boundary."
@@ -1578,7 +1581,10 @@ class Req(ReqDllmMixin):
                 for stop_str in self.sampling_params.stop_strs:
                     if stop_str in tail_str:
                         match = self._locate_str_stop_match(
-                            new_accepted_len, tail_str=tail_str, stop_str=stop_str
+                            new_accepted_len,
+                            token_window=token_window,
+                            tail_str=tail_str,
+                            stop_str=stop_str,
                         )
                         if match is not None:
                             finished_len, _, suffix_len = match
@@ -1612,20 +1618,15 @@ class Req(ReqDllmMixin):
                             "BadRequestError",
                         )
                         break
-                    if matched:
+                    # An end-anchored pattern can match after a token
+                    # accepted mid-step but not after the last one.
+                    if matched or new_accepted_len > 1:
                         match = self._locate_str_stop_match(
                             new_accepted_len,
+                            token_window=token_window,
                             tail_str=tail_str,
                             stop_regex=stop_regex_str,
-                        )
-                    elif new_accepted_len > 1:
-                        # An end-anchored pattern can match after a token
-                        # accepted mid-step but not after the last one.
-                        match = self._locate_str_stop_match(
-                            new_accepted_len,
-                            tail_str=tail_str,
-                            stop_regex=stop_regex_str,
-                            full_window_matched=False,
+                            full_window_matched=matched is not None,
                         )
                     else:
                         match = None

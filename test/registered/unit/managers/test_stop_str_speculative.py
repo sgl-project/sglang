@@ -554,25 +554,30 @@ class TestIncrementalStopRegex(CustomTestCase):
 
     @patch.object(tiktoken, "Encoding", _CountingEncoding)
     def test_ignore_stop_in_reasoning_skips_regex_decode(self):
-        """A digit in hidden reasoning must not trigger repeated prefix scans."""
+        """Check the boundary once per step, without decoding hidden digits."""
         req = _byte_req(
             r"\d+",
             ignore_stop_in_reasoning=True,
             initial_reasoning_state=InitialReasoningState.OPEN,
         )
         cfg = _make_model_config(think_end_ids=[THINK_END_ID])
-        hidden = b"1XXX"
-        for token in hidden:
-            req.output_ids.append(token)
-            update_req_reasoning_tokens(req, token, cfg)
-            req.update_finish_state()
-        self.assertFalse(req.finished())
-        self.assertEqual(req.tokenizer.tokenizer.decoded_tokens, 0)
+        hidden = b"1XXX" * 64
+        with patch.object(
+            req, "_stop_search_start_idx", wraps=req._stop_search_start_idx
+        ) as boundary:
+            for token in hidden:
+                req.output_ids.append(token)
+                update_req_reasoning_tokens(req, token, cfg)
+                req.update_finish_state()
+            self.assertFalse(req.finished())
+            self.assertEqual(req.tokenizer.tokenizer.decoded_tokens, 0)
+            self.assertEqual(boundary.call_count, len(hidden))
 
-        chunk = [THINK_END_ID, ord("7"), ord("X")]
-        req.output_ids.extend(chunk)
-        update_req_reasoning_tokens(req, chunk, cfg)
-        req.update_finish_state(new_accepted_len=len(chunk))
+            chunk = [THINK_END_ID, ord("7"), ord("X")]
+            req.output_ids.extend(chunk)
+            update_req_reasoning_tokens(req, chunk, cfg)
+            req.update_finish_state(new_accepted_len=len(chunk))
+            self.assertEqual(boundary.call_count, len(hidden) + 1)
         self.assertEqual(req.finished_len, len(hidden) + 2)
         self.assertEqual(req.finished_reason.matched_text, "7")
 
