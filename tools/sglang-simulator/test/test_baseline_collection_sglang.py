@@ -6,6 +6,8 @@ import signal
 import socket
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -18,9 +20,14 @@ ADMIN_API_KEY = "sk-admin-for-test"
 
 @pytest.fixture(params=[1, 2], ids=["single", "attention-dp"])
 def collection_server(tmp_path, request):
+    with _collection_server(tmp_path, request.param) as server:
+        yield server
+
+
+@contextmanager
+def _collection_server(tmp_path, size=1, extra_args=()):
     import torch
 
-    size = request.param
     if torch.cuda.device_count() < size:
         pytest.skip(f"Baseline collection requires {size} CUDA devices")
     simulator_root = Path(__file__).resolve().parents[1]
@@ -65,6 +72,7 @@ def collection_server(tmp_path, request):
         "--host=127.0.0.1",
         f"--port={port}",
         f"--admin-api-key={ADMIN_API_KEY}",
+        *extra_args,
     ]
     log_path = tmp_path / "server.log"
     with log_path.open("w") as log:
@@ -88,7 +96,16 @@ def collection_server(tmp_path, request):
             else:
                 raise AssertionError(log_path.read_text())
 
-            yield url, output, log_path, size
+            def post(path, payload=None):
+                response = requests.post(
+                    url + path,
+                    json=payload or {},
+                    headers={"Authorization": f"Bearer {ADMIN_API_KEY}"},
+                    timeout=60,
+                )
+                assert response.ok, response.text + "\n" + log_path.read_text()
+
+            yield post, output, size
         finally:
             if server.poll() is None:
                 os.killpg(server.pid, signal.SIGTERM)
@@ -100,16 +117,7 @@ def collection_server(tmp_path, request):
 
 
 def test_baseline_collection(collection_server, tmp_path):
-    url, output, log_path, size = collection_server
-
-    def post(path, payload=None):
-        response = requests.post(
-            url + path,
-            json=payload or {},
-            headers={"Authorization": f"Bearer {ADMIN_API_KEY}"},
-            timeout=60,
-        )
-        assert response.ok, response.text + "\n" + log_path.read_text()
+    post, output, size = collection_server
 
     post("/start_profile")
     for inputs in ([10] * 256, [20] * 192, [[30] * 128, [40] * 200]):
@@ -175,3 +183,50 @@ def test_baseline_collection(collection_server, tmp_path):
         summary = json.loads((bundle / "summary.json").read_text())
         active_steps = {row["step_id"] for row in steps if row["request_infos"]}
         assert summary["final_fit_rows"] == len(active_steps)
+
+    # The AIS observation export is opt-in and absent by default.
+    assert not (output / "TP0.ais_observations.json").exists()
+
+
+def test_ais_observation_export_with_mixed_steps(tmp_path):
+    with _collection_server(
+        tmp_path,
+        extra_args=("--collection-export-ais-observations", "--enable-mixed-chunk"),
+    ) as (post, output, _):
+
+        def generate(token, length, new_tokens):
+            post(
+                "/generate",
+                {
+                    "input_ids": [token] * length,
+                    "sampling_params": {
+                        "max_new_tokens": new_tokens,
+                        "ignore_eos": True,
+                    },
+                },
+            )
+
+        post("/start_profile")
+        # Keep the short request decoding while the long one prefills in chunks.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            short = pool.submit(generate, 10, 64, 32)
+            long = pool.submit(generate, 20, 1024, 4)
+            short.result()
+            long.result()
+        post("/stop_profile")
+
+        observations = json.loads((output / "TP0.ais_observations.json").read_text())
+        steps = [
+            json.loads(line)
+            for line in (output / "TP0.schedule_batch.jsonl").read_text().splitlines()
+        ]
+        active = [step for step in steps if step["request_infos"]]
+        assert {step["forward_mode"] for step in active} == {1, 2, 3}
+        for (obs,), step in zip(observations, active, strict=True):
+            assert obs["wall_time"] == step["iter_latency"] > 0
+            work = obs["scheduled_requests"]
+            assert work["num_prefill_requests"] == step["prefill_count"]
+            assert (
+                work["num_decode_requests"]
+                == len(step["request_infos"]) - step["prefill_count"]
+            )

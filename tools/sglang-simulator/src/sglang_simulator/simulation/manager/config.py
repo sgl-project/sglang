@@ -12,6 +12,18 @@ from sglang_simulator.utils import get_logger
 logger = get_logger()
 
 
+def _ais_path(key: str, value: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"predictor.{key} requires a non-empty path string")
+    path = Path(os.path.expandvars(value)).expanduser()
+    if key == "database_path":
+        # The legacy search leaves missing paths relative. Anchor those below.
+        path = Path(ConfigManager.resolve_config_relative_path(str(path)) or path)
+    if not path.is_absolute():
+        path = Path(Envs.config_path()).resolve().parent / path
+    return str(path)
+
+
 class ConfigManager:
     """Centralized configuration manager with caching."""
 
@@ -25,7 +37,12 @@ class ConfigManager:
     def load_config(cls) -> None:
         with open(Envs.config_path()) as f:
             config = json.load(f)
-        scheduler = config.get("scheduler", {})
+        for section in ("scheduler", "predictor"):
+            if config.get(section) is None:
+                config[section] = {}
+            elif not isinstance(config[section], dict):
+                raise ValueError(f"{section} must be a JSON object")
+        scheduler = config["scheduler"]
         native_sizes = (
             "tp_size",
             "ep_size",
@@ -75,7 +92,7 @@ class ConfigManager:
 
     @classmethod
     def resolve_config_relative_path(cls, path: str | None) -> str | None:
-        """Resolve predictor assets without depending on the process cwd."""
+        """Search the working directory first, then the config directory and its parents."""
         if not path or Path(path).is_absolute():
             return path
 
@@ -261,15 +278,33 @@ class ConfigManager:
             prefill_min_latency = predictor_config.get("prefill_min_latency", 0)
             workload_distribution = predictor_config.get("workload_distribution")
             enable_oom_check = predictor_config.get("enable_oom_check", False)
+            estimation_mode = predictor_config.get("estimation_mode", "op_level")
+            estimator_config = predictor_config.get("estimator_config")
+            systems_paths = predictor_config.get("systems_paths")
+            if systems_paths is not None:
+                if not isinstance(systems_paths, list):
+                    raise ValueError("systems_paths must be an array of directories")
+                systems_paths = [_ais_path("systems_paths", p) for p in systems_paths]
+            database_path = predictor_config.get("database_path")
+            tune_observations = predictor_config.get("tune_observations")
+            worker_type = predictor_config.get("worker_type", "aggregated")
 
             return AISimulateTimePredictor(
                 model,
                 hw=hw,
                 config=sched_config,
-                database_path=cls.resolve_config_relative_path(
-                    predictor_config.get("database_path")
-                ),
+                database_path=_ais_path("database_path", database_path)
+                if database_path is not None
+                else None,
                 database_mode=database_mode,
+                estimation_mode=estimation_mode,
+                estimator_config=estimator_config,
+                systems_paths=systems_paths,
+                tune_observations=_ais_path("tune_observations", tune_observations)
+                if tune_observations is not None
+                else None,
+                worker_type=worker_type,
+                attention_backend=predictor_config.get("attention_backend"),
                 prefill_scale_factor=prefill_scale_factor,
                 decode_scale_factor=decode_scale_factor,
                 prefill_min_latency=prefill_min_latency,
