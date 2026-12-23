@@ -763,6 +763,7 @@ PY
 # Build Mooncake
 # Go only builds Mooncake's etcd wrapper, so it is removed with the source tree.
 # The trees must go in this RUN: a later one would leave them in this layer.
+# A container that runs sshd creates its host keys first: ssh-keygen -A.
 RUN if [ "$BUILD_MOONCAKE" = "1" ]; then \
      export PATH="$PATH:/usr/local/go/bin" && \
      apt update && apt install -y zip unzip wget && \
@@ -783,6 +784,7 @@ RUN if [ "$BUILD_MOONCAKE" = "1" ]; then \
      make -j "$(nproc)" && make install && \
      ldconfig && \
      cd / && rm -rf /sgl-workspace/Mooncake /usr/local/go /root/go /root/.cache/go-build && \
+     rm -f /etc/ssh/ssh_host_* && \
      sed -i '\|/usr/local/go/bin|d' /root/.bashrc && \
      python3 -c "import mooncake.engine, mooncake.store"; \
     fi
@@ -1023,7 +1025,7 @@ RUN /bin/bash -lc 'set -euo pipefail; \
         libibverbs-dev rdma-core \
         openssh-server openmpi-bin openmpi-common libopenmpi-dev \
         libgrpc++-dev protobuf-compiler-grpc \
-    && rm -rf /var/lib/apt/lists/*; \
+    && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_*; \
   fi; \
   \
   # NIC backend deps — mori auto-detects NIC at runtime (MORI_DEVICE_NIC env var override).
