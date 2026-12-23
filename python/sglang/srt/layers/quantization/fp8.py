@@ -2327,7 +2327,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             hidden_size=hidden_size,
             intermediate_size_per_partition=intermediate_size_per_partition,
         )
-        if self.is_fp4_expert and get_moe_runner_backend().is_lora():
+        # The LoRA runners and HPC-Ops fuse_moe_mxfp8 read FP4-expert scales as
+        # native E8M0.
+        moe_runner_backend = get_moe_runner_backend()
+        if self.is_fp4_expert and (
+            moe_runner_backend.is_lora() or moe_runner_backend.is_hpc_ops()
+        ):
             extra_weight_attrs["fp4_scale_dtype"] = torch.float8_e8m0fnu
         global _rocm_triton_expert_layout
         triton_layout = _block_fp8_experts_on_triton(
@@ -2664,6 +2669,17 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     )
                 return
 
+        if self.use_mxfp8 and get_moe_runner_backend().is_hpc_ops():
+            # fuse_moe_mxfp8 consumes the per-32 UE8M0 checkpoint scales as-is,
+            # so skip both the block-fp8 conversion and the SM100 swizzle;
+            # process_weights_after_loading runs _prepare_hpc_ops_weights.
+            if not self.quant_config.is_checkpoint_fp8_serialized:
+                raise ValueError(
+                    "--moe-runner-backend hpc_ops requires a serialized MXFP8 "
+                    "checkpoint; online MXFP8 quantization is not supported."
+                )
+            return
+
         if self.convert_mxfp8_to_block:
             # Only aiter-shuffle when the MoE runner is aiter; the triton runner
             # consumes un-shuffled weights (shuffling the wrong runner corrupts output).
@@ -2722,6 +2738,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 prepare_mxfp8_moe_weights_for_flashinfer_megamoe,
             )
 
+            if not self.quant_config.is_checkpoint_fp8_serialized:
+                # Online MXFP8: quantize to the canonical per-32 UE8M0 layout that
+                # serialized MXFP8 checkpoints carry; FlashInfer re-lays it out.
+                self._process_mxfp8_moe_weights(layer, quantize=True)
             prepare_mxfp8_moe_weights_for_flashinfer_megamoe(layer)
             return
         elif self.use_mxfp8:
@@ -3040,8 +3060,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         def _quantize_canonical(weight: torch.Tensor):
             """MXFP8 with the canonical row-major per-32 UE8M0 scale kept as-is.
 
-            MegaMoE derives its own scale layout from ``w13_weight_scale_inv`` in
-            ``build_mega_moe_experts_weights``, so no runner-specific packing here.
+            MegaMoE (``build_mega_moe_experts_weights``) and FlashInfer MegaMoE
+            (``prepare_mxfp8_moe_weights_for_flashinfer_megamoe``) derive their
+            own scale layouts from ``w13_weight_scale_inv``, so no runner-specific
+            packing here.
             """
             weight = weight.contiguous()
             num_experts, m, k = weight.shape
@@ -3089,7 +3111,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             return _pack_moe_scale_for_deepgemm(scale_fp32)
 
         if quantize:
-            if get_moe_a2a_backend().is_megamoe():
+            if (
+                get_moe_a2a_backend().is_megamoe()
+                or get_moe_a2a_backend().is_flashinfer_megamoe()
+            ):
                 w13_q, w13_s = _quantize_canonical(layer.w13_weight.data)
                 w2_q, w2_s = _quantize_canonical(layer.w2_weight.data)
             elif _is_hip or _is_xpu:
@@ -3486,13 +3511,30 @@ class Fp8MoEMethod(FusedMoEMethodBase):
     def _prepare_hpc_ops_weights(self, layer: Module) -> None:
         """Precompute the scale layouts consumed by the HPC-Ops fused MoE kernels.
 
-        - Blockwise FP8: the kernel wants [E, N/128, K/128] float32 dequant
-          scales with the K dim padded to a multiple of 4.
-        - Per-tensor FP8: the kernel wants per-expert dequant alphas
+        - SM120: MXFP8 / MXFP4 experts are used as-is and 128-block FP8 is
+          requantized to MXFP8; gate/up rows are interleaved and scales moved
+          to ``layout_128x4`` for ``fuse_moe_mxfp8``.
+        - Hopper blockwise FP8: the kernel wants [E, N/128, K/128] float32
+          dequant scales with the K dim padded to a multiple of 4.
+        - Hopper per-tensor FP8: the kernel wants per-expert dequant alphas
           (weight_scale * input_scale) and a static w2 input scale; this
           requires the static activation scheme.
         """
-        from sglang.srt.layers.moe.moe_runner.hpc_ops import pad_hpc_ops_block_scale
+        from sglang.srt.layers.moe.moe_runner.hpc_ops import (
+            is_hpc_ops_sm120,
+            pad_hpc_ops_block_scale,
+        )
+
+        if is_hpc_ops_sm120():
+            self._prepare_hpc_ops_sm120_weights(layer)
+            return
+
+        if self.use_mxfp8 or self.is_fp4_expert:
+            raise ValueError(
+                "--moe-runner-backend hpc_ops runs MXFP8 / MXFP4 experts only on "
+                "SM120 (fuse_moe_mxfp8); Hopper supports FP8 blockwise or "
+                "per-tensor MoE."
+            )
 
         if self.block_quant:
             layer.hpc_ops_w13_weight_scale = pad_hpc_ops_block_scale(
@@ -3515,6 +3557,81 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 layer.w2_weight_scale.data.float() * layer.w2_input_scale.data.float()
             )
 
+    def _prepare_hpc_ops_sm120_weights(self, layer: Module) -> None:
+        from sglang.srt.layers.moe.moe_runner.hpc_ops import (
+            as_ue8m0_uint8,
+            check_hpc_sm120_moe_shape,
+            is_sm120_mx_group_scale,
+            is_sm120_packed_mxfp4,
+            prepare_fp8_moe_layer_for_hpc_sm120,
+            prepare_mx_moe_layer_for_hpc_sm120,
+        )
+
+        if not self.block_quant:
+            raise ValueError(
+                "The hpc_ops SM120 MoE kernel does not support per-tensor FP8; "
+                "use a 128-block FP8 (W8A8) or MXFP4 (W4A8) checkpoint, or "
+                "run Hopper with --moe-runner-backend hpc_ops."
+            )
+        w13_w = layer.w13_weight.data
+        w2_w = layer.w2_weight.data
+        w13_s = layer.w13_weight_scale_inv.data
+        w2_s = layer.w2_weight_scale_inv.data
+        # DeepSeek-V4-Flash stores MXFP4 experts under an FP8 128-block
+        # quantization_config (expert_dtype=fp4). Detect that layout from
+        # the scale tensor instead of trusting the config.
+        mx_layout = is_sm120_mx_group_scale(w13_w, w13_s) and is_sm120_mx_group_scale(
+            w2_w, w2_s
+        )
+        use_mx_prep = mx_layout or self.use_mxfp8 or self.is_fp4_expert
+        if use_mx_prep and not mx_layout:
+            raise ValueError(
+                "The hpc_ops SM120 MoE kernel expects per-32 UE8M0 scales for "
+                f"MXFP8 / MXFP4 experts; got w13 weight {tuple(w13_w.shape)} "
+                f"with scale {tuple(w13_s.shape)}, w2 weight "
+                f"{tuple(w2_w.shape)} with scale {tuple(w2_s.shape)}."
+            )
+        if use_mx_prep:
+            hidden = int(w2_w.shape[1])
+            intermediate = int(w13_w.shape[1] // 2)
+        else:
+            hidden = int(w13_w.shape[-1])
+            intermediate = int(w2_w.shape[-1])
+        check_hpc_sm120_moe_shape(hidden, intermediate, layer.num_local_experts)
+        if use_mx_prep:
+            # fuse_moe_mxfp8 picks the weight precision from the dtype:
+            # uint8 is packed MXFP4, float8_e4m3fn is MXFP8.
+            weight_dtype = (
+                torch.uint8
+                if is_sm120_packed_mxfp4(w13_w, w13_s)
+                else torch.float8_e4m3fn
+            )
+            w13, w2, s13, s2 = prepare_mx_moe_layer_for_hpc_sm120(
+                w13_w.view(weight_dtype),
+                w2_w.view(weight_dtype),
+                as_ue8m0_uint8(w13_s),
+                as_ue8m0_uint8(w2_s),
+            )
+        else:
+            block_shape = self.quant_config.weight_block_size
+            if block_shape != [128, 128]:
+                raise ValueError(
+                    "The hpc_ops SM120 W8A8 path converts 128x128 block FP8 "
+                    f"to MXFP8; got weight_block_size={block_shape}."
+                )
+            w13, w2, s13, s2 = prepare_fp8_moe_layer_for_hpc_sm120(
+                w13_w,
+                w2_w,
+                w13_s.float(),
+                w2_s.float(),
+            )
+        layer.w13_weight = torch.nn.Parameter(w13, requires_grad=False)
+        layer.w2_weight = torch.nn.Parameter(w2, requires_grad=False)
+        # Replace the checkpoint scales instead of keeping a second copy.
+        layer.w13_weight_scale_inv = torch.nn.Parameter(s13, requires_grad=False)
+        layer.w2_weight_scale_inv = torch.nn.Parameter(s2, requires_grad=False)
+        layer.hpc_ops_sm120_mx = True
+
     def _get_hpc_ops_quant_info(self, layer: torch.nn.Module):
         from sglang.srt.layers.moe.moe_runner.hpc_ops import HpcOpsMoeQuantInfo
 
@@ -3528,6 +3645,17 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 "The hpc_ops MoE runner backend does not support MoE GEMM "
                 "biases (w13_weight_bias / w2_weight_bias); use another "
                 "--moe-runner-backend for this model."
+            )
+
+        if getattr(layer, "hpc_ops_sm120_mx", False):
+            return HpcOpsMoeQuantInfo(
+                w13_weight=layer.w13_weight,
+                w2_weight=layer.w2_weight,
+                block_quant=True,
+                global_num_experts=int(layer.num_experts),
+                w13_weight_scale_inv=layer.w13_weight_scale_inv,
+                w2_weight_scale_inv=layer.w2_weight_scale_inv,
+                sm120_mx=True,
             )
 
         if self.block_quant:
@@ -3932,8 +4060,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 self.quant_config.weight_block_size,  # block_size
                 None,  # w1 bias
                 None,  # w3 bias
-                None,  # alpha
-                None,  # limit
+                moe_runner_config.gemm1_alpha,  # alpha
+                (
+                    moe_runner_config.gemm1_clamp_limit
+                    if moe_runner_config.gemm1_clamp_limit is not None
+                    else moe_runner_config.swiglu_limit
+                ),  # limit
                 True,  # is_vnni
                 moe_runner_config.activation,  # activation
             )

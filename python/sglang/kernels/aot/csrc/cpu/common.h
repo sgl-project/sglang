@@ -240,7 +240,8 @@ static inline void CHECK_INPUT_SHAPE_DTYPE(const at::Tensor& tensor, const at::I
 //                       against openmp in default torch release.
 //
 //  * parallel_for     - same function as above, can choose payload partition scheme in
-//                       balance211.
+//                       balance211, and skips OpenMP when n < threshold without
+//                       throttling thread count above threshold.
 //
 //  * parallel_2d      - parallel for 2 dimensions, used in GEMM, etc.
 //                       this one will do payload balance across 2 dimensions.
@@ -290,15 +291,24 @@ inline void balance211(T n, T nth, T ith, T& n_start, T& n_end) {
 }
 
 template <typename func_t>
-inline void parallel_for(int n, const func_t& f) {
+inline void parallel_for(int64_t n, const func_t& f, int64_t threshold = 2) {
+  if (n <= 0) {
+    return;
+  }
 #if defined(_OPENMP)
+  if (n <= 1 || n < threshold || omp_in_parallel()) {
+    f(0, n);
+    return;
+  }
 #pragma omp parallel
   {
-    int nth = omp_get_num_threads();
-    int ith = omp_get_thread_num();
-    int tbegin, tend;
+    int64_t nth = omp_get_num_threads();
+    int64_t ith = omp_get_thread_num();
+    int64_t tbegin, tend;
     balance211(n, nth, ith, tbegin, tend);
-    f(tbegin, tend);
+    if (tbegin < tend) {
+      f(tbegin, tend);
+    }
   }
 #else
   f(0, n);
