@@ -1045,7 +1045,9 @@ class XPUAttentionBackend(AttentionBackend):
                     if forward_batch.extend_seq_lens_cpu is None
                     and self._bounds_kv_span_without_host_lens
                     else max(
-                        self._host_lens(forward_batch.extend_seq_lens_cpu, extend_seq_lens)
+                        self._host_lens(
+                            forward_batch.extend_seq_lens_cpu, extend_seq_lens
+                        )
                     )
                 )
                 metadata.cu_seqlens_q = torch.nn.functional.pad(

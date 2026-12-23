@@ -14,9 +14,10 @@ from sglang.kernels.ops.gemm import (
 )
 from sglang.kernels.ops.quantization.mxfp8_input import Mxfp8SwizzledInput
 from sglang.kernels.ops.speculative.dispatch import inputs_on_triton_device
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_npu, is_xpu
 
 _is_npu = is_npu()
+_is_xpu = is_xpu()
 
 
 _IDX_SENTINEL = tl.constexpr(2147483647)
@@ -431,9 +432,23 @@ def _fused_commit_kv_proj_supported(*, wkv_linears: list[torch.nn.Module]) -> bo
     quant schemes fall back to the per-linear torch path in execute()."""
     if _is_npu:
         return False
+    if _is_xpu and _stages_run_xpu_w8a16(wkv_linears=wkv_linears):
+        # The stack would swap the stages' weight-only GEMMs for the W8A8 block GEMM.
+        return False
     if _block_quant_stack_applies(wkv_linears=wkv_linears):
         return True
     return all(_dequant_supported(linear) for linear in wkv_linears)
+
+
+def _stages_run_xpu_w8a16(*, wkv_linears: list[torch.nn.Module]) -> bool:
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+    quant_method = wkv_linears[0].quant_method
+    return (
+        isinstance(quant_method, Fp8LinearMethod)
+        and quant_method.use_xpu_w8a16
+        and any(linear.xpu_fp8_w8a16 for linear in wkv_linears)
+    )
 
 
 def _build_stacked_wkv_weight(

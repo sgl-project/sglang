@@ -134,6 +134,9 @@ class TestDFlashAuxGraphRunnerReplay(CustomTestCase):
             with self.subTest(with_corrector=with_corrector):
                 self._check(with_corrector=with_corrector, batch_sizes=sizes)
 
+    @unittest.skipUnless(
+        DEVICE.type == "cuda", "only CUDA captures on the global capture stream"
+    )
     def test_capture_reuses_global_capture_stream(self):
         from sglang.srt.model_executor.runner_utils.pool import (
             get_or_create_global_graph_capture_stream,

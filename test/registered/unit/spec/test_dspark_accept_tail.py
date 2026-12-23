@@ -245,7 +245,7 @@ class TestSimBonusSharedLength(CustomTestCase):
 
     def test_write_simulated_step_packed_h2d_matches_fill(self):
         """Packed pinned-ring H2D writes match the two-fill_ path across >8 steps."""
-        device = torch.device("cuda")
+        device = torch.device(get_device())
         target_worker = SimpleNamespace(
             model_runner=SimpleNamespace(
                 model_config=SimpleNamespace(
@@ -308,7 +308,7 @@ class TestSimBonusSharedLength(CustomTestCase):
         for _ in range(20):
             packed_exec.begin_simulated_step()
             ref_exec.begin_simulated_step()
-            torch.cuda.synchronize()
+            torch.get_device_module(device).synchronize()
             self.assertEqual(
                 int(packed_exec._simulated_num_correct_drafts.item()),
                 int(ref_exec._simulated_num_correct_drafts.item()),

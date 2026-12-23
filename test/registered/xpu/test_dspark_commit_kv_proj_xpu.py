@@ -17,7 +17,8 @@ register_xpu_ci(est_time=30, suite="nightly-kernel-main-test-1-gpu-xpu", nightly
 HIDDEN, HEAD_DIM, NUM_STAGES = 4096, 512, 3
 # Decode commits up to bs * dspark_block_size rows: bs 8, block 5.
 DECODE_ROWS = 40
-MIN_SPEEDUP_OVER_PER_STAGE = 1.4
+# Arbitrary margin for timing noise when the dispatch runs the per-stage path itself.
+MIN_SPEEDUP_OVER_PER_STAGE = 0.9
 
 
 def _bf16_wkv_linears():
@@ -105,9 +106,10 @@ class TestDSparkCommitKvProjXPU(CustomTestCase):
                         diff = (g.float() - r.float()).abs().max().item()
                         self.assertLessEqual(diff, bound)
 
-    def test_decode_commit_finishes_faster_than_per_stage(self):
-        """The commit-KV projection runs every decode step and must not fall back to
-        one GEMM per stage on XPU, as it did while the stacked GEMM was CUDA-only."""
+    def test_decode_commit_is_not_slower_than_per_stage(self):
+        """The commit-KV projection runs every decode step; the dispatched route must
+        not be slower than the per-stage projections, as the stacked W8A8 GEMM was
+        once the stages ran weight-only FP8 GEMMs."""
         linears = self.wkv_linears["fp8-block"]
         x = torch.randn(DECODE_ROWS, HIDDEN, device="xpu", dtype=torch.bfloat16)
 

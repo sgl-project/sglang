@@ -155,7 +155,9 @@ def _constructed_backend(
             attention_arch=AttentionArch.MHA,
             hf_text_config=SimpleNamespace(num_attention_heads=4),
             head_dim=64,
+            has_attention_sinks=False,
         ),
+        model=None,
         device=device,
         req_to_token_pool=SimpleNamespace(req_to_token=req_to_token, row_width=64),
         token_to_kv_pool=SimpleNamespace(
@@ -535,6 +537,9 @@ class TestXPUGraphMetadata(CustomTestCase):
         backend.is_encoder_decoder = False
         backend.device = "cpu"
         backend.topk = 1
+        backend.is_draft_runner = False
+        backend.skip_prefill = False
+        backend.speculative_num_draft_tokens = None
         backend.num_local_heads = num_heads
         backend.req_to_token = torch.zeros((req_slots, 8), dtype=torch.int32)
         backend.workspace_decode = torch.empty(0, dtype=torch.uint8)
@@ -2298,9 +2303,8 @@ class TestXPUGraphMetadata(CustomTestCase):
                 metadata.cu_seqlens_q, torch.tensor([0, 2, 6], dtype=torch.int32)
             )
         )
-        self.assertEqual(
-            metadata.max_seq_len_k, 41 if host_lens else backend.max_kv_len
-        )
+        # Page size 1 keeps the host lens, so a batch without them reads them back.
+        self.assertEqual(metadata.max_seq_len_k, 41)
         for row, seq_len in enumerate(seq_lens.tolist()):
             self.assertTrue(
                 torch.equal(
