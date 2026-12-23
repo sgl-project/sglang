@@ -11,7 +11,7 @@ import torch
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 
 class TestCudaVmmFeatureTransport(unittest.TestCase):
@@ -359,7 +359,10 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
         scheduler.flush_wrapper = SimpleNamespace(
             check_pending=MagicMock(return_value=False)
         )
+        scheduler.checkpoint_manager = SimpleNamespace(check_pending=MagicMock())
+        scheduler.kv_release_gate = None
         scheduler.external_corpus_manager = None
+        scheduler.enable_unified_cache_external_linker = False
 
     @staticmethod
     def _materialize_with_rank_errors(local_exception=None, remote_error=None):
@@ -381,6 +384,9 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
         def gather_errors(errors, local_error, **_kwargs):
             errors[:] = [local_error, remote_error]
 
+        def reduce_failed_flag(flag, **_kwargs):
+            flag.fill_(max(int(flag.item()), int(remote_error is not None)))
+
         with (
             patch.object(
                 scheduler_module, "TokenizedGenerateReqInput", TokenizedRequest
@@ -398,6 +404,12 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
             ),
             patch.object(
                 scheduler_module.torch.distributed, "get_world_size", return_value=2
+            ),
+            patch.object(scheduler_module, "get_shm_exchange", return_value=None),
+            patch.object(
+                scheduler_module.torch.distributed,
+                "all_reduce",
+                side_effect=reduce_failed_flag,
             ),
             patch.object(
                 scheduler_module.torch.distributed,
@@ -609,6 +621,7 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
         req.session = None
         req.grammar = object()
         req.origin_input_ids = [1, 2]
+        req.bidir_prefix_len = -1
         req.return_logprob = True
         req.logprob_start_len = 0
         req.to_finish = None

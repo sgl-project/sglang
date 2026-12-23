@@ -167,6 +167,7 @@ def concat_and_cast_q_fp8_heads_kernel(
     BLOCK_H: tl.constexpr,
     NOPE: tl.constexpr,
     ROPE: tl.constexpr,
+    ZERO_ROPE: tl.constexpr = False,
 ):
     # (token, head block) per program, so any head count (Kimi-K3.1: 12 / 96) works.
     t = tl.program_id(0).to(tl.int64)
@@ -178,38 +179,46 @@ def concat_and_cast_q_fp8_heads_kernel(
     tl.store(dst + no[None, :], x, mask=hm)
     if ROPE > 0:
         ro = tl.arange(0, ROPE)
-        r = tl.load(
-            q_rope_ptr + t * rope_s0 + hr[:, None] * rope_s1 + ro[None, :], mask=hm
-        )
+        if ZERO_ROPE:
+            r = tl.zeros((BLOCK_H, ROPE), dtype=tl.float32).to(out_ptr.dtype.element_ty)
+        else:
+            r = tl.load(
+                q_rope_ptr + t * rope_s0 + hr[:, None] * rope_s1 + ro[None, :], mask=hm
+            )
         tl.store(dst + NOPE + ro[None, :], r, mask=hm)
 
 
-def concat_and_cast_q_fp8_heads(out, q_nope, q_rope):
+def concat_and_cast_q_fp8_heads(out, q_nope, q_rope=None):
     """Fused bf16->fp8 concat-cast of q_nope [T, H, NOPE] / q_rope [T, H, ROPE] into
     ``out[:, :H, :]``; heads past H (padding) are left untouched. Same values as
     ``torch.cat([q_nope, q_rope], -1).to(fp8)`` in one pass; NOPE / ROPE must be powers
-    of two (ROPE may be 0)."""
+    of two (ROPE may be 0; ``q_rope=None`` writes a zero tail)."""
     num_tokens, num_heads, nope_dim = q_nope.shape
-    rope_dim = q_rope.shape[-1]
+    zero_rope = q_rope is None
     assert out.dtype == torch.float8_e4m3fn and out.shape[1] >= num_heads
-    assert out.shape[2] == nope_dim + rope_dim
+    assert out.shape[2] >= nope_dim, f"out {tuple(out.shape)} vs q_nope {nope_dim=}"
+    rope_dim = out.shape[2] - nope_dim
+    assert zero_rope or q_rope.shape[-1] == rope_dim, (
+        f"out {tuple(out.shape)} != q_nope {nope_dim=} + q_rope {tuple(q_rope.shape)}"
+    )
     if num_tokens == 0:
         return out
     block_h = 8
     concat_and_cast_q_fp8_heads_kernel[(num_tokens, triton.cdiv(num_heads, block_h))](
         out,
         q_nope,
-        q_rope,
+        q_nope if zero_rope else q_rope,
         out.stride(0),
         out.stride(1),
         q_nope.stride(0),
         q_nope.stride(1),
-        q_rope.stride(0),
-        q_rope.stride(1),
+        0 if zero_rope else q_rope.stride(0),
+        0 if zero_rope else q_rope.stride(1),
         num_heads,
         BLOCK_H=block_h,
         NOPE=nope_dim,
         ROPE=rope_dim,
+        ZERO_ROPE=zero_rope,
     )
     return out
 
