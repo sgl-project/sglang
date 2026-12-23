@@ -339,6 +339,35 @@ def test_dflash_eviction_verify_accept_clamps_at_max_tokens_and_stop():
     assert c.new_seq_lens.tolist() == [104, 202, 301, 401, 507]
     assert c.num_correct_drafts.tolist() == [7, 5, 1, 1, 6]
 
+    class Grammar:
+        current_token = 10
+        count = 0
+
+        def accept_token(self, token):
+            if self.is_terminated():
+                return
+            self.current_token = token
+            self.count += 1
+
+        def is_terminated(self):
+            return self.count == self.end
+
+        def rollback(self, count):
+            self.count -= count
+
+    grammar = reqs[0].grammar = Grammar()
+    for grammar.end, kept in ((1, 1), (2, 2), (6, 4)):
+        guarded = _cl(reqs, None, _ba(toks, lens, T([18, 26, 12, 12, 37]), pl), pl)
+        assert guarded.accept_lens.tolist() == [kept, 2, 1, 1, 7]
+        assert guarded.new_seq_lens[0].item() == 100 + kept
+        assert grammar.count == 0 and grammar.current_token == 10
+
+    # A terminated matcher ignores accepts. Rolling one back would erase a real token.
+    grammar.end = grammar.count = 1
+    with patch.object(grammar, "rollback") as rollback:
+        assert DFlashWorkerV2._eviction_clamped_accept_len(reqs[0], row) == 1
+        rollback.assert_not_called()
+
     _dt = lambda fn: NS(decode=fn, eos_token_id=None, additional_stop_token_ids=None)
     sp_a = SP(max_new_tokens=10, stop_regex="^2")
     sp_a.stop_strs, sp_a.stop_regex_strs, sp_a.stop_regex_max_len = [], ["^2"], 1
@@ -448,9 +477,8 @@ def test_eviction_rope_bounds_backend_gate_skip_radix_retract_and_queue_tracking
             chunked_req_waits=False,
             running_batch=NS(reqs=[built]),
             preempt_list=[],
-            rem_total_tokens=0,
             priority_scheduling_preemption_threshold=0,
-            memory_budget=NS(request_slot_reserve=lambda r: 0),
+            memory_budget=NS(remaining_for_preemption=lambda r: 0),
             _get_running_request_total_token_offset=lambda r: 100,
         )
         assert PrefillAdder.preempt_to_schedule(adder, hi, None) is False

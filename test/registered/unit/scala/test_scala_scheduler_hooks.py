@@ -853,6 +853,42 @@ class TestPrefillAdmissionGate(CustomTestCase):
         self.assertFalse(adder.chunked_req_waits)
         self.assertEqual(req.extend_end, 8)
 
+    def test_continuation_checks_slot_and_graph_before_reserving_pages(self):
+        for blocked_by in ("slot", "graph"):
+            with self.subTest(blocked_by=blocked_by):
+                adder = self._adder(scala=True, rem_chunk_tokens=4)
+                req = self._req("chunked", 12, prefix_len=4)
+                graph = adder.scala_prefill_graph = Mock()
+                graph.can_replay.return_value = False
+                if blocked_by == "slot":
+                    allocator = adder.memory_budget.allocator
+                    allocator.request_slot_reserve.return_value = (
+                        allocator.available_size()
+                    )
+
+                self.assertIs(adder.add_chunked_req(req, chunk_tokens=4), req)
+
+                self.assertTrue(adder.chunked_req_waits)
+                self.assertIsNone(req.extend_end)
+                self.assertEqual(adder.memory_budget.calls, [])
+                if blocked_by == "slot":
+                    graph.can_replay.assert_not_called()
+                else:
+                    graph.can_replay.assert_called_once_with(req, 1, 4)
+
+    def test_skipped_continuation_holds_budget_without_reserving_pages(self):
+        adder = self._adder(scala=True, rem_chunk_tokens=4)
+        req = self._req("chunked", 12, prefix_len=4)
+        adder.scala_prefill_graph = Mock()
+        before = adder.rem_total_tokens
+
+        self.assertIs(adder.add_chunked_req(req, chunk_tokens=0), req)
+
+        self.assertLess(adder.rem_total_tokens, before)
+        self.assertEqual(adder.can_run_list, [])
+        self.assertEqual(adder.memory_budget.calls, [])
+        adder.scala_prefill_graph.can_replay.assert_not_called()
+
     def test_ignore_eos_admission_is_gated_whole_and_chunked(self):
         cases = [
             # chunk limit, the range the gate is asked for, the committed end
