@@ -102,11 +102,11 @@ export const config = {
 
   latencyPercentile: "Mean",
 
-  // The "⚡ Reproduce" modal's benchmark command. --random-range-ratio 1 pins ISL
+  // The "Reproduce" modal's benchmark command. --random-range-ratio 1 pins ISL
   // exactly rather than drawing a range, so runs stay comparable.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang-oai \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -304,9 +304,9 @@ export const config = {
                 "SGLANG_DISAGGREGATION_WAITING_TIMEOUT=100000",
                 "SGLANG_USE_MESSAGE_QUEUE_BROADCASTER=0",
                 "SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S=3600",
-                "SGLANG_MOONCAKE_CUSTOM_MEM_POOL=True",
+                "SGLANG_CUSTOM_MEM_POOL=True",
                 "SGLANG_DISAGG_STAGING_BUFFER=1"] },
-        { id: "nixl", label: "NiXL" },
+        { id: "nixl", label: "NIXL" },
       ],
       ibDevices: [{ id: "auto", label: "Auto" }, "mlx5_0", "mlx5_7"],
       // Ports come from the engine's PD_PORTS, not literals — the decode role
@@ -334,7 +334,7 @@ export const config = {
         { id: "file",     label: "File" },
         { id: "mooncake", label: "Mooncake" },
         { id: "hf3fs",    label: "HF3FS" },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       writePolicies: [
         { id: "auto",                    label: "Auto" },

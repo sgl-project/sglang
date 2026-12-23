@@ -804,7 +804,7 @@ def load_mistral_config(
     return loaded_config
 
 
-def wrap_as_pixtral(processor, config):
+def wrap_as_pixtral(processor, config, spatial_merge_size: Optional[int] = None):
     """Wrap a tokenizer as a PixtralProcessor for Mistral vision models."""
     from transformers.models.pixtral.image_processing_pixtral import (
         PixtralImageProcessor,
@@ -816,7 +816,8 @@ def wrap_as_pixtral(processor, config):
     vision_config = config.vision_config
     patch_size = vision_config.patch_size
     image_size = vision_config.image_size
-    spatial_merge_size = getattr(vision_config, "spatial_merge_size", 1)
+    if spatial_merge_size is None:
+        spatial_merge_size = getattr(vision_config, "spatial_merge_size", 1)
 
     effective_patch = patch_size * spatial_merge_size
     image_processor = PixtralImageProcessor(
@@ -921,15 +922,24 @@ def check_mistral_common_reasoning_effort(reasoning_effort) -> None:
         )
 
 
-def mistral_common_default_reasoning_effort(tokenizer) -> Optional[str]:
-    """The effort mistral-common renders when a request leaves it unset."""
+def _mistral_common_effort_setting(tokenizer):
     instruct = getattr(
         getattr(tokenizer, "tokenizer", None), "instruct_tokenizer", None
     )
     builder = getattr(
         getattr(instruct, "tokenizer", None), "model_settings_builder", None
     )
-    default = getattr(getattr(builder, "reasoning_effort", None), "default", None)
+    return getattr(builder, "reasoning_effort", None)
+
+
+def mistral_common_supports_thinking(tokenizer) -> bool:
+    values = getattr(_mistral_common_effort_setting(tokenizer), "values", None) or ()
+    return "none" in values and "high" in values
+
+
+def mistral_common_default_reasoning_effort(tokenizer) -> Optional[str]:
+    """The effort mistral-common renders when a request leaves it unset."""
+    default = getattr(_mistral_common_effort_setting(tokenizer), "default", None)
     default = getattr(default, "value", default)
     return default if isinstance(default, str) else None
 
