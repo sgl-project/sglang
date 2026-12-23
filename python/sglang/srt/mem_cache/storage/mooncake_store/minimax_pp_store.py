@@ -5,10 +5,36 @@ accept a target prefix after the last stage had evicted its draft state.
 """
 
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 
 logger = logging.getLogger(__name__)
+
+
+class PipelineWaits:
+    """Aggregate exposed scheduler waits without logging request contents."""
+
+    def __init__(self, rank):
+        self.rank = rank
+        self.totals = {}
+
+    def record(self, phase, seconds):
+        count, total = self.totals.get(phase, (0, 0.0))
+        self.totals[phase] = count + 1, total + seconds
+        if count == 0 or (count + 1) % 128 == 0:
+            self._log(phase)
+
+    def _log(self, phase):
+        n, total = self.totals[phase]
+        logger.info(
+            "M31_PP_WAIT stage=%d phase=%s n=%d cumulative_ms=%.3f mean_ms=%.3f",
+            self.rank, phase, n, total * 1000, total * 1000 / n,
+        )
+
+    def report(self):
+        for phase in self.totals:
+            self._log(phase)
 
 
 def configure_stage(config, *, pp_rank, pp_size, tp_size):
@@ -43,7 +69,9 @@ def configure_stage(config, *, pp_rank, pp_size, tp_size):
 class PipelineStores:
     """PP0 owns the local data client plus lightweight remote metadata clients."""
 
-    def __init__(self, storage, pools, suffixes, *, make_client=None, draft_ring=False):
+    def __init__(
+        self, storage, pools, suffixes, *, make_client=None, draft_ring=False, waits=None
+    ):
         if len(pools) != 4 or len(suffixes) != len(pools):
             raise ValueError("Missing stage suffixes for four-pool lookup")
         if make_client is None:
@@ -51,6 +79,7 @@ class PipelineStores:
 
             make_client = MooncakeDistributedStore
         self._storage = storage
+        self._waits = waits
         self._probes = [storage._batch_exist]
         self._suffixes = []
         for stage, mapping in enumerate(suffixes):
@@ -84,7 +113,13 @@ class PipelineStores:
 
     def probe_draft(self, keys):
         # Acquire the last stage's lease before PP0 freezes the hit.
-        return self._probes[-1](self._storage._tag_keys(keys))
+        if self._waits is None:
+            return self._probes[-1](self._storage._tag_keys(keys))
+        start = time.perf_counter()
+        try:
+            return self._probes[-1](self._storage._tag_keys(keys))
+        finally:
+            self._waits.record("draft_probe", time.perf_counter() - start)
 
     def _probe(self, stage, pages):
         # Bound the RPC size even when many million-token requests arrive together.
@@ -107,6 +142,8 @@ class PipelineStores:
         pages = [p for group in page_batches for p in group]
         if not pages:
             return [[] for _ in page_batches]
+        if self._waits is not None:
+            start = time.perf_counter()
         futures = [self._workers.submit(self._probe, stage, pages)
                    for stage in range(len(self._probes))]
         try:
@@ -118,6 +155,9 @@ class PipelineStores:
                 f.exception()
             logger.exception("Mooncake PP lookup failed, recomputing the prefix")
             return [[] for _ in page_batches]
+        finally:
+            if self._waits is not None:
+                self._waits.record("target_probe", time.perf_counter() - start)
         output = []
         offset = 0
         for group in page_batches:

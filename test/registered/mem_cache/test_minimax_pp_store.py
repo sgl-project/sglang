@@ -1,8 +1,11 @@
 """CPU-only validation of direct PP stage discovery and prefix consensus."""
 import importlib.util
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 
 source = Path(__file__).resolve().parents[3] / (
@@ -18,6 +21,80 @@ dspec = importlib.util.spec_from_file_location(
 )
 state = importlib.util.module_from_spec(dspec)
 dspec.loader.exec_module(state)
+
+
+class TestDraftOverlap(unittest.TestCase):
+    def setUp(self):
+        self.req = SimpleNamespace(
+            extra_key="tenant-A", origin_input_ids=list(range(8300)), extend_end=8300,
+            m31_draft_restore_tokens=8192, m31_draft_initialized_from=None,
+            kv=SimpleNamespace(req_pool_idx=3),
+        )
+        snap = self.snap = state.DraftSnapshots.__new__(state.DraftSnapshots)
+        snap.storage = SimpleNamespace(store=Mock(), _tag_keys=lambda keys: keys)
+        snap.reader = ThreadPoolExecutor(1)
+        self.addCleanup(snap.reader.shutdown)
+        snap.width = 2
+        snap.lanes = [Mock()]
+        snap.waits = pp.PipelineWaits(3)
+        snap.pending_read = None
+        snap._copy = Mock()
+        snap.read_done = None
+        snap.torch = Mock()
+        self.get = snap.storage.store.batch_get_into
+        self.get.return_value = [8192]
+
+    def test_private_read_waits_for_consumer_and_only_publishes_at_restore(self):
+        snap = self.snap
+        waiting = threading.Event()
+        release = threading.Event()
+
+        def fence():
+            waiting.set()
+            if not release.wait(5):
+                raise TimeoutError("Previous ring copy was not released")
+
+        snap.read_done = SimpleNamespace(synchronize=fence)
+        try:
+            snap.prefetch([self.req, self.req], [8064, 8192])
+            self.assertTrue(waiting.wait(5))
+            snap.prefetch([self.req], [8192])
+            self.get.assert_not_called()
+        finally:
+            release.set()
+        self.assertTrue(snap.pending_read[2].result(timeout=5))
+        snap._copy.assert_not_called()
+        self.assertIsNone(self.req.m31_draft_initialized_from)
+        self.assertTrue(snap.restore(self.req, 8192))
+        self.get.assert_called_once()
+        snap._copy.assert_called_once_with(snap.lanes[-1], 3, 8192, restore=True)
+        self.assertEqual(self.req.m31_draft_initialized_from, 4096)
+        self.assertIsNone(snap.pending_read)
+        self.assertEqual(snap.waits.totals["draft_prefetched"][0], 1)
+
+    def test_revalidates_key_before_publication(self):
+        self.snap.prefetch([self.req], [8192])
+        self.snap.pending_read[2].result(timeout=5)
+        self.req.extra_key = "tenant-B"
+        self.assertTrue(self.snap.restore(self.req, 8192))
+        old, new = self.get.call_args_list
+        self.assertNotEqual(old.args[0], new.args[0])
+        self.assertEqual(self.snap.waits.totals["draft_sync"][0], 1)
+        self.snap._copy.assert_called_once()
+
+    def test_short_read_and_abandoned_read_never_publish(self):
+        self.get.return_value = [8191]
+        self.snap.prefetch([self.req], [8192])
+        self.assertFalse(self.snap.restore(self.req, 8192))
+        self.snap.prefetch([self.req], [8192])
+        self.snap.discard_read()
+        self.assertIsNone(self.snap.pending_read)
+        self.snap._copy.assert_not_called()
+
+    def test_only_exact_approved_prefix_starts_a_read(self):
+        self.snap.prefetch([self.req], [8064])
+        self.assertIsNone(self.snap.pending_read)
+        self.get.assert_not_called()
 
 
 class TestStageStores(unittest.TestCase):

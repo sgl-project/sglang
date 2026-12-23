@@ -8,6 +8,7 @@ boundary in model_engine/block_manager.py.
 """
 import hashlib
 import logging
+import time
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 
@@ -94,6 +95,16 @@ class DraftSnapshots:
         )
         linker._register_buffer(self.lanes.data_ptr(), self.lanes.numel())
         self.read_done = None
+        self.waits = getattr(linker, "m31_waits", None)
+        self.pending_read = None
+        self.reader = None
+        if getattr(linker, "m31_prefetch_draft", False):
+            self.reader = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="m31-draft-get",
+                initializer=torch.cuda.set_device,
+                initargs=(self.device,),
+            )
         self.jobs = [None] * 4
         self.writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="m31-ring")
 
@@ -141,6 +152,49 @@ class DraftSnapshots:
         # Skip rather than block when the write queue is full. No corresponding
         # hit is published, so the next request will rebuild its tail.
 
+    def _read(self, key, prefix, previous):
+        # The previous consumer enqueued device copies out of the same lane.
+        # Keep it intact until those copies have actually completed.
+        if previous is not None:
+            previous.synchronize()
+        lane = self.lanes[-1]
+        size = self.width * min(prefix, WINDOW)
+        try:
+            result = self.storage.store.batch_get_into([key], [lane.data_ptr()], [size])
+            if list(result) != [size]:
+                logger.warning("M3.1 draft state missing at %d", prefix)
+                return False
+        except Exception:
+            logger.exception("M3.1 draft state read failed")
+            return False
+        return True
+
+    def prefetch(self, reqs, prefixes):
+        """Read at most one admitted checkpoint while PP3 waits for its proxy.
+
+        The worker never touches a request, the radix tree or a live ring slot.
+        The data stays private until restore() validates the exact checkpoint.
+        """
+        if self.reader is None or self.pending_read is not None:
+            return
+        for req, prefix in zip(reqs, prefixes, strict=True):
+            if prefix and req.m31_draft_restore_tokens == prefix:
+                if self.waits is not None:
+                    start = time.perf_counter()
+                (key,) = self.storage._tag_keys(state_keys(req, [prefix]))
+                future = self.reader.submit(self._read, key, prefix, self.read_done)
+                self.pending_read = (key, prefix, future)
+                if self.waits is not None:
+                    self.waits.record("draft_prepare", time.perf_counter() - start)
+                return
+
+    def discard_read(self):
+        if self.pending_read is not None:
+            _, _, future = self.pending_read
+            if not future.cancel():
+                future.result()
+            self.pending_read = None
+
     def restore(self, req, prefix):
         if req.m31_draft_initialized_from is None:
             req.m31_draft_initialized_from = prefix
@@ -154,20 +208,22 @@ class DraftSnapshots:
                     len(req.origin_input_ids)
                 )
             return True
-        if self.read_done is not None:
-            self.read_done.synchronize()
+        if self.waits is not None:
+            start = time.perf_counter()
         (key,) = self.storage._tag_keys(state_keys(req, [prefix]))
-        lane = self.lanes[-1]
-        size = self.width * min(prefix, WINDOW)
-        try:
-            result = self.storage.store.batch_get_into([key], [lane.data_ptr()], [size])
-            if list(result) != [size]:
-                logger.warning("M3.1 draft state missing at %d", prefix)
-                return False
-        except Exception:
-            logger.exception("M3.1 draft state read failed")
+        if self.pending_read is not None and self.pending_read[:2] == (key, prefix):
+            ok = self.pending_read[2].result()
+            self.pending_read = None
+            phase = "draft_prefetched"
+        else:
+            self.discard_read()
+            ok = self._read(key, prefix, self.read_done)
+            phase = "draft_sync"
+        if self.waits is not None:
+            self.waits.record(phase, time.perf_counter() - start)
+        if not ok:
             return False
-        self._copy(lane, req.kv.req_pool_idx, prefix, restore=True)
+        self._copy(self.lanes[-1], req.kv.req_pool_idx, prefix, restore=True)
         req.m31_draft_initialized_from = max(0, prefix - WINDOW)
         self.read_done = self.torch.cuda.Event()
         self.read_done.record()
@@ -175,6 +231,9 @@ class DraftSnapshots:
         return True
 
     def close(self):
+        self.discard_read()
+        if self.reader is not None:
+            self.reader.shutdown(wait=True)
         self.writer.shutdown(wait=True)
         if self.read_done is not None:
             self.read_done.synchronize()

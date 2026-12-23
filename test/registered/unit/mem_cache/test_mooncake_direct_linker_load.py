@@ -298,6 +298,72 @@ class TestGroupedLoad(CustomTestCase):
 
 
 class TestLoadFence(CustomTestCase):
+    def test_pipeline_overlaps_tail_preparation_and_drains_on_failure(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                self._check_pipeline(fail)
+
+    def _check_pipeline(self, fail):
+        started = threading.Event()
+        prepared = threading.Event()
+        release = threading.Event()
+        order = []
+
+        class Pool(FakePool):
+            def get_prepared_layers_range_meta(self, locations, layers):
+                if 1 in layers:
+                    if not started.wait(5):
+                        raise TimeoutError("First group GET did not start")
+                    prepared.set()
+                    if fail:
+                        raise RuntimeError("Injected tail planning failure")
+                return super().get_prepared_layers_range_meta(locations, layers)
+
+        class Store(FakeStore):
+            def batch_get_session_start(self, keys):
+                order.append("session")
+                return super().batch_get_session_start(keys)
+
+            def batch_get_into_multi_buffer_ranges(self, keys, *args):
+                order.append("get")
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError("GET was not released")
+                return super().batch_get_into_multi_buffer_ranges(keys, *args)
+
+        store = Store()
+        linker = make_linker(
+            store, num_layers=2, layer_group=1, threads=1, pools={PoolName.KV: Pool()}
+        )
+        self.addCleanup(linker.load_io_executor.shutdown)
+        linker.m31_pipeline_get = True
+        linker.m31_waits = MagicMock()
+        index = linker.layer_done_counter.update_producer()
+        fence = MagicMock()
+        fence.synchronize.side_effect = lambda: order.append("forward")
+        with ThreadPoolExecutor(2) as pool:
+            loading = pool.submit(
+                linker.load_layer_wise, index, [[transfer(PoolName.KV, ["k"])]], fence
+            )
+            try:
+                self.assertTrue(prepared.wait(5))
+                self.assertEqual(order, ["forward", "session", "get"])
+                finishing = pool.submit(linker.finish_layer_wise_loading, index)
+                with self.assertRaises(TimeoutError):
+                    finishing.result(timeout=0.1)
+                self.assertEqual(store.events, [])
+            finally:
+                release.set()
+            loading.result(timeout=5)
+            self.assertEqual(finishing.result(timeout=5), not fail)
+        self.assertEqual(linker.layer_done_counter.order, [] if fail else [0, 1])
+        self.assertEqual(len(store.calls), 1 if fail else 2)
+        self.assertEqual(store.events[-1][0], "end")
+        self.assertEqual(
+            [call.args[0] for call in linker.m31_waits.record.call_args_list],
+            ["target_finish", "target_forward"],
+        )
+
     def test_locations_resolve_before_the_forward_and_reads_follow_it(self):
         order = []
 

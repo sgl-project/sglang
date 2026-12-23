@@ -174,7 +174,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         rank_replicated = self.pool_group.rank_replicated
         self.offload_owner = not rank_replicated or tp_rank == 0
         extra_config = deepcopy(extra_config or {})
-        from .minimax_pp_store import PipelineStores, configure_stage
+        from .minimax_pp_store import PipelineStores, PipelineWaits, configure_stage
 
         stage_pools = configure_stage(
             extra_config, pp_rank=params.pp_rank, pp_size=params.pp_size,
@@ -188,6 +188,15 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             1, int(extra_config.get("linker_load_threads", DEFAULT_LOAD_THREADS))
         )
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
+        self.m31_pipeline_get = extra_config.pop("m31_pipeline_get", False)
+        self.m31_prefetch_draft = extra_config.pop("m31_prefetch_draft", False)
+        timing = extra_config.pop("m31_pp_timing", False)
+        flags = (self.m31_pipeline_get, self.m31_prefetch_draft, timing)
+        if not all(isinstance(flag, bool) for flag in flags):
+            raise ValueError("MiniMax PP linker options must be JSON booleans")
+        if any(flags) and (stage_pools is None or self.load_mode != "layer_wise"):
+            raise ValueError("MiniMax PP overlap requires four layer-wise stores")
+        self.m31_waits = PipelineWaits(params.pp_rank) if timing else None
         self.prefetch_async_lookup = extra_config.pop("prefetch_async_lookup", False)
         # TODO: unlike `HiCacheController._generate_storage_config`, this sets no
         # `dp_rank`. Aligning the storage-config producers changes persisted
@@ -280,10 +289,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             from sglang.srt.runtime_context import get_spec
 
             self.m31_ring = get_spec().speculative_dflash_draft_kv_ring
+            if self.m31_prefetch_draft and not self.m31_ring:
+                raise ValueError("Draft snapshot prefetch requires the DSpark ring")
         if stage_pools is not None and self.pp_rank == 0:
             self._m31_pp_stores = PipelineStores(
                 self.storage, stage_pools, self.pp_stage_suffixes,
-                draft_ring=self.m31_ring,
+                draft_ring=self.m31_ring, waits=self.m31_waits,
             )
         if self.pp_stage_suffixes is not None:
             self.uniform_attn_keys = self._attn_group_keys_are_uniform(
@@ -620,7 +631,17 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
     def finish_layer_wise_loading(self, counter_index: int) -> bool:
         # An MLA dedup peer's layers complete at start; its data arrives through
         # the broadcast on the forward stream, ordered before any later reuse.
-        return self.layer_done_counter.finish(counter_index)
+        waits = getattr(self, "m31_waits", None)
+        if waits is None:
+            return self.layer_done_counter.finish(counter_index)
+        start = time.perf_counter()
+        landed = self.layer_done_counter.finish(counter_index)
+        waits.record("target_finish", time.perf_counter() - start)
+        # The wrapper still owns pop_blocked_seconds for normal serving metrics.
+        waits.record(
+            "target_forward", self.layer_done_counter.blocked_seconds.get(counter_index, 0.0)
+        )
+        return landed
 
     def freeze_gc_once(self) -> None:
         if self.gc_frozen:
@@ -778,22 +799,26 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 name: (keys, np.asarray(locations, dtype=np.int64))
                 for name, (keys, locations) in batches.items()
             }
-            # Range building needs only the locations. Its Python contends with
-            # the I/O threads for the GIL, so finish it before any read starts.
+            # Range building needs only the locations. By default build all
+            # groups before the fence to avoid GIL contention with I/O workers.
             groups = [
                 range(start, min(start + self.load_layer_group, self.num_layers))
                 for start in range(0, self.num_layers, self.load_layer_group)
             ]
+
+            def plan(group):
+                return [
+                    read
+                    for name, (keys, locations) in batches.items()
+                    for read in self._range_get_reads(name, keys, locations, group)
+                ]
+
             reads = []
             if self.staging is None:
-                reads = [
-                    [
-                        read
-                        for name, (keys, locations) in batches.items()
-                        for read in self._range_get_reads(name, keys, locations, group)
-                    ]
-                    for group in groups
-                ]
+                # PP4 can start the critical first group before preparing later
+                # groups. No read may start before its slot fence or lease.
+                eager = groups[:1] if getattr(self, "m31_pipeline_get", False) else groups
+                reads = [plan(group) for group in eager]
             # Wait before opening sessions so the slot fence does not consume
             # their leases.
             if ready_event is not None:
@@ -813,7 +838,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     self.layer_done_counter.complete(counter_index, layer)
                 return
             completed = 0
-            for group_reads in reads:
+            for index, group in enumerate(groups):
+                # A late planning failure follows the same drain-before-release
+                # path as a failed submit. Never publish an incomplete group.
+                group_reads = reads[index] if index < len(reads) else plan(group)
                 group_futures = []
                 futures.append(group_futures)
                 # Retain each future even if a later submit fails.
@@ -1078,6 +1106,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
 
     def reset(self) -> None:
         self.pending_loads.clear()
+        if getattr(self, "m31_snapshots", None) is not None:
+            self.m31_snapshots.discard_read()
         # Both load modes must stop writing before any destination is recycled.
         self.lookup_queue.join()
         self.load_queue.join()
@@ -1106,6 +1136,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self._m31_pp_stores.close()
         if getattr(self, "m31_snapshots", None) is not None:
             self.m31_snapshots.close()
+        if getattr(self, "m31_waits", None) is not None:
+            self.m31_waits.report()
         self.storage.close()
         if self.mla_broadcaster is not None:
             self.mla_broadcaster.destroy()

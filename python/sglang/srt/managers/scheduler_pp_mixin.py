@@ -567,6 +567,18 @@ class SchedulerPPMixin:
                 self.cur_batch_for_debug = cur_batch
                 if cur_batch:
                     server_is_idle = False
+                    if (
+                        self.pp_group.is_last_rank
+                        and self.enable_unified_cache_external_linker
+                        and cur_batch.forward_mode.is_extend()
+                    ):
+                        # Keep allocation and registration on the forward
+                        # stream. Reuse the private lane from the second batch.
+                        snapshots = getattr(
+                            self.tree_cache.linker.cache_linker, "m31_snapshots", None
+                        )
+                        if snapshots is not None and snapshots.reader is not None:
+                            snapshots.prefetch(cur_batch.reqs, cur_batch.prefix_lens)
                     pp_proxy_tensors = self._pp_recv_proxy_tensors()
 
                 if get_parallel().pp_async_batch_depth > 0:
