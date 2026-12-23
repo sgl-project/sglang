@@ -48,6 +48,10 @@ _is_cpu = is_cpu()
 _is_npu = is_npu()
 
 
+def supports_eagle_fused_prep(tensor: torch.Tensor) -> bool:
+    return tensor.device.type in ("cuda", "npu")
+
+
 _SHARDED_VERIFY_TARGET_MODEL_CLASSES = frozenset(
     {
         "Qwen3_5ForCausalLM",
@@ -222,7 +226,7 @@ def prepare_for_draft_extend(
     )
     # init_new requires both list or both Tensor;
     # gpu_only emits device tensors to skip H2D.
-    fused_lengths = gpu_only and batch.seq_lens.is_cuda
+    fused_lengths = gpu_only and supports_eagle_fused_prep(batch.seq_lens)
     extend_position_info = None
     if fused_lengths and not widen and draft_extend_input.positions is None:
         batch.prefix_lens, batch.extend_lens, post_seq_lens, extend_position_info = (
@@ -336,7 +340,7 @@ def prepare_for_draft(
                 dtype=torch.int64,
                 device=batch.device,
             )
-            if batch.seq_lens.is_cuda and topk == 1:
+            if supports_eagle_fused_prep(batch.seq_lens) and topk == 1:
                 prepared_positions = torch.empty_like(batch.seq_lens)
                 if draft_model_runner.model_config.model_is_mrope and all(
                     x is None for x in batch.multimodal_inputs
@@ -485,7 +489,7 @@ def build_eagle_verify_input(
     prepared_out_cache_loc = None
     prepared_mrope_positions = None
     if (
-        batch.seq_lens.is_cuda
+        supports_eagle_fused_prep(batch.seq_lens)
         and topk == 1
         and num_draft_tokens == num_steps + 1
         and draft_tokens.shape == (bs, num_steps)
@@ -840,7 +844,11 @@ def run_eagle_verify(
         accept.accept_lens,
         accept.accept_index,
     )
-    fused_commit_outputs = predict.is_cuda and not batch.forward_mode.is_idle()
+    # NPU: triton-ascend runs the same fused-commit Triton kernels, replacing
+    # the eager path's predict[accept_index] gather + per-op aten launches.
+    fused_commit_outputs = (
+        supports_eagle_fused_prep(predict) and not batch.forward_mode.is_idle()
+    )
     prepared_commit_steps = prepared_draft_inputs = None
     if fused_commit_outputs and topk == 1:
         track_interval = (

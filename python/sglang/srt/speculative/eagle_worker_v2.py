@@ -106,6 +106,7 @@ from sglang.srt.speculative.eagle_worker_common import (
     prepare_for_draft,
     prepare_for_draft_extend,
     run_eagle_verify,
+    supports_eagle_fused_prep,
 )
 from sglang.srt.speculative.pp_draft_embedding import resolve_draft_embed_and_head
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -1453,7 +1454,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             num_correct_drafts, select_index, next_token_ids = (
                 batch_result.prepared_draft_extend_inputs
             )
-        elif batch_result.accept_lens.is_cuda:
+        elif supports_eagle_fused_prep(batch_result.accept_lens):
             from sglang.kernels.ops.speculative.eagle import prepare_draft_extend_inputs
 
             num_correct_drafts, select_index, next_token_ids = (

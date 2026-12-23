@@ -498,15 +498,22 @@ def eagle_prepare_for_verify(
         prepare_mamba_track_for_verify,
     ) = _PREPARE_FOR_VERIFY_DEPS
 
+    # Fallback bound is per-step only; cleared after ForwardBatch.init_new so it
+    # never outlives this verify on the ScheduleBatch.
+    use_fallback_bound = (
+        not batch.forward_mode.is_idle()
+        and getattr(batch, "max_seq_len_host", None) is None
+    )
     if not batch.forward_mode.is_idle():
         # Assign cache locations
         bs = len(batch.req_pool_indices)
-        # Host upper bound of this batch's final KV lengths: bounds the
-        # backend's replay page-table copies in mirrorless mode without a D2H sync.
-        batch.max_seq_len_host = (
-            max((req.seqlen for req in batch.reqs), default=0)
-            + verify_input.draft_token_num
-        )
+        # Prefer the decode allocation bound: covers the verify window and
+        # is not subject to overlap-lag on req.seqlen.
+        if use_fallback_bound:
+            batch.max_seq_len_host = (
+                max((req.seqlen for req in batch.reqs), default=0)
+                + verify_input.draft_token_num
+            )
         batch.input_ids = verify_input.draft_token
         maybe_detect_oob(
             batch.input_ids,
@@ -561,6 +568,8 @@ def eagle_prepare_for_verify(
         spec_mrope_positions=verify_input.prepared_mrope_positions,
         iteration_ids=verify_input.iteration_ids,
     )
+    if use_fallback_bound:
+        batch.max_seq_len_host = None
 
     # Run attention backend plan and cuda graph preparation
     can_run_cuda_graph = bool(
@@ -1369,13 +1378,6 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     cur_kv_lens_cpu = torch.tensor(allocated_lens, dtype=torch.int32, device="cpu")
     nxt_kv_lens_cpu = torch.tensor(target_lens, dtype=torch.int32, device="cpu")
 
-    # Mirrorless opt-out: publish the host-side max of the page-aligned
-    # kv_allocated_len (>= committed + decode-ahead, so it upper-bounds
-    # every length attention can read next round) for the NPU backend's
-    # D2H-free block-table gather sizing.
-    if batch.seq_lens_cpu is None:
-        batch.max_seq_len_host = int(cur_kv_lens_cpu.max())
-
     # non_blocking H2D: a blocking .to() syncs the schedule stream, which the WAR
     # barrier has chained to the prev forward -> host stalls a full forward.
     cur_kv_lens_device = cur_kv_lens_cpu.to(device=batch.device, non_blocking=True)
@@ -1398,3 +1400,5 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
         num_needed_tokens=num_new_tokens,
         batch=batch,
     )
+    # Page-aligned target: upper-bounds every length attention can read.
+    batch.max_seq_len_host = max(target_lens, default=0)
