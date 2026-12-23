@@ -3049,7 +3049,12 @@ def initialize_model_parallel(
             group_ranks=groups, topology=tor_topology, sort_ranks=sort_ranks
         )
 
-    # Build the tensor model-parallel groups.
+    # Build the tensor model-parallel groups first so every intra-stage subgroup
+    # and PP peer mapping derives from the exact post-sort TP rank grid.
+    # PyTorch c10d.new_group() internally sorts ranks ascending, so keeping a
+    # single effective logical->physical bijection aligned to `tp_group_ranks`
+    # guarantees `tp_rank` / `attn_dp_rank` / `send_tensor_dict` slice parity
+    # across all PP stages even when intra-node rails differ across nodes.
     num_tensor_model_parallel_groups: int = world_size // tensor_model_parallel_size
     global _TP
     assert _TP is None, "tensor model parallel group is already initialized"
@@ -3063,9 +3068,39 @@ def initialize_model_parallel(
         )
         group_ranks.append(ranks)
 
+    tp_group_ranks = _map_ranks(group_ranks, sort_ranks=True)
+    effective_l2p: Optional[tuple[int, ...]] = None
+    if tor_topology is not None and tor_topology.needs_remap:
+        effective_l2p = tuple(r for grp in tp_group_ranks for r in grp)
+        if (
+            effective_l2p != tor_topology.logical_to_physical_rank
+            and pipeline_model_parallel_size > 1
+            and get_world_group().rank == 0
+        ):
+            logger.warning(
+                "TopoAlign: PyTorch c10d requires ascending physical rank order "
+                "inside each TP group, so intra-stage rail permutation cannot be "
+                "applied when tp_size=%d > 1 and pp_size=%d > 1. Aligning PP and "
+                "TP subgroups to the sorted TP rank grid to preserve tp_rank and "
+                "attn_dp_rank parity across pipeline stages; ensure uniform "
+                "CUDA_VISIBLE_DEVICES rail ordering at launch time for intra-node "
+                "rail alignment.",
+                tensor_model_parallel_size,
+                pipeline_model_parallel_size,
+            )
+
+    def _map_stage_ranks(
+        groups: list[list[int]], *, sort_ranks: bool = True
+    ) -> list[list[int]]:
+        if effective_l2p is None:
+            return groups
+        if sort_ranks:
+            return [sorted(effective_l2p[r] for r in grp) for grp in groups]
+        return [[effective_l2p[r] for r in grp] for grp in groups]
+
     # message queue broadcaster is only used in tensor model parallel group
     _TP = init_model_parallel_group(
-        _map_ranks(group_ranks),
+        tp_group_ranks,
         get_world_group().local_rank,
         backend,
         use_message_queue_broadcaster=_use_message_queue_broadcaster(),
@@ -3101,7 +3136,7 @@ def initialize_model_parallel(
             _DCP = _TP
         else:
             _DCP = init_model_parallel_group(
-                _map_ranks(dcp_group_ranks),
+                _map_stage_ranks(dcp_group_ranks),
                 get_world_group().local_rank,
                 backend,
                 # A quantized QR regime would round DCP's bf16 MHA-merge all-reduce,
@@ -3157,7 +3192,7 @@ def initialize_model_parallel(
                     ranks = list(range(st, en, attn_tp_size))
                     group_ranks.append(ranks)
         _ATTN_CP = init_model_parallel_group(
-            _map_ranks(group_ranks),
+            _map_stage_ranks(group_ranks),
             get_world_group().local_rank,
             backend,
             use_message_queue_broadcaster=_use_message_queue_broadcaster(),
@@ -3189,7 +3224,7 @@ def initialize_model_parallel(
                 group_ranks.append(ranks)
 
         _ATTN_TP = init_model_parallel_group(
-            _map_ranks(group_ranks),
+            _map_stage_ranks(group_ranks),
             get_world_group().local_rank,
             backend,
             # Attention TP can be a derived subgroup of the full TP group.
@@ -3214,7 +3249,7 @@ def initialize_model_parallel(
     elif lm_head_vp_size > 1:
         # Contiguous ranks: the size divides TP, so groups never cross PP stages.
         _LM_HEAD_VP = init_model_parallel_group(
-            _map_ranks(
+            _map_stage_ranks(
                 [
                     list(range(start, start + lm_head_vp_size))
                     for start in range(0, world_size, lm_head_vp_size)
@@ -3248,7 +3283,7 @@ def initialize_model_parallel(
                 for start in range(0, world_size, shared_size)
             ]
             _SHARED_EXPERTS_TP = init_model_parallel_group(
-                _map_ranks(shared_group_ranks),
+                _map_stage_ranks(shared_group_ranks),
                 get_world_group().local_rank,
                 backend,
                 use_custom_allreduce=False,
@@ -3283,7 +3318,7 @@ def initialize_model_parallel(
                 ranks = list(range(st, en, moe_tp_size * moe_ep_size))
                 group_ranks.append(ranks)
         _MOE_DP = init_model_parallel_group(
-            _map_ranks(group_ranks),
+            _map_stage_ranks(group_ranks),
             get_world_group().local_rank,
             backend,
             group_name="moe_dp",
@@ -3311,7 +3346,7 @@ def initialize_model_parallel(
                     ranks = list(range(st, en, moe_tp_size))
                     group_ranks.append(ranks)
         _MOE_EP = init_model_parallel_group(
-            _map_ranks(group_ranks),
+            _map_stage_ranks(group_ranks),
             get_world_group().local_rank,
             backend,
             use_pynccl=False,
@@ -3341,7 +3376,7 @@ def initialize_model_parallel(
                 ranks = list(range(st, en))
                 group_ranks.append(ranks)
         _MOE_TP = init_model_parallel_group(
-            _map_ranks(group_ranks),
+            _map_stage_ranks(group_ranks),
             get_world_group().local_rank,
             backend,
             use_pynccl=False,
@@ -3363,9 +3398,10 @@ def initialize_model_parallel(
         )
         group_ranks.append(ranks)
     # pipeline parallel does not need custom allreduce; preserve stage order
-    # so every rank in PP stage s has pp_rank == s even when ToR remapping
-    # places a higher-numbered physical node in an earlier stage.
-    pp_group_ranks = _map_ranks(group_ranks, sort_ranks=False)
+    # while transposing `tp_group_ranks` via `effective_l2p` so every peer in
+    # a PP group shares identical `tp_rank`/`attn_dp_rank` even when ToR
+    # remapping places a higher-numbered physical node in an earlier stage.
+    pp_group_ranks = _map_stage_ranks(group_ranks, sort_ranks=False)
     pp_is_sorted = all(g == sorted(g) for g in pp_group_ranks)
     _PP = init_model_parallel_group(
         pp_group_ranks,

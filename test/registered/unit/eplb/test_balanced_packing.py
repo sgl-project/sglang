@@ -187,6 +187,123 @@ class TestTorHierarchicalEplb(CustomTestCase):
                 self.assertIn(hot_e, tor0)
                 self.assertIn(hot_e, tor1)
 
+    def test_two_level_single_tor_multinode_eplb_no_silent_fallback(self):
+        """Single-ToR multi-node (hierarchy_fanouts=(4, 8)) must spread hot replicas across all 4 nodes."""
+        num_layers, num_logical, num_replicas = 2, 64, 96
+        w = torch.ones((num_layers, num_logical), dtype=torch.float32)
+        w[:, :8] = 500.0
+        p2l, l2p, cnt = rebalance_experts_tor_hierarchical(
+            weight=w,
+            num_replicas=num_replicas,
+            num_groups=1,
+            num_tors=1,
+            num_nodes=4,
+            num_gpus=32,
+            hierarchy_fanouts=(4, 8),
+        )
+        self._assert_valid_mapping(
+            p2l, l2p, cnt, num_logical=num_logical, num_replicas=num_replicas
+        )
+        phy_per_node = num_replicas // 4
+        for layer in range(num_layers):
+            for hot_e in range(8):
+                self.assertGreaterEqual(int(cnt[layer, hot_e].item()), 4)
+                for node in range(4):
+                    node_experts = set(
+                        p2l[
+                            layer, node * phy_per_node : (node + 1) * phy_per_node
+                        ].tolist()
+                    )
+                    self.assertIn(hot_e, node_experts)
+
+    def test_non_uniform_tors_eplb_respects_domain_capacities(self):
+        """Non-uniform ToR allocation (nodes_per_tor=(3, 1)) spreads hot experts to every ToR."""
+        num_layers, num_logical, num_replicas = 2, 64, 96
+        w = torch.ones((num_layers, num_logical), dtype=torch.float32)
+        w[:, :8] = 500.0
+        p2l, l2p, cnt = rebalance_experts_tor_hierarchical(
+            weight=w,
+            num_replicas=num_replicas,
+            num_groups=1,
+            num_tors=2,
+            num_nodes=4,
+            num_gpus=32,
+            nodes_per_tor=(3, 1),
+        )
+        self._assert_valid_mapping(
+            p2l, l2p, cnt, num_logical=num_logical, num_replicas=num_replicas
+        )
+        tor0_cap = 3 * (num_replicas // 4)
+        for layer in range(num_layers):
+            tor0_experts = set(p2l[layer, :tor0_cap].tolist())
+            tor1_experts = set(p2l[layer, tor0_cap:].tolist())
+            for hot_e in range(8):
+                self.assertIn(hot_e, tor0_experts)
+                self.assertIn(hot_e, tor1_experts)
+
+    def test_remap_eplb_maps_to_ep_ranks_interleaved_tors(self):
+        """Interleaved ToRs [A, B, A, B] with ep_size == world_size permute EPLB slots to physical EP ranks."""
+        from sglang.srt.distributed.topo_align import build_tor_topology
+        from sglang.srt.eplb.expert_location import remap_eplb_maps_to_ep_ranks
+
+        topo = build_tor_topology(
+            node_tor_ids=["ToR-A", "ToR-B", "ToR-A", "ToR-B"], gpus_per_node=8
+        )
+        self.assertEqual(topo.logical_to_physical_node, (0, 2, 1, 3))
+        num_layers, num_logical, num_replicas = 2, 256, 288
+        w = torch.ones((num_layers, num_logical), dtype=torch.float32)
+        w[:, :16] = 500.0
+        p2l, l2p, cnt = rebalance_experts_tor_hierarchical(
+            weight=w,
+            num_replicas=num_replicas,
+            num_groups=1,
+            num_tors=2,
+            num_nodes=4,
+            num_gpus=32,
+            hierarchy_fanouts=topo.hierarchy_fanouts,
+            nodes_per_tor=topo.nodes_per_tor,
+        )
+        # `_MOE_EP` stays sorted [0..31] when ep_size == world_size.
+        remapped_p2l, remapped_l2p = remap_eplb_maps_to_ep_ranks(
+            physical_to_logical_map=p2l,
+            logical_to_all_physical_map=l2p,
+            logical_to_physical_rank=topo.logical_to_physical_rank,
+            ep_group_ranks=list(range(32)),
+        )
+        self._assert_valid_mapping(
+            remapped_p2l,
+            remapped_l2p,
+            cnt,
+            num_logical=num_logical,
+            num_replicas=num_replicas,
+        )
+        phy_per_node = num_replicas // 4
+        # Logical node 1 (second node of ToR-A) must land on physical node 2 (EP slots 2*phy_per_node..3*phy_per_node).
+        self.assertTrue(
+            torch.equal(
+                remapped_p2l[:, 2 * phy_per_node : 3 * phy_per_node],
+                p2l[:, 1 * phy_per_node : 2 * phy_per_node],
+            )
+        )
+        # Logical node 2 (first node of ToR-B) must land on physical node 1 (EP slots 1*phy_per_node..2*phy_per_node).
+        self.assertTrue(
+            torch.equal(
+                remapped_p2l[:, 1 * phy_per_node : 2 * phy_per_node],
+                p2l[:, 2 * phy_per_node : 3 * phy_per_node],
+            )
+        )
+        # Both physical ToR-A (N0 + N2) and physical ToR-B (N1 + N3) must contain every hot expert.
+        for layer in range(num_layers):
+            phys_tor_a = set(remapped_p2l[layer, 0:phy_per_node].tolist()) | set(
+                remapped_p2l[layer, 2 * phy_per_node : 3 * phy_per_node].tolist()
+            )
+            phys_tor_b = set(
+                remapped_p2l[layer, 1 * phy_per_node : 2 * phy_per_node].tolist()
+            ) | set(remapped_p2l[layer, 3 * phy_per_node : 4 * phy_per_node].tolist())
+            for hot_e in range(16):
+                self.assertIn(hot_e, phys_tor_a)
+                self.assertIn(hot_e, phys_tor_b)
+
 
 def _reference_balanced_packing(weight, num_packs):
     """The original per-layer Python greedy."""

@@ -1,8 +1,11 @@
 # This file is copied from https://github.com/deepseek-ai/EPLB/blob/main/eplb.py since that one is not a pypi package
+import logging
 from typing import Optional, Sequence, Tuple
 
 import numpy as np
 import torch
+
+logger = logging.getLogger(__name__)
 
 
 def balanced_packing(
@@ -401,6 +404,103 @@ def _rebalance_tor_per_tor_replicas(
     )
 
 
+def _rebalance_tor_non_uniform_replicas(
+    *,
+    weight: torch.Tensor,
+    num_replicas: int,
+    nodes_per_tor: Sequence[int],
+    num_nodes: int,
+    num_gpus: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Ungrouped 3-level EPLB for non-uniform ToR sizes (e.g. ``nodes_per_tor=(3, 1)``).
+
+    Computes exact global D'Hondt replica counts, spreads each expert's replicas
+    across distinct ToRs (balancing per-node load while respecting each ToR's
+    exact slot capacity), and packs each ToR's replicas down ``Nodes -> GPUs``.
+    """
+    num_layers, num_logical = weight.shape
+    num_tors = len(nodes_per_tor)
+    phy_per_node = num_replicas // num_nodes
+    gpus_per_node = num_gpus // num_nodes
+    phy_per_gpu = num_replicas // num_gpus
+    num_redundant = num_replicas - num_logical
+    domain_caps = [int(n) * phy_per_node for n in nodes_per_tor]
+    domain_nodes = np.asarray(nodes_per_tor, dtype=np.float64)
+
+    w_np = weight.detach().cpu().double().numpy()
+    logcnt_np = np.ones((num_layers, num_logical), dtype=np.int64)
+    per_tor_phy: list[np.ndarray] = [
+        np.empty((num_layers, cap), dtype=np.int64) for cap in domain_caps
+    ]
+
+    for layer in range(num_layers):
+        wl = w_np[layer]
+        cnt = logcnt_np[layer]
+        for _ in range(num_redundant):
+            e = int(np.argmax(wl / cnt))
+            cnt[e] += 1
+
+        per_rep_w = wl / cnt
+        order = np.argsort(-per_rep_w, kind="stable")
+        dom_items = np.zeros(num_tors, dtype=np.int64)
+        dom_loads = np.zeros(num_tors, dtype=np.float64)
+
+        for e_idx in order:
+            e = int(e_idx)
+            rem = int(cnt[e])
+            rw = float(per_rep_w[e])
+            while rem > 0:
+                used = np.zeros(num_tors, dtype=np.bool_)
+                step = min(rem, num_tors)
+                for _ in range(step):
+                    has_room = dom_items < domain_caps
+                    prefer = has_room & (~used)
+                    mask = prefer if prefer.any() else has_room
+                    norm_loads = np.where(mask, dom_loads / domain_nodes, np.inf)
+                    d = int(norm_loads.argmin())
+                    per_tor_phy[d][layer, dom_items[d]] = e
+                    dom_items[d] += 1
+                    dom_loads[d] += rw
+                    used[d] = True
+                rem -= step
+
+    # Pack each ToR's replicas down its nodes and local GPUs.
+    tor_chunks: list[torch.Tensor] = []
+    for d, n_nodes in enumerate(nodes_per_tor):
+        n_d = int(n_nodes)
+        cur_phy = torch.from_numpy(per_tor_phy[d])
+        cur_w = torch.from_numpy(
+            np.take_along_axis(w_np / logcnt_np, per_tor_phy[d], axis=1)
+        )
+        if n_d > 1:
+            pack_idx, rank_in_pack = balanced_packing(cur_w, n_d)
+            slot = pack_idx * phy_per_node + rank_in_pack
+            inv_slot = _inverse_perm(slot)
+            cur_phy = cur_phy.gather(-1, inv_slot).view(num_layers * n_d, phy_per_node)
+            cur_w = cur_w.gather(-1, inv_slot).view(num_layers * n_d, phy_per_node)
+        if gpus_per_node > 1:
+            pack_idx, rank_in_pack = balanced_packing(cur_w, gpus_per_node)
+            slot = pack_idx * phy_per_gpu + rank_in_pack
+            inv_slot = _inverse_perm(slot)
+            cur_phy = cur_phy.gather(-1, inv_slot)
+        tor_chunks.append(cur_phy.view(num_layers, domain_caps[d]))
+
+    phy2log = torch.cat(tor_chunks, dim=-1)
+    p2l_np = phy2log.numpy()
+    phyrank_np = np.empty_like(p2l_np)
+    for layer in range(num_layers):
+        seen = np.zeros(num_logical, dtype=np.int64)
+        row = p2l_np[layer]
+        for pos in range(row.shape[0]):
+            e = row[pos]
+            phyrank_np[layer, pos] = seen[e]
+            seen[e] += 1
+
+    logcnt = torch.from_numpy(logcnt_np)
+    phyrank = torch.from_numpy(phyrank_np)
+    return phy2log, _build_log2phy(phy2log, phyrank, logcnt), logcnt
+
+
 def rebalance_experts_tor_hierarchical(
     weight: torch.Tensor,
     num_replicas: int,
@@ -410,6 +510,7 @@ def rebalance_experts_tor_hierarchical(
     num_gpus: int,
     *,
     hierarchy_fanouts: Optional[Sequence[int]] = None,
+    nodes_per_tor: Optional[Sequence[int]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Multi-level hierarchical EPLB (ToR -> [NVLink-Domain ->] Node -> GPU).
 
@@ -419,29 +520,58 @@ def rebalance_experts_tor_hierarchical(
          within each node, and packs to local GPUs.
       2. Ungrouped models with redundant experts (``num_replicas > num_logical``):
          replicates the hottest global experts across every outermost domain
-         (ToR or NVLink domain via ``hierarchy_fanouts``) first, then packs
-         recursively down every hardware level to GPUs.
+         (ToR, NVLink domain, or node via ``hierarchy_fanouts`` /
+         ``nodes_per_tor``, including non-uniform ToR sizes and 2-level
+         single-ToR multi-node layouts) first, then packs recursively down
+         every hardware level to GPUs.
 
-    Falls back to standard ``rebalance_experts`` when no multi-level hierarchy
-    is available or ungrouped ``R == 0``.
+    Logs a warning and falls back to standard ``rebalance_experts`` when no
+    multi-level hierarchy applies or ungrouped ``R == 0``.
     """
     num_layers, num_logical = weight.shape
     weight = weight.float().cpu()
 
-    if (
-        hierarchy_fanouts is not None
-        and len(hierarchy_fanouts) >= 3
-        and num_groups <= 1
-        and num_replicas > num_logical
-    ):
-        prod = 1
-        for f in hierarchy_fanouts:
-            prod *= int(f)
-        if prod == num_gpus and num_replicas % num_gpus == 0:
+    if num_groups <= 1 and num_replicas > num_logical and num_replicas % num_gpus == 0:
+        # Non-uniform multi-ToR layout (e.g., nodes_per_tor=(3, 1) or (8, 1, 1)).
+        if (
+            nodes_per_tor is not None
+            and len(nodes_per_tor) > 1
+            and all(int(n) > 0 for n in nodes_per_tor)
+            and sum(int(n) for n in nodes_per_tor) == num_nodes
+            and num_gpus % num_nodes == 0
+            and len(set(int(n) for n in nodes_per_tor)) > 1
+        ):
+            return _rebalance_tor_non_uniform_replicas(
+                weight=weight,
+                num_replicas=num_replicas,
+                nodes_per_tor=nodes_per_tor,
+                num_nodes=num_nodes,
+                num_gpus=num_gpus,
+            )
+
+        # Uniform K-level tree (K >= 2): handles both multi-ToR/MNNVL trees
+        # (e.g. (2, 2, 8)) and single-ToR multi-node trees (e.g. (4, 8)).
+        if hierarchy_fanouts is not None and len(hierarchy_fanouts) >= 2:
+            prod = 1
+            for f in hierarchy_fanouts:
+                prod *= int(f)
+            if prod == num_gpus:
+                return rebalance_experts_tree_hierarchical(
+                    weight=weight,
+                    num_replicas=num_replicas,
+                    level_fanouts=hierarchy_fanouts,
+                )
+
+        if (
+            hierarchy_fanouts is None
+            and num_tors == 1
+            and num_nodes > 1
+            and num_gpus % num_nodes == 0
+        ):
             return rebalance_experts_tree_hierarchical(
                 weight=weight,
                 num_replicas=num_replicas,
-                level_fanouts=hierarchy_fanouts,
+                level_fanouts=(num_nodes, num_gpus // num_nodes),
             )
 
     valid_3level = (
@@ -453,6 +583,20 @@ def rebalance_experts_tor_hierarchical(
     )
     if not valid_3level:
         can_hier = num_groups > 1 and num_nodes > 1 and num_groups % num_nodes == 0
+        logger.warning(
+            "deepseek_tor_hierarchical falling back to %s (num_tors=%d, "
+            "num_nodes=%d, num_gpus=%d, num_groups=%d, num_logical=%d, "
+            "num_replicas=%d, nodes_per_tor=%s, hierarchy_fanouts=%s)",
+            "deepseek_hierarchical" if can_hier else "deepseek",
+            num_tors,
+            num_nodes,
+            num_gpus,
+            num_groups,
+            num_logical,
+            num_replicas,
+            nodes_per_tor,
+            hierarchy_fanouts,
+        )
         return rebalance_experts(
             weight, num_replicas, num_groups, num_nodes, num_gpus, can_hier
         )
@@ -530,6 +674,14 @@ def rebalance_experts_tor_hierarchical(
         )
 
     # Ungrouped R == 0 has no replication slack; fall back to global packing.
+    logger.warning(
+        "deepseek_tor_hierarchical falling back to flat deepseek for ungrouped "
+        "R == 0 (num_replicas=%d == num_logical=%d, num_tors=%d, num_nodes=%d)",
+        num_replicas,
+        num_logical,
+        num_tors,
+        num_nodes,
+    )
     return rebalance_experts(
         weight, num_replicas, num_groups, num_nodes, num_gpus, False
     )

@@ -1134,5 +1134,172 @@ def test_infiniband_compute_hca_filtering_dense_rails_and_multiport(
     )
 
 
+def test_topo_align_pp_tp_rank_parity_under_scrambled_rails_and_tor_remap():
+    """Verify PP peers always share identical tp_rank/attn_dp_rank and exact peer global ranks.
+
+    Covers two critical multi-node PP > 1 cases:
+      1. Permuted intra-node CUDA_VISIBLE_DEVICES rails across nodes (TP8 x PP4):
+         PyTorch c10d sorts `_TP` ascending, so `_PP` must align to the sorted
+         `_TP` grid rather than pairing Stage 0 `tp_rank=0` with Stage 1 `tp_rank=7`.
+      2. Whole-node ToR remapping (`su-1,su-0,su-1,su-2` -> logical nodes (0, 2, 1, 3)):
+         `_PP` preserves stage order `[0, 16, 8, 24]` with `use_pynccl=False` and
+         `prev_rank`/`next_rank` routing `0 -> 16 -> 8 -> 24 -> 0` (never self-recv).
+    """
+    from contextlib import ExitStack
+    from unittest.mock import Mock, patch
+
+    from sglang.srt.distributed import parallel_state
+    from sglang.srt.distributed.topo_align import (
+        GpuTopoCoord,
+        build_hierarchy_topology,
+        build_tor_topology,
+    )
+
+    def _run_init(*, topo, target_rank: int):
+        created = {}
+        pp_kwargs = {}
+
+        def coordinator(*, group_ranks, group_name, **kwargs):
+            created[group_name] = group_ranks
+            if group_name == "pp":
+                pp_kwargs.update(kwargs)
+            ranks = next(r for r in group_ranks if target_rank in r)
+            idx = ranks.index(target_rank)
+            group = Mock()
+            group.ranks = ranks
+            group.rank = target_rank
+            group.world_size = len(ranks)
+            group.rank_in_group = idx
+            group.next_rank = ranks[(idx + 1) % len(ranks)]
+            group.prev_rank = ranks[(idx - 1) % len(ranks)]
+            return group
+
+        with ExitStack() as stack:
+            for name in (
+                "_WORLD",
+                "_TP",
+                "_ATTN_CP",
+                "_ATTN_TP",
+                "_PP",
+                "_MOE_EP",
+                "_MOE_TP",
+                "_MOE_DP",
+                "_SHARED_EXPERTS_TP",
+                "_DCP",
+                "_LM_HEAD_VP",
+                "_SELF_PP",
+            ):
+                stack.enter_context(patch.object(parallel_state, name, None))
+            stack.enter_context(
+                patch("torch.distributed.is_initialized", return_value=True)
+            )
+            stack.enter_context(
+                patch("torch.distributed.get_world_size", return_value=32)
+            )
+            stack.enter_context(
+                patch("torch.distributed.get_rank", return_value=target_rank)
+            )
+            stack.enter_context(
+                patch("torch.distributed.get_backend", return_value="nccl")
+            )
+            stack.enter_context(
+                patch.object(
+                    parallel_state, "GroupCoordinator", side_effect=coordinator
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    parallel_state,
+                    "get_world_group",
+                    return_value=Mock(
+                        local_rank=target_rank % 8,
+                        rank=target_rank,
+                        cpu_group=Mock(),
+                    ),
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "sglang.srt.distributed.topo_align.gather_cluster_tor_topology",
+                    return_value=topo,
+                )
+            )
+            publish_build_topology(
+                world_rank=target_rank,
+                tp_size=8,
+                pp_size=4,
+                ep_size=8,
+                attn_dp_size=8,
+                nnodes=4,
+            )
+            stack.enter_context(
+                parallel_state.get_parallel().override(enable_topo_align=True)
+            )
+            try:
+                parallel_state.initialize_model_parallel()
+                par = parallel_state.get_parallel()
+                return (
+                    created,
+                    pp_kwargs,
+                    {
+                        "tp_rank": par.tp_rank,
+                        "pp_rank": par.pp_rank,
+                        "attn_dp_rank": par.attn_dp_rank,
+                        "attn_tp_rank": par.attn_tp_rank,
+                        "pp_prev": par.pp_group.prev_rank,
+                        "pp_next": par.pp_group.next_rank,
+                    },
+                )
+            finally:
+                parallel_state.destroy_model_parallel()
+
+    # Case 1: Reversed intra-node rails on Nodes 1 and 3 (PP4 x DP8 x EP8).
+    coords = []
+    for n_idx in range(4):
+        rails = list(range(7, -1, -1)) if n_idx % 2 == 1 else list(range(8))
+        for lr, rail in enumerate(rails):
+            coords.append(
+                GpuTopoCoord(
+                    tor_id="su-0",
+                    nvlink_domain_id=f"node-{n_idx}",
+                    node_id=f"node-{n_idx}",
+                    numa_id=0 if rail < 4 else 1,
+                    rail_id=rail,
+                    local_rank=lr,
+                    physical_rank=n_idx * 8 + lr,
+                )
+            )
+    rail_topo = build_hierarchy_topology(coords=coords)
+    assert rail_topo.needs_remap
+    created_rail, _, info_r15 = _run_init(topo=rail_topo, target_rank=15)
+    # Every PP group must connect identical tp_rank slots across all 4 stages.
+    tp_groups = created_rail["tp"]
+    pp_groups = created_rail["pp"]
+    for tp_idx, pp_grp in enumerate(pp_groups):
+        assert pp_grp == [tp_groups[stage][tp_idx] for stage in range(4)]
+    # Physical rank 15 is tp_rank=7 on Stage 1, paired with Stage 0 rank 7 (NOT rank 0).
+    assert info_r15["tp_rank"] == 7
+    assert info_r15["attn_dp_rank"] == 7
+    assert info_r15["pp_rank"] == 1
+    assert info_r15["pp_prev"] == 7
+    assert info_r15["pp_next"] == 23
+
+    # Case 2: Whole-node ToR remapping (`su-1,su-0,su-1,su-2` -> logical nodes (0, 2, 1, 3)).
+    tor_topo = build_tor_topology(
+        node_tor_ids=["su-1", "su-0", "su-1", "su-2"], gpus_per_node=8
+    )
+    assert tor_topo.logical_to_physical_node == (0, 2, 1, 3)
+    created_tor, pp_kw, info_r8 = _run_init(topo=tor_topo, target_rank=8)
+    assert pp_kw.get("use_pynccl") is False
+    assert created_tor["pp"][0] == [0, 16, 8, 24]
+    # Physical rank 8 is Stage 2 (pp_rank=2): prev is Stage 1 (rank 16), next is Stage 3 (rank 24).
+    assert info_r8["pp_rank"] == 2
+    assert info_r8["tp_rank"] == 0
+    assert info_r8["attn_dp_rank"] == 0
+    assert info_r8["pp_prev"] == 16
+    assert info_r8["pp_next"] == 24
+    assert info_r8["pp_prev"] != 8
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

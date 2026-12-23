@@ -214,17 +214,13 @@ class SchedulerRequestReceiver:
                 recv_reqs = None
         else:
             if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
-                dp_offset = (
-                    get_parallel().attn_dp_rank
-                    * get_parallel().attn_cp_size
-                    * get_parallel().attn_tp_size
-                )
+                pp_group = get_parallel().pp_group
                 recv_reqs = point_to_point_pyobj(
                     [],
-                    get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
+                    pp_group.rank,
                     get_parallel().world_group.cpu_group,
-                    (get_parallel().pp_rank - 1) * get_parallel().tp_size + dp_offset,
-                    get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
+                    pp_group.prev_rank,
+                    pp_group.rank,
                     codec=self.batch_wire,
                 )
             else:

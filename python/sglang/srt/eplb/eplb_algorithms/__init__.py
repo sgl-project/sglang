@@ -27,6 +27,7 @@ def rebalance_experts(
     *,
     num_tors: int = 1,
     hierarchy_fanouts: Optional[Sequence[int]] = None,
+    nodes_per_tor: Optional[Sequence[int]] = None,
 ):
     if algorithm in [EplbAlgorithm.deepseek, EplbAlgorithm.deepseek_hierarchical]:
         return deepseek.rebalance_experts(
@@ -47,6 +48,7 @@ def rebalance_experts(
             num_nodes=num_nodes,
             num_gpus=num_physical_experts // num_local_physical_experts,
             hierarchy_fanouts=hierarchy_fanouts,
+            nodes_per_tor=nodes_per_tor,
         )
 
     if algorithm in [

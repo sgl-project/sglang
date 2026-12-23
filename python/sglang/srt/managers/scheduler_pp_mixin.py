@@ -1325,19 +1325,12 @@ class SchedulerPPMixin:
     ):
         p2p_work = []
         if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
-            dp_offset = (
-                get_parallel().attn_dp_rank
-                * get_parallel().attn_cp_size
-                * get_parallel().attn_tp_size
-            )
             p2p_work = point_to_point_pyobj(
                 data,
-                get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
+                self.pp_group.rank,
                 self.world_group.cpu_group,
-                get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
-                ((get_parallel().pp_rank + 1) % get_parallel().pp_size)
-                * get_parallel().tp_size
-                + dp_offset,
+                self.pp_group.rank,
+                self.pp_group.next_rank,
                 async_send=async_send,
                 tag=tag,
                 **({"codec": request_batch_wire()} if requests else {}),
@@ -1385,19 +1378,12 @@ class SchedulerPPMixin:
 
     def _pp_recv_pyobj_from_prev_stage(self: Scheduler, tag: int = 0):
         if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
-            dp_offset = (
-                get_parallel().attn_dp_rank
-                * get_parallel().attn_cp_size
-                * get_parallel().attn_tp_size
-            )
             data = point_to_point_pyobj(
                 [],
-                get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
+                self.pp_group.rank,
                 self.world_group.cpu_group,
-                ((get_parallel().pp_rank - 1) % get_parallel().pp_size)
-                * get_parallel().tp_size
-                + dp_offset,
-                get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
+                self.pp_group.prev_rank,
+                self.pp_group.rank,
                 tag=tag,
             )
         else:

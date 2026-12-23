@@ -566,21 +566,43 @@ class UnifiedRadixCache(BasePrefixCache):
         """
         if self.pp_size <= 1 or self.pp_group is None:
             return
+        pp_coord = getattr(get_parallel(), "pp_group", None)
+        use_global_peers = (
+            pp_coord is not None
+            and getattr(pp_coord, "cpu_group", None) is self.pp_group
+            and len(getattr(pp_coord, "ranks", ())) == self.pp_size
+        )
         if self.pp_rank > 0:
-            torch.distributed.recv(
-                data,
-                group_src=self.pp_rank - 1,
-                group=self.pp_group,
-                tag=tag,
-            )
+            if use_global_peers:
+                torch.distributed.recv(
+                    data,
+                    src=pp_coord.prev_rank,
+                    group=self.pp_group,
+                    tag=tag,
+                )
+            else:
+                torch.distributed.recv(
+                    data,
+                    group_src=self.pp_rank - 1,
+                    group=self.pp_group,
+                    tag=tag,
+                )
         if self.pp_rank + 1 < self.pp_size:
             copy_of_data = data.clone()
-            send_work = isend_outside_profiler(
-                copy_of_data,
-                group_dst=self.pp_rank + 1,
-                group=self.pp_group,
-                tag=tag,
-            )
+            if use_global_peers:
+                send_work = isend_outside_profiler(
+                    copy_of_data,
+                    dst=pp_coord.next_rank,
+                    group=self.pp_group,
+                    tag=tag,
+                )
+            else:
+                send_work = isend_outside_profiler(
+                    copy_of_data,
+                    group_dst=self.pp_rank + 1,
+                    group=self.pp_group,
+                    tag=tag,
+                )
             self.work_rounds[-1].append(send_work)
 
     def init_cache_linker(self, cache_linker: UnifiedCacheLinker) -> None:
