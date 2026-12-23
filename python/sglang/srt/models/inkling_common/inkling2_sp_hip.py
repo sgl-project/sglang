@@ -8,10 +8,11 @@ computed on the block and all-gathered in FP8 (per-128-channel scales), the MoE 
 packed rows are all-gathered exactly. Conv states are updated by the rank owning each sequence's last row and
 synchronized across ranks once at the end of the forward (decode runs replicated).
 
-It applies on gfx950 with the experts of every layer on AITER's fused MoE, EP over the attention TP ranks (TP > 1),
-to plain extend steps of MIN_TOKENS up to the chunked-prefill size (``wanted`` and ``applies``). At a quantized level it changes the
-numerics: one quantization per sum instead of two per all-reduce, and the attention input passes through FP8;
-with ROCM_QUICK_REDUCE_QUANTIZATION unset or NONE the reduce-scatter and the gather are exact.
+It applies on gfx950 with the experts of every layer on AITER's fused MoE, EP over the attention TP ranks (TP > 1)
+on one node with custom all-reduce enabled, to plain extend steps of MIN_TOKENS up to the chunked-prefill size
+(``wanted`` and ``applies``). At a quantized level it changes the numerics: one quantization per sum instead of two
+per all-reduce, and the attention input passes through FP8; with ROCM_QUICK_REDUCE_QUANTIZATION unset or NONE the
+reduce-scatter and the gather are exact.
 """
 
 import os
@@ -30,8 +31,9 @@ from sglang.kernels.ops.communication.quick_rs_ag_hip import (
     QuickRsAg,
 )
 from sglang.kernels.ops.quantization import inkling2_fp8_rows
+from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_parallel, get_schedule
+from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
 from sglang.srt.utils import is_gfx95_supported, is_hip
 
 # Short-convolution width - 1: the rows of history a window carries before its block.
@@ -89,8 +91,9 @@ def _max_tokens(hidden: int, world: int) -> int:
 def wanted(hidden: int, conv_width: int, aiter_experts: bool) -> bool:
     """Whether a model of this shape runs prefill SP on this rank's setup: gfx950, every layer's experts on
     AITER's fused MoE (it takes the pre-quantized packed input), EP over the attention TP ranks of a world quick
-    RS/AG serves with a PyNccl communicator, width-4 short convolutions, and chunked prefill of at least MIN_TOKENS. Every rank decides the
-    same."""
+    RS/AG serves with a PyNccl communicator, width-4 short convolutions, chunked prefill of at least MIN_TOKENS,
+    and custom all-reduce's terms (not disabled, the TP group on one node): QuickRsAg exchanges HIP IPC handles.
+    Every rank decides the same."""
     if not (
         is_hip() and is_gfx95_supported() and aiter_experts and conv_width == HALO + 1
     ):
@@ -107,6 +110,9 @@ def wanted(hidden: int, conv_width: int, aiter_experts: bool) -> bool:
         and parallel.attn_tp_group.get_available_pynccl_comm() is not None
         and inkling2_moe_aiter.takes_quantized_input()
         and _max_tokens(hidden, world) >= MIN_TOKENS
+        and not get_exec().comm.disable_custom_all_reduce
+        # A collective, so last: every rank reaches it or none does.
+        and all(in_the_same_node_as(parallel.attn_tp_group.cpu_group, source_rank=0))
     )
 
 
