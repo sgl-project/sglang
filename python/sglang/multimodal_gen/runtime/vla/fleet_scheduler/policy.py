@@ -18,6 +18,9 @@ VALID_FLEET_POLICIES: tuple[ActionFleetSchedulingPolicy, ...] = (
     "buffer_aware",
 )
 
+# Minimum safe slack margin (ms) required before holding a batch for batching delay.
+_MIN_HOLD_MARGIN_MS = 1.0
+
 
 class ActionFleetSchedulerConfig(msgspec.Struct, frozen=True):
     """Configuration for multi-robot action fleet scheduling."""
@@ -80,33 +83,162 @@ class FleetDispatchDecision(msgspec.Struct, frozen=True):
     hold_for_batch: bool
     predicted_gpu_ms: float | None = None
     head_slack_ms: float | None = None
+    hold_wait_s: float | None = None
 
 
-def _priority_key(
-    cand: FleetCandidate,
+class _PlannedBatch(msgspec.Struct, frozen=True):
+    members: tuple[FleetCandidate, ...]
+    cost_ms: float
+    deadline_ms: float
+    earliest_arrival_s: float
+    earliest_sequence: int
+
+
+def _select_buffer_aware_members(
+    live: Sequence[FleetCandidate],
     *,
-    policy: ActionFleetSchedulingPolicy,
     now_s: float,
     predictor: GpuTimePredictor,
-) -> tuple[int, float, float, int]:
-    if policy == "fifo":
-        return (0, 0.0, cand.arrival_s, cand.sequence)
-    if policy == "edf":
-        return (0, cand.effective_deadline_s(), cand.arrival_s, cand.sequence)
-    # buffer_aware: feasibility-partitioned least slack first.
-    # Partition feasible requests (slack >= 0, can still finish before buffer
-    # underrun) ahead of already-unfeasible ones (slack < 0) so a doomed heavy
-    # request never causes a domino underrun cascade for salvageable robots.
-    rem_ms = cand.remaining_budget_ms(now_s)
-    if not math.isfinite(rem_ms):
-        return (1, math.inf, cand.arrival_s, cand.sequence)
-    pred_ms = predictor.predict_ms(1, cand.num_inference_steps)
-    slack_ms = rem_ms - pred_ms
-    if slack_ms >= 0.0:
-        return (0, slack_ms, cand.arrival_s, cand.sequence)
-    # Already-unfeasible robots run after salvageable ones, ordered by least
-    # tardiness (largest slack / smallest overshoot) to minimize recovery delay.
-    return (2, -slack_ms, cand.arrival_s, cand.sequence)
+    dynamic_batching_enabled: bool,
+    max_batch_size: int,
+    can_batch: Callable[[int, int], bool] | None,
+    can_admit: Callable[[list[int], int], bool] | None,
+    is_batch_full: Callable[[list[int]], bool] | None,
+) -> list[FleetCandidate]:
+    """Select the next batch using batch-aware Moore-Hodgson scheduling.
+
+    Under feasible load, dispatches in earliest-deadline-first (Jackson EDD)
+    order, which guarantees zero underruns whenever any zero-underrun schedule
+    exists. Under overload, packs deadline-safe compatible batches and evicts
+    the highest GPU-cost-per-robot bottleneck from any overflowing prefix
+    (weighted Moore-Hodgson), maximizing the number of robots finishing before
+    buffer underrun.
+    """
+    feasible: list[FleetCandidate] = []
+    unbounded: list[FleetCandidate] = []
+    unfeasible: list[FleetCandidate] = []
+    for cand in live:
+        rem_ms = cand.remaining_budget_ms(now_s)
+        if not math.isfinite(rem_ms):
+            unbounded.append(cand)
+        elif rem_ms >= predictor.predict_ms(1, cand.num_inference_steps):
+            feasible.append(cand)
+        else:
+            unfeasible.append(cand)
+
+    if not feasible:
+        if unbounded:
+            pool = sorted(unbounded, key=lambda c: (c.arrival_s, c.sequence))
+        else:
+            # Order already-unfeasible robots by least tardiness to minimize recovery lag.
+            pool = sorted(
+                unfeasible,
+                key=lambda c: (
+                    -(
+                        c.remaining_budget_ms(now_s)
+                        - predictor.predict_ms(1, c.num_inference_steps)
+                    ),
+                    c.arrival_s,
+                    c.sequence,
+                ),
+            )
+        head = pool[0]
+        selected = [head]
+        selected_qidx = [head.queue_index]
+        if (
+            dynamic_batching_enabled
+            and max_batch_size > 1
+            and can_batch is not None
+            and can_batch(head.queue_index, head.queue_index)
+        ):
+            for cand in pool[1:]:
+                if len(selected) >= max_batch_size:
+                    break
+                if is_batch_full is not None and is_batch_full(selected_qidx):
+                    break
+                if not can_batch(head.queue_index, cand.queue_index):
+                    continue
+                if can_admit is not None and not can_admit(
+                    selected_qidx, cand.queue_index
+                ):
+                    continue
+                selected.append(cand)
+                selected_qidx.append(cand.queue_index)
+        return selected
+
+    # Order feasible robots by earliest remaining budget (Jackson EDD).
+    feasible.sort(key=lambda c: (c.remaining_budget_ms(now_s), c.arrival_s, c.sequence))
+
+    # Pack deadline-safe compatible batches greedily in EDD order.
+    used: set[int] = set()
+    batches: list[_PlannedBatch] = []
+    for i, head in enumerate(feasible):
+        if i in used:
+            continue
+        used.add(i)
+        members: list[FleetCandidate] = [head]
+        member_qidx: list[int] = [head.queue_index]
+        if (
+            dynamic_batching_enabled
+            and max_batch_size > 1
+            and can_batch is not None
+            and can_batch(head.queue_index, head.queue_index)
+        ):
+            for j in range(i + 1, len(feasible)):
+                if len(members) >= max_batch_size:
+                    break
+                if j in used:
+                    continue
+                if is_batch_full is not None and is_batch_full(member_qidx):
+                    break
+                cand = feasible[j]
+                if not can_batch(head.queue_index, cand.queue_index):
+                    continue
+                if can_admit is not None and not can_admit(
+                    member_qidx, cand.queue_index
+                ):
+                    continue
+                next_steps = max(m.num_inference_steps for m in members + [cand])
+                next_cost = predictor.predict_ms(len(members) + 1, next_steps)
+                # Keep every member in the batch strictly feasible.
+                if all(
+                    m.remaining_budget_ms(now_s) >= next_cost for m in members + [cand]
+                ):
+                    members.append(cand)
+                    member_qidx.append(cand.queue_index)
+                    used.add(j)
+        batch_steps = max(m.num_inference_steps for m in members)
+        cost_ms = predictor.predict_ms(len(members), batch_steps)
+        deadline_ms = min(m.remaining_budget_ms(now_s) for m in members)
+        batches.append(
+            _PlannedBatch(
+                members=tuple(members),
+                cost_ms=cost_ms,
+                deadline_ms=deadline_ms,
+                earliest_arrival_s=min(m.arrival_s for m in members),
+                earliest_sequence=min(m.sequence for m in members),
+            )
+        )
+
+    # Weighted Moore-Hodgson over batches ordered by deadline.
+    batches.sort(
+        key=lambda b: (b.deadline_ms, b.earliest_arrival_s, b.earliest_sequence)
+    )
+    accepted: list[_PlannedBatch] = []
+    cum_gpu_ms = 0.0
+    for batch in batches:
+        accepted.append(batch)
+        cum_gpu_ms += batch.cost_ms
+        while cum_gpu_ms > batch.deadline_ms:
+            # Evict the highest GPU cost per robot saved, tie-breaking by total cost.
+            worst = max(
+                accepted,
+                key=lambda b: (b.cost_ms / len(b.members), b.cost_ms, b.deadline_ms),
+            )
+            accepted.remove(worst)
+            cum_gpu_ms -= worst.cost_ms
+
+    return list(accepted[0].members)
 
 
 def select_fleet_batch(
@@ -128,12 +260,13 @@ def select_fleet_batch(
     Invariants:
     - Under ``fifo``, preserves arrival order.
     - Under ``edf``, dispatches by earliest absolute deadline/buffer expiry.
-    - Under ``buffer_aware``, dispatches by least slack
-      ``remaining_budget_ms(now) - predicted_gpu_time_ms(1, steps)``.
-    - When batching candidates with the head, never expands a batch if the
-      extra GPU time would push a feasible head robot into negative slack.
-    - Never holds a batch for ``batch_delay_s`` past the head robot's remaining
-      slack (or deadline under ``edf``).
+    - Under ``buffer_aware``, runs batch-aware Moore-Hodgson scheduling:
+      earliest-deadline order when feasible, and bottleneck eviction
+      (highest predicted GPU time per robot saved) under overload.
+    - Never grows a ``buffer_aware`` batch if the extra GPU time would push
+      any feasible member into underrun.
+    - Caps batching delay to the tightest selected robot's remaining slack and
+      returns the bounded ``hold_wait_s`` for the scheduler event loop.
     """
     if not candidates:
         return FleetDispatchDecision((), (), False)
@@ -144,8 +277,7 @@ def select_fleet_batch(
         rem_ms = cand.remaining_budget_ms(now_s)
         if drop_expired and math.isfinite(rem_ms):
             if policy == "buffer_aware":
-                min_gpu_ms = predictor.predict_ms(1, cand.num_inference_steps)
-                is_dead = rem_ms < min_gpu_ms
+                is_dead = rem_ms < predictor.predict_ms(1, cand.num_inference_steps)
             else:
                 is_dead = rem_ms <= 0.0
             if is_dead:
@@ -156,58 +288,56 @@ def select_fleet_batch(
     if not live:
         return FleetDispatchDecision((), tuple(expired), False)
 
-    ranked = sorted(
-        live,
-        key=lambda c: _priority_key(c, policy=policy, now_s=now_s, predictor=predictor),
-    )
-    head = ranked[0]
-    selected: list[FleetCandidate] = [head]
-    selected_qidx: list[int] = [head.queue_index]
-    head_rem_ms = head.remaining_budget_ms(now_s)
-    head_single_gpu_ms = predictor.predict_ms(1, head.num_inference_steps)
-
-    if (
-        dynamic_batching_enabled
-        and max_batch_size > 1
-        and can_batch is not None
-        and can_batch(head.queue_index, head.queue_index)
-    ):
-        for cand in ranked[1:]:
-            if len(selected) >= max_batch_size:
-                break
-            if is_batch_full is not None and is_batch_full(selected_qidx):
-                break
-            if not can_batch(head.queue_index, cand.queue_index):
-                continue
-            if can_admit is not None and not can_admit(selected_qidx, cand.queue_index):
-                continue
-            # Under buffer_aware, do not let batch growth push a feasible head
-            # or feasible candidate into underrun when a smaller batch finishes in time.
-            if policy == "buffer_aware":
-                next_steps = max(c.num_inference_steps for c in selected + [cand])
-                next_gpu_ms = predictor.predict_ms(len(selected) + 1, next_steps)
-                if (
-                    math.isfinite(head_rem_ms)
-                    and head_rem_ms >= head_single_gpu_ms
-                    and head_rem_ms - next_gpu_ms < 0.0
+    if policy == "buffer_aware":
+        selected = _select_buffer_aware_members(
+            live,
+            now_s=now_s,
+            predictor=predictor,
+            dynamic_batching_enabled=dynamic_batching_enabled,
+            max_batch_size=max_batch_size,
+            can_batch=can_batch,
+            can_admit=can_admit,
+            is_batch_full=is_batch_full,
+        )
+        selected_qidx = [c.queue_index for c in selected]
+        head = selected[0]
+    else:
+        if policy == "fifo":
+            ranked = sorted(live, key=lambda c: (c.arrival_s, c.sequence))
+        else:
+            ranked = sorted(
+                live, key=lambda c: (c.effective_deadline_s(), c.arrival_s, c.sequence)
+            )
+        head = ranked[0]
+        selected = [head]
+        selected_qidx = [head.queue_index]
+        if (
+            dynamic_batching_enabled
+            and max_batch_size > 1
+            and can_batch is not None
+            and can_batch(head.queue_index, head.queue_index)
+        ):
+            for cand in ranked[1:]:
+                if len(selected) >= max_batch_size:
+                    break
+                if is_batch_full is not None and is_batch_full(selected_qidx):
+                    break
+                if not can_batch(head.queue_index, cand.queue_index):
+                    continue
+                if can_admit is not None and not can_admit(
+                    selected_qidx, cand.queue_index
                 ):
                     continue
-                cand_rem_ms = cand.remaining_budget_ms(now_s)
-                cand_single_gpu_ms = predictor.predict_ms(1, cand.num_inference_steps)
-                if (
-                    math.isfinite(cand_rem_ms)
-                    and cand_rem_ms >= cand_single_gpu_ms
-                    and cand_rem_ms - next_gpu_ms < 0.0
-                ):
-                    continue
-            selected.append(cand)
-            selected_qidx.append(cand.queue_index)
+                selected.append(cand)
+                selected_qidx.append(cand.queue_index)
 
     batch_steps = max(c.num_inference_steps for c in selected)
     pred_gpu_ms = predictor.predict_ms(len(selected), batch_steps)
+    head_rem_ms = head.remaining_budget_ms(now_s)
     head_slack_ms = head_rem_ms - pred_gpu_ms if math.isfinite(head_rem_ms) else None
 
     hold_for_batch = False
+    hold_wait_s: float | None = None
     if (
         dynamic_batching_enabled
         and batch_delay_s > 0.0
@@ -217,7 +347,6 @@ def select_fleet_batch(
     ):
         oldest_wait_s = max(0.0, now_s - min(c.arrival_s for c in selected))
         if oldest_wait_s < batch_delay_s:
-            # Never hold past the tightest feasible robot's remaining slack.
             tightest_hold_ms = math.inf
             for cand in selected:
                 rem = cand.remaining_budget_ms(now_s)
@@ -226,8 +355,10 @@ def select_fleet_batch(
                 margin_ms = rem - pred_gpu_ms if policy == "buffer_aware" else rem
                 tightest_hold_ms = min(tightest_hold_ms, margin_ms)
             remaining_delay_ms = (batch_delay_s - oldest_wait_s) * 1000.0
-            if tightest_hold_ms > remaining_delay_ms:
+            safe_hold_ms = min(remaining_delay_ms, tightest_hold_ms)
+            if safe_hold_ms > _MIN_HOLD_MARGIN_MS:
                 hold_for_batch = True
+                hold_wait_s = safe_hold_ms / 1000.0
 
     if hold_for_batch:
         return FleetDispatchDecision(
@@ -236,6 +367,7 @@ def select_fleet_batch(
             hold_for_batch=True,
             predicted_gpu_ms=pred_gpu_ms,
             head_slack_ms=head_slack_ms,
+            hold_wait_s=hold_wait_s,
         )
 
     return FleetDispatchDecision(
@@ -244,4 +376,5 @@ def select_fleet_batch(
         hold_for_batch=False,
         predicted_gpu_ms=pred_gpu_ms,
         head_slack_ms=head_slack_ms,
+        hold_wait_s=None,
     )

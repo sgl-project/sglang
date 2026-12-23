@@ -14,6 +14,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConf
 from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (
+    action_metadata,
     build_action_sampling_params,
 )
 from sglang.multimodal_gen.runtime.managers.scheduler import (
@@ -138,8 +139,13 @@ def patch_req_type(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mixin_mod.time, "monotonic", lambda: 10.0)
 
 
-def test_gpu_time_predictor_ewma_and_interpolation() -> None:
-    pred = GpuTimePredictor(initial_ms=40.0, ema_alpha=0.5, batch_slope=0.5)
+def test_gpu_time_predictor_ewma_and_affine_interpolation() -> None:
+    pred = GpuTimePredictor(
+        initial_ms=40.0,
+        ema_alpha=0.5,
+        batch_slope=0.5,
+        fixed_overhead_fraction=0.4,
+    )
     assert pred.predict_ms(1, 10) == pytest.approx(40.0)
     assert pred.predict_ms(3, 10) == pytest.approx(80.0)
 
@@ -149,67 +155,129 @@ def test_gpu_time_predictor_ewma_and_interpolation() -> None:
     assert pred.predict_ms(1, 10) == pytest.approx(80.0)
     assert pred.bucket_count(1, 10) == 2
 
-    # Half the steps scales linearly from the nearest bucket.
-    assert pred.predict_ms(1, 5) == pytest.approx(40.0)
+    # Single observed step count uses damped affine scaling (fixed vision/prefix + denoise).
+    assert pred.predict_ms(1, 5) == pytest.approx(80.0 * (0.4 + 0.6 * 0.5))
     # Invalid timings are ignored.
     pred.observe(1, 10, -5.0)
     pred.observe(1, 10, float("nan"))
     assert pred.predict_ms(1, 10) == pytest.approx(80.0)
 
+    # Once 2+ step counts are observed, fits exact affine VLA model: prefix_ms + step_ms * steps.
+    vla_pred = GpuTimePredictor(initial_ms=45.0, batch_slope=0.35)
+    vla_pred.observe(1, 2, 28.2)
+    vla_pred.observe(1, 10, 49.4)
+    # step_ms = (49.4 - 28.2) / 8 = 2.65; prefix_ms = 22.9; 5-step = 36.15ms.
+    assert vla_pred.predict_ms(1, 5) == pytest.approx(36.15)
+    assert vla_pred.predict_ms(2, 2) == pytest.approx(28.2 * 1.35)
 
-def test_gpu_time_predictor_clamps_cold_start_capture_spike() -> None:
+
+def test_gpu_time_predictor_clamps_and_recovers_from_capture_spike() -> None:
     pred = GpuTimePredictor(initial_ms=45.0, ema_alpha=0.25, max_step_up_ratio=2.0)
     # Lazy CUDA graph capture spike must not poison estimates and trigger false 504 drops.
     pred.observe(1, 2, 6500.0)
     assert pred.predict_ms(1, 2) == pytest.approx(90.0)
-    # Steady-state samples pull the estimate back toward actual GPU latency.
-    for _ in range(12):
-        pred.observe(1, 2, 30.0)
-    assert pred.predict_ms(1, 2) < 35.0
+    # First steady-state sample replaces the clamped cold-start placeholder in one step.
+    pred.observe(1, 2, 30.0)
+    assert pred.predict_ms(1, 2) == pytest.approx(30.0)
 
 
-def test_buffer_aware_beats_fifo_and_edf_on_heterogeneous_step_costs() -> None:
-    """A heavy-step robot with slightly larger buffer has less slack than a fast-step robot."""
-    pred = GpuTimePredictor(initial_ms=50.0)
+def test_buffer_aware_moore_hodgson_evicts_heavy_bottleneck_under_overload() -> None:
+    """Under overload, buffer_aware evicts a heavy bottleneck to save more lighter robots."""
+    pred = GpuTimePredictor(initial_ms=50.0, batch_slope=0.35)
     pred.observe(1, 2, 15.0)
     pred.observe(1, 10, 80.0)
 
-    # Robot A arrived first with ample buffer; Robot B has 100ms buffer & 15ms cost (85ms slack);
-    # Robot C has 120ms buffer & 80ms cost (40ms slack) -> C must go first under buffer_aware!
+    # Heavy robot 0 (80ms, rem=85ms) has the earliest deadline, so FIFO and EDF run it first,
+    # causing both lighter robots 1 and 2 (batch cost 20.25ms, rem=90ms) to underrun.
+    # Batch-aware Moore-Hodgson evicts bottleneck 0 and saves both 1 and 2 in one batch.
     cands = [
         FleetCandidate(
             0,
             arrival_s=9.99,
             sequence=0,
-            num_inference_steps=2,
-            buffer_remaining_ms=300.0,
+            num_inference_steps=10,
+            buffer_remaining_ms=85.0,
         ),
         FleetCandidate(
             1,
             arrival_s=9.995,
             sequence=1,
             num_inference_steps=2,
-            buffer_remaining_ms=100.0,
+            buffer_remaining_ms=90.0,
         ),
         FleetCandidate(
             2,
             arrival_s=10.0,
             sequence=2,
-            num_inference_steps=10,
-            buffer_remaining_ms=120.0,
+            num_inference_steps=2,
+            buffer_remaining_ms=90.0,
         ),
     ]
 
-    fifo_dec = select_fleet_batch(cands, now_s=10.0, policy="fifo", predictor=pred)
-    edf_dec = select_fleet_batch(cands, now_s=10.0, policy="edf", predictor=pred)
+    def can_b(i: int, j: int) -> bool:
+        return cands[i].num_inference_steps == cands[j].num_inference_steps
+
+    fifo_dec = select_fleet_batch(
+        cands,
+        now_s=10.0,
+        policy="fifo",
+        predictor=pred,
+        dynamic_batching_enabled=True,
+        max_batch_size=4,
+        can_batch=can_b,
+    )
+    edf_dec = select_fleet_batch(
+        cands,
+        now_s=10.0,
+        policy="edf",
+        predictor=pred,
+        dynamic_batching_enabled=True,
+        max_batch_size=4,
+        can_batch=can_b,
+    )
     buf_dec = select_fleet_batch(
-        cands, now_s=10.0, policy="buffer_aware", predictor=pred
+        cands,
+        now_s=10.0,
+        policy="buffer_aware",
+        predictor=pred,
+        dynamic_batching_enabled=True,
+        max_batch_size=4,
+        can_batch=can_b,
     )
 
     assert fifo_dec.selected_indices == (0,)
-    assert edf_dec.selected_indices == (1,)
-    assert buf_dec.selected_indices == (2,)
-    assert buf_dec.head_slack_ms == pytest.approx(40.0)
+    assert edf_dec.selected_indices == (0,)
+    assert buf_dec.selected_indices == (1, 2)
+
+
+def test_buffer_aware_zero_underrun_edd_beats_greedy_lsf() -> None:
+    """When all robots can finish on time, EDD order achieves zero underruns."""
+    pred = GpuTimePredictor(initial_ms=50.0)
+    pred.observe(1, 10, 72.0)
+    pred.observe(1, 2, 18.0)
+
+    # Robot 0: rem=100ms, cost=72ms (slack 28ms).
+    # Robot 1: rem=48ms, cost=18ms (slack 30ms).
+    # Greedy LSF runs 0 first (72+18=90 > 48 -> underrun!).
+    # Moore-Hodgson runs 1 first (18 <= 48, then 18+72=90 <= 100 -> 0 underruns!).
+    cands = [
+        FleetCandidate(
+            0,
+            arrival_s=10.0,
+            sequence=0,
+            num_inference_steps=10,
+            buffer_remaining_ms=100.0,
+        ),
+        FleetCandidate(
+            1,
+            arrival_s=10.0,
+            sequence=1,
+            num_inference_steps=2,
+            buffer_remaining_ms=48.0,
+        ),
+    ]
+    dec = select_fleet_batch(cands, now_s=10.0, policy="buffer_aware", predictor=pred)
+    assert dec.selected_indices == (1,)
 
 
 def test_buffer_aware_blocks_batch_growth_that_would_cause_head_underrun() -> None:
@@ -278,7 +346,31 @@ def test_batch_delay_never_holds_past_robot_buffer_slack() -> None:
     pred = GpuTimePredictor(initial_ms=50.0)
     pred.observe(1, 10, 80.0)
 
-    # Tight robot has 90ms buffer -> 10ms slack, less than 30ms remaining batch delay -> dispatch now.
+    # Zero-slack robot (80.5ms buffer, 0.5ms slack < 1ms margin) dispatches immediately.
+    urgent = [
+        FleetCandidate(
+            0,
+            arrival_s=10.0,
+            sequence=0,
+            num_inference_steps=10,
+            buffer_remaining_ms=80.5,
+        )
+    ]
+    dec_urgent = select_fleet_batch(
+        urgent,
+        now_s=10.0,
+        policy="buffer_aware",
+        predictor=pred,
+        dynamic_batching_enabled=True,
+        max_batch_size=4,
+        batch_delay_s=0.03,
+        can_batch=lambda i, j: True,
+    )
+    assert dec_urgent.hold_for_batch is False
+    assert dec_urgent.hold_wait_s is None
+    assert dec_urgent.selected_indices == (0,)
+
+    # Tight robot (90ms buffer -> 10ms slack < 30ms delay) caps hold_wait_s to 10ms.
     tight = [
         FleetCandidate(
             0,
@@ -298,10 +390,11 @@ def test_batch_delay_never_holds_past_robot_buffer_slack() -> None:
         batch_delay_s=0.03,
         can_batch=lambda i, j: True,
     )
-    assert dec_tight.hold_for_batch is False
-    assert dec_tight.selected_indices == (0,)
+    assert dec_tight.hold_for_batch is True
+    assert dec_tight.hold_wait_s == pytest.approx(0.01)
+    assert dec_tight.selected_indices == ()
 
-    # Relaxed robot has 200ms buffer -> 120ms slack > 30ms delay -> hold to form a batch.
+    # Relaxed robot (200ms buffer -> 120ms slack > 30ms delay) holds up to full 30ms delay.
     relaxed = [
         FleetCandidate(
             0,
@@ -322,6 +415,7 @@ def test_batch_delay_never_holds_past_robot_buffer_slack() -> None:
         can_batch=lambda i, j: True,
     )
     assert dec_relaxed.hold_for_batch is True
+    assert dec_relaxed.hold_wait_s == pytest.approx(0.03)
     assert dec_relaxed.selected_indices == ()
 
 
@@ -515,8 +609,9 @@ def test_buffer_aware_batch_growth_protects_candidate_slack() -> None:
     pred = GpuTimePredictor(initial_ms=50.0, batch_slope=0.5)
     pred.observe(1, 10, 50.0)
     pred.observe(1, 2, 10.0)
-    # Batch size 2 with 10 steps predicts 75ms. Head (rem=80ms) survives 75ms,
-    # but cand 1 (rem=45ms, feasible alone at 10ms) would underrun in the 75ms batch.
+    # Batch size 2 with 10 steps predicts 75ms. Cand 1 (2-step, rem=45ms, cost=10ms)
+    # runs first in EDD order and refuses to merge with cand 0 (10-step, rem=80ms)
+    # because merging would raise batch cost to 75ms > 45ms; running 1 then 0 saves both.
     cands = [
         FleetCandidate(
             0,
@@ -542,7 +637,7 @@ def test_buffer_aware_batch_growth_protects_candidate_slack() -> None:
         max_batch_size=4,
         can_batch=lambda i, j: True,
     )
-    assert dec.selected_indices == (0,)
+    assert dec.selected_indices == (1,)
 
 
 def test_server_args_and_protocol_fleet_wiring_validation(
@@ -586,6 +681,42 @@ def test_server_args_and_protocol_fleet_wiring_validation(
             {"runtime": {"buffer_remaining_ms": 100.0}},
             cosmos_args,  # type: ignore[arg-type]
         )
+
+    # action_metadata exposes active fleet scheduling policy and capability.
+    pi05_args = SimpleNamespace(
+        model_id=None,
+        model_path="lerobot/pi05_base",
+        served_model_name="pi05-fleet",
+        num_gpus=1,
+        tp_size=1,
+        sp_degree=1,
+        ulysses_degree=1,
+        ring_degree=1,
+        kv_gather_degree=1,
+        pipeline_config=Pi05PipelineConfig(),
+        action_fleet_scheduling_policy="buffer_aware",
+        action_fleet_drop_expired=True,
+    )
+    meta = action_metadata(pi05_args)  # type: ignore[arg-type]
+    assert meta["runtime"]["fleet_scheduling"] == {
+        "policy": "buffer_aware",
+        "drop_expired": True,
+    }
+    assert meta["capabilities"]["buffer_aware_scheduling"] is True
+
+    # OpenPI flat top-level buffer_remaining_ms is normalized into ActionSamplingParams.
+    import numpy as np
+
+    flat_sp = build_action_sampling_params(
+        {
+            "task": "pick up cup",
+            "observation.images.base_0_rgb": np.zeros((4, 4, 3), dtype=np.uint8),
+            "observation.state": [0.0] * 32,
+            "buffer_remaining_ms": 95.0,
+        },
+        pi05_args,  # type: ignore[arg-type]
+    )
+    assert flat_sp.buffer_remaining_ms == pytest.approx(95.0)
 
 
 def test_action_sampling_params_validates_buffer_remaining_ms() -> None:

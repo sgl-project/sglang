@@ -231,7 +231,24 @@ def action_metadata(server_args: ServerArgs) -> dict[str, Any]:
     if isinstance(pipeline_config, Cosmos3Config):
         return cosmos3_action_metadata(server_args)
     metadata = pipeline_config.action_metadata(server_args)
+    fleet_policy = (
+        server_args.action_fleet_scheduling_policy
+        if hasattr(server_args, "action_fleet_scheduling_policy")
+        else "fifo"
+    )
+    fleet_drop_expired = (
+        bool(server_args.action_fleet_drop_expired)
+        if hasattr(server_args, "action_fleet_drop_expired")
+        else False
+    )
     if metadata is not None:
+        metadata.setdefault("runtime", {})["fleet_scheduling"] = {
+            "policy": fleet_policy,
+            "drop_expired": fleet_drop_expired,
+        }
+        metadata.setdefault("capabilities", {})["buffer_aware_scheduling"] = (
+            fleet_policy != "fifo"
+        )
         return metadata
 
     policy_family = getattr(
@@ -279,6 +296,10 @@ def action_metadata(server_args: ServerArgs) -> dict[str, Any]:
                 "action_strategy": pipeline_config.action_parallel_strategy,
                 "layout_version": pipeline_config.parallel_layout_version,
             },
+            "fleet_scheduling": {
+                "policy": fleet_policy,
+                "drop_expired": fleet_drop_expired,
+            },
         },
         "defaults": {
             "num_inference_steps": pipeline_config.default_num_inference_steps,
@@ -296,6 +317,7 @@ def action_metadata(server_args: ServerArgs) -> dict[str, Any]:
             "openpi_websocket": True,
             "batch_inputs": False,
             "multiple_candidates": False,
+            "buffer_aware_scheduling": fleet_policy != "fifo",
         },
     }
 
@@ -400,6 +422,8 @@ def _build_action_model_sampling_params(
     runtime = dict(payload.get("runtime") or {})
     if "return_timing" in payload and "return_timing" not in runtime:
         runtime["return_timing"] = payload["return_timing"]
+    if "buffer_remaining_ms" in payload and "buffer_remaining_ms" not in runtime:
+        runtime["buffer_remaining_ms"] = payload["buffer_remaining_ms"]
     images = images_from_observation(observation, pipeline_config)
     state = observation.get("state")
     if state is None:
@@ -500,22 +524,22 @@ def _check_deadline_supported(
     sampling_params_cls: type[SamplingParams | ActionSamplingParams],
 ) -> None:
     runtime = payload.get("runtime") or {}
+    buffer_remaining_ms = runtime.get(
+        "buffer_remaining_ms", payload.get("buffer_remaining_ms")
+    )
     fleet_policy = (
         server_args.action_fleet_scheduling_policy
         if hasattr(server_args, "action_fleet_scheduling_policy")
         else "fifo"
     )
     if issubclass(sampling_params_cls, Cosmos3SamplingParams):
-        if (
-            runtime.get("buffer_remaining_ms") is not None
-            or runtime.get("deadline_ms") is not None
-        ):
+        if buffer_remaining_ms is not None or runtime.get("deadline_ms") is not None:
             raise ValueError(
                 "Cosmos3 action endpoints do not support runtime.buffer_remaining_ms "
                 "or runtime.deadline_ms"
             )
         return
-    if runtime.get("buffer_remaining_ms") is not None and fleet_policy == "fifo":
+    if buffer_remaining_ms is not None and fleet_policy == "fifo":
         raise ValueError(
             "runtime.buffer_remaining_ms requires --action-fleet-scheduling-policy "
             "set to 'edf' or 'buffer_aware'"

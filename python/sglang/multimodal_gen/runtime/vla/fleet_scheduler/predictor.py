@@ -10,8 +10,11 @@ class GpuTimePredictor:
     """Predict action batch GPU time from completed batch timings.
 
     Tracks an exponential moving average per ``(batch_size, num_steps)`` bucket.
-    For unseen buckets, scales from the nearest observed bucket by step count
-    and sub-linear batch growth before falling back to ``initial_ms``.
+    Cold-start capture spikes (such as lazy CUDA graph capture) are clamped on
+    arrival and replaced immediately by the first steady-state sample.
+    For unseen step counts, fits a non-negative affine VLA latency model
+    ``prefix_ms + step_ms * num_steps`` once two or more step counts have been
+    observed, and scales across batch sizes with sub-linear growth.
     """
 
     def __init__(
@@ -22,6 +25,7 @@ class GpuTimePredictor:
         batch_slope: float = 0.35,
         max_buckets: int = 256,
         max_step_up_ratio: float = 2.0,
+        fixed_overhead_fraction: float = 0.4,
     ) -> None:
         if not math.isfinite(initial_ms) or initial_ms <= 0:
             raise ValueError(
@@ -39,14 +43,26 @@ class GpuTimePredictor:
             raise ValueError(
                 f"max_step_up_ratio must be >= 1 and finite, got {max_step_up_ratio!r}"
             )
+        if not math.isfinite(fixed_overhead_fraction) or not (
+            0.0 <= fixed_overhead_fraction <= 1.0
+        ):
+            raise ValueError(
+                "fixed_overhead_fraction must be in [0, 1], "
+                f"got {fixed_overhead_fraction!r}"
+            )
 
         self.initial_ms = float(initial_ms)
         self.ema_alpha = float(ema_alpha)
         self.batch_slope = float(batch_slope)
         self.max_buckets = int(max_buckets)
         self.max_step_up_ratio = float(max_step_up_ratio)
+        self.fixed_overhead_fraction = float(fixed_overhead_fraction)
         self._estimates: dict[tuple[int, int], float] = {}
         self._counts: dict[tuple[int, int], int] = {}
+        self._clamped_first: set[tuple[int, int]] = set()
+
+    def _batch_scale(self, batch_size: int) -> float:
+        return 1.0 + self.batch_slope * (batch_size - 1)
 
     def observe(self, batch_size: int, num_steps: int, elapsed_ms: float) -> None:
         """Record one completed action batch duration in milliseconds."""
@@ -62,19 +78,53 @@ class GpuTimePredictor:
         if prev is None:
             # Clamp single-batch cold-start spikes such as lazy CUDA graph capture.
             baseline = self.predict_ms(batch_size, num_steps)
-            sample = min(float(elapsed_ms), baseline * self.max_step_up_ratio)
+            cap = baseline * self.max_step_up_ratio
+            clamped = float(elapsed_ms) > cap
+            sample = cap if clamped else float(elapsed_ms)
             if len(self._estimates) >= self.max_buckets:
                 oldest = next(iter(self._estimates))
                 self._estimates.pop(oldest, None)
                 self._counts.pop(oldest, None)
+                self._clamped_first.discard(oldest)
             self._estimates[key] = sample
             self._counts[key] = 1
+            if clamped:
+                self._clamped_first.add(key)
         else:
-            sample = min(float(elapsed_ms), prev * self.max_step_up_ratio)
-            self._estimates[key] = (
-                self.ema_alpha * sample + (1.0 - self.ema_alpha) * prev
-            )
+            cap = prev * self.max_step_up_ratio
+            clamped = float(elapsed_ms) > cap
+            sample = cap if clamped else float(elapsed_ms)
+            if key in self._clamped_first and not clamped:
+                # Replace the cold-start placeholder immediately on the first steady sample.
+                self._estimates[key] = sample
+                self._clamped_first.discard(key)
+            else:
+                self._estimates[key] = (
+                    self.ema_alpha * sample + (1.0 - self.ema_alpha) * prev
+                )
             self._counts[key] = self._counts.get(key, 0) + 1
+
+    def _fit_affine_step_model(self) -> tuple[float, float] | None:
+        """Fit batch-1 ``(prefix_ms, step_ms)`` across distinct observed step counts."""
+        by_steps: dict[int, list[float]] = {}
+        for (bs, s), ms in self._estimates.items():
+            # Prefer exact batch-1 observations; otherwise normalize by batch scale.
+            by_steps.setdefault(s, []).append(ms / self._batch_scale(bs))
+        if len(by_steps) < 2:
+            return None
+        points = sorted((float(s), sum(vs) / len(vs)) for s, vs in by_steps.items())
+        n = len(points)
+        mean_x = sum(x for x, _ in points) / n
+        mean_y = sum(y for _, y in points) / n
+        var_x = sum((x - mean_x) ** 2 for x, _ in points)
+        if var_x <= 0.0:
+            return None
+        cov_xy = sum((x - mean_x) * (y - mean_y) for x, y in points)
+        step_ms = max(0.0, cov_xy / var_x)
+        prefix_ms = max(0.0, mean_y - step_ms * mean_x)
+        if prefix_ms == 0.0 and step_ms == 0.0:
+            return None
+        return prefix_ms, step_ms
 
     def predict_ms(self, batch_size: int, num_steps: int) -> float:
         """Return predicted GPU time in ms for a batch of size and step count."""
@@ -84,10 +134,23 @@ class GpuTimePredictor:
         if direct is not None:
             return direct
         if not self._estimates:
-            scale = 1.0 + self.batch_slope * (bs - 1)
-            return self.initial_ms * scale
+            return self.initial_ms * self._batch_scale(bs)
 
-        # Pick the closest observed bucket by relative step and batch distance.
+        # If this exact step count was observed at another batch size, scale by batch size.
+        same_step_keys = [k for k in self._estimates if k[1] == steps]
+        if same_step_keys:
+            ref_bs, _ = min(same_step_keys, key=lambda k: abs(k[0] - bs))
+            ref_ms = self._estimates[(ref_bs, steps)]
+            bs_ratio = self._batch_scale(bs) / self._batch_scale(ref_bs)
+            return max(1e-3, ref_ms * bs_ratio)
+
+        # If 2+ step counts were observed, use the fitted affine VLA latency model.
+        affine = self._fit_affine_step_model()
+        if affine is not None:
+            prefix_ms, step_ms = affine
+            return max(1e-3, (prefix_ms + step_ms * steps) * self._batch_scale(bs))
+
+        # Single observed step count: damped affine scaling preserves fixed vision/prefix cost.
         best_key = min(
             self._estimates,
             key=lambda k: (
@@ -98,10 +161,10 @@ class GpuTimePredictor:
         )
         ref_bs, ref_steps = best_key
         ref_ms = self._estimates[best_key]
-        step_ratio = steps / ref_steps
-        bs_ratio = (1.0 + self.batch_slope * (bs - 1)) / (
-            1.0 + self.batch_slope * (ref_bs - 1)
-        )
+        step_ratio = self.fixed_overhead_fraction + (
+            1.0 - self.fixed_overhead_fraction
+        ) * (steps / ref_steps)
+        bs_ratio = self._batch_scale(bs) / self._batch_scale(ref_bs)
         return max(1e-3, ref_ms * step_ratio * bs_ratio)
 
     def bucket_count(self, batch_size: int, num_steps: int) -> int:

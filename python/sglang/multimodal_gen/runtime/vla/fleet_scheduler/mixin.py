@@ -39,6 +39,7 @@ class ActionFleetSchedulerMixin:
         )
         self._fleet_sequence = 0
         self._fleet_arrivals: dict[int, tuple[float, int]] = {}
+        self._fleet_hold_wait_s: float | None = None
 
     def _fleet_scheduler_enabled(self) -> bool:
         if hasattr(self, "_fleet_config"):
@@ -135,6 +136,7 @@ class ActionFleetSchedulerMixin:
             "indices": list(decision.selected_indices),
             "expired": list(decision.expired_indices),
             "hold": decision.hold_for_batch,
+            "hold_wait_s": decision.hold_wait_s,
         }
 
     def _drop_expired_fleet_requests(
@@ -204,6 +206,7 @@ class ActionFleetSchedulerMixin:
         return self.receiver is not None
 
     def _get_next_fleet_action_batch(self) -> list[tuple[bytes | None, Any]] | None:
+        self._fleet_hold_wait_s = None
         if not self.waiting_queue:
             return None
         packet: dict[str, Any] | None = None
@@ -232,6 +235,7 @@ class ActionFleetSchedulerMixin:
 
         self._drop_expired_fleet_requests(expired)
         if not selected:
+            self._fleet_hold_wait_s = packet.get("hold_wait_s")
             return None
 
         if isinstance(selected[0][1], Req):

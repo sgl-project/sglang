@@ -1668,7 +1668,14 @@ class Scheduler(
                     and not self._inflight_finalizes
                 ):
                     release_wait_s = release_cache_if_idle()
-                if self.waiting_queue and self._dynamic_batching_enabled():
+                if (
+                    self._fleet_scheduler_enabled()
+                    and hasattr(self, "_fleet_hold_wait_s")
+                    and self._fleet_hold_wait_s is not None
+                ):
+                    if self._fleet_hold_wait_s > 0:
+                        self._wait_idle(self._fleet_hold_wait_s)
+                elif self.waiting_queue and self._dynamic_batching_enabled():
                     oldest_ts = self.waiting_queue[0][2]
                     elapsed_ms = (time.monotonic() - oldest_ts) * 1000.0
                     remaining_ms = max(0, self._batching_delay_s * 1000.0 - elapsed_ms)
