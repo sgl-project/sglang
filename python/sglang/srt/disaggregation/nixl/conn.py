@@ -1622,6 +1622,24 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 )
 
                 reqs_to_be_processed = list(room_transfer_infos.values())
+                if (
+                    self.enable_staging
+                    and staging_strategy is not None
+                    and not self.is_mla_backend
+                    and not self.is_hybrid_mla_backend
+                ):
+                    non_dummy_reqs = [
+                        req for req in reqs_to_be_processed if not req.is_dummy
+                    ]
+                    if len(non_dummy_reqs) > 1 and any(
+                        (info := self.decode_kv_args_table.get(req.agent_name))
+                        is not None
+                        and info.decode_tp_size != self.attn_tp_size
+                        and (info.staging_base_ptr != 0 or info.staging_total_size != 0)
+                        for req in non_dummy_reqs
+                    ):
+                        if kv_chunk.completed_peers is None:
+                            kv_chunk.completed_peers = set()
                 # Sent after the loop, one pack-buffer window at a time.
                 dcp_reqs = []
 
@@ -1635,6 +1653,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     assert room == req.room
                     if req.is_dummy:
                         continue
+                    peer_id = req.agent_name
+                    if (
+                        kv_chunk.completed_peers is not None
+                        and peer_id in kv_chunk.completed_peers
+                    ):
+                        continue
 
                     assert req.agent_name in self.decode_kv_args_table
                     dst_info = self.decode_kv_args_table[req.agent_name]
@@ -1644,6 +1668,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     if dst_info.layout_error:
                         raise ValueError(dst_info.layout_error)
                     decode_tp_size = dst_info.decode_tp_size
+                    dcp_pending = False
                     if self.kv_shard_state_peer_only:
                         # Every prefill rank checks, not only the state peer:
                         # a decode that cannot pair would otherwise finish
@@ -1723,6 +1748,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         if kv_handles is None:
                             if is_dcp_transfer:
                                 dcp_reqs.append(req)
+                                dcp_pending = True
                             elif (
                                 self.is_mla_backend
                                 or self.is_hybrid_mla_backend
@@ -1811,6 +1837,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                             dst_info.decode_tp_rank
                         ):
                             # KV pages only; the peer sends state and aux.
+                            if not dcp_pending and kv_chunk.completed_peers is not None:
+                                kv_chunk.completed_peers.add(peer_id)
                             continue
                         if kv_chunk.state_indices:
                             state_xfer_handles = self.maybe_send_extra(
@@ -1843,6 +1871,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                     req.dst_aux_index,
                                 )
                             )
+
+                    if not dcp_pending and kv_chunk.completed_peers is not None:
+                        kv_chunk.completed_peers.add(peer_id)
 
                 if dcp_reqs and not staging_deferred:
                     if not self._send_kvcache_dcp_windows(
