@@ -31,7 +31,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
 )
 from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
-from sglang.srt.mem_cache.common import match_kv_cache
+from sglang.srt.mem_cache.common import checkpoint_kv_cache, match_kv_cache
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -743,7 +743,14 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
                 match_prefix(cold, forked).device_prefix_len, interval
             )
 
-    def _l1_only_points_run(self, *, l1_only: bool, unpublished: bool = False):
+    def _l1_only_points_run(
+        self,
+        *,
+        l1_only: bool,
+        unpublished: bool = False,
+        chunked: bool = False,
+        yield_pages: int = 0,
+    ):
         """Publish a prompt with grid interior points through tail-only L3
         backups; return (SWA keys stored, cold full-prompt hit, cold fork hit,
         interval)."""
@@ -765,7 +772,7 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
             envs.SGLANG_SWA_INTERIOR_POINTS_L1_ONLY.override(l1_only),
             envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.override(unpublished),
             envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(unpublished),
-            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
+            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(0 if chunked else interval),
         ):
             req, _ = self._make_inflight_req(
                 cache, allocator, req_to_token_pool, prompt, allocated=True
@@ -773,6 +780,14 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
             if unpublished:
                 req.extend_end = 5 * wp
                 cache.advance_unpublished_req(req)
+            if chunked:
+                for chunk_end in range(interval, len(prompt), interval):
+                    req.extend_end = chunk_end
+                    checkpoint_kv_cache(req, cache)
+            if yield_pages:
+                req.extend_end = interval + yield_pages * page
+                with cache.keeping_checkpoint_window():
+                    checkpoint_kv_cache(req, cache)
             req.extend_end = len(prompt)
             finish_req(cache, req, len(prompt))
             self._drain_buffer_writes(cache)
@@ -796,7 +811,8 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
                 return match_prefix(cold, seq).device_prefix_len
 
             full = cold_hit(prompt)
-            fork = cold_hit(prompt[: interval + wp // 2] + self._make_seq(90_000, 1))
+            fork_at = interval + yield_pages * page
+            fork = cold_hit(prompt[: fork_at + wp // 2] + self._make_seq(90_000, 1))
         return stored, full, fork, interval, len(prompt)
 
     @requires_hicache
@@ -807,18 +823,28 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         points' windows are stored and the fork restores from L3."""
         if not self.cfg.has_swa:
             self.skipTest("needs a sliding window")
-        for unpublished in (False, True):
-            with self.subTest(unpublished=unpublished):
+        for unpublished, chunked in ((False, False), (True, False), (False, True)):
+            with self.subTest(unpublished=unpublished, chunked=chunked):
                 base_stored, base_full, base_fork, interval, n = (
-                    self._l1_only_points_run(l1_only=False, unpublished=unpublished)
+                    self._l1_only_points_run(
+                        l1_only=False, unpublished=unpublished, chunked=chunked
+                    )
                 )
                 l1_stored, l1_full, l1_fork, _, _ = self._l1_only_points_run(
-                    l1_only=True, unpublished=unpublished
+                    l1_only=True, unpublished=unpublished, chunked=chunked
                 )
                 self.assertLess(l1_stored, base_stored)
                 self.assertEqual(l1_full, base_full)
                 self.assertGreaterEqual(base_fork, interval)
                 self.assertLess(l1_fork, interval)
+        page = self.cfg.page_size
+        sw_pages = (self.cfg.sliding_window_size + page - 1) // page
+        yield_pages = max(1, sw_pages // 2)
+        _, kept_full, kept_fork, interval, _ = self._l1_only_points_run(
+            l1_only=True, yield_pages=yield_pages
+        )
+        self.assertEqual(kept_full, base_full)
+        self.assertGreaterEqual(kept_fork, interval + yield_pages * page)
 
     @requires_hicache
     @requires_swa

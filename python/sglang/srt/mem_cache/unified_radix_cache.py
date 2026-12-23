@@ -353,6 +353,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # request's tree insert keeps the L3 backup off its bootstrap path).
         self._defer_backups = False
         self._deferred_publish_end: Optional[int] = None
+        self._checkpoint_keeps_window = False
         # Inside `_l1_only_insert`: the radix-key length the insert ends at; the
         # BackupKV node ending there is recorded in `_l1_only_nodes`, whose
         # backups write no SWA window (SGLANG_SWA_INTERIOR_POINTS_L1_ONLY).
@@ -1944,8 +1945,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     if above_branch:
                         positions = sorted(set(positions) | {branch_end})
         deferred_end = self._deferred_publish_end if self._defer_backups else None
-        l1_only = envs.SGLANG_SWA_INTERIOR_POINTS_L1_ONLY.get() and (
-            bool(positions) or deferred_end is not None
+        l1_only = envs.SGLANG_SWA_INTERIOR_POINTS_L1_ONLY.get() and bool(
+            self.window_slots()
         )
         window = (
             max(
@@ -1955,7 +1956,14 @@ class UnifiedRadixCache(BasePrefixCache):
             if l1_only
             else 0
         )
-        end = up_to if deferred_end is None else deferred_end
+        if deferred_end is not None:
+            end = deferred_end
+        elif self._checkpoint_keeps_window:
+            end = up_to
+        else:
+            end = max(
+                up_to, len(req.origin_input_ids) // self.page_size * self.page_size
+            )
         with self._branch_frontier(min(above_branch) if above_branch else None):
             for position in positions:
                 # Release retained rows below this point's window before
@@ -1986,7 +1994,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     )
         if positions and self.metrics_collector is not None:
             self.metrics_collector.increment_swa_interior_resume_points(len(positions))
-        if l1_only and deferred_end is not None and end - up_to >= window:
+        if l1_only and end - up_to >= window:
             kwargs["l1_only"] = True
         effective_up_to = (
             min(up_to, req.bidir_prefix_len) if req.bidir_prefix_len >= 0 else up_to
@@ -2028,6 +2036,15 @@ class UnifiedRadixCache(BasePrefixCache):
         """The node ends at a device-only interior resume point: its L3 backup
         writes Full KV only."""
         return node_id in self._l1_only_nodes
+
+    @contextmanager
+    def keeping_checkpoint_window(self):
+        saved = self._checkpoint_keeps_window
+        self._checkpoint_keeps_window = True
+        try:
+            yield
+        finally:
+            self._checkpoint_keeps_window = saved
 
     @contextmanager
     def _deferring_backups(self, publish_end: int):
