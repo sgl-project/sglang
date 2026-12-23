@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 import triton
 
+from sglang.kernels.jit.utils.tlx_runtime import tlx_missing
 from sglang.kernels.ops.attention.aiter_unified_page_table import (
     scatter_ragged_to_page_table_kernel,
     scatter_req_to_token_to_page_table_kernel,
@@ -47,6 +48,7 @@ from sglang.srt.speculative.spec_utils import (
     draft_kv_indices_used_len,
 )
 from sglang.srt.utils import (
+    get_device_core_count,
     is_gfx95_supported,
     is_gfx1250_supported,
     print_info_once,
@@ -126,7 +128,15 @@ try:
     from sglang.kernels.ops.attention import muse_verify_fly_gfx1250
 except ImportError:
     muse_verify_fly_gfx1250 = None
+try:
+    from sglang.kernels.ops.attention import muse_extend_tlx
+except ImportError as e:
+    if not tlx_missing(e):
+        raise
+    muse_extend_tlx = None
 
+# Imports TLX only on first use, inside muse_verify_tlx.available().
+from sglang.kernels.ops.attention import muse_verify_tlx
 from sglang.kernels.ops.attention.dcp_kernels import (
     compact_dcp_verify_token_table_to_ragged,
     create_mla_kv_page_table_for_dcp,
@@ -137,6 +147,7 @@ from sglang.kernels.ops.attention.gqa_verify_splitkv_2kv import (
     pick_splits_v2,
 )
 from sglang.kernels.ops.attention.merge_state import merge_state_triton
+from sglang.kernels.ops.attention.mla_qk_prep import concat_and_cast_mha_k_triton
 from sglang.kernels.ops.attention.swa_verify_splitkv import (
     muse_decode_splitkv,
     swa_verify_splitkv,
@@ -187,6 +198,42 @@ logger = logging.getLogger(__name__)
 # Use aiter mla persist design for fp8-kv cache
 _use_mla_ps_kernel = get_bool_env_var("SGLANG_AITER_MLA_PERSIST", "True")
 
+# Measured on gfx950 (bf16 KV, 16 heads): 2, 4 and 8 splits keep every row bitwise
+# equal at any batch size. 8, the largest, keeps long-KV decode parallel at small
+# batches. An empirical property of aiter's split-KV kernel (aiter 285579b62 and
+# 581579ab51); test_aiter_mla_decode_deterministic.py rechecks it on gfx950.
+_DETERMINISTIC_MLA_KV_SPLITS = 8
+
+
+def _check_deterministic_mla_decode(
+    *,
+    num_head: int,
+    kernel_num_head_padded: int,
+    input_dtype: torch.dtype,
+    kv_cache_dtype: torch.dtype,
+) -> None:
+    """Startup check for MLA decode with the fixed split count in deterministic mode."""
+    if kernel_num_head_padded != 16:
+        # Measured on gfx950: with fixed splits the split-KV kernel is batch-invariant
+        # at 16 heads; at 32 and 128 heads rows still change with the batch.
+        raise ValueError(
+            "Deterministic inference runs aiter MLA decode only with 16 attention "
+            f"heads per GPU (after padding), but there are {num_head} per GPU. Use "
+            "--decode-attention-backend triton, or a TP size without DP attention "
+            "that gives 16 or fewer heads per GPU."
+        )
+    if kv_cache_dtype != torch.bfloat16 or input_dtype != torch.bfloat16:
+        # The resolved dtypes: --kv-cache-dtype auto takes an FP8-KV checkpoint's or
+        # follows --dtype; fp8 MLA decode may dispatch to Gluon or the persistent
+        # kernel, and only bf16 activations with a bf16 cache were verified.
+        raise ValueError(
+            "Deterministic inference runs aiter MLA decode only with bf16 activations "
+            f"and a bf16 KV cache, but they resolved to {input_dtype} and "
+            f"{kv_cache_dtype}. Use --dtype bfloat16 with --kv-cache-dtype bf16 (or "
+            "auto on a checkpoint without an FP8 KV cache), or "
+            "--decode-attention-backend triton."
+        )
+
 
 # Use fp8 prefill only on gfx95
 def _muse_gfx95_like() -> bool:
@@ -206,8 +253,41 @@ _use_fp8_prefill_attn = (
     get_bool_env_var("SGLANG_AITER_FP8_PREFILL_ATTN", "True") and is_gfx95_supported()
 )
 
+# MHA prefill over a cached prefix on gfx1250: gather the latent straight into the
+# compute dtype and build K with one Triton kernel instead of cast + contiguous +
+# torch.cat.
+_use_mla_prefix_fused_k = (
+    get_bool_env_var("SGLANG_AITER_MLA_PREFIX_FUSED_K", "False")
+    and is_gfx1250_supported()
+)
+
+# On top of the fused prefix K path: FP8 q/k/v into the gfx1250 ASM FP8 varlen
+# FMHA (hd192x128) from ROCm/aiter#7375. Older aiter runs a different FP8 kernel
+# for the same call, so the backend checks for it at init.
+_use_gfx1250_fp8_prefill_attn = (
+    get_bool_env_var("SGLANG_AITER_GFX1250_FP8_PREFILL_ATTN", "False")
+    and _use_mla_prefix_fused_k
+)
+
+
+def _check_gfx1250_fp8_prefill_attn_aiter() -> None:
+    import aiter.ops.mha as aiter_mha
+
+    if not hasattr(aiter_mha, "fmha_fwd_fp8_varlen_asm"):
+        raise RuntimeError(
+            "SGLANG_AITER_GFX1250_FP8_PREFILL_ATTN=1 needs an aiter build with "
+            "ROCm/aiter#7375 (fmha_fwd_fp8_varlen_asm)."
+        )
+
+
 # Max qlen limitation of the asm ps kernels to handle q with bf16 dtype
 _MLA_ASM_PS_MAX_QLEN = 4
+
+# gfx1250 page-64 asm MLA decode KV splits: by default the power of two at or
+# below (2/3 CUs) / bs, capped at 8; tuned on 96 CUs at 9k context.
+_GFX1250_ASM_MLA_SPLIT_CU_SHARE = (2, 3)
+_GFX1250_ASM_MLA_MAX_AUTO_SPLITS = 8
+_GFX1250_ASM_MLA_MAX_SPLITS = 16
 
 # (query head count -> query lengths) at which aiter's scheduler treats the
 # count as native, on gfx950 with an fp8 query and KV. None means any length.
@@ -258,6 +338,10 @@ intra_batch_mode = True if _use_mla_ps_kernel else False
 
 # Muse Spark extend: FP8 Q on full layers from this many query tokens.
 _MUSE_EXTEND_FP8_MIN_Q = 256
+_USE_TLX_PAGED_DECODE = envs.SGLANG_USE_TLX_PAGED_DECODE.get() and is_gfx95_supported()
+# MI350X, sliding-window layers: tlx.ops.paged_attention_decode is ~0.95x the incumbent at 1-2 rows, even at 4, 1.2-4.9x
+# from 8 rows. On full-context layers aiter is faster from 16 rows, so they keep it.
+_TLX_PAGED_DECODE_MIN_ROWS = 4
 # Full-layer GQA-folded verify (when the two-KV-head kernel is off): batch
 # floor, splits, BN, warps. 12 x 20K-120K contexts: 166 us vs 238 us for the 3D path.
 _MUSE_VERIFY_FULL_GQA = (8, 64, 64, 4)
@@ -425,14 +509,24 @@ def _muse_verify_attention(
     if sliding_window != 0:
         return False
     if (
+        "full_tlx" in kernels
+        and muse_verify_tlx.available()
+        and muse_verify_tlx.applies(q, k, v, block_table)
+    ):
+        if ("tlx", num_seqs) not in _muse_verify_v2_logged:
+            _muse_verify_v2_logged.add(("tlx", num_seqs))
+            logger.info("Muse verify TLX full layers: num_seqs=%d", num_seqs)
+        muse_verify_tlx.muse_verify_tlx(
+            q, k, v, out, seqused_k, block_table, softmax_scale, k_descale, v_descale
+        )
+        return True
+    if (
         "full_fly" in kernels
         and gqa_verify_flydsl is not None
         and num_kv_heads in (2, 4)
         and k.stride() == v.stride()
     ):
-        balanced = "full_fly_bal" in kernels and use_balanced_full(
-            num_seqs, num_kv_heads
-        )
+        balanced = "full_fly_bal" in kernels and use_balanced_full(num_seqs)
         if ("fly", num_seqs) not in _muse_verify_v2_logged:
             _muse_verify_v2_logged.add(("fly", num_seqs))
             logger.info(
@@ -752,6 +846,8 @@ class AiterAttnBackend(AttentionBackend):
     # declare here to avoid CI failure in test_aiter_fp8_q_unified_attention.py
     use_mla_auto_kv_splits: bool = False
     use_aiter_triton_mla_decode: bool = False
+    deterministic_mla_kv_splits: Optional[int] = None
+    gfx1250_mla_asm_decode: bool = False
 
     # Set in __init__; declared here for tests that build the backend without it
     # (test_aiter_fp8_kv_scales_paths.py).
@@ -785,6 +881,18 @@ class AiterAttnBackend(AttentionBackend):
         self.is_multimodal = model_runner.model_config.is_multimodal
         self.num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.speculative_num_steps = get_spec().speculative_num_steps
+        # DSpark verify never has a custom_mask (block verification on or off).
+        # Cache this so the CUDA-graph verify path uses None at both capture and
+        # replay (see below).
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        _spec = get_spec()
+        self._dspark_verify = bool(
+            _spec is not None
+            and SpeculativeAlgorithm.from_string(
+                _spec.speculative_algorithm
+            ).is_dspark()
+        )
         self.topk = topk
         self.num_head = (
             model_runner.model_config.num_attention_heads // get_parallel().attn_tp_size
@@ -862,6 +970,8 @@ class AiterAttnBackend(AttentionBackend):
         self.use_fp8_prefill_attn = (
             _use_fp8_prefill_attn and self.fp8_prefill_num_head is not None
         )
+        if _use_gfx1250_fp8_prefill_attn and self.use_mla:
+            _check_gfx1250_fp8_prefill_attn_aiter()
         # Padding is only offered at GQA ratio 1, so the kv side takes the same
         # delta and the ratio the PS metadata is built for stays put.
         self.fp8_prefill_num_kv_head = self.num_kv_head + (
@@ -920,6 +1030,7 @@ class AiterAttnBackend(AttentionBackend):
         self.runner_ids = model_runner.runner_ids
         self.max_kv_len = self.req_to_token_pool.row_width
         self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size
+        self.gfx1250_mla_asm_decode = self._init_gfx1250_mla_asm_decode(model_runner)
 
         # sliding window attention. Resolve the SWA pool rather than reading it
         # straight off the active pool: a frozen-KV MTP draft worker's active
@@ -967,6 +1078,19 @@ class AiterAttnBackend(AttentionBackend):
         # sizes the launch, and 1 selects a non-causal mask), so every call gets the
         # same value, one that covers any extend: at most one chunk.
         self.deterministic_prefill_max_q = None
+        # Deterministic mode: MLA decode gets a fixed KV split count, since aiter's own
+        # pick follows the batch size and total KV length. Not under speculative
+        # decoding, where deterministic mode keeps the target off aiter decode and a
+        # draft on aiter keeps aiter's own splits.
+        self.deterministic_mla_kv_splits = (
+            _DETERMINISTIC_MLA_KV_SPLITS
+            if get_exec().deterministic.enable_deterministic_inference
+            and get_spec().speculative_algorithm is None
+            else None
+        )
+        if self.deterministic_mla_kv_splits is not None:
+            # Chosen once here, so normal-mode decode runs main's lookup unchanged.
+            self._kernel_num_kv_splits = self._fixed_kernel_num_kv_splits
         if get_exec().deterministic.enable_deterministic_inference:
             self._reject_deterministic_fp8_kv_prefill(
                 getattr(model_runner, "prefill_attention_backend_str", None),
@@ -1076,23 +1200,22 @@ class AiterAttnBackend(AttentionBackend):
         self.muse_extend_gluon = (
             self.muse_extend_fp8_q
             and muse_extend_attention is not None
-            and _muse_gfx95_like()
+            and is_gfx95_supported()
             and envs.SGLANG_ROCM_MUSE_EXTEND_GLUON.get()
         )
         self._muse_extend_fp8_logged = False
+        self._muse_extend_tlx_logged = False
         # sliding-layer extend on the Gluon kernel's window variant (FP8 Q like the full layers)
         self.muse_extend_swa_gluon = (
             bool(self.muse_extend_gluon)
             and envs.SGLANG_ROCM_MUSE_EXTEND_SWA_GLUON.get()
         )
-        # gfx1250: Triton port of the Gluon extend for full and sliding layers
-        # (SGLANG_ROCM_MUSE_GFX1250_EXTEND=1).
+        # gfx1250: Triton port of the Gluon extend for full and sliding layers.
         self.muse_extend_gfx1250 = (
             self.muse_extend_fp8_q
             and muse_extend_attention_gfx1250 is not None
-            and os.environ.get("SGLANG_ROCM_MUSE_GFX1250_EXTEND", "0") == "1"
-            and "gfx1250"
-            in torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
+            and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND.get()
+            and is_gfx1250_supported()
         )
         self.muse_extend_fly_gfx1250 = (
             self.muse_extend_gfx1250
@@ -1105,6 +1228,15 @@ class AiterAttnBackend(AttentionBackend):
             and muse_extend_attention_fly is not None
             and envs.SGLANG_ROCM_MUSE_EXTEND_FLYDSL.get()
         )
+        # full layers on the TLX extend kernel (ahead of FlyDSL)
+        self.muse_extend_tlx = (
+            bool(self.muse_extend_gluon)
+            and muse_extend_tlx is not None
+            and envs.SGLANG_ROCM_MUSE_EXTEND_TLX.get()
+        )
+        # gfx950-only kernels: on gfx1250 the FlyDSL compiles stall decode graph capture,
+        # and the vendored TLX decode targets gfx950
+        gfx950_only_verify = ("full_fly", "full_tlx", "full_fly_bal", "swa_fly")
         self.muse_verify_kernels = frozenset(
             name
             for name, env in (
@@ -1113,11 +1245,15 @@ class AiterAttnBackend(AttentionBackend):
                 ("full_v2", envs.SGLANG_ROCM_MUSE_VERIFY_FULL_V2),
                 ("full_v2_fp8", envs.SGLANG_ROCM_MUSE_VERIFY_FP8),
                 ("full_fly", envs.SGLANG_ROCM_MUSE_VERIFY_FLYDSL),
+                ("full_tlx", envs.SGLANG_ROCM_MUSE_VERIFY_TLX),
                 ("full_fly_bal", envs.SGLANG_ROCM_MUSE_VERIFY_BALANCED),
                 ("swa_fly", envs.SGLANG_ROCM_MUSE_VERIFY_SWA_FLYDSL),
                 ("full_gqa", envs.SGLANG_ROCM_MUSE_VERIFY_FULL_GQA),
             )
-            if self.use_muse_attention_paths and self._use_unified_verify and env.get()
+            if self.use_muse_attention_paths
+            and self._use_unified_verify
+            and env.get()
+            and (name not in gfx950_only_verify or is_gfx95_supported())
         )
         if self.use_muse_attention_paths:
             logger.info(
@@ -1232,6 +1368,20 @@ class AiterAttnBackend(AttentionBackend):
                 _use_mla_ps_kernel = False
                 fast_mode = False
                 intra_batch_mode = False
+            # The persistent kernel's work split follows the batch (and aiter swaps it
+            # for the split-KV kernel above a batch size), so deterministic mode runs
+            # the split-KV kernel with a fixed split count.
+            if self.deterministic_mla_kv_splits is not None:
+                if may_run_mla_decode:
+                    _check_deterministic_mla_decode(
+                        num_head=self.num_head,
+                        kernel_num_head_padded=self.mla_kernel_num_head_padded,
+                        input_dtype=self.input_dtype,
+                        kv_cache_dtype=self.kv_cache_dtype,
+                    )
+                _use_mla_ps_kernel = False
+                fast_mode = False
+                intra_batch_mode = False
             # Batches on SGLANG_AITER_MLA_DECODE_BACKEND=triton do not read
             # SGLANG_AITER_MLA_GLUON or SGLANG_AITER_MLA_PERSIST.
             if is_gfx1250_supported():
@@ -1242,6 +1392,9 @@ class AiterAttnBackend(AttentionBackend):
                         f"enabled (page size {self.page_size}, kernel block "
                         f"size {triton_mla_block_size(self.page_size)})"
                         if self.use_aiter_triton_mla_decode
+                        else "disabled (SGLANG_AITER_MLA_DECODE_BACKEND=asm "
+                        "selects the page-64 ASM MLA decode)"
+                        if self.gfx1250_mla_asm_decode
                         else "disabled (SGLANG_AITER_MLA_DECODE_BACKEND resolved "
                         f"to {self.mla_decode_backend!r}; auto picks triton "
                         "with bf16 activations, no DCP, qk_rope_head_dim > 0)"
@@ -1410,7 +1563,10 @@ class AiterAttnBackend(AttentionBackend):
 
         Matches main's ``_use_mla_ps_kernel and dcp_world_size <= 1`` when ASM
         is off. DCP ASM needs the same buffers with fast_mode scheduling.
+        The gfx1250 ASM decode builds its own page table and needs neither.
         """
+        if self.gfx1250_mla_asm_decode:
+            return False
         return (_use_mla_ps_kernel and self.dcp_world_size <= 1) or (
             self.use_mla_dcp_asm and self.dcp_world_size > 1
         )
@@ -2071,11 +2227,20 @@ class AiterAttnBackend(AttentionBackend):
             and self.muse_extend_gluon
             and muse_extend_applies(q_u, k_paged)
         ):
+            use_tlx = self.muse_extend_tlx and not swa_gluon
             extend = (
-                muse_extend_attention_fly
+                muse_extend_tlx.muse_extend_attention_tlx
+                if use_tlx
+                else muse_extend_attention_fly
                 if self.muse_extend_fly and not swa_gluon
                 else muse_extend_attention
             )
+            if use_tlx and not self._muse_extend_tlx_logged:
+                self._muse_extend_tlx_logged = True
+                logger.info(
+                    "Muse extend TLX full layers (lazy rescale: %s)",
+                    muse_extend_tlx.WAVE_LOCAL_VOTE,
+                )
             extend(
                 q_u,
                 k_paged,
@@ -2411,6 +2576,10 @@ class AiterAttnBackend(AttentionBackend):
         if self.use_mla_auto_kv_splits:
             return None
         return self.forward_metadata.num_kv_splits
+
+    def _fixed_kernel_num_kv_splits(self) -> Optional[int]:
+        """Deterministic mode's `_kernel_num_kv_splits`: the fixed split count."""
+        return self.deterministic_mla_kv_splits
 
     def _forward_mla_decode(
         self,
@@ -2757,6 +2926,70 @@ class AiterAttnBackend(AttentionBackend):
             return_lse=True,
         )
         return merge_state_triton(out_a, lse_a, out_b, lse_b.view(n_rows, num_heads))
+
+    def _mla_prefix_fused_k_applies(self, qk_rope_head_dim: int) -> bool:
+        # NoPE MLA (BailingMoeV3 use_mla_nope) has no rope tail, which
+        # concat_and_cast_mha_k_triton cannot take; the torch.cat path below can.
+        return _use_mla_prefix_fused_k and qk_rope_head_dim > 0
+
+    def _mla_prefix_fp8_fmha_applies(self, layer: RadixAttention) -> bool:
+        # The gfx1250 ASM FP8 varlen FMHA only covers hd192x128.
+        return (
+            _use_gfx1250_fp8_prefill_attn
+            and layer.qk_head_dim == 192
+            and layer.v_head_dim == 128
+        )
+
+    def _mla_prefix_attn_fused(
+        self,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        kv_indices: torch.Tensor,
+        qk_nope_head_dim: int,
+    ) -> torch.Tensor:
+        """MHA prefill over the cached latent at ``kv_indices`` (prefix + chunk)."""
+        use_fp8_fmha = self._mla_prefix_fp8_fmha_applies(layer)
+        kvc, k_pe = self.kv_layers.read(layer.layer_id).read_mla(
+            layer, kv_indices, q.dtype
+        )
+        kv = layer.kv_b_proj(kvc)[0].view(
+            -1, layer.tp_k_head_num, qk_nope_head_dim + layer.v_head_dim
+        )
+        k_nope, v = torch.split(kv, [qk_nope_head_dim, layer.v_head_dim], dim=-1)
+        k = kv.new_empty(
+            (kv.shape[0], kv.shape[1], layer.qk_head_dim),
+            dtype=fp8_dtype if use_fp8_fmha else kv.dtype,
+        )
+        concat_and_cast_mha_k_triton(k, k_nope, k_pe)
+        md = self.forward_metadata
+        if use_fp8_fmha:
+            # Unit scales, as in mla_fp8_prefill_attn on gfx950.
+            o = flash_attn_varlen_fp8_pertensor_func(
+                q.to(fp8_dtype),
+                k,
+                v.to(fp8_dtype),
+                self.q_scale,
+                self.k_scale,
+                self.v_scale,
+                md.qo_indptr,
+                md.kv_indptr,
+                md.max_q_len,
+                md.batch_max_kv_len,
+                softmax_scale=layer.scaling,
+                causal=True,
+            )
+            return o.to(q.dtype)
+        return flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            md.qo_indptr,
+            md.kv_indptr,
+            md.max_q_len,
+            md.batch_max_kv_len,
+            softmax_scale=layer.scaling,
+            causal=True,
+        )
 
     def mla_fp8_prefill_attn(
         self,
@@ -3109,6 +3342,10 @@ class AiterAttnBackend(AttentionBackend):
                         page_size=self.page_size,
                     )
                     triton_mla_seqused_k = forward_batch.seq_lens[:bs].to(torch.int32)
+                elif self.gfx1250_mla_asm_decode:
+                    self._build_asm_mla_page_table(
+                        forward_batch.req_pool_indices, forward_batch.seq_lens, bs
+                    )
                 elif self._use_mla_decode_persist_metadata():
                     metadata_fast_mode, metadata_intra_batch_mode = (
                         self._mla_decode_metadata_modes()
@@ -4118,6 +4355,8 @@ class AiterAttnBackend(AttentionBackend):
                     triton_mla_tables[:, : tables.shape[1]].copy_(tables)
                     triton_mla_seqused_k = self.cuda_graph_triton_mla_seqused_k[:bs]
                     triton_mla_seqused_k.copy_(seq_lens[:bs])
+                elif self.gfx1250_mla_asm_decode:
+                    self._build_asm_mla_page_table(req_pool_indices, seq_lens, bs)
                 elif self._use_mla_decode_persist_metadata():
                     metadata_fast_mode, metadata_intra_batch_mode = (
                         self._mla_decode_metadata_modes()
@@ -4386,10 +4625,17 @@ class AiterAttnBackend(AttentionBackend):
                         verify_seqlen_k_i32=verify_seqlen_k_i32,
                     )
                 else:
-                    custom_mask = self.cuda_graph_custom_mask
-                    custom_mask[: spec_info.custom_mask.shape[0]] = (
-                        spec_info.custom_mask
-                    )
+                    # Key the mask on config, not the per-call tensor: the capture
+                    # dummy is non-None but the real DSpark verify mask is
+                    # None, so keying off the tensor would bake USE_CUSTOM_MASK=True
+                    # at capture and read a stale buffer at replay. Both None here.
+                    if self._dspark_verify or spec_info.custom_mask is None:
+                        custom_mask = None
+                    else:
+                        custom_mask = self.cuda_graph_custom_mask
+                        custom_mask[: spec_info.custom_mask.shape[0]] = (
+                            spec_info.custom_mask
+                        )
                     seq_mask_len = max_q_len * (seq_lens + max_q_len)
                     mask_indptr = self.mask_indptr[: bs + 1]
                     mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len, dim=0)
@@ -4956,17 +5202,32 @@ class AiterAttnBackend(AttentionBackend):
                             causal=True,
                         )
                     return output
-                elif layer.qk_head_dim != (kv_lora_rank + qk_rope_head_dim):
-                    K_Buffer = torch.index_select(K_Buffer, 0, kv_indices)
-                    kvc, k_pe = torch.split(
-                        K_Buffer, [kv_lora_rank, qk_rope_head_dim], dim=-1
+                elif layer.qk_head_dim != (
+                    kv_lora_rank + qk_rope_head_dim
+                ) and self._mla_prefix_fused_k_applies(qk_rope_head_dim):
+                    assert (
+                        forward_batch.extend_prefix_lens.shape
+                        == forward_batch.extend_seq_lens.shape
                     )
+                    return self._mla_prefix_attn_fused(
+                        q, layer, kv_indices, qk_nope_head_dim
+                    )
+                elif layer.qk_head_dim != (kv_lora_rank + qk_rope_head_dim):
+                    if self.gfx1250_mla_asm_decode:
+                        kvc, k_pe = self.token_to_kv_pool.gather_kv_latent(
+                            layer.layer_id, kv_indices, q.dtype
+                        )
+                    else:
+                        K_Buffer = torch.index_select(K_Buffer, 0, kv_indices)
+                        kvc, k_pe = torch.split(
+                            K_Buffer, [kv_lora_rank, qk_rope_head_dim], dim=-1
+                        )
 
-                    if self.kv_cache_dtype == fp8_dtype:
-                        dtype = q.dtype
+                        if self.kv_cache_dtype == fp8_dtype:
+                            dtype = q.dtype
 
-                        kvc = kvc.to(dtype)
-                        k_pe = k_pe.to(dtype)
+                            kvc = kvc.to(dtype)
+                            k_pe = k_pe.to(dtype)
 
                     if (
                         self.use_fp8_prefill_attn
@@ -5025,6 +5286,12 @@ class AiterAttnBackend(AttentionBackend):
                         )
 
                 else:
+                    if self.gfx1250_mla_asm_decode:
+                        # mla_prefill_fwd reads the pool as token-major rows.
+                        raise RuntimeError(
+                            "Absorbed MLA extend is not supported with "
+                            "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250"
+                        )
                     if self.head_pad_mode == "zero":
                         # 12 heads/rank (Kimi-K3 TP8): zero-pad q to 16 heads,
                         # run the aiter MLA prefill kernel, slice 12 back.
@@ -5805,6 +6072,239 @@ class AiterAttnBackend(AttentionBackend):
 
             return o.view(-1, layer.tp_q_head_num * layer.head_dim)
 
+    def _init_gfx1250_mla_asm_decode(self, model_runner) -> bool:
+        """State for aiter's non-persistent page-64 asm MLA decode on gfx1250.
+
+        On exactly when the pool is seg-packed (SGLANG_AITER_MLA_DECODE_BACKEND=asm
+        on gfx1250 without DCP): the paged Gluon and Triton decode kernels read
+        token-major pages, so nothing can fall back once the pool has that layout.
+        """
+        if not getattr(self.token_to_kv_pool, "mla_seg_page_layout", False):
+            if (
+                is_gfx1250_supported()
+                and self.use_mla
+                and self.mla_decode_backend == "asm"
+                and self.dcp_world_size <= 1
+            ):
+                raise ValueError(
+                    "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 needs the "
+                    "seg-packed MLA KV pool, which "
+                    f"{type(self.token_to_kv_pool).__name__} does not provide."
+                )
+            return False
+        from aiter.ops.triton.fusions.fused_kv_cache import (
+            fused_qk_rope_cat_and_cache_mla,
+        )
+
+        if (
+            "seg_page_size"
+            not in inspect.signature(fused_qk_rope_cat_and_cache_mla).parameters
+        ):
+            raise RuntimeError(
+                "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 needs an aiter "
+                "build with "
+                "ROCm/aiter#7133 (seg_page_size in fused_qk_rope_cat_and_cache_mla)."
+            )
+        if not (
+            is_gfx1250_supported()
+            and self.use_mla
+            and self.dcp_world_size <= 1
+            and self.page_size == 64
+            and self.num_head in (8, 16, 32, 64, 128)
+            and get_spec().speculative_algorithm is None
+            and model_runner.sliding_window_size is None
+        ):
+            raise ValueError(
+                "SGLANG_AITER_MLA_DECODE_BACKEND=asm: aiter's gfx1250 asm MLA decode "
+                "needs one CP rank, page size 64, 8/16/32/64/128 heads per rank "
+                f"and no speculative decoding; got num_head={self.num_head} "
+                f"page_size={self.page_size} dcp={self.dcp_world_size}"
+            )
+        from sglang.kernels.ops.kvcache.mla_seg_buffer import (
+            build_mla_page_table,
+            quant_pad_mla_q,
+        )
+
+        self._asm_mla_build_page_table = build_mla_page_table
+        self._asm_mla_quant_pad_q = quant_pad_mla_q
+        max_reqs, max_tokens = self.req_to_token.shape
+        max_pages = -(-max_tokens // self.page_size)
+        dev = self.device
+        self.asm_mla_kv_indptr = torch.zeros(
+            max_reqs + 1, dtype=torch.int32, device=dev
+        )
+        self.asm_mla_kv_indices = torch.zeros(
+            max_reqs * max_pages, dtype=torch.int32, device=dev
+        )
+        self.asm_mla_last_page_len = torch.ones(max_reqs, dtype=torch.int32, device=dev)
+        self.asm_mla_qo_indptr = torch.arange(
+            max_reqs + 1, dtype=torch.int32, device=dev
+        )
+        self.asm_mla_kv_scale_one = torch.ones(1, dtype=torch.float32, device=dev)
+        self.asm_mla_q_scale = (
+            None
+            if self.token_to_kv_pool.mla_asm_dynamic_q
+            else self.asm_mla_kv_scale_one
+        )
+        self.asm_mla_cu_num = get_device_core_count(model_runner.gpu_id)
+        self.asm_mla_fixed_splits = envs.SGLANG_AITER_MLA_GFX1250_ASM_SPLITS.get()
+        # Allocated here, not on first use: a first use under graph capture
+        # would leave the tensor unwritten for later eager forwards.
+        self.asm_mla_split_indptr = {
+            s: torch.arange(0, (max_reqs + 1) * s, s, dtype=torch.int32, device=dev)
+            for s in range(1, _GFX1250_ASM_MLA_MAX_SPLITS + 1)
+        }
+        logger.info(
+            "aiter MLA decode: gfx1250 non-persistent asm, %d heads, %d CUs",
+            self.num_head,
+            self.asm_mla_cu_num,
+        )
+        return True
+
+    def _build_asm_mla_page_table(
+        self, req_pool_indices: torch.Tensor, seq_lens: torch.Tensor, bs: int
+    ) -> None:
+        self._asm_mla_build_page_table(
+            self.req_to_token,
+            req_pool_indices[:bs],
+            seq_lens[:bs],
+            self.page_size,
+            self.asm_mla_kv_indptr,
+            self.asm_mla_kv_indices,
+            self.asm_mla_last_page_len,
+        )
+
+    def _asm_mla_num_kv_splits(self, bs: int) -> int:
+        if self.asm_mla_fixed_splits > 0:
+            return min(_GFX1250_ASM_MLA_MAX_SPLITS, self.asm_mla_fixed_splits)
+        num, den = _GFX1250_ASM_MLA_SPLIT_CU_SHARE
+        target = (self.asm_mla_cu_num * num // den) // max(bs, 1)
+        if target < 1:
+            return 1
+        return min(_GFX1250_ASM_MLA_MAX_AUTO_SPLITS, 1 << (target.bit_length() - 1))
+
+    def _forward_gfx1250_asm_mla_decode(
+        self,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        sinks,
+    ) -> torch.Tensor:
+        soft_cap = (
+            float(layer.logit_cap or 0.0)
+            if getattr(layer, "logit_capping_method", None) == "tanh"
+            else 0.0
+        )
+        if (
+            sinks is not None
+            or forward_batch.spec_info is not None
+            or soft_cap != 0
+            or layer.qk_head_dim != 576
+            or layer.v_head_dim != 512
+        ):
+            raise ValueError(
+                "gfx1250 asm MLA decode supports plain causal MLA only "
+                "(no sinks, soft cap or speculative decoding)"
+            )
+        bs = forward_batch.batch_size
+        num_heads = layer.tp_q_head_num
+        if q.dtype == fp8_dtype:
+            # Already rotated, cast and padded by the fused rope kernel.
+            q_fp8, q_scale = q, self.asm_mla_q_scale
+        else:
+            q_fp8, q_scale = self._asm_mla_quant_pad_q(
+                q.view(bs, num_heads, layer.qk_head_dim),
+                fp8_dtype,
+                self.asm_mla_q_scale,
+            )
+        # K is divided by k_scale before it is written to the cache.
+        if layer.k_scale is not None and layer.k_scale_float != 1.0:
+            kv_scale = layer.k_scale.reshape(1).float()
+        else:
+            kv_scale = self.asm_mla_kv_scale_one
+        splits = self._asm_mla_num_kv_splits(bs)
+        kv_buffer = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+        o = q.new_empty((bs, num_heads, layer.v_head_dim), dtype=self.input_dtype)
+        mla_decode_fwd(
+            q_fp8,
+            kv_buffer.view(-1, self.page_size, 1, layer.qk_head_dim),
+            o,
+            self.asm_mla_qo_indptr[: bs + 1],
+            self.asm_mla_kv_indptr[: bs + 1],
+            self.asm_mla_kv_indices,
+            self.asm_mla_last_page_len[:bs],
+            1,
+            page_size=self.page_size,
+            nhead_kv=1,
+            sm_scale=layer.scaling,
+            num_kv_splits=splits,
+            num_kv_splits_indptr=self.asm_mla_split_indptr[splits][: bs + 1],
+            q_scale=q_scale,
+            kv_scale=kv_scale,
+        )
+        return o.view(bs, num_heads * layer.v_head_dim)
+
+    def _forward_decode_tlx(
+        self,
+        q,
+        k_cache,
+        v_cache,
+        o,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        page_table: torch.Tensor,
+        window: int,
+        max_context_len: int,
+        k_descale,
+        v_descale,
+    ) -> bool:
+        """One-token decode of a sliding-window layer on tlx.ops.paged_attention_decode into ``o``, with the
+        attention output's norm-gate folded in when the model offers it; False when the kernel does not apply."""
+        rows = q.shape[0]
+        if not (
+            rows >= _TLX_PAGED_DECODE_MIN_ROWS
+            and self.forward_metadata.max_q_len == 1
+            and self.page_size == 16
+            and self.kv_cache_dtype == fp8_dtype
+            and q.dtype == torch.bfloat16
+            and not layer.logit_cap
+        ):
+            return False
+        from sglang.kernels.ops.attention.tlx import (
+            NORM_GATE,
+            paged_attention_decode,
+            paged_attention_decode_supported,
+        )
+
+        q3 = q.view(rows, layer.tp_q_head_num, layer.qk_head_dim)
+        kc = k_cache.view(-1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim)
+        vc = v_cache.view(-1, self.page_size, layer.tp_v_head_num, layer.v_head_dim)
+        if not paged_attention_decode_supported(q3, kc, vc, page_table):
+            return False
+        gate = NORM_GATE.gate
+        if gate is not None and not (
+            layer.v_head_dim == 64
+            and gate.shape == (rows, layer.tp_q_head_num * layer.v_head_dim)
+        ):
+            gate = None
+        paged_attention_decode(
+            q3,
+            kc,
+            vc,
+            o.view(rows, layer.tp_q_head_num, layer.v_head_dim),
+            forward_batch.seq_lens,
+            page_table,
+            layer.scaling,
+            window,
+            max_context_len,
+            k_descale,
+            v_descale,
+            out_gate=gate,
+            out_norm_eps=NORM_GATE.eps,
+        )
+        NORM_GATE.done = gate is not None
+        return True
+
     def forward_decode(
         self,
         q: torch.Tensor,
@@ -5815,7 +6315,10 @@ class AiterAttnBackend(AttentionBackend):
         save_kv_cache=True,
         sinks=None,
     ):
-        q = q.reshape(-1, layer.tp_q_head_num * layer.qk_head_dim)
+        # fp8 Q here is the fused rope kernel's padded asm-decode input; a
+        # reshape would copy it out of its padded rows.
+        if not (self.gfx1250_mla_asm_decode and q.dtype == fp8_dtype):
+            q = q.reshape(-1, layer.tp_q_head_num * layer.qk_head_dim)
 
         k_descale = None
         v_descale = None
@@ -5906,6 +6409,9 @@ class AiterAttnBackend(AttentionBackend):
                 )
 
         if self.use_mla:
+            if self.gfx1250_mla_asm_decode:
+                o = self._forward_gfx1250_asm_mla_decode(q, layer, forward_batch, sinks)
+                return o.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
             if self.dcp_world_size > 1 and not forward_batch.forward_mode.is_idle():
                 k_buffer = self.kv_layers.read(layer.layer_id).key()
                 return self._forward_decode_dcp(q, k_buffer, layer, k_descale)
@@ -5974,6 +6480,26 @@ class AiterAttnBackend(AttentionBackend):
                         block_table=page_table,
                         k_descale=k_descale,
                         v_descale=v_descale,
+                    )
+                ):
+                    return o
+                if (
+                    _USE_TLX_PAGED_DECODE
+                    and window_size != (-1, -1)
+                    and self.use_muse_attention_paths
+                    and sinks is None
+                    and self._forward_decode_tlx(
+                        q,
+                        k_cache,
+                        v_cache,
+                        o,
+                        layer,
+                        forward_batch,
+                        page_table,
+                        window_size[0] + 1,
+                        batch_max_kv_len,
+                        k_descale,
+                        v_descale,
                     )
                 ):
                     return o
