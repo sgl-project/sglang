@@ -76,11 +76,11 @@ def dispatch(monkeypatch, group):
     quant = Mock(side_effect=lambda q, *a, **kw: q)
     monkeypatch.setitem(sys.modules, "mindiesd", SimpleNamespace(quant_attention=quant))
     sdk = SimpleNamespace(
-        usp_attention=Mock(side_effect=lambda q, *a, **kw: q),
+        distributed_mxfp8_attention=Mock(side_effect=lambda q, *a, **kw: q),
         supports_mxfp8_usp_reuse=Mock(return_value=True),
-        MXFP8_USP_REUSE_ALGORITHM="B",
+        ParallelState=Mock(side_effect=SimpleNamespace),
     )
-    monkeypatch.setitem(sys.modules, "mindiesd.layers.usp", sdk)
+    monkeypatch.setitem(sys.modules, "mindiesd.parallel", sdk)
     return SimpleNamespace(sdk=sdk, vote=vote, quant=quant, exchange=exchange)
 
 
@@ -105,9 +105,10 @@ def test_reuse_requires_explicit_mxfp8_compute(precision):
 @pytest.mark.parametrize("config", [{}, {"comm_dtype": "none"}])
 def test_compute_alone_keeps_sglang_exchange(dispatch, qkv, precision, config):
     torch.testing.assert_close(run(qkv, {**config, "precision": precision}), qkv[0])
+    dispatch.sdk.ParallelState.assert_not_called()
     dispatch.sdk.supports_mxfp8_usp_reuse.assert_not_called()
     dispatch.vote.assert_not_called()
-    dispatch.sdk.usp_attention.assert_not_called()
+    dispatch.sdk.distributed_mxfp8_attention.assert_not_called()
     assert dispatch.exchange.call_count == 4
     assert dispatch.quant.called
 
@@ -122,20 +123,40 @@ def test_delegate_once_before_exchange(dispatch, group, qkv, rotation, chunk):
         softmax_scale=0.37,
         quant_config=SimpleNamespace(use_offline_qk_rotation=rotation == "offline"),
     )
-    dispatch.sdk.usp_attention.side_effect = lambda q, k, v, **kw: v
+    dispatch.sdk.distributed_mxfp8_attention.side_effect = lambda q, k, v, **kw: v
     torch.testing.assert_close(run(qkv, config, options=options), qkv[2])
     dispatch.quant.assert_not_called()
     dispatch.exchange.assert_not_called()
-    dispatch.sdk.usp_attention.assert_called_once()
-    args, kw = dispatch.sdk.usp_attention.call_args
+    dispatch.sdk.distributed_mxfp8_attention.assert_called_once()
+    args, kw = dispatch.sdk.distributed_mxfp8_attention.call_args
     assert all(x is y for x, y in zip(args, qkv, strict=True))
-    assert kw["ulysses_group"] is group
-    assert kw["backend"] == "quant_fa" and kw["layout"] == "BSND"
-    assert kw["comm_dtype"] == kw["precision"] == "mxfp8"
-    assert kw["comm_tensors"] == ("q", "k", "v")
+    dispatch.sdk.ParallelState.assert_called_once_with(group=group, quantized_comm=True)
+    state = kw["state"]
+    assert state.group is group and state.quantized_comm
+    assert dispatch.sdk.supports_mxfp8_usp_reuse.call_args.kwargs["state"] is state
+    assert set(kw) == {"state", "q_rot", "k_rot", "scale", "fia_head_chunk_size"}
     assert kw["q_rot"] is kw["k_rot"]
     assert (kw["q_rot"] is not None) == (rotation == "online")
     assert kw["scale"] == 0.37 and kw["fia_head_chunk_size"] == (chunk or None)
+
+
+def test_share_parallel_state_across_layers(dispatch, group, qkv):
+    for _ in range(2):
+        run(qkv, MX)
+    dispatch.sdk.ParallelState.assert_called_once_with(group=group, quantized_comm=True)
+    first, second = dispatch.sdk.distributed_mxfp8_attention.call_args_list
+    assert first.kwargs["state"] is second.kwargs["state"]
+    dispatch.vote.assert_called_once()
+
+
+def test_parallel_state_tracks_group_and_device(dispatch, group):
+    sdk = ascend_fa.AscendQuantAttention._usp_sdk
+    sdk(group, torch.device("cpu"))
+    sdk(group, torch.device("cpu:1"))
+    other = object()
+    sdk(other, torch.device("cpu:1"))
+    assert dispatch.sdk.ParallelState.call_count == 3
+    dispatch.sdk.ParallelState.assert_called_with(group=other, quantized_comm=True)
 
 
 @pytest.mark.parametrize(
@@ -145,7 +166,8 @@ def test_delegate_once_before_exchange(dispatch, group, qkv, rotation, chunk):
         "old",
         "old_probe",
         "old_signature",
-        "wrong_algorithm",
+        "missing_state",
+        "old_state",
         "shape",
         "peer",
     ],
@@ -153,15 +175,17 @@ def test_delegate_once_before_exchange(dispatch, group, qkv, rotation, chunk):
 def test_decline_before_exchange(monkeypatch, dispatch, group, qkv, mode):
     sdk = dispatch.sdk
     if mode == "missing":
-        monkeypatch.setitem(sys.modules, "mindiesd.layers.usp", None)
+        monkeypatch.setitem(sys.modules, "mindiesd.parallel", None)
     elif mode == "old":
         del sdk.supports_mxfp8_usp_reuse
     elif mode == "old_probe":
         sdk.supports_mxfp8_usp_reuse = lambda q, k, v: True
     elif mode == "old_signature":
-        sdk.usp_attention.__signature__ = signature(lambda q, k, v: q)
-    elif mode == "wrong_algorithm":
-        sdk.MXFP8_USP_REUSE_ALGORITHM = "A"
+        sdk.distributed_mxfp8_attention.__signature__ = signature(lambda q, k, v: q)
+    elif mode == "missing_state":
+        del sdk.ParallelState
+    elif mode == "old_state":
+        sdk.ParallelState = lambda *, group: None
     elif mode == "shape":
         sdk.supports_mxfp8_usp_reuse.return_value = False
 
@@ -174,23 +198,27 @@ def test_decline_before_exchange(monkeypatch, dispatch, group, qkv, mode):
     for _ in range(2):
         torch.testing.assert_close(run(qkv, MX), qkv[0])
     dispatch.vote.assert_called_once()
-    sdk.usp_attention.assert_not_called()
+    sdk.distributed_mxfp8_attention.assert_not_called()
     assert dispatch.exchange.call_count == 8
     assert dispatch.quant.called
 
 
-def test_capture_skips_even_a_warmed_vote(monkeypatch, dispatch, qkv):
+@pytest.mark.parametrize("mode", ["capture", "compile"])
+def test_graph_skips_even_a_warmed_vote(monkeypatch, dispatch, qkv, mode):
     run(qkv, MX)
-    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+    if mode == "capture":
+        monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+    else:
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     run(qkv, MX)
     dispatch.vote.assert_called_once()
-    dispatch.sdk.usp_attention.assert_called_once()
+    dispatch.sdk.distributed_mxfp8_attention.assert_called_once()
     assert dispatch.exchange.call_count == 4
 
 
 @pytest.mark.parametrize("fail", [True, False])
 def test_no_retry_on_collective_error_or_invalid_return(dispatch, qkv, fail):
-    dispatch.sdk.usp_attention.side_effect = (
+    dispatch.sdk.distributed_mxfp8_attention.side_effect = (
         RuntimeError("exchange failed") if fail else lambda *a, **kw: None
     )
     with pytest.raises(RuntimeError, match="exchange failed" if fail else "output"):
@@ -210,7 +238,7 @@ def test_native_does_not_load_mindiesd(monkeypatch, dispatch, qkv, config):
     )
     torch.testing.assert_close(run(qkv, config), qkv[0])
     dispatch.vote.assert_not_called()
-    dispatch.sdk.usp_attention.assert_not_called()
+    dispatch.sdk.distributed_mxfp8_attention.assert_not_called()
     assert dispatch.exchange.call_count == 4
 
 
@@ -230,5 +258,5 @@ def test_non_eligible_route_keeps_original_dispatch(monkeypatch, dispatch, qkv, 
         )
     run(qkv, MX, **kwargs)
     dispatch.vote.assert_not_called()
-    dispatch.sdk.usp_attention.assert_not_called()
+    dispatch.sdk.distributed_mxfp8_attention.assert_not_called()
     assert dispatch.quant.called

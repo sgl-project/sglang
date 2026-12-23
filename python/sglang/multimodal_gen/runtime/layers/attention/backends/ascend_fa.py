@@ -1,6 +1,6 @@
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from functools import cached_property
+from functools import lru_cache
 from importlib import import_module
 from inspect import signature
 from itertools import pairwise
@@ -818,33 +818,24 @@ class AscendQuantAttention:
         if any(t.shape[0] != query.shape[0] for t in (key, value)):
             raise ValueError("Q/K/V batch sizes or packed token counts must match")
 
-    def _usp_options(self, group, rotation):
-        return dict(
-            ulysses_group=group,
-            layout="BSND",
-            backend="quant_fa",
-            precision="mxfp8",
-            comm_dtype="mxfp8",
-            comm_tensors=("q", "k", "v"),
-            q_rot=rotation,
-            k_rot=rotation,
-            scale=self.softmax_scale,
-            fia_head_chunk_size=self.head_chunk_size or None,
-        )
-
-    @cached_property
-    def _usp_sdk(self):
-        # An SDK with quant_attention may lack the direct-reuse contract.
-        # Never substitute the generic dequantizing communication codec.
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _usp_sdk(group, device):
+        # Share the SDK's stream and failure tracking across layers. A new
+        # communicator or device must never inherit the previous binding.
         try:
-            sdk = import_module("mindiesd.layers.usp")
-            if sdk.MXFP8_USP_REUSE_ALGORITHM != "B":
-                return None
-            signature(sdk.supports_mxfp8_usp_reuse).bind(
-                None, None, None, ulysses_group=None
-            )
-            signature(sdk.usp_attention).bind(
-                None, None, None, **self._usp_options(None, None)
+            sdk = import_module("mindiesd.parallel")
+            state = sdk.ParallelState(group=group, quantized_comm=True)
+            signature(sdk.supports_mxfp8_usp_reuse).bind(None, None, None, state=state)
+            signature(sdk.distributed_mxfp8_attention).bind(
+                None,
+                None,
+                None,
+                state=state,
+                q_rot=None,
+                k_rot=None,
+                scale=None,
+                fia_head_chunk_size=None,
             )
         except (
             AttributeError,
@@ -854,8 +845,8 @@ class AscendQuantAttention:
             TypeError,
             ValueError,
         ):
-            return None
-        return sdk
+            return None, None
+        return sdk, state
 
     def forward_ulysses(self, query, key, value, group) -> torch.Tensor | None:
         from sglang.multimodal_gen.runtime.layers.usp import ulysses_group_agrees
@@ -867,9 +858,9 @@ class AscendQuantAttention:
         if callable(capture) and capture():
             return None
 
-        sdk = self._usp_sdk
+        sdk, state = self._usp_sdk(group, query.device)
         eligible = sdk is not None and sdk.supports_mxfp8_usp_reuse(
-            query, key, value, ulysses_group=group
+            query, key, value, state=state
         )
         # The SDK checks shard geometry and dtype. Keep rank-local capabilities
         # out of the key so all peers participate even when one SDK is older.
@@ -893,8 +884,15 @@ class AscendQuantAttention:
 
         self._validate_adapter_inputs(query, key, value, ndim=4)
         rotation = self._get_rotation(query)
-        output = sdk.usp_attention(
-            query, key, value, **self._usp_options(group, rotation)
+        output = sdk.distributed_mxfp8_attention(
+            query,
+            key,
+            value,
+            state=state,
+            q_rot=rotation,
+            k_rot=rotation,
+            scale=self.softmax_scale,
+            fia_head_chunk_size=self.head_chunk_size or None,
         )
         # The SDK may already have issued collectives. Never retry on failure.
         if (
@@ -908,7 +906,7 @@ class AscendQuantAttention:
             )
         logger.info_once(
             "USP backend=mindiesd precision=mxfp8 comm_dtype=mxfp8 "
-            "qkv_shape=%s reason=none exchange=reuse algorithm=B",
+            "qkv_shape=%s reason=none exchange=reuse",
             "x".join(map(str, query.shape)),
         )
         return output

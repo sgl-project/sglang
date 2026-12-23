@@ -1407,10 +1407,11 @@ default to no online rotation; explicitly enabling both is rejected.
 
 #### Opt into MXFP8 Q/K/V exchange
 
-For dense Ulysses self-attention on Ascend 950, use a MindIE-SD build that
-exposes `usp_attention`, `supports_mxfp8_usp_reuse`, and
-`MXFP8_USP_REUSE_ALGORITHM="B"` in `mindiesd.layers.usp`. Check those APIs on
-every rank. The `quant_attention` import check alone only verifies compute support.
+For dense Ulysses self-attention on Ascend 950, install the same MindIE-SD
+build on every rank. Direct reuse requires `ParallelState`,
+`supports_mxfp8_usp_reuse`, and `distributed_mxfp8_attention` from
+`mindiesd.parallel`. The `quant_attention` import check alone only verifies
+compute support.
 
 Add these options to a generation command with Ulysses degree greater than one
 and ring degree one.
@@ -1420,10 +1421,11 @@ and ring degree one.
 --attention-backend-config '{"precision":"mxfp8","comm_dtype":"mxfp8"}'
 ```
 
-The SDK exchanges packed Q/K/V and scales, reuses them for attention, and returns
-the local output shard at the input dtype. V groups split across ranks require
-an extra maximum reduction. Check for `exchange=reuse algorithm=B` in the log
-and measure latency on your topology.
+SGLang passes the existing Ulysses group to `ParallelState` with
+`quantized_comm=True`. The SDK exchanges packed Q/K/V and scales, reuses
+them for attention, and returns the local output shard at the input dtype.
+V blocks split across ranks require an extra maximum reduction. Check for
+`exchange=reuse` in the log and measure latency on your topology.
 
 Omit `comm_dtype` or set it to `none` to keep SGLang's original exchange.
 If any rank lacks direct reuse support, SGLang keeps that exchange and uses
