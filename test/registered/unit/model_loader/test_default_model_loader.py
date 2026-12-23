@@ -39,10 +39,14 @@ class TestDefaultCheckpointSelection(CustomTestCase):
             safetensors.torch.save_file({role + ".weight": torch.tensor([value])}, path)
             self.files.append(path)
         self.config = SimpleNamespace(
-            model_path=self.folder, revision=None, hf_config=SimpleNamespace()
+            model_path=self.folder,
+            revision=None,
+            hf_config=SimpleNamespace(),
+            is_draft_model=False,
         )
-        self.model = SimpleNamespace(
-            is_unused_checkpoint_weight=lambda name: not name.startswith("draft.")
+        self.model = torch.nn.Module()
+        self.model.is_unused_checkpoint_weight = lambda name: (
+            not name.startswith("draft.")
         )
         self.loader = DefaultModelLoader(
             LoadConfig(
