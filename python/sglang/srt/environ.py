@@ -685,8 +685,10 @@ class Envs:
     # the NCCL ring. Only taken when the group's communicator has a multicast
     # plane; off, or no such plane, keeps the NCCL all-gather.
     SGLANG_DSPARK_NVLINK_VOCAB_GATHER = EnvBool(True)
-    # Fewest target logits (bs * verify tokens * vocab) for that split;
-    # on GB300 at 2-8 ranks, vocab 129k-164k and block 5-8, all broke even below 36M.
+    # Split unseeded dense top-p accept sampling across DP-TP ranks once
+    # the number of target logits (bs * verify tokens * vocab) reaches this
+    # threshold. Deterministic inference keeps the full batch on each rank.
+    # On GB300 at 2-8 ranks, vocab 129k-164k and block 5-8, all broke even below 36M.
     SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS = EnvInt(36_000_000)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
     SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS = EnvInt(2)
@@ -1508,11 +1510,6 @@ class Envs:
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
 
     # ===================================================================
-    # MUSA
-    # ===================================================================
-    SGLANG_MUSA_FA3_FORCE_UPDATE_METADATA = EnvBool(False)
-
-    # ===================================================================
     # Quantization
     # ===================================================================
     SGLANG_INT4_WEIGHT = EnvBool(False)
@@ -2011,11 +2008,6 @@ class Envs:
     # RoPE cache
     # ===================================================================
     SGLANG_SPEC_EXPANSION_SAFETY_FACTOR = EnvInt(2)
-    # Tiled fused RoPE + KV-cache write (16 tokens x 8 q heads per program).
-    # Only used on gfx1250 (is_gfx1250_supported) for T >= 256, with fp32
-    # cos/sin, fp16/bf16/fp32 Q/K and neox layout; a no-op on every other arch.
-    # False forces the per-token kernel.
-    SGLANG_FUSED_ROPE_KV_TILED = EnvBool(True)
     SGLANG_ROPE_CACHE_FP32 = EnvBool(False)
     SGLANG_ROPE_CACHE_SAFETY_MARGIN = EnvInt(256)
     SGLANG_ROPE_CACHE_ALIGN = EnvInt(128)

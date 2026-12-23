@@ -5096,8 +5096,7 @@ class DeepseekV4AttnBackend(
         core_attn_metadata: DSV4AttnMetadata,
         attn_sink: torch.Tensor,
     ) -> torch.Tensor:
-        """_forward_prefill_sparse with an FP8 workspace and the SM90 Q8KV8 kernel;
-        SGLANG_DSV4_Q8KV8_PREFILL is a debug override on top of the CLI selection."""
+        """Sparse prefill with an FP8 workspace and the SM90 Q8KV8 kernel."""
 
         from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
             sparse_mla_q8kv8_prefill_fwd,
