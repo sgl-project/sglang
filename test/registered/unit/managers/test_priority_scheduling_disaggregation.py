@@ -349,9 +349,8 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
                 queue = self._new_queue(reqs)
                 queue.scheduler.enable_priority_scheduling = False
                 queue.scheduler.enable_hisparse = True
-                queue.preallocator.hisparse = True
                 queue.scheduler.enable_decode_hicache = False
-                queue.scheduler.hisparse_coordinator = SimpleNamespace(
+                queue.preallocator.hisparse = SimpleNamespace(
                     padded_buffer_size=4160,
                     spec_swap=SimpleNamespace(scratch_capacity=1024),
                 )
