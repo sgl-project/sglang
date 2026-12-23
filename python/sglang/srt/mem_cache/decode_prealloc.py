@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, Optional, Tuple
 
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.demand import (
@@ -48,11 +48,13 @@ class DecodePreallocator:
         reserve: int,
         *,
         bind_window_tails: bool,
+        logical_capacity: Optional[Callable[[], int]] = None,
     ):
         self.requests = requests
         self.allocator = allocator
         self.reserve = reserve
         self.bind_window_tails = bind_window_tails
+        self.logical_capacity = logical_capacity
 
     def input_capacity(self, full: int, window: Optional[int]) -> int:
         # A window allocated for the entire prompt also limits the input.
@@ -160,6 +162,9 @@ class DecodePreallocator:
                 f"state_slots={demand.state_slots}"
             )
         if fits is None:
+            # A host-backed logical pool can outgrow its device buffers.
+            if self.logical_capacity is not None:
+                capacity = self.logical_capacity()
             # Fixed pools compare raw input length, but charge reserved window pages.
             length = pre_alloc_fill_len(req)
             if length > capacity:

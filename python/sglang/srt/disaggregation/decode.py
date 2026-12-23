@@ -648,10 +648,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.pp_rank = parallel.pp_rank
         self.pp_size = parallel.pp_size
         self.num_reserved_decode_tokens = num_reserved_decode_tokens
+        worker = scheduler.tp_worker
         self.preallocator = DecodePreallocator(
             req_to_token_pool,
             token_to_kv_pool_allocator,
             num_reserved_decode_tokens,
+            logical_capacity=(
+                (lambda: worker.model_runner.max_token_pool_size)
+                if scheduler.enable_hisparse
+                else None
+            ),
             bind_window_tails=binds_window_tails(
                 self.token_to_kv_pool, token_to_kv_pool_allocator
             ),
@@ -689,7 +695,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if self.enable_staging:
             self.transfer_queue._init_staging_handler(self.kv_manager)
 
-        worker = scheduler.tp_worker
         self.max_total_num_tokens = self.preallocator.input_capacity(
             max_total_num_tokens,
             worker.model_runner.swa_max_total_num_tokens
@@ -1383,12 +1388,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def _check_if_req_exceed_kv_capacity(self, req: Req) -> bool:
         """Whether the request can never fit; one that cannot is finished."""
-        capacity = (
-            self.scheduler.tp_worker.model_runner.max_token_pool_size
-            if self.scheduler.enable_hisparse
-            else self.max_total_num_tokens
+        message = self.preallocator.ceiling_error(
+            req, capacity=self.max_total_num_tokens
         )
-        message = self.preallocator.ceiling_error(req, capacity=capacity)
         if message is not None:
             logger.error(message)
             prepare_abort(req, message, status_code=HTTPStatus.BAD_REQUEST)

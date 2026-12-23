@@ -595,7 +595,6 @@ class TestDecodeCeiling(CustomTestCase):
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
         queue.token_to_kv_pool_allocator = storage.allocator
         queue.req_to_token_pool = storage.requests
-        queue.num_reserved_decode_tokens = 0
         queue.max_total_num_tokens = 10**6
         queue.preallocator = DecodePreallocator(
             queue.req_to_token_pool,

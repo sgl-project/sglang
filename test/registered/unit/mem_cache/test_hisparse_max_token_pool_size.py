@@ -66,24 +66,21 @@ def _make_prealloc_queue(
     """Build a minimal DecodePreallocQueue for _check_if_req_exceed_kv_capacity."""
     queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
     queue.max_total_num_tokens = max_total_num_tokens
-    queue.num_reserved_decode_tokens = 0
     queue.token_to_kv_pool_allocator = separate_buffer_allocator_double(
         page_size=1, size_swa=10**9
     )
     # A request table without state slots: the ceiling prices tokens alone.
     queue.req_to_token_pool = SimpleNamespace(holds_state_slots=False)
 
+    model_runner = SimpleNamespace(max_token_pool_size=max_token_pool_size)
     queue.preallocator = DecodePreallocator(
         queue.req_to_token_pool,
         queue.token_to_kv_pool_allocator,
         0,
         bind_window_tails=False,
-    )
-    model_runner = SimpleNamespace(max_token_pool_size=max_token_pool_size)
-    tp_worker = SimpleNamespace(model_runner=model_runner)
-    queue.scheduler = SimpleNamespace(
-        enable_hisparse=enable_hisparse,
-        tp_worker=tp_worker,
+        logical_capacity=(lambda: model_runner.max_token_pool_size)
+        if enable_hisparse
+        else None,
     )
     queue.request_retirer = SimpleNamespace(retire_unadmitted=MagicMock())
     return queue
@@ -107,6 +104,22 @@ class TestCheckIfReqExceedKvCapacity(CustomTestCase):
     def setUp(self):
         super().setUp()
         enter_override(self, get_context().override_server_args())
+
+    def test_only_scalar_admission_reads_the_live_logical_limit(self):
+        """An allocator can settle the request without a token limit. When it
+        delegates, the logical pool may have changed since the previous request."""
+        queue = _make_prealloc_queue(
+            enable_hisparse=True, max_token_pool_size=128, max_total_num_tokens=64
+        )
+        capacity = MagicMock(side_effect=[128, 96])
+        queue.preallocator.logical_capacity = capacity
+        queue.token_to_kv_pool_allocator.prealloc_ceiling_fits = MagicMock(
+            side_effect=[True, False, None, None]
+        )
+        for i, rejected in enumerate((False, True, False, True)):
+            req = _make_req(str(i), prompt_len=128)
+            self.assertEqual(queue._check_if_req_exceed_kv_capacity(req), rejected)
+            self.assertEqual(capacity.call_count, max(0, i - 1))
 
     def test_hisparse_admits_beyond_device_pool_up_to_host_backed_size(self):
         """Core regression: request longer than device-only
