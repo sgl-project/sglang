@@ -313,11 +313,13 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     # insert; a finished request belongs in release_kv_cache.
     assert not req.finished(), f"checkpointing finished request {req.rid}"
     up_to = req.extend_end
-    if get_disagg().disaggregation_decode_radix_cache_prompt_only:
-        # As Req.owned_kv_len: the tree keeps only the prompt KV prefill sent. A
-        # retracted or rebootstrapped request resumes with its decode-computed
-        # output KV committed; inserting it would protect slots the finish frees.
-        up_to = min(up_to, len(req.origin_input_ids))
+    if (
+        get_disagg().disaggregation_decode_radix_cache_prompt_only
+        or get_serving().strip_thinking_cache
+    ):
+        # As Req.owned_kv_len: keep output KV out of the tree so finish can free
+        # it, while never shrinking below a prefix already locked in the tree.
+        up_to = min(up_to, max(len(req.origin_input_ids), req.kv.cache_protected_len))
     if not req.skip_radix_cache_insert:
         tree_cache.checkpoint(req, up_to=up_to)
     # The next extend resumes after this one, published or not.
