@@ -2337,6 +2337,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
             speculative_num_draft_tokens=speculative_num_draft_tokens,
         )
         if cuda_graph_bs is not None:
+            # cuda_graph_bs_decode and cuda_graph_config.decode.bs hold the same
+            # list; change and restore them together (`backup` is positional).
             # BS-aware adaptive spec may prune cuda_graph_bs to an empty list
             # for steps that no BS range uses (e.g. step=1). Disable graph
             # capture for those steps; restore in finally so subsequent steps
