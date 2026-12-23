@@ -6,6 +6,7 @@ export const config = {
   latencyPercentile: "P50",
 
   supportedHardware: ["h200", "gb300"],
+  runModes: ["python"],
 
   variants: [
     { id: "v1.3", label: "PPLX-Decider-v1.3", subtitle: "27B dense, 1 GPU" },
@@ -32,8 +33,8 @@ export const config = {
   -d '{"model":"{{MODEL_NAME}}","state":"My integration keeps failing with a 401 since we rotated our API key. Please help.","questions":{"team":{"type":"choice","instructions":"Which team should handle this request?","criteria":{"billing":"Charges and refunds","support":"Technical integration errors","sales":"Product questions"}},"urgent":{"type":"noul","instructions":"Is the customer blocked right now?"}}}'`,
 
   dockerImages: {
-    h200: "lmsysorg/sglang:dev",
-    gb300: "lmsysorg/sglang:dev",
+    h200: "lmsysorg/sglang-nightly:dev",
+    gb300: "lmsysorg/sglang-nightly:dev",
   },
 
   github: { cookbookModel: "perplexity-ai/pplx-decider-v1.3" },
