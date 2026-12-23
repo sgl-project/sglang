@@ -10,8 +10,11 @@ import torch
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_prefix_cache import window_sub_pool_of
 from sglang.srt.mem_cache.capacity import shares_memory
+from sglang.srt.mem_cache.common import RetractionBackup, page_align_floor
 from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator, pre_alloc_fill_len
+from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+from sglang.srt.mem_cache.kv_cache_builder import decode_retraction_max_tokens
 from sglang.srt.runtime_context import get_disagg
 from sglang.srt.utils import ceil_align
 from sglang.srt.utils.device import async_h2d
@@ -326,3 +329,113 @@ def _alloc_for_decode_prealloc_dsv4(
     return dsv4_unwrap_prealloc(
         kv_loc, req_to_token_pool, req, total_prefix_len, fill_len
     )
+
+
+def host_receive_reserve(
+    requests,
+    device_pool,
+    host_pool,
+    page_size: int,
+    *,
+    window: Optional[int] = None,
+    name=None,
+) -> int:
+    """Leave enough host space for one full retraction alongside a receive."""
+    reserved = decode_retraction_max_tokens(requests, device_pool)
+    if window is not None:
+        reserved = min(reserved, ceil_align(window + page_size - 1, page_size))
+    if host_pool.logical_size < reserved + page_size:
+        label = "Host pool" if window is None else f"Window host pool {name!r}"
+        raise ValueError(
+            f"{label} must hold a retraction and a receive page; "
+            "increase --hicache-size or --hicache-ratio"
+        )
+    return reserved
+
+
+def allocate_host_receive(
+    *, tree_cache, full_pool, full_reserve: int, window_entries, seq_len: int
+) -> Optional[RetractionBackup]:
+    """Allocate a full host destination and its windows in wire order.
+    Sidecars alias these allocations and always follow the window transfers.
+    """
+    page_size = full_pool.page_size
+    num_tokens = ceil_align(seq_len, page_size)
+    required_tokens = num_tokens + full_reserve
+    if full_pool.available_size() < required_tokens and not tree_cache.disable:
+        tree_cache.evict_host(required_tokens)
+    if full_pool.available_size() < required_tokens:
+        return None
+    # Each window receives the tail its own length keeps, as its prefill
+    # sends it: the transfer pairs pages by position.
+    window_num_tokens = {
+        name: num_tokens - page_align_floor(max(0, seq_len - window), page_size)
+        for name, _, _, window in window_entries
+    }
+    for name, host_pool, reserved, _ in window_entries:
+        required = window_num_tokens[name] + reserved
+        if host_pool.available_size() < required:
+            entry = tree_cache.host_pool_group.get_entry(name)
+            if entry.host_evict_fn is not None:
+                entry.host_evict_fn(required)
+        if host_pool.available_size() < required:
+            return None
+    if not _host_receive_keeps_reserve(
+        full_pool, full_reserve, window_entries, num_tokens, window_num_tokens
+    ):
+        return None
+    host_indices = full_pool.alloc(num_tokens)
+    if host_indices is None:
+        return None
+    indices_by_pool = {PoolName.KV: host_indices}
+    transfers = []
+    for name, host_pool, _, _ in window_entries:
+        window_host_indices = host_pool.alloc(window_num_tokens[name])
+        if window_host_indices is None:
+            full_pool.free(host_indices)
+            for transfer in transfers:
+                tree_cache.host_pool_group.free(
+                    transfer.host_indices, pool=transfer.name
+                )
+            return None
+        indices_by_pool[name] = window_host_indices
+        transfers.append(PoolTransfer(name=name, host_indices=window_host_indices))
+    return RetractionBackup(
+        host_indices=host_indices,
+        pool_transfers=transfers
+        + [
+            PoolTransfer(
+                name=spec.pool_name,
+                host_indices=indices_by_pool[spec.indices_from_pool],
+                indices_from_pool=spec.indices_from_pool,
+                hit_policy=spec.hit_policy,
+            )
+            for spec in tree_cache.sidecar_pool_specs
+            if num_tokens
+        ]
+        or None,
+    )
+
+
+def _host_receive_keeps_reserve(
+    full_pool,
+    full_reserve: int,
+    window_entries,
+    num_tokens: int,
+    window_num_tokens: Dict[str, int],
+) -> bool:
+    """Whether a complete retraction backup still fits after this receive.
+
+    Per-pool checks can count the same free bytes twice. In a shared
+    allocation, price the entire receive followed by every reserve.
+    """
+    domain = full_pool.shared_allocation_domain
+    if domain is None:
+        return True
+    receive = [(full_pool.pool_label, num_tokens)]
+    reserve = [(full_pool.pool_label, full_reserve)]
+    for name, host_pool, reserved, _ in window_entries:
+        if host_pool.shared_allocation_domain is domain:
+            receive.append((host_pool.pool_label, window_num_tokens[name]))
+            reserve.append((host_pool.pool_label, reserved))
+    return domain.can_fit_many_then(receive, reserve)
