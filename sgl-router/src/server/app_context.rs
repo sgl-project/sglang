@@ -224,6 +224,7 @@ impl AppContext {
                 id: "stub-model".into(),
                 tokenizer_path: Some("stub".into()),
                 disable_input_ids_forwarding: false,
+                disable_media_input_ids_forwarding: false,
                 tokenizer: Default::default(),
                 policy: crate::config::PolicyKind::RoundRobin,
                 decode_policy: Default::default(),

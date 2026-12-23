@@ -46,6 +46,7 @@ fn config() -> Config {
             id: MODEL.into(),
             tokenizer_path: Some("tests/fixtures/tiny_tokenizer.json".into()),
             disable_input_ids_forwarding: false,
+            disable_media_input_ids_forwarding: false,
             tokenizer: Default::default(),
             policy: PolicyKind::RoundRobin,
             decode_policy: Default::default(),
@@ -625,5 +626,171 @@ async fn qwen38_chat_lowers_to_generate() {
         assert_eq!(body["require_reasoning"], thinking);
         assert_eq!(body["sampling_params"]["skip_special_tokens"], false);
         assert_eq!(body["sampling_params"]["stop"], Value::Null);
+    }
+}
+
+fn minimax_image_config() -> (tempfile::TempDir, Config) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.model.tokenizer_path = Some(crate::common::minimax_m3::image_tokenizer(dir.path()));
+    (dir, cfg)
+}
+
+fn image_chat() -> Value {
+    json!({"model": MODEL, "messages": [
+        {"role": "user", "content": [
+            {"type": "text", "text": "what is this"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png", "detail": "high"}}
+        ]},
+        {"role": "assistant", "content": "a cat"},
+        {"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            {"type": "text", "text": "and this?"}
+        ]}
+    ]})
+}
+
+#[tokio::test]
+async fn image_chat_forwards_input_ids_unless_switched_off() {
+    let chat = image_chat();
+    let (_fp_dir, fp_cfg) = minimax_image_config();
+    let matching_fp = TokenizerRegistry::load_from_config(&fp_cfg)
+        .unwrap()
+        .chat_template_fingerprint(MODEL)
+        .expect("minimax fixture should have chat template fingerprint");
+    for (disable_ids, disable_image_ids, worker_supports, template_fp, outcome) in [
+        (false, false, true, Some(matching_fp.as_str()), "forwarded"),
+        (false, false, true, None, "ineligible_multimodal"),
+        (
+            false,
+            false,
+            true,
+            Some("mismatched-template-fingerprint"),
+            "ineligible_multimodal",
+        ),
+        (
+            false,
+            false,
+            false,
+            Some(matching_fp.as_str()),
+            "ineligible_multimodal",
+        ),
+        (
+            false,
+            true,
+            true,
+            Some(matching_fp.as_str()),
+            "ineligible_multimodal",
+        ),
+        (true, false, true, Some(matching_fp.as_str()), "disabled"),
+    ] {
+        let (_dir, mut cfg) = minimax_image_config();
+        cfg.model.disable_input_ids_forwarding = disable_ids;
+        cfg.model.disable_media_input_ids_forwarding = disable_image_ids;
+        let mock = MockWorker::start(vec![]).await;
+        let profile = EngineProfile {
+            supports_image_input_ids: worker_supports,
+            image_input_ids_template_fingerprint: template_fp.map(str::to_string),
+            ..WireProtocol::default().into()
+        };
+        let ctx = build_ctx_with_profile(mock.url.clone(), cfg, profile);
+        let image = ctx.preprocessor.tokenizers().media_token_ids()[0];
+        let ids = ctx
+            .preprocessor
+            .tokenizers()
+            .encode_chat(MODEL, &chat)
+            .unwrap();
+        assert_eq!(ids.iter().filter(|&&id| id == image).count(), 2);
+        assert_eq!(send(Arc::clone(&ctx), chat.clone()).await, StatusCode::OK);
+        let body = without_minted_rid(captured(&mock));
+        if outcome == "forwarded" {
+            assert_eq!(body["input_ids"], json!(ids));
+            let mut rest = body.clone();
+            rest.as_object_mut().unwrap().remove("input_ids");
+            assert_eq!(rest, chat);
+        } else {
+            assert_eq!(body, chat, "{outcome}");
+        }
+        let expected = format!(
+            r#"sgl_router_input_ids_forwarding_total{{model_id="{MODEL}",outcome="{outcome}"}} 1"#
+        );
+        let rendered = ctx.metrics.render();
+        assert!(
+            rendered.contains(&expected),
+            "missing {expected}; got:\n{rendered}"
+        );
+    }
+}
+
+async fn captured_eventually(mock: &MockWorker) -> Value {
+    for _ in 0..400 {
+        let body = mock.captured.lock().unwrap().last_body.clone();
+        if let Some(body) = body {
+            return serde_json::from_slice(&body).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("no request body captured");
+}
+
+#[tokio::test]
+async fn pd_prefill_and_decode_get_the_same_image_chat_body() {
+    for (prefill_supports, decode_supports, expect_ids) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        let prefill = MockWorker::start(vec![]).await;
+        let decode = MockWorker::start(vec![]).await;
+        let (_dir, cfg) = minimax_image_config();
+        let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
+        let registry = Arc::new(WorkerRegistry::default());
+        for (id, url, mode, bootstrap_port, supports_image_input_ids) in [
+            (
+                "p1",
+                &prefill.url,
+                WorkerMode::Prefill,
+                Some(8997),
+                prefill_supports,
+            ),
+            ("d1", &decode.url, WorkerMode::Decode, None, decode_supports),
+        ] {
+            let spec = WorkerSpec {
+                id: WorkerId(id.into()),
+                url: url.clone(),
+                mode,
+                model_ids: vec![ModelId(MODEL.into())],
+                bootstrap_port,
+                ..Default::default()
+            };
+            let profile = EngineProfile {
+                supports_image_input_ids,
+                image_input_ids_template_fingerprint: tokenizers.chat_template_fingerprint(MODEL),
+                ..WireProtocol::default().into()
+            };
+            registry.add_with_cb(spec, None, profile).unwrap();
+        }
+        let policies = Arc::new(build_registry_with_defaults(&cfg).unwrap());
+        let proxy = Arc::new(Proxy::new(Duration::from_secs(5)).unwrap());
+        let ctx = Arc::new(AppContext::new(cfg, tokenizers, proxy, registry, policies));
+        let chat = image_chat();
+        let ids = ctx
+            .preprocessor
+            .tokenizers()
+            .encode_chat(MODEL, &chat)
+            .unwrap();
+        assert_eq!(send(Arc::clone(&ctx), chat.clone()).await, StatusCode::OK);
+        let prefill_body = captured_eventually(&prefill).await;
+        let decode_body = captured_eventually(&decode).await;
+        assert_eq!(prefill_body, decode_body);
+        assert_eq!(prefill_body["messages"], chat["messages"]);
+        if expect_ids {
+            assert_eq!(prefill_body["input_ids"], json!(ids));
+        } else {
+            assert!(
+                prefill_body.get("input_ids").is_none(),
+                "must not inject image input_ids when P/D support is ({prefill_supports}, {decode_supports}): {prefill_body}"
+            );
+        }
     }
 }

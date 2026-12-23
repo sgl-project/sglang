@@ -274,6 +274,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # process shares its GPU with the scheduler); the other outcome is a 500.
     retry_on_cpu_after_gpu_oom = True
     prefer_tokenized_input = False
+    input_ids_modalities: frozenset[Modality] = frozenset()
     generates_input_ids_from_raw_prompt = False
     # Set by processors that already build input_ids from the request's own
     # tokens, so the retokenize-avoidance rebuild below has nothing to add.
@@ -859,16 +860,31 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         ):
             kwargs.setdefault("add_special_tokens", False)
 
-        return retry_on_cpu_after_gpu_oom(
-            lambda: self._call_processor(
-                processor, input_text, processor_device, kwargs
+        return self._call_with_cpu_fallback(
+            lambda device, kwargs: self._call_processor(
+                processor, input_text, device, kwargs
             ),
-            lambda: self._call_processor(
-                processor, input_text, "cpu", {**kwargs, "device": "cpu"}
-            ),
-            device=kwargs.get("device") if self.retry_on_cpu_after_gpu_oom else None,
+            processor_device=processor_device,
+            kwargs=kwargs,
             what=f"Multimodal preprocessing of {len(images) if images else 0} image(s)",
         )
+
+    def _image_processor_device(self, processor) -> Optional[str]:
+        return self._processor_call_device(processor, False)
+
+    def _call_with_cpu_fallback(self, call, *, processor_device, kwargs, what: str):
+        return retry_on_cpu_after_gpu_oom(
+            lambda: call(processor_device, kwargs),
+            lambda: call("cpu", {**kwargs, "device": "cpu"}),
+            device=kwargs.get("device") if self.retry_on_cpu_after_gpu_oom else None,
+            what=what,
+        )
+
+    def _call_image_processor(self, processor, processor_device, kwargs) -> dict:
+        with self._temporary_fast_processor_cuda_pool(processor_device):
+            result = processor.image_processor(**kwargs)
+            self._move_processor_output_to_cpu(result)
+        return result
 
     def _prompt_starts_with_added_bos(self, tokenizer, input_text) -> bool:
         # Avoid double BOS when the chat template already wrote one.
