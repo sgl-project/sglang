@@ -17,6 +17,7 @@ register_amd_ci(
     est_time=18000,
     suite="nightly-perf-test-8-gpu-amd-mi35x-deepseek-r1-mxfp4-ar-fusion",
     nightly=True,
+    disabled="MI35x perf runs only in nightly-benchmark-amd.yml (AgentX and fixed-length)",
 )
 
 

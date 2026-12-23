@@ -21,7 +21,10 @@ from sglang.test.test_utils import DEFAULT_URL_FOR_TEST, _parse_int_list_env
 
 # Register for AMD CI - MI35x GPT-OSS perf benchmark (~60 min for both sizes)
 register_amd_ci(
-    est_time=3600, suite="nightly-perf-test-8-gpu-amd-mi35x-gpt-oss", nightly=True
+    est_time=3600,
+    suite="nightly-perf-test-8-gpu-amd-mi35x-gpt-oss",
+    nightly=True,
+    disabled="MI35x perf runs only in nightly-benchmark-amd.yml (AgentX and fixed-length)",
 )
 
 RESULT_DIR = "performance_results_gpt_oss_mi35x"

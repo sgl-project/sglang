@@ -178,6 +178,9 @@ class TestQwen38Mxfp4MI35x(CustomTestCase):
         finally:
             kill_process_tree(process.pid)
 
+    @unittest.skip(
+        "MI35x perf runs only in nightly-benchmark-amd.yml (AgentX and fixed-length)"
+    )
     def test_b_serving_perf(self):
         """Serving benchmark for the configuration the accuracy phase gated."""
         if not self.accuracy_passed:
