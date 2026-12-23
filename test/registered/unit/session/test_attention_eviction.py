@@ -339,6 +339,27 @@ def test_dflash_eviction_verify_accept_clamps_at_max_tokens_and_stop():
     assert c.new_seq_lens.tolist() == [104, 202, 301, 401, 507]
     assert c.num_correct_drafts.tolist() == [7, 5, 1, 1, 6]
 
+    class Grammar:
+        current_token = 10
+        count = 0
+
+        def accept_token(self, token):
+            self.current_token = token
+            self.count += 1
+
+        def is_terminated(self):
+            return self.count == self.end
+
+        def rollback(self, count):
+            self.count -= count
+
+    grammar = reqs[0].grammar = Grammar()
+    for grammar.end, kept in ((1, 1), (2, 2), (6, 4)):
+        guarded = _cl(reqs, None, _ba(toks, lens, T([18, 26, 12, 12, 37]), pl), pl)
+        assert guarded.accept_lens.tolist() == [kept, 2, 1, 1, 7]
+        assert guarded.new_seq_lens[0].item() == 100 + kept
+        assert grammar.count == 0 and grammar.current_token == 10
+
     _dt = lambda fn: NS(decode=fn, eos_token_id=None, additional_stop_token_ids=None)
     sp_a = SP(max_new_tokens=10, stop_regex="^2")
     sp_a.stop_strs, sp_a.stop_regex_strs, sp_a.stop_regex_max_len = [], ["^2"], 1
