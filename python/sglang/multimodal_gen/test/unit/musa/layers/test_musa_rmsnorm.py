@@ -131,6 +131,22 @@ class TestRMSNorm:
         torch.testing.assert_close(out_musa, out_native, atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(res_out_musa, res_out_native, atol=1e-4, rtol=1e-4)
 
+    def test_text_encoder_rmsnorm_with_batched_residual(self):
+        """The Qwen3 text encoder uses SRT RMSNorm with [batch, tokens, hidden]."""
+        from sglang.srt.layers.layernorm import RMSNorm
+
+        norm = RMSNorm(256).to(self.device)
+        torch.manual_seed(SEED)
+        x = torch.randn(2, 8, 256, device=self.device)
+        residual = torch.randn_like(x)
+        expected, expected_residual = norm.forward_native(x, residual)
+
+        out, residual_out = norm.forward_musa(x, residual)
+        torch.testing.assert_close(out, expected, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(
+            residual_out, expected_residual, atol=1e-4, rtol=1e-4
+        )
+
     # --- Non-contiguous input ---
     def test_non_contiguous_input_no_residual(self):
         """forward_musa should handle non-contiguous inputs (makes them contiguous)."""

@@ -949,7 +949,13 @@ class RMSNorm(BaseFusedOp):
         if residual is not None:
             if post_residual_addition is not None:
                 residual = residual + post_residual_addition
-            fused_add_rmsnorm(x, residual, self.weight.data, self.variance_epsilon)
+            residual = residual.contiguous()
+            fused_add_rmsnorm(
+                x.flatten(0, -2),
+                residual.flatten(0, -2),
+                self.weight.data,
+                self.variance_epsilon,
+            )
             return x, residual
 
         out = nn.functional.rms_norm(
