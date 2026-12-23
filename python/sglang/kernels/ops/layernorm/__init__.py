@@ -71,7 +71,7 @@ register_op(
 register_op(
     "layernorm.mhc_mix_sinkhorn_sm103",
     KernelBackend.JIT,
-    capabilities=spec.CUDA_SM103_ONLY,
+    capabilities=spec.CUDA_SM100_OR_SM103,
     target="sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103:hc_mix_stats_sinkhorn_sm103",
 )
 
