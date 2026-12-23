@@ -655,6 +655,9 @@ class Req:
         self.metadata_buffer_index: int = -1
         self.resumable: bool = resumable
         self.return_logprob_len = None
+        # Stream guard: prefix_indices keeps the KV of the previous calls of the session.
+        self.stream_prefix_kept: bool = False
+        self.stream_touched: float = 0.0
 
     @property
     def seqlen(self):

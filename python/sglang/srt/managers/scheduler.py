@@ -583,6 +583,14 @@ class Scheduler(
 
         # stream guard
         self.stream_queue: Dict[str, Req] = {}
+        self.is_stream_guard = (
+            self.model_config.hf_config.architectures[0] == "Qwen3ForGuardModel"
+        )
+        # A session idle for this many seconds is closed and its KV is freed.
+        self.stream_session_ttl = float(
+            os.environ.get("SGLANG_GUARD_SESSION_TTL", "300")
+        )
+        self.stream_sweep_at = 0.0
 
         # Init request dispatcher
         self._request_dispatcher = TypeBasedDispatcher(
@@ -1221,6 +1229,11 @@ class Scheduler(
                     self.send_to_tokenizer.send_pyobj(output)
 
     def init_req_max_new_tokens(self, req):
+        if self.is_stream_guard:
+            # The answer is ready after one pass, whatever the client has asked for.
+            req.sampling_params.max_new_tokens = 1
+            return
+
         req.sampling_params.max_new_tokens = min(
             (
                 req.sampling_params.max_new_tokens
@@ -1230,7 +1243,60 @@ class Scheduler(
             self.max_req_len - len(req.origin_input_ids) - 1,
         )
 
+    def release_stream_prefix(self, req: Req):
+        """Free the kept KV of a session. Its next call recomputes the whole text."""
+        if req.stream_prefix_kept:
+            self.token_to_kv_pool_allocator.free(req.prefix_indices)
+            req.prefix_indices = []
+            req.stream_prefix_kept = False
+
+    def close_stream_session(self, req: Req):
+        """Forget a session and free its KV."""
+        self.release_stream_prefix(req)
+        if self.stream_queue.get(req.rid) is req:
+            del self.stream_queue[req.rid]
+
+    def sweep_stream_sessions(self):
+        """Close idle sessions: their clients never sent the closing call."""
+        now = time.monotonic()
+        if now < self.stream_sweep_at:
+            return
+        self.stream_sweep_at = now + min(5.0, self.stream_session_ttl / 2)
+        waiting = {req.rid for req in self.waiting_queue}
+        for rid, req in list(self.stream_queue.items()):
+            idle = now - req.stream_touched
+            if rid not in waiting and idle >= self.stream_session_ttl:
+                logger.info(f"Guard session closed after {idle:.0f}s idle. {rid=}")
+                self.close_stream_session(req)
+
+    def evict_stream_prefix(self, busy: List[Req], min_idle: float = 0.0) -> bool:
+        """Free the KV of the longest idle session that is not in `busy`."""
+        busy_rids = {r.rid for r in busy}
+        kept = [
+            r
+            for r in self.stream_queue.values()
+            if r.stream_prefix_kept and r.rid not in busy_rids
+        ]
+        victim = min(kept, key=lambda r: r.stream_touched, default=None)
+        if victim is None or time.monotonic() - victim.stream_touched < min_idle:
+            return False
+        self.release_stream_prefix(victim)
+        return True
+
+    def has_room_for_stream_session(self, req: Req, adder: PrefillAdder) -> bool:
+        """A new session has to leave a tenth of the KV to the open ones."""
+        reserve = self.max_total_num_tokens // 10
+        while adder.rem_total_tokens - len(req.origin_input_ids) < reserve:
+            # The waiting queue still holds the requests already picked for this batch.
+            if not self.evict_stream_prefix(self.waiting_queue, min_idle=2.0):
+                # With no open sessions the reserve protects nobody.
+                return not adder.can_run_list and not any(
+                    r.stream_prefix_kept for r in self.stream_queue.values()
+                )
+        return True
+
     def resume(self, recv_req: GenerateReqInput, req: Req):
+        req.stream_touched = time.monotonic()
         if recv_req.rid not in self.stream_queue:
             self.stream_queue[recv_req.rid] = req
             return req
@@ -1241,10 +1307,17 @@ class Scheduler(
         ):
             recv_req.input_ids = recv_req.input_ids[1:]
         existing_req.origin_input_ids.extend(recv_req.input_ids)
-        existing_req.return_logprob_len = len(recv_req.input_ids)
+        if existing_req in self.waiting_queue:
+            # The previous call has not run yet, its client gave up: serve both as one.
+            self.waiting_queue.remove(existing_req)
+            if existing_req.return_logprob_len is not None:
+                existing_req.return_logprob_len += len(recv_req.input_ids)
+        else:
+            existing_req.return_logprob_len = len(recv_req.input_ids)
         existing_req.finished_reason = None
         existing_req.output_ids = []
         existing_req.resumable = req.resumable
+        existing_req.stream_touched = req.stream_touched
         return existing_req
 
     def handle_generate_request(
@@ -1295,7 +1368,16 @@ class Scheduler(
                 resumable=recv_req.resumable,
             )
 
-            if self.model_config.hf_config.architectures[0] == "Qwen3ForGuardModel":
+            if self.is_stream_guard:
+                if not recv_req.input_ids:
+                    # Nothing to check: close the session and return an error.
+                    if recv_req.rid in self.stream_queue:
+                        self.close_stream_session(self.stream_queue[recv_req.rid])
+                    req.resumable = False
+                    req.set_finish_with_abort("The text is empty")
+                    self.init_req_max_new_tokens(req)
+                    self._add_request_to_queue(req)
+                    return
                 req = self.resume(recv_req, req)
 
             req.tokenizer = self.tokenizer
@@ -1358,9 +1440,15 @@ class Scheduler(
         error_msg = validate_input_length(
             req,
             self.max_req_input_len,
-            self.server_args.allow_auto_truncate,
+            # Truncating a guard session would drop exactly the tokens to check.
+            self.server_args.allow_auto_truncate and req.return_logprob_len is None,
         )
         if error_msg:
+            if self.is_stream_guard:
+                # The session outgrew the context window: close it and return an error.
+                self.close_stream_session(req)
+                req.resumable = False
+                req.return_logprob_len = None
             req.set_finish_with_abort(error_msg)
             self._add_request_to_queue(req)
             return
@@ -1445,6 +1533,8 @@ class Scheduler(
         else:
             self._set_or_validate_priority(req)
             if self._abort_on_queued_limit(req):
+                if self.is_stream_guard:
+                    self.close_stream_session(req)
                 return
             self._prefetch_kvcache(req)
             self.waiting_queue.append(req)
@@ -1755,9 +1845,13 @@ class Scheduler(
 
             # Filter batch
             last_bs = self.last_batch.batch_size()
-            self.last_batch.filter_batch(
-                chunked_req_to_exclude=list(chunked_req_to_exclude)
-            )
+            if not self.is_stream_guard:
+                self.last_batch.filter_batch(
+                    chunked_req_to_exclude=list(chunked_req_to_exclude)
+                )
+            else:
+                # Prefill only: a session whose next call has arrived must not be carried over.
+                self.last_batch.filter_batch(keep_indices=[])
             if self.last_batch.batch_size() < last_bs:
                 self.running_batch.batch_is_full = False
 
@@ -1815,6 +1909,11 @@ class Scheduler(
             # Reset batch_is_full to try preemption with a prefill adder.
             self.running_batch.batch_is_full = False
 
+        if self.is_stream_guard:
+            self.sweep_stream_sessions()
+            # Open sessions first: their calls are short and the closing one frees KV.
+            self.waiting_queue.sort(key=lambda r: not r.stream_prefix_kept)
+
         # Handle the cases where prefill is not allowed
         if (
             self.running_batch.batch_is_full or len(self.waiting_queue) == 0
@@ -1862,6 +1961,7 @@ class Scheduler(
             lora_set = set([req.lora_id for req in self.running_batch.reqs])
 
         # Get requests from the waiting queue to a new prefill batch
+        has_room = True
         for req in self.waiting_queue:
 
             if self.enable_lora and not self.tp_worker.can_run_lora_batch(
@@ -1893,12 +1993,33 @@ class Scheduler(
                     # skip staging requests that are ongoing prefetch
                     continue
 
-            req.init_next_round_input(self.tree_cache)
+            if not req.stream_prefix_kept:
+                if self.is_stream_guard and req.resumable:
+                    # Once a new session is refused, the later ones wait as well.
+                    has_room = has_room and self.has_room_for_stream_session(req, adder)
+                    if not has_room:
+                        continue
+                req.init_next_round_input(self.tree_cache)
+            else:
+                # The KV of the previous calls is kept: compute only the new tokens.
+                req.init_next_round_input()
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
+            while (
+                self.is_stream_guard
+                and res == AddReqResult.NO_TOKEN
+                and not adder.can_run_list
+                and self.evict_stream_prefix([req])
+            ):
+                # Every open session waits for KV: evict one or none of them moves on.
+                res = adder.add_one_req(
+                    req,
+                    has_chunked_req=(self.chunked_req is not None),
+                    truncation_align_size=self.truncation_align_size,
+                )
 
             if res != AddReqResult.CONTINUE:
                 if res == AddReqResult.NO_TOKEN:
@@ -1907,6 +2028,9 @@ class Scheduler(
                         self.running_batch.batch_is_full = len(
                             adder.can_run_list
                         ) > 0 or (not self.running_batch.is_empty())
+                    elif self.is_stream_guard:
+                        # Prefill only: with nothing to run this flag is never cleared.
+                        self.running_batch.batch_is_full = len(adder.can_run_list) > 0
                     else:
                         self.running_batch.batch_is_full = True
                 break
@@ -1922,9 +2046,8 @@ class Scheduler(
                 req.queue_time_end = time.perf_counter()
                 req.add_latency(RequestStage.PREFILL_WAITING)
 
-        self.waiting_queue = [
-            x for x in self.waiting_queue if x not in set(can_run_list)
-        ]
+        can_run_set = set(can_run_list)
+        self.waiting_queue = [x for x in self.waiting_queue if x not in can_run_set]
         if adder.preempt_list:
             self._extend_requests_to_queue(adder.preempt_list)
 
@@ -2434,6 +2557,8 @@ class Scheduler(
             self.tree_cache.reset()
             if self.grammar_backend:
                 self.grammar_backend.reset()
+            for req in self.stream_queue.values():
+                self.release_stream_prefix(req)
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
 
@@ -2603,6 +2728,8 @@ class Scheduler(
                 # to release prefetch events associated with the request
                 self.tree_cache.release_aborted_request(req.rid)
             self.send_to_tokenizer.send_pyobj(AbortReq(req.rid))
+            if self.is_stream_guard:
+                self.close_stream_session(req)
             # For disaggregation decode mode, the request in the waiting queue has KV cache allocated.
             if self.disaggregation_mode == DisaggregationMode.DECODE:
                 self.tree_cache.cache_finished_req(req)

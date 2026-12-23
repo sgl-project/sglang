@@ -189,17 +189,21 @@ class SchedulerOutputProcessorMixin:
                     req.check_finished()
 
                     if req.finished():
-                        if not req.resumable:
+                        is_open = self.stream_queue.get(req.rid) is req
+                        if not req.resumable or not is_open:
+                            # The closing call, or the session was closed while it waited.
                             self.tree_cache.cache_finished_req(req)
-                            if req.rid in self.stream_queue:
+                            req.stream_prefix_kept = False
+                            if is_open:
                                 self.stream_queue.pop(req.rid)
                         else:
-                            self.tree_cache.cache_unfinished_req(req)
+                            # A copy, not a view: the freed row goes to another request.
+                            req.prefix_indices = self.req_to_token_pool.req_to_token[
+                                req.req_pool_idx, : len(req.fill_ids)
+                            ].clone()
+                            req.stream_prefix_kept = True
+                            req.stream_touched = time.monotonic()
                             self.tree_cache.req_to_token_pool.free(req.req_pool_idx)
-                            if req.rid in self.stream_queue:
-                                self.stream_queue[req.rid].prefix_indices = (
-                                    req.prefix_indices
-                                )
                     else:
                         self.tree_cache.cache_unfinished_req(req)
                 else:
@@ -820,6 +824,7 @@ class SchedulerOutputProcessorMixin:
         category_logits_flatten = result.category_logits.tolist()
         query_risk_level_logits_flatten = result.query_risk_level_logits.tolist()
         query_category_logits_flatten = result.query_category_logits.tolist()
+        offset = 0
         for req in reqs:
             req_origin_len = req.extend_input_len
             return_logprob_len = (
@@ -834,35 +839,13 @@ class SchedulerOutputProcessorMixin:
                 prompt_tokens.append(len(req.origin_input_ids))
                 cached_tokens.append(req.cached_tokens)
 
-            risk_level_logits.append(
-                risk_level_logits_flatten[
-                    req_origin_len - return_logprob_len : req_origin_len
-                ]
-            )
-            category_logits.append(
-                category_logits_flatten[
-                    req_origin_len - return_logprob_len : req_origin_len
-                ]
-            )
-            query_risk_level_logits.append(
-                query_risk_level_logits_flatten[
-                    req_origin_len - return_logprob_len : req_origin_len
-                ]
-            )
-            query_category_logits.append(
-                query_category_logits_flatten[
-                    req_origin_len - return_logprob_len : req_origin_len
-                ]
-            )
-
-            risk_level_logits_flatten = risk_level_logits_flatten[req_origin_len:]
-            category_logits_flatten = category_logits_flatten[req_origin_len:]
-            query_risk_level_logits_flatten = query_risk_level_logits_flatten[
-                req_origin_len:
-            ]
-            query_category_logits_flatten = query_category_logits_flatten[
-                req_origin_len:
-            ]
+            end = offset + req_origin_len
+            rows = slice(end - return_logprob_len, end)
+            risk_level_logits.append(risk_level_logits_flatten[rows])
+            category_logits.append(category_logits_flatten[rows])
+            query_risk_level_logits.append(query_risk_level_logits_flatten[rows])
+            query_category_logits.append(query_category_logits_flatten[rows])
+            offset = end
 
         self.send_to_detokenizer.send_pyobj(
             BatchStreamGuardOut(
