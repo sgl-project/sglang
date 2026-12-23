@@ -57,7 +57,7 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
     get_sparse_kv_offload_mode,
     get_sparsity_driven_kv_offload_sparse_context_len,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_cumulative_key_lens,
@@ -88,18 +88,10 @@ from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import (
-    get_exec,
-    get_flags,
-    get_parallel,
-    get_spec,
-)
+from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
-from sglang.srt.utils import (
-    get_bool_env_var,
-    next_power_of_2,
-)
+from sglang.srt.utils import get_bool_env_var, next_power_of_2
 
 if TYPE_CHECKING:
     from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_lim import (
@@ -584,6 +576,12 @@ class AscendAttnBackend(AttentionBackend):
         else:
             self.sparse_kv_manager = None
         self.use_fia = get_bool_env_var("ASCEND_USE_FIA", "False")
+        self.use_bnsd_prefill = (
+            self.use_fia
+            and get_bool_env_var("SGLANG_NPU_USE_BNSD_PREFILL", "False")
+            and is_npu_arch22()
+            and not is_fia_nz()
+        )
         self.use_fias_v2_bsnd = (
             get_bool_env_var("SGLANG_NPU_USE_FIAS_V2_BSND", "False")
             and model_runner.spec_algorithm.is_dspark()
@@ -605,9 +603,7 @@ class AscendAttnBackend(AttentionBackend):
             self.flash_mla = flash_mla
             self.flash_mla_metadata = flash_mla_metadata
         if self.use_paged_mtp:
-            from sgl_kernel_npu.operators.attention import (
-                paged_mtp_attention_decode,
-            )
+            from sgl_kernel_npu.operators.attention import paged_mtp_attention_decode
 
             self.paged_mtp_attention_decode = paged_mtp_attention_decode
         self.enable_torch_compile = get_flags().capture.enable_torch_compile
@@ -736,6 +732,36 @@ class AscendAttnBackend(AttentionBackend):
         d = layer.qk_head_dim
         v = layer.v_head_dim
         return (d == v and d in (128, 192, 256)) or (d == 192 and v == 128)
+
+    def _can_use_bnsd_prefill(
+        self,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+    ) -> bool:
+        # Only a single unpadded sequence can be transposed without repacking.
+        meta = self.forward_metadata
+        return (
+            forward_batch.forward_mode == ForwardMode.EXTEND
+            and forward_batch.batch_size == 1
+            and not layer.is_cross_attention
+            and layer.tp_q_head_num > layer.tp_k_head_num == layer.tp_v_head_num
+            and layer.qk_head_dim == layer.v_head_dim == 256
+            and self.page_size == 128
+            and q.shape[0] >= 128
+            and q.dtype == k_cache.dtype == v_cache.dtype == torch.bfloat16
+            and k_cache.shape == v_cache.shape
+            and meta.block_tables is not None
+            and meta.block_tables.shape[0] == 1
+            and meta.seq_lens_list_cumsum is not None
+            and len(meta.seq_lens_list_cumsum) == 1
+            and meta.seq_lens_list_cumsum[0] == q.shape[0]
+            and meta.seq_lens_cpu_int is not None
+            and len(meta.seq_lens_cpu_int) == 1
+            and int(meta.seq_lens_cpu_int[0]) >= q.shape[0]
+        )
 
     def uses_dcp_partial_attention(self, forward_batch: ForwardBatch) -> bool:
         """Whether this worker returns partial MLA attention for a DCP merge."""
@@ -3154,6 +3180,19 @@ class AscendAttnBackend(AttentionBackend):
                             data[: forward_batch.global_num_token_non_padded_cpu]
                             for data in [q, k, v]
                         ]
+                    use_bnsd = self.use_bnsd_prefill and self._can_use_bnsd_prefill(
+                        q, k_cache, v_cache, layer, forward_batch
+                    )
+                    mask = self.fia_mask
+                    q_lens = self.forward_metadata.seq_lens_list_cumsum
+                    kv_lens = self.forward_metadata.seq_lens_cpu_int
+                    if use_bnsd:
+                        # BNSD takes per-sequence lengths. Keep the paged KV views
+                        # and include the cached prefix in the KV length only.
+                        q_lens = [q.shape[0]]
+                        kv_lens = [int(kv_lens[0])]
+                        q = q.transpose(0, 1).unsqueeze(0).contiguous()
+                        mask = mask[None, None]
                     attn_output, _ = fused_infer_attention_score(
                         query=q,
                         key=k_cache.view(
@@ -3164,21 +3203,35 @@ class AscendAttnBackend(AttentionBackend):
                         ),
                         block_table=self.forward_metadata.block_tables,
                         block_size=self.page_size,
-                        atten_mask=self.fia_mask,
-                        input_layout="TND",
-                        actual_seq_lengths=self.forward_metadata.seq_lens_list_cumsum,
-                        actual_seq_lengths_kv=self.forward_metadata.seq_lens_cpu_int,
+                        atten_mask=mask,
+                        input_layout="BNSD" if use_bnsd else "TND",
+                        actual_seq_lengths=q_lens,
+                        actual_seq_lengths_kv=kv_lens,
                         num_key_value_heads=layer.tp_k_head_num,
                         num_heads=layer.tp_q_head_num,
                         scale=layer.scaling,
                         sparse_mode=3,
                     )
+                    if use_bnsd:
+                        attn_output = attn_output.squeeze(0).transpose(0, 1)
+                        valid_tokens = attn_output.shape[0]
+                        if valid_tokens < num_token_padding:
+                            # Restore token order directly in the DP-padded buffer.
+                            padded = attn_output.new_empty(
+                                (num_token_padding, *attn_output.shape[1:])
+                            )
+                            padded[:valid_tokens].copy_(attn_output)
+                            padded[valid_tokens:].zero_()
+                            attn_output = padded
+                        else:
+                            attn_output = attn_output.contiguous()
                     attn_output = attn_output.view(
                         -1, layer.tp_q_head_num * layer.v_head_dim
                     )
 
                     if (
-                        num_token_padding
+                        not use_bnsd
+                        and num_token_padding
                         != forward_batch.global_num_token_non_padded_cpu
                     ):
                         attn_output = torch.cat(
