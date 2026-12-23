@@ -86,12 +86,16 @@ def test_complete_kda_state_and_track_parity(lengths, dim, contiguous_v):
         torch.randn((4, 2, 16, dim, dim), device="cuda", dtype=torch.bfloat16) * 0.001
     )
     indices = torch.tensor([3, 1][: len(lengths)], device="cuda", dtype=torch.int64)
-    snapshots = torch.tensor([0] * len(lengths), device="cuda", dtype=torch.int32)
+    # Chunk 1 starts after each sequence's first 64 tokens.
+    snapshots = torch.ones(len(lengths), device="cuda", dtype=torch.int32)
 
     def run(normalize_in_kernel):
         state = pool.clone()[:, 0]
-        track = torch.zeros(
-            (len(lengths), 16, dim, dim), device="cuda", dtype=torch.float32
+        track = torch.full(
+            (len(lengths), 16, dim, dim),
+            float("nan"),
+            device="cuda",
+            dtype=torch.float32,
         )
         # Each run needs its own V because contiguous inputs are overwritten.
         value = v.clone() if contiguous_v else v
@@ -128,6 +132,7 @@ def test_complete_kda_state_and_track_parity(lengths, dim, contiguous_v):
         if contiguous_v:
             assert output.data_ptr() == value.data_ptr()
             assert not torch.equal(value, v)
+        assert torch.isfinite(track).all(), "Missing or non-finite KDA checkpoint"
         return output, state, track
 
     before = run(False)
