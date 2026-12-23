@@ -644,6 +644,25 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert len(backend.prefetch_futures) == 1
         assert allocator.available_size() == available - 6
 
+    def test_fetch_timing_excludes_lookup_and_stops_at_publication(self):
+        cache, backend, req, _ = self._fixture()
+        req.time_stats.set_metrics_collector(MagicMock())
+        req.time_stats.set_wait_queue_entry_time(100.0)
+        self._enqueue(cache, req, complete_lookup=False)
+        backend.lookup_futures[0].set_result(backend.restorable)
+        with patch("time.perf_counter", return_value=105.0):
+            cache.linker.check_prefetch_events()
+        backend.prefetch_futures[0].set_result(True)
+        with patch("time.perf_counter", return_value=107.0):
+            cache.linker.check_prefetch_events()
+        self.assertEqual(self._match(cache, req).device_prefix_len, 6)
+        self.assertTrue(cache.check_prefetch_progress(req.cache_request_handle))
+        req.time_stats.set_forward_entry_time(110.0)
+        self.assertEqual(
+            req.time_stats.metrics_collector.observe_kv_fetch.call_args.args,
+            ("linker", 0.0, 2.0, 3.0),
+        )
+
     def test_layer_wise_hit_needs_this_rank_to_hold_the_agreed_prefix(self):
         """A layer-wise hit agreed below this rank's longest hit is kept only if this rank can lease it; agreeing ranks pay no extra collective."""
         for peer_pages, relookup, hit_tokens, reduced_sizes in (

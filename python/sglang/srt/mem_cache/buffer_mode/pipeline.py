@@ -26,6 +26,7 @@ verification; a violation surfaces as an unexplained collective hang.
 from __future__ import annotations
 
 import logging
+import time
 from array import array
 from collections import deque
 from dataclasses import replace
@@ -1524,6 +1525,8 @@ class BufferModePipeline:
             host_indices, operation.pool_transfers
         )
         cc.prefetch_tokens_occupied += operation.buffer_host_occupied_units
+        if operation.kv_fetch is not None and not operation.kv_fetch.started_at:
+            operation.kv_fetch.started_at = time.perf_counter()
         cc.prefetch_buffer.put(operation)
 
     def try_lock_anchor(
@@ -1970,6 +1973,8 @@ class BufferModePipeline:
 
         self._record_fetched_beliefs(staged.hash_values, aux_xfers)
         self.staged_prefetches[request] = staged
+        if operation.kv_fetch is not None:
+            operation.kv_fetch.ready_at = time.perf_counter()
         cache.prefetch_loaded_tokens_by_reqid[request] = (
             staged.stream_loaded_tokens + staged.num_tokens
         )

@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.managers.cache_controller import PrefetchAck
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.schedule_batch import split_cached_prefix_by_tier
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -38,8 +39,9 @@ from sglang.srt.multimodal.cache.prefix_identity import (
     MediaCacheSpan,
     MediaPrefixIdentity,
 )
+from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import fork_ranks
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 from sglang.test.tree_slots import index_slots
 
 
@@ -212,7 +214,7 @@ def _terminated_query(cache, rid, hit_tokens):
     cache.cache_controller.prefetch_hit_queue.put(operation)
 
 
-def _timeout_fixture(mode="buffer_only", policy="timeout"):
+def _timeout_fixture(mode="buffer_only", policy="timeout", time_stats=None):
     cache, pipeline, req = _staged_fixture()
     pipeline.staged_prefetches.clear()
     cache.host_memory_mode = mode
@@ -227,7 +229,7 @@ def _timeout_fixture(mode="buffer_only", policy="timeout"):
     cache.dec_host_lock_ref = Mock()
     cache.cache_controller.pp_prefetch_decisions = {}
     cache.cache_controller.prefetch_tokens_occupied = 0
-    cache.prefetch_from_storage(_REQ, 0, list(range(8)))
+    cache.prefetch_from_storage(_REQ, 0, list(range(8)), time_stats=time_stats)
     return cache, cache.ongoing_prefetch[_REQ].operation
 
 
@@ -425,6 +427,54 @@ class TestWaitingStorageSpan(unittest.TestCase):
         pipeline.release_staged_hold(_REQ)
 
         self.assertIsNone(cache.waiting_storage_span(_REQ))
+
+
+class TestStorageFetchTiming(CustomTestCase):
+    def test_parked_hit_and_early_ack_split_the_wait(self):
+        stats = SchedulerReqTimeStats(enable_metrics=True, metrics_collector=Mock())
+        stats.set_wait_queue_entry_time(90.0)
+        cache, op = _timeout_fixture(time_stats=stats)
+        cc = cache.cache_controller
+        cc.prefetch_buffer = Queue()
+        cc.prefetch_hit_queue = Queue()
+        cc.ack_prefetch_queue = Queue()
+        cc.ack_backup_queue = Queue()
+        cc.host_mem_release_queue = Queue()
+        cc.can_fit_prefetch_host_buffers = Mock(return_value=True)
+        cc.allocate_storage_hit = Mock(return_value=(torch.arange(8), 8))
+        cc.append_host_mem_release = Mock()
+        cache.storage_existence_cache = Mock()
+        cache.tree_core.match_full_device_prefix.return_value = (0, 0, 0)
+        cache.buffer_pipeline.staged_span_covered = Mock(return_value=False)
+        cache.buffer_pipeline.host_allocation_units = Mock(return_value=8)
+        op.storage_hit_count = 8
+        op.hash_value = ["a", "b", "c", "d"]
+        cc.prefetch_hit_queue.put(op)
+
+        def tick(ts):
+            with patch("time.perf_counter", return_value=ts):
+                cache._drain_storage_control_queues_impl(None, None, 0, 0, {}, False)
+
+        cc.prefetch_rate_limited = lambda: True
+        tick(100.0)
+        tick(101.0)
+        self.assertTrue(cc.prefetch_buffer.empty())
+        cc.prefetch_rate_limited = lambda: False
+        tick(103.0)
+        self.assertIs(cc.prefetch_buffer.get_nowait(), op)
+        cc.ack_prefetch_queue.put(PrefetchAck(_REQ.rid, op, completed_tokens=4))
+        tick(104.0)
+        cc.ack_prefetch_queue.put(
+            PrefetchAck(_REQ.rid, op, completed_tokens=8, completed_req=True)
+        )
+        tick(105.0)
+        self.assertEqual(cache.pop_prefetch_loaded_span(_REQ), (8, 0))
+        self.assertTrue(cache.check_prefetch_progress(_REQ))
+        stats.set_forward_entry_time(112.0)
+        self.assertEqual(
+            stats.metrics_collector.observe_kv_fetch.call_args.args,
+            ("hicache", 3.0, 2.0, 7.0),
+        )
 
 
 class TestStoragePrefetchTimeout(unittest.TestCase):
@@ -858,6 +908,7 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
         handle = CacheRequestHandle("unservable", 0)
         operation = SimpleNamespace(
             request_id="unservable",
+            kv_fetch=None,
             handle=handle,
             storage_hit_count=6,
             stats_requested_tokens=8,

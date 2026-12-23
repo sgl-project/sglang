@@ -4724,6 +4724,11 @@ class Scheduler(
                     kv_hints=req.kv_hints,
                     media_identity=req.media_prefix_identity,
                     request_cache_salt=req._user_cache_salt,
+                    **(
+                        {"time_stats": req.time_stats}
+                        if self.enable_hicache_storage
+                        else {}
+                    ),
                 )
 
     def _process_storage_prefetch_retries(self):

@@ -1085,6 +1085,9 @@ class UnifiedCacheLinkerWrapper:
         restorable: PrefetchLookupResult,
         submit: PrefetchSubmitFn | None = None,
     ) -> None:
+        fetch = state.req.time_stats.new_kv_fetch("linker")
+        if fetch is not None:
+            fetch.matched_at = time.perf_counter()
         submit_fn = self.cache_linker.prefetch if submit is None else submit
         end = state.device_hit_len + pages * self.cache.page_size
         state.key = state.key[:end]
@@ -1104,6 +1107,8 @@ class UnifiedCacheLinkerWrapper:
                         break
                     state.component_transfers.append((component, transfer))
                 if len(state.component_transfers) == len(self._components):
+                    if fetch is not None:
+                        fetch.started_at = time.perf_counter()
                     state.load_future = submit_fn(
                         [transfer for _, transfer in state.component_transfers]
                     )
@@ -1190,6 +1195,8 @@ class UnifiedCacheLinkerWrapper:
                 storage.free_state_slots(sub_pool, mamba.device_indices)
             self.cache.prefetch_loaded_tokens_by_reqid[request] = len(full)
             self.cache.prefetch_loaded_storage_start_by_reqid[request] = start
+            if state.req.time_stats.kv_fetch is not None:
+                state.req.time_stats.kv_fetch.ready_at = time.perf_counter()
             # Otherwise the published KV holds no session ref until the request
             # finishes, and session-aware eviction drops it first while queued.
             self.cache.session_refs.register_session_ref(

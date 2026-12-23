@@ -17,6 +17,7 @@ unrelated admission loads queued for a forward batch.
 from __future__ import annotations
 
 import logging
+import time
 from array import array
 from collections import deque
 from dataclasses import replace
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
         PrefetchOperation,
     )
     from sglang.srt.mem_cache.unified_radix_cache import _OngoingPrefetch
+    from sglang.srt.observability.req_time_stats import KVFetchTiming
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +70,7 @@ class StreamPrefetchState(msgspec.Struct):
     tail_comp_xfers: dict[ComponentType, list[PoolTransfer]]
     tail_sidecar_xfers: list[PoolTransfer]
     storage_read_metadata: Optional[dict]
+    kv_fetch: Optional[KVFetchTiming] = None
     kv_event_metadata: Optional[dict] = None
     media_identity: MediaPrefixIdentity = MediaPrefixIdentity()
     in_flight_is_intermediate: bool = True
@@ -194,6 +197,8 @@ class BufferStreamRestore:
             and stream.materialized_tokens > 0
             and (device_covered or not self.has_trailing_sidecars(stream))
         ):
+            if stream.kv_fetch is not None:
+                stream.kv_fetch.ready_at = time.perf_counter()
             cache.prefetch_loaded_tokens_by_reqid[request] = stream.materialized_tokens
             cache.prefetch_loaded_storage_start_by_reqid[request] = (
                 stream.stream_storage_start
@@ -470,6 +475,7 @@ class BufferStreamRestore:
                 if t.indices_from_pool is not None
             ],
             storage_read_metadata=operation.storage_read_metadata,
+            kv_fetch=operation.kv_fetch,
             kv_event_metadata=operation.kv_event_metadata,
             media_identity=media_identity,
             in_flight_is_intermediate=True,
@@ -569,6 +575,8 @@ class BufferStreamRestore:
             )
             assert staged is not None
             pipeline.staged_prefetches[request] = staged
+            if stream.kv_fetch is not None:
+                stream.kv_fetch.ready_at = time.perf_counter()
             cache.prefetch_loaded_tokens_by_reqid[request] = (
                 staged.stream_loaded_tokens + staged.num_tokens
             )
@@ -911,6 +919,7 @@ class BufferStreamRestore:
             storage_read_metadata=stream.storage_read_metadata,
         )
         next_op.kv_event_metadata = stream.kv_event_metadata
+        next_op.kv_fetch = stream.kv_fetch
         next_op.storage_start = len(chunk_prefix_tokens)
         next_op.storage_hit_count = stream.remaining_tokens
         next_op.stats_requested_tokens = stream.requested_tokens
