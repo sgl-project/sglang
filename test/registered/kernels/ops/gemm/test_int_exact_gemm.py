@@ -7,7 +7,6 @@ import unittest
 import torch
 
 from sglang.kernels.ops.gemm.int_exact_gemm import (
-    atomic_split_k_workspace_shape,
     int_exact_gemm,
     split_k_workspace_numel,
 )
@@ -74,10 +73,7 @@ class TestIntExactGemm(CustomTestCase):
                 split = torch.empty(
                     split_k_workspace_numel(N), dtype=torch.int32, device="cuda"
                 )
-                atomic = torch.zeros(
-                    atomic_split_k_workspace_shape(N), dtype=torch.int32, device="cuda"
-                )
-                for workspaces in ((None, None), (split, None), (split, atomic)):
+                for workspace in (None, split):
                     out = int_exact_gemm(
                         a8,
                         sa,
@@ -85,13 +81,11 @@ class TestIntExactGemm(CustomTestCase):
                         sw,
                         out_dtype=out_dtype,
                         bias=b,
-                        split_workspace=workspaces[0],
-                        atomic_workspace=workspaces[1],
+                        split_workspace=workspace,
                     )
                     self.assertTrue(
                         torch.equal(_bits(out), _bits(ref)), f"M={M} K={K} N={N}"
                     )
-                self.assertEqual(int(atomic.abs().sum()), 0)  # left zero
 
     def test_row_does_not_depend_on_batch(self):
         torch.manual_seed(0)
@@ -101,9 +95,6 @@ class TestIntExactGemm(CustomTestCase):
         x = torch.randn(256, K, device="cuda").bfloat16()
         split = torch.empty(
             split_k_workspace_numel(N), dtype=torch.int32, device="cuda"
-        )
-        atomic = torch.zeros(
-            atomic_split_k_workspace_shape(N), dtype=torch.int32, device="cuda"
         )
 
         def gemm(rows):
@@ -115,7 +106,6 @@ class TestIntExactGemm(CustomTestCase):
                 sw,
                 out_dtype=torch.bfloat16,
                 split_workspace=split,
-                atomic_workspace=atomic,
             )
 
         alone = gemm(x[:1])

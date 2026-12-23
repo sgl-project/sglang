@@ -27,7 +27,6 @@ from sglang.kernels.ops.attention.int_exact_rope import (
     int_exact_rope_torch,
 )
 from sglang.kernels.ops.gemm.int_exact_gemm import (
-    atomic_split_k_workspace_shape,
     int_exact_gemm,
     split_k_workspace_numel,
 )
@@ -83,25 +82,21 @@ def quantize_weight(w: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
 
 
 class _GemmWorkspaces:
-    """One model's split-K workspaces per device: (two-launch workspace, atomic workspace
-    kept zero). Grown only at weight loading, before any CUDA graph is captured."""
+    """One model's split-K workspace per device (each call writes every partial it reads).
+    Grown only at weight loading, before any CUDA graph is captured."""
 
     def __init__(self):
-        self._by_device: Dict[torch.device, Tuple[torch.Tensor, torch.Tensor]] = {}
+        self._by_device: Dict[torch.device, torch.Tensor] = {}
 
     def reserve(self, device: torch.device, n: int) -> None:
-        split, atomic = self._by_device.get(device, (None, None))
+        split = self._by_device.get(device)
         if split is None or split.numel() < split_k_workspace_numel(n):
-            split = torch.empty(
+            self._by_device[device] = torch.empty(
                 split_k_workspace_numel(n), dtype=torch.int32, device=device
             )
-        shape = atomic_split_k_workspace_shape(n)
-        if atomic is None or atomic.shape[1] < shape[1]:
-            atomic = torch.zeros(shape, dtype=torch.int32, device=device)
-        self._by_device[device] = (split, atomic)
 
-    def get(self, device: torch.device) -> Tuple[Optional[torch.Tensor], ...]:
-        return self._by_device.get(device, (None, None))
+    def get(self, device: torch.device) -> Optional[torch.Tensor]:
+        return self._by_device.get(device)
 
 
 class IntExactConfig(QuantizationConfig):
@@ -215,7 +210,7 @@ class IntExactLinearMethod(LinearMethodBase):
     ) -> torch.Tensor:
         codes = _codes_of(x)
         xq, sx = codes if codes is not None else int_exact_quant8(x)
-        split, atomic = self.workspaces.get(x.device)
+        split = self.workspaces.get(x.device)
         y = int_exact_gemm(
             xq,
             sx,
@@ -224,7 +219,6 @@ class IntExactLinearMethod(LinearMethodBase):
             out_dtype=torch.float32 if self.fp32_out else x.dtype,
             bias=bias,
             split_workspace=split,
-            atomic_workspace=atomic,
         )
         return y.view(*x.shape[:-1], layer.weight.shape[0])
 
@@ -494,7 +488,9 @@ def sampler_forward(
         for i in range(0, B, _SAMPLER_ROWS):
             rows = slice(i, i + _SAMPLER_ROWS)
             temperatures = None
-            if not greedy:  # greedy rows report unscaled logprobs, as an all-greedy batch does
+            if (
+                not greedy
+            ):  # greedy rows report unscaled logprobs, as an all-greedy batch does
                 t = sampling_info.temperatures[rows]
                 temperatures = torch.where(
                     greedy_rows(sampling_info.top_ks[rows]).reshape(t.shape),
