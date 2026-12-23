@@ -86,6 +86,7 @@ class TiktokenTokenizer:
 
         # Convert to HF interface
         self.tokenizer = tokenizer
+        self.all_special_ids_set = frozenset(special_tokens.values())
         self.bos_token_id = None
         self.eos_token_id = tokenizer._special_tokens[EOS]
         self.vocab_size = tokenizer.n_vocab
@@ -111,7 +112,9 @@ class TiktokenTokenizer:
     def encode(self, x, add_special_tokens=False):
         return self.tokenizer.encode(x)
 
-    def decode(self, x, *args, **kwargs):
+    def decode(self, x, skip_special_tokens=False, *args, **kwargs):
+        if skip_special_tokens:
+            x = [token for token in x if token not in self.all_special_ids_set]
         return self.tokenizer.decode(x)
 
     def num_special_tokens_to_add(self, *args, **kwargs) -> int:
@@ -119,10 +122,15 @@ class TiktokenTokenizer:
         return 0
 
     def batch_decode(
-        self, batch, skip_special_tokens=True, spaces_between_special_tokens=False
+        self, batch, skip_special_tokens=False, spaces_between_special_tokens=False
     ):
         if len(batch) > 0 and isinstance(batch[0], int):
             batch = [[x] for x in batch]
+        if skip_special_tokens:
+            batch = [
+                [token for token in row if token not in self.all_special_ids_set]
+                for row in batch
+            ]
         return self.tokenizer.decode_batch(batch)
 
     def apply_chat_template(
