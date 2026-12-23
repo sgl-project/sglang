@@ -85,6 +85,17 @@ class KeptTree(unittest.TestCase):
             )
         )
 
+    def test_the_switch_counts_only_on_an_engine_that_changes_role(self):
+        self.assertFalse(role_shape.enabled())  # nothing is published here
+        self.enterContext(envs.SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE.override(True))
+        rc.get_context().set_server_args(
+            ServerArgs(model_path="dummy", disaggregation_mode="prefill")
+        )
+        # a static prefill engine keeps nothing for another role
+        self.assertFalse(role_shape.enabled())
+        self.publish("prefill")
+        self.assertTrue(role_shape.enabled())
+
     def test_without_the_switch_no_configuration_is_read(self):
         self.assertFalse(
             self.cache().disable
