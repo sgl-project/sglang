@@ -2781,7 +2781,7 @@ class Envs:
     # =0 keeps the Triton pair kernel (SGLANG_ROCM_MUSE_VERIFY_FULL_V2 / _FP8).
     SGLANG_ROCM_MUSE_VERIFY_FLYDSL = EnvBool(True)
     # That FlyDSL full-layer verify with a length-balanced split-KV work list (equal KV chunks per program instead of
-    # equal splits per request), from 4 requests at 4 KV heads per rank and 8 at 2.
+    # equal splits per request), from 3 requests.
     SGLANG_ROCM_MUSE_VERIFY_BALANCED = EnvBool(True)
     # Sliding-layer verify on the FlyDSL kernel (fixed splits over the window), from 16 requests at 4 KV heads per
     # rank and 48 at 2; Triton below.
