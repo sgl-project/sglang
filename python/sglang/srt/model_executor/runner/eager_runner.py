@@ -354,10 +354,7 @@ class EagerRunner(BaseRunner):
                     forward_batch,
                     **kwargs,
                 )
-        # load_batch created a private view. The MM wrapper embeds into that view.
-        if isinstance(ret, PPProxyTensors):
-            return ret.with_mm_input_embeds(forward_batch)
-        return ret
+        return self._relay_mm_input_embeds(ret, forward_batch)
 
     def _execute_extend_cp(
         self, forward_batch: ForwardBatch, kwargs: dict

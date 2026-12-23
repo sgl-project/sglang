@@ -2789,10 +2789,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     tail_batch,
                     **model_kwargs,
                 )
-                if full_path and isinstance(output, PPProxyTensors):
-                    # The eager wrapper embedded into a private unpadded batch.
-                    static_forward_batch.mm_input_embeds = tail_batch.mm_input_embeds
-                return output
+                return self._relay_mm_input_embeds(output, tail_batch)
         finally:
             self.layer_model.forward = original_layer_forward
 
@@ -2940,6 +2937,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     shape_key,
                     **kwargs,
                 )
+                return self._finalize_execute_output(output)
             else:
                 output = self._execute_tc_piecewise(
                     static_forward_batch,
@@ -2947,6 +2945,5 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     raw_num_tokens,
                     **kwargs,
                 )
-            if isinstance(output, PPProxyTensors):
-                output = output.with_mm_input_embeds(static_forward_batch)
+            output = self._relay_mm_input_embeds(output, static_forward_batch)
             return self._finalize_execute_output(output)

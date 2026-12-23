@@ -888,6 +888,20 @@ class BaseRunner(ABC):
         EagerRunner and DecodeCudaGraphRunner override this."""
         return None, None
 
+    @staticmethod
+    def _relay_mm_input_embeds(output, batch: ForwardBatch):
+        if (
+            not isinstance(output, PPProxyTensors)
+            or batch.mm_input_embeds is None
+            or batch.spec_algorithm is None
+            or not batch.spec_algorithm.is_eagle()
+            or not batch.forward_mode.is_extend_without_speculative()
+        ):
+            return output
+        return PPProxyTensors(
+            {**output.tensors, "mm_input_embeds": batch.mm_input_embeds}
+        )
+
     @abstractmethod
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool: ...
 
