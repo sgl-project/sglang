@@ -644,7 +644,8 @@ def test_rel_verify_gate_sink_in_combine(batch, ext):
 def test_long_kv_verify_deep_pipeline_is_bitwise_equal(prefixes, context_len):
     """With the long-KV split on, the deeper load pipeline for long split programs
     changes the load schedule only: o and lse equal the default loop's, bitwise, at
-    every split count the context length allows."""
+    every split count the context length allows, and so does y when the combine also
+    applies gate_sink (the fused target verify)."""
     from sglang.kernels.ops.attention.inkling2_attn_hip import rel_verify_attention
     from sglang.srt.environ import envs
     from sglang.srt.utils import is_gfx95_supported
@@ -669,10 +670,13 @@ def test_long_kv_verify_deep_pipeline_is_bitwise_equal(prefixes, context_len):
     k_ext = torch.randn(tokens, HKV, D, device="cuda").bfloat16()
     v_ext = torch.randn_like(k_ext)
     bias = torch.randn(tokens, H, 1024, device="cuda").bfloat16()
+    proj = torch.randn(tokens, H * D + H + 4, device="cuda").bfloat16()
+    gate, sinks = proj[:, : H * D], proj[:, H * D : H * D + H]
 
-    def run(lstages):
+    def run(lstages, fused):
         o = torch.empty_like(q)
         lse = torch.empty(tokens, H, device="cuda")
+        y = torch.empty(tokens, H * D, device="cuda", dtype=q.dtype)
         with (
             envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV.override(True),
             envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LSTAGES.override(lstages),
@@ -680,11 +684,13 @@ def test_long_kv_verify_deep_pipeline_is_bitwise_equal(prefixes, context_len):
             rel_verify_attention(
                 q, k_ext, v_ext, k_buf, v_buf, bias, o, lse, qo_indptr, kv_indptr,
                 kv_indices, ext, D**-0.5, context_len=context_len,
+                gate_sink=(gate, sinks, y) if fused else None,
             )  # fmt: skip
-        return o, lse
+        return (o, lse, y) if fused else (o, lse)
 
-    for a, b in zip(run(4), run(0)):
-        assert torch.equal(a, b)
+    for fused in (False, True):
+        for a, b in zip(run(4, fused), run(0, fused)):
+            assert torch.equal(a, b), fused
 
 
 @pytest.mark.parametrize("bs", [1, 64])
