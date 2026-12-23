@@ -10,11 +10,12 @@ requires valid E2E but skips baseline comparisons. Explicit GT generation skips
 validation.
 
 A performance failure stops the testcase's remaining repeated requests and
-subsequent checks for that attempt. Performance failures use the existing
-pytest retry budget (at most six retries), rerunning only failed items.
+subsequent checks for that attempt. Each CI job shares at most three pytest
+retries across parametrized cases and standalone files. Only failed items
+rerun. The first run of each file or group does not consume a retry.
 Exhausting the budget still fails CI; missing metrics and exceeded thresholds
 are never treated as passing. Consistency failures remain non-retryable.
-Standalone infrastructure failures retain their existing retry policy.
+Retryable infrastructure failures use the same budget.
 Valid failed measurements are recorded
 before threshold validation; realtime chunk and memory guards remain enabled
 according to their existing configuration.
