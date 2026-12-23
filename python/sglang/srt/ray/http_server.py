@@ -13,15 +13,14 @@
 # ==============================================================================
 """Ray-aware HTTP server launcher."""
 
+import socket
 from typing import Callable, Optional
 
 from ray.util.placement_group import PlacementGroup
 
-from sglang.srt.entrypoints.engine import (
-    init_tokenizer_manager,
-    run_detokenizer_process,
-    run_scheduler_process,
-)
+from sglang.srt.entrypoints.engine import init_tokenizer_manager
+from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
+from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.server_args import ServerArgs
 
 
@@ -50,6 +49,8 @@ def serve_http(
     server_args: ServerArgs,
     execute_warmup_func: Optional[Callable] = None,
     launch_callback: Optional[Callable[[], None]] = None,
+    *,
+    reserved_socket: Optional[socket.socket] = None,
 ):
     """Block in uvicorn. ``engine`` is the tuple from ``launch_engine``."""
     from sglang.srt.entrypoints.http_server import (
@@ -78,6 +79,7 @@ def serve_http(
         subprocess_watchdog,
         execute_warmup_func=execute_warmup_func,
         launch_callback=launch_callback,
+        reserved_socket=reserved_socket,
     )
 
 
@@ -93,14 +95,30 @@ def launch_server(
 
     Mirrors http_server.launch_server() but uses RayEngine for scheduler launching.
     """
-    serve_http(
-        launch_engine(
-            server_args,
-            init_tokenizer_manager_func=init_tokenizer_manager_func,
-            run_scheduler_process_func=run_scheduler_process_func,
-            run_detokenizer_process_func=run_detokenizer_process_func,
-        ),
-        server_args,
-        execute_warmup_func=execute_warmup_func,
-        launch_callback=launch_callback,
+    from sglang.srt.entrypoints.http_server import (
+        _execute_server_warmup,
+        _limit_tokenizer_intra_op_threads,
+        _reserve_http_socket,
     )
+
+    if execute_warmup_func is None:
+        execute_warmup_func = _execute_server_warmup
+
+    reserved_socket = _reserve_http_socket(server_args)
+    _limit_tokenizer_intra_op_threads()
+    try:
+        serve_http(
+            launch_engine(
+                server_args,
+                init_tokenizer_manager_func=init_tokenizer_manager_func,
+                run_scheduler_process_func=run_scheduler_process_func,
+                run_detokenizer_process_func=run_detokenizer_process_func,
+            ),
+            server_args,
+            execute_warmup_func=execute_warmup_func,
+            launch_callback=launch_callback,
+            reserved_socket=reserved_socket,
+        )
+    finally:
+        if reserved_socket is not None:
+            reserved_socket.close()

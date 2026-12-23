@@ -25,14 +25,12 @@ from transformers import PretrainedConfig
 from sglang.srt.configs.bailing_hybrid import is_bailing_multi_gate_enabled
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils import PPMissingLayer
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
 )
-from sglang.srt.managers.schedule_batch import (
-    MultimodalDataItem,
-    MultimodalInputs,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.bailing_moe_v3 import (
@@ -41,7 +39,6 @@ from sglang.srt.models.bailing_moe_v3 import (
 from sglang.srt.models.qwen3_vl import Qwen3VLMoeVisionModel
 from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
 from sglang.srt.runtime_context import get_mm, get_parallel
-from sglang.srt.utils import add_prefix
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +59,13 @@ _NON_TEXT_PREFIX_MAPPING = (
 class BailingMoeV3VLForConditionalGeneration(nn.Module):
     """Bailing MoE V3 language model with Qwen3 vision encoding."""
 
+    @property
+    def lm_head(self):
+        return self.model.lm_head
+
+    def set_dspark_layers_to_capture(self, layer_ids: List[int]) -> None:
+        self.model.set_dspark_layers_to_capture(layer_ids)
+
     @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
         return BailingMoeV3ForCausalLM.shared_experts_fusion_disable_reason(
@@ -71,6 +75,12 @@ class BailingMoeV3VLForConditionalGeneration(nn.Module):
     @staticmethod
     def num_fusable_shared_experts(hf_config) -> int:
         return BailingMoeV3ForCausalLM.num_fusable_shared_experts(hf_config.text_config)
+
+    @staticmethod
+    def shared_experts_unfused_layers(hf_config):
+        return BailingMoeV3ForCausalLM.shared_experts_unfused_layers(
+            hf_config.text_config
+        )
 
     def __init__(
         self,
@@ -131,6 +141,45 @@ class BailingMoeV3VLForConditionalGeneration(nn.Module):
 
     def get_input_embeddings(self):
         return self.model.get_input_embeddings()
+
+    def get_embed_and_head(self):
+        return self.model.get_embed_and_head()
+
+    @property
+    def start_layer(self) -> int:
+        return self.model.start_layer
+
+    @property
+    def end_layer(self) -> int:
+        return self.model.end_layer
+
+    def prepare_context_parallel_metadata_for_dcp(
+        self,
+        seq_lens,
+        extend_prefix_lens,
+        extend_prefix_lens_cpu,
+        extend_seq_lens,
+        req_pool_indices,
+        req_to_token,
+        seq_lens_sum,
+        kv_buffer_shape,
+        kv_cache_dtype,
+        kv_cache_device,
+        create_chunked_prefix_cache_kv_indices_fn,
+    ):
+        return self.model.prepare_context_parallel_metadata_for_dcp(
+            seq_lens,
+            extend_prefix_lens,
+            extend_prefix_lens_cpu,
+            extend_seq_lens,
+            req_pool_indices,
+            req_to_token,
+            seq_lens_sum,
+            kv_buffer_shape,
+            kv_cache_dtype,
+            kv_cache_device,
+            create_chunked_prefix_cache_kv_indices_fn,
+        )
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)

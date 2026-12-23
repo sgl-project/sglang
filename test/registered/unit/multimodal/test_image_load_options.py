@@ -20,16 +20,16 @@ from PIL import Image
 
 from sglang.srt.arg_groups.serving_hook import handle_multimodal
 from sglang.srt.managers.multimodal_processor import get_mm_processor_cls
+from sglang.srt.multimodal.media_io import (
+    resolve_gpu_image_decode,
+    resolve_rgb_conversion,
+    to_rgb,
+)
 from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
     TokenSpaceProcessStrategy,
 )
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils.common import (
-    resolve_gpu_image_decode,
-    resolve_rgb_conversion,
-    to_rgb,
-)
 from sglang.test.test_utils import CustomTestCase
 
 

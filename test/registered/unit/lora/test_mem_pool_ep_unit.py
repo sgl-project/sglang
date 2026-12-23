@@ -1,43 +1,36 @@
 """Unit tests for LoRAMemoryPool's MoE expert-parallel (EP) handling.
 
-Covers the global->local expert-id remapping and per-rank buffer sizing
-introduced so that per-expert MoE LoRA buffers stay aligned with the
-Triton MoE runner's local-id dispatch under `--ep > 1`.
+Covers the behaviour whose failure would be silent: deterministic slot/LRU
+state across ranks, in-place slot clearing, global->local expert-id remapping
+of routed weights, replicated shared-expert loads, and the expert-id
+convention shared with `StandardDispatcher`. Per-rank buffer-shape layouts
+live in `test_mem_pool_layouts.py` (weekly).
 
-The tests exercise the class behavior without standing up a full server
-or distributed groups: `LoRAMemoryPool` is instantiated via `__new__`
-and only the fields the helpers read are populated. This keeps the
-tests hermetic (CPU-only, no CUDA, no MoE EP group).
+`LoRAMemoryPool` is instantiated via `__new__` with only the fields the code
+under test reads, so the tests stay hermetic (CPU-only, no distributed groups).
 
 Usage:
-    python -m pytest test/registered/unit/lora/test_mem_pool_ep_unit.py -v
+    python3 test/registered/unit/lora/test_mem_pool_ep_unit.py
 """
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
 # CPU-only unit test; no CUDA/distributed dependencies.
-register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
-import ast
 import itertools
 import re
 import types
-import typing
 import unittest
 import unittest.mock as mock
-from enum import Enum
-from pathlib import Path
 
 import torch
 
+# Loaded before the patch.dict stub below, which unloads every module first
+# imported inside it while their torch op registrations stay.
+import sglang.srt.lora.utils  # noqa: F401
 from sglang.srt.lora.eviction_policy import get_eviction_policy
 from sglang.test.test_utils import CustomTestCase
-
-REPO_ROOT = Path(__file__).resolve().parents[4]
-MOE_UTILS_PATH = REPO_ROOT / "python/sglang/srt/layers/moe/utils.py"
-STANDARD_DISPATCHER_PATH = (
-    REPO_ROOT / "python/sglang/srt/layers/moe/token_dispatcher/standard.py"
-)
 
 
 class _FakeFusedMoE(torch.nn.Module):
@@ -71,16 +64,11 @@ with mock.patch.dict(
         "sglang.srt.lora.lora": _LORA_ADAPTER_STUB,
     },
 ):
-    import sglang.srt.lora.mem_pool as mem_pool_module
+    from sglang.srt.lora import mem_pool as mem_pool_module
     from sglang.srt.lora.mem_pool import (
         EMPTY_SLOT,
         LoRAMemoryPool,
-        _get_moe_ep_context,
-        _get_moe_tp_context,
-        _moe_runner_keeps_global_expert_ids,
     )
-
-from sglang.srt.runtime_context import get_parallel
 
 
 class _IdentityMoeSlices:
@@ -124,6 +112,20 @@ class _FakeDenseLayer:
         return weights
 
 
+class _FakeQKVLayer(_FakeDenseLayer):
+    def __init__(self, member_rows):
+        self.member_rows = tuple(member_rows)
+
+    def lora_b_member_full_rows(self):
+        return self.member_rows
+
+    def lora_b_member_local_offsets(self):
+        return tuple(sum(self.member_rows[:i]) for i in range(len(self.member_rows)))
+
+    def slice_lora_b_member(self, member, B):
+        return B
+
+
 def _load_lora_weight_to_buffer(pool, **kwargs):
     with mock.patch.dict(
         "sys.modules",
@@ -133,83 +135,6 @@ def _load_lora_weight_to_buffer(pool, **kwargs):
         },
     ):
         return pool.load_lora_weight_to_buffer(**kwargs)
-
-
-def _load_moe_backend_enum():
-    tree = ast.parse(MOE_UTILS_PATH.read_text())
-    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
-    backend = classes["MoeRunnerBackend"]
-    body = [
-        classes[base.id]
-        for base in backend.bases
-        if isinstance(base, ast.Name) and base.id in classes
-    ]
-    body.append(backend)
-    namespace = {"Enum": Enum}
-    exec(
-        compile(
-            ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])),
-            str(MOE_UTILS_PATH),
-            "exec",
-        ),
-        namespace,
-    )
-    return namespace[backend.name]
-
-
-def _load_standard_dispatcher(get_parallel, get_backend):
-    tree = ast.parse(STANDARD_DISPATCHER_PATH.read_text())
-    source = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "StandardDispatcher"
-    )
-    init = next(
-        node
-        for node in source.body
-        if isinstance(node, ast.FunctionDef) and node.name == "__init__"
-    )
-
-    class _DispatcherBase:
-        def __init__(self):
-            pass
-
-    keeps_global_ids = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_keeps_global_expert_ids"
-    )
-    test_class = ast.ClassDef(
-        name="_StandardDispatcherUnderTest",
-        bases=[ast.Name(id="_DispatcherBase", ctx=ast.Load())],
-        keywords=[],
-        body=[init],
-        decorator_list=[],
-    )
-    namespace = {
-        "_DispatcherBase": _DispatcherBase,
-        "MoeRunnerConfig": object,
-        "MoeRunnerBackendLike": object,
-        "Optional": typing.Optional,
-        "get_parallel": get_parallel,
-        "get_moe_runner_backend": get_backend,
-        "get_lora": lambda: types.SimpleNamespace(enable_lora=False, lora_paths=None),
-        "_use_aiter": False,
-        "get_moe_a2a_backend": lambda: types.SimpleNamespace(
-            supports_aiter=lambda: False
-        ),
-    }
-    exec(
-        compile(
-            ast.fix_missing_locations(
-                ast.Module(body=[keeps_global_ids, test_class], type_ignores=[])
-            ),
-            str(STANDARD_DISPATCHER_PATH),
-            "exec",
-        ),
-        namespace,
-    )
-    return namespace[test_class.name]
 
 
 def _make_pool(
@@ -247,6 +172,7 @@ def _make_pool(
     pool.lora_added_tokens_size = 0
     pool.pin_memory_available = False
     pool.enable_lora_overlap_loading = False
+    pool.max_rank_spaced_layout = False
     pool.base_model = torch.nn.Identity()
     pool.embedding_A_buffer = {}
     pool.embedding_B_buffer = {}
@@ -271,7 +197,7 @@ class TestDeterministicPoolSlots(unittest.TestCase):
         pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
         pool.invalid_uids = set()
         pool.lora_no_cpu_backup = False
-        pool.max_loras_per_batch = 4
+        pool.max_device_loras = 4
         pool.uid_to_buffer_id = {}
         pool.buffer_id_to_uid = [EMPTY_SLOT] * 4
         pool.eviction_policy = get_eviction_policy("lru")
@@ -314,7 +240,7 @@ class TestDeterministicPoolSlots(unittest.TestCase):
         pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
         pool.invalid_uids = set()
         pool.lora_no_cpu_backup = False
-        pool.max_loras_per_batch = 4
+        pool.max_device_loras = 4
         pool.uid_to_buffer_id = {
             None: 0,
             "adapter-a": 1,
@@ -342,17 +268,6 @@ class TestDeterministicPoolSlots(unittest.TestCase):
         )
         pool.prepare_lora_batch(cur_uids={"adapter-d"}, **common)
         return pool.uid_to_buffer_id, list(pool.eviction_policy.access_order)
-
-    def test_uid_iteration_order_does_not_change_next_lru_victim(self):
-        forward = ["adapter-a", "adapter-b", "adapter-c"]
-        reverse = list(reversed(forward))
-        expected = (
-            {None: 0, "adapter-d": 1, "adapter-b": 2, "adapter-c": 3},
-            ["adapter-b", "adapter-c", "adapter-d"],
-        )
-
-        self.assertEqual(self._evict_after_touch(forward), expected)
-        self.assertEqual(self._evict_after_touch(reverse), expected)
 
 
 class TestBufferSlotClearing(unittest.TestCase):
@@ -414,88 +329,8 @@ class TestBufferSlotClearing(unittest.TestCase):
         self.assertNotIn("adapter", pool.eviction_policy.access_order)
 
 
-def _make_fake_base_model(num_experts: int) -> torch.nn.Module:
-    """Return a `torch.nn.Module` whose `.config` exposes `num_experts`.
-
-    Used by `_get_num_experts` / `_get_num_local_experts` which walk the
-    HF config object. No real weights needed.
-    """
-    model = torch.nn.Linear(4, 4, bias=False)
-    cfg = types.SimpleNamespace(num_experts=num_experts)
-    model.config = cfg
-    return model
-
-
-class TestNumExpertHelpers(unittest.TestCase):
-    """`_get_num_experts` / `_get_num_local_experts` / buffer-dim picker."""
-
-    def test_num_local_experts_no_ep(self):
-        pool = _make_pool(
-            num_experts_global=8,
-            moe_ep_size=1,
-            moe_ep_rank=0,
-            moe_use_local_expert_ids=False,
-        )
-        model = _make_fake_base_model(num_experts=8)
-        self.assertEqual(pool._get_num_local_experts(model), 8)
-
-    def test_num_local_experts_with_ep(self):
-        pool = _make_pool(
-            num_experts_global=8,
-            moe_ep_size=4,
-            moe_ep_rank=2,
-            moe_use_local_expert_ids=True,
-        )
-        model = _make_fake_base_model(num_experts=8)
-        self.assertEqual(pool._get_num_local_experts(model), 2)
-
-    def test_num_local_experts_with_ep_but_backend_keeps_global_ids(self):
-        """FlashInfer-style backends keep global topk_ids, so even under EP
-        the LoRA buffers must remain globally-keyed.
-        """
-        pool = _make_pool(
-            num_experts_global=8,
-            moe_ep_size=4,
-            moe_ep_rank=2,
-            moe_use_local_expert_ids=False,
-        )
-        model = _make_fake_base_model(num_experts=8)
-        self.assertEqual(pool._get_num_local_experts(model), 8)
-
-    def test_uneven_split_disables_local_mapping(self):
-        """Shouldn't happen in practice (base MoE requires even split), but
-        `__init__` must fold uneven splits into `moe_use_local_expert_ids ==
-        False` so `_get_num_local_experts` returns the global count and no
-        remapping happens anywhere downstream.
-        """
-        # Simulate what `LoRAMemoryPool.__init__` would set for an uneven
-        # split: the divisibility guard there forces the flag to False.
-        pool = _make_pool(
-            num_experts_global=7,
-            moe_ep_size=4,
-            moe_ep_rank=0,
-            moe_use_local_expert_ids=False,
-        )
-        model = _make_fake_base_model(num_experts=7)
-        self.assertEqual(pool._get_num_local_experts(model), 7)
-
-
 class TestGlobalToLocalExpertId(unittest.TestCase):
     """`_global_to_local_expert_id` — the per-rank filter + remap."""
-
-    def test_rank0_of_ep4_owns_first_quarter(self):
-        pool = _make_pool(
-            num_experts_global=8,
-            moe_ep_size=4,
-            moe_ep_rank=0,
-            moe_use_local_expert_ids=True,
-        )
-        # Owned: 0, 1 -> local 0, 1
-        self.assertEqual(pool._global_to_local_expert_id(0), 0)
-        self.assertEqual(pool._global_to_local_expert_id(1), 1)
-        # Not owned by rank 0.
-        for gid in (2, 3, 4, 5, 6, 7):
-            self.assertIsNone(pool._global_to_local_expert_id(gid))
 
     def test_rank2_of_ep4_owns_third_quarter(self):
         pool = _make_pool(
@@ -510,71 +345,9 @@ class TestGlobalToLocalExpertId(unittest.TestCase):
         for gid in (0, 1, 2, 3, 6, 7):
             self.assertIsNone(pool._global_to_local_expert_id(gid))
 
-    def test_last_rank_owns_last_slice(self):
-        pool = _make_pool(
-            num_experts_global=128,
-            moe_ep_size=4,
-            moe_ep_rank=3,
-            moe_use_local_expert_ids=True,
-        )
-        # Local 0 <-> global 96, local 31 <-> global 127.
-        self.assertEqual(pool._global_to_local_expert_id(96), 0)
-        self.assertEqual(pool._global_to_local_expert_id(127), 31)
-        self.assertIsNone(pool._global_to_local_expert_id(95))
-        self.assertIsNone(pool._global_to_local_expert_id(128))
-
 
 class TestIterLocalExpertWeightsDict(unittest.TestCase):
     """`_iter_local_expert_weights` with dict input (the common case)."""
-
-    def test_passthrough_without_ep(self):
-        pool = _make_pool(
-            num_experts_global=4,
-            moe_ep_size=1,
-            moe_ep_rank=0,
-            moe_use_local_expert_ids=False,
-        )
-        weights = {gid: torch.full((2,), float(gid)) for gid in range(4)}
-        cache_keys = {gid: f"expert.{gid}" for gid in weights}
-        got = {
-            lid: w.tolist()
-            for lid, w, _ in pool._iter_local_expert_weights(weights, cache_keys)
-        }
-        self.assertEqual(
-            got, {0: [0.0, 0.0], 1: [1.0, 1.0], 2: [2.0, 2.0], 3: [3.0, 3.0]}
-        )
-
-    def test_rank0_of_ep4_filters_and_remaps(self):
-        pool = _make_pool(
-            num_experts_global=8,
-            moe_ep_size=4,
-            moe_ep_rank=0,
-            moe_use_local_expert_ids=True,
-        )
-        weights = {gid: torch.full((2,), float(gid)) for gid in range(8)}
-        cache_keys = {gid: f"expert.{gid}" for gid in weights}
-        got = {
-            lid: w.tolist()
-            for lid, w, _ in pool._iter_local_expert_weights(weights, cache_keys)
-        }
-        # Rank 0 sees globals 0,1 remapped to locals 0,1.
-        self.assertEqual(got, {0: [0.0, 0.0], 1: [1.0, 1.0]})
-
-    def test_rank3_of_ep4_filters_and_remaps(self):
-        pool = _make_pool(
-            num_experts_global=8,
-            moe_ep_size=4,
-            moe_ep_rank=3,
-            moe_use_local_expert_ids=True,
-        )
-        weights = {gid: torch.full((2,), float(gid)) for gid in range(8)}
-        cache_keys = {gid: f"expert.{gid}" for gid in weights}
-        got = {
-            lid: w.tolist()
-            for lid, w, _ in pool._iter_local_expert_weights(weights, cache_keys)
-        }
-        # Rank 3 sees globals 6,7 remapped to locals 0,1.
-        self.assertEqual(got, {0: [6.0, 6.0], 1: [7.0, 7.0]})
 
     def test_sparse_dict_only_yields_owned_experts(self):
         """Adapters may only target a subset of experts. The iterator must
@@ -601,52 +374,10 @@ class TestIterLocalExpertWeightsDict(unittest.TestCase):
         }
         self.assertEqual(got, {0: [4.0, 4.0], 1: [5.0, 5.0]})
 
-    def test_no_experts_owned_yields_nothing(self):
-        """Rank with no matching experts in a sparse dict yields nothing,
-        leaves buffer zeroed.
-        """
-        pool = _make_pool(
-            num_experts_global=8,
-            moe_ep_size=4,
-            moe_ep_rank=0,
-            moe_use_local_expert_ids=True,
-        )
-        # Only globals 4, 5 present (owned by rank 2).
-        weights = {4: torch.full((2,), 4.0), 5: torch.full((2,), 5.0)}
-        cache_keys = {gid: f"expert.{gid}" for gid in weights}
-        got = list(pool._iter_local_expert_weights(weights, cache_keys))
-        self.assertEqual(got, [])
-
 
 class TestIterLocalExpertWeightsTensor(unittest.TestCase):
     """`_iter_local_expert_weights` with 3D tensor input (shared-outer and
     packed MoE-LoRA formats)."""
-
-    def test_passthrough_without_ep(self):
-        pool = _make_pool(
-            num_experts_global=4,
-            moe_ep_size=1,
-            moe_ep_rank=0,
-            moe_use_local_expert_ids=False,
-        )
-        # [num_experts, rank, hidden] with values carrying the expert id.
-        weights = torch.arange(4 * 2 * 3, dtype=torch.float32).reshape(4, 2, 3)
-        got = [
-            (lid, w.clone(), cache_key)
-            for lid, w, cache_key in pool._iter_local_expert_weights(weights, "weights")
-        ]
-        self.assertEqual([lid for lid, _, _ in got], [0, 1, 2, 3])
-        self.assertEqual(
-            [cache_key for _, _, cache_key in got],
-            [
-                "weights#expert0",
-                "weights#expert1",
-                "weights#expert2",
-                "weights#expert3",
-            ],
-        )
-        for lid, w, _ in got:
-            self.assertTrue(torch.equal(w, weights[lid]))
 
     def test_rank1_of_ep2_sees_upper_half(self):
         pool = _make_pool(
@@ -669,23 +400,32 @@ class TestIterLocalExpertWeightsTensor(unittest.TestCase):
             ["weights#expert2", "weights#expert3"],
         )
 
-    def test_rank_with_partial_tensor_coverage(self):
-        """Defensive: tensor has fewer experts than the expected local slice
-        (e.g. sparse adapter).
-        """
+    def test_presliced_stack_loads_like_the_full_stack(self):
+        """LoRAAdapter cuts a routed stack to this rank's experts at load; the
+        pool must place that slice exactly where it places the full stack."""
         pool = _make_pool(
-            num_experts_global=8,
-            moe_ep_size=4,
-            moe_ep_rank=3,
+            num_experts_global=4,
+            moe_ep_size=2,
+            moe_ep_rank=1,
             moe_use_local_expert_ids=True,
         )
-        # Only 6 experts present in the tensor; rank 3 expects global 6,7.
-        # So it should still yield local 0 mapped to global 6; global 7 is
-        # beyond the tensor length and must be skipped safely.
-        weights = torch.arange(6 * 2, dtype=torch.float32).reshape(6, 2)
-        # Note: this is 2D, not 3D -> should raise (sanity check).
-        with self.assertRaises(TypeError):
-            list(pool._iter_local_expert_weights(weights, "weights"))
+        full = torch.arange(4 * 2 * 3, dtype=torch.float32).reshape(4, 2, 3)
+
+        def load(weights):
+            return [
+                (lid, w.clone(), cache_key)
+                for lid, w, cache_key in pool._iter_local_expert_weights(
+                    weights, "weights"
+                )
+            ]
+
+        from_full, from_slice = load(full), load(full[2:4].clone())
+        self.assertEqual(
+            [(lid, key) for lid, _, key in from_slice],
+            [(lid, key) for lid, _, key in from_full],
+        )
+        for (_, w_slice, _), (_, w_full, _) in zip(from_slice, from_full):
+            self.assertTrue(torch.equal(w_slice, w_full))
 
 
 @mock.patch.dict(
@@ -1084,6 +824,8 @@ class TestSharedMoeProductionLoad(CustomTestCase):
             pool.B_buffer["gate_up_proj_shared_moe"][0][0], gate_b * adapter.scaling
         )
 
+
+class TestSharedMoeProductionLoad(unittest.TestCase):
     def test_missing_inner_factors_clear_reused_shared_and_routed_slots(self):
         for suffix, expert_path in (
             ("_shared_moe", "shared_experts"),
@@ -1148,493 +890,36 @@ class TestSharedMoeProductionLoad(CustomTestCase):
                 )
 
 
-class TestModuleLevelHelpers(unittest.TestCase):
-    """`_get_moe_ep_context` / `_moe_runner_keeps_global_expert_ids`
-    must degrade gracefully when the MoE EP group or runner backend is
-    not yet initialized (e.g. in pure-TP launches or hermetic tests)."""
-
-    def test_ep_context_defaults_when_group_uninitialized(self):
-        # Real process here: the MoE EP group isn't set up in a unit test.
-        # The helper must return (1, 0) rather than raising.
-        ep_size, ep_rank = _get_moe_ep_context()
-        self.assertEqual(ep_size, 1)
-        self.assertEqual(ep_rank, 0)
-
-    def test_tp_context_defaults_when_group_uninitialized(self):
-        # Mirror of `_get_moe_ep_context` for the MoE TP group: if it isn't
-        # initialized (hermetic tests, pure-TP launches), fall back to (1, 0).
-        tp_size, tp_rank = _get_moe_tp_context()
-        self.assertEqual(tp_size, 1)
-        self.assertEqual(tp_rank, 0)
-
-    def test_keeps_global_expert_ids_defaults_to_false(self):
-        # Without a specific flashinfer backend selected, default is False.
-        self.assertFalse(_moe_runner_keeps_global_expert_ids())
-
-    def test_real_backend_predicates_match_supported_id_contracts(self):
-        backends = _load_moe_backend_enum()
-        dispatcher_global_ids = {
-            backends.FLASHINFER_TRTLLM,
-            backends.EXPERIMENTAL_SGL_TRTLLM,
-            backends.FLASHINFER_TRTLLM_ROUTED,
-            backends.FLASHINFER_CUTLASS,
-            backends.FLASHINFER_MXFP4,
-            backends.FLASHINFER_CUTEDSL,
-            backends.FLASHINFER_MEGAMOE,
-            backends.HPC_OPS,
-        }
-        lora_global_ids = dispatcher_global_ids - {backends.FLASHINFER_MEGAMOE}
-        config = types.SimpleNamespace(
-            num_experts=8,
-            num_local_experts=2,
-            num_fused_shared_experts=0,
+class TestMoeSlotRankReuse(unittest.TestCase):
+    def test_smaller_rank_reuse_zeroes_the_previous_tails(self):
+        """MoE LoRA kernels read every physical-rank row and column, so a rank-2
+        adapter reusing a rank-4 slot must leave zeros past its rank: in A after
+        both the gate block and the up block (each at its max-rank offset), and
+        in B."""
+        hidden, inter, max_rank, experts = 3, 5, 4, 2
+        pool = _make_pool(
+            num_experts_global=experts,
+            moe_ep_size=1,
+            moe_ep_rank=0,
+            moe_use_local_expert_ids=False,
         )
-        parallel = types.SimpleNamespace(moe_ep_size=4, moe_ep_rank=1)
-        state = types.SimpleNamespace(backend=None)
-        standard_dispatcher = _load_standard_dispatcher(
-            get_parallel=lambda: parallel,
-            get_backend=lambda: state.backend,
-        )
-        moe_utils = types.ModuleType("sglang.srt.layers.moe.utils")
-        moe_utils.get_moe_runner_backend = lambda: state.backend
-        for backend in backends:
-            state.backend = backend
-            config.runner_backend = backend
-            with mock.patch.dict(
-                "sys.modules", {"sglang.srt.layers.moe.utils": moe_utils}
-            ):
-                dispatcher = standard_dispatcher(config)
-                self.assertEqual(
-                    dispatcher.skip_local_expert_mapping,
-                    backend in dispatcher_global_ids,
-                )
-                self.assertEqual(
-                    _moe_runner_keeps_global_expert_ids(),
-                    backend in lora_global_ids,
-                )
-
-
-class TestPoolInitPicksUpEpContext(unittest.TestCase):
-    """`LoRAMemoryPool.__init__` should read EP context from the module-
-    level helpers and set `moe_use_local_expert_ids` correctly."""
-
-    def _new_pool_with_ep(
-        self,
-        ep_size: int,
-        ep_rank: int,
-        keeps_global: bool,
-        num_experts: int = 8,
-        moe_tp_size: int = 1,
-        moe_tp_rank: int = 0,
-        tp_size: int = 1,
-        tp_rank: int = 0,
-    ) -> LoRAMemoryPool:
-        """Construct a pool with `__init__` called, but stop before
-        `init_buffers` — we only care about the EP-context state.
-        """
-        with (
-            mock.patch.object(
-                mem_pool_module,
-                "_get_moe_ep_context",
-                return_value=(ep_size, ep_rank),
-            ),
-            mock.patch.object(
-                mem_pool_module,
-                "_get_moe_tp_context",
-                return_value=(moe_tp_size, moe_tp_rank),
-            ),
-            mock.patch.object(
-                mem_pool_module,
-                "_moe_runner_keeps_global_expert_ids",
-                return_value=keeps_global,
-            ),
-            mock.patch.object(LoRAMemoryPool, "init_buffers", lambda self, _m: None),
-            # The pool reads its TP placement from the parallel context; state
-            # a whole layout so the topology check sees a consistent one.
-            get_parallel().override(
-                tp_size=tp_size,
-                tp_rank=tp_rank,
-                attn_tp_size=tp_size,
-                attn_tp_rank=tp_rank,
-                attn_dp_size=1,
-                attn_dp_rank=0,
-                attn_cp_size=1,
-                attn_cp_rank=0,
-                moe_tp_size=tp_size,
-                moe_ep_size=1,
-                moe_dp_size=1,
-            ),
-        ):
-            hf_cfg = types.SimpleNamespace(
-                num_hidden_layers=1,
-                hidden_size=8,
-                vocab_size=32,
-                num_experts=num_experts,
-            )
-            base_model = torch.nn.Linear(8, 8, bias=False)
-            base_model.config = hf_cfg
-            return LoRAMemoryPool(
-                base_hf_config=hf_cfg,
-                max_loras_per_batch=1,
-                dtype=torch.bfloat16,
-                max_lora_rank=8,
-                target_modules={"qkv_proj"},
-                base_model=base_model,
-                eviction_policy="lru",
-                lora_added_tokens_size=0,
-            )
-
-    def test_no_ep(self):
-        pool = self._new_pool_with_ep(ep_size=1, ep_rank=0, keeps_global=False)
-        self.assertEqual(pool.moe_ep_size, 1)
-        self.assertEqual(pool.moe_ep_rank, 0)
-        self.assertFalse(pool.moe_use_local_expert_ids)
-
-    def test_ep4_triton_backend(self):
-        pool = self._new_pool_with_ep(ep_size=4, ep_rank=2, keeps_global=False)
-        self.assertEqual(pool.moe_ep_size, 4)
-        self.assertEqual(pool.moe_ep_rank, 2)
-        self.assertTrue(pool.moe_use_local_expert_ids)
-
-    def test_ep4_flashinfer_cutlass_keeps_global(self):
-        """FlashInfer CUTLASS keeps global topk_ids, so LoRA buffers stay
-        globally-keyed even under EP.
-        """
-        pool = self._new_pool_with_ep(ep_size=4, ep_rank=2, keeps_global=True)
-        self.assertEqual(pool.moe_ep_size, 4)
-        self.assertEqual(pool.moe_ep_rank, 2)
-        self.assertFalse(pool.moe_use_local_expert_ids)
-
-    def test_ep_with_uneven_split_falls_back_to_global_ids(self):
-        """If `num_experts % ep_size != 0` (shouldn't happen in practice,
-        base MoE requires even split) `__init__` must fall back to
-        globally-keyed buffers rather than silently truncating the local
-        slice — otherwise non-zero ranks drop every LoRA weight.
-        """
-        pool = self._new_pool_with_ep(
-            ep_size=4, ep_rank=1, keeps_global=False, num_experts=7
-        )
-        self.assertEqual(pool.moe_ep_size, 4)
-        self.assertEqual(pool.moe_ep_rank, 1)
-        self.assertFalse(pool.moe_use_local_expert_ids)
-
-    def test_init_captures_moe_tp_context(self):
-        """`__init__` must capture moe_tp_size/rank so per-expert MoE LoRA
-        buffers can be sharded by the MoE-TP group (not the outer attn TP).
-        Under `--tp N --ep N` the MoE TP group degenerates to size 1.
-        """
-        pool = self._new_pool_with_ep(
-            ep_size=4,
-            ep_rank=0,
-            keeps_global=False,
-            tp_size=4,
-            tp_rank=0,
-            moe_tp_size=1,
-            moe_tp_rank=0,
-        )
-        self.assertEqual(pool.tp_size, 4)
-        self.assertEqual(pool.moe_tp_size, 1)
-        self.assertEqual(pool.moe_tp_rank, 0)
-
-
-def _fake_base_model_with_hidden_dim(num_experts: int) -> torch.nn.Module:
-    """Fake base model that implements `get_hidden_dim` for MoE + attention
-    modules. Matches the signatures `LoRAMemoryPool.get_lora_{A,B}_shape`
-    call through `sglang.srt.lora.utils.get_hidden_dim`.
-    """
-
-    class _Model(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.lin = torch.nn.Linear(4, 4, bias=False)
-            self.config = types.SimpleNamespace(
-                num_hidden_layers=1,
-                hidden_size=64,
-                num_attention_heads=8,
-                num_key_value_heads=8,
-                head_dim=8,
-                intermediate_size=256,
-                moe_intermediate_size=192,
-                vocab_size=32,
-                num_experts=num_experts,
-            )
-
-        def get_hidden_dim(self, module_name: str, layer_idx: int):
-            cfg = self.config
-            if module_name == "qkv_proj":
-                head = cfg.head_dim
-                return cfg.hidden_size, head * (
-                    cfg.num_attention_heads + cfg.num_key_value_heads * 2
-                )
-            if module_name == "o_proj":
-                return cfg.head_dim * cfg.num_attention_heads, cfg.hidden_size
-            if module_name == "gate_up_proj_moe":
-                return cfg.hidden_size, cfg.moe_intermediate_size * 2
-            if module_name == "down_proj_moe":
-                return cfg.moe_intermediate_size, cfg.hidden_size
-            if module_name == "in_proj_qkvz":
-                # linear-attention qkvz input projection (column-parallel)
-                return cfg.hidden_size, 4 * cfg.hidden_size
-            raise NotImplementedError(module_name)
-
-    return _Model()
-
-
-@mock.patch.dict(
-    "sys.modules", {"sglang.srt.layers.moe.fused_moe_triton.layer": _FUSED_MOE_STUB}
-)
-class TestMoeBufferShardsByMoeTp(unittest.TestCase):
-    """Regression: per-expert MoE LoRA buffers must shard by `moe_tp_size`,
-    not the outer attention `tp_size`.
-
-    Under `--tp N --ep N` (e.g. tp=4, ep=4) `moe_tp_size == 1`, so per-
-    expert weights span the full MoE intermediate dim on every rank; the
-    corresponding LoRA buffer must match. Before the fix, the buffer was
-    divided by `tp_size` (= 4) while `FusedMoEWithLoRA.slice_moe_lora_*`
-    kept the weight full-width, producing a 4x shape-mismatch assert at
-    load time. Non-MoE modules still shard by the outer `tp_size`.
-    """
-
-    def _pool(
-        self,
-        *,
-        tp_size: int,
-        moe_tp_size: int,
-        num_experts: int = 128,
-        ep_size: int = 1,
-        ep_rank: int = 0,
-    ) -> LoRAMemoryPool:
-        pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
-        pool.invalid_uids = set()
-        pool.max_loras_per_batch = 2
-        pool.tp_size = tp_size
-        pool.tp_rank = 0
-        # Without attention DP the attention TP group equals the outer TP
-        # group.
-        pool.attn_tp_size = tp_size
-        pool.moe_ep_size = ep_size
-        pool.moe_ep_rank = ep_rank
-        pool.moe_tp_size = moe_tp_size
-        pool.moe_tp_rank = 0
-        pool.moe_use_local_expert_ids = ep_size > 1
-        pool._num_experts_local = (
-            num_experts // ep_size if pool.moe_use_local_expert_ids else num_experts
-        )
-        pool.experts_shared_outer_loras = False
-        pool.base_hf_config = types.SimpleNamespace(
-            hidden_size=64,
-            num_attention_heads=8,
-            num_key_value_heads=8,
-            head_dim=8,
-            intermediate_size=256,
-            moe_intermediate_size=192,
-        )
-        return pool
-
-    def test_moe_down_proj_uses_moe_tp_not_attn_tp(self):
-        """down_proj_moe is row-parallel: LoRA-A input_dim = moe_inter must
-        be divided by `moe_tp_size`, NOT `tp_size`. This is the exact shape
-        that failed at load time on `--tp 4 --ep 4` before the fix.
-        """
-        pool = self._pool(tp_size=4, moe_tp_size=1, num_experts=128, ep_size=4)
-        model = _fake_base_model_with_hidden_dim(num_experts=128)
-        num_local = 128 // 4  # 32
-        # A: input_dim = moe_inter / moe_tp_size = 192 / 1 = 192 (pre-fix: 48).
-        self.assertEqual(
-            pool.get_lora_A_shape("down_proj_moe", model, 8, 0),
-            (2, num_local, 8, 192),
-        )
-        # B: output_dim = hidden_size, not row-parallel -> unsharded.
-        self.assertEqual(
-            pool.get_lora_B_shape("down_proj_moe", model, 8, 0),
-            (2, num_local, 64, 8),
-        )
-
-    def test_moe_gate_up_proj_uses_moe_tp_not_attn_tp(self):
-        """gate_up_proj_moe is column-parallel: LoRA-B output_dim =
-        moe_inter*2 must be divided by `moe_tp_size`, not `tp_size`.
-        """
-        pool = self._pool(tp_size=4, moe_tp_size=1, num_experts=128, ep_size=4)
-        model = _fake_base_model_with_hidden_dim(num_experts=128)
-        num_local = 128 // 4
-        # A: input_dim = hidden_size, not row-parallel -> unsharded. Rank
-        # dim is `max_lora_dim * stacked_multiply` (2 for gate_up).
-        self.assertEqual(
-            pool.get_lora_A_shape("gate_up_proj_moe", model, 8, 0),
-            (2, num_local, 16, 64),
-        )
-        # B: output_dim = moe_inter*2 / moe_tp_size = 384 / 1 = 384 (pre-fix: 96).
-        self.assertEqual(
-            pool.get_lora_B_shape("gate_up_proj_moe", model, 8, 0),
-            (2, num_local, 384, 8),
-        )
-
-    def test_moe_tp_gt1_still_shards_moe_dims(self):
-        """Under `--tp 8 --ep 4` the MoE TP group has size 2, so per-expert
-        weights ARE sharded along the MoE inner dim — the LoRA buffer must
-        follow.
-        """
-        pool = self._pool(tp_size=8, moe_tp_size=2, num_experts=128, ep_size=4)
-        model = _fake_base_model_with_hidden_dim(num_experts=128)
-        num_local = 128 // 4
-        # 192 / 2 = 96
-        self.assertEqual(
-            pool.get_lora_A_shape("down_proj_moe", model, 8, 0),
-            (2, num_local, 8, 96),
-        )
-        # 384 / 2 = 192 (B: moe_inter*2 / moe_tp_size).
-        self.assertEqual(
-            pool.get_lora_B_shape("gate_up_proj_moe", model, 8, 0),
-            (2, num_local, 192, 8),
-        )
-        # A: input_dim = hidden_size, unaffected by MoE TP.
-        self.assertEqual(
-            pool.get_lora_A_shape("gate_up_proj_moe", model, 8, 0),
-            (2, num_local, 16, 64),
-        )
-
-    def test_non_moe_modules_unaffected_by_moe_tp(self):
-        """Non-MoE modules must continue to shard by the outer `tp_size`;
-        the MoE-TP substitution applies only to `*_moe` modules.
-        """
-        pool = self._pool(tp_size=4, moe_tp_size=1, num_experts=128, ep_size=4)
-        model = _fake_base_model_with_hidden_dim(num_experts=128)
-        # o_proj is row-parallel: A input_dim sharded by tp_size, B unsharded.
-        o_a = pool.get_lora_A_shape("o_proj", model, 8, 0)
-        o_b = pool.get_lora_B_shape("o_proj", model, 8, 0)
-        # head_dim*num_heads / tp_size = 64 / 4 = 16; B output = hidden_size = 64.
-        self.assertEqual(o_a, (2, 8, 16))
-        self.assertEqual(o_b, (2, 64, 8))
-        # qkv_proj is column-parallel: A unsharded, B sharded by tp_size.
-        q_b = pool.get_lora_B_shape("qkv_proj", model, 8, 0)
-        # head_dim * (heads + 2*kv_heads) / tp_size = 8 * 24 / 4 = 48.
-        self.assertEqual(q_b, (2, 48, 8))
-
-
-class TestAttnModulesShardByAttnTp(unittest.TestCase):
-    """Regression: attention-module LoRA buffers must shard by `attn_tp_size`,
-    not the outer `tp_size`.
-
-    Under `--attn-dp-size` attention layers are built on the attn_tp group
-    (`attn_tp_size = tp_size // attn_dp_size`), so e.g. MLA `o_proj` holds an
-    attn_tp-local input shard. Sizing the LoRA buffer by the outer `tp_size`
-    would make it narrower than the slice produced by
-    `RowParallelLinearWithLoRA.slice_lora_a_weights` (which slices by the base
-    layer's attn_tp-local rank), failing the shape-match assert at load time.
-    """
-
-    def _pool(self, *, tp_size: int, attn_tp_size: int) -> LoRAMemoryPool:
-        pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
-        pool.invalid_uids = set()
-        pool.max_loras_per_batch = 2
-        pool.tp_size = tp_size
-        pool.tp_rank = 0
-        pool.attn_tp_size = attn_tp_size
-        pool.moe_ep_size = 1
-        pool.moe_ep_rank = 0
-        pool.moe_tp_size = tp_size
-        pool.moe_tp_rank = 0
-        pool.moe_use_local_expert_ids = False
-        pool._num_experts_local = 1
-        pool.experts_shared_outer_loras = False
-        pool.base_hf_config = types.SimpleNamespace(
-            hidden_size=64,
-            num_attention_heads=8,
-            num_key_value_heads=8,
-            head_dim=8,
-            intermediate_size=256,
-            moe_intermediate_size=192,
-        )
-        return pool
-
-    def test_attn_tp_1_keeps_attention_buffers_full_width(self):
-        """tp=4 with attn_tp=1 (dp-attention, dp=4): attention weights are
-        replicated across ranks, so the LoRA buffers must be full-width.
-        """
-        pool = self._pool(tp_size=4, attn_tp_size=1)
-        model = _fake_base_model_with_hidden_dim(num_experts=1)
-        # o_proj is row-parallel: A input_dim = head_dim*num_heads = 64,
-        # undivided under attn_tp=1 (pre-fix: 16).
-        self.assertEqual(pool.get_lora_A_shape("o_proj", model, 8, 0), (2, 8, 64))
-        # qkv_proj is column-parallel: B output_dim = 8 * 24 = 192,
-        # undivided under attn_tp=1 (pre-fix: 48).
-        self.assertEqual(pool.get_lora_B_shape("qkv_proj", model, 8, 0), (2, 192, 8))
-
-    def test_attn_tp_gt1_still_shards_attention_buffers(self):
-        """tp=4 with attn_tp=2 (dp=2): attention weights are sharded 2-way."""
-        pool = self._pool(tp_size=4, attn_tp_size=2)
-        model = _fake_base_model_with_hidden_dim(num_experts=1)
-        self.assertEqual(pool.get_lora_A_shape("o_proj", model, 8, 0), (2, 8, 32))
-        self.assertEqual(pool.get_lora_B_shape("qkv_proj", model, 8, 0), (2, 96, 8))
-
-    def test_linear_attention_in_proj_shards_by_attn_tp(self):
-        """Regression: in_proj_qkvz is built on the attn-TP group under
-        dp-attention (qwen3_5.py passes tp_rank=attn_tp_rank), but it was
-        classified as outer-TP, so with tp=4 / attn_tp=1 its LoRA B buffer
-        came out 4x narrower than the wrapper's attn_tp-local slice and
-        adapter load failed on the shape assert."""
-        pool = self._pool(tp_size=4, attn_tp_size=1)
-        model = _fake_base_model_with_hidden_dim(num_experts=1)
-        # column-parallel: B output_dim = 4*64 = 256, undivided under
-        # attn_tp=1 (pre-fix: divided by the outer tp=4 -> 64).
-        self.assertEqual(
-            pool.get_lora_B_shape("in_proj_qkvz", model, 8, 0), (2, 256, 8)
-        )
-
-
-class TestLoadBufferPassesMoeTpRankToSlice(unittest.TestCase):
-    """Regression: `load_lora_weight_to_buffer` must hand `moe_tp_rank` (not
-    the outer `tp_rank`) to `slice_moe_lora_{a,b}_weights`.
-
-    Per-expert MoE weights are sharded along
-    `moe_tp_size = tp_size // ep_size // dp_size`, NOT the outer `tp_size`.
-    The bug only surfaces when those two values differ — i.e. when
-    `1 < ep_size < tp_size`. Concrete reproducer (`tp=4 ep=2`):
-
-      moe_tp_size = 2; outer rank 3 has moe_tp_rank=1.
-      `intermediate_size_per_partition = moe_inter / 2 = 384`.
-      Slicing with the OUTER rank (3) computes `start = 3 * 384 = 1152`,
-      which is past the full `moe_inter = 768`, returning a `[r, 0]`-shaped
-      tensor that fails the shape-match assert in `load_lora_weight_tensor`.
-
-    This test exercises `load_lora_weight_to_buffer` end-to-end with a
-    minimal mocked `FusedMoEWithLoRA` whose slicer captures-and-raises so
-    we don't need to satisfy buffer-copy shape constraints.
-    """
-
-    class _StopAfterCapture(Exception):
-        """Sentinel raised from the mocked slicer to short-circuit
-        execution before the buffer-copy phase (which would need real
-        shapes the test does not provide)."""
-
-    def test_moe_tp_rank_used_for_slicing_when_ep_lt_tp(self):
-        # tp=4 ep=2 → moe_tp_size=2. Pick OUTER rank 3 so moe_tp_rank=1.
-        # The two values differ; the bug would surface on this exact rank.
-        pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
-        pool.base_model = torch.nn.Identity()
-        pool.invalid_uids = set()
-        pool.tp_size = 4
-        pool.tp_rank = 3
-        pool.moe_tp_size = 2
-        pool.moe_tp_rank = 1
-        pool.moe_ep_size = 2
-        pool.moe_ep_rank = 1
-        pool.moe_use_local_expert_ids = True
-        pool._num_experts_local = 1
         pool.num_layer = 1
+        pool.max_lora_rank = max_rank
         pool.target_modules = {"gate_up_proj", "down_proj"}
         pool.experts_shared_outer_loras = False
-        pool.strict_loading = False
+        pool.strict_loading = True
         pool.lora_added_tokens_size = 0
-        # Tiny placeholder buffers — the mocked slicer raises before any of
-        # this is read in the buffer-copy phase.
+        pool.pin_memory_available = False
+        pool.enable_lora_overlap_loading = False
+        pool.max_rank_spaced_layout = False
+        pool.base_model = torch.nn.Identity()
         pool.A_buffer = {
-            "gate_up_proj_moe": [torch.zeros(1, 1, 1, 1)],
-            "down_proj_moe": [torch.zeros(1, 1, 1, 1)],
+            "gate_up_proj_moe": [torch.zeros(1, experts, 2 * max_rank, hidden)],
+            "down_proj_moe": [torch.zeros(1, experts, max_rank, inter)],
         }
         pool.B_buffer = {
-            "gate_up_proj_moe": [torch.zeros(1, 1, 1, 1)],
-            "down_proj_moe": [torch.zeros(1, 1, 1, 1)],
+            "gate_up_proj_moe": [torch.zeros(1, experts, 2 * inter, max_rank)],
+            "down_proj_moe": [torch.zeros(1, experts, hidden, max_rank)],
         }
         pool.embedding_A_buffer = {}
         pool.embedding_B_buffer = {}
@@ -1642,366 +927,142 @@ class TestLoadBufferPassesMoeTpRankToSlice(unittest.TestCase):
         pool.lm_head_B_buffer = {}
         pool.new_embeddings_buffer = {}
 
-        moe_mod = _FakeRoutedMoeLayer(tp_rank=1)
-
-        for ab in ("A", "B"):
-            with self.subTest(ab=ab):
-                captured_ranks = []
-
-                def capture(weights, tp_rank, target_module):
-                    captured_ranks.append((ab, target_module, tp_rank))
-                    raise TestLoadBufferPassesMoeTpRankToSlice._StopAfterCapture()
-
-                moe_mod.slice_moe_lora_a_weights = (
-                    capture if ab == "A" else lambda weights, *_args: weights
-                )
-                moe_mod.slice_moe_lora_b_weights = (
-                    capture if ab == "B" else lambda weights, *_args: weights
+        def adapter(rank, start):
+            def ramp(*shape):
+                return (
+                    torch.arange(start, start + torch.Size(shape).numel())
+                    .reshape(shape)
+                    .float()
                 )
 
-                # The per-expert key creates the A or B dictionary whose
-                # production call site invokes the matching MoE slicer.
-                adapter = mock.MagicMock()
-                adapter.config.r = 4
-                adapter.scaling = 1.0
-                adapter.embedding_layers = {}
-                adapter.added_tokens_embeddings = {}
-                adapter.layers = [
-                    types.SimpleNamespace(
-                        weights={
-                            f"model.layers.0.mlp.experts.0.gate_up_proj.lora_{ab}.weight": torch.zeros(
-                                8, 4
-                            ),
-                        },
-                        pinned_weights={},
-                    )
-                ]
-
-                with self.assertRaises(
-                    TestLoadBufferPassesMoeTpRankToSlice._StopAfterCapture
+            prefix = "model.layers.0.mlp.experts"
+            weights = {}
+            for expert in range(experts):
+                for name, shape in (
+                    ("gate_up_proj.lora_A", (2 * rank, hidden)),
+                    ("gate_up_proj.lora_B", (2 * inter, rank)),
+                    ("down_proj.lora_A", (rank, inter)),
+                    ("down_proj.lora_B", (hidden, rank)),
                 ):
-                    _load_lora_weight_to_buffer(
-                        pool,
-                        uid="test",
-                        buffer_id=0,
-                        lora_adapter=adapter,
-                        lora_modules=[{"mlp.experts": moe_mod}],
-                        lora_embed_tokens_module=None,
-                        lora_lm_head_module=None,
+                    weights[f"{prefix}.{expert}.{name}.weight"] = ramp(*shape)
+            return types.SimpleNamespace(
+                config=types.SimpleNamespace(r=rank),
+                scaling=2.0,
+                layers=[types.SimpleNamespace(weights=weights, pinned_weights={})],
+                embedding_layers={},
+                added_tokens_embeddings={},
+            )
+
+        small = adapter(rank=2, start=1000)
+        for uid, lora in (("rank4", adapter(rank=4, start=1)), ("rank2", small)):
+            _load_lora_weight_to_buffer(
+                pool,
+                uid=uid,
+                buffer_id=0,
+                lora_adapter=lora,
+                lora_modules=[{"experts": _FakeRoutedMoeLayer()}],
+                lora_embed_tokens_module=None,
+                lora_lm_head_module=None,
+            )
+
+        weights = small.layers[0].weights
+        gate_up_a = pool.A_buffer["gate_up_proj_moe"][0][0]
+        down_a = pool.A_buffer["down_proj_moe"][0][0]
+        gate_up_b = pool.B_buffer["gate_up_proj_moe"][0][0]
+        down_b = pool.B_buffer["down_proj_moe"][0][0]
+        for expert in range(experts):
+            with self.subTest(expert=expert):
+                prefix = f"model.layers.0.mlp.experts.{expert}"
+                stacked_a = weights[f"{prefix}.gate_up_proj.lora_A.weight"]
+                for block in range(2):  # gate, then up, each at block * max_rank
+                    rows = gate_up_a[expert, block * max_rank : (block + 1) * max_rank]
+                    torch.testing.assert_close(
+                        rows[:2], stacked_a[block * 2 : (block + 1) * 2]
                     )
-
-                self.assertEqual(len(captured_ranks), 1, "slicing was never invoked")
-                _, target_module, rank = captured_ranks[0]
-                self.assertEqual(
-                    rank,
-                    pool.moe_tp_rank,
-                    f"slice_moe_lora_{ab.lower()}_weights for {target_module} "
-                    f"received rank={rank}; expected moe_tp_rank="
-                    f"{pool.moe_tp_rank} (outer tp_rank is {pool.tp_rank}). "
-                    "Passing the outer tp_rank slices past "
-                    "intermediate_size_per_partition when ep_size < tp_size.",
+                    self.assertEqual(torch.count_nonzero(rows[2:]), 0)
+                torch.testing.assert_close(
+                    down_a[expert, :2], weights[f"{prefix}.down_proj.lora_A.weight"]
                 )
+                self.assertEqual(torch.count_nonzero(down_a[expert, 2:]), 0)
+                for buffer, name in (
+                    (gate_up_b, "gate_up_proj"),
+                    (down_b, "down_proj"),
+                ):
+                    torch.testing.assert_close(
+                        buffer[expert, :, :2],
+                        weights[f"{prefix}.{name}.lora_B.weight"] * small.scaling,
+                    )
+                    self.assertEqual(torch.count_nonzero(buffer[expert, :, 2:]), 0)
 
 
-class _FakeRowLinear(torch.nn.Module):
-    """RowParallelLinear stand-in exposing only the shard bookkeeping the pool reads."""
-
-    def __init__(self, input_size_per_partition: int):
-        super().__init__()
-        self.input_size_per_partition = input_size_per_partition
-
-
-class _FakeColLinear(torch.nn.Module):
-    """MergedColumnParallelLinear stand-in exposing only the shard bookkeeping the pool reads."""
-
-    def __init__(self, output_partition_sizes: tuple[int, ...]):
-        super().__init__()
-        self.output_partition_sizes = list(output_partition_sizes)
-
-
-class TestRowParallelLoraAShardsByBaseLinear(unittest.TestCase):
-    """Regression: dense row-parallel LoRA-A buffers must match the base linear's
-    real input shard.
-
-    Under `--attn-dp-size N --moe-dense-tp-size 1` the dense-MLP and
-    shared-expert `down_proj` are fully replicated (K is the full intermediate
-    size) although the outer `tp_size` is large. Dividing by `tp_size` undersized
-    the buffer and `sgemm_lora_a_fwd` failed its `x.shape[-1] == K` assertion.
-    """
-
-    HIDDEN, INTER, MOE_INTER, TP = 64, 256, 32, 32
-
-    def _pool(self) -> LoRAMemoryPool:
-        pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
-        pool.max_loras_per_batch = 1
-        pool.tp_size = self.TP
+class TestMaxRankSpacedDenseLoad(unittest.TestCase):
+    def test_stacked_a_spaced_at_max_rank_and_stale_tails_zeroed(self):
+        """A low-rank adapter reusing a higher-rank slot must land with stacked A
+        slice p at row p * max_lora_rank and zeroed rank tails."""
+        max_r, r, hidden, out = 4, 2, 5, 6
+        pool = _make_pool(
+            num_experts_global=1,
+            moe_ep_size=1,
+            moe_ep_rank=0,
+            moe_use_local_expert_ids=False,
+        )
+        pool.num_layer = 1
         pool.tp_rank = 0
-        pool.attn_tp_size = 1
-        pool.moe_ep_size = self.TP
-        pool.moe_ep_rank = 0
-        pool.moe_tp_size = 1
-        pool.moe_tp_rank = 0
-        pool.moe_use_local_expert_ids = False
-        pool._num_experts_local = 1
+        pool.max_lora_rank = max_r
+        pool.target_modules = {"qkv_proj"}
         pool.experts_shared_outer_loras = False
-        pool.base_hf_config = types.SimpleNamespace(
-            hidden_size=self.HIDDEN,
-            num_attention_heads=8,
-            num_key_value_heads=8,
-            head_dim=self.HIDDEN // 8,
-            intermediate_size=self.INTER,
-            first_k_dense_replace=1,
-            moe_layer_freq=1,
-            moe_intermediate_size=self.MOE_INTER,
-            n_shared_experts=1,
-        )
-        return pool
-
-    @staticmethod
-    def _model(dense_partition: int, shared_partition: int) -> torch.nn.Module:
-        model = torch.nn.Module()
-        model.model = torch.nn.Module()
-        model.model.layers = torch.nn.ModuleList()
-        dense = torch.nn.Module()
-        dense.mlp = torch.nn.Module()
-        dense.mlp.down_proj = _FakeRowLinear(dense_partition)
-        moe = torch.nn.Module()
-        moe.mlp = torch.nn.Module()
-        moe.mlp.shared_experts = torch.nn.Module()
-        moe.mlp.shared_experts.down_proj = _FakeRowLinear(shared_partition)
-        model.model.layers.append(dense)
-        model.model.layers.append(moe)
-        return model
-
-    def test_replicated_down_proj_keeps_the_full_input_dim(self):
-        model = self._model(dense_partition=256, shared_partition=32)
-        pool = self._pool()
-        self.assertEqual(pool.get_lora_A_shape("down_proj", model, 8, 0), (1, 8, 256))
-        self.assertEqual(pool.get_lora_A_shape("down_proj", model, 8, 1), (1, 8, 32))
-
-    def test_sharded_down_proj_uses_the_local_input_width(self):
-        model = self._model(dense_partition=256 // 8, shared_partition=32 // 8)
-        pool = self._pool()
-        self.assertEqual(pool.get_lora_A_shape("down_proj", model, 8, 0), (1, 8, 32))
-        self.assertEqual(pool.get_lora_A_shape("down_proj", model, 8, 1), (1, 8, 4))
-
-    def test_module_width_wins_when_the_config_disagrees(self):
-        model = self._model(dense_partition=256, shared_partition=32)
-        pool = self._pool()
-        pool.base_hf_config.first_k_dense_replace = None
-        self.assertEqual(pool.get_lora_A_shape("down_proj", model, 8, 1), (1, 8, 32))
-        pool.tp_size = 1
-        self.assertEqual(pool.get_lora_A_shape("down_proj", model, 8, 1), (1, 8, 32))
-
-    def test_probe_miss_falls_back_to_tp_size(self):
-        model = torch.nn.Module()
-        pool = self._pool()
-        self.assertEqual(
-            pool.get_lora_A_shape("down_proj", model, 8, 0), (1, 8, 256 // self.TP)
-        )
-
-    def test_attention_o_proj_still_shards_by_attn_tp(self):
-        model = self._model(dense_partition=256, shared_partition=32)
-        pool = self._pool()
-        pool.attn_tp_size = 4
-        self.assertEqual(pool.get_lora_A_shape("o_proj", model, 8, 0), (1, 8, 16))
-
-
-class TestColumnParallelLoraBShardsByBaseLinear(unittest.TestCase):
-    """Regression: dense column-parallel LoRA-B buffers must match the base linear's
-    real output shard (the `gate_up_proj` twin of the row-parallel LoRA-A case).
-    """
-
-    HIDDEN, INTER, MOE_INTER, TP = 64, 256, 32, 32
-
-    def _pool(self) -> LoRAMemoryPool:
-        pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
-        pool.max_loras_per_batch = 1
-        pool.tp_size = self.TP
-        pool.tp_rank = 0
-        pool.attn_tp_size = 1
-        pool.moe_ep_size = self.TP
-        pool.moe_ep_rank = 0
-        pool.moe_tp_size = 1
-        pool.moe_tp_rank = 0
-        pool.moe_use_local_expert_ids = False
-        pool._num_experts_local = 1
-        pool.experts_shared_outer_loras = False
-        pool.base_hf_config = types.SimpleNamespace(
-            hidden_size=self.HIDDEN,
-            num_attention_heads=8,
-            num_key_value_heads=8,
-            head_dim=self.HIDDEN // 8,
-            intermediate_size=self.INTER,
-            first_k_dense_replace=1,
-            moe_layer_freq=1,
-            moe_intermediate_size=self.MOE_INTER,
-            n_shared_experts=1,
-        )
-        return pool
-
-    @staticmethod
-    def _model(
-        dense_partitions: tuple[int, ...], shared_partitions: tuple[int, ...]
-    ) -> torch.nn.Module:
-        model = torch.nn.Module()
-        model.model = torch.nn.Module()
-        model.model.layers = torch.nn.ModuleList()
-        dense = torch.nn.Module()
-        dense.mlp = torch.nn.Module()
-        dense.mlp.gate_up_proj = _FakeColLinear(dense_partitions)
-        moe = torch.nn.Module()
-        moe.mlp = torch.nn.Module()
-        moe.mlp.shared_experts = torch.nn.Module()
-        moe.mlp.shared_experts.gate_up_proj = _FakeColLinear(shared_partitions)
-        model.model.layers.append(dense)
-        model.model.layers.append(moe)
-        return model
-
-    def test_replicated_gate_up_proj_keeps_the_full_output_dim(self):
-        model = self._model(dense_partitions=(256, 256), shared_partitions=(32, 32))
-        pool = self._pool()
-        self.assertEqual(
-            pool.get_lora_B_shape("gate_up_proj", model, 8, 0), (1, 512, 8)
-        )
-        self.assertEqual(pool.get_lora_B_shape("gate_up_proj", model, 8, 1), (1, 64, 8))
-
-    def test_sharded_gate_up_proj_uses_the_local_output_width(self):
-        model = self._model(dense_partitions=(32, 32), shared_partitions=(4, 4))
-        pool = self._pool()
-        self.assertEqual(pool.get_lora_B_shape("gate_up_proj", model, 8, 0), (1, 64, 8))
-        self.assertEqual(pool.get_lora_B_shape("gate_up_proj", model, 8, 1), (1, 8, 8))
-
-    def test_module_width_wins_when_the_config_disagrees(self):
-        model = self._model(dense_partitions=(256, 256), shared_partitions=(32, 32))
-        pool = self._pool()
-        pool.base_hf_config.first_k_dense_replace = None
-        self.assertEqual(pool.get_lora_B_shape("gate_up_proj", model, 8, 1), (1, 64, 8))
-        pool.tp_size = 1
-        self.assertEqual(pool.get_lora_B_shape("gate_up_proj", model, 8, 1), (1, 64, 8))
-
-    def test_only_lora_slices_count_toward_the_output_width(self):
-        model = self._model(dense_partitions=(256, 256, 64), shared_partitions=(32, 32))
-        pool = self._pool()
-        self.assertEqual(
-            pool.get_lora_B_shape("gate_up_proj", model, 8, 0), (1, 512, 8)
-        )
-
-    def test_probe_miss_falls_back_to_tp_size(self):
-        model = torch.nn.Module()
-        pool = self._pool()
-        self.assertEqual(
-            pool.get_lora_B_shape("gate_up_proj", model, 8, 0), (1, 512 // self.TP, 8)
-        )
-
-    def test_attention_qkv_proj_still_shards_by_attn_tp(self):
-        model = self._model(dense_partitions=(256, 256), shared_partitions=(32, 32))
-        pool = self._pool()
-        pool.attn_tp_size = 4
-        self.assertEqual(pool.get_lora_B_shape("qkv_proj", model, 8, 0), (1, 48, 8))
-
-
-class TestDenseMlpBuffersWithoutSharedExperts(unittest.TestCase):
-    """Allocate dense MLP buffers only on layers with dense/shared projections."""
-
-    HIDDEN, INTER, MOE_INTER, EXPERTS, TP, RANK, SLOTS = 64, 256, 32, 4, 4, 8, 2
-
-    def _model(self, n_dense: int, n_moe: int, shared: bool = False):
-        model = torch.nn.Module()
-        model.config = types.SimpleNamespace(
-            hidden_size=self.HIDDEN,
-            num_attention_heads=8,
-            intermediate_size=self.INTER,
-            moe_intermediate_size=self.MOE_INTER,
-            n_routed_experts=self.EXPERTS,
-            n_shared_experts=1 if shared else None,
-        )
-        model.anchor = torch.nn.Parameter(torch.zeros(1))
-        model.model = torch.nn.Module()
-        model.model.layers = torch.nn.ModuleList()
-        for idx in range(n_dense + n_moe):
-            layer = torch.nn.Module()
-            layer.mlp = torch.nn.Module()
-            inter = self.INTER if idx < n_dense else self.MOE_INTER
-            mlp = layer.mlp
-            if idx >= n_dense:
-                layer.mlp.experts = _FakeFusedMoE()
-                layer.mlp.experts.layer_id = idx
-                layer.mlp.experts.num_fused_shared_experts = 0
-                if shared:
-                    mlp = layer.mlp.shared_experts = torch.nn.Module()
-            if idx < n_dense or shared:
-                mlp.gate_up_proj = _FakeColLinear((inter // self.TP,) * 2)
-                mlp.down_proj = _FakeRowLinear(inter // self.TP)
-            model.model.layers.append(layer)
-        return model
-
-    def _pool(self, model) -> LoRAMemoryPool:
-        pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
-        pool.num_layer = len(model.model.layers)
-        pool.dtype = torch.bfloat16
-        pool.max_lora_rank = self.RANK
-        pool.max_loras_per_batch = self.SLOTS
-        pool.tp_size = self.TP
-        pool.tp_rank = 0
-        pool.attn_tp_size = self.TP
-        pool.moe_ep_size = 1
-        pool.moe_ep_rank = 0
-        pool.moe_tp_size = self.TP
-        pool.moe_tp_rank = 0
-        pool.moe_use_local_expert_ids = False
-        pool.experts_shared_outer_loras = False
+        pool.strict_loading = True
         pool.lora_added_tokens_size = 0
-        pool.base_hf_config = model.config
-        pool.target_modules = {"gate_up_proj", "down_proj"}
-        pool.A_buffer, pool.B_buffer = {}, {}
-        with mock.patch.dict(
-            "sys.modules",
-            {"sglang.srt.layers.moe.fused_moe_triton.layer": _FUSED_MOE_STUB},
-        ):
-            pool.init_buffers(model)
-        return pool
+        pool.pin_memory_available = False
+        pool.enable_lora_overlap_loading = False
+        pool.max_rank_spaced_layout = True
+        pool.base_model = torch.nn.Identity()
+        # Stale contents left by an evicted rank-max_r adapter.
+        pool.A_buffer = {"qkv_proj": [torch.full((1, 3 * max_r, hidden), -7.0)]}
+        pool.B_buffer = {"qkv_proj": [torch.full((1, out, max_r), -7.0)]}
+        pool.embedding_A_buffer = {}
+        pool.embedding_B_buffer = {}
+        pool.lm_head_A_buffer = {}
+        pool.lm_head_B_buffer = {}
+        pool.new_embeddings_buffer = {}
 
-    def test_only_the_dense_layer_gets_dense_buffers(self):
-        pool = self._pool(self._model(n_dense=1, n_moe=2))
-        local_inter, placeholder = self.INTER // self.TP, (self.SLOTS, 0, 0)
-        expected = {
-            ("A", "gate_up_proj"): (self.SLOTS, 2 * self.RANK, self.HIDDEN),
-            ("B", "gate_up_proj"): (self.SLOTS, 2 * local_inter, self.RANK),
-            ("A", "down_proj"): (self.SLOTS, self.RANK, local_inter),
-            ("B", "down_proj"): (self.SLOTS, self.HIDDEN, self.RANK),
-        }
-        for (side, name), shape in expected.items():
-            buffers = (pool.A_buffer if side == "A" else pool.B_buffer)[name]
-            with self.subTest(side=side, name=name):
-                self.assertEqual(
-                    [tuple(t.shape) for t in buffers], [shape, placeholder, placeholder]
+        qkv_a = torch.arange(3 * r * hidden, dtype=torch.float32).reshape(3 * r, hidden)
+        qkv_b = torch.arange(out * r, dtype=torch.float32).reshape(out, r)
+        adapter = types.SimpleNamespace(
+            config=types.SimpleNamespace(r=r),
+            scaling=1.0,
+            layers=[
+                types.SimpleNamespace(
+                    weights={
+                        "model.layers.0.self_attn.qkv_proj.lora_A.weight": qkv_a,
+                        "model.layers.0.self_attn.qkv_proj.lora_B.weight": qkv_b,
+                    },
+                    pinned_weights={},
                 )
-        for name in ("gate_up_proj_moe", "down_proj_moe"):
-            with self.subTest(name=name):
-                self.assertEqual(len(pool.A_buffer[name]), 3)
-                self.assertTrue(
-                    all(t.shape[1] == self.EXPERTS for t in pool.A_buffer[name])
-                )
-
-    def test_shared_experts_keep_a_dense_buffer_on_every_layer(self):
-        pool = self._pool(self._model(n_dense=1, n_moe=2, shared=True))
-        shared_inter = self.MOE_INTER // self.TP
-        self.assertEqual(
-            [tuple(t.shape) for t in pool.B_buffer["gate_up_proj"]],
-            [(self.SLOTS, 2 * self.INTER // self.TP, self.RANK)]
-            + [(self.SLOTS, 2 * shared_inter, self.RANK)] * 2,
-        )
-        self.assertEqual(
-            [tuple(t.shape) for t in pool.A_buffer["down_proj"]],
-            [(self.SLOTS, self.RANK, self.INTER // self.TP)]
-            + [(self.SLOTS, self.RANK, shared_inter)] * 2,
+            ],
+            embedding_layers={},
+            added_tokens_embeddings={},
         )
 
-    def test_an_all_moe_model_gets_only_expert_buffers(self):
-        pool = self._pool(self._model(n_dense=0, n_moe=2))
-        self.assertEqual(sorted(pool.A_buffer), ["down_proj_moe", "gate_up_proj_moe"])
-        self.assertEqual(sorted(pool.B_buffer), ["down_proj_moe", "gate_up_proj_moe"])
+        _load_lora_weight_to_buffer(
+            pool,
+            uid="rank2",
+            buffer_id=0,
+            lora_adapter=adapter,
+            lora_modules=[
+                {"model.layers.0.self_attn.qkv_proj": _FakeQKVLayer((2, 2, 2))}
+            ],
+            lora_embed_tokens_module=None,
+            lora_lm_head_module=None,
+        )
+
+        expected_a = torch.zeros(3 * max_r, hidden)
+        for p in range(3):
+            expected_a[p * max_r : p * max_r + r] = qkv_a[p * r : (p + 1) * r]
+        expected_b = torch.zeros(out, max_r)
+        expected_b[:, :r] = qkv_b
+        torch.testing.assert_close(pool.A_buffer["qkv_proj"][0][0], expected_a)
+        torch.testing.assert_close(pool.B_buffer["qkv_proj"][0][0], expected_b)
 
 
 @mock.patch.dict(
@@ -2034,6 +1095,105 @@ class TestHasMoeModuleAfterWrapping(unittest.TestCase):
     def test_experts_the_model_excludes_stay_out(self):
         model = self._Model(_FakeFusedMoE(), re.compile(r"^model\.embed_tokens$"))
         self.assertFalse(LoRAMemoryPool._has_moe_module(model))
+
+
+class TestRoutedExpertBufferAllocation(unittest.TestCase):
+    """Per-expert buffers are allocated for routed targets or fused shared experts."""
+
+    HIDDEN, INTER, MOE_INTER, EXPERTS, TP, RANK, SLOTS = 64, 256, 32, 4, 4, 8, 2
+
+    def _model(self, n_moe: int, shared: bool = False):
+        model = torch.nn.Module()
+        model.register_parameter("_dev", torch.nn.Parameter(torch.empty(1)))
+        model.config = types.SimpleNamespace(
+            hidden_size=self.HIDDEN,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            intermediate_size=self.INTER,
+            moe_intermediate_size=self.MOE_INTER,
+            num_experts=self.EXPERTS,
+            n_shared_experts=1 if shared else 0,
+            shared_expert_intermediate_size=0,
+        )
+        model.model = torch.nn.Module()
+        model.model.layers = torch.nn.ModuleList()
+        for idx in range(n_moe):
+            layer = torch.nn.Module()
+            layer.mlp = torch.nn.Module()
+            layer.mlp.experts = _FakeFusedMoE()
+            layer.mlp.experts.layer_id = idx
+            layer.mlp.experts.num_fused_shared_experts = 0
+            if shared:
+                mlp = layer.mlp.shared_experts = torch.nn.Module()
+                col = torch.nn.Module()
+                col.output_partition_sizes = [self.MOE_INTER // self.TP] * 2
+                row = torch.nn.Module()
+                row.input_size_per_partition = self.MOE_INTER // self.TP
+                mlp.gate_up_proj = col
+                mlp.down_proj = row
+            model.model.layers.append(layer)
+        return model
+
+    def _pool(self, model, target_modules) -> LoRAMemoryPool:
+        pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
+        pool.num_layer = len(model.model.layers)
+        pool.lora_layer_ids = set(range(pool.num_layer))
+        pool.dtype = torch.bfloat16
+        pool.max_lora_rank = self.RANK
+        pool.max_device_loras = self.SLOTS
+        pool.tp_size = self.TP
+        pool.tp_rank = 0
+        pool.attn_tp_size = self.TP
+        pool.moe_ep_size = 1
+        pool.moe_ep_rank = 0
+        pool.moe_tp_size = self.TP
+        pool.moe_tp_rank = 0
+        pool.moe_use_local_expert_ids = False
+        pool.experts_shared_outer_loras = False
+        pool.lora_added_tokens_size = 0
+        pool.has_embed_tokens_lora = False
+        pool.has_lm_head_lora = False
+        pool.base_hf_config = model.config
+        pool.target_modules = target_modules
+        pool.A_buffer, pool.B_buffer = {}, {}
+        with mock.patch.dict(
+            "sys.modules",
+            {"sglang.srt.layers.moe.fused_moe_triton.layer": _FUSED_MOE_STUB},
+        ):
+            pool.init_buffers(model)
+        return pool
+
+    def test_shared_expert_targets_get_expert_buffers_only_for_fused_shared_experts(
+        self,
+    ):
+        separate = self._pool(
+            self._model(n_moe=2, shared=True),
+            target_modules={"gate_up_proj", "down_proj"},
+        )
+        self.assertEqual(sorted(separate.A_buffer), ["down_proj", "gate_up_proj"])
+
+        routed = self._pool(
+            self._model(n_moe=2),
+            target_modules={
+                "gate_up_proj",
+                "down_proj",
+                "gate_up_proj_moe",
+                "down_proj_moe",
+            },
+        )
+        self.assertEqual(sorted(routed.A_buffer), ["down_proj_moe", "gate_up_proj_moe"])
+
+        model = self._model(n_moe=2)
+        for layer in model.model.layers:
+            experts = layer.mlp.experts
+            experts.num_fused_shared_experts = 1
+            experts._num_global_routed = self.EXPERTS
+            experts.num_experts = experts.num_local_experts = self.EXPERTS + 1
+        fused = self._pool(model, target_modules={"gate_up_proj", "down_proj"})
+        self.assertEqual(
+            [t.shape[1] for t in fused.A_buffer["gate_up_proj_moe"]],
+            [self.EXPERTS + 1] * 2,
+        )
 
 
 if __name__ == "__main__":

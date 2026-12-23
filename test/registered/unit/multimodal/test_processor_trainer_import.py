@@ -8,7 +8,7 @@ PNG path + explicit devices -> processor pools -> strategy -> BatchFeature
                      |
 no CPU process pool; shutdown -> executor submission rejected
 
-Serving Base, model wrappers, ServerArgs, NPU patches and kernel imports are forbidden.
+Serving Base, model wrappers, ServerArgs, NPU patches and kernel backend imports are forbidden.
 Caller devices pass unchanged; omitted devices retain HF defaults.
 Original ImageData wrappers carry caller options before loading.
 preprocess_kwargs stay outside loaded media and reach the cloned processor unchanged.
@@ -38,7 +38,7 @@ def test_trainer_uses_shared_pools_without_inference_imports():
         from unittest.mock import AsyncMock, patch
 
         forbidden = (
-            "sglang.kernels",
+            "sglang.kernels.jit",
             "sglang.srt.managers",
             "sglang.srt.model_executor",
             "sglang.srt.model_loader",
@@ -66,7 +66,11 @@ def test_trainer_uses_shared_pools_without_inference_imports():
         from sglang.srt.multimodal.token_space_mm_process.processor import TokenSpaceProcessor
         from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
         from sglang.srt.multimodal.token_space_mm_process.models.qwen_vl import QwenTokenSpaceProcessStrategy
-        from sglang.srt.utils import ImageData
+        # register_token_space_models skips a module that fails to import, so only
+        # an explicit import shows a trainer-side break instead of a silent fallback.
+        from sglang.srt.multimodal.token_space_mm_process.models.deepseek_v41 import DeepseekV41TokenSpaceProcessStrategy
+        from sglang.srt.multimodal.token_space_mm_process.models.glm5_next import Glm5NextTokenSpaceProcessStrategy
+        from sglang.srt.multimodal.media_io import ImageData
 
         import torch
         from PIL import Image
@@ -102,12 +106,13 @@ def test_trainer_uses_shared_pools_without_inference_imports():
         # HF may probe torch_npu availability during import; processing must not import it.
         forbidden += ("torch_npu",)
 
+        # Count construction through the base initializer, including media-aware pools.
         # A strategy has no resource lifecycle; only its processor may create pools.
         with (
             patch.object(
                 MultimodalProcessorMixin, "_initialize_processor", side_effect=AssertionError,
             ),
-            patch.object(concurrent.futures, "ThreadPoolExecutor", side_effect=AssertionError),
+            patch.object(concurrent.futures.ThreadPoolExecutor, "__init__", side_effect=AssertionError),
             patch.object(concurrent.futures, "ProcessPoolExecutor", side_effect=AssertionError),
         ):
             strategy = QwenTokenSpaceProcessStrategy(Qwen3VLConfig(), hf_processor)
@@ -124,8 +129,8 @@ def test_trainer_uses_shared_pools_without_inference_imports():
         for options, expected_workers in worker_cases:
             with (
                 patch.object(
-                    concurrent.futures, "ThreadPoolExecutor",
-                    wraps=concurrent.futures.ThreadPoolExecutor,
+                    concurrent.futures.ThreadPoolExecutor, "__init__", autospec=True,
+                    side_effect=concurrent.futures.ThreadPoolExecutor.__init__,
                 ) as thread_pool,
                 patch.object(
                     concurrent.futures, "ProcessPoolExecutor",

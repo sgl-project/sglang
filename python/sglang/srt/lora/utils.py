@@ -1,12 +1,17 @@
 import logging
 from dataclasses import dataclass
 from enum import Enum
-from typing import Iterable, List, Optional, Set, Tuple, Union
+from typing import Iterable, List, Optional, Set, Tuple
 
 import torch
+from torch import nn
 
+from sglang.srt.hf_transformers import AutoConfig
+from sglang.srt.lora.lora_config import (
+    PRESERVED_LORA_TARGET_NAMES,
+    get_normalized_target_modules,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.utils.hf_transformers_utils import AutoConfig
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +119,25 @@ class Phase(str, Enum):
     PREFILL = "prefill"
 
 
+# Smallest csgmv chunk size; --max-lora-chunk-size only changes the largest.
+MIN_CHUNK_SIZE = 16
+
+
+def csgmv_segment_grid_size(batch_info: LoRABatchInfo, num_tokens: int) -> int:
+    """Number of segment programs a csgmv launch over num_tokens rows needs.
+
+    Under a CUDA graph the grid must cover every batch that replays it, and a
+    smaller batch can use smaller chunks, so assume MIN_CHUNK_SIZE: at most
+    num_tokens // MIN_CHUNK_SIZE segments plus one partial per adapter slot.
+    """
+    if not batch_info.use_cuda_graph:
+        return batch_info.num_segments
+    return min(
+        batch_info.weight_indices.shape[0],
+        num_tokens // MIN_CHUNK_SIZE + batch_info.lora_ranks.shape[0],
+    )
+
+
 def architecture_for_capability(major: int) -> str:
     """Plan-table name for compute capability major: sm90, sm100 (>= 10) or default."""
     if major == 9:
@@ -205,6 +229,8 @@ def get_default_hidden_dim(
             o_head_dim * config.num_attention_heads,
             config.hidden_size,
         )
+    elif module_name == "self_attn.gate_proj":
+        return config.hidden_size, config.num_attention_heads * head_dim
     elif module_name == "gate_up_proj":
         inter = config.intermediate_size
         first_k = getattr(config, "first_k_dense_replace", None)
@@ -288,88 +314,20 @@ def get_default_hidden_dim(
         raise NotImplementedError("get_hidden_dim not implemented for " + module_name)
 
 
-# Fused LoRA modules loaded member by member: each adapter projection fills its own slot of
-# the fused buffer, sliced by the wrapper of the fused layer; untrained members stay zero.
-LORA_FUSED_MEMBERS = {
-    "qkv_proj": ("q_proj", "k_proj", "v_proj"),
-    "gate_up_proj": ("gate_proj", "up_proj"),
-    "fused_qkv_a_proj_with_mqa": ("q_a_proj", "kv_a_proj_with_mqa"),
-    "qkvr": ("wq_du", "wk_dv", "wv_dv", "wr_du"),
-}
-LORA_FUSED_MEMBER_SLOTS = {
-    member: (fused, slot)
-    for fused, members in LORA_FUSED_MEMBERS.items()
-    for slot, member in enumerate(members)
-}
+from sglang.srt.lora.lora_config import (  # noqa: F401
+    LORA_FUSED_MEMBER_SLOTS,
+    LORA_FUSED_MEMBERS,
+)
 
 
-def get_normalized_target_modules(
-    target_modules: Union[str, Iterable[str]],
-    base_model: Optional[torch.nn.Module] = None,
-) -> set[str]:
-    """
-    Mapping a list of target module name to names of the normalized LoRA weights.
-    Handles both base module names (e.g., "gate_proj") and prefixed module names (e.g., "feed_forward.gate_proj").
+def is_routed_only_fused_moe(module: torch.nn.Module) -> bool:
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 
-    Also handles PEFT shorthand strings like "all-linear" or "all" by returning
-    {"all"} as a sentinel value.  Callers that need a concrete module set
-    should use :func:`auto_detect_lora_target_modules` to resolve the shorthand
-    against the loaded base model.
-    """
-    # Handle PEFT shorthand strings — return {"all"} as sentinel.
-    # Callers can resolve to concrete names via auto_detect_lora_target_modules().
-    if isinstance(target_modules, str):
-        if target_modules not in ["all", "all-linear"]:
-            raise ValueError(
-                "Only 'all' or 'all-linear' can be used as the string for target module"
-            )
-        return {"all"}
-
-    params_mapping = {
-        **{member: fused for member, (fused, _) in LORA_FUSED_MEMBER_SLOTS.items()},
-        "in_proj_q": "in_proj_qkvz",
-        "in_proj_k": "in_proj_qkvz",
-        "in_proj_v": "in_proj_qkvz",
-        "in_proj_qkv": "in_proj_qkvz",
-        "in_proj_z": "in_proj_qkvz",
-        "in_proj_b": "in_proj_ba",
-        "in_proj_a": "in_proj_ba",
-        "out_proj": "out_proj",
-        "embed_tokens": "embed_tokens",
-        "vocab_emb": "embed_tokens",
-        "embeddings": "embed_tokens",
-        "word_embeddings": "embed_tokens",
-        "lm_head": "lm_head",
-        "output": "lm_head",
-        "unembed_tokens": "lm_head",
-        # DSA indexer projections are qualified with their parent module name
-        # because the bare leaf names collide with unrelated modules in other
-        # models (e.g. DeepSeek-V4 attention `wq_b`, Pixtral vision `wk`).
-        "wq_b": "indexer.wq_b",
-        "wk": "indexer.wk",
-        "weights_proj": "indexer.weights_proj",
-    }
-
-    result = set()
-    for name in target_modules:
-        # Models may fuse adapter projections differently from the common HF layout.
-        if base_model is not None and hasattr(
-            base_model, "get_lora_target_module_name"
-        ):
-            name = base_model.get_lora_target_module_name(name)
-        parent, _, base_name = name.rpartition(".")
-        # a bare DSA leaf means the indexer's; under another parent it is that
-        # parent's own projection (DeepSeek-V4's attn.wq_b)
-        if (
-            f"indexer.{base_name}" in DSA_INDEXER_LORA_NAMES
-            and parent
-            and not parent.endswith("indexer")
-        ):
-            result.add(base_name)
-            continue
-        normalized_name = params_mapping.get(base_name, base_name)
-        result.add(normalized_name)
-    return result
+    return (
+        isinstance(module, FusedMoE)
+        and not getattr(module, "is_shared_fused_moe", False)
+        and not getattr(module, "num_fused_shared_experts", 0)
+    )
 
 
 def get_stacked_multiply(
@@ -423,6 +381,8 @@ ROW_PARALLELISM_LINEAR_LORA_NAMES = [
     "down_proj_shared_moe",
     "wo_ud",
     "wo_b",
+    "wo",
+    "shared_down_proj",
 ]
 DSA_INDEXER_LORA_NAMES = frozenset(
     {"indexer.wq_b", "indexer.wk", "indexer.weights_proj"}
@@ -453,12 +413,15 @@ ATTN_TP_LORA_MODULE_NAMES = frozenset(
         "wo_ud",
         "in_proj",
         "in_proj_qkvz",
+        "self_attn.gate_proj",
         "b_proj",
         "f_b_proj",
         "g_b_proj",
         "wq_b",
         "wo_a",
         "wo_b",
+        "wqkv",
+        "wo",
     }
 )
 
@@ -482,6 +445,8 @@ _KNOWN_LORA_TARGET_MODULES = frozenset(
         "up_proj",
         "gate_up_proj",
         "down_proj",
+        "gate_up_proj_moe",
+        "down_proj_moe",
         "fc1_latent_proj",
         "fc2_latent_proj",
         "embed_tokens",
@@ -496,7 +461,18 @@ _KNOWN_LORA_TARGET_MODULES = frozenset(
         "wo_b",
     }
     | DSA_INDEXER_LORA_NAMES
+    | PRESERVED_LORA_TARGET_NAMES
 )
+
+
+def get_known_lora_target_modules(
+    base_model: Optional[torch.nn.Module],
+) -> frozenset:
+    """Shared known targets plus ``base_model``'s own; a leaf name such as ``wqkv``
+    packs differently across models, so only the model LoRA implements declares it."""
+    if base_model is not None and hasattr(base_model, "model_lora_target_modules"):
+        return _KNOWN_LORA_TARGET_MODULES | base_model.model_lora_target_modules
+    return _KNOWN_LORA_TARGET_MODULES
 
 
 def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
@@ -530,7 +506,9 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
             parts = name.split(".")
             leaf_name = parts[-1]
             parent_qualified_name = ".".join(parts[-2:])
-            if parent_qualified_name in DSA_INDEXER_LORA_NAMES:
+            if parent_qualified_name in (
+                DSA_INDEXER_LORA_NAMES | PRESERVED_LORA_TARGET_NAMES
+            ):
                 raw_names.add(parent_qualified_name)
             elif leaf_name in dsa_indexer_leaf_names:
                 # Bare DSA indexer leaf names are ambiguous across model
@@ -541,13 +519,14 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
                 raw_names.add(leaf_name)
 
     normalized = get_normalized_target_modules(raw_names, base_model=model)
-    result = normalized & _KNOWN_LORA_TARGET_MODULES
+    known = get_known_lora_target_modules(model)
+    result = normalized & known
 
     # Allow models to declare additional LoRA-compatible modules that
     # cannot be auto-discovered or need to bypass normalization
     # (e.g. Mamba in_proj, non-gated up_proj).
     if hasattr(model, "supported_lora_modules"):
-        result.update(set(model.supported_lora_modules) & _KNOWN_LORA_TARGET_MODULES)
+        result.update(set(model.supported_lora_modules) & known)
 
     return result
 
@@ -626,15 +605,13 @@ def get_lm_head_pruned_lens(
     or None if lm_head pruning is not applicable for this batch.
 
     Pruning rules:
+    - Prefill-only position readouts: one row per selected position
     - Extend without logprobs: 1 token per sequence
     - Extend with logprobs: max(extend_len - logprob_start_len, 1) per sequence
     - Decode / target_verify / draft_extend_v2: no pruning
 
-    IMPORTANT: This must stay in sync with LogitsProcessor._get_pruned_states()
-    in sglang/srt/layers/logits_processor.py, which determines how many tokens
-    per sequence are passed to lm_head. If the pruning conditions or lengths
-    there change, this function must be updated to match, otherwise the
-    lm_head LoRA will operate on incorrectly shaped inputs.
+    Match the per-sequence rows sent to lm_head by LogitsProcessor.forward()
+    and its pruning paths.
     """
     lm_head_pruning = (
         forward_batch.forward_mode.is_extend()
@@ -644,6 +621,14 @@ def get_lm_head_pruned_lens(
 
     if not lm_head_pruning:
         return None
+
+    if forward_batch.is_prefill_only:
+        if forward_batch.token_indices_to_pool is not None:
+            return [len(indices) for indices in forward_batch.token_indices_to_pool]
+        if forward_batch.multi_item_delimiter_indices is not None:
+            return [
+                len(indices) for indices in forward_batch.multi_item_delimiter_indices
+            ]
 
     if forward_batch.return_logprob:
         pruned_lens = []
@@ -761,3 +746,77 @@ def kv_b_lora_correction(attn_module) -> str | None:
     if layer.lora_backend.name != "triton_v2":
         return "legacy"
     return "v2" if layer.lora_active else None
+
+
+# source: https://github.com/vllm-project/vllm/blob/93b38bea5dd03e1b140ca997dfaadef86f8f1855/vllm/lora/utils.py#L9
+def replace_submodule(
+    model: nn.Module, module_name: str, new_module: nn.Module
+) -> nn.Module:
+    """Replace a submodule in a model with a new module."""
+    parent = model.get_submodule(".".join(module_name.split(".")[:-1]))
+    target_name = module_name.split(".")[-1]
+    setattr(parent, target_name, new_module)
+    return new_module
+
+
+def check_lora_token_rows(x: torch.Tensor, batch_info: LoRABatchInfo) -> None:
+    """Refuse an activation whose rows are not the tokens the segments describe.
+
+    The dense LoRA kernels walk ``seg_lens`` / ``seg_indptr`` and never look at
+    ``x.shape[0]``; a caller that hands them a tensor of other rows (a cached
+    prefix, a TBO child) reads and writes past the buffers or lands the delta
+    on the wrong rows. ``expected_tokens`` is the host-side token count of the
+    eager batch; graph infos carry the captured width instead, so only eager
+    infos are checked.
+    """
+    expected = batch_info.expected_tokens
+    if expected is None or batch_info.use_cuda_graph:
+        return
+    assert x.shape[0] == expected, (
+        f"LoRA kernel input has {x.shape[0]} rows but the batch metadata "
+        f"describes {expected} tokens; the adapter segments only cover the "
+        "forward batch's own tokens."
+    )
+
+
+# Prefill backends whose dispatch keeps a cached prefix on the MHA paths no
+# matter what --disable-chunked-prefix-cache says (attention_backend_handler).
+KV_B_LORA_UNSAFE_PREFILL_BACKENDS = ("dsa", "nsa", "aiter")
+
+
+def kv_b_lora_prefix_cache_error(
+    prefill_backend: Optional[str],
+    *,
+    disable_chunked_prefix_cache: bool,
+    enable_kv_cache_sharding: bool,
+    fa4_absorbed_mla: bool,
+) -> Optional[str]:
+    """Why a ``kv_b_proj`` adapter cannot serve cached prefixes here, or None.
+
+    The MHA prefix paths of DeepSeek-style attention re-project the cached
+    latent through ``kv_b_proj`` on prefix rows, and the wrapped layer runs the
+    adapter kernels with the batch's extend-token segments: fewer prefix rows
+    than extend tokens read and write past the buffers, more land the delta on
+    the wrong rows. Only the absorbed MLA path adds the ``kv_b_proj`` delta per
+    token, so cached prefixes must dispatch there, which
+    ``--disable-chunked-prefix-cache`` guarantees on the backends that honor it.
+    """
+    lead = (
+        "LoRA on kv_b_proj can only serve cached prefixes through the absorbed MLA path"
+    )
+    if prefill_backend in KV_B_LORA_UNSAFE_PREFILL_BACKENDS or (
+        prefill_backend == "fa4" and not fa4_absorbed_mla
+    ):
+        return (
+            f"{lead}, but the {prefill_backend} prefill backend keeps them on the "
+            "MHA path regardless of --disable-chunked-prefix-cache; drop kv_b_proj "
+            "from the LoRA targets or use another attention backend."
+        )
+    if enable_kv_cache_sharding:
+        return (
+            f"{lead}, which --enable-kv-cache-sharding cannot use (it requires the "
+            "chunked prefix cache); drop kv_b_proj from the LoRA targets."
+        )
+    if not disable_chunked_prefix_cache:
+        return f"{lead}; pass --disable-chunked-prefix-cache."
+    return None

@@ -16,6 +16,7 @@ from sglang.srt.arg_groups.arg_utils import (
     Arg,
 )
 from sglang.srt.arg_groups.argparse_actions import LoRAPathAction
+from sglang.srt.arg_groups.choices import LORA_BACKEND_CHOICES
 from sglang.srt.lora.lora_registry import LoRARef
 
 
@@ -58,18 +59,18 @@ class Lora(msgspec.Struct):
             action_kwargs={"type": str, "nargs": "*"},
         ),
     ] = None
-    max_loaded_loras: A[
+    max_host_loras: A[
         Optional[int],
-        "If specified, it limits the maximum number of LoRA adapters loaded in CPU memory at a time. The value must be greater than or equal to `--max-loras-per-batch`.",
+        "Maximum number of LoRA adapters held in host (CPU) memory at a time; beyond it, the least recently used unpinned adapter is unloaded when another is loaded. Must be >= `--max-device-loras`. Unset means no limit.",
     ] = None
-    max_loras_per_batch: A[
+    max_device_loras: A[
         int,
-        "Maximum number of adapters for a running batch, include base-only request.",
+        "GPU LoRA pool size in adapter slots, including the slot for base-model requests: a batch holds at most this many distinct adapters, and pinned adapters keep their slots. Must be <= `--max-host-loras`. With pipeline parallelism, shared across all in-flight microbatches.",
     ] = 8
-    lora_eviction_policy: A[
+    device_lora_eviction_policy: A[
         str,
         Arg(
-            help="LoRA adapter eviction policy when memory pool is full. 'lru': Least Recently Used (default, better cache efficiency). 'fifo': First-In-First-Out.",
+            help="Eviction policy of the GPU LoRA pool when it is full. 'lru': Least Recently Used (default, better cache efficiency). 'fifo': First-In-First-Out. The host tier (`--max-host-loras`) is always LRU.",
             choices=["lru", "fifo"],
         ),
     ] = "lru"
@@ -77,7 +78,7 @@ class Lora(msgspec.Struct):
         str,
         Arg(
             help="Choose the kernel backend for multi-LoRA serving.",
-            choices=["triton", "csgmv", "ascend", "torch_native", "triton_v2"],
+            choices=LORA_BACKEND_CHOICES,
         ),
     ] = "csgmv"
     max_lora_chunk_size: A[
@@ -111,5 +112,5 @@ class Lora(msgspec.Struct):
     ] = False
     lora_drain_wait_threshold: A[
         float,
-        "When any LoRA adapter request waits longer than this threshold (in seconds), the scheduler will selectively drain one running adapter to make room. This mitigates extreme tail latency under high or skewed workloads by preventing a small set of adapters from monopolizing batch slots. Set to 0 to disable draining (default).",
+        "For LoRA adapters whose requests wait longer than this threshold (seconds) and need a slot, selectively drain unpinned running adapters to make room. Draining is best effort: freed slots are not reserved and waiting time is not bounded. Set to 0 to disable draining (default).",
     ] = 0.0

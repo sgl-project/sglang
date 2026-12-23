@@ -15,11 +15,18 @@
 import json
 import logging
 import os
-from typing import Dict, Optional
+from typing import Any, Dict, Iterable, Optional, Union
 
 from huggingface_hub import snapshot_download
 
 logger = logging.getLogger(__name__)
+
+
+def load_adapter_config(path: str) -> dict:
+    if not os.path.isdir(path):
+        path = snapshot_download(path, allow_patterns=["adapter_config.json"])
+    with open(os.path.join(path, "adapter_config.json"), "r") as f:
+        return json.load(f)
 
 
 class LoRAConfig:
@@ -75,14 +82,7 @@ class LoRAConfig:
     def get_lora_config(self, dummy=False):
         if dummy:
             raise NotImplementedError()
-        else:
-            if not os.path.isdir(self.path):
-                weights_dir = snapshot_download(self.path, allow_patterns=["*.json"])
-            else:
-                weights_dir = self.path
-            config_name = "adapter_config.json"
-            with open(os.path.join(weights_dir, config_name), "r") as f:
-                return json.load(f)
+        return load_adapter_config(self.path)
 
     def get_added_tokens_config(self):
         """Load added tokens from the LoRA adapter if the file exists."""
@@ -106,3 +106,130 @@ class LoRAConfig:
         except json.JSONDecodeError as e:
             logger.warning(f"Failed to parse added_tokens.json: {e}")
             return None
+
+
+# Preserve the parent because the leaf alone names an MLP projection.
+PRESERVED_LORA_TARGET_NAMES = frozenset({"self_attn.gate_proj"})
+
+
+# Fused LoRA modules loaded member by member: each adapter projection fills its own slot of
+# the fused buffer, sliced by the wrapper of the fused layer; untrained members stay zero.
+LORA_FUSED_MEMBERS = {
+    "qkv_proj": ("q_proj", "k_proj", "v_proj"),
+    "gate_up_proj": ("gate_proj", "up_proj"),
+    "fused_qkv_a_proj_with_mqa": ("q_a_proj", "kv_a_proj_with_mqa"),
+    "qkvr": ("wq_du", "wk_dv", "wv_dv", "wr_du"),
+}
+LORA_FUSED_MEMBER_SLOTS = {
+    member: (fused, slot)
+    for fused, members in LORA_FUSED_MEMBERS.items()
+    for slot, member in enumerate(members)
+}
+
+
+DSA_INDEXER_LORA_NAMES = frozenset(
+    {
+        "indexer.wq_b",
+        "indexer.wk",
+        "indexer.weights_proj",
+    }
+)
+
+
+def get_normalized_target_modules(
+    target_modules: Union[str, Iterable[str]],
+    base_model: Optional[Any] = None,
+) -> set[str]:
+    """
+    Mapping a list of target module name to names of the normalized LoRA weights.
+    Handles both base module names (e.g., "gate_proj") and prefixed module names (e.g., "feed_forward.gate_proj").
+
+    The attention gate must be named "self_attn.gate_proj"; bare "gate_proj"
+    maps only to the MLP/MoE gate_up_proj.
+
+    Also handles PEFT shorthand strings like "all-linear" or "all" by returning
+    {"all"} as a sentinel value.  Callers that need a concrete module set
+    should use :func:`auto_detect_lora_target_modules` to resolve the shorthand
+    against the loaded base model.
+    """
+    # Handle PEFT shorthand strings — return {"all"} as sentinel.
+    # Callers can resolve to concrete names via auto_detect_lora_target_modules().
+    if isinstance(target_modules, str):
+        if target_modules not in ["all", "all-linear"]:
+            raise ValueError(
+                "Only 'all' or 'all-linear' can be used as the string for target module"
+            )
+        return {"all"}
+
+    params_mapping = {
+        **{member: fused for member, (fused, _) in LORA_FUSED_MEMBER_SLOTS.items()},
+        "in_proj_q": "in_proj_qkvz",
+        "in_proj_k": "in_proj_qkvz",
+        "in_proj_v": "in_proj_qkvz",
+        "in_proj_qkv": "in_proj_qkvz",
+        "in_proj_z": "in_proj_qkvz",
+        "in_proj_b": "in_proj_ba",
+        "in_proj_a": "in_proj_ba",
+        "out_proj": "out_proj",
+        "embed_tokens": "embed_tokens",
+        "vocab_emb": "embed_tokens",
+        "embeddings": "embed_tokens",
+        "word_embeddings": "embed_tokens",
+        "lm_head": "lm_head",
+        "output": "lm_head",
+        "unembed_tokens": "lm_head",
+        # DSA indexer projections are qualified with their parent module name
+        # because the bare leaf names collide with unrelated modules in other
+        # models (e.g. DeepSeek-V4 attention `wq_b`, Pixtral vision `wk`).
+        "wq_b": "indexer.wq_b",
+        "wk": "indexer.wk",
+        "weights_proj": "indexer.weights_proj",
+    }
+
+    has_moe = _model_has_moe(base_model)
+    result = set()
+    for name in target_modules:
+        routed = _matches_routed_experts(name)
+        # Models may fuse adapter projections differently from the common HF layout.
+        if base_model is not None and hasattr(
+            base_model, "get_lora_target_module_name"
+        ):
+            name = base_model.get_lora_target_module_name(name)
+        qualified_name = ".".join(name.split(".")[-2:])
+        if qualified_name in PRESERVED_LORA_TARGET_NAMES:
+            result.add(qualified_name)
+            continue
+        parent, _, base_name = name.rpartition(".")
+        # a bare DSA leaf means the indexer's; under another parent it is that
+        # parent's own projection (DeepSeek-V4's attn.wq_b)
+        if (
+            f"indexer.{base_name}" in DSA_INDEXER_LORA_NAMES
+            and parent
+            and not parent.endswith("indexer")
+        ):
+            result.add(base_name)
+            continue
+        normalized_name = params_mapping.get(base_name, base_name)
+        result.add(normalized_name)
+        if normalized_name in ("gate_up_proj_moe", "down_proj_moe"):
+            result.add(normalized_name.removesuffix("_moe"))
+        elif routed and has_moe and normalized_name in ("gate_up_proj", "down_proj"):
+            # Routed experts carry their own target modules,
+            # so shared-expert or dense MLP targets do not wrap them.
+            result.add(f"{normalized_name}_moe")
+    return result
+
+
+def _model_has_moe(base_model: Optional[Any]) -> bool:
+    if base_model is None or not hasattr(base_model, "named_modules"):
+        return True
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+    return any(isinstance(module, FusedMoE) for _, module in base_model.named_modules())
+
+
+def _matches_routed_experts(name: str) -> bool:
+    parents = [
+        part for part in name.split(".")[:-1] if part != "*" and not part.isdigit()
+    ]
+    return not parents or parents[-1] == "experts"

@@ -206,6 +206,7 @@ class TestQKVLoRANarrowV(CustomTestCase):
             a_writes=[(s, w.cuda(), k) for s, w, k in a_writes],
             b_writes=[(o, w.cuda(), k) for o, w, k in b_writes],
             lora_rank=RANK,
+            a_row_stride=RANK,
             pinned_layer_weights={},
             load_lora_weight_tensor=_load,
         )

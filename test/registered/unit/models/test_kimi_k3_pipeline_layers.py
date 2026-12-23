@@ -1,11 +1,12 @@
-"""K3 wrappers must expose the local layer range to runner buffer sizing."""
+"""K3 wrappers: the local layer range for runner buffer sizing and text-only serving."""
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.configs.model_config import is_encoderless_language_only_model
 from sglang.srt.model_executor.model_runner_components import misc_utils
 from sglang.srt.model_executor.model_runner_components.layer_setup import (
     resolve_layer_indices,
@@ -15,10 +16,37 @@ from sglang.srt.models import kimi_k3
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 class TestKimiK3PipelineLayers(CustomTestCase):
+    def test_partial_weight_reload_skips_indexer_check_while_full_loads_enforce_it(
+        self,
+    ):
+        from sglang.srt.model_loader.weight_utils import partial_weight_update
+
+        name = "model.layers.0.self_attn.indexer.wk.weight"
+        attn = kimi_k3.KimiK3MLAAttention.__new__(kimi_k3.KimiK3MLAAttention)
+        torch.nn.Module.__init__(attn)
+        attn.indexer = torch.nn.Identity()
+        model = SimpleNamespace(
+            config=SimpleNamespace(dsa_config={}, full_attention_layer_ids=[0]),
+            model=SimpleNamespace(
+                start_layer=0, end_layer=1, layers=[SimpleNamespace(self_attn=attn)]
+            ),
+            named_parameters=lambda: [(name, None)],
+        )
+        check = kimi_k3.KimiK3LinearForCausalLM._check_dsa_indexer_loaded
+        # Online partial buckets succeed even before any full load (e.g. after DummyModelLoader).
+        with partial_weight_update():
+            check(model, set())
+        # Full checkpoint loads (startup and later update_weights_from_disk) always validate.
+        with self.assertRaisesRegex(AssertionError, "were not loaded"):
+            check(model, set())
+        check(model, {name})
+        with self.assertRaisesRegex(AssertionError, "were not loaded"):
+            check(model, set())
+
     def _build_text_model(self, start, end):
         with (
             patch.object(
@@ -97,6 +125,8 @@ class TestKimiK3PipelineLayers(CustomTestCase):
                 model = kimi_k3.KimiK3ForConditionalGeneration(
                     SimpleNamespace(
                         encoder_only=False,
+                        language_only=False,
+                        language_model_only=False,
                         vision_config=SimpleNamespace(),
                         text_config=SimpleNamespace(),
                     )
@@ -105,20 +135,78 @@ class TestKimiK3PipelineLayers(CustomTestCase):
                     model, "KimiK3ForConditionalGeneration", start, 6
                 )
 
-    def test_encoder_only_keeps_existing_layer_range(self):
+
+class TestKimiK3LanguageModelOnly(CustomTestCase):
+    def _build(self, *, language_only: bool, language_model_only: bool):
+        config = SimpleNamespace(
+            language_only=language_only,
+            language_model_only=language_model_only,
+            encoder_only=False,
+            vision_config=object(),
+            text_config=object(),
+        )
         with (
-            patch.object(kimi_k3, "KimiK3VisionTower"),
-            patch.object(kimi_k3, "KimiK3MultiModalProjector"),
+            patch.object(kimi_k3, "KimiK3VisionTower") as tower,
+            patch.object(kimi_k3, "KimiK3MultiModalProjector") as projector,
+            patch.object(kimi_k3, "KimiK3LinearForCausalLM", return_value=MagicMock()),
         ):
-            model = kimi_k3.KimiK3ForConditionalGeneration(
-                SimpleNamespace(
-                    encoder_only=True,
-                    vision_config=SimpleNamespace(),
-                    text_config=SimpleNamespace(num_hidden_layers=6),
-                )
-            )
-        self.assertIsNone(model.language_model)
-        self.assertEqual((model.start_layer, model.end_layer), (0, 6))
+            model = kimi_k3.KimiK3ForConditionalGeneration(config)
+        return model, tower, projector
+
+    def test_vision_modules_are_built_only_for_multimodal_serving(self):
+        """Either text-only flag builds no vision tower or projector; neither builds both."""
+        for flags in (
+            dict(language_only=False, language_model_only=True),
+            dict(language_only=True, language_model_only=False),
+        ):
+            with self.subTest(**flags):
+                model, tower, projector = self._build(**flags)
+                tower.assert_not_called()
+                projector.assert_not_called()
+                self.assertIsNone(model.vision_tower)
+                self.assertIsNone(model.mm_projector)
+        model, tower, projector = self._build(
+            language_only=False, language_model_only=False
+        )
+        self.assertIs(model.vision_tower, tower.return_value)
+        self.assertIs(model.mm_projector, projector.return_value)
+
+    def test_either_flag_skips_vision_precompile_and_weights(self):
+        """Text-only serving skips vision precompile after loading.
+
+        It drops vision checkpoint tensors without treating them as unmapped."""
+        weight = torch.zeros(1)
+        checkpoint = [
+            ("vision_tower.patch_embed.proj.weight", weight),
+            ("mm_projector.proj.0.weight", weight),
+            ("language_model.model.norm.weight", weight),
+        ]
+        for flags in (
+            dict(language_only=False, language_model_only=True),
+            dict(language_only=True, language_model_only=False),
+        ):
+            with self.subTest(**flags):
+                model, _, _ = self._build(**flags)
+                model.precompile_kernels_after_loading()
+                streamed = []
+                model.language_model.load_weights.side_effect = streamed.extend
+                with self.assertNoLogs(kimi_k3.logger, level="WARNING"):
+                    model.load_weights(iter(checkpoint))
+                self.assertEqual([name for name, _ in streamed], ["model.norm.weight"])
+
+    def test_language_only_needs_a_remote_encoder_for_images(self):
+        """A --language-only Kimi server builds no encoder, so startup refuses adaptive
+        dispatch and the tokenizer refuses local image work instead of failing prefill."""
+        for arch in (
+            "KimiK3ForConditionalGeneration",
+            "KimiK31ForConditionalGeneration",
+        ):
+            with self.subTest(arch=arch):
+                self.assertTrue(is_encoderless_language_only_model([arch]))
+        # Models that keep their encoder under --language-only still fall back locally.
+        self.assertFalse(
+            is_encoderless_language_only_model(["Qwen2VLForConditionalGeneration"])
+        )
 
 
 if __name__ == "__main__":

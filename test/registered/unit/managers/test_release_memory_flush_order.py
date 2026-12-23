@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
-from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import (
     ReleaseMemoryOccupationReqInput,
     ResumeMemoryOccupationReqInput,
@@ -12,6 +12,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.weight_updater import (
     SchedulerWeightUpdaterManager,
 )
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -23,10 +24,14 @@ class TestReleaseMemoryFlushOrder(CustomTestCase):
 
     def _harness(self):
         scheduler = SimpleNamespace(
-            _engine_paused=False,
+            pause_state=SimpleNamespace(paused=False),
             is_fully_idle=lambda ignore_waiting=False: True,
             cur_batch_for_debug=None,
             last_batch=None,
+            uocr_runtime=None,
+            invariant_checker=Mock(),
+            gc_freezer=Mock(),
+            request_lists=lambda: {},
             tree_cache=Mock(),
             req_to_token_pool=Mock(),
             token_to_kv_pool_allocator=Mock(),
@@ -39,17 +44,17 @@ class TestReleaseMemoryFlushOrder(CustomTestCase):
             running_batch=SimpleNamespace(reqs=[]),
             disaggregation_mode=DisaggregationMode.NULL,
         )
-        manager = SchedulerWeightUpdaterManager(
-            tp_worker=None,
-            draft_worker=None,
-            tp_cpu_group=None,
-            memory_saver_adapter=Mock(),
-            flush_cache=lambda empty_cache=False: Scheduler.flush_cache(
-                scheduler, empty_cache=False
-            ),
-            is_fully_idle=scheduler.is_fully_idle,
-            scheduler=scheduler,
-        )
+        with get_parallel().override(tp_group=SimpleNamespace(cpu_group=None)):
+            manager = SchedulerWeightUpdaterManager(
+                tp_worker=None,
+                draft_worker=None,
+                memory_saver_adapter=Mock(),
+                flush_cache=lambda empty_cache=False: Scheduler.flush_cache(
+                    scheduler, empty_cache=False
+                ),
+                is_fully_idle=scheduler.is_fully_idle,
+                scheduler=scheduler,
+            )
         scheduler.weight_updater = manager
         return scheduler, manager
 
@@ -59,9 +64,13 @@ class TestReleaseMemoryFlushOrder(CustomTestCase):
         manager.flush_cache = Mock(wraps=manager.flush_cache)
         calls.attach_mock(manager.flush_cache, "flush")
         calls.attach_mock(manager.memory_saver_adapter.pause, "pause")
-        with patch(
-            "sglang.srt.managers.scheduler_components.weight_updater.torch.get_device_module",
-            return_value=SimpleNamespace(synchronize=calls.synchronize),
+        with (
+            patch("torch.distributed.all_reduce"),
+            patch("torch.distributed.barrier"),
+            patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.torch.get_device_module",
+                return_value=SimpleNamespace(synchronize=calls.synchronize),
+            ),
         ):
             manager.release_memory_occupation(
                 ReleaseMemoryOccupationReqInput(tags=[GPU_MEMORY_TYPE_KV_CACHE])

@@ -8,10 +8,14 @@ import torch
 from sglang.multimodal_gen.configs.models.dits.qwenimage21 import QwenImage21DitConfig
 from sglang.multimodal_gen.configs.models.encoders.qwen3vl import Qwen3VLConfig
 from sglang.multimodal_gen.configs.models.vaes.qwenimage21 import QwenImage21VAEConfig
-from sglang.multimodal_gen.configs.pipeline_configs.base import (
-    ImagePipelineConfig,
-    ModelTaskType,
+from sglang.multimodal_gen.configs.pipeline_configs.base import ImagePipelineConfig
+from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
+    ModelDeploymentConfig,
 )
+from sglang.multimodal_gen.configs.post_training.denoising_env import (
+    register_denoising_env_args,
+)
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -28,6 +32,16 @@ def _decode_scale_and_shift(latents_mean, latents_std, z_dim, device, dtype):
     return std.reciprocal(), mean
 
 
+@register_denoising_env_args(
+    [
+        "encoder_hidden_states",
+        "condition_latents",
+        "layouts",
+        # The DiT ignores it but miles_diffusion's Qwen-Image 2.1 training reads it.
+        # TODO(Rockdu): drop once that training reads the text length from layouts.
+        "encoder_hidden_states_mask",
+    ]
+)
 @dataclass
 class QwenImage21PipelineConfig(ImagePipelineConfig):
     native_only_components: tuple[str, ...] = ("transformer", "text_encoder", "vae")
@@ -100,9 +114,10 @@ class QwenImage21PipelineConfig(ImagePipelineConfig):
         # decode consumes only target latents, not the condition prefix or its KV cache
         batch.extra.pop("qwen21_positive", None)
         batch.extra.pop("qwen21_negative", None)
-        return latents.transpose(1, 2).reshape(
-            latents.shape[0], -1, 1, batch.height // 16, batch.width // 16
+        height, width = batch.extra.pop(
+            "qwen21_latent_hw", (batch.height // 16, batch.width // 16)
         )
+        return latents.transpose(1, 2).reshape(latents.shape[0], -1, 1, height, width)
 
     def get_decode_scale_and_shift(self, device, dtype, vae):
         ac = self.vae_config.arch_config
@@ -112,6 +127,11 @@ class QwenImage21PipelineConfig(ImagePipelineConfig):
 
     def preprocess_condition_image(self, image, **kwargs):
         return image
+
+    def get_model_deployment_config(self) -> ModelDeploymentConfig:
+        # Component offload moves the DiT onto the GPU whole, so it must stream
+        # when it exceeds the auto policy's DiT memory budget.
+        return ModelDeploymentConfig(dit_layerwise_offload_modes=("memory",))
 
 
 def register():

@@ -20,7 +20,7 @@ from sglang.srt.state_capturer.routed_experts import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=30, suite="stage-a-test-cpu-intel")
+register_cpu_ci(est_time=30, suite="extra-test-cpu-intel")
 
 
 @pytest.fixture(autouse=True)

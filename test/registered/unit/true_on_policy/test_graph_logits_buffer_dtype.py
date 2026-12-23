@@ -9,12 +9,12 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     get_next_token_logits_dtype,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
 from sglang.srt.true_on_policy import QWEN3_DENSE_TRUE_ON_POLICY_V1
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="stage-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 _SERVER_ARGS_TARGET = "sglang.srt.true_on_policy.config._get_global_server_args"
 _GET_EXEC_TARGET = "sglang.srt.layers.logits_processor.get_exec"

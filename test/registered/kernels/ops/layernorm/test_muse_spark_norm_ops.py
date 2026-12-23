@@ -15,7 +15,7 @@ from sglang.srt.layers.muse_spark.muse_spark_layers import (
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 _BACKENDS = [KernelBackend.TRITON, KernelBackend.JIT]
 
@@ -27,12 +27,39 @@ def _bf16_module(module):
     return module.to(device="cuda", dtype=torch.bfloat16)
 
 
+@pytest.fixture(scope="module")
+def _prebuild_norm_gate() -> None:
+    """Build every JIT signature the norm-gate cases reach at once."""
+    from functools import partial
+
+    from sglang.kernels.jit.utils import parallel_compile
+    from sglang.kernels.ops.layernorm.muse_spark_norm_gate_jit import (
+        precompile_rms_norm_gate,
+    )
+
+    parallel_compile(
+        partial(
+            precompile_rms_norm_gate,
+            torch.bfloat16,
+            64,
+            16,
+            has_norm,
+            has_weight,
+            gate_groups is not None,
+            gate_groups in (None, 1),
+        )
+        for has_norm, has_weight in ((True, False), (True, True), (False, False))
+        for gate_groups in (None, 1, 4)
+    )
+
+
 @pytest.mark.parametrize("backend", _BACKENDS)
 @pytest.mark.parametrize("num_tokens", [1, 9, 300])
 @pytest.mark.parametrize(
     "has_norm, has_weight", [(True, False), (True, True), (False, False)]
 )
 @pytest.mark.parametrize("gate_groups", [None, 1, 4])
+@pytest.mark.usefixtures("_prebuild_norm_gate")
 def test_rms_norm_gate_matches_native(
     backend, num_tokens, has_norm, has_weight, gate_groups
 ):
@@ -110,6 +137,28 @@ def test_norm_residual_matches_native(
         assert out[2] is None and ref[2] is None
     else:
         torch.testing.assert_close(out[2], ref[2], rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_norm_residual_follows_in_place_weight_update(backend):
+    """A weight update written into the Parameters in place reaches the fused kernel."""
+    torch.manual_seed(0)
+    hidden = 4096
+    op = _boundary(post_input_scale=True, hidden=hidden)
+    stream = torch.randn(7, hidden, device="cuda", dtype=torch.float32)
+    branch = torch.randn(7, hidden, device="cuda", dtype=torch.bfloat16)
+    op(stream, branch, router_dtype=None, backend=backend)
+
+    with torch.no_grad():
+        for module in (op._post_norm, op._pre_norm, op._residual_add):
+            for p in module.parameters():
+                p.copy_(0.1 * torch.randn_like(p))
+    op.refresh_cached_weights(branch.dtype)
+
+    ref = op.forward_native(stream, branch, router_dtype=None)
+    out = op(stream, branch, router_dtype=None, backend=backend)
+    torch.testing.assert_close(out[0], ref[0], rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(out[1], ref[1], rtol=1e-2, atol=1e-2)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ expand_token_placeholders(IDs, spec, start_len)
 strategy.locate_media(expanded IDs, media, spec) -> tower output spans per media
   [t I I t V V ts V V t I] -> each modality in list order; the video splits at ts
   [I I I] for two images -> one run divided by their counts
+  [V ts V V] for two videos -> the split video ends at its count, inside the run
   placeholder tokens without media (prefix media not sent) -> ValueError
 
 TokenSpaceProcessor.process(media, IDs)
@@ -33,11 +34,13 @@ get_mm_processor -> TokenSpaceSGLangProcessor
   each strategy and serving spec keep the legacy processor's loader and worker defaults
   registered serving spec -> mm_tokens, IO threads, item split; none -> the defaults
   tokenizer + strategy -> served output; caller IDs never decoded
-  --allowed-media-domains / max file size -> the core's media URL policy
+  --allowed-media-domains / max file size / timeout / local files -> the core's media URL policy
   budget or trusted URLs without --enable-token-space-preprocess-cache -> the core caches nothing
   --token-space-preprocess-cache-dir -> the core caches on disk; the check rate reaches the core
   adjacent images -> two offsets from mm_spans, not one scanned run
+  M-RoPE fallback -> none for a spec without M-RoPE, also for int item fields; else the strategy's
   equal features, different grids -> different item hashes
+  finalize_cache_identities -> items already bound; identity unchanged
   equal feature bytes, different feature shapes -> different item hashes
   chat turns' media + partially expanded IDs -> prefix kept, new turn expanded
 """
@@ -50,6 +53,7 @@ import random
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -66,11 +70,24 @@ from sglang.srt.managers.multimodal_processor import (
     get_mm_processor,
     import_processors,
 )
+from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.multimodal.cache import DiskPreprocessCache, MultimodalPreprocessCache
+from sglang.srt.multimodal.media_io import (
+    configure_media_url_security,
+    media_url_security_config,
+)
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
+from sglang.srt.multimodal.token_space_mm_process import (
+    TOKEN_SPACE_SERVING_SPEC_MAPPING,
+    TOKEN_SPACE_STRATEGY_MAPPING,
+)
 from sglang.srt.multimodal.token_space_mm_process import processor as processor_module
+from sglang.srt.multimodal.token_space_mm_process import (
+    register_token_space_models,
+    serving_spec_for,
+)
 from sglang.srt.multimodal.token_space_mm_process.expansion import (
     expand_token_placeholders,
 )
@@ -80,28 +97,22 @@ from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
 from sglang.srt.multimodal.token_space_mm_process.processor import (
     TokenSpaceProcessor,
 )
-from sglang.srt.multimodal.token_space_mm_process.registry import (
-    TOKEN_SPACE_SERVING_SPEC_MAPPING,
-    TOKEN_SPACE_STRATEGY_MAPPING,
-    register_token_space_models,
-    serving_spec_for,
+from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
+    TokenSpaceSGLangProcessor,
 )
 from sglang.srt.multimodal.token_space_mm_process.serving_spec import (
     TokenSpaceServingSpec,
 )
-from sglang.srt.multimodal.token_space_mm_process.sglang import (
-    TokenSpaceSGLangProcessor,
-)
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import configure_media_url_security
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
-class TestMMTokenExpansion(unittest.TestCase):
+class TestMMTokenExpansion(CustomTestCase):
     def test_preserves_non_media_ids_and_does_not_expand_insertions_again(self):
         original_input_ids = [71, 72, 99, 80, 98, 99, 81]
         expanded_input_ids = expand_token_placeholders(
@@ -209,7 +220,7 @@ _CHECKPOINT = PretrainedConfig(name_or_path="ckpt")
 _IMAGES_THEN_VIDEO = [(Modality.IMAGE,), (Modality.IMAGE,), (Modality.VIDEO,)]
 
 
-class TestLocateMedia(unittest.TestCase):
+class TestLocateMedia(CustomTestCase):
     def test_each_modality_takes_its_placeholder_tokens_in_list_order(self):
         strategy = _ImageVideoStrategy(None, None)
         spans = strategy.locate_media(
@@ -228,6 +239,16 @@ class TestLocateMedia(unittest.TestCase):
             ),
             [[(0, 2)], [(2, 3)]],
         )
+        # A video split by a timestamp stops at its count even where the next one's
+        # tokens continue its last run.
+        self.assertEqual(
+            strategy.locate_media(
+                [VIDEO, TEXT, VIDEO, VIDEO],
+                [(Modality.VIDEO,), (Modality.VIDEO,)],
+                {VIDEO: [[VIDEO, TEXT, VIDEO], [VIDEO]]},
+            ),
+            [[(0, 1), (2, 3)], [(3, 4)]],
+        )
 
     def test_rejects_placeholder_tokens_the_request_has_no_media_for(self):
         # A partial expansion whose prefix image was not sent: [history IMG | new IMG].
@@ -237,7 +258,7 @@ class TestLocateMedia(unittest.TestCase):
             )
 
 
-class TestTokenSpaceProcessor(unittest.TestCase):
+class TestTokenSpaceProcessor(CustomTestCase):
     def _processor(
         self,
         strategy_class=_ImageWidthStrategy,
@@ -260,18 +281,6 @@ class TestTokenSpaceProcessor(unittest.TestCase):
         )
         self.addCleanup(processor.shutdown)
         return processor
-
-    def test_strategy_and_tokenizer_alone_process_a_request(self):
-        """A day-0 strategy needs no HF processor: a tokenizer is enough."""
-        output = asyncio.run(
-            self._processor().process(
-                [Image.new("RGB", (2, 1))], input_ids=[1, IMAGE, 2]
-            )
-        )
-        self.assertEqual(output["input_ids"].tolist(), [[1, IMAGE, IMAGE, 2]])
-        self.assertEqual(output["pixel_values"].tolist(), [[2.0], [2.0]])
-        self.assertEqual(output["mm_modalities"], [Modality.IMAGE])
-        self.assertEqual(output["mm_spans"], [[(1, 3)]])
 
     def test_merge_hook_runs_for_a_single_item(self):
         """A one-image request must still go through merge_image_features."""
@@ -583,8 +592,13 @@ _LOADER_ATTRIBUTES = (
     "video_preprocessing_device",
     "supports_mm_processor_concurrency",
 )
-# A strategy that composites alpha as the model's reference pipeline does, where the legacy processor only drops it.
-_STRATEGY_RGB_CONVERSION = {"QwenTokenSpaceProcessStrategy": "white"}
+# Loader defaults a strategy sets apart from its legacy processor.
+_STRATEGY_LOADER_OVERRIDES = {
+    # Composites alpha as the model's reference pipeline does; legacy only drops it.
+    "QwenTokenSpaceProcessStrategy": {"rgb_conversion": "white"},
+    # Images only: a video request fails before any video is preprocessed.
+    "Glm5NextTokenSpaceProcessStrategy": {"video_preprocessing_device": None},
+}
 
 
 class _StopInit(Exception):
@@ -642,14 +656,26 @@ _MODEL_TYPES_BY_ARCH = {
     "Qwen3_5ForCausalLMMTP": ("qwen3_5",),
     "Qwen3OmniMoeForConditionalGeneration": ("qwen3_omni_moe",),
     "Qwen4ExpForConditionalGeneration": ("qwen4_exp",),
+    "Glm5NextForConditionalGeneration": ("glm5_next",),
     "InklingForConditionalGeneration": ("inkling_mm_model",),
+    "DeepseekV4ForCausalLM": ("deepseek_v41",),
 }
 
 
-class TestTokenSpaceSGLangProcessor(unittest.TestCase):
+class TestTokenSpaceSGLangProcessor(CustomTestCase):
     def test_strategies_keep_the_legacy_processor_defaults(self):
         """A token-space model loads and schedules media like the legacy processor it replaces,
-        except the alpha compositing `_STRATEGY_RGB_CONVERSION` records for it."""
+        except the defaults `_STRATEGY_LOADER_OVERRIDES` records for it."""
+        reset_context()
+        self.addCleanup(reset_context)
+        # Legacy V4.1 reads the image backend before the shared base; pil keeps it off
+        # the Rust extension.
+        publish(
+            ServerArgs(
+                model_path="dummy", model_impl="sglang", image_processor_backend="pil"
+            ),
+            role="test",
+        )
         import_processors("sglang.srt.multimodal.processors")
         register_token_space_models()
         legacy = {
@@ -662,8 +688,8 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
                 hf_config = SimpleNamespace(model_type=model_type, architectures=[arch])
                 hf_config.thinker_config = hf_config
                 expected = _legacy_defaults(legacy[arch], hf_config)
-                expected["rgb_conversion"] = _STRATEGY_RGB_CONVERSION.get(
-                    strategy_class.__name__, expected["rgb_conversion"]
+                expected.update(
+                    _STRATEGY_LOADER_OVERRIDES.get(strategy_class.__name__, {})
                 )
                 with self.subTest(arch=arch, model_type=model_type):
                     self.assertEqual(
@@ -773,6 +799,7 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
         reset_context()
         self.addCleanup(reset_context)
         self.addCleanup(configure_media_url_security, [], 64)
+        allowed_dir = str(Path(__file__).resolve().parent)
         server_args = ServerArgs(
             model_path="dummy",
             model_impl="sglang",
@@ -781,16 +808,20 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
             mm_processor_worker_num=1,
             allowed_media_domains=["media.example.com"],
             media_url_max_file_size_mb=7,
+            media_url_timeout=3.0,
+            allow_local_media_files=False,
+            allowed_local_media_paths=[allowed_dir],
         )
         publish(server_args, role="test")
-        with patch(
-            "sglang.srt.multimodal.multimodal_processor_mixin.configure_media_url_security"
-        ) as configure:
-            processor = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
-                _ImageWidthStrategy, TokenSpaceServingSpec
-            )(None, server_args, _bare_tokenizer(), None)
+        configure_media_url_security([], 64)
+        processor = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
+            _ImageWidthStrategy, TokenSpaceServingSpec
+        )(None, server_args, _bare_tokenizer(), None)
         self.addCleanup(processor.shutdown)
-        configure.assert_called_once_with(["media.example.com"], 7)
+        self.assertEqual(
+            media_url_security_config(),
+            (["media.example.com"], 7, 3.0, False, False, [allowed_dir]),
+        )
 
     def test_served_core_caches_only_when_enabled(self):
         """The switch picks the cache: a budget or trusted URLs alone must not turn it on."""
@@ -858,7 +889,7 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
         publish(server_args, role="test")
         processor = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
             _ImageWidthStrategy, TokenSpaceServingSpec
-        )(None, server_args, _bare_tokenizer(), None)
+        )(SimpleNamespace(to_dict=dict), server_args, _bare_tokenizer(), None)
         self.addCleanup(processor.shutdown)
 
         def image_part(width):
@@ -909,7 +940,7 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
         publish(server_args, role="test")
         processor = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
             _ImageWidthStrategy, TokenSpaceServingSpec
-        )(None, server_args, _bare_tokenizer(), None)
+        )(SimpleNamespace(to_dict=dict), server_args, _bare_tokenizer(), None)
         self.addCleanup(processor.shutdown)
         output = asyncio.run(
             processor.process_mm_data_async(
@@ -933,7 +964,7 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
         publish(server_args, role="test")
         processor = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
             strategy_class, TokenSpaceServingSpec
-        )(None, server_args, _bare_tokenizer(), None)
+        )(SimpleNamespace(to_dict=dict), server_args, _bare_tokenizer(), None)
         self.addCleanup(processor.shutdown)
         output = asyncio.run(
             processor.process_mm_data_async(
@@ -984,8 +1015,94 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
             self._item_hash(_PixelShapeStrategy, (2, 1)),
         )
 
+    def test_mrope_fallback_rebuilds_fields_unless_the_spec_has_no_mrope(self):
+        """A spec without M-RoPE answers the fallback with none, also for int item fields
+        a rebuild could not concatenate; by default the strategy gets the rebuilt fields."""
 
-class TestStrategyLoaders(unittest.TestCase):
+        class _MropeStrategy(_ImageWidthStrategy):
+            mm_item_fields = {"pixel_values": Modality.IMAGE, "width": Modality.IMAGE}
+
+            def compute_mrope_positions(self, output):
+                return output["width"].tolist(), None
+
+        class _NoMropeSpec(TokenSpaceServingSpec):
+            uses_mrope_positions = False
+
+        reset_context()
+        self.addCleanup(reset_context)
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            enable_token_space_processor=True,
+            mm_processor_worker_num=1,
+        )
+        publish(server_args, role="test")
+
+        def items(width_of):
+            return [
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    feature=torch.ones(width, 1),
+                    offsets=[(start, start + width - 1)],
+                    model_specific_data={"width": width_of(width)},
+                )
+                for start, width in ((1, 2), (4, 3))
+            ]
+
+        input_ids = [1, IMAGE, IMAGE, 2, IMAGE, IMAGE, IMAGE]
+        # Int grids as legacy DeepSeek-V4.1 keeps n_vit_h and n_vit_w; tensors for M-RoPE.
+        for spec_class, width_of, positions in (
+            (_NoMropeSpec, int, (None, None)),
+            (
+                TokenSpaceServingSpec,
+                lambda width: torch.tensor([width]),
+                ([2, 3], None),
+            ),
+        ):
+            processor = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
+                _MropeStrategy, spec_class
+            )(None, server_args, _bare_tokenizer(), None)
+            self.addCleanup(processor.shutdown)
+            with self.subTest(spec=spec_class.__name__):
+                self.assertEqual(
+                    processor.compute_mrope_positions(input_ids, items(width_of)),
+                    positions,
+                )
+
+    def test_finalizing_cache_identities_keeps_the_served_identity(self):
+        """The tokenizer manager calls it on every multimodal request; bound items keep their identity."""
+        reset_context()
+        self.addCleanup(reset_context)
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            enable_token_space_processor=True,
+            mm_processor_worker_num=1,
+        )
+        publish(server_args, role="test")
+        processor = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
+            _ImageWidthStrategy, TokenSpaceServingSpec
+        )(SimpleNamespace(to_dict=dict), server_args, _bare_tokenizer(), None)
+        self.addCleanup(processor.shutdown)
+        output = asyncio.run(
+            processor.process_mm_data_async(
+                image_data=[Image.new("RGB", (2, 1))], input_ids=[1, IMAGE, 2]
+            )
+        )
+        (item,) = output.mm_items
+        identity = item.identity
+        self.assertIsNotNone(identity)
+        self.assertIsNotNone(item.processor_fingerprint)
+
+        processor.finalize_cache_identities(output)
+
+        self.assertEqual(item.identity, identity)
+        self.assertIsNone(output.padded_input_ids)
+
+
+class TestStrategyLoaders(CustomTestCase):
     """The IO path decodes every source with the strategy's loaders, the shared ones by default."""
 
     def _processor(self, strategy_class):

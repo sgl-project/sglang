@@ -34,7 +34,7 @@ if _is_cuda:
         is_mxfp4_marlin_weights,
         marlin_moe_use_atomic_add,
     )
-    from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
+    from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
         moe_align_block_size,
     )
     from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
@@ -183,10 +183,15 @@ class MarlinLoraRunnerCore(DispatchMoeRunnerCore):
         intermediate_cache2 = torch.empty(
             (M * topk, N), device=hidden_states.device, dtype=hidden_states.dtype
         )
+        clamp_limit = (
+            runner_config.gemm1_clamp_limit
+            if runner_config.gemm1_alpha is not None
+            else runner_config.swiglu_limit
+        )
         gated_marlin_activation(
             runner_config.activation,
             runner_config.gemm1_alpha,
-            runner_config.gemm1_clamp_limit,
+            clamp_limit,
             intermediate_cache1.view(-1, 2 * N),
             intermediate_cache2,
         )

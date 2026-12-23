@@ -42,7 +42,7 @@ from sglang.srt.multimodal.token_space_mm_process.models.inkling import (
     InklingTokenSpaceProcessStrategy,
     InklingTokenSpaceServingSpec,
 )
-from sglang.srt.multimodal.token_space_mm_process.sglang import (
+from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
     TokenSpaceSGLangProcessor,
 )
 from sglang.srt.parser.inkling_tokenizer import (
@@ -135,7 +135,7 @@ class TestInklingTokenSpace(CustomTestCase):
             mm_process_config={},
             mm_feature_transport="cpu",
             mm_preprocess_cache_size_mb=0,
-            disable_fast_image_processor=True,
+            image_processor_backend="pil",
             mm_processor_worker_num=1,
             enable_token_space_processor=True,
         )

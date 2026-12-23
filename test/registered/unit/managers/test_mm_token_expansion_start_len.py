@@ -20,7 +20,7 @@ from sglang.srt.managers.tokenizer_manager import (
     _reject_unsupported_mm_token_expansion_start_len,
 )
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
-from sglang.srt.multimodal.token_space_mm_process.sglang import (
+from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
     TokenSpaceSGLangProcessor,
 )
 from sglang.test.ci.ci_register import register_cpu_ci

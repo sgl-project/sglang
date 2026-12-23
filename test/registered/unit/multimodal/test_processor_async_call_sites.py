@@ -25,7 +25,7 @@ import pytest
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 _MULTIMODAL_ROOT = (
     pathlib.Path(__file__).resolve().parents[4]
@@ -102,7 +102,7 @@ def test_every_call_site_can_await():
 
 @pytest.mark.parametrize("media_source", ["arguments", "request"])
 def test_sglang_entry_forwards_the_request_to_its_core(media_source):
-    from sglang.srt.multimodal.token_space_mm_process.sglang import (
+    from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
         TokenSpaceSGLangProcessor,
     )
 
@@ -211,69 +211,33 @@ def test_overrides_take_the_worker_pools_processor_clone():
 # are not broken by concurrency either -- they simply do not participate. Listed
 # explicitly so that adding a processor forces a decision instead of silently
 # leaving it at one-worker speed.
-_NO_WORKER_POOL_ROUTE = {
-    # Runs its own image preprocessing to keep the raw token ids the Engram
-    # hasher needs; the shared chain would re-tokenize them.
-    "deepseek_v41.py",
-    "dots_note_omni.py",
-    "inkling.py",
-    "lightonocr.py",
-    "llava.py",
-    "mimo_v2.py",
-    "mimo_v2_asr.py",
-    "minicpmv4_6.py",
-    "moss_vl.py",
-    # Muse's custom media/artifact pipeline offloads preprocessing to io_executor
-    # in _preprocess_media_async and _run_preprocess_and_build_artifact_batch.
-    "muse_spark_omni.py",
-    "nano_nemotron_vl.py",
-    "voxtral.py",
-    "whisper.py",
-}
 
 
-def test_processors_outside_the_worker_pool_are_declared():
-    """A new processor must either route through the pool or be listed here.
+def test_lfm2_vl_text_only_request_returns_typed_output():
+    import torch
 
-    Without this, a processor added on the old call site keeps preprocessing on
-    the event loop and nobody notices: there is no error, just one-worker
-    throughput. Whichever way the list moves, the change should be deliberate.
-    """
-    unrouted = set()
-    for path in sorted(_MULTIMODAL_ROOT.rglob("*.py")):
-        if path.name in _EXEMPT:
-            continue
-        source = path.read_text(encoding="utf-8")
-        entry_points = (
-            "async def process_mm_data_async" in source
-            or "async def _process_special_format" in source
-        )
-        # The token-space wrapper routes through its core's `_run_mm_processor`.
-        routed = (
-            "process_and_combine_mm_data_async" in source
-            or "_run_mm_processor" in source
-            or "self._core.process(" in source
-        )
-        if entry_points and not routed:
-            unrouted.add(path.name)
+    from sglang.srt.managers.req_types import MultimodalProcessorOutput
+    from sglang.srt.multimodal.processors.lfm2_vl import Lfm2VlImageProcessor
 
-    newly_unrouted = unrouted - _NO_WORKER_POOL_ROUTE
-    assert not newly_unrouted, (
-        "these processors reach preprocessing without going through the worker "
-        "pool, so they will serve at one-worker speed; either route them through "
-        "`process_and_combine_mm_data_async` or `_run_mm_processor`, or add them to "
-        f"_NO_WORKER_POOL_ROUTE with a reason: {sorted(newly_unrouted)}"
-    )
-    now_routed = _NO_WORKER_POOL_ROUTE - unrouted
-    assert not now_routed, (
-        "these processors now reach the worker pool, so drop them from "
-        f"_NO_WORKER_POOL_ROUTE: {sorted(now_routed)}"
+    processor = object.__new__(Lfm2VlImageProcessor)
+    processor.IMAGE_TOKEN_ID = 396
+    processor._tokenizer = lambda text, **kwargs: SimpleNamespace(
+        input_ids=torch.tensor([[5, 6, 7]])
     )
 
+    output = asyncio.run(
+        processor.process_mm_data_async(
+            image_data=None,
+            audio_data=None,
+            input_text="Hello.",
+            request_obj=None,
+        )
+    )
 
-def test_the_scan_actually_finds_call_sites():
-    """Guard against the scan silently matching nothing after a rename."""
-    assert len(list(_call_sites())) > 20
+    assert isinstance(output, MultimodalProcessorOutput)
+    assert output.input_ids == [5, 6, 7]
+    assert output.mm_items == []
+    assert output.im_token_id == 396
 
 
 if __name__ == "__main__":

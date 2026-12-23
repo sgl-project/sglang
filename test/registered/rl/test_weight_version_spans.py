@@ -6,14 +6,16 @@ from typing import Optional
 
 import requests
 
-from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import (
+    ADMIN_LAUNCH_ARGS_FOR_TEST,
     DEFAULT_MODEL_NAME_FOR_TEST_MLA,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
+    admin_post,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 
 register_cuda_ci(est_time=180, stage="nightly", runner_config="2-gpu-large")
@@ -82,12 +84,14 @@ class TestWeightVersionSpans(CustomTestCase):
                 "--max-running-requests",
                 "8",
                 "--enable-prefill-weight-versions",
+                *ADMIN_LAUNCH_ARGS_FOR_TEST,
             ],
         )
 
     @classmethod
     def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
+        if hasattr(cls, "process") and cls.process is not None:
+            terminate_and_kill_process_tree(cls.process)
 
     def _generate(
         self,
@@ -119,29 +123,31 @@ class TestWeightVersionSpans(CustomTestCase):
         return response.json()["weight_version"]
 
     def _pause(self, mode: str):
-        requests.post(
+        admin_post(
             f"{self.base_url}/pause_generation",
             json={"mode": mode},
             timeout=30,
         ).raise_for_status()
 
     def _continue(self):
-        requests.post(
+        admin_post(
             f"{self.base_url}/continue_generation",
             json={},
             timeout=30,
         ).raise_for_status()
 
     def _abort_all(self):
-        requests.post(
-            f"{self.base_url}/abort_request", json={"abort_all": True}, timeout=30
+        admin_post(
+            f"{self.base_url}/abort_request",
+            json={"abort_all": True},
+            timeout=30,
         ).raise_for_status()
 
     def _flush_cache(self):
-        requests.post(f"{self.base_url}/flush_cache", timeout=30).raise_for_status()
+        admin_post(f"{self.base_url}/flush_cache", timeout=30).raise_for_status()
 
     def _set_weight_version(self, new_version: str, abort_all_requests: bool = False):
-        response = requests.post(
+        response = admin_post(
             f"{self.base_url}/update_weight_version",
             json={
                 "new_version": new_version,
@@ -153,7 +159,7 @@ class TestWeightVersionSpans(CustomTestCase):
         return response.json()
 
     def _update_weights_from_disk(self, **fields) -> None:
-        response = requests.post(
+        response = admin_post(
             f"{self.base_url}/update_weights_from_disk",
             json={"model_path": self.model, "flush_cache": False, **fields},
             timeout=_REQUEST_TIMEOUT,

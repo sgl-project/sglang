@@ -51,7 +51,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=300, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=1097, stage="base-b", runner_config="1-gpu-large")
 
 
 def _snapshot(value):
@@ -89,7 +89,13 @@ def _snapshot(value):
 
 # Cache identity: legacy keys it by artifact or by feature bytes, token space by
 # feature bytes scoped by the item's grids, so the routes never compare it.
-_CACHE_IDENTITY_ITEM_FIELDS = ("hash", "pad_value", "pad_values", "identity")
+_CACHE_IDENTITY_ITEM_FIELDS = (
+    "hash",
+    "pad_value",
+    "pad_values",
+    "identity",
+    "processor_fingerprint",
+)
 
 
 def _drop_cache_identity(reference_cases, candidate_cases):
@@ -141,10 +147,11 @@ def _qwen3_vl_legacy_videos(video_processor):
         preprocess_qwen3_vl_video_sync,
     )
 
-    async def preprocess_video(video, video_config):
+    async def preprocess_video(video, video_config, retry_on_cpu_after_gpu_oom=False):
         return preprocess_qwen3_vl_video_sync(
             video,
             image_factor=video_processor.patch_size * video_processor.merge_size,
+            retry_on_cpu_after_gpu_oom=retry_on_cpu_after_gpu_oom,
             video_config={
                 key: value
                 for key, value in video_config.items()
@@ -195,11 +202,11 @@ async def _capture(checkout, manifest_path, route):
     from transformers import Qwen3VLVideoProcessor
 
     import sglang
+    from sglang.srt.hf_transformers import get_config, get_processor
     from sglang.srt.managers.io_struct import GenerateReqInput
     from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
     from sglang.srt.runtime_context import publish, reset_context
     from sglang.srt.server_args import ServerArgs
-    from sglang.srt.utils.hf_transformers import get_config, get_processor
 
     assert Path(sglang.__file__).resolve().is_relative_to(checkout / "python")
     source = _checkout_identity(checkout)
@@ -219,7 +226,6 @@ async def _capture(checkout, manifest_path, route):
         model_impl="sglang",
         trust_remote_code=manifest.get("trust_remote_code", False),
         image_processor_backend=backend,
-        disable_fast_image_processor=backend == "pil",
         mm_feature_transport="cpu",
         mm_preprocess_cache_size_mb=0,
         mm_io_worker_num=1,
@@ -248,7 +254,7 @@ async def _capture(checkout, manifest_path, route):
             register_token_space_models,
             serving_spec_for,
         )
-        from sglang.srt.multimodal.token_space_mm_process.sglang import (
+        from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
             TokenSpaceSGLangProcessor,
         )
 
@@ -402,6 +408,8 @@ def _compare_routes(checkout, manifest_path, artifacts):
 
 DATASET_ID = "xai-org/RealworldQA"
 DATASET_REVISION = "17e7f75e092e47169732462ea3cdfebe911105dd"
+# Holds rows 0-382 of the test split at DATASET_REVISION.
+DATASET_SHARD = "data/test-00000-of-00002.parquet"
 SEED = 20260918
 # Drawn once with random.Random(SEED).sample(range(765), 16)[:2].
 ROW_IDS = (315, 157)
@@ -439,17 +447,21 @@ QUESTIONS = {
 
 
 def _benchmark_media(directory):
-    from datasets import Image, load_dataset
+    import pyarrow.parquet as pq
+    from huggingface_hub import hf_hub_download
 
-    rows = load_dataset(
-        DATASET_ID, "default", revision=DATASET_REVISION, split="test", streaming=True
-    ).cast_column("image", Image(decode=False))
+    # Read the rows from a downloaded shard. A streamed read stopped early leaves
+    # a background download running, which can crash the interpreter at exit.
+    shard = hf_hub_download(
+        DATASET_ID, DATASET_SHARD, repo_type="dataset", revision=DATASET_REVISION
+    )
+    table = pq.read_table(shard, columns=["image", "question"])
     images = []
-    for index, row in enumerate(rows.take(max(ROW_IDS) + 1)):
-        if index in ROW_IDS:
-            path = directory / f"realworldqa-{index}.image"
-            path.write_bytes(row["image"]["bytes"])
-            images.append((path, row["question"]))
+    for index in sorted(ROW_IDS):
+        row = table.slice(index, 1).to_pylist()[0]
+        path = directory / f"realworldqa-{index}.image"
+        path.write_bytes(row["image"]["bytes"])
+        images.append((path, row["question"]))
     video = directory / "testsrc.mp4"
     audio = directory / "tone.wav"
     for source, target in (
@@ -471,7 +483,7 @@ def _benchmark_media(directory):
 def _default_benchmark_manifest(directory, case):
     from huggingface_hub import snapshot_download
 
-    from sglang.srt.utils.hf_transformers import get_processor
+    from sglang.srt.hf_transformers import get_processor
 
     checkpoint_id, checkpoint_revision, backend, modalities = DEFAULT_CASES[case]
     checkpoint = snapshot_download(

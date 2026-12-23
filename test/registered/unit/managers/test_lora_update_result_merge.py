@@ -33,7 +33,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _ok(adapters=None) -> LoRAUpdateOutput:
@@ -91,7 +91,7 @@ class TestMergeLoRAUpdateResults(CustomTestCase):
             )
             if from_stream:
                 request = RegisterLoRAAdapterReqInput(lora_name="a", config_dict={})
-                result = await manager.load_lora_adapter_from_stream(request)
+                result = await manager.register_lora_adapter(request)
             else:
                 request = LoadLoRAAdapterReqInput(lora_name="a", lora_path="path")
                 result = await manager.load_lora_adapter(request)

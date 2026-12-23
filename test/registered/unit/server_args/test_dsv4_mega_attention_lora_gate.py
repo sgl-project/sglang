@@ -39,7 +39,7 @@ def _auto_backend(**fields):
         device="cuda", kv_cache_dtype="fp8_e4m3", disaggregation_mode="null", **fields
     )
     with (
-        patch("sglang.srt.utils.common.is_sm100_supported", return_value=True),
+        patch("sglang.srt.utils.device.is_sm100_supported", return_value=True),
         patch.object(
             deepseek_v4_hook, "_attention_is_tensor_parallel", return_value=False
         ),

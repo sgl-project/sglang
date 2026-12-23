@@ -12,7 +12,7 @@ from sglang.srt.lora.utils import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import LoRABatchLayout
-from sglang.srt.utils.common import empty_device_cache
+from sglang.srt.utils.device import empty_device_cache
 
 
 class BaseLoRABackend(LoRABackendLmHeadMixing):
@@ -20,8 +20,8 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
        Each backend has its own implementation of Lora kernels.
 
     Args:
-        max_loras_per_batch: maximum number of different lora weights
-                             that can be applied in a single forward batch.
+        max_device_loras: number of adapter slots in the GPU LoRA pool, the
+                          most distinct adapters one forward batch can apply.
         device: the device where the backend runs.
     """
 
@@ -35,11 +35,14 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
     supports_prefill_cuda_graph: bool = False
     # Supporting backends must handle both eager execution and decode CUDA graphs.
     supports_dp_attention: bool = False
+    # Kernels ignore lora_ranks and read stacked slice p at p * max_lora_rank;
+    # the pool spaces stacked A at max_lora_rank and zeroes rank tails.
+    uses_max_rank_spaced_lora_layout: bool = False
     # Supporting backends implement grouped_sgemm_batch_infos().
     supports_grouped_lora: bool = False
 
-    def __init__(self, max_loras_per_batch: int, device: torch.device):
-        self.max_loras_per_batch = max_loras_per_batch
+    def __init__(self, max_device_loras: int, device: torch.device):
+        self.max_device_loras = max_device_loras
         self.device = device
         # Set by prepare_lora_batch() before each forward; cleared by
         # reset_batch_state() on DP-attention idle forwards. None means "no
@@ -153,29 +156,6 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
             result with shape (s, rank)
         """
         pass
-
-    def run_extra_token_embedding(
-        self,
-        input_ids: torch.Tensor,
-        output: torch.Tensor,
-        extra_embeddings: torch.Tensor,
-        vocab_size: int,
-        *args,
-        **kwargs,
-    ) -> torch.Tensor:
-        """
-        Apply extra token embeddings to output in-place.
-
-        Args:
-            input_ids: (s,) token IDs
-            output: (s, embed_dim) output tensor to be modified
-            extra_embeddings: (num_loras, num_extra_tokens, embed_dim) extra embeddings
-            vocab_size: base vocabulary size
-
-        Returns:
-            output: modified output tensor
-        """
-        raise NotImplementedError
 
     def grouped_sgemm_batch_infos(
         self, num_groups: int, num_tokens: int

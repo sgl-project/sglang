@@ -7,8 +7,8 @@ spots; those go through the legacy processor, not this strategy.
 """
 
 import base64
-import os
 from types import MappingProxyType
+from urllib.parse import unquote, urlparse
 
 import torch
 
@@ -16,6 +16,12 @@ from sglang.srt.multimodal.inkling.feature_extraction import (
     InklingAudioFeatureExtractor,
 )
 from sglang.srt.multimodal.inkling.image_processing import InklingImageProcessor
+from sglang.srt.multimodal.media_io import (
+    ImageData,
+    download_remote_media,
+    media_url_timeout,
+    read_local_media_file,
+)
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.multimodal_processor_mixin import _tokenizer_of
 from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
@@ -26,8 +32,6 @@ from sglang.srt.multimodal.token_space_mm_process.serving_spec import (
     TokenSpaceServingSpec,
 )
 from sglang.srt.parser.inkling_tokenizer import AUDIO_END
-from sglang.srt.utils import ImageData
-from sglang.srt.utils.common import download_remote_media
 
 IMAGE_PLACEHOLDER = "<|unused_200054|>"
 AUDIO_PLACEHOLDER = "<|unused_200053|>"
@@ -59,12 +63,11 @@ def _media_bytes(source) -> bytes:
         header, _, payload = source.partition(",")
         return base64.b64decode(payload) if ";base64" in header else payload.encode()
     if source.startswith(("http://", "https://")):
-        # The same env the shared loaders read.
-        return download_remote_media(
-            source, timeout=int(os.getenv("REQUEST_TIMEOUT", "5"))
-        )
-    with open(source.removeprefix("file://"), "rb") as f:
-        return f.read()
+        # The legacy Inkling processor's default timeout.
+        return download_remote_media(source, timeout=media_url_timeout(30))
+    if source.startswith("file://"):
+        return read_local_media_file(unquote(urlparse(source).path))
+    return read_local_media_file(source)
 
 
 class InklingTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
@@ -178,7 +181,7 @@ class InklingTokenSpaceServingSpec(TokenSpaceServingSpec):
 
     def split_mm_items(self, mm_items):
         """One item per media, as legacy: a media's rows are the tokens of its own span."""
-        from sglang.srt.managers.schedule_batch import MultimodalDataItem
+        from sglang.srt.managers.req_types import MultimodalDataItem
 
         split = []
         for item in mm_items:

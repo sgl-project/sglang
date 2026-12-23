@@ -241,7 +241,11 @@ class TestRequestGoldens(unittest.TestCase):
         self.assertIs(dump["stream"], True)
         self.assertEqual(
             dump["stream_options"],
-            {"include_usage": True, "continuous_usage_stats": True},
+            {
+                "include_usage": True,
+                "continuous_usage_stats": True,
+                "include_internal_content": False,
+            },
         )
 
     def test_system_blocks_and_inline_system_merge(self):

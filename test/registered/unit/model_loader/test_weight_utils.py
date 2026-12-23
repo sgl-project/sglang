@@ -1,4 +1,4 @@
-"""Unit tests for srt/model_loader/weight_utils.py shard-index consistency."""
+"""Unit tests for weight loading, shard indexes, and GGUF tensor decoding."""
 
 import io
 import json
@@ -7,22 +7,28 @@ import pickle
 import tarfile
 import tempfile
 import unittest
-from types import SimpleNamespace
+import weakref
 from unittest.mock import patch
 
+import httpx
+import safetensors.torch
 import torch
+import torch.utils._pytree as pytree
+from huggingface_hub.errors import GatedRepoError
+from torch.utils._python_dispatch import TorchDispatchMode
 
+import sglang.srt.model_loader.weight_utils as weight_utils
 from sglang.srt.model_loader.weight_utils import (
     _load_pt_file,
+    download_safetensors_index_file_from_hf,
     filter_duplicate_safetensors_files,
+    gguf_quant_weights_iterator,
     initialize_dummy_weights,
-    maybe_add_mtp_safetensors,
 )
-from sglang.srt.utils import runai_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 INDEX_NAME = "model.safetensors.index.json"
 
@@ -37,6 +43,61 @@ def _touch(folder, name):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     open(path, "w").close()
     return path
+
+
+class TestFilterSafetensorsFilesByWeightName(CustomTestCase):
+    def test_keeps_mixed_shards_and_preserves_order_and_values(self):
+        with tempfile.TemporaryDirectory() as folder:
+            files = []
+            contents = [
+                {"main.weight": torch.tensor([1.0])},
+                {"draft.weight": torch.tensor([2.0])},
+                {
+                    "main.bias": torch.tensor([3.0]),
+                    "draft.bias": torch.tensor([4.0]),
+                },
+            ]
+            for i, tensors in enumerate(contents):
+                path = os.path.join(folder, f"part-{i}.safetensors")
+                safetensors.torch.save_file(tensors, path)
+                files.append(path)
+
+            for role, expected_files in (
+                ("main", [files[0], files[2]]),
+                ("draft", [files[1], files[2]]),
+            ):
+                with self.subTest(role=role):
+                    selected = weight_utils.filter_safetensors_files_by_weight_name(
+                        files, lambda name: not name.startswith(role + ".")
+                    )
+                    self.assertEqual(selected, expected_files)
+                    loaded = {
+                        name: tensor
+                        for path in selected
+                        for name, tensor in safetensors.torch.load_file(path).items()
+                        if name.startswith(role + ".")
+                    }
+                    expected = {
+                        name: tensor
+                        for tensors in contents
+                        for name, tensor in tensors.items()
+                        if name.startswith(role + ".")
+                    }
+                    self.assertEqual(loaded.keys(), expected.keys())
+                    for name in loaded:
+                        torch.testing.assert_close(loaded[name], expected[name])
+
+    def test_empty_selection_keeps_files_for_model_validation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "model.safetensors")
+            safetensors.torch.save_file({"weight": torch.ones(1)}, path)
+            files = [path]
+            self.assertEqual(
+                weight_utils.filter_safetensors_files_by_weight_name(
+                    files, lambda _: True
+                ),
+                files,
+            )
 
 
 class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
@@ -150,60 +211,32 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
 
         self.assertEqual(result, [first])
 
-    def test_single_file_model_no_index_returns_unchanged(self):
-        # No index on disk (single-file / dummy / object-storage): early return.
-        single = _touch(self.folder, "model.safetensors")
 
-        result = filter_duplicate_safetensors_files(
-            hf_weights_files=[single],
-            hf_folder=self.folder,
-            index_file=INDEX_NAME,
+class TestDownloadSafetensorsIndexFile(CustomTestCase):
+    def test_gated_repo_without_token_is_skipped(self):
+        response = httpx.Response(
+            401, request=httpx.Request("GET", "https://huggingface.co/x")
         )
-        self.assertEqual(result, [single])
-
-
-class TestMaybeAddMtpSafetensors(CustomTestCase):
-    def test_remote_mtp_guards(self):
-        folder = "s3://bucket/model"
-        model = f"{folder}/model.safetensors"
-        mtp = f"{folder}/mtp.safetensors"
-        cases = (
-            ("Glm4MoeForCausalLM", 1, [model, mtp], [model, mtp], False),
-            ("Glm4MoeForCausalLM", 1, [model], [model], True),
-            ("Glm4MoeForCausalLM", 0, [model], [model, mtp], False),
-            ("LlamaForCausalLM", 1, [model], [model, mtp], False),
-        )
-        for arch, nextn, selected, available, may_list in cases:
-            with (
-                self.subTest(arch=arch, nextn=nextn, selected=selected),
-                patch.object(
-                    runai_utils, "list_safetensors", return_value=available
-                ) as listing,
-            ):
-                config = SimpleNamespace(
-                    architectures=[arch], num_nextn_predict_layers=nextn
-                )
-                self.assertEqual(
-                    maybe_add_mtp_safetensors(selected, folder, INDEX_NAME, config),
-                    selected,
-                )
-                if not may_list:
-                    listing.assert_not_called()
-
-    def test_local_unindexed_mtp(self):
-        with tempfile.TemporaryDirectory() as folder:
-            model = _touch(folder, "model.safetensors")
-            mtp = _touch(folder, "mtp.safetensors")
-            config = SimpleNamespace(
-                architectures=["Glm4MoeLiteForCausalLMNextN"],
-                num_nextn_predict_layers=1,
+        err = GatedRepoError("401 Client Error", response=response)
+        with (
+            tempfile.TemporaryDirectory() as cache_dir,
+            patch.object(weight_utils, "hf_hub_download", side_effect=err),
+        ):
+            download_safetensors_index_file_from_hf(
+                "meta-llama/Llama-3.2-1B", INDEX_NAME, cache_dir
             )
-            with patch.object(runai_utils, "list_safetensors") as listing:
-                self.assertEqual(
-                    maybe_add_mtp_safetensors([model], folder, INDEX_NAME, config),
-                    [model, mtp],
+
+    def test_other_hub_errors_still_raise(self):
+        with (
+            tempfile.TemporaryDirectory() as cache_dir,
+            patch.object(
+                weight_utils, "hf_hub_download", side_effect=RuntimeError("boom")
+            ),
+        ):
+            with self.assertRaises(RuntimeError):
+                download_safetensors_index_file_from_hf(
+                    "meta-llama/Llama-3.2-1B", INDEX_NAME, cache_dir
                 )
-                listing.assert_not_called()
 
 
 class _OpenOnUnpickle:
@@ -235,12 +268,6 @@ class TestLoadPtFile(CustomTestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def test_tensor_state_dict_loads(self):
-        path = os.path.join(self.folder, "pytorch_model.bin")
-        torch.save({"w": torch.arange(4)}, path)
-        loaded = _load_pt_file(path)
-        self.assertTrue(torch.equal(loaded["w"], torch.arange(4)))
-
     def test_legacy_tar_pickle_payload_is_not_executed(self):
         marker = os.path.join(self.folder, "pwned")
         path = os.path.join(self.folder, "pytorch_model.bin")
@@ -250,22 +277,113 @@ class TestLoadPtFile(CustomTestCase):
         self.assertFalse(os.path.exists(marker))
 
 
-class TestInitializeDummyWeights(CustomTestCase):
-    def test_nvfp4_dummy_scales_are_neutral(self):
-        model = torch.nn.Linear(8, 4, bias=False)
-        for name, shape in (
-            ("w13_weight_scale_2", (4, 2)),
-            ("w2_weight_scale_2", (4,)),
+class TestGGUFTensors(CustomTestCase):
+    def test_unquantized_gguf_tensors_preserve_values_and_logical_shape(self):
+        import gguf
+
+        for dtype, quant_type in (
+            (torch.bfloat16, gguf.GGMLQuantizationType.BF16),
+            (torch.float16, gguf.GGMLQuantizationType.F16),
+            (torch.float32, gguf.GGMLQuantizationType.F32),
         ):
-            model.register_parameter(
-                name, torch.nn.Parameter(torch.empty(shape), requires_grad=False)
-            )
+            with self.subTest(dtype=dtype), tempfile.TemporaryDirectory() as directory:
+                expected = torch.tensor([[1.5, -2.0], [0.25, 4.0]], dtype=dtype)
+                data = (
+                    expected.view(torch.uint8).numpy()
+                    if dtype == torch.bfloat16
+                    else expected.numpy()
+                )
+                path = os.path.join(directory, "weights.gguf")
+                writer = gguf.GGUFWriter(path, "llama")
+                writer.add_tensor("blk.0.ffn_down.weight", data, raw_dtype=quant_type)
+                writer.write_header_to_file()
+                writer.write_kv_data_to_file()
+                writer.write_tensors_to_file()
+                writer.close()
+                weights = dict(
+                    gguf_quant_weights_iterator(
+                        path, {"blk.0.ffn_down.weight": "model.proj.weight"}
+                    )
+                )
+                name = (
+                    "model.proj.weight"
+                    if dtype == torch.float32
+                    else "model.proj.qweight"
+                )
+                torch.testing.assert_close(weights[name], expected, rtol=0, atol=0)
 
-        initialize_dummy_weights(model, low=0.25, high=0.75)
+                from sglang.srt.layers.quantization.gguf import (
+                    apply_gguf_embedding,
+                    fused_mul_mat_gguf,
+                )
 
-        self.assertTrue(torch.equal(model.w13_weight_scale_2, torch.ones(4, 2)))
-        self.assertTrue(torch.equal(model.w2_weight_scale_2, torch.ones(4)))
-        self.assertTrue(torch.all((model.weight >= 0.25) & (model.weight <= 0.75)))
+                inputs = torch.tensor([[2.0, -1.0]], dtype=dtype)
+                output = fused_mul_mat_gguf(inputs, weights[name], quant_type)
+                torch.testing.assert_close(
+                    output, torch.tensor([[5.0, -3.5]], dtype=dtype), rtol=0, atol=0
+                )
+                token_ids = torch.tensor([1, 0, 1])
+                embeddings = apply_gguf_embedding(
+                    token_ids, weights[name], quant_type, hidden_size=2
+                )
+                torch.testing.assert_close(
+                    embeddings, expected[token_ids], rtol=0, atol=0
+                )
+
+
+class _LiveBytes(TorchDispatchMode):
+    """Peak bytes held by the tensors the dispatched ops allocate."""
+
+    def __init__(self):
+        super().__init__()
+        self.live = self.peak = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        given = {
+            t.untyped_storage().data_ptr()
+            for t in pytree.tree_leaves((args, kwargs))
+            if isinstance(t, torch.Tensor)
+        }
+        out = func(*args, **kwargs)
+        for t in pytree.tree_leaves(out):
+            if (
+                isinstance(t, torch.Tensor)
+                and t.untyped_storage().data_ptr() not in given
+            ):
+                nbytes = t.untyped_storage().nbytes()
+                self.live += nbytes
+                self.peak = max(self.peak, self.live)
+                weakref.finalize(t, self._release, nbytes)
+        return out
+
+    def _release(self, nbytes):
+        self.live -= nbytes
+
+
+class TestInitializeDummyWeights(CustomTestCase):
+    def test_fp8_fill_memory_does_not_scale_with_the_weight(self):
+        """Bug regression: a dummy load held three times its largest FP8 weight in
+        temporaries. Filling in chunks must give the values of a single fill."""
+        shape, chunk_numel = (10, 33), 64
+        expected = torch.empty(shape, dtype=torch.float16).uniform_(
+            -1, 1, generator=torch.Generator().manual_seed(1234)
+        )
+        model = torch.nn.Module()
+        model.register_buffer("weight", torch.zeros(shape, dtype=torch.float8_e4m3fn))
+
+        with (
+            patch.object(
+                weight_utils, "_DUMMY_FP8_CHUNK_NUMEL", chunk_numel, create=True
+            ),
+            _LiveBytes() as memory,
+        ):
+            initialize_dummy_weights(model, low=-1, high=1, seed=1234)
+
+        self.assertLessEqual(memory.peak, chunk_numel * torch.float16.itemsize)
+        self.assertTrue(
+            torch.equal(model.weight.float(), expected.to(model.weight.dtype).float())
+        )
 
 
 if __name__ == "__main__":

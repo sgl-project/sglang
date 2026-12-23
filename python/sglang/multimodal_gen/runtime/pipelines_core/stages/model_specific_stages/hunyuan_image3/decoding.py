@@ -6,12 +6,14 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     OutputBatch,
     Req,
 )
-from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import DecodingStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import (
+    DecodingStage,
+    skip_decode_if_requested,
+)
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 OUTPUT_GEOMETRY_EXTRA_KEY = "hunyuan_image3_output_geometry"
@@ -325,15 +327,14 @@ def apply_hunyuan_image3_spatial_plan(
 class HunyuanImage3DecodingStage(DecodingStage):
     """Decode a complete native bucket, then apply request-scoped geometry."""
 
+    @skip_decode_if_requested
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> OutputBatch:
         output_batch = super().forward(batch, server_args)
         geometry = batch.extra.get(OUTPUT_GEOMETRY_EXTRA_KEY)
         if geometry is None or not isinstance(output_batch.output, torch.Tensor):
             return output_batch
-        if not envs.SGLANG_HI3_OUTPUT_CROP:
-            # Env-gated escape hatch: return the full decoded bucket
-            # uncropped; the geometry contract stays in extra.
+        if not batch.apply_output_geometry:
             batch.width = output_batch.output.shape[-1]
             batch.height = output_batch.output.shape[-2]
             return output_batch

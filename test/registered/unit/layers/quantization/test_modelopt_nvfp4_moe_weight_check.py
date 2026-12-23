@@ -21,7 +21,7 @@ from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEM
 
 # isort: on
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
-from sglang.srt.utils.weight_checker import _is_skip_weight_check
+from sglang.srt.model_executor.weight_checker import _is_skip_weight_check
 from sglang.test.test_utils import CustomTestCase
 
 NUM_EXPERTS = 8

@@ -89,7 +89,7 @@ class TestStagedPublication(unittest.IsolatedAsyncioTestCase):
             enable_lora=True,
             pp_size=1,
             dp_size=1,
-            enable_dp_attention=False,
+            attn_dp_size=1,
             checkpoint_engine_wait_weights_before_ready=False,
         )
         config.install()
@@ -249,7 +249,7 @@ class TestRequestCarriedBackfill(unittest.IsolatedAsyncioTestCase):
             enable_lora=True,
             pp_size=1,
             dp_size=1,
-            enable_dp_attention=False,
+            attn_dp_size=1,
             checkpoint_engine_wait_weights_before_ready=False,
         )
         config.install()
