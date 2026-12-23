@@ -232,7 +232,8 @@ def test_invalid_prepared_qkv_configuration_is_rejected(monkeypatch, config):
         "compile",
     ],
 )
-def test_geometry_guards_precede_collectives(monkeypatch, case):
+@pytest.mark.parametrize("world", [2, 4, 8])
+def test_geometry_guards_precede_collectives(monkeypatch, case, world):
     from contextlib import nullcontext
 
     from sglang.multimodal_gen.runtime.distributed import sage_ulysses_route as route
@@ -249,20 +250,24 @@ def test_geometry_guards_precede_collectives(monkeypatch, case):
     )
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: case == "compile")
     monkeypatch.setattr(
-        route, "get_ulysses_parallel_world_size", lambda: 2 if case == "world" else 4
+        route,
+        "get_ulysses_parallel_world_size",
+        lambda: 3 if case == "world" else world,
     )
     monkeypatch.setattr(
         route, "get_sp_group", lambda: SimpleNamespace(ulysses_group="group")
     )
     monkeypatch.setattr(
-        route.dist, "get_world_size", lambda group: 3 if case == "group" else 4
+        route.dist,
+        "get_world_size",
+        lambda group: world + 1 if case == "group" else world,
     )
     total = 2**21 if case == "long_sequence" else 256
     used = total - 17 if case == "long_sequence" else 130
     q = SimpleNamespace(
         shape=(
-            total // 4,
-            10 if case == "heads" else 8,
+            total // world,
+            world + 1 if case == "heads" else 8,
             64 if case == "head_dim" else 128,
         ),
         dtype=torch.float32 if case == "dtype" else torch.bfloat16,
