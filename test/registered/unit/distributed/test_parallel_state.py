@@ -751,5 +751,388 @@ def test_variable_collectives_on_gloo(tmp_path):
     )
 
 
+def test_explicit_l4_tor_resolution_and_cli_validation(monkeypatch):
+    """ToR/SU IDs come exclusively from explicit CLI flags or SLURM_TOPOLOGY_ADDR."""
+    from sglang.srt.distributed.topo_align import (
+        parse_node_tor_ids,
+        resolve_local_tor_id,
+    )
+
+    monkeypatch.delenv("SLURM_TOPOLOGY_ADDR", raising=False)
+    # Unspecified -> None (ToR/SU is intentionally never auto-guessed from NIC GIDs).
+    assert resolve_local_tor_id() is None
+
+    # Per-node --tor-id takes precedence.
+    assert resolve_local_tor_id(tor_id="tor-a") == "tor-a"
+
+    # Cluster-wide --node-tor-ids selects by node_rank.
+    assert (
+        resolve_local_tor_id(
+            node_tor_ids="tor-a,tor-b,tor-b,tor-a", node_rank=1, nnodes=4
+        )
+        == "tor-b"
+    )
+    assert (
+        resolve_local_tor_id(
+            node_tor_ids="tor-a,tor-b,tor-b,tor-a", node_rank=3, nnodes=4
+        )
+        == "tor-a"
+    )
+
+    # Matching --tor-id and --node-tor-ids is allowed; conflicting values raise.
+    assert (
+        resolve_local_tor_id(
+            tor_id="tor-b",
+            node_tor_ids="tor-a,tor-b",
+            node_rank=1,
+            nnodes=2,
+        )
+        == "tor-b"
+    )
+    with pytest.raises(ValueError, match="Conflicting ToR/SU topology arguments"):
+        resolve_local_tor_id(
+            tor_id="tor-a",
+            node_tor_ids="tor-a,tor-b",
+            node_rank=1,
+            nnodes=2,
+        )
+
+    # Wrong length --node-tor-ids raises.
+    with pytest.raises(ValueError, match="must specify exactly nnodes=4"):
+        parse_node_tor_ids("tor-a,tor-b", nnodes=4)
+
+    # Scheduler-provided SLURM_TOPOLOGY_ADDR extracts leaf switch prefix.
+    monkeypatch.setenv("SLURM_TOPOLOGY_ADDR", "spine0.leaf3.node12")
+    assert resolve_local_tor_id() == "slurm:spine0.leaf3"
+
+    # CLI flags parse cleanly via ServerArgs.
+    import argparse
+
+    from sglang.srt.server_args import ServerArgs
+
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    parsed = parser.parse_args(
+        [
+            "--model-path",
+            "dummy-model",
+            "--nnodes",
+            "4",
+            "--node-rank",
+            "1",
+            "--enable-topo-align",
+            "--node-tor-ids",
+            "tor-a,tor-b,tor-b,tor-a",
+            "--nvlink-domain-id",
+            "nvl-0",
+        ]
+    )
+    assert parsed.enable_topo_align is True
+    assert parsed.node_tor_ids == "tor-a,tor-b,tor-b,tor-a"
+    assert parsed.nvlink_domain_id == "nvl-0"
+
+
+def test_tor_aware_initialize_model_parallel_colocates_tp16_and_ep16():
+    """On a [ToR-A, ToR-B, ToR-B, ToR-A] 4-node split, TP16/EP16 must stay single-ToR."""
+    from contextlib import ExitStack
+
+    from sglang.srt.distributed.topo_align import (
+        build_tor_topology,
+        get_tor_topology,
+    )
+
+    node_tors = ["tor-a", "tor-b", "tor-b", "tor-a"]
+    topo = build_tor_topology(node_tor_ids=node_tors, gpus_per_node=8)
+    assert topo.num_tors == 2
+    assert topo.nodes_per_tor == (2, 2)
+    assert topo.is_uniform_tors
+    assert topo.logical_to_physical_node == (0, 3, 1, 2)
+    # Physical rank 0 must stay pinned at logical rank 0, and permutation is a bijection.
+    assert topo.logical_to_physical_rank[0] == 0
+    assert sorted(topo.logical_to_physical_rank) == list(range(32))
+    for log_r, phys_r in enumerate(topo.logical_to_physical_rank):
+        assert topo.physical_to_logical_rank[phys_r] == log_r
+
+    created = {}
+
+    def coordinator(*, group_ranks, group_name, **kwargs):
+        created[group_name] = group_ranks
+        group = Mock()
+        group.world_size = len(group_ranks[0])
+        group.rank_in_group = next(
+            ranks.index(24) for ranks in group_ranks if 24 in ranks
+        )
+        return group
+
+    with ExitStack() as stack:
+        for name in (
+            "_WORLD",
+            "_TP",
+            "_ATTN_CP",
+            "_ATTN_TP",
+            "_PP",
+            "_MOE_EP",
+            "_MOE_TP",
+            "_MOE_DP",
+            "_SHARED_EXPERTS_TP",
+            "_DCP",
+            "_LM_HEAD_VP",
+            "_SELF_PP",
+        ):
+            stack.enter_context(patch.object(parallel_state, name, None))
+        stack.enter_context(
+            patch("torch.distributed.is_initialized", return_value=True)
+        )
+        stack.enter_context(patch("torch.distributed.get_world_size", return_value=32))
+        # Simulate physical rank 24 (Node 3, ToR-A) -> logical rank 8 (PP0, TP8).
+        stack.enter_context(patch("torch.distributed.get_rank", return_value=24))
+        stack.enter_context(patch("torch.distributed.get_backend", return_value="nccl"))
+        stack.enter_context(
+            patch.object(parallel_state, "GroupCoordinator", side_effect=coordinator)
+        )
+        stack.enter_context(
+            patch.object(
+                parallel_state,
+                "get_world_group",
+                return_value=Mock(local_rank=0, rank=24, cpu_group=Mock()),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "sglang.srt.distributed.topo_align.gather_cluster_tor_topology",
+                return_value=topo,
+            )
+        )
+        publish_build_topology(
+            world_rank=24,
+            tp_size=16,
+            pp_size=2,
+            ep_size=16,
+            attn_dp_size=16,
+            nnodes=4,
+        )
+        stack.enter_context(
+            parallel_state.get_parallel().override(enable_topo_align=True)
+        )
+        try:
+            parallel_state.initialize_model_parallel()
+            assert get_tor_topology() == topo
+            # Both TP16 (= EP16) groups must be 100% single-ToR: [N0, N3] and [N1, N2].
+            tp_groups = created["tp"]
+            assert tp_groups == [
+                list(range(0, 8)) + list(range(24, 32)),
+                list(range(8, 16)) + list(range(16, 24)),
+            ]
+            for grp in tp_groups:
+                assert grp == sorted(grp)
+                tors_in_group = {node_tors[r // 8] for r in grp}
+                assert len(tors_in_group) == 1
+            # Runtime context ranks for physical rank 24 must reflect logical rank 8.
+            par = parallel_state.get_parallel()
+            assert par.tp_rank == 8
+            assert par.pp_rank == 0
+            assert par.moe_ep_rank == 8
+            assert par.attn_dp_rank == 8
+            assert par.attn_tp_rank == 0
+        finally:
+            parallel_state.destroy_model_parallel()
+            assert get_tor_topology() is None
+
+
+def test_multilevel_hierarchy_nvlink_numa_rail_alignment():
+    """Verify L0 PCIe-rail matching, L2 MNNVL grouping, and L3 rail alignment."""
+    from pathlib import Path
+
+    from sglang.srt.distributed.topo_align import (
+        GpuTopoCoord,
+        build_hierarchy_topology,
+        match_gpu_rail_id,
+    )
+
+    # 1. Longest PCIe ancestor path matches GPU4 -> rdma_vf_rail4 under same root bridge.
+    ib_paths = [
+        (
+            "rdma_vf_rail0",
+            Path(
+                "/sys/devices/pci0000:07/0000:07:01.0/0000:0f:00.0/0000:10:00.0/0000:11:00.4"
+            ),
+        ),
+        (
+            "rdma_vf_rail4",
+            Path(
+                "/sys/devices/pci0000:81/0000:81:01.0/0000:89:00.0/0000:8a:00.0/0000:8b:00.4"
+            ),
+        ),
+    ]
+    gpu4_path = Path(
+        "/sys/devices/pci0000:81/0000:81:01.0/0000:89:00.0/0000:8a:02.0/0000:8e:00.0"
+    )
+    assert (
+        match_gpu_rail_id(
+            gpu_sysfs_path=gpu4_path, ib_device_paths=ib_paths, fallback_rail_id=0
+        )
+        == 4
+    )
+
+    # 2. Multi-NVLink domain + scrambled CUDA_VISIBLE_DEVICES on Node 1 (single default ToR).
+    # Node 0 & Node 3 share nvl-A; Node 1 & Node 2 share nvl-B.
+    # Node 1 has scrambled intra-node rail order [4, 5, 6, 7, 0, 1, 2, 3].
+    coords = []
+    node_specs = [
+        ("default", "nvl-A", "node-0", [0, 1, 2, 3, 4, 5, 6, 7]),
+        ("default", "nvl-B", "node-1", [4, 5, 6, 7, 0, 1, 2, 3]),
+        ("default", "nvl-B", "node-2", [0, 1, 2, 3, 4, 5, 6, 7]),
+        ("default", "nvl-A", "node-3", [0, 1, 2, 3, 4, 5, 6, 7]),
+    ]
+    for n_idx, (tor_id, nvl_id, node_id, rails) in enumerate(node_specs):
+        for lr, rail in enumerate(rails):
+            coords.append(
+                GpuTopoCoord(
+                    tor_id=tor_id,
+                    nvlink_domain_id=nvl_id,
+                    node_id=node_id,
+                    numa_id=0 if rail < 4 else 1,
+                    rail_id=rail,
+                    local_rank=lr,
+                    physical_rank=n_idx * 8 + lr,
+                )
+            )
+    topo = build_hierarchy_topology(coords=coords)
+    assert topo.num_tors == 1
+    assert topo.num_nvlink_domains == 2
+    assert topo.logical_to_physical_node == (0, 3, 1, 2)
+    assert topo.hierarchy_fanouts == (2, 2, 8)
+    assert topo.logical_to_physical_rank[0] == 0
+    # Every cross-node strided slot k (0..7) must have identical rail_id across all 4 nodes.
+    for slot in range(8):
+        rails_at_slot = {
+            topo.logical_rank_rail_ids[node * 8 + slot] for node in range(4)
+        }
+        assert rails_at_slot == {slot}
+    # Every 4-GPU NUMA half inside every node must be single-NUMA.
+    for half in range(8):
+        numas = set(topo.logical_rank_numa_ids[half * 4 : (half + 1) * 4])
+        assert len(numas) == 1
+
+
+def test_infiniband_compute_hca_filtering_dense_rails_and_multiport(
+    tmp_path, monkeypatch
+):
+    """IB nodes with 800G compute (incl. dual-port) + 100G storage HCAs filter to dense 0..7."""
+    from pathlib import Path
+
+    from sglang.srt.distributed.topo_align import (
+        _iter_compute_ib_devices,
+        _normalize_pci_bdf,
+        _visible_gpu_selector,
+        match_gpu_rail_id,
+    )
+
+    # Multi-domain PCIe NVML BDFs (e.g., domain 0001 on dual-socket servers).
+    assert _normalize_pci_bdf("00000000:14:00.0") == "0000:14:00.0"
+    assert _normalize_pci_bdf("00000001:1A:00.0") == "0001:1a:00.0"
+
+    # CUDA_VISIBLE_DEVICES supports both integer indices and GPU/MIG UUIDs.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7,0,1,2,3")
+    assert _visible_gpu_selector(0) == 4
+    assert _visible_gpu_selector(4) == 0
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-aaaa-1111,GPU-bbbb-2222")
+    assert _visible_gpu_selector(0) == "GPU-aaaa-1111"
+    assert _visible_gpu_selector(1) == "GPU-bbbb-2222"
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    # 8x 800G XDR compute HCAs (with one dual-port HCA active on port 2) + 4x 100G storage HCAs.
+    compute_names = [
+        "mlx5_0",
+        "mlx5_1",
+        "mlx5_7",
+        "mlx5_8",
+        "mlx5_9",
+        "mlx5_10",
+        "mlx5_12",
+        "mlx5_13",
+    ]
+    storage_names = ["mlx5_3", "mlx5_4", "mlx5_5", "mlx5_6"]
+    for idx, name in enumerate(compute_names):
+        if idx == 0:
+            # Dual-port HCA: port 1 DOWN, port 2 ACTIVE at 800G.
+            p1 = tmp_path / name / "ports" / "1"
+            p1.mkdir(parents=True)
+            (p1 / "state").write_text("1: DOWN\n")
+            p2 = tmp_path / name / "ports" / "2"
+            p2.mkdir(parents=True)
+            (p2 / "state").write_text("4: ACTIVE\n")
+            (p2 / "rate").write_text("800 Gb/sec (4X XDR)\n")
+        else:
+            p1 = tmp_path / name / "ports" / "1"
+            p1.mkdir(parents=True)
+            (p1 / "state").write_text("4: ACTIVE\n")
+            (p1 / "rate").write_text("800 Gb/sec (4X XDR)\n")
+    for name in storage_names:
+        p1 = tmp_path / name / "ports" / "1"
+        p1.mkdir(parents=True)
+        (p1 / "state").write_text("4: ACTIVE\n")
+        (p1 / "rate").write_text("100 Gb/sec (2X HDR)\n")
+
+    compute_devs, canonical = _iter_compute_ib_devices(tmp_path, nccl_ib_hca="")
+    assert sorted(d.name for d in compute_devs) == sorted(compute_names)
+    assert canonical is None
+
+    # Sparse IB compute names must normalize to dense rail IDs 0..7.
+    ib_paths = [
+        (
+            name,
+            Path(
+                f"/sys/devices/pci0000:{idx:02x}/0000:{idx:02x}:01.0/0000:{idx:02x}:00.0"
+            ),
+        )
+        for idx, name in enumerate(compute_names)
+    ]
+    for expected_rail, (name, path) in enumerate(ib_paths):
+        gpu_path = path.parent / f"0000:{expected_rail:02x}:00.1"
+        assert (
+            match_gpu_rail_id(
+                gpu_sysfs_path=gpu_path,
+                ib_device_paths=ib_paths,
+                fallback_rail_id=99,
+            )
+            == expected_rail
+        )
+
+    # Natural-sort tie-breaking: at equal PCIe depth, mlx5_2 beats mlx5_10.
+    tie_paths = [
+        ("mlx5_10", Path("/sys/devices/pci0000:10/0000:10:01.0/0000:10:00.2")),
+        ("mlx5_2", Path("/sys/devices/pci0000:10/0000:10:01.0/0000:10:00.3")),
+    ]
+    assert (
+        match_gpu_rail_id(
+            gpu_sysfs_path=Path("/sys/devices/pci0000:10/0000:10:01.0/0000:10:00.0"),
+            ib_device_paths=tie_paths,
+            fallback_rail_id=99,
+        )
+        == 0
+    )
+
+    # Down-port stability: with NCCL_IB_HCA set, marking mlx5_1 DOWN must NOT
+    # shift mlx5_7 from rail 2 down to rail 1.
+    (tmp_path / "mlx5_1" / "ports" / "1" / "state").write_text("1: DOWN\n")
+    hca_spec = "=" + ",".join(f"{name}:1" for name in compute_names)
+    active_devs, canonical_order = _iter_compute_ib_devices(
+        tmp_path, nccl_ib_hca=hca_spec
+    )
+    assert "mlx5_1" not in {d.name for d in active_devs}
+    assert canonical_order == compute_names
+    active_ib_paths = [(n, p) for n, p in ib_paths if n != "mlx5_1"]
+    assert (
+        match_gpu_rail_id(
+            gpu_sysfs_path=ib_paths[2][1].parent / "0000:02:00.1",
+            ib_device_paths=active_ib_paths,
+            fallback_rail_id=99,
+            canonical_rail_names=canonical_order,
+        )
+        == 2
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

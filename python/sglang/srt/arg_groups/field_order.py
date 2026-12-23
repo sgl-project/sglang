@@ -624,5 +624,9 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_token_map_record_path",
     "mscclpp_mode",
     "mscclpp_ep_layout",
+    "enable_topo_align",
+    "tor_id",
+    "node_tor_ids",
+    "nvlink_domain_id",
 )
 # fmt: on

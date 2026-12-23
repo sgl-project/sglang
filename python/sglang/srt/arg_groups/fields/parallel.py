@@ -47,6 +47,32 @@ class Parallel(msgspec.Struct):
     ] = None
     nnodes: A[int, "The number of nodes."] = 1
     node_rank: A[int, "The node rank."] = 0
+    enable_topo_align: A[
+        bool,
+        "Enable TopoAlign multi-level hardware topology-aware rank placement "
+        "(ToR/SU -> NVLink domain -> Node -> NUMA -> PCIe RDMA rail). "
+        "Intra-host and NVLink coordinates are probed from Linux sysfs and "
+        "NVML; external ToR/SU switch structure must be declared explicitly "
+        "via --tor-id, --node-tor-ids, or scheduler-provided SLURM_TOPOLOGY_ADDR.",
+    ] = False
+    tor_id: A[
+        Optional[str],
+        "Explicit Top-of-Rack (ToR) / leaf-switch / InfiniBand Scalable Unit "
+        "(SU) identifier for this node (e.g., passed from Kubernetes node labels "
+        "or a Slurm launcher). Implies --enable-topo-align.",
+    ] = None
+    node_tor_ids: A[
+        Optional[str],
+        "Comma-separated ToR / leaf-switch / IB SU identifiers indexed by "
+        "--node-rank (length must equal --nnodes, e.g., 'tor-a,tor-b,tor-b,tor-a'), "
+        "allowing a uniform launch command across all nodes. Implies "
+        "--enable-topo-align.",
+    ] = None
+    nvlink_domain_id: A[
+        Optional[str],
+        "Optional explicit NVLink fabric domain / MNNVL clique identifier "
+        "override (auto-detected via NVML when unset).",
+    ] = None
     tp_size: A[
         int,
         Arg(
