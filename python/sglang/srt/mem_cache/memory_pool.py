@@ -558,12 +558,9 @@ class ReqToTokenPool:
         # Indices of reqs that already have a req_pool_idx and will reuse
         # their existing slot (e.g. chunked prefill continuing across chunks).
         reusing = [i for i, r in enumerate(reqs) if r.kv.holds_kv]
-        # a streaming row can retain initialized recurrent state after its full-attention tail is evicted
-        assert all(
-            reqs[i].kv.kv_allocated_len > 0
-            or (reqs[i].kv.holds_mamba and not reqs[i].kv.mamba_needs_clear)
-            for i in reusing
-        ), "a reused row must carry allocated KV or initialized recurrent state"
+        assert all(reqs[i].kv.can_reuse_row for i in reusing), (
+            "a reused row must carry allocated KV or initialized recurrent state"
+        )
 
         select_index = self.alloc_rows(len(reqs) - len(reusing))
         if select_index is None:
@@ -4714,6 +4711,7 @@ class HybridLinearKVPool(KVCache):
         start_layer: Optional[int] = None,
         full_kv_pool_class: Optional[type] = None,
         quant_method=None,
+        v_head_dim: Optional[int] = None,
         # When provided (shared-KV-pool path), use this pool for the
         # full-attention layers instead of constructing one internally.
         full_kv_pool: Optional[KVCache] = None,
@@ -4759,6 +4757,7 @@ class HybridLinearKVPool(KVCache):
                 dtype=dtype,
                 head_num=head_num,
                 head_dim=head_dim,
+                v_head_dim=v_head_dim,
                 layer_num=self.full_layer_nums,
                 device=device,
                 enable_memory_saver=enable_memory_saver,
