@@ -972,16 +972,7 @@ def _tree_accept(
     )
 
     # Sample tokens
-    mask_rows = (
-        getattr(batch.sampling_info, "sampling_mask_batch_indices", None)
-        if getattr(verify_input, "spec_input_type", None)
-        in (
-            SpecInputType.NGRAM_VERIFY,
-            SpecInputType.EAGLE_VERIFY,
-            SpecInputType.FROZEN_KV_MTP_VERIFY,
-        )
-        else None
-    )
+    mask_rows = batch.sampling_info.sampling_mask_batch_indices
     mask_target_probs = None
     mask_target_ids = None
     target_predict = None
