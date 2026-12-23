@@ -2219,6 +2219,18 @@ def _unpack_ue8m0_scale_for_triton(
     return sf_fp32
 
 
+POW2_BLOCK_FP8_FLYDSL_MIN_M = 1024
+
+
+def attach_pow2_scale_words(weight: torch.Tensor, weight_scale: torch.Tensor) -> None:
+    """Called after aiter preshuffle and again if QKV padding changes N."""
+    from sglang.kernels.ops.gemm.pow2_blockscale_fp8_flydsl_gfx95 import (
+        e8m0_scale_words,
+    )
+
+    weight._pow2_scale_words = e8m0_scale_words(weight_scale)
+
+
 def fp8_input_quant_format(weight: torch.Tensor, num_tokens: int) -> str:
     """What a fused producer may quantize the input of an MXFP8-converted linear (one
     with the rowwise copy) to: "fp8_per_token" as ``aiter.per_token_quant_hip`` for the
@@ -2228,6 +2240,13 @@ def fp8_input_quant_format(weight: torch.Tensor, num_tokens: int) -> str:
         return ""
     if num_tokens <= MXFP8_DENSE_PTPC_DECODE_MAX_M:
         return "fp8_per_token"
+    if (
+        num_tokens >= POW2_BLOCK_FP8_FLYDSL_MIN_M
+        and getattr(weight, "_pow2_scale_words", None) is not None
+    ):
+        # Existing fused producers emit ordinary float32 scales. Keep BF16
+        # here so the linear can quantize directly to packed exponent words.
+        return ""
     return "fp8" if _use_aiter_bpreshuffle_gfx95 else ""
 
 
@@ -2264,7 +2283,8 @@ def aiter_w8a8_block_fp8_linear(
                 bias=bias,
                 allow_smallm_kernel=True,
             )
-            return out.to(input.dtype).view(*output_shape)
+            # QKV padding only changes the block GEMM's output width.
+            return out.to(input.dtype).view(*input.shape[:-1], ptpc_weight.shape[0])
     elif ptpc_weight is not None and input_scale.shape == (input_2d.shape[0], 1):
         # quantized per token by a fused producer, see fp8_input_quant_format
         out = apply_fp8_ptpc_linear(
@@ -2274,7 +2294,29 @@ def aiter_w8a8_block_fp8_linear(
             bias=bias,
             allow_smallm_kernel=True,
         )
-        return out.view(*output_shape)
+        return out.view(*input.shape[:-1], ptpc_weight.shape[0])
+
+    pow2_words = getattr(weight, "_pow2_scale_words", None)
+    if (
+        pow2_words is not None
+        and input_2d.shape[0] >= POW2_BLOCK_FP8_FLYDSL_MIN_M
+        and (input_scale is None or input_scale.dtype == torch.int32)
+    ):
+        from sglang.kernels.ops.gemm.pow2_blockscale_fp8_flydsl_gfx95 import (
+            pow2_blockscale_fp8_gemm,
+        )
+        from sglang.kernels.ops.quantization.aiter_fp8_quant_triton import (
+            pow2_group_quant_fp8,
+        )
+
+        if input_scale is None:
+            q_input, x_words = pow2_group_quant_fp8(input_2d.contiguous())
+        else:
+            q_input, x_words = input_2d, input_scale
+        output = pow2_blockscale_fp8_gemm(q_input, x_words, weight, pow2_words)
+        if bias is not None:
+            output += bias
+        return output.to(dtype=output_dtype).view(*output_shape)
 
     # DeepSeek-V4 e8m0 mxscale route (SGLANG_DSV4_DENSE_MXSCALE): same
     # (16, 16)-preshuffled weight, e8m0 copy of its scale. A producer that

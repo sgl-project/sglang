@@ -75,6 +75,25 @@ def convert_mxfp8_weight_to_block_fp8(
     return bf16_to_block_fp8_128(bf16, block=block)
 
 
+def convert_mxfp8_weight_to_pow2_block_fp8(
+    weight: torch.Tensor, scale_u8: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Convert a TP1 M3.1 projection from 1x32 E8M0 to 128x128 power-of-two scales.
+
+    The maximum exponent within each tile covers every original group. Keep
+    the scale as fp32 for aiter and pack its exponent separately for FlyDSL.
+    """
+    n, k = weight.shape
+    if n % 128 or k % 128 or scale_u8.shape != (n, k // MXFP8_BLOCK_SIZE):
+        raise ValueError("Expected an aligned M3.1 MXFP8 projection with 1x32 scales")
+    tiles = (n // 128, 128, k // 128)
+    exponents = scale_u8.to(torch.int32).reshape(*tiles, 4).amax(dim=(1, 3))
+    scale = (exponents.clamp_min_(1) << 23).view(torch.float32)
+    values = dequant_mxfp8_2d_to_bf16(weight, scale_u8).float().view(*tiles, 128)
+    values.div_(scale[:, None, :, None])
+    return values.reshape(n, k).to(torch.float8_e4m3fn), scale.contiguous()
+
+
 @lru_cache(maxsize=1)
 def mxfp8_block_convert_required():
     """Whether MXFP8 weights must be converted to block-fp8 [128,128] at load.

@@ -268,6 +268,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    # send_kvcache_page_row_slice / send_kvcache_slice and maybe_send_extra.
+    supports_minimax_heterogeneous_tp = True
 
     def __init__(
         self,
@@ -2291,10 +2293,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_kv_item_len: int,
         executor: concurrent.futures.ThreadPoolExecutor,
         dst_layer_ids: Optional[List[int]] = None,
+        src_keys: Optional[Sequence[MooncakeBufferKey]] = None,
+        dst_keys: Optional[Sequence[MooncakeBufferKey]] = None,
+        src_layer_ids: Optional[List[int]] = None,
+        src_item_lens: Optional[List[int]] = None,
     ):
         """
         Sends KV cache slices from this Prefill rank to a target Decode rank,
-        supporting generic M-to-N TP size configurations.
+        supporting generic M-to-N TP size configurations. The src_* and dst_keys
+        overrides slice another token-major, head-sharded buffer group instead
+        of the KV.
 
         NOTE: This implementation calls the transfer engine for each token slot within
         each page to ensure correctness for any page_size and head-slicing configuration.
@@ -2304,8 +2312,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             compute_head_slice_params,
         )
 
+        if src_keys is None:
+            src_keys = self._local_keys.kv
+            dst_keys = self._peers[mooncake_session_id].keys.kv
+            src_layer_ids = self.kv_args.kv_layer_ids
+            src_item_lens = self.kv_args.kv_item_lens
+        if not src_keys:  # e.g. a PP stage holding none of these layers
+            return 0
         # Extract configuration
-        src_kv_item_len = self.kv_args.kv_item_lens[0]
+        src_kv_item_len = src_item_lens[0]
         page_size = self.kv_args.page_size
 
         # Use total KV head count (not per-rank) for correct head distribution.
@@ -2332,30 +2347,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             total_kv_heads,
         )
 
-        src_data_ptrs = self.kv_args.kv_data_ptrs
-        src_layer_ids = self.kv_args.kv_layer_ids
         if src_layer_ids or dst_layer_ids:
             # Draft buffers break the flat [K block, V block] layout, so pair by
             # layer ID instead of the half-split used by get_mha_kv_ptrs_with_pp.
-            if any(
-                item_len != src_kv_item_len for item_len in self.kv_args.kv_item_lens
-            ):
+            if any(item_len != src_kv_item_len for item_len in src_item_lens):
                 logger.error(
                     f"[{mooncake_session_id}] head-sliced transfer assumes one item "
-                    f"length for every KV entry, got {set(self.kv_args.kv_item_lens)}"
+                    f"length for every KV entry, got {set(src_item_lens)}"
                 )
                 return -1
             entry_pairs = build_transfer_entry_pairs(
                 src_layer_ids,
                 dst_layer_ids or [],
-                len(src_data_ptrs),
+                len(src_keys),
                 len(dst_kv_ptrs),
                 allow_positional_fallback=self.pp_size == 1,
             )
         else:
             src_k, src_v, dst_k, dst_v, layers_current_pp_stage = (
                 self.get_mha_kv_ptrs_with_pp(
-                    list(range(len(src_data_ptrs))), list(range(len(dst_kv_ptrs)))
+                    list(range(len(src_keys))), list(range(len(dst_kv_ptrs)))
                 )
             )
             entry_pairs = [
@@ -2399,15 +2410,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         slice_ranges[:, 1] = dst_slice_offsets
         slice_ranges[:, 2] = heads_bytes_per_token_to_send
 
-        peer_kv_keys = self._peers[mooncake_session_id].keys.kv
-
         def process_layer_tp_aware(src_entry: int, dst_entry: int) -> int:
             return self._transfer_copies(
                 mooncake_session_id,
                 [
                     Copy(
-                        src=self._local_keys.kv[src_entry],
-                        dst=peer_kv_keys[dst_entry],
+                        src=src_keys[src_entry],
+                        dst=dst_keys[dst_entry],
                         ranges=slice_ranges,
                     )
                 ],
@@ -3137,20 +3146,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     if target_rank_registration_info is None
                     else target_rank_registration_info.dst_attn_tp_size
                 )
-                if dst_attn_tp_size != self.attn_tp_size:
-                    if st == StateType.MINIMAX_DENSE_KV:
-                        raise RuntimeError(
-                            "PD disagg: heterogeneous TP not supported for MiniMax "
-                            "dense KV state."
-                        )
-                    # The index state is replicated per rank: with fewer decode
-                    # ranks, one of the prefill ranks feeding a decode rank sends it.
-                    if (
-                        self.attn_tp_size > dst_attn_tp_size
-                        and self.kv_args.engine_rank
-                        % (self.attn_tp_size // dst_attn_tp_size)
-                    ):
-                        continue
+                heterogeneous_tp = dst_attn_tp_size != self.attn_tp_size
+                # The index state is replicated per rank: with fewer decode
+                # ranks, one of the prefill ranks feeding a decode rank sends it.
+                if (
+                    heterogeneous_tp
+                    and st == StateType.MINIMAX_INDEX_K
+                    and self.attn_tp_size > dst_attn_tp_size
+                    and self.kv_args.engine_rank
+                    % (self.attn_tp_size // dst_attn_tp_size)
+                ):
+                    continue
                 src_indices = list(indices)
                 dst_indices_local = list(dst_indices)
                 if st == StateType.MINIMAX_DENSE_KV or getattr(
@@ -3165,6 +3171,28 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     src_indices = src_indices[: len(dst_indices_local)]
                 elif len(src_indices) < len(dst_indices_local):
                     dst_indices_local = dst_indices_local[: len(src_indices)]
+                if heterogeneous_tp and st == StateType.MINIMAX_DENSE_KV:
+                    # Dense-layer K/V is token-major and head-sharded like the
+                    # FP8 main KV; a PP stage without dense layers moves nothing.
+                    rc = (
+                        self.send_kvcache_slice(
+                            req.mooncake_session_id,
+                            np.array(src_indices, dtype=np.int32),
+                            target_rank_registration_info.dst_state_data_ptrs[i],
+                            np.array(dst_indices_local, dtype=np.int32),
+                            target_rank_registration_info.dst_tp_rank,
+                            dst_attn_tp_size,
+                            dst_item_lens[0],
+                            executor,
+                            dst_layer_ids=dst_state_layer_ids,
+                            src_keys=src_keys,
+                            dst_keys=dst_keys,
+                            src_layer_ids=src_state_layer_ids,
+                            src_item_lens=src_item_lens,
+                        )
+                        or rc
+                    )
+                    continue
                 rc = (
                     self._send_kvcache_generic(
                         mooncake_session_id=req.mooncake_session_id,

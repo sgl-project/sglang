@@ -124,6 +124,10 @@ class DraftSnapshots:
         end = len(req.origin_input_ids) // PAGE * PAGE
         if not end or req.extend_end != len(req.origin_input_ids):
             return
+        # Never publish stale rows from the previous owner of a recycled slot.
+        initialized = req.m31_draft_initialized_from
+        if initialized is None or initialized > max(0, end - WINDOW):
+            return
         for i, job in enumerate(self.jobs):
             if job is not None and not job.done():
                 continue
@@ -138,7 +142,17 @@ class DraftSnapshots:
         # hit is published, so the next request will rebuild its tail.
 
     def restore(self, req, prefix):
-        if prefix != req.m31_draft_restore_tokens or not prefix:
+        if req.m31_draft_initialized_from is None:
+            req.m31_draft_initialized_from = prefix
+        wanted = req.m31_draft_restore_tokens
+        if not wanted or prefix != wanted:
+            # A shrinking L1 hit can land inside the last window. A chunk
+            # before the verdict may still reach the exact checkpoint. On
+            # crossing it, reject unless we can rebuild the entire window.
+            if wanted and prefix < wanted <= req.extend_end:
+                return req.m31_draft_initialized_from <= rebuild_at(
+                    len(req.origin_input_ids)
+                )
             return True
         if self.read_done is not None:
             self.read_done.synchronize()
@@ -154,6 +168,7 @@ class DraftSnapshots:
             logger.exception("M3.1 draft state read failed")
             return False
         self._copy(lane, req.kv.req_pool_idx, prefix, restore=True)
+        req.m31_draft_initialized_from = max(0, prefix - WINDOW)
         self.read_done = self.torch.cuda.Event()
         self.read_done.record()
         logger.debug("M3.1 draft state restored at %d", prefix)

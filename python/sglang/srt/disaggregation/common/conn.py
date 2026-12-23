@@ -2004,16 +2004,13 @@ class CommonKVManager(BaseKVManager):
         if (
             minimax_state_types
             and info.attn_tp_size != self.attn_tp_size
-            and (
-                not self.kv_args.main_kv_page_row
-                or StateType.MINIMAX_DENSE_KV in minimax_state_types
-            )
+            and not self.supports_minimax_heterogeneous_tp
         ):
-            # Only the NVFP4 page-row main KV has a head-sliced sender; dense KV
-            # state is a compacted layer list with no per-head split.
+            # Only a backend that opts in head-slices the MiniMax main KV (NVFP4
+            # page rows or token-major FP8) and the dense-layer KV state.
             raise RuntimeError(
-                "MiniMax sparse PD with different attention TP sizes needs the "
-                "NVFP4 page-row KV pool and no dense layers: "
+                "MiniMax sparse PD with different attention TP sizes is not "
+                f"supported on the {type(self).__name__} backend: "
                 f"prefill={info.attn_tp_size}, decode={self.attn_tp_size}."
             )
 

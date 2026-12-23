@@ -308,6 +308,11 @@ def install_aiter_tuned_tables() -> Optional[dict]:
     report = {}
     for table in TABLES:
         csvs = table.csv_paths()
+        # The two TP1 tables come from the AMD gfx950 MiniMax M3.1 PP image
+        # (sabreshao/sglang@sha256:0bc72579d1dc66d37d9756bb4f6364780d56bf44a64c3a50a3869b4464f2d9f6).
+        # Add missing shapes only. Preserve the installed ROCm stack's rows.
+        if not envs.SGLANG_M31_AMD_TP1_TUNED.get():
+            csvs = [p for p in csvs if os.path.basename(p) != "minimax_m31_tp1.csv"]
         if not csvs:
             continue
         user = os.environ.get(table.env)

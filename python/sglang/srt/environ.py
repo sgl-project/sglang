@@ -832,6 +832,10 @@ class Envs:
     # Run PP tensor communication on a dedicated stream so asynchronous sends
     # do not fence the next forward through the scheduler stream.
     SGLANG_PP_COMM_OVERLAP = EnvBool(False)
+    # Offload large PP proxy tensors to ROCm peer copies on a single node.
+    SGLANG_PP_SDMA = EnvBool(False)
+    SGLANG_PP_SDMA_BUF_MB = EnvInt(800)
+    SGLANG_PP_SDMA_MIN_MB = EnvInt(16)
     # PP rank 0 posts its output recv only after its own forward. Enable it if PP
     # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).
     SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD = EnvBool(False)
@@ -2847,6 +2851,11 @@ class Envs:
     SGLANG_MINIMAX_M3_AMD_MXFP8_QKV = EnvBool(False)
     # Quark MXFP4 TP4 on gfx950, opt-in eager prefill only.
     SGLANG_MINIMAX_M3_AMD_SP_PREFILL = EnvBool(False)
+    # Optional AMD TP1 prefill specializations.
+    SGLANG_M31_AMD_TP1_TUNED = EnvBool(False)
+    SGLANG_OPT_HIP_FLYDSL_POW2_BLOCK_FP8 = EnvBool(False)
+    SGLANG_OPT_MINIMAX_M3_AMD_PAD_QKV_INDEX = EnvBool(False)
+    SGLANG_OPT_MINIMAX_M3_AMD_NVFP4_PAIR_PREFILL = EnvBool(False)
     SGLANG_MINIMAX_M3_AMD_SP_SDMA = EnvBool(False)
     SGLANG_MINIMAX_M3_AMD_SP_TORCH_HIP = EnvBool(False)
     # Use pre-registered staging buffers if direct graph IPC registration fails.

@@ -1,0 +1,214 @@
+# SPDX-License-Identifier: Apache-2.0
+"""One in-flight SDMA proxy message per adjacent ROCm pipeline pair."""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+
+import torch
+import torch.distributed as dist
+
+from sglang.srt.environ import envs
+
+logger = logging.getLogger(__name__)
+
+# Two independent cache lines in uncached peer memory. A producer publishes
+# ticket N after copying the payload. Its consumer returns N after unpacking.
+_READY = 0
+_CONSUMED = 128
+_HEADER = 256
+_U32 = (1 << 32) - 1
+
+
+def _check(status, operation):
+    if status:
+        raise RuntimeError(f"{operation} failed with HIP status {status}")
+
+
+class PipelineSDMA:
+    """Use the existing SGLang HIP IPC bindings and uncached allocator."""
+
+    @classmethod
+    def create(cls, group, device):
+        """Agree on availability before any rank starts sending proxy data."""
+        size = dist.get_world_size(group)
+        channel = handle = None
+        try:
+            with torch.cuda.device(device):
+                channel = cls(group, device)
+                handle = (channel.handle, channel.capacity)
+        except Exception:
+            logger.warning("Unable to allocate PP SDMA resources", exc_info=True)
+
+        peers = [None] * size
+        dist.all_gather_object(peers, handle, group=group)
+        if any(h is None for h in peers) or len({h[1] for h in peers}) != 1:
+            logger.warning("PP SDMA setup or buffer sizes disagree, retaining RCCL")
+            return None
+
+        ready = torch.ones(1, dtype=torch.int32, device="cpu")
+        try:
+            with torch.cuda.device(device):
+                for neighbor in (channel.rank - 1, channel.rank + 1):
+                    if 0 <= neighbor < size:
+                        channel._map(neighbor, peers[neighbor][0])
+        except Exception:
+            channel.hip.hipGetLastError()
+            logger.warning("PP SDMA IPC mapping failed", exc_info=True)
+            ready.zero_()
+        dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=group)
+        if not ready.item():
+            channel.close()
+            logger.warning("PP SDMA unavailable between stages, retaining RCCL")
+            return None
+        logger.info(
+            "PP SDMA enabled on rank %s with %s MiB per message, minimum %s MiB",
+            channel.rank,
+            channel.capacity >> 20,
+            channel.minimum >> 20,
+        )
+        return channel
+
+    def __init__(self, group, device):
+        from . import custom_all_reduce_ops as ops
+        from .xgmi_transfer_engine import _hip
+
+        self.group = group
+        self.device = device
+        self.rank = dist.get_rank(group)
+        self.capacity = envs.SGLANG_PP_SDMA_BUF_MB.get() << 20
+        self.minimum = envs.SGLANG_PP_SDMA_MIN_MB.get() << 20
+        if not 0 < self.minimum <= self.capacity:
+            raise ValueError("PP SDMA needs 0 < minimum <= buffer size")
+        self.hip = _hip()
+        ptr, word = ctypes.c_void_p, ctypes.c_uint32
+        args = [ptr, ptr, word, ctypes.c_uint]
+        self.hip.hipStreamWaitValue32.argtypes = [*args, word]
+        self.hip.hipStreamWriteValue32.argtypes = args
+        self.stream = torch.cuda.Stream(device=device)
+        # allocate_meta_buffer zeroes the words and completes the memset before
+        # exporting the allocation. Stage zero only needs the acknowledgment.
+        self.buffer = ops.allocate_meta_buffer(
+            _HEADER + (self.capacity if self.rank else 0)
+        )
+        self.handle = bytes(ops.get_meta_buffer_ipc_handle(self.buffer))
+        self.peers = {}
+        self.sent = self.received = 0
+
+    def _map(self, rank, handle):
+        from .xgmi_transfer_engine import _HIP_IPC_LAZY_PEER, _HipIpcMemHandle
+
+        address = ctypes.c_void_p()
+        _check(
+            self.hip.hipIpcOpenMemHandle(
+                ctypes.byref(address),
+                _HipIpcMemHandle.from_buffer_copy(handle),
+                _HIP_IPC_LAZY_PEER,
+            ),
+            "hipIpcOpenMemHandle",
+        )
+        self.peers[rank] = address.value
+
+    def close(self):
+        # All producers and consumers must retire their commands before any
+        # process unmaps a peer or drops its own allocation.
+        with torch.cuda.device(self.device):
+            torch.cuda.synchronize(self.device)
+            dist.barrier(group=self.group)
+            for addr in self.peers.values():
+                status = self.hip.hipIpcCloseMemHandle(addr)
+                if status:
+                    logger.warning("PP SDMA IPC close returned HIP status %s", status)
+            self.peers.clear()
+            dist.barrier(group=self.group)
+
+    def _wait(self, queue, offset, ticket):
+        # hipStreamWaitValueEq. A single outstanding message prevents skipping
+        # a ticket, including on wrap from UINT32_MAX to zero.
+        _check(
+            self.hip.hipStreamWaitValue32(
+                queue, self.buffer.data_ptr() + offset, ticket, 1, _U32
+            ),
+            "hipStreamWaitValue32",
+        )
+
+    def _signal(self, queue, address, ticket):
+        _check(
+            self.hip.hipStreamWriteValue32(queue, address, ticket, 0),
+            "hipStreamWriteValue32",
+        )
+
+    def _copy(self, queue, target, source, length):
+        from .xgmi_transfer_engine import _HIP_MEMCPY_D2D
+
+        _check(
+            self.hip.hipMemcpyAsync(target, source, length, _HIP_MEMCPY_D2D, queue),
+            "hipMemcpyAsync",
+        )
+
+    def send(self, dst, tensors):
+        """Return offsets by tensor ordinal, a ticket, and a stream-waitable event."""
+        if dst != self.rank + 1 or dst not in self.peers:
+            return None
+        offsets = {}
+        length = 0
+        for ordinal, tensor in enumerate(tensors):
+            if (
+                tensor.device != self.device
+                or tensor.nbytes < self.minimum
+                or not tensor.is_contiguous()
+                or tensor.is_conj()
+                or tensor.is_neg()
+            ):
+                continue
+            offsets[ordinal] = length
+            length += (tensor.nbytes + 255) & ~255
+        if not offsets or length > self.capacity:
+            return None
+
+        self.stream.wait_stream(torch.cuda.current_stream(self.device))
+        queue = self.stream.cuda_stream
+        remote = self.peers[dst]
+        self._wait(queue, _CONSUMED, self.sent)
+        for ordinal, offset in offsets.items():
+            tensor = tensors[ordinal]
+            tensor.record_stream(self.stream)
+            self._copy(queue, remote + _HEADER + offset, tensor.data_ptr(), tensor.nbytes)
+        self.sent = (self.sent + 1) & _U32
+        self._signal(queue, remote + _READY, self.sent)
+        done = self.stream.record_event()
+        if self.sent == 1:
+            logger.info(
+                "PP SDMA rank %s queued %s tensors (%s bytes) for rank %s",
+                self.rank,
+                len(offsets),
+                length,
+                dst,
+            )
+        return offsets, self.sent, done
+
+    def receive(self, src, entries):
+        """Unpack one message on the scheduler's current communication stream."""
+        ticket = (self.received + 1) & _U32
+        if src != self.rank - 1 or src not in self.peers:
+            raise RuntimeError(f"Unexpected PP SDMA sender {src}")
+        for tensor, seq, offset in entries:
+            if (
+                seq != ticket
+                or tensor.device != self.device
+                or offset < 0
+                or offset + tensor.nbytes > self.capacity
+            ):
+                raise RuntimeError("Inconsistent PP SDMA message metadata")
+        queue = torch.cuda.current_stream(self.device).cuda_stream
+        self._wait(queue, _READY, ticket)
+        for tensor, _, offset in entries:
+            self._copy(
+                queue,
+                tensor.data_ptr(),
+                self.buffer.data_ptr() + _HEADER + offset,
+                tensor.nbytes,
+            )
+        self._signal(queue, self.peers[src] + _CONSUMED, ticket)
+        self.received = ticket

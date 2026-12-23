@@ -553,6 +553,7 @@ class Req(ReqDllmMixin):
         self.external_cache_hit_length: Optional[int] = None
         self.pp_external_boundary_frozen = False
         self.m31_draft_restore_tokens = 0
+        self.m31_draft_initialized_from = None
         self.m31_draft_prefix_cap = None
         # Where the part of that prefix PP0 found in the store starts, or None.
         self.external_cache_store_start: Optional[int] = None
@@ -1560,6 +1561,7 @@ class Req(ReqDllmMixin):
         self.load_back_refusals = 0
         self.already_computed = 0
         self.kv.reset_for_retract()
+        self.m31_draft_initialized_from = None
         self.prefill_weight_versions = None
         self.extend_batch_idx = 0
         self.decode_batch_idx = 0

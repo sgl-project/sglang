@@ -1,5 +1,5 @@
 """Unit tests for full-attention KV transfer with prefill pp_size > 1 on
-hybrid-linear models and NPU MLA pools."""
+hybrid-linear models, NPU MLA pools and MiniMax sparse pools."""
 
 import unittest
 from types import SimpleNamespace
@@ -15,13 +15,21 @@ from sglang.srt.disaggregation.prefill import (
 )
 from sglang.srt.disaggregation.utils import (
     build_kv_layer_ids,
+    build_staging_slot_metadata,
     build_transfer_entry_pairs,
+    check_stage_state_wires,
     setup_state_kv_args,
+    state_wire,
 )
 from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
-from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MLATokenToKVPool
+from sglang.srt.mem_cache.memory_pool import (
+    HybridLinearKVPool,
+    MHATokenToKVPool,
+    MiniMaxSparseKVPool,
+    MLATokenToKVPool,
+)
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
@@ -710,6 +718,158 @@ class TestDraftBandPairsAcrossPipelineStages(CustomTestCase):
                 (2 * len(stage1) + 1, 2 * len(full) + 1),
             ],
         )
+
+
+def _minimax_m3_stage(start_layer: int, end_layer: int) -> MiniMaxSparseKVPool:
+    """MiniMax-M3 shape: dense layers 0-2, then K-only sparse layers 3-6."""
+    return MiniMaxSparseKVPool(
+        size=8,
+        page_size=4,
+        dtype=torch.float32,
+        head_num=2,
+        head_dim=8,
+        idx_head_dim=16,
+        dense_layer_ids=[0, 1, 2],
+        sparse_layer_ids=[3, 4, 5, 6],
+        disable_value_sparse_layer_ids=[3, 4, 5, 6],
+        device="cpu",
+        start_layer=start_layer,
+        end_layer=end_layer,
+    )
+
+
+class TestMiniMaxStateEntriesAcrossPipelineStages(CustomTestCase):
+    """Bug regression: peers pair state entries by position, but a MiniMax PP
+    stage registered its index-K and dense-KV entries only when it held such
+    layers. A stage holding only dense layers listed dense KV first, where a
+    decode holding every layer lists index K, and the decode refused the
+    prefill at the handshake."""
+
+    def test_every_stage_lists_the_decode_entries(self):
+        decode = KVArgs()
+        setup_state_kv_args(decode, _static_storage(_minimax_m3_stage(0, 7)))
+        for stages in (((0, 3), (3, 7)), ((0, 2), (2, 5), (5, 7))):
+            with self.subTest(stages=stages):
+                wires = []
+                for start, end in stages:
+                    stage = KVArgs()
+                    setup_state_kv_args(
+                        stage, _static_storage(_minimax_m3_stage(start, end))
+                    )
+                    self.assertEqual(stage.state_types, decode.state_types)
+                    wires.append(state_wire(stage))
+                check_stage_state_wires(wires, state_wire(decode))
+
+
+class TestMiniMaxFp8StagingAcrossPipelineStages(CustomTestCase):
+    """Bug regression: SGLANG_DISAGG_STAGING_BUFFER found no K/V tensors to stage
+    for a MiniMax FP8 pool, which failed the decode at startup and left a TP1
+    prefill sending one small write per token, layer and head. A PP stage's
+    staged slots (and its DSpark draft's) must pair with the decode's by
+    layer id."""
+
+    LAYERS = 8
+    DRAFT_LAYERS = 2
+    STAGES = ((0, 4), (4, 8))
+
+    def _pool(self, start, end, kv_heads, dense_layers=()):
+        layers = [i for i in range(self.LAYERS) if i not in dense_layers]
+        return MiniMaxSparseKVPool(
+            size=16,
+            page_size=4,
+            dtype=torch.float8_e4m3fn,
+            head_num=kv_heads,
+            head_dim=8,
+            idx_head_dim=8,
+            dense_layer_ids=list(dense_layers),
+            sparse_layer_ids=layers,
+            disable_value_sparse_layer_ids=layers,
+            device="cpu",
+            start_layer=start,
+            end_layer=end,
+        )
+
+    def _staging(self, pool, draft_dtype=None):
+        draft = None
+        if draft_dtype is not None:
+            draft = MHATokenToKVPool(
+                size=16,
+                page_size=4,
+                dtype=draft_dtype,
+                head_num=pool.head_num,
+                head_dim=8,
+                layer_num=self.DRAFT_LAYERS,
+                device="cpu",
+                enable_memory_saver=False,
+            )
+        num_draft_entries = 2 * self.DRAFT_LAYERS if draft is not None else 0
+        kv_layer_ids = build_kv_layer_ids(
+            token_to_kv_pool=pool,
+            storage=_static_storage(pool),
+            draft_token_to_kv_pool=draft,
+            num_draft_entries=num_draft_entries,
+            num_hidden_layers=self.LAYERS,
+        )
+        return build_staging_slot_metadata(
+            kv_layer_ids=kv_layer_ids,
+            num_draft_entries=num_draft_entries,
+            kv_pool=pool,
+            draft_kv_pool=draft,
+        )
+
+    def test_stage_slots_pair_with_the_decode(self):
+        draft_ids = list(range(self.LAYERS, self.LAYERS + self.DRAFT_LAYERS))
+        decode_ids = self._staging(
+            self._pool(0, self.LAYERS, 1), draft_dtype=torch.float8_e4m3fn
+        )[2]
+        for start, end in self.STAGES:
+            with self.subTest(start=start):
+                has_draft = end == self.LAYERS  # the draft runs on the last stage
+                stage = self._pool(start, end, 4)
+                k_buffers, v_buffers, slot_ids = self._staging(
+                    stage, draft_dtype=torch.float8_e4m3fn if has_draft else None
+                )
+                local = list(range(start, end)) + (draft_ids if has_draft else [])
+                # Gather order: every K buffer, then every V buffer.
+                self.assertEqual(slot_ids, local + local)
+                self.assertEqual(
+                    v_buffers[end - start - 1].data_ptr(),
+                    stage.get_value_buffer(end - 1).data_ptr(),
+                )
+                pairs = build_transfer_entry_pairs(
+                    slot_ids, decode_ids, len(slot_ids), len(decode_ids)
+                )
+                self.assertEqual(len(pairs), len(slot_ids))
+                self.assertEqual(
+                    [slot_ids[i] for i, _ in pairs], [decode_ids[j] for _, j in pairs]
+                )
+
+    def test_draft_owning_stage_without_sparse_layers_stages_the_draft(self):
+        # The last stage holds only dense layers (which ride the state channel)
+        # and the draft: its staged slots are the draft's, sized by the draft.
+        dense = range(4, 8)
+        draft_ids = list(range(self.LAYERS, self.LAYERS + self.DRAFT_LAYERS))
+        decode_ids = self._staging(
+            self._pool(0, self.LAYERS, 1, dense), draft_dtype=torch.float8_e4m3fn
+        )[2]
+        k_buffers, v_buffers, slot_ids = self._staging(
+            self._pool(4, 8, 4, dense), draft_dtype=torch.float8_e4m3fn
+        )
+        self.assertEqual(slot_ids, draft_ids + draft_ids)
+        self.assertEqual((len(k_buffers), len(v_buffers)), (2, 2))
+        pairs = build_transfer_entry_pairs(
+            slot_ids, decode_ids, len(slot_ids), len(decode_ids)
+        )
+        self.assertEqual(
+            [slot_ids[i] for i, _ in pairs], [decode_ids[j] for _, j in pairs]
+        )
+        self.assertEqual(len(pairs), len(slot_ids))
+
+    def test_draft_of_another_geometry_is_rejected(self):
+        # The gather sizes every slot by the first buffer: a bf16 draft behind
+        # the FP8 target K/V would be staged at half its size.
+        with self.assertRaisesRegex(RuntimeError, "cannot stage this draft KV"):
+            self._staging(self._pool(4, 8, 4), draft_dtype=torch.bfloat16)
 
 
 if __name__ == "__main__":

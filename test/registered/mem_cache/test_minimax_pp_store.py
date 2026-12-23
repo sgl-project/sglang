@@ -65,6 +65,22 @@ class TestStageStores(unittest.TestCase):
         self.addCleanup(stores.close)
         self.assertEqual(stores.lookup([["a", "b"]]), [[1, 2]])
 
+    def test_checkpoint_shrink(self):
+        snapshot = state.DraftSnapshots.__new__(state.DraftSnapshots)
+        req = SimpleNamespace(
+            origin_input_ids=list(range(8300)), extend_end=8300,
+            m31_draft_restore_tokens=8192, m31_draft_initialized_from=None,
+            multimodal_inputs=None, positional_embed_overrides=None,
+        )
+        self.assertFalse(snapshot.restore(req, 8064))
+        # Must short-circuit before accessing a writer or copying stale rows.
+        snapshot.save(req)
+        req.m31_draft_initialized_from = None
+        req.extend_end = 7000
+        self.assertTrue(snapshot.restore(req, 0))
+        req.extend_end = 8300
+        self.assertTrue(snapshot.restore(req, 7000))
+
     def test_tail_wrap_and_partial_page(self):
         for length in [128, 4095, 4096, 4224, 4352, 8500, 99999, 1048575]:
             end = length // 128 * 128

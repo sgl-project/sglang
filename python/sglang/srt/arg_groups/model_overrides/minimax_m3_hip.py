@@ -157,6 +157,10 @@ def _m31_gfx950_fast_defaults(cfg: Any) -> None:
     overridable when explicitly set in the environment."""
     _set_default_env(envs.SGLANG_OPT_USE_BF16_ROUTER_GEMM, False)
     _set_default_env(envs.SGLANG_ROCM_CUSTOM_AR_CAPTURE_COPY, True)
+    if cfg.tp_size == 1 and envs.SGLANG_M31_AMD_TP1_TUNED.get():
+        # FlyDSL layout GEMM2 in the gfx950 TP1 MXFP4 routed expert rows.
+        os.environ.setdefault("MXFP4_G2_SPART", "201")
+        os.environ.setdefault("MXFP4_G2_BF16_LDS", "0")
     if cfg.tp_size > 1:
         _set_default_env(envs.SGLANG_SYNC_TOKEN_IDS_ACROSS_TP, True)
 

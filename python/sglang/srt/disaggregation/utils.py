@@ -1658,8 +1658,15 @@ def build_kv_layer_ids(
     # The owner region reports the ids its entries pair by. A unified pool's
     # owner region is one whole-envelope entry with none, yet a pool wrapping
     # one token KV view still pairs its draft's entries by id.
-    layer_ids = list(storage.regions(storage.owner).layer_ids)
-    if not layer_ids and token_to_kv_pool.layer_router.wrapped_view() is None:
+    owner = storage.regions(storage.owner)
+    layer_ids = list(owner.layer_ids)
+    # A PP stage holding no target KV entries has no ids to report, but its draft
+    # entries still pair by id; only a pool with entries but no ids falls back.
+    if (
+        not layer_ids
+        and owner.ptrs
+        and token_to_kv_pool.layer_router.wrapped_view() is None
+    ):
         return []
     if draft_token_to_kv_pool is None:
         return layer_ids
@@ -1749,6 +1756,20 @@ def build_staging_slot_metadata(
         inner = draft_kv_pool.layer_router.wrapped_view()
         if inner is not None:
             draft_kv_pool = inner
+    from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
+    from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
+
+    # NVFP4 page rows are head-major per component, which the staging gather cannot
+    # slice by heads; they keep the direct page-row path.
+    if isinstance(kv_pool, MiniMaxSparseKVPool) and not isinstance(
+        kv_pool, MiniMaxM3Nvfp4KVPool
+    ):
+        return _minimax_staging_slot_metadata(
+            kv_layer_ids=kv_layer_ids,
+            num_draft_entries=num_draft_entries,
+            kv_pool=kv_pool,
+            draft_kv_pool=draft_kv_pool,
+        )
     if not isinstance(kv_pool, MHAKVView):
         return None
 
@@ -1769,6 +1790,55 @@ def build_staging_slot_metadata(
         k_ids += ids[num_target : num_target + draft_half]
         v_ids += ids[num_target + draft_half :]
     return k_buffers, v_buffers, k_ids + v_ids
+
+
+def _minimax_staging_slot_metadata(
+    *, kv_layer_ids, num_draft_entries: int, kv_pool, draft_kv_pool
+):
+    """Stage the kv_data_ptrs entries of a token-major MiniMax pool: the sparse
+    layers' K/V, then a DSpark draft's; index-K and dense-layer K/V ride the
+    state channel."""
+    from sglang.srt.mem_cache.kv.memory.views import MHAKVView
+
+    if kv_pool._enable_hisparse:  # the KV lands in the host pool, not these buffers
+        return None
+    # Storage-dtype views (uint8 for FP8), as an MHA pool's k_buffer / v_buffer.
+    layers = sorted(kv_pool.sparse_layer_id_mapping)
+    k_buffers = [kv_pool.get_key_buffer(i).view(kv_pool.store_dtype) for i in layers]
+    v_buffers = [kv_pool.get_value_buffer(i).view(kv_pool.store_dtype) for i in layers]
+    ids = list(kv_layer_ids or [])
+    if not num_draft_entries:
+        return k_buffers, v_buffers, ids
+    if not isinstance(draft_kv_pool, MHAKVView):
+        raise RuntimeError(
+            "SGLANG_DISAGG_STAGING_BUFFER cannot stage this draft KV with the "
+            "MiniMax KV; unset it or give the draft a token-major KV pool."
+        )
+    draft_buffers = list(draft_kv_pool.k_buffer) + list(draft_kv_pool.v_buffer)
+    # The gather and scatter size every slot by the first buffer's heads, head
+    # dim and element size; a stage holding no sparse layers stages the draft alone.
+    reference = k_buffers[0] if k_buffers else draft_buffers[0]
+    if not all(
+        buffer.shape[1:] == reference.shape[1:]
+        and buffer.element_size() == reference.element_size()
+        for buffer in draft_buffers
+    ):
+        raise RuntimeError(
+            "SGLANG_DISAGG_STAGING_BUFFER cannot stage this draft KV with the "
+            f"MiniMax KV ({reference.dtype}, {tuple(reference.shape[1:])} per "
+            "token); unset it or give the draft the target's KV cache dtype."
+        )
+    # [K target, V target, K draft, V draft] in kv_data_ptrs; all K, then all V here.
+    half = (len(ids) - num_draft_entries) // 2
+    draft_half = num_draft_entries // 2
+    return (
+        k_buffers + list(draft_kv_pool.k_buffer),
+        v_buffers + list(draft_kv_pool.v_buffer),
+        ids[:half]
+        + ids[2 * half : 2 * half + draft_half]
+        + ids[half : 2 * half]
+        + ids[2 * half + draft_half :],
+    )
 
 
 def append_state_component(

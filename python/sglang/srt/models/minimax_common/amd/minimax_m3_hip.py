@@ -85,6 +85,34 @@ def init_attention(attn) -> None:
     )
 
 
+def pad_fused_qkv_index_n(proj) -> None:
+    """Align TP1 QKV + index to the gfx950 CK-Tile N=256 tile at load time.
+
+    Adapted from the AMD MiniMax-M3.1 SGLang build. The AITER preshuffle is
+    local to 16-row groups. Appending one all-zero 128-row block preserves
+    all 77 original blocks, including the separate unpadded PTPC weights.
+    """
+    if not envs.SGLANG_OPT_MINIMAX_M3_AMD_PAD_QKV_INDEX.get():
+        return
+    w, scale = proj.weight, proj.weight_scale_inv
+    if (
+        get_parallel().attn_tp_size != 1
+        or w.shape != (9856, 6144)
+        or scale.shape != (77, 48)
+        or not getattr(proj, "aiter_bpreshuffled", False)
+        or getattr(w, "_mxscale_w_scale", None) is not None
+    ):
+        return
+    # Keep the parameter objects, including the attached rowwise tensors.
+    w.data = torch.cat((w.data, w.new_zeros((128, w.shape[1]))))
+    # A unit scale keeps the extra zero rows exact, including under E8M0.
+    scale.data = torch.cat((scale.data, scale.new_ones((1, scale.shape[1]))))
+    if getattr(w, "_pow2_scale_words", None) is not None:
+        from sglang.srt.layers.quantization.fp8_utils import attach_pow2_scale_words
+
+        attach_pow2_scale_words(w, scale.data)
+
+
 def sparse_qk_index_norm_rope_cache(
     attn, positions, q, k, v, idx_q, idx_k, idx_v, forward_batch
 ):
