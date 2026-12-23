@@ -50,7 +50,7 @@ For SGLang-native pipelines, the CLI accepts the lowercase names of `AttentionBa
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`fa` / `fa3` / `fa4`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}>`FA`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>FlashAttention. <code>fa3/fa4</code> are normalized to <code>fa</code> during argument parsing (<code>ServerArgs.__post_init__</code>). On Ascend NPU, <code>fa</code> selects Ascend FA and supports <a href="#ascend-quantized-attention-with-mindie-sd">quantized attention through MindIE-SD</a>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>FlashAttention. <code>fa3/fa4</code> are normalized to <code>fa</code> during argument parsing (<code>ServerArgs.__post_init__</code>). On Ascend NPU, <code>fa</code> selects <a href="#dense-attention-options">Ascend FlashAttention</a> and supports <a href="#ascend-quantized-attention-with-mindie-sd">quantized attention through MindIE-SD</a>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`fa2`</td>
@@ -160,7 +160,7 @@ For SGLang-native pipelines, the CLI accepts the lowercase names of `AttentionBa
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>laser_attn</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)", whiteSpace: "nowrap"}}><code>LASER_ATTN</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Requires <code>MindIE-SD</code>; available only for NPU Ascend 910.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Available only for NPU Ascend 910 series. Requires <code>MindIE-SD</code></td>
     </tr>
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>ascend_sparse_attn</code></td>
@@ -562,11 +562,29 @@ These keys are read from the nested `moba_config` object, for example `--attenti
   </tbody>
 </table>
 
+<a id="dense-attention-options" />
+
+**Ascend FlashAttention (`fa`)**
+
+Parameters for flash attention `fa` on Ascend (ascend_fa).
+Pass these options directly in `--attention-backend-config` for `--attention-backend` `fa`,
+or under `dense_kwargs` for the dense steps of `ascend_sparse_attn` on Ascend 950.
+Ascend 910 supports native BF16 attention. Ascend 950 additionally
+supports quantized attention with MindIE-SD.
+
+| Parameter | Description | Default |
+| --- | --- | --- |
+| `precision` | `bf16` uses native FA. `fp8`, `mxfp8`, and `mxfp4` use MindIE-SD. | Native FA |
+| `fp8_fa_mode` | FP8 only. Use `HIGH_PRECISION` or `C8V16_TILING512` (head dimension 128). | `HIGH_PRECISION` |
+| `head_chunk_size` | MHA heads per call. Set to `0` to disable chunking. GQA always runs without chunking. | `4` |
+| `qk_rotation` | Enable online Q/K rotation. Leave this unset for checkpoints with offline rotation. | `true` unless the checkpoint provides rotation matrices |
+
 **Ascend sparse attention (`ascend_sparse_attn`)**
 
-With `ascend_sparse_attn`, MindIE-SD runs the sparse steps. Dense steps use Ascend FA on A5
-and Laser on A2/A3. Components with causal attention, grouped query attention,
-or head sizes unsupported by Laser use Ascend FA.
+This backend uses MindIE-SD to accelerate diffusion inference by skipping
+attention blocks with low estimated importance.
+For details on the supported sparse attention algorithms (`rf_v2`, `rf_v3`,
+and `ada_bsa`), see the [MindIE-SD sparse attention documentation](https://www.hiascend.com/en-sg/document/detail/en/mindie/320/viewframe/sddev/docs/en/features/sparse.md).
 
 See [Ascend quantized attention](#ascend-quantized-attention-with-mindie-sd)
 for setup and examples.
@@ -579,29 +597,18 @@ for setup and examples.
 | `block_size` | Positive sparse Q block size. The builder resolves the default before execution; the native operator validates supported geometry. | `256` for RFv3 `fp8`/`mxfp4`; otherwise `128` |
 | `skip_first_steps` | Number of initial denoising steps that use dense attention. Non-negative integer. | `10` |
 | `skip_last_steps` | Number of final denoising steps that use dense attention. Non-negative integer. Pipelines supply `num_steps` from the actual timestep or sigma schedule. | `0` |
-| `dense_kwargs` | Controls dense steps independently of sparse `precision`. On A2/A3, Laser accepts only `{"precision":"bf16"}`. On A5, use the [dense FA options](#dense-attention-options). | `{"precision":"bf16"}` |
+| `dense_kwargs` | Controls dense steps independently of sparse `precision`. On Ascend 910 Laser attention with `{"precision":"bf16"}` is available. On Ascend 950, use the [Ascend FlashAttention options](#dense-attention-options). | `{"precision":"bf16"}` |
 | `keep_sink` | Preserve attention-sink blocks in `ada_bsa` mask selection. Boolean. | `true` |
 | `keep_recent` | Preserve recent-token blocks in `ada_bsa` mask selection. Boolean. | `true` |
 | `cdf_threshold` | Cumulative attention-probability threshold for `ada_bsa` block selection, in `[0, 1]`. | `1.0` |
 | `mxfp4_dst_type_max` | Non-negative maximum-value override for MXFP4 quantization. Zero selects the vendor's automatic choice. | `0.0` |
 | `mxfp4_scale_alg` | Non-negative MXFP4 scale-algorithm identifier. JSON `null` keeps the vendor default. | `null` |
 
-For RFv3, FP8 and MXFP4 use a default KV block size of 256 in MindIE-SD. Its
+
+For `rf_v3`, FP8 and MXFP4 use a default KV block size of 256. Its
 video-span route requires matching Q/KV blocks, so this adapter defaults
-`block_size` to 256 for those modes. The public sparse API does not forward a
-separate KV block-size override. On A5, MindIE-SD remaps `rf_v2` to `rf_v3` and
-rejects `ada_bsa`.
-
-CANN 9.1.0 has an FP8 sparse-attention block-shape incompatibility: its operator
-requires `[128, 256]`, while the MindIE-SD video-span route requires equal Q/KV
-block sizes. Use CANN >= 9.2.0 for this backend.
-
-Keep causal components on a backend that preserves their masks. MiniMax-H3
-keeps its token refiner on dense FA and defaults its text encoder to SDPA unless
-you explicitly override it. Video spans retain their original packed token
-positions and are rebased within each independent document. With H3's explicit
-trailing-padding contract, attention skips the physical alignment tail and
-returns zeros for those rows, including with Ulysses sequence parallelism.
+`block_size` to 256 for those modes. On Ascend 950, MindIE-SD remaps `rf_v2` to `rf_v3` and
+rejects `ada_bsa`. FP8 and MXFP4 are supported only with CANN >= 9.2.0;
 
 **Sol-Attn (`sol_attn`)**
 
@@ -1206,19 +1213,10 @@ Both `sage_attn` and `sol_attn` are approximate. The default DiT backend remains
 ### Ascend quantized attention with MindIE-SD
 
 Choose the backend by how you want to run the denoising steps. On Ascend 950
-(A5), both backends support quantization independently of model weights.
+both backends support quantization independently of model weights.
 
-| Backend | `precision` controls | `dense_kwargs.precision` controls |
-| --- | --- | --- |
-| [`fa`](#using-ascend-fa) | Dense attention at every step | Unused |
-| [`ascend_sparse_attn`](#using-ascend-sparse-attention) | Sparse steps only | Dense steps, defaulting to `bf16` |
-
-Quantized FA and all sparse modes require the CANN >= 9.2.0 and compatible operators. Install the [MindIE-SD wheel](https://pypi.org/project/mindiesd/3.3.4/#files)
-without replacing Torch or TorchNPU, or follow the [MindIE-SD build guide](https://gitcode.com/Ascend/MindIE-SD/blob/dev/docs/en/developer_guide/build_guide.md).
-
-```bash
-python3 -m pip install --no-deps --only-binary=:all: "mindiesd==3.3.4"
-```
+Before using quantized FlashAttention or sparse attention,
+[install MindIE-SD](/docs/hardware-platforms/ascend-npus/getting-started/installation#mindie-sd-for-diffusion).
 
 #### Using Ascend FA
 
@@ -1230,10 +1228,11 @@ Cross-attention and MiniMax-H3 refiners keep their native precision.
 ```
 
 For native FA, omit `precision` or set it to `bf16`. Native FA works without MindIE-SD.
+See [Ascend FlashAttention options](#dense-attention-options) for all parameters.
 
 #### Using Ascend Sparse Attention
 
-For a video pipeline on A5, add these arguments to `sglang generate`. Of the 30 steps, the
+For a video pipeline on Ascend 950, add these arguments to `sglang generate`. Of the 30 steps, the
 first 10 and last 2 use dense MXFP8 FA. The middle 18 steps use
 FP8 Rain Fusion v3 and discard 70% of attention blocks.
 
@@ -1250,20 +1249,8 @@ FP8 Rain Fusion v3 and discard 70% of attention blocks.
   }'
 ```
 
-To quantize only the sparse steps, omit `dense_kwargs`. To quantize only the
-dense steps, keep `dense_kwargs` and set the top-level `precision` to `bf16`.
-
-#### Dense attention options
-
-Pass these options directly in `--attention-backend-config` for `fa`, or under
-`dense_kwargs` for the dense steps of `ascend_sparse_attn` on A5.
-
-| Option | Description | Default |
-| --- | --- | --- |
-| `precision` | `bf16` uses native FA. `fp8`, `mxfp8`, and `mxfp4` use MindIE-SD. | Native FA |
-| `fp8_fa_mode` | FP8 only. Use `HIGH_PRECISION` or `C8V16_TILING512` (head dimension 128). | `HIGH_PRECISION` |
-| `head_chunk_size` | MHA heads per call. Set to `0` to disable chunking. GQA always runs without chunking. | `4` |
-| `qk_rotation` | Enable online Q/K rotation. Leave this unset for checkpoints with offline rotation. | `true` unless the checkpoint provides rotation matrices |
+To quantize only the sparse steps, omit [`dense_kwargs`](#dense-attention-options).
+To quantize only the dense steps, keep `dense_kwargs` and set the top-level `precision` to `bf16`.
 
 Quantized FA supports Ulysses and requires non-causal attention with zero dropout.
 Ring attention and softmax LSE output are unsupported.

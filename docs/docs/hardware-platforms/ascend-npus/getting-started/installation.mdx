@@ -306,6 +306,52 @@ and so does a package from a release that predates this module; check with
 `python -c "import sgl_kernel_npu.norm.gemma_rmsnorm"`.
 </Note>
 
+#### MindIE-SD for diffusion
+
+Install [MindIE-SD](https://gitcode.com/Ascend/MindIE-SD) 3.3.4 if you want to use the optimized attention kernels for diffusion models. This is required
+if you use Laser Attention, `ascend_sparse_attn`, or quantized FlashAttention
+in SGLang Diffusion. In addition, MindIE-SD optimized kernels are used for MiniMax-H3 and MiniMax-Image.
+You can skip this step for native BF16 FlashAttention. Sparse and quantized attention require CANN >= 9.2.0.
+
+Install the [prebuilt wheel](https://pypi.org/project/mindiesd/3.3.4/#files):
+
+```bash Command
+python3 -m pip install "mindiesd==3.3.4"
+```
+
+<Accordion title="Build MindIE-SD from source">
+  If no wheel matches your environment, build from the pinned source revision
+  with the CANN development toolkit. Run the commands in a writable directory.
+
+  The example targets Ascend 950. For Ascend 910 series devices, replace
+  `ascend950` with `ascend910`, `ascend910b`, or `ascend910_93` to match your chip.
+
+  ```bash Command
+  # Adjust the path to your CANN installation.
+  source /usr/local/Ascend/ascend-toolkit/set_env.sh
+  git clone --branch dev --single-branch https://gitcode.com/Ascend/MindIE-SD.git
+  cd MindIE-SD
+  git checkout 27f62c0e9a0b8bfbc35fe667e509609f9c10bdfe
+  python3 -m pip install "setuptools>=65.5,<80" build wheel packaging "cmake<4.1"
+
+  MINDIE_SD_VERSION_OVERRIDE=3.3.4 ASCEND_COMPUTE_UNIT=ascend950 \
+    python3 -m build --wheel --no-isolation
+  python3 -m pip install --no-deps dist/mindiesd-3.3.4-*.whl
+  ```
+
+  `MINDIE_SD_VERSION_OVERRIDE` labels the local wheel as `3.3.4`. Its source
+  revision can differ from the PyPI release.
+</Accordion>
+
+Verify that the attention APIs import in the environment you use to run SGLang.
+
+```bash Command
+python3 -c "from mindiesd import attention_forward, quant_attention, sparse_attention"
+```
+
+For runtime configuration and examples, see
+[Ascend attention backends](/docs/sglang-diffusion/attention_backends#ascend-quantized-attention-with-mindie-sd).
+
 #### DeepEP-compatible Library
 
 We provide a DeepEP-compatible Library as a drop-in replacement of deepseek-ai's DeepEP library. Check
