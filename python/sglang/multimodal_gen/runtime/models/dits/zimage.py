@@ -1647,8 +1647,7 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             and len(blocks) > 1
             and not torch.compiler.is_compiling()
             and all(
-                isinstance(block, ZImageTransformerBlock)
-                and getattr(block, "modulation", False)
+                getattr(block, "modulation", False)
                 and getattr(block, "enable_zimage_native_norm_fusion", False)
                 and not block._forward_pre_hooks
                 and not block._forward_hooks
