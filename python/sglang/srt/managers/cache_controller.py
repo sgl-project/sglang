@@ -59,7 +59,7 @@ from sglang.srt.mem_cache.pool_host.base import HostKVCache, validate_host_alloc
 from sglang.srt.mem_cache.pool_host.group import HostPoolGroup
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.utils import get_storage_hash_str
-from sglang.srt.runtime_context import get_memory, get_parallel
+from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
 from sglang.srt.utils import get_device_module
 from sglang.srt.utils.device import async_h2d_tensor
 
@@ -419,7 +419,11 @@ class HiCacheController:
         self.mem_pool_host = mem_pool_host
         self.storage_host_pool = mem_pool_host
         for pool in self._host_pools():
-            validate_host_allocator(pool, shares_host_tree=self._shares_host_tree)
+            validate_host_allocator(
+                pool,
+                shares_host_tree=self._shares_host_tree,
+                receives_from_peers=self._receives_from_peers,
+            )
         self.write_policy = write_policy
         self.page_size = page_size
         self.io_backend = io_backend
@@ -524,6 +528,11 @@ class HiCacheController:
                     "writes host pages by logical index. Use a backend that "
                     "translates host indices itself."
                 )
+
+    @staticmethod
+    def _receives_from_peers() -> bool:
+        """Whether decode host receive lets a transfer peer write host slots."""
+        return get_disagg().disaggregation_decode_host_receive_threshold < 1
 
     def _shares_host_tree(self) -> bool:
         """Whether other ranks commit this rank's host allocations (attention

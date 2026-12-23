@@ -90,6 +90,7 @@ from sglang.srt.mem_cache.kv.plan import (
     TREE_WINDOW,
 )
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_events import StorageEventReducer, page_rows
 from sglang.srt.mem_cache.storage_key_binding import storage_key_to_event_hashes
@@ -2886,7 +2887,12 @@ class UnifiedRadixCache(BasePrefixCache):
                     return None
             # available_size() counts logical slots only; an external host
             # allocator can still refuse them, so evict and retry once.
-            reclaim = self.evict_host
+            host_pool = anchor_entry.host_pool
+            if (
+                isinstance(host_pool, HostKVCache)
+                and host_pool.allocator.reserves_host_indices
+            ):
+                reclaim = self.evict_host
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
         if node_ids is None:

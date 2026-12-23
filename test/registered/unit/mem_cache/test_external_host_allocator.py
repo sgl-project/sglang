@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.managers import cache_controller as cache_controller_module
 from sglang.srt.managers.cache_controller import HiCacheController
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
@@ -325,6 +326,27 @@ class TestExternalHostAllocator(CustomTestCase):
         self.assertEqual(succeeded, backups)
         self.assertGreater(evict_host.call_count, 0)
 
+    def test_kv_backup_keeps_the_controller_api_for_a_plain_allocator(self):
+        host = self._host_pool()
+        host.allocator = TranslateOnlyAllocator()
+        calls = []
+        controller = SimpleNamespace(
+            mem_pool_host=HostPoolGroup(
+                [PoolEntry("kv", host, None, lambda layer: layer, True)]
+            ),
+            # Controllers outside this repo may not accept reclaim.
+            write=lambda device_indices, node_id, extra_pools, flush=True: calls.append(
+                node_id
+            ),
+        )
+        cache = SimpleNamespace(
+            cache_controller=controller,
+            evict_host=unittest.mock.Mock(return_value=0),
+            tree_core=SimpleNamespace(rotation_phase_of=lambda node_id: None),
+        )
+        UnifiedRadixCache._execute_kv_backup(cache, 7, torch.arange(2), {}, [])
+        self.assertEqual(calls, [7])
+
     # Unsupported combinations are rejected at startup.
 
     def test_pool_that_overrides_index_methods_rejects_hooked_allocator(self):
@@ -333,7 +355,7 @@ class TestExternalHostAllocator(CustomTestCase):
             "OverridingPool", (MHATokenToKVPoolHost,), {"alloc": lambda self, n: None}
         )
         with self.assertRaisesRegex(ValueError, "overrides alloc"):
-            base.validate_host_allocator(host, shares_host_tree=lambda: False)
+            _validate(host, shares_host_tree=False)
 
     def test_default_allocator_is_accepted_by_any_pool(self):
         host = self._host_pool()
@@ -341,15 +363,35 @@ class TestExternalHostAllocator(CustomTestCase):
         host.__class__ = type(
             "OverridingPool", (MHATokenToKVPoolHost,), {"alloc": lambda self, n: None}
         )
-        base.validate_host_allocator(host, shares_host_tree=lambda: True)
+        _validate(host, shares_host_tree=True)
 
     def test_reserving_allocator_rejected_when_ranks_share_the_host_tree(self):
         host = self._host_pool()
-        base.validate_host_allocator(host, shares_host_tree=lambda: False)
+        _validate(host, shares_host_tree=False)
         with self.assertRaisesRegex(ValueError, "diverge"):
-            base.validate_host_allocator(host, shares_host_tree=lambda: True)
+            _validate(host, shares_host_tree=True)
         host.allocator = TranslateOnlyAllocator()
-        base.validate_host_allocator(host, shares_host_tree=lambda: True)
+        _validate(host, shares_host_tree=True)
+
+    def test_decode_host_receive_rejects_hooked_allocator(self):
+        host = self._host_pool()
+        with self.assertRaisesRegex(ValueError, "Decode host receive"):
+            _validate(host, receives_from_peers=True)
+        host.allocator = TranslateOnlyAllocator()
+        with self.assertRaisesRegex(ValueError, "Decode host receive"):
+            _validate(host, receives_from_peers=True)
+        host.allocator = HostTensorAllocator()
+        _validate(host, receives_from_peers=True)
+
+    def test_controller_detects_decode_host_receive(self):
+        for threshold, expected in ((0.5, True), (1.0, False)):
+            disagg = SimpleNamespace(
+                disaggregation_decode_host_receive_threshold=threshold
+            )
+            with unittest.mock.patch.object(
+                cache_controller_module, "get_disagg", return_value=disagg
+            ):
+                self.assertIs(HiCacheController._receives_from_peers(), expected)
 
     def test_storage_backend_must_translate_for_remapping_allocator(self):
         host = self._host_pool()
@@ -363,6 +405,14 @@ class TestExternalHostAllocator(CustomTestCase):
         host.allocator = ArenaAllocator(capacity_tokens=8)
         controller.storage_backend = _Backend(translates=False)
         controller._check_storage_translates_host_indices("file")
+
+
+def _validate(host, *, shares_host_tree=False, receives_from_peers=False):
+    base.validate_host_allocator(
+        host,
+        shares_host_tree=lambda: shares_host_tree,
+        receives_from_peers=lambda: receives_from_peers,
+    )
 
 
 if __name__ == "__main__":

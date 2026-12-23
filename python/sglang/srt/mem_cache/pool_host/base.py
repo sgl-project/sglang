@@ -983,9 +983,15 @@ class HostKVCache(abc.ABC):
 _POOL_INDEX_METHODS = ("alloc", "free", "clear", "prepare_transfer_indices")
 
 
-def validate_host_allocator(pool, *, shares_host_tree: Callable[[], bool]) -> None:
-    """Reject host pools whose allocator index hooks would not run, or could
-    diverge across the ranks that share one host radix tree."""
+def validate_host_allocator(
+    pool,
+    *,
+    shares_host_tree: Callable[[], bool],
+    receives_from_peers: Callable[[], bool],
+) -> None:
+    """Reject host pools whose allocator index hooks would not run, could
+    diverge across the ranks that share one host radix tree, or would be
+    bypassed by a transfer peer writing host slots directly."""
     if not isinstance(pool, HostKVCache):
         return
     allocator = pool.allocator
@@ -1001,6 +1007,13 @@ def validate_host_allocator(pool, *, shares_host_tree: Callable[[], bool]) -> No
             f"{type(pool).__name__} overrides {', '.join(overridden)}, so the "
             f"host index hooks of {type(allocator).__name__} would not run. "
             "This host pool does not support that allocator."
+        )
+    if receives_from_peers():
+        raise ValueError(
+            "Decode host receive (--disaggregation-decode-host-receive-threshold "
+            "< 1) has the prefill write host slots named by peer_write_indices, "
+            f"which bypasses the host index hooks of {type(allocator).__name__}. "
+            "Use that allocator without decode host receive."
         )
     if allocator.reserves_host_indices and shares_host_tree():
         raise ValueError(
