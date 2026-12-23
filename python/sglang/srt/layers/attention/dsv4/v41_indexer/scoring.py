@@ -27,6 +27,7 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import index_q_rope_pack
 from sglang.kernels.ops.attention.dsv4.index_logits import flat_index_logits_tiles
 from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.metadata import group_request_rows
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.device import async_h2d
 
@@ -53,20 +54,13 @@ class DeepGEMMDecodeData(msgspec.Struct, frozen=True):
         """``(q, lengths, page_table, indices)`` for ``deep_gemm_fp4_paged_mqa_logits``
         over ``rows``, ``metadata.rows_per_request`` consecutive rows per request:
         one row per token with ``indices``, else grouped by request."""
-        n = metadata.rows_per_request
-        q_fp4, q_sf = self.q_fp4[rows], self.q_sf[rows]
+        q = (self.q_fp4[rows], self.q_sf[rows])
         lens = metadata.compressed_seq_lens[rows]
         table = metadata.page_table[rows]
         indices = metadata.deep_gemm_indices
         if indices is not None:
-            return (q_fp4, q_sf), lens, table, indices[: lens.shape[0]]
-        if n > 1:
-            heads = q_fp4.shape[2]
-            q_fp4 = q_fp4.view(-1, n, heads, 64)
-            q_sf = q_sf.view(-1, n, heads)
-            lens = lens.view(-1, n)
-            table = table[::n]
-        return (q_fp4, q_sf), lens, table, None
+            return q, lens, table, indices[: lens.shape[0]]
+        return (*group_request_rows(q, lens, table, metadata.rows_per_request), None)
 
 
 class DeepGEMMPrefillData(msgspec.Struct, frozen=True):

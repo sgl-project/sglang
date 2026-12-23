@@ -179,6 +179,20 @@ class NonPagedIndexerPlan:
     rows_per_chunk: Optional[int] = None
 
 
+def group_request_rows(q, lens: torch.Tensor, page_table: torch.Tensor, group: int):
+    """View ``[rows, 1, ...]`` queries (or a tuple of them) and ``[rows, 1]``
+    lengths as ``[requests, group, ...]`` with one page-table row per request,
+    the layout the paged MQA logits kernels read a request's keys once for. A
+    request's rows are consecutive and share its pages; each keeps its own length."""
+    if group == 1:
+        return q, lens, page_table
+    if isinstance(q, tuple):
+        q = tuple(t.view(-1, group, *t.shape[2:]) for t in q)
+    else:
+        q = q.view(-1, group, *q.shape[2:])
+    return q, lens.view(-1, group), page_table[::group]
+
+
 @dataclass
 class PagedIndexerMetadata:
     page_size: int
