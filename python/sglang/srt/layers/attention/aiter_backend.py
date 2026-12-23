@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 import triton
 
+from sglang.kernels.jit.utils.tlx_runtime import tlx_missing
 from sglang.kernels.ops.attention.aiter_unified_page_table import (
     scatter_ragged_to_page_table_kernel,
     scatter_req_to_token_to_page_table_kernel,
@@ -126,7 +127,15 @@ try:
     from sglang.kernels.ops.attention import muse_verify_fly_gfx1250
 except ImportError:
     muse_verify_fly_gfx1250 = None
+try:
+    from sglang.kernels.ops.attention import muse_extend_tlx
+except ImportError as e:
+    if not tlx_missing(e):
+        raise
+    muse_extend_tlx = None
 
+# Imports TLX only on first use, inside muse_verify_tlx.available().
+from sglang.kernels.ops.attention import muse_verify_tlx
 from sglang.kernels.ops.attention.dcp_kernels import (
     compact_dcp_verify_token_table_to_ragged,
     create_mla_kv_page_table_for_dcp,
@@ -322,6 +331,10 @@ intra_batch_mode = True if _use_mla_ps_kernel else False
 
 # Muse Spark extend: FP8 Q on full layers from this many query tokens.
 _MUSE_EXTEND_FP8_MIN_Q = 256
+_USE_TLX_PAGED_DECODE = envs.SGLANG_USE_TLX_PAGED_DECODE.get() and is_gfx95_supported()
+# MI350X, sliding-window layers: tlx.ops.paged_attention_decode is ~0.95x the incumbent at 1-2 rows, even at 4, 1.2-4.9x
+# from 8 rows. On full-context layers aiter is faster from 16 rows, so they keep it.
+_TLX_PAGED_DECODE_MIN_ROWS = 4
 # Full-layer GQA-folded verify (when the two-KV-head kernel is off): batch
 # floor, splits, BN, warps. 12 x 20K-120K contexts: 166 us vs 238 us for the 3D path.
 _MUSE_VERIFY_FULL_GQA = (8, 64, 64, 4)
@@ -489,14 +502,24 @@ def _muse_verify_attention(
     if sliding_window != 0:
         return False
     if (
+        "full_tlx" in kernels
+        and muse_verify_tlx.available()
+        and muse_verify_tlx.applies(q, k, v, block_table)
+    ):
+        if ("tlx", num_seqs) not in _muse_verify_v2_logged:
+            _muse_verify_v2_logged.add(("tlx", num_seqs))
+            logger.info("Muse verify TLX full layers: num_seqs=%d", num_seqs)
+        muse_verify_tlx.muse_verify_tlx(
+            q, k, v, out, seqused_k, block_table, softmax_scale, k_descale, v_descale
+        )
+        return True
+    if (
         "full_fly" in kernels
         and gqa_verify_flydsl is not None
         and num_kv_heads in (2, 4)
         and k.stride() == v.stride()
     ):
-        balanced = "full_fly_bal" in kernels and use_balanced_full(
-            num_seqs, num_kv_heads
-        )
+        balanced = "full_fly_bal" in kernels and use_balanced_full(num_seqs)
         if ("fly", num_seqs) not in _muse_verify_v2_logged:
             _muse_verify_v2_logged.add(("fly", num_seqs))
             logger.info(
@@ -1172,6 +1195,7 @@ class AiterAttnBackend(AttentionBackend):
             and envs.SGLANG_ROCM_MUSE_EXTEND_GLUON.get()
         )
         self._muse_extend_fp8_logged = False
+        self._muse_extend_tlx_logged = False
         # sliding-layer extend on the Gluon kernel's window variant (FP8 Q like the full layers)
         self.muse_extend_swa_gluon = (
             bool(self.muse_extend_gluon)
@@ -1195,8 +1219,15 @@ class AiterAttnBackend(AttentionBackend):
             and muse_extend_attention_fly is not None
             and envs.SGLANG_ROCM_MUSE_EXTEND_FLYDSL.get()
         )
-        # gfx950 FlyDSL kernels: on gfx1250 their compile stalls decode graph capture
-        gfx950_only_verify = ("full_fly", "full_fly_bal", "swa_fly")
+        # full layers on the TLX extend kernel (ahead of FlyDSL)
+        self.muse_extend_tlx = (
+            bool(self.muse_extend_gluon)
+            and muse_extend_tlx is not None
+            and envs.SGLANG_ROCM_MUSE_EXTEND_TLX.get()
+        )
+        # gfx950-only kernels: on gfx1250 the FlyDSL compiles stall decode graph capture,
+        # and the vendored TLX decode targets gfx950
+        gfx950_only_verify = ("full_fly", "full_tlx", "full_fly_bal", "swa_fly")
         self.muse_verify_kernels = frozenset(
             name
             for name, env in (
@@ -1205,6 +1236,7 @@ class AiterAttnBackend(AttentionBackend):
                 ("full_v2", envs.SGLANG_ROCM_MUSE_VERIFY_FULL_V2),
                 ("full_v2_fp8", envs.SGLANG_ROCM_MUSE_VERIFY_FP8),
                 ("full_fly", envs.SGLANG_ROCM_MUSE_VERIFY_FLYDSL),
+                ("full_tlx", envs.SGLANG_ROCM_MUSE_VERIFY_TLX),
                 ("full_fly_bal", envs.SGLANG_ROCM_MUSE_VERIFY_BALANCED),
                 ("swa_fly", envs.SGLANG_ROCM_MUSE_VERIFY_SWA_FLYDSL),
                 ("full_gqa", envs.SGLANG_ROCM_MUSE_VERIFY_FULL_GQA),
@@ -2180,11 +2212,20 @@ class AiterAttnBackend(AttentionBackend):
             and self.muse_extend_gluon
             and muse_extend_applies(q_u, k_paged)
         ):
+            use_tlx = self.muse_extend_tlx and not swa_gluon
             extend = (
-                muse_extend_attention_fly
+                muse_extend_tlx.muse_extend_attention_tlx
+                if use_tlx
+                else muse_extend_attention_fly
                 if self.muse_extend_fly and not swa_gluon
                 else muse_extend_attention
             )
+            if use_tlx and not self._muse_extend_tlx_logged:
+                self._muse_extend_tlx_logged = True
+                logger.info(
+                    "Muse extend TLX full layers (lazy rescale: %s)",
+                    muse_extend_tlx.WAVE_LOCAL_VOTE,
+                )
             extend(
                 q_u,
                 k_paged,
@@ -5999,6 +6040,67 @@ class AiterAttnBackend(AttentionBackend):
 
             return o.view(-1, layer.tp_q_head_num * layer.head_dim)
 
+    def _forward_decode_tlx(
+        self,
+        q,
+        k_cache,
+        v_cache,
+        o,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        page_table: torch.Tensor,
+        window: int,
+        max_context_len: int,
+        k_descale,
+        v_descale,
+    ) -> bool:
+        """One-token decode of a sliding-window layer on tlx.ops.paged_attention_decode into ``o``, with the
+        attention output's norm-gate folded in when the model offers it; False when the kernel does not apply."""
+        rows = q.shape[0]
+        if not (
+            rows >= _TLX_PAGED_DECODE_MIN_ROWS
+            and self.forward_metadata.max_q_len == 1
+            and self.page_size == 16
+            and self.kv_cache_dtype == fp8_dtype
+            and q.dtype == torch.bfloat16
+            and not layer.logit_cap
+        ):
+            return False
+        from sglang.kernels.ops.attention.tlx import (
+            NORM_GATE,
+            paged_attention_decode,
+            paged_attention_decode_supported,
+        )
+
+        q3 = q.view(rows, layer.tp_q_head_num, layer.qk_head_dim)
+        kc = k_cache.view(-1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim)
+        vc = v_cache.view(-1, self.page_size, layer.tp_v_head_num, layer.v_head_dim)
+        if not paged_attention_decode_supported(q3, kc, vc, page_table):
+            return False
+        gate = NORM_GATE.gate
+        if gate is not None and not (
+            layer.v_head_dim == 64
+            and gate.shape == (rows, layer.tp_q_head_num * layer.v_head_dim)
+        ):
+            gate = None
+        paged_attention_decode(
+            q3,
+            kc,
+            vc,
+            o.view(rows, layer.tp_q_head_num, layer.v_head_dim),
+            forward_batch.seq_lens,
+            page_table,
+            layer.scaling,
+            window,
+            max_context_len,
+            k_descale,
+            v_descale,
+            out_gate=gate,
+            out_norm_eps=NORM_GATE.eps,
+        )
+        NORM_GATE.done = gate is not None
+        return True
+
     def forward_decode(
         self,
         q: torch.Tensor,
@@ -6168,6 +6270,26 @@ class AiterAttnBackend(AttentionBackend):
                         block_table=page_table,
                         k_descale=k_descale,
                         v_descale=v_descale,
+                    )
+                ):
+                    return o
+                if (
+                    _USE_TLX_PAGED_DECODE
+                    and window_size != (-1, -1)
+                    and self.use_muse_attention_paths
+                    and sinks is None
+                    and self._forward_decode_tlx(
+                        q,
+                        k_cache,
+                        v_cache,
+                        o,
+                        layer,
+                        forward_batch,
+                        page_table,
+                        window_size[0] + 1,
+                        batch_max_kv_len,
+                        k_descale,
+                        v_descale,
                     )
                 ):
                     return o

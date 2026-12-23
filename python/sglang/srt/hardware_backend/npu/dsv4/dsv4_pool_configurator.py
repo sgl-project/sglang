@@ -7,7 +7,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     pa_nd_num_pages,
 )
 from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.runtime_context import get_exec, max_speculative_num_draft_tokens
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
@@ -56,13 +56,57 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
                     )
                 elif ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS:
                     layout = self._compressed_layout
-            dim, dtype = layout.kv_info(cfg.qk_nope_head_dim, cfg.qk_rope_head_dim)
-            self._npu_kv_row_bytes[ratio] = dim * dtype.itemsize
+            if ratio == 0:
+                swa_layout = layout
+            self._npu_kv_row_bytes[ratio] = layout.page_bytes(
+                1, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim
+            )
         swa_kv_bytes = self._npu_kv_row_bytes[0]
         k, scale, k_dtype, scale_dtype = v4_layout.indexer_kv_info(cfg.index_head_dim)
         c4_indexer_bytes = k * k_dtype.itemsize + scale * scale_dtype.itemsize
 
         super().__init__(kvc, row_bytes=(swa_kv_bytes, c4_indexer_bytes))
+
+        if self.encoder_replay:
+            from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+                get_draft_swa_ring_size,
+                uses_draft_swa_ring,
+            )
+            from sglang.srt.mem_cache.dsv41_request_window import (
+                RequestWindowSpec,
+                request_window_workspace_rows,
+            )
+
+            slots = self._get_num_req_slots(
+                self.requested_max_running_requests_per_worker
+            )
+            draft_tokens = max_speculative_num_draft_tokens() or 0
+            spec = RequestWindowSpec.create(
+                num_slots=slots,
+                layers=self.num_layers_total,
+                page_size=self.page_size,
+                capacity=self.sliding_window_size + draft_tokens,
+                workspace_rows=request_window_workspace_rows(
+                    slots, self.sliding_window_size, draft_tokens
+                ),
+                kv_layout=swa_layout,
+                flat_row_bytes=swa_kv_bytes,
+            )
+            draft_bytes = 0
+            if kvc.spec_algorithm.is_dspark() and uses_draft_swa_ring():
+                aux = kvc.spec_aux_config
+                layers = int(aux.dspark_num_stages or aux.dflash_draft_num_layers or 0)
+                ring = get_draft_swa_ring_size(
+                    self.sliding_window_size, draft_tokens, self.page_size
+                )
+                pages = pa_nd_num_pages(slots * ring, self.page_size)
+                page_bytes = v4_layout.page_bytes(
+                    self.page_size, self.qk_nope_head_dim, self.qk_rope_head_dim
+                )
+                draft_bytes = pages * layers * page_bytes
+            self.request_window_bytes = max(
+                self.request_window_bytes, spec.nbytes + draft_bytes
+            )
 
     def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
         return self._npu_kv_row_bytes[compress_ratio]

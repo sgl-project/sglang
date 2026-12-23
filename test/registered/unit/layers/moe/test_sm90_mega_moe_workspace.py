@@ -73,8 +73,9 @@ class TestSm90Workspace(CustomTestCase):
         self.check_tiles(4, 4, [4])
         self.check_tiles(0, 0, [0])
         self.check_tiles(3, None, [3])
+        self.check_tiles(3, None, [3], mxfp4=True)
 
-    def check_tiles(self, valid, extent, widths):
+    def check_tiles(self, valid, extent, widths, *, mxfp4=False):
         buf = SimpleNamespace(
             num_max_tokens_per_rank=4,
             x=None,
@@ -82,7 +83,9 @@ class TestSm90Workspace(CustomTestCase):
             topk_idx=None,
             topk_weights=None,
         )
-        experts = SimpleNamespace(mega_l1_weights=None, mega_l2_weights=None)
+        experts = SimpleNamespace(
+            mega_l1_weights=None, mega_l2_weights=None, _mega_moe_sm90_mxfp4=mxfp4
+        )
         x = torch.arange(1, 1 + valid * 8, dtype=torch.bfloat16).reshape(valid, 8)
         ids = torch.ones((valid, 2), dtype=torch.int32)
         weights = torch.full((valid, 2), 0.5)
@@ -102,11 +105,16 @@ class TestSm90Workspace(CustomTestCase):
 
         def execute(out, a, b, workspace, **kwargs):
             self.assertIs(workspace, buf)
+            self.assertEqual(kwargs["recipe"], (1, 1, 32) if mxfp4 else (128, 128, 128))
             self.assertEqual(kwargs["activation_clamp"], 4.0)
             self.assertEqual(out.shape[0], max(1, len(buf.input)))
             out[: len(buf.input)].copy_(buf.input)
 
-        dg = SimpleNamespace(mega_moe_pre_dispatch_sm90=dispatch, fp8_mega_moe=execute)
+        dg = SimpleNamespace(mega_moe_pre_dispatch_sm90=dispatch)
+        if mxfp4:
+            dg.fp8_mxfp4_mega_moe = execute
+        else:
+            dg.fp8_mega_moe = execute
         with patch.dict(sys.modules, deep_gemm=dg):
             y = mega_moe_sm90.run_sm90_mega_routed(
                 experts,
