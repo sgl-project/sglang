@@ -1439,6 +1439,10 @@ class DeepseekV4AttnBackend(
         low_ratio_topk_selector = TopKSelector(
             self.dsa_topk_backend, device=self.device
         )
+        # V4.1 maps torch to sgl-kernel for low-ratio selections on CUDA.
+        self.low_ratio_topk_backend = (
+            low_ratio_topk_selector.backend if _is_cuda else self.dsa_topk_backend
+        )
         self.prefill_candidates, self.decode_candidates = make_candidate_indexer(
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
@@ -1691,12 +1695,17 @@ class DeepseekV4AttnBackend(
             )
         else:
             raise ValueError(f"Unsupported indexer {compress_ratio = }")
+        topk_backend = (
+            self.dsa_topk_backend
+            if compress_ratio == 4
+            else self.low_ratio_topk_backend
+        )
         return PagedIndexerMetadata(
             page_size=self.page_size,
             compressed_page_size=index_page_size or self.page_size // compress_ratio,
             page_table=page_table,
             compressed_seq_lens=c_seq_lens,
-            use_topk_v2=self.dsa_topk_backend.should_use_topk_v2() and not _is_xpu,
+            use_topk_v2=topk_backend.should_use_topk_v2() and not _is_xpu,
             # The SM120 FP4 kernel schedules split_kv=128, while the generic
             # JIT metadata planner encodes split_kv=256.
             force_deep_gemm_metadata=(
