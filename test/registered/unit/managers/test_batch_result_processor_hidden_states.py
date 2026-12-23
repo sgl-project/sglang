@@ -307,6 +307,46 @@ def _process_prefill(processor, batch, result):
 
 
 class TestPrefillHiddenStateOffsets(CustomTestCase):
+    def test_mixed_decode_keeps_one_vector_per_token(self):
+        for mode, capture, request in (
+            ("full", CaptureHiddenMode.FULL, True),
+            ("full", CaptureHiddenMode.FULL, "last"),
+            ("last", CaptureHiddenMode.LAST, "last"),
+        ):
+            with self.subTest(mode=mode, request=request):
+                # All rows have one input token. Only the first is a prompt.
+                prompt = _PrefillReq(rid="prompt", return_hidden_states=request)
+                skipped = _PrefillReq(rid="skipped", return_hidden_states=False)
+                decode = _PrefillReq(rid="decode", return_hidden_states=request)
+                decode.hidden_states = (
+                    [[[1.0, 2.0]]] if request is True else [[1.0, 2.0]]
+                )
+                for req in (skipped, decode):
+                    req.output_ids = [1]
+                    req.finished_len = None
+                    req.kv = SimpleNamespace(mamba_ping_pong_track_buffer=None)
+                batch, result = _prefill_batch_and_result(
+                    [prompt, skipped, decode],
+                    capture,
+                    torch.tensor([[3.0, 4.0], [5.0, 6.0], [7.0, 8.0]]),
+                    chunked_req=None,
+                    next_tokens=[2, 3, 4],
+                )
+                batch.forward_mode = ForwardMode.MIXED
+                batch.decoding_reqs = [skipped, decode]
+                batch.spec_algorithm = SimpleNamespace(is_none=lambda: True)
+                result.extend_input_len_per_req = [1, 1, 1]
+
+                _process_prefill(_make_processor(self, mode), batch, result)
+
+                self.assertEqual(skipped.hidden_states, [])
+                if request is True:
+                    self.assertEqual(prompt.hidden_states, [[[3.0, 4.0]]])
+                    self.assertEqual(decode.hidden_states, [[[1.0, 2.0]], [7.0, 8.0]])
+                else:
+                    self.assertEqual(prompt.hidden_states, [[3.0, 4.0]])
+                    self.assertEqual(decode.hidden_states, [[7.0, 8.0]])
+
     def test_active_middle_chunk_advances_before_new_last_request(self):
         cases = _prefill_cases()
 
