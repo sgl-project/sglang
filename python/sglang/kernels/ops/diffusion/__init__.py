@@ -52,8 +52,12 @@ _EXPORTS: dict[str, str] = {
     "load_extension_with_recovery": "sglang.srt.utils.cpp_extension_loader",
     # Normalization: RMSNorm / LayerNorm / GroupNorm and their fused epilogues
     "can_defer_flux2_gated_residual": "norm.flux2_gated_resnorm_jit",
+    "can_defer_qwen21_gated_residual": "norm.flux2_gated_resnorm_jit",
     "can_use_flux2_gated_resnorm": "norm.flux2_gated_resnorm_jit",
+    "can_use_qwen21_gated_resnorm": "norm.flux2_gated_resnorm_jit",
     "flux2_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
+    "qwen21_gated_resnorm_output_only_raw": "norm.flux2_gated_resnorm_jit",
+    "qwen21_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
     "can_use_fused_scale_residual_norm_scale_shift_sycl": "norm.scale_residual_norm_scale_shift_sycl",
     "can_use_fused_scale_residual_norm_scale_shift_triton": "norm.scale_residual_norm_scale_shift_triton",
     "flydsl_norm_supports": "norm.fused_residual_norm_flydsl",
@@ -199,6 +203,8 @@ _EXPORTS: dict[str, str] = {
     "fused_rope_rotate_half_bitexact": "rope.rope_rotate_half_bitexact",
     "can_use_flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
     "flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
+    "can_use_cosmos3_lidar_qknorm_rope_pad": "rope.cosmos3_lidar_qkv_triton",
+    "cosmos3_lidar_qknorm_rope_pad": "rope.cosmos3_lidar_qkv_triton",
     "fused_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_relu_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_inplace_helios_qk_rope": "rope.helios_qk_rope_jit",
@@ -259,6 +265,7 @@ _EXPORTS: dict[str, str] = {
     "copy_head_groups": "layout.head_group_copy_triton",
     "prebuild_copy_head_groups": "layout.head_group_copy_triton",
     "fused_qknorm_rope_out_of_place": "rope.qknorm_rope_jit",
+    "fused_qknorm_rope_out_of_place_qkv": "rope.qknorm_rope_jit",
     "vdn_delta_factors": "attention.vdn_delta_factors_jit",
     "can_use_vdn_delta_factors": "attention.vdn_delta_factors_jit",
     "vdn_temporal_conv_act": "attention.vdn_linear_branch_triton",
@@ -538,6 +545,7 @@ for _op, _symbol in (
     _register(_symbol, KernelBackend.JIT, op=_op)
 _register("fused_complex_rope", KernelBackend.TRITON, op="complex_rope")
 _register("hunyuan_qkv_rope_pack", KernelBackend.TRITON)
+_register("cosmos3_lidar_qknorm_rope_pad", KernelBackend.TRITON)
 _register("joint_qkv_cat", KernelBackend.TRITON)
 _register("fused_silu_mul_bitexact", KernelBackend.TRITON, op="silu_mul")
 _register("fused_silu_temporal_pad", KernelBackend.KDA, op="silu_temporal_pad")
@@ -552,6 +560,7 @@ _register("_attn_fwd", KernelBackend.TRITON, op="sparse_linear_attn_fwd")
 _register("fused_bigdn_func", KernelBackend.TRITON, op="bigdn")
 for _symbol in (
     "fused_qknorm_rope_out_of_place",
+    "fused_qknorm_rope_out_of_place_qkv",
     "qknorm_complex_rope_cuda",
     "qknorm_complex_rope_pack_",
     "channel_rmsnorm_finish_silu",
@@ -559,6 +568,12 @@ for _symbol in (
     "bias_residual_add",
 ):
     _register(_symbol, KernelBackend.JIT)
+_register("qwen21_gated_resnorm_raw", KernelBackend.JIT, op="qwen21_gated_resnorm")
+_register(
+    "qwen21_gated_resnorm_output_only_raw",
+    KernelBackend.JIT,
+    op="qwen21_gated_resnorm_output_only",
+)
 _register("pixel_norm_silu", KernelBackend.TRITON)
 _register("vdn_delta_factors", KernelBackend.JIT)
 for _symbol in (
