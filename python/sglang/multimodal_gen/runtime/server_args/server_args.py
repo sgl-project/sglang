@@ -1583,9 +1583,9 @@ class ServerArgs(DisaggServerArgsMixin):
             if role is None:
                 normalized[component_name] = backend_name
             else:
-                normalized_roles.setdefault(component_name, {})[role.value] = (
-                    backend_name
-                )
+                normalized_roles.setdefault(component_name, {})[
+                    role.value
+                ] = backend_name
         return normalized, normalized_roles
 
     @staticmethod
@@ -4709,8 +4709,30 @@ class ServerArgs(DisaggServerArgsMixin):
             raise ValueError(
                 "action_fleet_scheduling_policy must be one of: fifo, edf, buffer_aware"
             )
-        if self.action_fleet_initial_gpu_time_ms <= 0:
-            raise ValueError("action_fleet_initial_gpu_time_ms must be > 0")
+        if (
+            not math.isfinite(self.action_fleet_initial_gpu_time_ms)
+            or self.action_fleet_initial_gpu_time_ms <= 0
+        ):
+            raise ValueError(
+                "action_fleet_initial_gpu_time_ms must be positive and finite"
+            )
+        if (
+            self.action_fleet_drop_expired
+            and self.action_fleet_scheduling_policy == "fifo"
+        ):
+            raise ValueError(
+                "action_fleet_drop_expired requires action_fleet_scheduling_policy "
+                "set to 'edf' or 'buffer_aware'"
+            )
+        if (
+            self.action_fleet_scheduling_policy != "fifo"
+            and self.pipeline_config is not None
+            and getattr(self.pipeline_config, "enable_segmented_actions", False)
+        ):
+            raise ValueError(
+                "action_fleet_scheduling_policy cannot be combined with "
+                "enable_segmented_actions=True"
+            )
 
     def _set_default_attention_backend(self) -> None:
         """Configure ROCm defaults when users do not specify an attention backend."""

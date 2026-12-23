@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
-import dataclasses
 import math
 from collections.abc import Callable, Sequence
 from typing import Literal
+
+import msgspec
 
 from sglang.multimodal_gen.runtime.vla.fleet_scheduler.predictor import GpuTimePredictor
 
@@ -18,8 +19,7 @@ VALID_FLEET_POLICIES: tuple[ActionFleetSchedulingPolicy, ...] = (
 )
 
 
-@dataclasses.dataclass(frozen=True)
-class ActionFleetSchedulerConfig:
+class ActionFleetSchedulerConfig(msgspec.Struct, frozen=True):
     """Configuration for multi-robot action fleet scheduling."""
 
     policy: ActionFleetSchedulingPolicy = "fifo"
@@ -42,8 +42,7 @@ class ActionFleetSchedulerConfig:
             raise ValueError(f"ema_alpha must be in (0, 1], got {self.ema_alpha!r}")
 
 
-@dataclasses.dataclass(frozen=True)
-class FleetCandidate:
+class FleetCandidate(msgspec.Struct, frozen=True):
     """Normalized scheduler view of one queued action request."""
 
     queue_index: int
@@ -73,8 +72,7 @@ class FleetCandidate:
         return min(limits) if limits else math.inf
 
 
-@dataclasses.dataclass(frozen=True)
-class FleetDispatchDecision:
+class FleetDispatchDecision(msgspec.Struct, frozen=True):
     """Pure dispatch decision over the waiting window before the next barrier."""
 
     selected_indices: tuple[int, ...]
@@ -184,15 +182,23 @@ def select_fleet_batch(
             if can_admit is not None and not can_admit(selected_qidx, cand.queue_index):
                 continue
             # Under buffer_aware, do not let batch growth push a feasible head
-            # robot into underrun when a smaller batch still finishes in time.
-            if (
-                policy == "buffer_aware"
-                and math.isfinite(head_rem_ms)
-                and head_rem_ms >= head_single_gpu_ms
-            ):
+            # or feasible candidate into underrun when a smaller batch finishes in time.
+            if policy == "buffer_aware":
                 next_steps = max(c.num_inference_steps for c in selected + [cand])
                 next_gpu_ms = predictor.predict_ms(len(selected) + 1, next_steps)
-                if head_rem_ms - next_gpu_ms < 0.0:
+                if (
+                    math.isfinite(head_rem_ms)
+                    and head_rem_ms >= head_single_gpu_ms
+                    and head_rem_ms - next_gpu_ms < 0.0
+                ):
+                    continue
+                cand_rem_ms = cand.remaining_budget_ms(now_s)
+                cand_single_gpu_ms = predictor.predict_ms(1, cand.num_inference_steps)
+                if (
+                    math.isfinite(cand_rem_ms)
+                    and cand_rem_ms >= cand_single_gpu_ms
+                    and cand_rem_ms - next_gpu_ms < 0.0
+                ):
                     continue
             selected.append(cand)
             selected_qidx.append(cand.queue_index)

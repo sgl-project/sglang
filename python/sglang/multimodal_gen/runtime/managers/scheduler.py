@@ -420,9 +420,11 @@ class Scheduler(
                     outputs = [outputs]
                 live_outputs = iter(outputs)
                 restored = (
-                    OutputBatch(error=str(error), cancelled=True)
-                    if error is not None
-                    else next(live_outputs)
+                    (
+                        OutputBatch(error=str(error), cancelled=True)
+                        if error is not None
+                        else next(live_outputs)
+                    )
                     for error in errors
                 )
                 return (
@@ -1720,14 +1722,18 @@ class Scheduler(
                 continue
 
             try:
-                dispatch_start = time.monotonic()
+                fleet_enabled = self._fleet_scheduler_enabled()
+                dispatch_start = time.monotonic() if fleet_enabled else 0.0
                 with maybe_record_function(
                     f"REQ {self._req_label(items)} dispatch+forward"
                 ):
                     handler_result = self._dispatch_items(items)
-                self._observe_fleet_batch_time(
-                    items, (time.monotonic() - dispatch_start) * 1000.0
-                )
+                if fleet_enabled:
+                    self._observe_fleet_batch_time(
+                        items,
+                        (time.monotonic() - dispatch_start) * 1000.0,
+                        handler_result,
+                    )
             except Exception as e:
                 logger.error(
                     f"Error executing request in scheduler event loop: {e}",

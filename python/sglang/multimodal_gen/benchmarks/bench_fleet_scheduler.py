@@ -10,10 +10,10 @@ percentiles for FIFO, EDF, and buffer-aware scheduling on identical inputs.
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import json
 import math
 
+import msgspec
 import numpy as np
 
 from sglang.multimodal_gen.runtime.vla.fleet_scheduler.policy import (
@@ -24,8 +24,7 @@ from sglang.multimodal_gen.runtime.vla.fleet_scheduler.policy import (
 from sglang.multimodal_gen.runtime.vla.fleet_scheduler.predictor import GpuTimePredictor
 
 
-@dataclasses.dataclass(frozen=True)
-class RobotJob:
+class RobotJob(msgspec.Struct, frozen=True):
     job_id: int
     robot_id: int
     arrival_s: float
@@ -155,12 +154,12 @@ def simulate_policy(
         "underruns": underruns,
         "underrun_rate_pct": round(100.0 * underruns / max(1, len(jobs)), 2),
         "dropped": dropped,
-        "p05_slack_ms": round(float(np.percentile(arr, 5)), 2)
-        if len(arr)
-        else math.nan,
-        "p50_slack_ms": round(float(np.percentile(arr, 50)), 2)
-        if len(arr)
-        else math.nan,
+        "p05_slack_ms": (
+            round(float(np.percentile(arr, 5)), 2) if len(arr) else math.nan
+        ),
+        "p50_slack_ms": (
+            round(float(np.percentile(arr, 50)), 2) if len(arr) else math.nan
+        ),
         "min_slack_ms": round(float(arr.min()), 2) if len(arr) else math.nan,
     }
 

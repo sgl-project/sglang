@@ -494,9 +494,27 @@ def _build_action_model_sampling_params(
     return sp
 
 
-def _check_deadline_supported(payload: dict[str, Any], server_args: ServerArgs) -> None:
+def _check_deadline_supported(
+    payload: dict[str, Any],
+    server_args: ServerArgs,
+    sampling_params_cls: type[SamplingParams | ActionSamplingParams],
+) -> None:
     runtime = payload.get("runtime") or {}
-    fleet_policy = getattr(server_args, "action_fleet_scheduling_policy", "fifo")
+    fleet_policy = (
+        server_args.action_fleet_scheduling_policy
+        if hasattr(server_args, "action_fleet_scheduling_policy")
+        else "fifo"
+    )
+    if issubclass(sampling_params_cls, Cosmos3SamplingParams):
+        if (
+            runtime.get("buffer_remaining_ms") is not None
+            or runtime.get("deadline_ms") is not None
+        ):
+            raise ValueError(
+                "Cosmos3 action endpoints do not support runtime.buffer_remaining_ms "
+                "or runtime.deadline_ms"
+            )
+        return
     if runtime.get("buffer_remaining_ms") is not None and fleet_policy == "fifo":
         raise ValueError(
             "runtime.buffer_remaining_ms requires --action-fleet-scheduling-policy "
@@ -520,7 +538,7 @@ def build_action_sampling_params(
     server_args: ServerArgs,
 ) -> SamplingParams | ActionSamplingParams:
     sampling_params_cls = _resolve_action_sampling_params_cls(server_args)
-    _check_deadline_supported(payload, server_args)
+    _check_deadline_supported(payload, server_args, sampling_params_cls)
     if issubclass(sampling_params_cls, ActionSamplingParams):
         return _build_action_model_sampling_params(
             payload,

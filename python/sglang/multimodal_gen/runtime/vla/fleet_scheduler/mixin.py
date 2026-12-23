@@ -26,17 +26,12 @@ class ActionFleetSchedulerMixin:
     """Opt-in multi-robot fleet scheduler across all DataType.ACTION policies."""
 
     def _init_fleet_scheduler(self) -> None:
-        policy = getattr(self.server_args, "action_fleet_scheduling_policy", "fifo")
-        drop_expired = bool(
-            getattr(self.server_args, "action_fleet_drop_expired", False)
-        )
-        initial_ms = float(
-            getattr(self.server_args, "action_fleet_initial_gpu_time_ms", 50.0)
-        )
         self._fleet_config = ActionFleetSchedulerConfig(
-            policy=policy,
-            drop_expired=drop_expired,
-            initial_gpu_time_ms=initial_ms,
+            policy=self.server_args.action_fleet_scheduling_policy,
+            drop_expired=bool(self.server_args.action_fleet_drop_expired),
+            initial_gpu_time_ms=float(
+                self.server_args.action_fleet_initial_gpu_time_ms
+            ),
         )
         self._fleet_predictor = GpuTimePredictor(
             initial_ms=self._fleet_config.initial_gpu_time_ms,
@@ -46,33 +41,35 @@ class ActionFleetSchedulerMixin:
         self._fleet_arrivals: dict[int, tuple[float, int]] = {}
 
     def _fleet_scheduler_enabled(self) -> bool:
-        config = getattr(self, "_fleet_config", None)
-        if config is None:
-            policy = getattr(self.server_args, "action_fleet_scheduling_policy", "fifo")
-            return policy != "fifo"
-        return config.policy != "fifo"
+        if hasattr(self, "_fleet_config"):
+            return self._fleet_config.policy != "fifo"
+        if hasattr(self, "server_args") and hasattr(
+            self.server_args, "action_fleet_scheduling_policy"
+        ):
+            return self.server_args.action_fleet_scheduling_policy != "fifo"
+        return False
 
     @staticmethod
     def _is_fleet_action_request(req: Any) -> bool:
         if not isinstance(req, Req) or req.is_warmup:
             return False
-        if getattr(req, "num_outputs_per_prompt", 1) != 1:
+        if req.num_outputs_per_prompt != 1:
             return False
-        sp = getattr(req, "sampling_params", None)
+        if req.realtime_session_id is not None or req.session is not None:
+            return False
+        sp = req.sampling_params
         if sp is None:
             return False
-        if getattr(sp, "data_type", None) == DataType.ACTION:
+        if sp.data_type == DataType.ACTION:
             return True
-        return "vla" in (getattr(req, "extra", None) or {})
+        return "vla" in (req.extra or {})
 
     def _fleet_queue_signature(self) -> list[tuple[Any, ...]]:
         return [
             (
                 type(req).__name__,
-                getattr(req, "request_id", None),
-                getattr(req, "num_inference_steps", None)
-                if self._is_fleet_action_request(req)
-                else None,
+                req.request_id if isinstance(req, Req) else None,
+                req.num_inference_steps if self._is_fleet_action_request(req) else None,
             )
             for _, req, _ in self.waiting_queue
         ]
@@ -82,7 +79,7 @@ class ActionFleetSchedulerMixin:
         if not q:
             return {"indices": [], "expired": [], "hold": False}
 
-        # Preserve arrival ordering across control/warmup barriers.
+        # Preserve arrival ordering across control/warmup/session barriers.
         first_req = q[0][1]
         if not self._is_fleet_action_request(first_req):
             return {"indices": [0], "expired": [], "hold": False}
@@ -96,15 +93,19 @@ class ActionFleetSchedulerMixin:
                 self._fleet_sequence += 1
             arrival_s, seq = self._fleet_arrivals[id(req)]
             sp = req.sampling_params
-            steps = max(1, int(getattr(req, "num_inference_steps", None) or 1))
+            steps = max(1, int(req.num_inference_steps or 1))
             candidates.append(
                 FleetCandidate(
                     queue_index=idx,
                     arrival_s=arrival_s,
                     sequence=seq,
                     num_inference_steps=steps,
-                    deadline_ms=getattr(sp, "deadline_ms", None),
-                    buffer_remaining_ms=getattr(sp, "buffer_remaining_ms", None),
+                    deadline_ms=sp.deadline_ms if hasattr(sp, "deadline_ms") else None,
+                    buffer_remaining_ms=(
+                        sp.buffer_remaining_ms
+                        if hasattr(sp, "buffer_remaining_ms")
+                        else None
+                    ),
                 )
             )
 
@@ -142,8 +143,8 @@ class ActionFleetSchedulerMixin:
         for identity, req, _ in entries:
             self._fleet_arrivals.pop(id(req), None)
             sp = req.sampling_params
-            buf = getattr(sp, "buffer_remaining_ms", None)
-            dl = getattr(sp, "deadline_ms", None)
+            buf = sp.buffer_remaining_ms if hasattr(sp, "buffer_remaining_ms") else None
+            dl = sp.deadline_ms if hasattr(sp, "deadline_ms") else None
             if buf is not None and (dl is None or buf <= dl):
                 msg = f"Action buffer of {buf:g} ms expired before launch"
             elif dl is not None:
@@ -158,32 +159,65 @@ class ActionFleetSchedulerMixin:
                     "ZMQ error returning expired fleet action request: %s", exc
                 )
 
+    def _broadcast_fleet_packet(self, packet: dict[str, Any] | None) -> dict[str, Any]:
+        # Follow the exact replica-internal sp/cfg/tp/pp relay used by recv_reqs.
+        if self.server_args.sp_degree != 1:
+            packet = broadcast_pyobj(
+                packet,
+                self.worker.sp_group.rank,
+                self.worker.sp_cpu_group,
+                src=self.worker.sp_group.ranks[0],
+            )
+        if self.server_args.enable_cfg_parallel:
+            packet = broadcast_pyobj(
+                packet,
+                self.worker.cfg_group.rank,
+                self.worker.cfg_cpu_group,
+                src=self.worker.cfg_group.ranks[0],
+            )
+        if self.server_args.tp_size > 1:
+            packet = broadcast_pyobj(
+                packet,
+                self.worker.tp_group.rank,
+                self.worker.tp_cpu_group,
+                src=self.worker.tp_group.ranks[0],
+            )
+        if self.server_args.pp_size > 1:
+            packet = broadcast_pyobj(
+                packet,
+                self.worker.pp_group.rank,
+                self.worker.pp_cpu_group,
+                src=self.worker.pp_group.ranks[0],
+            )
+        assert packet is not None
+        return packet
+
+    def _is_fleet_replica_leader(self) -> bool:
+        multi_rank = (
+            self.server_args.sp_degree != 1
+            or self.server_args.enable_cfg_parallel
+            or self.server_args.tp_size > 1
+            or self.server_args.pp_size > 1
+        )
+        if not multi_rank:
+            return True
+        return self.receiver is not None
+
     def _get_next_fleet_action_batch(self) -> list[tuple[bytes | None, Any]] | None:
         if not self.waiting_queue:
             return None
-        rank = (
-            self.worker.tp_group.rank
-            if getattr(self, "worker", None) is not None
-            else 0
-        )
-        packet = None
-        if rank == 0:
+        packet: dict[str, Any] | None = None
+        if self._is_fleet_replica_leader():
             try:
                 packet = self._select_fleet_packet()
                 packet["signature"] = self._fleet_queue_signature()
             except Exception as exc:
                 packet = {"error": str(exc)}
-        if getattr(self.server_args, "tp_size", 1) > 1:
-            packet = broadcast_pyobj(
-                packet,
-                rank,
-                self.worker.tp_cpu_group,
-                src=self.worker.tp_group.ranks[0],
-            )
+        packet = self._broadcast_fleet_packet(packet)
         if "error" in packet:
             raise RuntimeError(packet["error"])
         if packet["signature"] != self._fleet_queue_signature():
-            raise RuntimeError("Fleet action queue differs between TP ranks")
+            raise RuntimeError("Fleet action queue differs between parallel ranks")
 
         expired = [self.waiting_queue[i] for i in packet["expired"]]
         selected = [
@@ -224,15 +258,23 @@ class ActionFleetSchedulerMixin:
         return selected
 
     def _observe_fleet_batch_time(
-        self, items: list[tuple[bytes | None, Any]], elapsed_ms: float
+        self,
+        items: list[tuple[bytes | None, Any]],
+        elapsed_ms: float,
+        handler_result: Any,
     ) -> None:
-        predictor = getattr(self, "_fleet_predictor", None)
-        if predictor is None or not items:
+        if not self._fleet_scheduler_enabled() or not items:
+            return
+        if not isinstance(handler_result, OutputBatch):
+            return
+        if (
+            handler_result.error is not None
+            or handler_result.cancelled
+            or handler_result.deadline_expired
+        ):
             return
         reqs = [req for _, req in items if self._is_fleet_action_request(req)]
         if len(reqs) != len(items):
             return
-        steps = max(
-            1, max(int(getattr(req, "num_inference_steps", None) or 1) for req in reqs)
-        )
-        predictor.observe(len(reqs), steps, elapsed_ms)
+        steps = max(1, max(int(req.num_inference_steps or 1) for req in reqs))
+        self._fleet_predictor.observe(len(reqs), steps, elapsed_ms)

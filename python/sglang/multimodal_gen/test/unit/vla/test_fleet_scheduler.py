@@ -9,14 +9,21 @@ from types import SimpleNamespace
 import pytest
 
 import sglang.multimodal_gen.runtime.vla.fleet_scheduler.mixin as mixin_mod
+from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import Cosmos3Config
+from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
 from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (
+    build_action_sampling_params,
+)
 from sglang.multimodal_gen.runtime.managers.scheduler import (
     Scheduler as ProductionScheduler,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     BatchMetricsWindow,
+    OutputBatch,
 )
+from sglang.multimodal_gen.runtime.server_args.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.vla.fleet_scheduler import (
     ActionFleetSchedulerConfig,
     ActionFleetSchedulerMixin,
@@ -41,6 +48,8 @@ class FakeActionReq:
         self.num_inference_steps = steps
         self.num_outputs_per_prompt = 1
         self.is_warmup = False
+        self.realtime_session_id = None
+        self.session = None
         self.signature = signature
         self.reject = reject
         self.extra = {"vla": {}}
@@ -63,6 +72,12 @@ class FakeFleetScheduler(ActionFleetSchedulerMixin):
         batch_delay_ms: float = 0.0,
         rank: int = 0,
         tp_size: int = 1,
+        sp_degree: int = 1,
+        enable_cfg_parallel: bool = False,
+        pp_size: int = 1,
+        tp_ranks: list[int] | None = None,
+        sp_ranks: list[int] | None = None,
+        is_leader: bool | None = None,
     ) -> None:
         self.waiting_queue = deque((b"client", req, ts) for req, ts in rows)
         self.server_args = SimpleNamespace(
@@ -70,10 +85,27 @@ class FakeFleetScheduler(ActionFleetSchedulerMixin):
             action_fleet_drop_expired=drop_expired,
             action_fleet_initial_gpu_time_ms=initial_gpu_time_ms,
             tp_size=tp_size,
+            sp_degree=sp_degree,
+            enable_cfg_parallel=enable_cfg_parallel,
+            pp_size=pp_size,
         )
+        t_ranks = tp_ranks if tp_ranks is not None else list(range(tp_size))
+        s_ranks = sp_ranks if sp_ranks is not None else list(range(sp_degree))
+        leader = (
+            (rank == t_ranks[0] and rank == s_ranks[0])
+            if is_leader is None
+            else is_leader
+        )
+        self.receiver = object() if leader else None
         self.worker = SimpleNamespace(
-            tp_group=SimpleNamespace(rank=rank, ranks=list(range(tp_size))),
+            tp_group=SimpleNamespace(rank=rank, ranks=t_ranks),
             tp_cpu_group=None,
+            sp_group=SimpleNamespace(rank=rank, ranks=s_ranks),
+            sp_cpu_group=None,
+            cfg_group=SimpleNamespace(rank=rank, ranks=[0]),
+            cfg_cpu_group=None,
+            pp_group=SimpleNamespace(rank=rank, ranks=[0]),
+            pp_cpu_group=None,
         )
         self._batching_max_size = max_batch_size
         self._batching_delay_s = batch_delay_ms / 1000.0
@@ -355,7 +387,7 @@ def test_mixin_tp_broadcast_and_queue_mismatch(monkeypatch: pytest.MonkeyPatch) 
     captured: list[dict] = []
 
     def fake_broadcast(value, rank, group, src):
-        if rank == 0:
+        if rank == src:
             captured.append(value)
         return captured[-1]
 
@@ -385,8 +417,177 @@ def test_mixin_tp_broadcast_and_queue_mismatch(monkeypatch: pytest.MonkeyPatch) 
     s_bad = FakeFleetScheduler(
         [(FakeActionReq("other"), 9.9)], rank=1, tp_size=2, max_batch_size=1
     )
-    with pytest.raises(RuntimeError, match="differs between TP ranks"):
+    with pytest.raises(RuntimeError, match="differs between parallel ranks"):
         s_bad._get_next_fleet_action_batch()
+
+
+def test_mixin_dp_replica_with_nonzero_global_rank_and_sp_broadcast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[dict] = []
+
+    def fake_broadcast(value, rank, group, src):
+        if rank == src:
+            captured.append(value)
+        return captured[-1]
+
+    monkeypatch.setattr(mixin_mod, "broadcast_pyobj", fake_broadcast)
+
+    # DP replica 1 owns global ranks [2, 3] with sp_degree=2; rank 2 is replica leader.
+    s2 = FakeFleetScheduler(
+        [
+            (FakeActionReq("a", buffer_remaining_ms=300.0), 9.9),
+            (FakeActionReq("b", buffer_remaining_ms=150.0), 9.9),
+        ],
+        rank=2,
+        sp_degree=2,
+        sp_ranks=[2, 3],
+        tp_ranks=[2],
+        is_leader=True,
+        max_batch_size=1,
+    )
+    s3 = FakeFleetScheduler(
+        [
+            (FakeActionReq("a", buffer_remaining_ms=300.0), 9.9),
+            (FakeActionReq("b", buffer_remaining_ms=150.0), 9.9),
+        ],
+        rank=3,
+        sp_degree=2,
+        sp_ranks=[2, 3],
+        tp_ranks=[3],
+        is_leader=False,
+        max_batch_size=1,
+    )
+    b2 = s2._get_next_fleet_action_batch()
+    b3 = s3._get_next_fleet_action_batch()
+    assert [r.request_id for _, r in b2] == ["b"]
+    assert [r.request_id for _, r in b3] == ["b"]
+
+
+def test_mixin_excludes_stateful_sessions_and_ignores_failed_timings() -> None:
+    session_req = FakeActionReq("sess", buffer_remaining_ms=400.0)
+    session_req.realtime_session_id = "rt-1"
+    urgent = FakeActionReq("urgent", buffer_remaining_ms=120.0)
+    sched = FakeFleetScheduler(
+        [(session_req, 9.9), (urgent, 9.95)],
+        policy="buffer_aware",
+        max_batch_size=1,
+    )
+    # Stateful session request acts as a barrier and is not reordered past.
+    batch = sched._get_next_fleet_action_batch()
+    assert [r.request_id for _, r in batch] == ["sess"]
+
+    # Errors, cancellations, and non-OutputBatch deferred returns do not update predictor.
+    req = FakeActionReq("r", steps=4)
+    sched._observe_fleet_batch_time([(b"c", req)], 5.0, OutputBatch(error="boom"))
+    sched._observe_fleet_batch_time([(b"c", req)], 5.0, OutputBatch(cancelled=True))
+    sched._observe_fleet_batch_time([(b"c", req)], 5.0, object())
+    assert sched._fleet_predictor.bucket_count(1, 4) == 0
+
+    sched._observe_fleet_batch_time([(b"c", req)], 32.0, OutputBatch())
+    assert sched._fleet_predictor.bucket_count(1, 4) == 1
+
+    # Default fifo skips predictor updates entirely.
+    fifo_sched = FakeFleetScheduler([], policy="fifo", max_batch_size=1)
+    fifo_sched._observe_fleet_batch_time([(b"c", req)], 32.0, OutputBatch())
+    assert fifo_sched._fleet_predictor.bucket_count(1, 4) == 0
+
+
+def test_buffer_aware_batch_growth_protects_candidate_slack() -> None:
+    pred = GpuTimePredictor(initial_ms=50.0, batch_slope=0.5)
+    pred.observe(1, 10, 50.0)
+    # Batch size 2 with 10 steps predicts 75ms.
+    # Head has 120ms buffer (slack 70ms -> survives 75ms batch),
+    # Candidate has 60ms buffer (feasible alone at 50ms, but underruns at 75ms).
+    cands = [
+        FleetCandidate(
+            0,
+            arrival_s=10.0,
+            sequence=0,
+            num_inference_steps=10,
+            buffer_remaining_ms=60.0,
+        ),
+        FleetCandidate(
+            1,
+            arrival_s=10.0,
+            sequence=1,
+            num_inference_steps=10,
+            buffer_remaining_ms=120.0,
+        ),
+    ]
+    # Note: cand 0 has tighter slack (10ms) so it is head; let's make head feasible at 75ms
+    # and cand 1 feasible at 50ms (2-step = 10ms) but pushed into underrun by 10-step batch (75ms)!
+    pred.observe(1, 2, 10.0)
+    cands = [
+        FleetCandidate(
+            0,
+            arrival_s=10.0,
+            sequence=0,
+            num_inference_steps=10,
+            buffer_remaining_ms=80.0,
+        ),
+        FleetCandidate(
+            1,
+            arrival_s=10.0,
+            sequence=1,
+            num_inference_steps=2,
+            buffer_remaining_ms=45.0,
+        ),
+    ]
+    dec = select_fleet_batch(
+        cands,
+        now_s=10.0,
+        policy="buffer_aware",
+        predictor=pred,
+        dynamic_batching_enabled=True,
+        max_batch_size=4,
+        can_batch=lambda i, j: True,
+    )
+    # Head (0, slack=30ms) runs alone rather than pulling cand 1 (rem=45ms < 75ms batch) into underrun.
+    assert dec.selected_indices == (0,)
+
+
+def test_server_args_and_protocol_fleet_wiring_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sglang.multimodal_gen.runtime.entrypoints.action.protocol as protocol_mod
+    from sglang.multimodal_gen.configs.sample.cosmos3 import Cosmos3SamplingParams
+
+    args = ServerArgs(model_path="lerobot/pi05_base")
+    args.action_fleet_initial_gpu_time_ms = float("nan")
+    with pytest.raises(ValueError, match="positive and finite"):
+        args._validate_batching()
+
+    args = ServerArgs(model_path="lerobot/pi05_base")
+    args.action_fleet_drop_expired = True
+    args.action_fleet_scheduling_policy = "fifo"
+    with pytest.raises(ValueError, match="action_fleet_drop_expired"):
+        args._validate_batching()
+
+    args = ServerArgs(
+        model_path="lerobot/pi05_base",
+        pipeline_config=Pi05PipelineConfig(enable_segmented_actions=True),
+    )
+    args.action_fleet_scheduling_policy = "buffer_aware"
+    with pytest.raises(ValueError, match="enable_segmented_actions"):
+        args._validate_batching()
+
+    monkeypatch.setattr(
+        protocol_mod,
+        "_resolve_action_sampling_params_cls",
+        lambda _args: Cosmos3SamplingParams,
+    )
+    cosmos_args = SimpleNamespace(
+        model_id=None,
+        model_path="cosmos3-local",
+        pipeline_config=Cosmos3Config(),
+        action_fleet_scheduling_policy="buffer_aware",
+    )
+    with pytest.raises(ValueError, match="Cosmos3"):
+        build_action_sampling_params(
+            {"runtime": {"buffer_remaining_ms": 100.0}},
+            cosmos_args,  # type: ignore[arg-type]
+        )
 
 
 def test_action_sampling_params_validates_buffer_remaining_ms() -> None:
