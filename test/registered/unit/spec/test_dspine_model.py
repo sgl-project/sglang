@@ -361,6 +361,18 @@ class TestDSpineModel(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "matching target head and draft TP"):
             model.prepare_refinement(head, tp_group=group)
 
+    def test_npu_head_format_checked_before_reusing_cached_head(self):
+        model = draft()
+        with (
+            patch.object(nn.Parameter, "device", SimpleNamespace(type="npu")),
+            patch.object(torch.ops.npu, "get_npu_format", create=True) as get_format,
+        ):
+            get_format.return_value = 2  # ND
+            model.prepare_refinement(model.lm_head)
+            get_format.return_value = 29  # FRACTAL_NZ
+            with self.assertRaisesRegex(ValueError, "ND format"):
+                model.prepare_refinement(model.lm_head)
+
     def test_padded_head_must_cover_exact_logical_vocabulary(self):
         model = draft()
         padded_head = nn.Linear(8, 16, bias=False)

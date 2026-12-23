@@ -859,12 +859,12 @@ checkpoints directly; the external `sglang-dspine` plugin is not required.
 
 `DSPINE` selects the DFlash runtime with the DSpine model and refinement head.
 The scheduler, context KV cache, overlap execution, graph sampler, and rejection
-sampling remain on the existing DFlash path. Sampled proposals publish their
+sampling remain on the existing DFlash path. On CUDA, sampled proposals publish their
 realized conditional probabilities to verification, including mixed greedy and
 sampled batches. With TP, ranks share the prefill anchor, proposal uniforms,
 and sampled accept length and bonus token used to commit target state.
 
-The initial implementation supports NVIDIA CUDA on Linux, Qwen3 draft
+DSpine supports NVIDIA CUDA and Huawei Ascend NPU on Linux with Qwen3 draft
 backbones and a full-vocabulary BF16/FP32 target output head. Tensor
 parallelism supports `--tp-size 1` and larger values compatible with the target
 and draft model dimensions. With TP, each output-head shard must contain at
@@ -887,9 +887,14 @@ sglang serve \
   --max-running-requests 32
 ```
 
-The bridge uses fused CUDA kernels on BF16 inputs and a Torch reference path
-otherwise. Final refinement keeps the sender states implicit in rank space;
-its FP32 weights and Gram matrix are prepared once before graph capture.
+On Ascend, replace `--attention-backend flashinfer --page-size 1` with
+`--attention-backend ascend` and use an ND-format target output head.
+Proposal and verification are greedy
+on NPU. Set `temperature=0` and `top_k=1` in requests.
+
+The bridge uses fused CUDA kernels on BF16 inputs and PyTorch otherwise.
+CUDA refinement keeps sender states implicit in rank space. Ascend computes
+refined states in FP32 tiles with fixed shapes for ACLGraph capture.
 Same-shape draft weight reloads refresh these buffers in place.
 
 To validate a deployment, run the CPU numerical/configuration tests and the

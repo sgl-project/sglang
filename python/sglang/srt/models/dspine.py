@@ -159,6 +159,12 @@ class DSpineDraftModel(DFlashDraftModel):
     @torch.no_grad()
     def prepare_refinement(self, lm_head, *, tp_group=None):
         weight = getattr(lm_head, "weight", None)
+        if weight is not None and weight.device.type == "npu":
+            from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
+
+            # Refinement gathers individual vocabulary rows from the target head.
+            if torch.ops.npu.get_npu_format(weight) != NPUACLFormat.ACL_FORMAT_ND:
+                raise ValueError("DSPINE requires lm_head.weight in ND format on NPU")
         vocab_size = int(self.config.vocab_size)
         hidden_size = int(self.config.hidden_size)
         logical_vocab_size = getattr(lm_head, "org_vocab_size", None)

@@ -2306,7 +2306,7 @@ class CandidateSelector(nn.Module):
         """Walk one path, with q over the K candidates for the verify. greedy_mask
         rows take the argmax, selected rather than branched, so one captured graph
         serves greedy and sampling batches alike."""
-        if scores.is_cuda:
+        if scores.device.type == "cuda":
             return selector_walk_triton(
                 candidate_ids=candidate_ids,
                 scores=scores,
@@ -2350,9 +2350,10 @@ class CandidateSelector(nn.Module):
         q_rows = torch.cat((initial_probs.unsqueeze(1), realized_rows), dim=1)
         # Greedy rows walk the argmax, so their q is the point mass there, not
         # the temperature-1 softmax above. The triton walk stores the same.
-        q_rows = torch.where(
-            greedy_mask[:, None, None], F.one_hot(path_indices, top_k).float(), q_rows
+        greedy_rows = torch.zeros_like(q_rows).scatter_(
+            -1, path_indices.unsqueeze(-1), 1.0
         )
+        q_rows = torch.where(greedy_mask[:, None, None], greedy_rows, q_rows)
         return tokens, q_rows
 
 

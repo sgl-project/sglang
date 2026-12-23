@@ -467,7 +467,7 @@ class _SelectorDraftSampler:
         # captured graph.
         self.temperatures = torch.ones((max_bs,), dtype=torch.float32, device=device)
         self.greedy_mask = torch.ones((max_bs,), dtype=torch.bool, device=device)
-        self.uniforms = torch.empty((max_bs, gamma), dtype=torch.float32, device=device)
+        self.uniforms = torch.zeros((max_bs, gamma), dtype=torch.float32, device=device)
         self.candidate_out = torch.empty(
             (max_bs, gamma, top_k), dtype=torch.int64, device=device
         )
@@ -517,11 +517,14 @@ class _SelectorDraftSampler:
             )
             return
         candidate_ids, scores = _selector_lattice(self.draft_model, hs, block_ids[:, 0])
-        # In-graph philox draw: each replay advances the generator and redraws.
+        # Greedy-only backends need no RNG in the captured graph.
+        uniforms = self.uniforms[:bs]
+        if self.sampling_enabled:
+            uniforms.uniform_()
         tokens, q_rows = self.selector.sample_path(
             candidate_ids=candidate_ids,
             scores=scores,
-            uniforms=self.uniforms[:bs].uniform_(),
+            uniforms=uniforms,
             temperatures=self.temperatures[:bs],
             greedy_mask=self.greedy_mask[:bs],
         )
@@ -772,8 +775,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             from sglang.srt.arg_groups.model_override_base import resolved_view
             from sglang.srt.configs.dspine import validate_dspine_runtime
 
-            if not is_cuda():
-                raise ValueError("DSPINE currently requires NVIDIA CUDA")
+            if not (is_cuda() or _is_npu):
+                raise ValueError("DSPINE requires NVIDIA CUDA or Ascend NPU")
             validate_dspine_runtime(resolved_view(server_args), self.draft_model.config)
             # Keep the prefill anchor and sampled commit identical across TP.
             # They draw independently of the proposal walk's shared uniforms.

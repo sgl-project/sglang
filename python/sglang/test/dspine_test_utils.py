@@ -55,12 +55,15 @@ def check_refinement_with_nearly_cancelled_residual(test_case, device):
                 return normalized @ head.T
 
             torch.testing.assert_close(score(), reference(), atol=2e-5, rtol=2e-5)
-            if device == "cuda":
+            if device in ("cuda", "npu"):
                 for _ in range(3):
                     score()
-                torch.cuda.synchronize()
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
+                backend = torch.npu if device == "npu" else torch.cuda
+                backend.synchronize()
+                graph = (
+                    torch.npu.NPUGraph() if device == "npu" else torch.cuda.CUDAGraph()
+                )
+                with backend.graph(graph):
                     captured = score()
                 # Change the same buffers to a well-conditioned state and
                 # replay both directions to exercise the device-side branch.
