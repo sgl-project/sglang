@@ -78,19 +78,19 @@ class TestUnifiedAttentionPaths(CustomTestCase):
     def _backend(
         self, *, arch="gfx950", model="muse_spark_text", draft_topk=1, **attrs
     ):
-        backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
-        backend.use_mla = False
-        backend.use_triton_unified_attention = True
-        backend.use_sliding_window_kv_pool = True
-        backend.kv_cache_is_vectorized_5d = False
-        backend.topk = 1
-        backend.head_dim = 64
-        backend.num_head = 16
-        backend.num_kv_head = 2
-        backend.page_size = 16
-        backend.needs_cpu_seq_lens = True
-        for name, value in attrs.items():
-            setattr(backend, name, value)
+        backend = SimpleNamespace(
+            use_mla=False,
+            use_triton_unified_attention=True,
+            use_sliding_window_kv_pool=True,
+            kv_cache_is_vectorized_5d=False,
+            topk=1,
+            head_dim=64,
+            num_head=16,
+            num_kv_head=2,
+            page_size=16,
+            needs_cpu_seq_lens=True,
+        )
+        vars(backend).update(attrs)
         runner = SimpleNamespace(
             model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model))
         )
@@ -107,7 +107,9 @@ class TestUnifiedAttentionPaths(CustomTestCase):
                 aiter_backend, "is_gfx1250_supported", return_value=arch == "gfx1250"
             ),
         ):
-            backend._init_unified_attention_paths(runner)
+            aiter_backend.AiterAttnBackend._init_unified_attention_paths(
+                backend, runner
+            )
         return backend
 
     def test_draft_uses_configured_topk(self):
