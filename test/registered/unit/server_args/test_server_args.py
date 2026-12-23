@@ -1200,6 +1200,9 @@ class TestPrepareServerArgs(CustomTestCase):
             ({"enable-lean-attention": False}, [], None),
             ({"enable-lean-attention": True}, [], True),
             ({"enable-lean-attention": True}, ["--no-enable-lean-attention"], False),
+            ({"no-enable-lean-attention": True}, [], False),
+            ({"no-enable-lean-attention": False}, [], None),
+            ({"no-enable-lean-attention": True}, ["--enable-lean-attention"], True),
         ):
             with self.subTest(config=config, flags=flags):
                 flags = merger._convert_config_to_args(config) + flags
