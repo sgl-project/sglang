@@ -227,7 +227,7 @@ def render_cards(posts: list[BlogPost]) -> str:
                 '            margin: "auto 0 0",',
                 '            paddingTop: "0.55rem",',
                 '            fontSize: "0.85rem",',
-                "            opacity: 0.75,",
+                "            opacity: 0.86,",
                 "          }}",
                 "        >",
                 f"          {{{json.dumps(post.date)}}}",

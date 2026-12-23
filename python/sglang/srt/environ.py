@@ -1203,6 +1203,25 @@ class Envs:
     # gfx950 ROCm Muse Spark: FP32 MoE router logits outside the shared router + pooler front run the vendored
     # tlx.ops.router_gemm (plain Triton) on an [E, K] copy of each router weight, 8 MiB per MoE layer.
     SGLANG_USE_TLX_ROUTER_GEMM = EnvBool(False)
+    # gfx950 ROCm Muse Spark fused split-K projections (SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK): the GEMM main loop on
+    # TLX direct-to-LDS loads; =0 runs the Triton tl.dot loop. Same bits either way, so this is a pure A/B switch.
+    # Falls back to Triton without TLX (uTLX or fbtriton).
+    SGLANG_USE_TLX_SPLITK_LOOP = EnvBool(True)
+    # gfx950 ROCm, 2/4/8-rank groups: bf16 out-of-place all-reduces up to SGLANG_TLX_ALLREDUCE_MAX_BYTES run the
+    # vendored tlx.ops one-stage all-reduce (srt/distributed/device_communicators/tlx_all_reduce.py) instead of
+    # aiter's custom all-reduce (ar_ll_gfx9 / cross_device_reduce_1stage / 2stage). Larger messages stay on aiter.
+    # Needs TLX that keeps volatile spin loops (uTLX 3.9.0.post8 or later, or fbtriton); otherwise aiter stays on.
+    SGLANG_USE_TLX_ALLREDUCE = EnvBool(False)
+    SGLANG_TLX_ALLREDUCE_MAX_BYTES = EnvInt(128 * 1024)
+    # gfx950 ROCm sequence-parallel prefill (rocm_muse_spark/sequence_parallel.py): the Ulysses all-to-alls, the expert
+    # output reduce-scatters and the token-shard all-gathers up to SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES per rank run the
+    # vendored tlx.ops collectives (kernels/ops/communication/tlx_{all_to_all,reduce_scatter,all_gather}.py) instead of
+    # RCCL / aiter. Their symmetric workspace holds SGLANG_TLX_SP_WORKSPACE_MB of input per rank (twice that
+    # allocated): 160 fits the reduce-scatter of a 16K-token chunk. Larger transfers stay on RCCL / aiter. Pulled
+    # reads are link-bound from about 8 MB per rank, where RCCL's all-gather is faster.
+    SGLANG_USE_TLX_SP_COLLECTIVES = EnvBool(False)
+    SGLANG_TLX_SP_WORKSPACE_MB = EnvInt(160)
+    SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES = EnvInt(4 << 20)
     # gfx950 ROCm Muse Spark: the same router logits feed the vendored tlx.ops.moe_routing (sigmoid top-k with the
     # correction bias), which sums router_gemm's split-K partials itself, in place of the fused routing op. Implies
     # the TLX router GEMM. Plain Triton plus TLX layouts: needs TLX (uTLX 3.9.0.post6+ or fbtriton).
@@ -2538,10 +2557,21 @@ class Envs:
     SGLANG_ROCM_MUSE_EXTEND_FP8_Q = EnvBool(True)
     # Target verify full layers on FP8 Q / K MFMA and FP8 P (the prefill FP8 path's numerics); =0 keeps exact BF16.
     SGLANG_ROCM_MUSE_VERIFY_FP8 = EnvBool(True)
+    # Target verify full layers on the vendored tlx.ops paged decode (kernels/ops/attention/muse_verify_tlx.py) ahead of
+    # the FlyDSL kernel; FP8 K / V dequantized to the MFMA type, so close to but not bitwise equal to exact BF16.
+    SGLANG_ROCM_MUSE_VERIFY_TLX = EnvBool(False)
+    # Full-layer extend (prefill) on kernels/ops/attention/muse_extend_tlx.py (TLX port of the Gluon kernel, FP8 Q / P)
+    # instead of the FlyDSL kernel; MI355X, per 16K chunk: 1.05-1.10x the FlyDSL time with a uTLX that has a wave-local
+    # warp_any (1.10-1.22x on older uTLX), same numerics to ~2e-5.
+    SGLANG_ROCM_MUSE_EXTEND_TLX = EnvBool(False)
     # DFlash context projection (fc) under a sequence-parallel Muse Spark prefill: each rank projects its token rows
     # of the packed captures and the group gathers [N, hidden] rows instead of [N, captures x hidden] (not bitwise
     # the projection of the gathered captures; draft context only).
     SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD = EnvBool(True)
+    # gfx950: the attention QKV + gate projection (1-32 rows) and the joint router / pooler front (8 and 16 rows) as
+    # one launch each, the split-K GEMM fused with its epilogue (sglang.kernels.ops.gemm.splitk_tile); bitwise equal
+    # to the two-launch path. Main loop: SGLANG_USE_TLX_SPLITK_LOOP.
+    SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK = EnvBool(True)
     # FP8-weight small-M GEMMs (activations quantized in-kernel per row and K group) for the attention QKV / O
     # projections and the MoE unpooler at decode / verify widths; =0 keeps BF16 weights.
     SGLANG_ROCM_MUSE_DENSE_FP8 = EnvBool(True)

@@ -383,6 +383,16 @@ def joint_router_pooler_topk(
         partial = gemm_a16w16(x, packed, dtype=torch.float32, skip_reduce=True)
         sk = partial.shape[0] if partial.ndim == 3 else 1
     else:
+        from sglang.kernels.ops.gemm.splitk_tile import fused_splitk_enabled
+
+        if fused_splitk_enabled(x):
+            from sglang.kernels.ops.moe.joint_router_pooler_topk_fused import (
+                joint_router_pooler_topk_fused,
+            )
+
+            return joint_router_pooler_topk_fused(
+                x, packed, bias, norm, multiplier, scale, eps, quant_out
+            )
         sk = 8
         partial = torch.empty((sk, m, 4608), device=x.device, dtype=torch.float32)
         bf16_splitk_gemm_partials(
