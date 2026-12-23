@@ -868,9 +868,20 @@ class UnifiedRadixCache(BasePrefixCache):
         ],
     )
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
+        # A failed private match can release the row, so capture eligibility
+        # before matching. The shared tree always needs its own replay tail.
+        private_key = self.decoder_swa_bounded_replay and self.session.will_lend_record(
+            params.req
+        )
         result = self.session.try_match_prefix(params)
         if result is not None:
             return result
+        if private_key:
+            end = max(
+                0, len(params.key.token_ids) - self.window_reprefill_tail_tokens()
+            )
+            if end < len(params.key):
+                params = replace(params, key=params.key[:end])
         return self._match_tree(params)
 
     def _match_tree(self, params: MatchPrefixParams) -> MatchResult:
@@ -1772,6 +1783,26 @@ class UnifiedRadixCache(BasePrefixCache):
         result = self.tree_core.dec_swa_lock_only(lock.node, lock.receipt)
         self._apply_eviction_result(result)
         lock.swa_released = True
+
+    def session_windows_cover(
+        self, kv: ReqKvInfo, lock: Optional[TreeLock], depth: int
+    ) -> bool:
+        """Check each window against its original hole and tree lock receipt."""
+        for component in self.window_slots():
+            size = self.components[component].sliding_window_size
+            start = max(0, depth - size)
+            if start < kv.cache_protected_len and (
+                lock is None
+                or lock.swa_released
+                or component in lock.receipt.skipped_lock_components
+                or component not in lock.receipt.component_lock_uuids
+            ):
+                return False
+            pool = self.window_sub_pool_of_slot(component)
+            lo = kv.window_dead_lo(self.logical_page_size)
+            if max(start, lo) < min(depth, kv.get_evicted_seqlen(pool)):
+                return False
+        return True
 
     def release_swa_prefix_lock(self, req: Req) -> None:
         """The request's window has moved past its prefix: leave the prefix's
