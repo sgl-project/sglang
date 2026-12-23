@@ -53,6 +53,11 @@ from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
     stage_pool_states,
     unstage_pool_states,
 )
+from sglang.srt.layers.attention.linear.resink import (
+    apply_gdn_resink_readout,
+    prepare_gdn_resink_plan,
+    resink_conv_has_initial_state,
+)
 from sglang.srt.layers.attention.linear.utils import (
     LinearAttnBackends,
     LinearAttnKernelBackend,
@@ -767,6 +772,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             backends, ssm_state_dtype=self.state_pool.mamba_cache.temporal.dtype
         )
         self.enable_mis = get_exec().features.enable_mis
+        self.enable_hybrid_resink = get_exec().features.enable_hybrid_resink
         self.mis_metadata: Optional[GDNMISMetadata] = None
         self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
         if not is_cpu() and not is_npu():
@@ -889,6 +895,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         supported = (
             is_cuda()
             and not self.enable_mis
+            and not self.enable_hybrid_resink
             # The track plan's h rows assume the delta-rule chunk size.
             and self.mamba_chunk_size == FLA_CHUNK_SIZE
             and all(conv.is_contiguous() for conv in mamba_cache.conv)
@@ -1452,10 +1459,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if not conv_states.is_contiguous() and not is_cpu()
             else causal_conv1d_fn
         )
-        has_initial_state = forward_batch.extend_prefix_lens > 0
-        retained = getattr(forward_batch, "retained_recurrent_state", None)
-        if retained is not None:
-            has_initial_state = has_initial_state | retained
+        has_initial_state = resink_conv_has_initial_state(
+            extend_prefix_lens=forward_batch.extend_prefix_lens,
+            retained_recurrent_state=getattr(
+                forward_batch, "retained_recurrent_state", None
+            ),
+            enable_hybrid_resink=self.enable_hybrid_resink,
+        )
         return conv_fn(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,
@@ -1631,6 +1641,19 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 dtype=torch.float32,
                 device=ssm_states.device,
             )
+        resink_plan = None
+        if self.enable_hybrid_resink and query.shape[1] > 0:
+            retained = getattr(forward_batch, "retained_recurrent_state", None)
+            if retained is not None and g is not None and beta is not None:
+                g, beta, resink_plan = prepare_gdn_resink_plan(
+                    query=query,
+                    key=key,
+                    value=value,
+                    g=g,
+                    beta=beta,
+                    query_start_loc=query_start_loc,
+                    retained_recurrent_state=retained,
+                )
         result = self.kernel_dispatcher.extend(
             q=query,
             k=key,
@@ -1657,6 +1680,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if h_track_buf is not None
             else None,
         )
+        if resink_plan is not None:
+            apply_gdn_resink_readout(result[0], resink_plan)
         return (*result, h_track_buf)
 
     def forward_extend(

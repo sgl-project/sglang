@@ -244,6 +244,10 @@ class ExecFeatures(msgspec.Struct):
         bool,
         "Enable Multi-Item Scoring optimization. Combines query and multiple items into a single sequence for efficient batch processing. Requires --attention-backend flashinfer; auto-disables CUDA graph, radix cache, and chunked prefill.",
     ] = False
+    enable_hybrid_resink: A[
+        bool,
+        "Enable opt-in ReSink-Skip boundary attention sink reconstruction for hybrid linear-attention models when prefix KV is evicted while retaining recurrent state.",
+    ] = False
 
 
 class ExecKernel(msgspec.Struct):
