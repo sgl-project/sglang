@@ -285,7 +285,6 @@ class TestMambaCapacity(unittest.TestCase):
         self.assertIsNone(req.kv.req_pool_idx)
 
         move([req], queue.retracted_queue)
-        queue._admit_preallocation = MagicMock(return_value=True)
         queue.token_to_kv_pool_allocator = SimpleNamespace(
             state=pool.state, pools_share_memory=False, window_pool_names=lambda: ()
         )

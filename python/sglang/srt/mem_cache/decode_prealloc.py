@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from enum import Enum, auto
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, Optional, Sequence, Tuple
 
 import msgspec
+import torch
 
+from sglang.srt.mem_cache.allocation import ensure_mamba_capacity
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
 from sglang.srt.mem_cache.capacity import (
     capacity_decision,
     create_prefill_budget,
+    reclaim_for_prealloc,
     shares_memory,
     windows_share_owner_memory,
 )
@@ -23,6 +27,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.runtime_context import get_disagg, get_memory
 from sglang.srt.utils import ceil_align
 
@@ -67,6 +72,15 @@ class _SeparatePoolPreallocBudget(msgspec.Struct, frozen=True):
 
 if TYPE_CHECKING:
     PreallocBudget = ChainPrefillBudget | _SeparatePoolPreallocBudget
+
+
+class ReceiveStatus(Enum):
+    READY = auto()
+    NO_ROOM = auto()
+
+
+class ReclaimShortfall(msgspec.Struct, frozen=True):
+    reason: str
 
 
 class RunningCredit(msgspec.Struct, frozen=True):
@@ -446,3 +460,128 @@ class DecodePreallocator:
             }
             or None,
         )
+
+    def alloc_tokens(self, *, fill_len: int, prefix_len: int) -> int:
+        page_size = self.allocator.page_size
+        if page_size == 1:
+            return fill_len - prefix_len
+
+        num_new_pages = get_num_new_pages(
+            seq_lens=torch.tensor([fill_len], dtype=torch.int64),
+            prefix_lens=torch.tensor([prefix_len], dtype=torch.int64),
+            page_size=page_size,
+        )
+        return num_new_pages * page_size
+
+    def _admission_tokens(
+        self,
+        req: Req,
+        allocated_tokens: int,
+        prefix_len: int,
+        retractable_tokens: int,
+        clip: int,
+    ) -> int:
+        return max(
+            allocated_tokens + self.reserve,
+            pre_alloc_fill_len(req)
+            - prefix_len
+            + min(req.sampling_params.max_new_tokens, clip)
+            - retractable_tokens,
+        )
+
+    def reclaim(self, demand: KVDemand, req_id: str) -> Optional[str]:
+        shortfall = reclaim_for_prealloc(self.tree_cache, self.allocator, demand)
+        return None if shortfall is None else f"{shortfall}, req={req_id}"
+
+    def prepare_state(self, req: Req) -> bool:
+        return ensure_mamba_capacity(
+            self.requests, self.allocator.state, [req], self.tree_cache
+        )
+
+    def prepare_receive(self, req: Req, fill: int, resident: int) -> int:
+        # Only the full-attention prefix is reused. Release the window
+        # before pricing its eviction credit.
+        if (
+            self.bind_window_tails
+            and resident > 0
+            and hasattr(self.tree_cache, "release_swa")
+        ):
+            self.tree_cache.release_swa(req.lock)
+        return self.alloc_tokens(fill_len=fill, prefix_len=resident)
+
+    def device_limit(self, coordinator, transfers: int) -> int | float:
+        if not self.hisparse:
+            return float("inf")
+        per_request = (
+            coordinator.padded_buffer_size + coordinator.spec_swap.scratch_capacity
+        )
+        available = self.allocator.hisparse_attn_allocator.available_size()
+        return max(0, available // per_request - transfers)
+
+    @capacity_decision
+    def admit_receive(
+        self,
+        req: Req,
+        *,
+        allocated: int,
+        resident: int,
+        credit: RunningCredit,
+        budget: PreallocBudget,
+        clip: int,
+    ) -> ReceiveStatus | ReclaimShortfall:
+        full = self._admission_tokens(req, allocated, resident, credit.full, clip)
+        windows = None
+        if self.bind_window_tails:
+            _, required = self.required(req)
+            tails = self.window_tails(pre_alloc_fill_len(req))
+            growth = min(req.sampling_params.max_new_tokens, clip)
+            windows = {
+                name: max(
+                    tokens, tails[name] + growth - (credit.windows or {}).get(name, 0)
+                )
+                for name, tokens in required.items()
+            }
+        slots = self.pending_state_slots(req)
+        admission = self.demand(
+            req, full, reserved=True, state_slots=slots, window_tokens=windows
+        )
+        if not budget.admits(admission):
+            return ReceiveStatus.NO_ROOM
+        if self.prices_windows or (
+            get_disagg().disaggregation_decode_enable_radix_cache and not self.hisparse
+        ):
+            take = self.demand(
+                req,
+                ceil_align(allocated, self.allocator.page_size),
+                reserved=False,
+                state_slots=slots,
+            )
+            error = self.reclaim(take, req.rid)
+            if error is not None:
+                return ReclaimShortfall(error)
+        return ReceiveStatus.READY
+
+    def admit_resume(self, req: Req, budget: PreallocBudget) -> bool:
+        if not self.prepare_state(req):
+            return False
+        full, _ = self.required(req)
+        return self._admit_restore(req, full, budget)
+
+    def admit_host_restore(self, req: Req, load: DecodeLoad, *, clip: int) -> bool:
+        allocated = self.alloc_tokens(fill_len=len(req.origin_input_ids), prefix_len=0)
+        full = self._admission_tokens(req, allocated, 0, load.credit.full, clip)
+        return self._admit_restore(req, full, self.budget(load, clip=clip))
+
+    @capacity_decision
+    def _admit_restore(self, req: Req, full: int, budget: PreallocBudget) -> bool:
+        slots = self.pending_state_slots(req)
+        if not budget.admits(self.demand(req, full, reserved=True, state_slots=slots)):
+            return False
+        # State and request rows are acquired before the token pages.
+        take = self.demand(
+            req,
+            ceil_align(pre_alloc_fill_len(req), self.allocator.page_size),
+            reserved=False,
+            state_slots=slots,
+        )
+        return reclaim_for_prealloc(self.tree_cache, self.allocator, take) is None
