@@ -18,7 +18,9 @@ register_cpu_ci(est_time=5400, suite="nightly-test-cpu-intel")
 MODEL_PATH = "microsoft/Phi-4-reasoning"
 BASELINE = XEON_NIGHTLY_BASELINES[MODEL_PATH]
 
-BASE_ARGS = CPU_BASE_ARGS
+# Cap the TP2 KV pool at 25 GiB per rank. Auto-sizing (~194 GiB per rank
+# on GNR) left little free memory on both active NUMA nodes and slowed prefill.
+BASE_ARGS = [*CPU_BASE_ARGS, "--max-total-tokens", "262144"]
 
 
 class TestPhi4ReasoningCPU(CustomTestCase):
