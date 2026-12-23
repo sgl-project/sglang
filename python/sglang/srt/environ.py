@@ -2122,16 +2122,12 @@ class Envs:
     # ===================================================================
     # Unlimited-OCR v2
     # ===================================================================
-    # Send a split document's next window while the current one decodes.
-    SGLANG_ENABLE_UOCR_DOC_PREFETCH = EnvBool(True)
     # GPU memory for early-encoded follow-up pages; past it they encode at prefill.
     SGLANG_UOCR_DOC_PREFETCH_MAX_MB = EnvInt(1024)
     # Pinned memory cap for prefetched crops in MiB. Zero stages all crops inline.
     SGLANG_UOCR_CROP_PREFETCH_MAX_MB = EnvInt(1024)
     # SHM materialization cap in MiB. Zero keeps all requests on the scheduler thread.
     SGLANG_UOCR_ASYNC_SHM_MAX_MB = EnvInt(4096)
-    # Send processor-owned model_specific_data tensors (crops) through SHM.
-    SGLANG_ENABLE_UOCR_SHM_WRAP_MODEL_DATA = EnvBool(True)
 
     # ===================================================================
     # Multimodal CUDA IPC transport
@@ -2917,6 +2913,8 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_ENABLE_QWEN_MOE_FINALIZE_GATE_FUSION",
             "SGLANG_ENABLE_SINGLE_CG_DRAFT",
             "SGLANG_ENABLE_SM103_MHC_MIX",
+            "SGLANG_ENABLE_UOCR_DOC_PREFETCH",
+            "SGLANG_ENABLE_UOCR_SHM_WRAP_MODEL_DATA",
             "SGLANG_ENABLE_WAITING_PREFIX_REFRESH",
             "SGLANG_FLASHINFER_USE_TENSOR_CORE",
             "SGLANG_FUSED_ROPE_KV_TILED",

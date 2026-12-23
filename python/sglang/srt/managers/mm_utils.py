@@ -1793,11 +1793,7 @@ def wrap_shm_features(obj, *, pending_handles: Optional[list] = None):
 
     if obj.mm_inputs:
         inline_memo = {}
-        wrap_model_data = (
-            use_shm
-            and obj.mm_inputs.shm_model_specific_data
-            and envs.SGLANG_ENABLE_UOCR_SHM_WRAP_MODEL_DATA.get()
-        )
+        wrap_model_data = use_shm and obj.mm_inputs.shm_model_specific_data
         for item in obj.mm_inputs.mm_items:
             item_hash = item.hash
             if item.feature is not None:
