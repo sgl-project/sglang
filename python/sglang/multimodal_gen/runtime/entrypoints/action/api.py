@@ -32,7 +32,9 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     save_image_to_path,
     temp_dir_if_disabled,
 )
-from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    async_scheduler_client,
+)
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.srt.utils.json_response import orjson_response
 

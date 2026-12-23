@@ -257,7 +257,7 @@ decoded_action, decoded_valid = tensors["decoded_action"], tensors["decoded_vali
     <tr>
       <td style={{padding: "9px 12px"}}><code>runtime.output_format</code> / <code>response_format</code></td>
       <td style={{padding: "9px 12px"}}>string, optional</td>
-      <td style={{padding: "9px 12px"}}><code>output_format</code> defaults to <code>"list"</code> for JSON and <code>"numpy"</code> for MessagePack and WebSockets. HTTP <code>response_format</code> selects <code>"envelope"</code> (default) or <code>"raw"</code>.</td>
+      <td style={{padding: "9px 12px"}}><code>output_format</code> defaults to <code>{"\"list\""}</code> for JSON and <code>{"\"numpy\""}</code> for MessagePack and WebSockets. HTTP <code>response_format</code> selects <code>{"\"envelope\""}</code> (default) or <code>{"\"raw\""}</code>.</td>
     </tr>
   </tbody>
 </table>
@@ -277,7 +277,7 @@ decoded_action, decoded_valid = tensors["decoded_action"], tensors["decoded_vali
   <tbody>
     <tr>
       <td style={{padding: "9px 12px"}}>Single-GPU serving (BF16 / MXFP8)</td>
-      <td style={{padding: "9px 12px"}}>Supported on 1 GPU (<code>TP=SP=DP=1</code>). BF16 is the default. Standalone MXFP8 (<code>--mxfp8</code> or <code>"mxfp8": true</code> in <code>sglang.json</code>, overridden by <code>--mxfp8 false</code>) requires Blackwell (B200), <code>motubrain2[mxfp8]</code>, a complete local bundle (<code>manifest.json</code>, <code>config.json</code>, <code>sampling.json</code>, <code>model-mxfp8.safetensors</code>), <code>materialize_dtype: "bf16"</code>, and <code>compile: false</code>.</td>
+      <td style={{padding: "9px 12px"}}>Supported on 1 GPU (<code>TP=SP=DP=1</code>). BF16 is the default. Standalone MXFP8 (<code>{"--mxfp8"}</code> or <code>{"\"mxfp8\": true"}</code> in <code>sglang.json</code>, overridden by <code>{"--mxfp8 false"}</code>) requires Blackwell (B200), <code>motubrain2[mxfp8]</code>, a complete local bundle (<code>manifest.json</code>, <code>config.json</code>, <code>sampling.json</code>, <code>model-mxfp8.safetensors</code>), <code>{"materialize_dtype: \"bf16\""}</code>, and <code>compile: false</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>Multi-GPU, CFG parallel, disaggregation</td>
@@ -285,19 +285,19 @@ decoded_action, decoded_valid = tensors["decoded_action"], tensors["decoded_vali
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}><code>torch.compile</code> and CUDA graphs</td>
-      <td style={{padding: "9px 12px"}}>Generic <code>--enable-torch-compile</code> and per-request <code>runtime.cuda_graph: true</code> are rejected. Set <code>"compile": true</code> in <code>sglang.json</code> for BF16 compilation, or <code>"deterministic": true</code> for process-wide deterministic PyTorch execution.</td>
+      <td style={{padding: "9px 12px"}}>Generic <code>{"--enable-torch-compile"}</code> and per-request <code>runtime.cuda_graph: true</code> are rejected. Set <code>{"\"compile\": true"}</code> in <code>sglang.json</code> for BF16 compilation, or <code>{"\"deterministic\": true"}</code> for process-wide deterministic PyTorch execution.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>Conditioning cache and DiT cache</td>
-      <td style={{padding: "9px 12px"}}>Exact encoder and text caching default to enabled (bounded by <code>--conditioning-cache-max-size-mb</code>, <code>prefix_cache_max_entries</code> default <code>8</code>, <code>text_cache_size</code> default <code>64</code>, disabled with <code>--disable-conditioning-cache</code>). Approximate <code>dit_cache_enabled</code> defaults to <code>false</code>.</td>
+      <td style={{padding: "9px 12px"}}>Exact encoder and text caching default to enabled (bounded by <code>{"--conditioning-cache-max-size-mb"}</code>, <code>prefix_cache_max_entries</code> default <code>8</code>, <code>text_cache_size</code> default <code>64</code>, disabled with <code>{"--disable-conditioning-cache"}</code>). Approximate <code>dit_cache_enabled</code> defaults to <code>false</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>Real-Time Chunking (RTC)</td>
       <td style={{padding: "9px 12px"}}>Server-side RTC (<code>rtc_enabled: true</code>, <code>rtc_execute_prefix</code> default <code>1</code> below <code>action_horizon</code>, <code>rtc_delay</code> default <code>1</code>) requires a nonempty <code>session_id</code> on every HTTP call. Explicit per-request <code>input.observation.rtc</code> works even when <code>rtc_enabled</code> is false.</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px"}}><code>--webui</code>, generic quantization, ComfyUI</td>
-      <td style={{padding: "9px 12px"}}>Unsupported. Passing <code>--webui</code>, <code>--quantization</code>, <code>--component-precisions</code>, generic weight overrides, or legacy <code>video_mxfp8</code> keys fails startup.</td>
+      <td style={{padding: "9px 12px"}}><code>{"--webui"}</code>, generic quantization, ComfyUI</td>
+      <td style={{padding: "9px 12px"}}>Unsupported. Passing <code>{"--webui"}</code>, <code>{"--quantization"}</code>, <code>{"--component-precisions"}</code>, generic weight overrides, or legacy <code>video_mxfp8</code> keys fails startup.</td>
     </tr>
   </tbody>
 </table>
