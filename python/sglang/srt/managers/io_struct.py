@@ -2772,6 +2772,78 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
     safe_to_restore: bool = False
 
 
+class LiveUpdateReqInput(BaseReq, kw_only=True):
+    phase: Literal[
+        "check", "prepare", "commit", "rollback", "restart", "status", "capabilities"
+    ] = "check"
+    base_digest: str = ""
+    target_digest: str = ""
+    tx_id: str = ""
+    capability_epoch: str = ""
+    # Relative path under the sglang package -> UTF-8 file text, or None to delete.
+    files: dict[str, str | None] | None = None
+    # Omitted selects the plan's default. Recovery has a separate safety deadline.
+    deadline_s: float | None = None
+    force_reload_weights: bool = False
+    allow_fallback: bool = False
+
+    def __post_init__(self):
+        for bname in ("force_reload_weights", "allow_fallback"):
+            if type(getattr(self, bname)) is not bool:
+                raise ValueError(f"{bname} must be a strict boolean")
+
+
+# IPC uses a tagged array. The public JSON schema is a strict object with
+# the same fields, excluding private tokenizer routing metadata.
+_LiveUpdateBody = msgspec.defstruct(
+    "_LiveUpdateBody",
+    [
+        (f.name, f.type, f.default)
+        for f in msgspec.structs.fields(LiveUpdateReqInput)
+        if f.name != "http_worker_ipc"
+    ],
+    forbid_unknown_fields=True,
+)
+
+
+def parse_live_update_http_json(raw_body: bytes) -> LiveUpdateReqInput:
+    body = msgspec.json.decode(raw_body, type=_LiveUpdateBody)
+    return LiveUpdateReqInput(**msgspec.structs.asdict(body))
+
+
+class LiveUpdateReqOutput(BaseReq, kw_only=True):
+    success: bool = False
+    message: str = ""
+    tx_id: str = ""
+    error_code: str = ""
+    tree_digest: str = ""
+    level: str = ""
+    graph_action: str = ""
+    reload_weights: bool = False
+    invalidate_graph_archive: bool = False
+    diagnostics: list[dict[str, Any]] = []
+    plan: dict[str, Any] | None = None
+    status: dict[str, Any] | None = None
+    capabilities: dict[str, Any] | None = None
+    seconds: dict[str, float] = {}
+
+
+class LiveUpdateWorkerReqInput(BaseReq, kw_only=True):
+    tx_id: str = ""
+    step: str = "quiesce"
+    stash_epoch: str = ""
+    min_free_bytes: int = 0
+    old_files: dict[str, str | None] = {}
+    files: dict[str, str | None] = {}
+    plan_payload: dict[str, Any] | None = None
+    kernel_builds_payload: list[dict[str, Any]] = []
+
+
+class LiveUpdateWorkerReqOutput(BaseReq, kw_only=True):
+    # Named RankStepReply payloads all-gathered across TP ranks onto TP rank 0.
+    replies: list[dict[str, Any]] = []
+
+
 class AbortReq(BaseReq, kw_only=True):
     # Whether to abort all requests
     abort_all: bool = False
