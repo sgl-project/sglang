@@ -136,7 +136,7 @@ def _inputs_from(server_args: Any) -> AutoKVSizingInputs:
         enable_hisparse=cfg.enable_hisparse,
         enable_dsa_cache_layer_split=cfg.enable_dsa_cache_layer_split,
         kv_cache_dtype=cfg.kv_cache_dtype,
-        mooncake_custom_mem_pool=envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() is not None,
+        mooncake_custom_mem_pool=envs.SGLANG_CUSTOM_MEM_POOL.get() is not None,
         disaggregation_transfer_backend=cfg.disaggregation_transfer_backend,
         mooncake_protocol=envs.MOONCAKE_PROTOCOL.get().lower(),
         compressed_kv_or_minimax_sparse=uses_compressed_kv_attention(hf_config)

@@ -276,6 +276,7 @@ from sglang.srt.utils.cudacore_pyspy_dump_utils import (
     pyspy_dump_schedulers,
     trigger_cuda_user_coredump,
 )
+from sglang.srt.utils.flatten import is_prompt_column_name
 from sglang.srt.utils.network import await_zmq_send, get_zmq_socket
 from sglang.srt.utils.watchdog import Watchdog
 from sglang.srt.utils.weight_versions import (
@@ -458,6 +459,7 @@ class ReqState:
     # sent once at prefill completion, and their cached response fields.
     input_top_logprobs_weights: Optional[np.ndarray] = None
     input_top_logprobs_weights_fields: Optional[Dict[str, Any]] = None
+    input_logprob_columns: Optional[dict[str, list]] = None
 
     # For detokenized logprobs
     input_token_logprobs: List[Any] = dataclasses.field(default_factory=list)
@@ -633,6 +635,21 @@ def _build_top_logprobs_weights_fields(
             "input_top_logprobs_weights_flat_b64_dtype": "float32",
         }
     return {"input_top_logprobs_weights_flat": weights.reshape(-1).tolist()}
+
+
+def input_logprob_column_fields(columns: dict[str, np.ndarray]) -> dict[str, list]:
+    """Aligned prompt columns: first row -1 for integer columns, null otherwise; log zero is null."""
+    fields = {}
+    for name, array in columns.items():
+        if not is_prompt_column_name(name):
+            continue
+        is_id = np.issubdtype(array.dtype, np.integer)
+        first = -1 if is_id else None
+        if array.ndim == 2:
+            first = [first] * array.shape[1]
+        rows = array if is_id else np.where(np.isneginf(array), None, array)
+        fields[name] = [first, *rows.tolist()]
+    return fields
 
 
 class InputFormat(Enum):
@@ -4533,6 +4550,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         )
                     )
                 meta_info.update(state.input_top_logprobs_weights_fields)
+            if state.input_logprob_columns is not None:
+                for name, values in state.input_logprob_columns.items():
+                    if name not in state.customized_info_accumulated:
+                        meta_info.setdefault(name, values)
             use_flat_output = state.obj.return_flat_raw_output_top_logprobs
             # Built once on the finished response; streaming is rejected and
             # only that response reaches a non-streaming client.
@@ -4656,6 +4677,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     recv_obj.input_top_logprobs_idx_flat[recv_obj_index],
                     recv_obj.input_top_logprobs_flat_null_prefix[recv_obj_index],
                 )
+            if recv_obj.input_logprob_columns is not None:
+                assert len(recv_obj.input_logprob_columns) == len(recv_obj.rids)
+                columns = recv_obj.input_logprob_columns[recv_obj_index]
+                if columns is not None:
+                    state.input_logprob_columns = input_logprob_column_fields(columns)
             # An entry per request of the batch, None without weights.
             assert recv_obj.input_top_logprobs_weights is None or len(
                 recv_obj.input_top_logprobs_weights

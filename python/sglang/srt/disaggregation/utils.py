@@ -838,7 +838,7 @@ def metadata_buffer_device(custom_mem_pool=None) -> str:
     if custom_mem_pool:
         # TODO(shangming): Fix me (use 'cuda') when nvlink_transport of Mooncake is bug-free
         return "cpu"
-    if envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK":
+    if envs.SGLANG_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK":
         return "cuda"
     return "cpu"
 
@@ -2200,6 +2200,9 @@ def setup_state_kv_args(
         if draft_kv_ring.paged:
             # A paged ring holds an MHA draft's KV; its rows are this rank's heads.
             kv_args.draft_kv_ring_head_num = draft_kv_ring.pool.head_num
+            kv_args.draft_kv_ring_whole_heads = getattr(
+                draft_kv_ring, "whole_heads", False
+            )
         append_state_component(
             kv_args, StateType.DRAFT_RING, *draft_kv_ring.ring_buf_infos()
         )
