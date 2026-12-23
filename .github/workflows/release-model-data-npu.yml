@@ -24,10 +24,10 @@ on:
         type: string
         default: 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-20261222'
       use_image_sglang:
-        description: "If 'true' (default), the job imports sglang from the image's site-packages. Set 'false' to use the checked-out sglang."
+        description: "If 'false' (default), the job uses the checked-out PR sglang code. Set 'true' to import sglang from the image's site-packages."
         required: false
         type: string
-        default: 'true'
+        default: 'false'
 
 concurrency:
   group: npu-release-model-data-${{ github.ref }}
@@ -111,7 +111,7 @@ jobs:
       prefill_decode_deployment: separation
       image: ${{ inputs.image || 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-20261222' }}
       run_start_metadata: ${{ needs.metadata.outputs.run_start_metadata }}
-      use_image_sglang: ${{ inputs.use_image_sglang || 'true' }}
+      use_image_sglang: ${{ inputs.use_image_sglang || 'false' }}
       sgl_router_artifact: sgl-router-aarch64-npu-obs
     secrets: inherit
 
