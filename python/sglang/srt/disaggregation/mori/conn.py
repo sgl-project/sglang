@@ -1941,7 +1941,10 @@ class MoriKVManager(CommonKVManager):
     def build_receiver_registration_message(self) -> List[bytes]:
         return mori_legacy.encode_register(self._registration())
 
-    def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
+    def build_registration_frames(
+        self, *, version: WireVersion, send_aux_item_lens: bool = False
+    ) -> List[bytes]:
+        # Mori's REGISTER always carries the aux row sizes (#51742).
         if version.header_ver == 0:
             return self.build_receiver_registration_message()
         body, blobs = mori_v1.encode_register(self._registration())
