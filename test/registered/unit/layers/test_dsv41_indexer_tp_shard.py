@@ -352,7 +352,9 @@ class TestDenseBlocksPrefillRowShard(CustomTestCase):
                     off = 0 if offsets is None else int(offsets[i].item())
                     out[i, :k_eff] = idx.to(torch.int32) + off
 
-            def amax_blocks_ragged(self, logits, seq_lens, nblocks, *, out, offsets=None):
+            def amax_blocks_ragged(
+                self, logits, seq_lens, nblocks, *, out, offsets=None
+            ):
                 keys = torch.full(
                     (logits.shape[0], (logits.shape[1] + 7) // 8),
                     -torch.inf,
