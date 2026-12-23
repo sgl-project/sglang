@@ -38,6 +38,65 @@ class TestModelSlimMapping(CustomTestCase):
                 prefix=prefix,
             )
 
+    def test_shared_expert_fusion_requires_matching_projection_recipes(self):
+        def block(layer, shared, routed, *, expert=0, scope="mlp"):
+            root = f"model.layers.{layer}.{scope}"
+            return {
+                **{
+                    f"{root}.shared_experts.{proj}.weight": scheme
+                    for proj, scheme in shared.items()
+                },
+                **{
+                    f"{root}.experts.{expert}.{proj}.weight": scheme
+                    for proj, scheme in routed.items()
+                },
+            }
+
+        def recipe(scheme):
+            return dict.fromkeys(("gate_proj", "up_proj", "down_proj"), scheme)
+
+        mx4 = recipe("W4A4_MXFP4")
+        mx8 = recipe("W8A8_MXFP8")
+        mixed_down = {**mx4, "down_proj": "W8A8_MXFP8"}
+        cases = (
+            (block(0, mx8, mx4), False),
+            (block(0, mx4, mx4), True),
+            (block(0, mx8, mx8), True),
+            (block(0, mixed_down, mx4), False),
+            (block(0, {}, mx4), False),
+            (block(0, mx8, {}), False),
+            (block(0, recipe("FLOAT"), mx4), False),
+            (block(0, recipe("FLOAT"), recipe("FLOAT")), True),
+            (
+                {**block(0, mx8, mx4), **block(1, mx4, mx8)},
+                False,
+            ),
+            (
+                {**block(0, mx4, mx4), **block(0, mx4, mx8, expert=1)},
+                False,
+            ),
+            (
+                {
+                    **block(0, mx4, mx4),
+                    **block(1, mx8, mx8, scope="block_sparse_moe"),
+                },
+                True,
+            ),
+            (
+                block(
+                    0,
+                    {"gate_up_proj": "W8A8_MXFP8", "down_proj": "W8A8_MXFP8"},
+                    dict.fromkeys(("w1", "w3", "w2"), "W8A8_MXFP8"),
+                ),
+                True,
+            ),
+        )
+        for description, expected in cases:
+            with self.subTest(description=description):
+                self.assertEqual(
+                    ModelSlimConfig(description).can_fuse_shared_expert(), expected
+                )
+
     def test_sidecar_maps_v4_target_and_draft_only_for_v4(self):
         from sglang.srt.configs.load_config import LoadConfig
         from sglang.srt.model_loader.weight_utils import get_quant_config
