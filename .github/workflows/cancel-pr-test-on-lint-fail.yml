@@ -1,0 +1,44 @@
+name: Cancel PR Test on Lint Failure
+# Cancels active PR Test Base runs for a PR head commit when Lint fails, so
+# queued GPU jobs (especially 1-gpu-h100) are evicted immediately instead of
+# waiting hours only to fail-fast in check-pr-test-health.
+#
+# Runs from workflow_run on the default branch using API metadata only (never
+# checks out or executes PR code). Consistent with check-pr-test-health, lint
+# failures are never bypassed by labels.
+
+on:
+  workflow_run:
+    workflows: ["Lint"]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: cancel-pr-test-on-lint-fail-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  cancel-pr-test:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Cancel active PR Test runs for failed lint commit
+        uses: actions/github-script@v8
+        with:
+          retries: 3
+          script: |
+            const { cancelPrTestOnLintFail } = require(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/cancel-pr-test-on-lint-fail.cjs`
+            );
+            await cancelPrTestOnLintFail({ github, context, core });

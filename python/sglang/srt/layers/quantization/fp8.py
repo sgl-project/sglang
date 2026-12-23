@@ -167,6 +167,12 @@ _is_gfx95_supported = is_gfx95_supported()
 
 if _is_hip:
     from sglang.srt.layers.quantization import fp8_hip
+if _is_xpu:
+    from sglang.srt.hardware_backend.xpu.quantization.fp8_w8a16 import (
+        apply_xpu_fp8_w8a16_linear,
+        prepare_xpu_fp8_w8a16_layer,
+        xpu_fp8_w8a16_enabled,
+    )
 # gfx942 (MI300) has no MX matmul HW; MXFP8 checkpoints are converted to
 # block-fp8 [128,128] at load and run through the native block-fp8 kernels.
 # SGLANG_FORCE_MXFP8_BLOCK_CONVERT=1 opts into that same block-fp8 path on
@@ -588,6 +594,10 @@ class Fp8LinearMethod(LinearMethodBase):
             force_marlin = envs.SGLANG_FORCE_FP8_MARLIN.get()
             auto_enable = can_auto_enable_marlin_fp8()
             self.use_marlin = force_marlin or auto_enable
+
+        # On XPU devices without an FP8 matrix engine, sgl-kernel-xpu runs the
+        # dense GEMM weight-only (W8A16), the XPU counterpart of Marlin.
+        self.use_xpu_w8a16 = _is_xpu and xpu_fp8_w8a16_enabled(self.quant_config)
 
         self.use_mxfp8 = getattr(self.quant_config, "use_mxfp8", False)
         self.block_quant = (
@@ -1508,6 +1518,10 @@ class Fp8LinearMethod(LinearMethodBase):
                 _amx_process_weight_after_loading(layer, ["weight"])
                 return
 
+        # _is_xpu first: other platforms (and tests that build the method with __new__) never read the XPU flag.
+        if _is_xpu and self.use_xpu_w8a16:
+            prepare_xpu_fp8_w8a16_layer(layer, self.block_quant)
+
         if self.use_marlin:
             if self.block_quant:
                 layer.weight_block_size = self.weight_block_size
@@ -1531,6 +1545,9 @@ class Fp8LinearMethod(LinearMethodBase):
                 size_k=layer.input_size_per_partition,
                 bias=bias,
             )
+
+        if _is_xpu and self.use_xpu_w8a16 and layer.xpu_fp8_w8a16:
+            return apply_xpu_fp8_w8a16_linear(layer, x, bias, self.block_quant)
 
         if _is_hip and self.block_fp8_as_mxfp8 and self.mxfp8_dense_backend.is_gfx95():
             return fp8_hip.apply_dense(self, layer, x, bias)
@@ -2702,6 +2719,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 prepare_mxfp8_moe_weights_for_flashinfer_megamoe,
             )
 
+            if not self.quant_config.is_checkpoint_fp8_serialized:
+                # Online MXFP8: quantize to the canonical per-32 UE8M0 layout that
+                # serialized MXFP8 checkpoints carry; FlashInfer re-lays it out.
+                self._process_mxfp8_moe_weights(layer, quantize=True)
             prepare_mxfp8_moe_weights_for_flashinfer_megamoe(layer)
             return
         elif self.use_mxfp8:
@@ -3018,8 +3039,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         def _quantize_canonical(weight: torch.Tensor):
             """MXFP8 with the canonical row-major per-32 UE8M0 scale kept as-is.
 
-            MegaMoE derives its own scale layout from ``w13_weight_scale_inv`` in
-            ``build_mega_moe_experts_weights``, so no runner-specific packing here.
+            MegaMoE (``build_mega_moe_experts_weights``) and FlashInfer MegaMoE
+            (``prepare_mxfp8_moe_weights_for_flashinfer_megamoe``) derive their
+            own scale layouts from ``w13_weight_scale_inv``, so no runner-specific
+            packing here.
             """
             weight = weight.contiguous()
             num_experts, m, k = weight.shape
@@ -3067,7 +3090,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             return _pack_moe_scale_for_deepgemm(scale_fp32)
 
         if quantize:
-            if get_moe_a2a_backend().is_megamoe():
+            if (
+                get_moe_a2a_backend().is_megamoe()
+                or get_moe_a2a_backend().is_flashinfer_megamoe()
+            ):
                 w13_q, w13_s = _quantize_canonical(layer.w13_weight.data)
                 w2_q, w2_s = _quantize_canonical(layer.w2_weight.data)
             elif _is_hip or _is_xpu:
@@ -3826,8 +3852,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 self.quant_config.weight_block_size,  # block_size
                 None,  # w1 bias
                 None,  # w3 bias
-                None,  # alpha
-                None,  # limit
+                moe_runner_config.gemm1_alpha,  # alpha
+                (
+                    moe_runner_config.gemm1_clamp_limit
+                    if moe_runner_config.gemm1_clamp_limit is not None
+                    else moe_runner_config.swiglu_limit
+                ),  # limit
                 True,  # is_vnni
                 moe_runner_config.activation,  # activation
             )
@@ -3862,7 +3892,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
             topk_weights, topk_ids, _ = dispatch_output.topk_output
             topk_weights, topk_ids = route_dropped_experts_to_local(
-                topk_weights=topk_weights, topk_ids=topk_ids
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                moe_runner_config=moe_runner_config,
             )
             assert layer.w13_weight.dtype == layer.w2_weight.dtype
             use_fp8_w8a8 = layer.w13_weight.dtype == torch.float8_e4m3fn

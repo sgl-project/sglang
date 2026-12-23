@@ -32,31 +32,37 @@ def populate_spec_info(
     num_block_accept_tokens: Optional[int],
     correct_drafts_histogram: Optional[List[int]],
     cap_lens_histogram: Optional[List[int]],
+    target_only_ct: int = 0,
 ) -> None:
     """Add a finished request's acceptance rate and length metrics, from its
     counters (None for a counter the scheduler did not send) and the
-    server's `speculative_num_draft_tokens`. A request that ran no verify
-    step adds none."""
+    server's `speculative_num_draft_tokens`."""
+    if target_only_ct:
+        meta_info["spec_target_only_ct"] = target_only_ct
     if verify_ct <= 0:
         return
-    # Total number of proposed draft tokens per request.
-    num_proposed_drafts = verify_ct * (num_draft_tokens - 1)
-
-    # Calculate per-request acceptance rate and average acceptance length.
+    draft_verify_ct = verify_ct - target_only_ct
+    num_proposed_drafts = draft_verify_ct * (num_draft_tokens - 1)
     if num_proposed_drafts > 0:
-        # accept_rate: num_correct_drafts / num_proposed_drafts (strict count, no bonus).
         meta_info["spec_accept_rate"] = num_correct_drafts / num_proposed_drafts
-        # accept_length: completion_tokens / verify_ct (includes bonus token).
+    if num_proposed_drafts > 0 or target_only_ct:
+        # The legacy acceptance length and the frontends' token/verify counters
+        # both measure emitted completion tokens per target forward.
         meta_info["spec_accept_length"] = completion_tokens / verify_ct
-
         meta_info["spec_num_correct_drafts"] = num_correct_drafts
         meta_info["spec_num_proposed_drafts"] = num_proposed_drafts
         meta_info["spec_verify_ct"] = verify_ct
 
         if num_cap_tokens is not None and num_cap_tokens > 0:
-            meta_info["spec_cap_length"] = num_cap_tokens / verify_ct
-        if ragged_verify_cap_accept() and num_block_accept_tokens is not None:
-            meta_info["spec_block_accept_length"] = num_block_accept_tokens / verify_ct
+            meta_info["spec_cap_length"] = num_cap_tokens / draft_verify_ct
+        if (
+            draft_verify_ct
+            and ragged_verify_cap_accept()
+            and num_block_accept_tokens is not None
+        ):
+            meta_info["spec_block_accept_length"] = (
+                num_block_accept_tokens / draft_verify_ct
+            )
 
     # Acceptance histogram: tracks how many decoding steps accepted a certain number of draft tokens.
     if correct_drafts_histogram:
