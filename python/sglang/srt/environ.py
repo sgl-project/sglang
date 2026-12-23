@@ -1968,6 +1968,10 @@ class Envs:
     SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
     SGLANG_PPLX_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
     SGLANG_ENABLE_MOE_DEFERRED_FINALIZE = EnvBool(True)
+    # Sparse MoE DWDP prefetch scheduling knobs (depth >= 2 slots; 0 disables chunked slicing).
+    SGLANG_DWDP_PREFETCH_DEPTH = EnvInt(2)
+    SGLANG_DWDP_PREFETCH_SLICE_MB = EnvInt(0)
+    SGLANG_DWDP_PREFETCH_SLICE_EXPERTS = EnvInt(0)
     # The [M*top_k, hidden] HBM round trip pays only at small M; 0 disables.
     # GLM-5.2 (H=6144): neutral at 192 on B300 TP8, crossover 192-223 on GB300 TP4.
     SGLANG_MOE_DEFERRED_FINALIZE_MAX_TOKENS = EnvInt(192)

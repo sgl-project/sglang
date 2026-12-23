@@ -15,6 +15,7 @@ from sglang.srt.layers.moe.dwdp.layout import (
     PageAlignedLayout,
 )
 from sglang.srt.layers.moe.dwdp.page_pool import PagePool, compute_slot_sizes
+from sglang.srt.layers.moe.dwdp.schedule import DEFAULT_PREFETCH_DEPTH
 from sglang.srt.utils.cuda_vmm_utils import (
     VmmReservation,
     get_device_granularity,
@@ -34,18 +35,25 @@ class WeightBuffer:
         local_end: int,
         dwdp_size: int,
         device_id: int,
+        num_slots: int = DEFAULT_PREFETCH_DEPTH,
     ):
+        if num_slots < 2:
+            raise ValueError(f"num_slots must be >= 2, got {num_slots}")
         self._layer_weight_specs = layer_weight_specs
         self._handles = handles
         self._local_start = local_start
         self._local_end = local_end
         self._dwdp_size = dwdp_size
         self._device_id = device_id
+        self._num_slots = num_slots
         self._granularity = get_device_granularity(device_id)
         self._prop = make_device_allocation_prop(device_id, handle_types=None)
         self._pool_page_size = PagePool.DEFAULT_PAGE_SIZE_MULTIPLIER * self._granularity
         self._page_pool: Optional[PagePool] = None
         self._moe_layer_indices = sorted(layer_weight_specs.keys())
+        self._layer_to_slot: Dict[int, int] = {
+            li: idx % num_slots for idx, li in enumerate(self._moe_layer_indices)
+        }
         self._layouts: Dict[int, Dict[str, PageAlignedLayout]] = {}
         self._tensors: Dict[int, Dict[str, torch.Tensor]] = {}
         self._remote_slices: Dict[
@@ -63,9 +71,16 @@ class WeightBuffer:
         local_end: int,
         dwdp_size: int,
         device_id: int,
+        num_slots: int = DEFAULT_PREFETCH_DEPTH,
     ) -> WeightBuffer:
         buf = cls(
-            layer_weight_specs, handles, local_start, local_end, dwdp_size, device_id
+            layer_weight_specs,
+            handles,
+            local_start,
+            local_end,
+            dwdp_size,
+            device_id,
+            num_slots=num_slots,
         )
         for li, ws in layer_weight_specs.items():
             buf._layouts[li] = {}
@@ -81,7 +96,9 @@ class WeightBuffer:
                 )
 
         assignments = {li: buf.buffer_index_for_layer(li) for li in layer_weight_specs}
-        slot_sizes = compute_slot_sizes(buf._layouts, assignments)
+        slot_sizes = compute_slot_sizes(
+            buf._layouts, assignments, num_slots=buf._num_slots
+        )
         buf._page_pool = PagePool.create(
             slot_sizes, device_id, page_size=buf._pool_page_size
         )
@@ -191,13 +208,15 @@ class WeightBuffer:
     def device_id(self) -> int:
         return self._device_id
 
+    @property
+    def num_slots(self) -> int:
+        return self._num_slots
+
     def weight_names(self, layer_idx: int) -> List[str]:
         return list(self._layer_weight_specs[layer_idx].keys())
 
     def buffer_index_for_layer(self, layer_idx: int) -> int:
-        if layer_idx in self._moe_layer_indices:
-            return self._moe_layer_indices.index(layer_idx) % 2
-        return layer_idx % 2
+        return self._layer_to_slot.get(layer_idx, layer_idx % self._num_slots)
 
     def release(self) -> None:
         if self._released:

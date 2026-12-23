@@ -35,7 +35,7 @@ from sglang.srt.model_loader.weight_utils import (
     get_pp_stage_load_group,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_global_dwdp_manager, get_parallel
 from sglang.srt.utils import (
     MultiprocessingSerializer,
     dynamic_import,
@@ -121,13 +121,31 @@ def _direct_weight_update_error(model: torch.nn.Module) -> Optional[str]:
     return None
 
 
+def _invalidate_dwdp_resident_slots(*, sync_peers: bool = True) -> None:
+    """Clear DWDP rotating-slot residency tags around an online weight update."""
+    dwdp_mgr = get_global_dwdp_manager()
+    if dwdp_mgr is not None:
+        dwdp_mgr.invalidate_resident_slots(sync_peers=sync_peers)
+
+
 def _in_weight_scope(method):
     """Run a weight-changing operation in the updater's ``weight_scope``."""
 
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
+        succeeded = False
         with self.weight_scope():
-            return method(self, *args, **kwargs)
+            # Drain in-flight DWDP copies across ALL peers before any rank mutates
+            # its peer-visible local VMM shard (prevents WAR corruption under rank skew).
+            _invalidate_dwdp_resident_slots(sync_peers=True)
+            try:
+                result = method(self, *args, **kwargs)
+                succeeded = True
+                return result
+            finally:
+                # On success, barrier across DWDP peers so all updated shards are visible
+                # before any rank starts prefetching the next forward pass.
+                _invalidate_dwdp_resident_slots(sync_peers=succeeded)
 
     return wrapper
 
@@ -339,6 +357,7 @@ class WeightUpdater:
             load_format=load_format,
             load_config=load_config,
         )
+        _invalidate_dwdp_resident_slots()
 
         if recapture_cuda_graph and (
             self.device == "cuda"

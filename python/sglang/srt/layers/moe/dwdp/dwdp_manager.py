@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import sys
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 from torch import nn
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.dwdp.layout import (
     DwdpExpertLayout,
     build_layer_weight_specs,
@@ -39,6 +41,7 @@ class DwdpManager:
         self.layout: Optional[DwdpExpertLayout] = None
 
         self._weight_manager: Optional[DWDPWeightManager] = None
+        self._group = None
         self._moe_layer_indices: List[int] = []
 
     def setup(self, model: nn.Module) -> None:
@@ -85,6 +88,7 @@ class DwdpManager:
         )
 
         group = get_parallel().tp_group
+        self._group = group
         transport = DWDPTransport.create(
             layer_weight_specs=layer_weight_specs,
             local_params=local_params,
@@ -93,6 +97,24 @@ class DwdpManager:
             device_id=self.device_id,
         )
 
+        prefetch_depth = envs.SGLANG_DWDP_PREFETCH_DEPTH.get()
+        if prefetch_depth < 2:
+            raise ValueError(
+                f"SGLANG_DWDP_PREFETCH_DEPTH must be >= 2, got {prefetch_depth}"
+            )
+        prefetch_slice_mb = envs.SGLANG_DWDP_PREFETCH_SLICE_MB.get()
+        if prefetch_slice_mb < 0:
+            raise ValueError(
+                f"SGLANG_DWDP_PREFETCH_SLICE_MB must be >= 0, got {prefetch_slice_mb}"
+            )
+        prefetch_slice_experts = envs.SGLANG_DWDP_PREFETCH_SLICE_EXPERTS.get()
+        if prefetch_slice_experts < 0:
+            raise ValueError(
+                "SGLANG_DWDP_PREFETCH_SLICE_EXPERTS must be >= 0, "
+                f"got {prefetch_slice_experts}"
+            )
+        num_slots = min(prefetch_depth, max(2, len(self._moe_layer_indices)))
+
         weight_buffer = WeightBuffer.create(
             layer_weight_specs=layer_weight_specs,
             handles=transport.handle_set,
@@ -100,6 +122,7 @@ class DwdpManager:
             local_end=self.layout.local_expert_end,
             dwdp_size=self.dwdp_size,
             device_id=self.device_id,
+            num_slots=num_slots,
         )
 
         self._fill_edge_bytes(weight_buffer, transport.peer_views)
@@ -113,6 +136,9 @@ class DwdpManager:
             dwdp_rank=self.dwdp_rank,
             dwdp_size=self.dwdp_size,
             transport=transport,
+            prefetch_depth=num_slots,
+            prefetch_slice_bytes=prefetch_slice_mb * (1 << 20),
+            prefetch_slice_experts=prefetch_slice_experts,
         )
 
         for li, experts in moe_layers:
@@ -138,10 +164,59 @@ class DwdpManager:
         if self._weight_manager is not None:
             self._weight_manager.record_compute_and_prefetch_next(layer_idx)
 
-    def cleanup(self) -> None:
+    def invalidate_resident_slots(self, *, sync_peers: bool = True) -> None:
+        if self._weight_manager is None:
+            return
+        # Ensure all local weight writes and in-flight prefetches have landed in
+        # peer-visible HBM before clearing residency tags or starting new prefetches.
+        if (
+            getattr(self, "device_id", None) is not None
+            and torch.cuda.is_available()
+            and torch.cuda.is_initialized()
+        ):
+            torch.cuda.synchronize(self.device_id)
+        self._weight_manager.invalidate_resident_slots()
+        # Cross-rank barrier guarantees every peer has completed writing its local
+        # expert shards before any rank issues the next async peer prefetch.
+        group = getattr(self, "_group", None)
+        if (
+            sync_peers
+            and getattr(self, "dwdp_size", 1) > 1
+            and group is not None
+            and dist.is_initialized()
+        ):
+            barrier_group = getattr(group, "cpu_group", None) or getattr(
+                group, "device_group", None
+            )
+            if barrier_group is not None:
+                dist.barrier(group=barrier_group)
+
+    def cleanup(self, *, sync_peers: bool = True) -> None:
         if self._weight_manager is not None:
+            # Drain local CUDA work and wait for peers before unmapping local VMM
+            # slabs so no skewed peer still holds an in-flight NVLink copy from us.
+            if (
+                getattr(self, "device_id", None) is not None
+                and torch.cuda.is_available()
+                and torch.cuda.is_initialized()
+            ):
+                torch.cuda.synchronize(self.device_id)
+            group = getattr(self, "_group", None)
+            if (
+                sync_peers
+                and not sys.is_finalizing()
+                and getattr(self, "dwdp_size", 1) > 1
+                and group is not None
+                and dist.is_initialized()
+            ):
+                barrier_group = getattr(group, "cpu_group", None) or getattr(
+                    group, "device_group", None
+                )
+                if barrier_group is not None:
+                    dist.barrier(group=barrier_group)
             self._weight_manager.release()
             self._weight_manager = None
+        self._group = None
 
     @staticmethod
     def _collect_moe_layers(model: nn.Module) -> List[Tuple[int, FusedMoE]]:
