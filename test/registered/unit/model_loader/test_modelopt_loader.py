@@ -19,6 +19,7 @@ from transformers import PretrainedConfig
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.configs.model_config import ModelConfig, ModelImpl
 from sglang.srt.layers.linear import (
+    LinearBase,
     MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
@@ -1181,7 +1182,7 @@ class TestModelOptQuantConfigPackedModulesMapping(CustomTestCase):
             ("missing_key", base_config),
             ("explicit_none", {**base_config, "packed_modules_mapping": None}),
         ]
-        linear = ReplicatedLinear.__new__(ReplicatedLinear)
+        linear = LinearBase(16, 16)
 
         for label, config in cases:
             with self.subTest(case=label):
