@@ -2,16 +2,16 @@
 unified pool: same pages, same slot ids, same v2p table as the target -- one
 allocation, one free, one relocation.
 
-`DRAFT_BINDERS` maps a `HostKind.family` to the binder that builds the
-runner's pool over every host of that family; registering a binder is how a
-new host kind reaches the draft worker.
+Each draft part binds by its geometry: KV parts (MHA or MLA rows) through
+`_bind_dense`, recurrent-state parts through `_bind_state`.
 """
 
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, List, Mapping, Optional, Tuple
 
 import msgspec
 
-from sglang.srt.mem_cache.kv.decl import WindowLifetime
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.decl import MLAGeometry, StateGeometry, WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
 from sglang.srt.mem_cache.kv.layout.mla import DraftMLAView
 from sglang.srt.mem_cache.kv.layout.state import DraftStateView, MambaSubPoolSpec
@@ -20,12 +20,19 @@ from sglang.srt.mem_cache.kv.plan import KVStoragePlan
 from sglang.srt.mem_cache.kv.routed_cache import RoutedKVCache
 from sglang.srt.mem_cache.kv.state_storage import StateStorage
 from sglang.srt.mem_cache.layout.fused_draft import (
-    LAYER_WINDOW,
     FusedDraftPlacement,
-    MLADraftRegion,
     draft_state_layer_ids,
     draft_swa_layer_ids,
 )
+
+# The binder families, in the order a runner binds them.
+_DENSE, _STATE = "dense", "state"
+
+
+def _family(placement: FusedDraftPlacement, host: str) -> str:
+    """Which binder serves the draft part ``host`` stores: its geometry decides."""
+    geometry = placement.parts[host].geometry
+    return _STATE if isinstance(geometry, StateGeometry) else _DENSE
 
 
 def draft_kv_layer_ids(model) -> List[int]:
@@ -85,22 +92,9 @@ class BindContext(msgspec.Struct, frozen=True, kw_only=True):
         return tuple(
             host
             for host in self.placement.hosts()
-            if self.placement.host_kind(host).family == family
+            if _family(self.placement, host) == family
             and len(self.placement.lanes_for(self.runner, host)) > 0
         )
-
-
-Binder = Callable[[BindContext, FusedDraftBinding], FusedDraftBinding]
-
-DRAFT_BINDERS: Dict[str, Binder] = {}
-
-
-def register_draft_binder(family: str, binder: Binder) -> Binder:
-    assert family not in DRAFT_BINDERS, (
-        f"a draft binder is already registered for host family {family!r}"
-    )
-    DRAFT_BINDERS[family] = binder
-    return binder
 
 
 def bind_fused_draft(
@@ -116,8 +110,8 @@ def bind_fused_draft(
     req_to_token_pool,
     page_size: int,
 ) -> FusedDraftBinding:
-    """Bind draft runner ``runner`` to its fused lanes: one binder per host
-    family that holds lanes for it, in registry order, each refining the
+    """Bind draft runner ``runner`` to its fused lanes: one binder per family
+    of draft part that holds lanes for it, KV parts first, each refining the
     binding the previous one returned."""
     ctx = BindContext(
         placement=placement,
@@ -130,18 +124,12 @@ def bind_fused_draft(
         model_config=model_config,
         page_size=page_size,
     )
-    families: List[str] = []
-    for host in placement.hosts():
-        family = ctx.placement.host_kind(host).family
-        if family not in families and len(placement.lanes_for(runner, host)) > 0:
-            families.append(family)
+    binders = {_DENSE: _bind_dense, _STATE: _bind_state}
+    families = [family for family in binders if ctx.hosts_of(family)]
     assert families, f"draft runner {runner} holds no lane in any host"
     binding = FusedDraftBinding(req_to_token_pool=req_to_token_pool, state=target_state)
     for family in families:
-        assert family in DRAFT_BINDERS, (
-            f"no draft binder is registered for host family {family!r}"
-        )
-        binding = DRAFT_BINDERS[family](ctx, binding)
+        binding = binders[family](ctx, binding)
     assert binding.token_to_kv_pool is not None, (
         f"draft runner {runner}: no binder produced a KV pool"
     )
@@ -156,7 +144,7 @@ def _bind_dense(ctx: BindContext, binding: FusedDraftBinding) -> FusedDraftBindi
     Owner-only drafts use that view directly; other drafts route each layer to
     its host view and id space.
     """
-    hosts = ctx.hosts_of("dense")
+    hosts = ctx.hosts_of(_DENSE)
     kv_layer_ids = draft_kv_layer_ids(ctx.model)
     if len(hosts) == 1:
         layers_by_host = {hosts[0]: list(kv_layer_ids)}
@@ -169,7 +157,7 @@ def _bind_dense(ctx: BindContext, binding: FusedDraftBinding) -> FusedDraftBindi
                 layer_id
                 for layer_id in kv_layer_ids
                 if (layer_id in window)
-                == (ctx.placement.host_kind(host).serves == LAYER_WINDOW)
+                == isinstance(ctx.placement.parts[host].lifetime, WindowLifetime)
             ]
             for host in hosts
         }
@@ -181,7 +169,7 @@ def _bind_dense(ctx: BindContext, binding: FusedDraftBinding) -> FusedDraftBindi
         f"{ {host: list(lanes) for host, lanes in lanes_by_host.items()} }"
     )
     if hosts == (ctx.owner,) and not isinstance(
-        ctx.placement.region(ctx.owner), MLADraftRegion
+        ctx.placement.parts[ctx.owner].geometry, MLAGeometry
     ):
         pool = DraftMHAView(
             arena=ctx.arena,
@@ -220,7 +208,7 @@ def routed_draft_pool(
         layer_ids = sorted(layer_lanes)
         view_type = (
             DraftMLAView
-            if isinstance(plan.sub_pool(host).spec.draft_region, MLADraftRegion)
+            if isinstance(plan.sub_pool(host).spec.draft_part.geometry, MLAGeometry)
             else DraftMHAView
         )
         view = view_type(
@@ -231,23 +219,29 @@ def routed_draft_pool(
             },
             page_size=page_size,
         )
-        # Backends name the runner's window role "swa". Its view still names
-        # the actual storage band, which RunnerIds resolves to that band's ids.
-        route_name = (
-            "swa" if isinstance(plan.sub_pool(host).lifetime, WindowLifetime) else host
-        )
         layer_maps.append(
-            (
-                route_name,
-                view,
-                {layer_id: idx for idx, layer_id in enumerate(layer_ids)},
-            )
+            (host, view, {layer_id: idx for idx, layer_id in enumerate(layer_ids)})
+        )
+    # A backend's one window rail reads the window host playing the
+    # sliding-window role: the longest, when the layers span several.
+    windows = {
+        host: plan.sub_pool(host).lifetime.window
+        for host in lanes_by_host
+        if isinstance(plan.sub_pool(host).lifetime, WindowLifetime)
+    }
+    roles = {}
+    if windows:
+        roles[IdSpaceKind.SLIDING_WINDOW] = max(
+            windows,
+            key=lambda host: WindowLifetime(window=windows[host]).retention(),
         )
     layer_ids = [layer_id for _, _, indices in layer_maps for layer_id in indices]
     lead = layer_maps[0][1]
     return RoutedKVCache(
         arena=arena,
         owner=owner,
+        roles=roles,
+        windows=windows,
         layer_maps=layer_maps,
         page_size=page_size,
         start_layer=min(layer_ids),
@@ -256,9 +250,6 @@ def routed_draft_pool(
         head_num=lead.head_num,
         head_dim=lead.head_dim,
     )
-
-
-register_draft_binder("dense", _bind_dense)
 
 
 def _runner_state_layer_ids(ctx: BindContext) -> Tuple[int, ...]:
@@ -299,7 +290,7 @@ def fused_draft_state(
 
 def _bind_state(ctx: BindContext, binding: FusedDraftBinding) -> FusedDraftBinding:
     """This runner's recurrent-state block, over the target's slots."""
-    hosts = ctx.hosts_of("state")
+    hosts = ctx.hosts_of(_STATE)
     assert hosts == ("mamba",), (
         f"the state binder serves the 'mamba' host alone; got {hosts}"
     )
@@ -320,6 +311,3 @@ def _bind_state(ctx: BindContext, binding: FusedDraftBinding) -> FusedDraftBindi
         layer_lanes=dict(zip(layer_ids, lanes)),
     )
     return msgspec.structs.replace(binding, state=state)
-
-
-register_draft_binder("state", _bind_state)

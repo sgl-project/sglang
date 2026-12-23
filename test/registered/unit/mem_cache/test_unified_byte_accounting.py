@@ -35,7 +35,7 @@ from sglang.test.unified_allocator_fixtures import (
     build_window_chain,
 )
 
-register_cpu_ci(est_time=13, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _paged_pair(lazy: bool):
@@ -129,7 +129,7 @@ class TestChainFrontierOrder(unittest.TestCase):
         past the down member's LIVE low frontier. Both sides must be populated
         for this to be real corruption: an empty down band cannot overlap,
         its low frontier IS the buffer top."""
-        full, swa = _paged_pair(lazy=False)
+        full, swa = _paged_pair(lazy=True)
         chain = mea._end_pair_chain(full, swa)
         up, down = chain
         self.assertEqual(up.grow_direction, "up")
