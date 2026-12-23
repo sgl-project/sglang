@@ -85,6 +85,32 @@ def test_store_cache_int32_indices(batch_size, num_heads, head_dim, dtype):
     assert torch.equal(v_cache, v_cache_ref)
 
 
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize(
+    ("v_pages", "bad_index"),
+    [(4, -1), (5, 4), (3, 3)],
+    ids=["negative", "past-key-cache", "past-value-cache"],
+)
+def test_store_cache_rejects_out_of_range_indices(index_dtype, v_pages, bad_index):
+    """An invalid page in a batch must prevent all cache writes."""
+    k = torch.ones((2, 2, 8), dtype=torch.bfloat16, device=DEVICE)
+    v = torch.full_like(k, 2)
+    k_storage = torch.zeros((6, 2, 8), dtype=k.dtype, device=DEVICE)
+    v_storage = torch.zeros_like(k_storage)
+    # Pad the cache views so a missed bounds check stays within test storage.
+    k_cache = k_storage[1:5]
+    v_cache = v_storage[1 : 1 + v_pages]
+    indices = torch.tensor([0, bad_index], dtype=index_dtype, device=DEVICE)
+
+    with pytest.raises(
+        RuntimeError, match=rf"store_cache_cpu: page index {bad_index} out of range"
+    ):
+        _store_cache_cpu(k, v, k_cache, v_cache, indices)
+
+    assert torch.count_nonzero(k_storage) == 0
+    assert torch.count_nonzero(v_storage) == 0
+
+
 @pytest.mark.parametrize(
     ("k_scale", "v_scale"),
     [(None, None), (0.5, 0.25)],

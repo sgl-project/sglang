@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include "common.h"
 #include "vec.h"
 
@@ -34,6 +36,12 @@ void store_cache_kernel_impl(
     int64_t v_stride,
     int64_t kc_stride,
     int64_t vc_stride) {
+  // Validate the entire batch before any worker writes to the caches.
+  for (int64_t bs = 0; bs < batch_size; ++bs) {
+    const int64_t idx = static_cast<int64_t>(indices[bs]);
+    TORCH_CHECK(idx >= 0 && idx < num_pages, "store_cache_cpu: page index ", idx, " out of range [0, ", num_pages, ")");
+  }
+
   at::parallel_for(0, batch_size, 0, [&](int64_t begin, int64_t end) {
     for (int64_t bs = begin; bs < end; ++bs) {
       const int64_t idx = static_cast<int64_t>(indices[bs]);
@@ -88,7 +96,7 @@ void store_cache_cpu(
   int64_t batch_size = k.size(0);
   int64_t num_heads = k.size(1);
   int64_t head_size = k.size(2);
-  int64_t num_pages = k_cache.size(0);
+  int64_t num_pages = std::min(k_cache.size(0), v_cache.size(0));
   int64_t row_dim_value = num_heads * head_size;
   if (row_dim.has_value()) {
     CHECK_EQ(row_dim.value(), row_dim_value);
