@@ -18,6 +18,8 @@ kernels/plugin_kernels/      # provider contracts and registration
   amd/spec.py                #   AMD monokernel contract and registry
   <hardware>/<model>/        #   thin wrappers around the library's kernels
 srt/kernel_plugins/          # SGLang's integration
+  megakernel.py              #   shared install, TP agreement, preparation and dispatch
+  megakernel_validation.py   #   launch and worker requirement checks
   nvidia/settings.py         #   NVIDIA provider launch settings
   <hardware>/binding.py      #   startup checks, weight observation, TP agreement,
                              #   CUDA graph coverage, forward dispatch and fallback,
@@ -26,8 +28,9 @@ srt/kernel_plugins/          # SGLang's integration
 
 | Hardware | Server flag | Library |
 | --- | --- | --- |
-| `nvidia/` | `--enable-nvidia-megakernel` | [sgl-nvidia-mega](https://github.com/sgl-project/sgl-nvidia-mega) |
+| `nvidia/` | `--enable-megakernel` | [sgl-nvidia-mega](https://github.com/sgl-project/sgl-nvidia-mega) |
 | `amd/` | `--enable-amd-monokernel` | [sgl-amd-mono](https://github.com/sgl-project/sgl-amd-mono) |
+| `xpu/` | `--enable-xpu-monokernel` | [sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu) |
 
 ## How a plugin runs
 
@@ -69,17 +72,40 @@ with `register(architecture=..., target=..., path=...)`. Platform defaults
 can use `find_target_registration()` to consult registration metadata before
 loading a provider.
 
-Exact matches are selected automatically and checked against the resolved
-launch settings. A platform can implement `requires_megakernel()` for
-checkpoints or launch modes that need a provider even when no entry registered.
-A platform that sets `accepts_legacy_megakernel_flag` accepts the existing
-NVIDIA flag as a deprecated explicit request. The launcher records the selection
-so a model worker can verify it against the registrations loaded at startup.
-After loading weights, SGLang
-builds the provider and asks the platform for its whole-step dispatch. An
-optional model-scoped layout selects KV and recurrent-state pool classes before
-allocation. The dispatch can prepare once those pools and attention backends
-exist. It owns input staging when called from the eager runner.
+Pass `--enable-megakernel` to select an exact match and validate it against the
+resolved launch settings. Without the flag, SGLang uses the ordinary model
+path. An explicit request fails at startup if there is no exact match. The
+launcher records the selection so a model worker can verify it against the
+registrations loaded at startup.
+
+## Provider lifecycle
+
+Providers can extend `MegakernelSpec` and `Requirements` in their own packages.
+For example, `sgl-nvidia-mega` supplies the binding key, tensor verify entry,
+prefill graph support and SM residency requirement. Only the CUDA binding
+checks these extra fields. All providers use the shared registry and API v5
+callbacks.
+
+1. The scheduler applies the selected provider's optional `register_hooks()`
+   before constructing workers.
+2. After loading weights, each worker checks TP size, decode graph backend,
+   environment and model configuration, then calls `model_disable_reasons`
+   if provided.
+3. `install_provider` builds the selected spec and checks widths, preparation
+   and binding-specific metadata across TP ranks. NVIDIA reports draft entries
+   and graph variants. Platform delegates report the selection and pool layout.
+   All ranks agree before staging dispatch. Only after staging succeeds on every
+   rank does SRT publish the model's installation and any forward replacements.
+   Providers that enter collectives during a callback must coordinate their
+   own local failures before entering those collectives.
+4. Once pools and attention backends exist, the platform path calls the
+   optional `spec.prepare(built, view)` with a `PlatformPreparationView`
+   containing `token_to_kv_pool`, `req_to_token_pool` and `attn_backend`.
+   The delegate's optional `prepare(model_runner)` then initializes its runtime.
+   CUDA warmup prepares the same installation with its model-specific view
+   after model resources exist, including when recapturing graphs.
+5. A platform delegate owns eager input staging and receives the usual
+   model forward arguments, including embedding overrides on extend.
 
 ## Operators
 

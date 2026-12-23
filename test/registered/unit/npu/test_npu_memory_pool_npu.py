@@ -22,7 +22,11 @@ from sglang.srt.hardware_backend.npu.memory_pool_npu import (
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.device_pool_info import MLASplitBuffers
-from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_TOKEN_INT8
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    QUANT_MODE_MXFP8,
+    QUANT_MODE_TOKEN_FP8,
+    QUANT_MODE_TOKEN_INT8,
+)
 from sglang.srt.mem_cache.memory_pool import KVCache, MHATokenToKVPool
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -307,13 +311,13 @@ class TestMlaBranchPaths(CustomTestCase):
     def test_disagg_entries_fp8_skips_value_half(self):
         self.pool.dsa_kv_cache_store_c8 = True
         entries = self.pool._get_disagg_buffer_entries()
-        # K + index buffers only (N layers each), no V half.
-        self.assertEqual(len(entries), 2 + self.pool.num_indexer_layers)
+        # Only packed attention KV; indexer buffers are separate state.
+        self.assertEqual(len(entries), self.pool.layer_num)
 
-    def test_disagg_entries_include_index_scales(self):
+    def test_disagg_entries_exclude_index_scales(self):
         self.pool.index_k_scale_buffer = torch.zeros(2, 4, 1)
         entries = self.pool._get_disagg_buffer_entries()
-        self.assertEqual(len(entries), 2 * 2 + 2 * self.pool.num_indexer_layers)
+        self.assertEqual(len(entries), 2 * self.pool.layer_num)
 
     def test_fia_nz_zero_width_rope_skips_scatter(self):
         pool = _branches_make_mla(qk_rope_head_dim=0)
@@ -866,7 +870,7 @@ class TestMLAConstruction(CustomTestCase):
         pool = _mla_make_mla(index_head_dim=32, index_size=256)
         self.assertIsNotNone(pool.index_k_buffer)
         self.assertEqual(pool.index_k_buffer.shape[0], 2)
-        self.assertEqual(pool.get_kv_layer_ids(), [0, 1, 0, 1, 0, 1])
+        self.assertEqual(pool.get_kv_layer_ids(), [0, 1, 0, 1])
         self.assertEqual(pool.get_state_layer_ids(), [0, 1])
 
     def test_rejects_fp4_indexer(self):
@@ -1022,11 +1026,13 @@ class TestMLABuffers(CustomTestCase):
         with self.assertRaises(AssertionError):
             self.pool.get_compress_tail_buffers(0)
 
-    def test_disagg_layout(self):
-        layout = self.pool.get_dcp_remote_decode_layout()
-        self.assertIsNotNone(self.pool.k_buffer)
-        self.assertEqual(len(layout), len(self.pool.k_buffer) * 2 + 2)
-        self.assertTrue(all(isinstance(x, bool) for x in layout))
+    def test_disagg_configuration_keeps_indexer_state_replicated(self):
+        args = SimpleNamespace()
+        self.pool.configure_pd_dcp(args)
+        self.assertEqual(args.kv_buf_groups, 2)
+        self.assertTrue(args.dsa_index_k_replicated_on_decode)
+        self.assertEqual(self.pool.get_kv_layer_ids(), [0, 1, 0, 1])
+        self.assertEqual(self.pool.get_state_layer_ids(), [0, 1])
 
     def test_contiguous_buf_infos(self):
         ptrs, lens, items = self.pool.get_contiguous_buf_infos()
@@ -1198,6 +1204,7 @@ class TestMLASetKvBuffer(CustomTestCase):
 
     def test_set_index_k_scale_buffer(self):
         pool = _mla_make_mla(index_head_dim=32, index_size=256)
+        pool.indexer_quant_mode = QUANT_MODE_TOKEN_FP8
         pool.index_k_scale_dtype = torch.float32
         pool.index_k_scale_buffer = torch.zeros(2, 4, 1)
         with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
@@ -1205,6 +1212,20 @@ class TestMLASetKvBuffer(CustomTestCase):
                 0, torch.tensor([0]), torch.ones(1, dtype=torch.float32)
             )
         scatter_mock.assert_called_once()
+
+    def test_set_index_k_scale_buffer_mxfp8(self):
+        pool = _mla_make_mla(index_head_dim=32, index_size=256)
+        pool.indexer_quant_mode = QUANT_MODE_MXFP8
+        pool.index_k_scale_buffer = torch.zeros(2, 4, 1, 2, dtype=torch.uint8)
+        with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
+            pool.set_index_k_scale_buffer(
+                0, torch.tensor([0]), torch.ones(2, dtype=torch.uint8)
+            )
+        self.assertEqual(scatter_mock.call_args.args[2].dtype, torch.uint8)
+        with self.assertRaises(AssertionError):
+            pool.set_index_k_scale_buffer(
+                0, torch.tensor([0]), torch.ones(2, dtype=torch.float32)
+            )
 
     def test_get_index_k_scale_buffer(self):
         pool = _mla_make_mla(index_head_dim=32, index_size=256)

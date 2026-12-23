@@ -3,7 +3,10 @@ title: Ling-2.5-1T
 metatags:
     description: "Deploy Ling-2.5-1T with SGLang - 1T parameter MoE model with 63B active parameters, trillion-scale context length up to 1M tokens, and agentic tool calling capabilities."
 modalities: [text]
+capabilities: [moe, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## 1. Model Introduction
 
@@ -40,9 +43,10 @@ Ling-2.5-1T is also supported via the **nightly PyPI builds**. See the [SGLang I
 
 Ling-2.5-1T is a trillion-parameter BF16 model that requires multi-node deployment (at least 2 nodes). Use the configuration selector below to generate the deployment command for your hardware platform.
 
-import { Ling251TDeployment } from '/src/snippets/autoregressive/ling-25-1t-deployment.jsx'
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/inclusionAI/ling-25-1t.jsx";
 
-<Ling251TDeployment />
+<Deployment config={config} />
 
 ### Configuration Tips
 
