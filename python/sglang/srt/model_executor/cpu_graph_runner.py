@@ -931,6 +931,7 @@ def register_fake_ops(tp_size: int):
             sizes[last_dim] = d
             return input.new_empty(sizes)
 
+    @register_cpu_compile_fake("fp8_per_tensor_scaled_mm_cpu")
     @register_cpu_compile_fake("int8_scaled_mm_with_quant")
     def _(
         mat1,
@@ -945,18 +946,9 @@ def register_fake_ops(tp_size: int):
         return mat1.new_empty(M, N, dtype=out_dtype)
 
     @register_cpu_compile_fake("fp8_scaled_mm_cpu")
-    def _(
-        mat1,
-        mat2,
-        scales2,
-        block_size,
-        bias,
-        out_dtype,
-        is_vnni,
-    ):
-        M = mat1.shape[0]
-        N = mat2.shape[0]
-        return mat1.new_empty(M, N, dtype=out_dtype)
+    def _(mat1, mat2, scales2, block_size, bias, out_dtype, is_vnni, input_scale=None):
+        n = mat2.shape[0] * mat2.shape[3] if mat2.ndim == 4 else mat2.shape[0]
+        return mat1.new_empty((*mat1.shape[:-1], n), dtype=out_dtype)
 
     @register_cpu_compile_fake("mxfp4_scaled_mm_cpu")
     def _(mat1, mat2, scales2, bias, is_vnni):
@@ -1068,6 +1060,31 @@ def register_fake_ops(tp_size: int):
         eps=1e-6,
     ):
         output = torch.empty_like(value)
+        assert initial_state is not None
+        return output
+
+    @register_cpu_compile_fake("chunk_kda_cpu")
+    def _(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        scale,
+        initial_state,
+        initial_state_indices,
+        cu_seqlens,
+        use_qk_l2norm_in_kernel=False,
+        A_log=None,
+        dt_bias=None,
+        lower_bound=None,
+        beta_is_raw=False,
+        track_state=None,
+        track_chunk_idx=None,
+        eps=1e-6,
+        out=None,
+    ):
+        output = out if out is not None else torch.empty_like(value)
         assert initial_state is not None
         return output
 
