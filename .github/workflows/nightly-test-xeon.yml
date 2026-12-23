@@ -1,4 +1,5 @@
 name: Nightly Test (Xeon)
+run-name: ${{ inputs.phi4_ab && 'Phi-4 KV cache A/B (performance only)' || 'Nightly Test (Xeon)' }}
 
 # Xeon per-commit suites, nightly-only tests and large-model benchmarks.
 # The models (8B-35B) are too slow for per-commit CI. Use
@@ -11,6 +12,10 @@ on:
     - cron: '7 18 * * *'
   workflow_dispatch:
     inputs:
+      phi4_ab:
+        description: 'Only compare default vs bounded Phi-4 KV cache on each GNR'
+        type: boolean
+        default: false
       continue_on_error:
         description: 'Continue remaining tests after a failure; the workflow still fails'
         required: false
@@ -120,11 +125,13 @@ jobs:
             bash -c "source /opt/.venv/bin/activate && python3 -c 'import torch; import sgl_kernel; assert torch.cpu._is_amx_tile_supported(); assert hasattr(torch.ops.sgl_kernel, \"convert_weight_packed\"); '"
 
       - name: Install nightly visualization test dependency
+        if: ${{ !inputs.phi4_ab }}
         run: docker exec ci_sglang_${{ matrix.name }} uv pip install --python /opt/.venv/bin/python matplotlib
 
       # Phase 1: balance the PR suites and nightly-only UTs together across both GNRs.
       - name: Run unit test suites
         id: unit_tests
+        if: ${{ !inputs.phi4_ab }}
         timeout-minutes: 240
         run: |
           set -o pipefail
@@ -146,6 +153,47 @@ jobs:
           sleep 2
           test -s "$REPORT_DIR/host-monitor/monitor.pid" || echo "::warning::Host monitor did not start"
 
+      - name: Phi-4 KV cache A/B (four independent launches)
+        id: phi4_ab
+        if: ${{ inputs.phi4_ab }}
+        timeout-minutes: 60
+        run: |
+          set -o pipefail
+          docker exec -i -w /sglang-checkout/test \
+            -e SGLANG_IS_IN_CI=true -e PYTHONUNBUFFERED=1 \
+            -e GITHUB_STEP_SUMMARY="/sglang-checkout/$REPORT_DIR/model-summary.md" \
+            -e SGLANG_TEST_METRICS_FILE="/sglang-checkout/$REPORT_DIR/metrics.jsonl" \
+            ci_sglang_${{ matrix.name }} /opt/.venv/bin/python - "${{ matrix.name }}" <<'PY' 2>&1 | tee "$REPORT_DIR/model-batch-1.log"
+          import sys
+          from sglang.test.cpu_test_utils import CPU_BASE_ARGS, CPU_LAUNCH_TIMEOUT
+          from sglang.test.performance_test_runner import PerformanceTestParams
+          from sglang.test.run_combined_tests import run_combined_tests
+          from sglang.test.test_utils import ModelLaunchSettings
+          from sglang.test.xeon_nightly_baselines import XEON_NIGHTLY_BASELINES
+
+          model = "microsoft/Phi-4-reasoning"
+          baseline = XEON_NIGHTLY_BASELINES[model]
+          order = "ABBA" if sys.argv[1] == "gnr2" else "BAAB"
+          print(f"Phi-4 performance only: {order}; A=default, B=262144 tokens")
+          run_combined_tests(
+              test_name="Phi-4 KV A/B",
+              models=[
+                  ModelLaunchSettings(
+                      model, tp_size=2, variant=f"{i}_{arm}",
+                      extra_args=CPU_BASE_ARGS + (["--max-total-tokens", "262144"] if arm == "B" else []),
+                      launch_timeout=CPU_LAUNCH_TIMEOUT,
+                  )
+                  for i, arm in enumerate(order, 1)
+              ],
+              performance_params=PerformanceTestParams(
+                  batch_sizes=[16], input_lens=(1024,), output_lens=(1024,),
+                  baseline_ftl_s=baseline.max_ftl_s,
+                  baseline_itl_ms=baseline.max_itl_ms,
+              ),
+              share_server=True,
+          )
+          PY
+
       # Phase 2: nightly large-model accuracy + performance suite. Runs AFTER
       # phase 1 on the same box (serial docker exec), so only one server is ever
       # resident -> no dual-model OOM. Four balanced partitions run as two
@@ -155,7 +203,7 @@ jobs:
       # Continue after test failures once container and AMX setup succeeded.
       - name: Run nightly model accuracy + perf (batch 1)
         id: model_batch_1
-        if: ${{ !cancelled() && steps.run_container.outcome == 'success' && steps.check_amx.outcome == 'success' && (env.CONTINUE_ON_ERROR_FLAG != '' || steps.unit_tests.outcome == 'success') }}
+        if: ${{ !inputs.phi4_ab && !cancelled() && steps.run_container.outcome == 'success' && steps.check_amx.outcome == 'success' && (env.CONTINUE_ON_ERROR_FLAG != '' || steps.unit_tests.outcome == 'success') }}
         timeout-minutes: 300
         run: |
           set -o pipefail
@@ -171,7 +219,7 @@ jobs:
 
       - name: Run nightly model accuracy + perf (batch 2)
         id: model_batch_2
-        if: ${{ !cancelled() && steps.run_container.outcome == 'success' && steps.check_amx.outcome == 'success' && (env.CONTINUE_ON_ERROR_FLAG != '' || (steps.unit_tests.outcome == 'success' && steps.model_batch_1.outcome == 'success')) }}
+        if: ${{ !inputs.phi4_ab && !cancelled() && steps.run_container.outcome == 'success' && steps.check_amx.outcome == 'success' && (env.CONTINUE_ON_ERROR_FLAG != '' || (steps.unit_tests.outcome == 'success' && steps.model_batch_1.outcome == 'success')) }}
         timeout-minutes: 300
         run: |
           set -o pipefail
@@ -243,13 +291,17 @@ jobs:
         env:
           PARTITION_NAME: ${{ matrix.name }}
           UT_OUTCOME: ${{ steps.unit_tests.outcome }}
-          BATCH_1_OUTCOME: ${{ steps.model_batch_1.outcome }}
+          BATCH_1_OUTCOME: ${{ inputs.phi4_ab && steps.phi4_ab.outcome || steps.model_batch_1.outcome }}
           BATCH_2_OUTCOME: ${{ steps.model_batch_2.outcome }}
+          PHI4_AB: ${{ inputs.phi4_ab }}
         run: |
           mkdir -p "$REPORT_DIR"
           checkout_sha=$(git rev-parse HEAD 2>/dev/null || echo "$GITHUB_SHA")
           {
             printf '## Xeon nightly: %s\n\n' "$PARTITION_NAME"
+            if [[ $PHI4_AB == true ]]; then
+              printf 'Phi-4 performance only (A=default, B=262144 tokens)\n\n'
+            fi
             printf '**Runner:** `%s` · **Commit:** `%s`\n\n' "$RUNNER_NAME" "$checkout_sha"
             printf '| Phase | Result |\n| --- | --- |\n'
             printf '| Unit tests | %s |\n' "${UT_OUTCOME:-not run}"
