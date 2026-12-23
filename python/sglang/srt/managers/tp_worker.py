@@ -63,6 +63,7 @@ from sglang.srt.model_executor.graph_memory_usage import (
 )
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import (
+    engine_world_rank,
     get_device,
     get_exec,
     get_model,
@@ -219,15 +220,12 @@ class BaseTpWorker(ABC):
         return success, message
 
     def deserialize_own_rank(self, serialized_named_tensors):
-        """Each rank deserializes only its own payload, at its engine world rank
-        (tp_size * pp_rank + tp_rank); deserializing another rank's copy would
-        break producer-side CUDA-IPC refcounting."""
-        parallel = get_parallel()
+        """Each rank deserializes only its own payload, at its engine world rank;
+        deserializing another rank's copy would break producer-side CUDA-IPC
+        refcounting."""
         monkey_patch_torch_reductions()
         return MultiprocessingSerializer.deserialize(
-            serialized_named_tensors[
-                parallel.tp_size * parallel.pp_rank + parallel.tp_rank
-            ]
+            serialized_named_tensors[engine_world_rank(get_parallel())]
         )
 
     def get_weights_by_name(self, recv_req: GetWeightsByNameReqInput):
@@ -419,8 +417,7 @@ class TpModelWorker(BaseTpWorker):
         else:
             self.random_seed = broadcast_pyobj(
                 [get_device().random_seed],
-                get_parallel().tp_size * get_parallel().pp_rank
-                + get_parallel().tp_rank,
+                engine_world_rank(get_parallel()),
                 self.world_group.cpu_group,
                 src=self.world_group.ranks[0],
             )[0]

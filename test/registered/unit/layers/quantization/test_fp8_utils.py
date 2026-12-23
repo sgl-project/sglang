@@ -16,9 +16,11 @@ from sglang.srt.layers.quantization.fp8_utils import (
     Fp8GemmRunnerBackend,
     Mxfp8DenseGemmBackend,
     block_fp8_scale_to_mxfp8_e8m0,
+    block_quant_dequant,
     can_serve_block_fp8_as_mxfp8,
     inverse_transform_scale_ue8m0,
     quant_weight_ue8m0,
+    requant_block_fp8_to_mxfp8,
     resolve_block_fp8_mxfp8_backend,
     transform_scale_ue8m0,
 )
@@ -230,6 +232,34 @@ class TestBlockFp8AsMxfp8(CustomTestCase):
             block_fp8_scale_to_mxfp8_e8m0(
                 torch.full((2, 8), 1.5, device="cpu"), (64, 256), [32, 32]
             )
+
+    def test_moe_requant_gives_every_32_elements_their_block_scale(self):
+        """Serving 128x128 block-FP8 experts as MXFP8 repeats each block's
+        power-of-two scale over its rows, the partial last block included, and
+        over its four 32-wide K groups: the MXFP8 dequant must equal the block
+        dequant of the weight DeepGEMM's UE8M0 requant builds."""
+        gen = torch.Generator().manual_seed(0)
+        experts, n, k = 2, 200, 384
+        values = torch.randn(experts, n, k, generator=gen, device="cpu") * 100
+        weight = values.clamp(-448, 448).to(torch.float8_e4m3fn)
+        scale = torch.rand(experts, 2, 3, generator=gen, device="cpu") * 0.01 + 1e-3
+        expected = []
+        for e in range(experts):
+            w_e, s_e = quant_weight_ue8m0(
+                block_quant_dequant(weight[e], scale[e], [128, 128], torch.bfloat16),
+                [128, 128],
+            )
+            expected.append(block_quant_dequant(w_e, s_e, [128, 128], torch.float32))
+        weight_param = torch.nn.Parameter(weight, requires_grad=False)
+        exponents = requant_block_fp8_to_mxfp8(
+            weight_param, torch.nn.Parameter(scale, requires_grad=False)
+        )
+        self.assertEqual(exponents.shape, (experts, n, k // 32))
+        self.assertEqual(exponents.dtype, torch.uint8)
+        mxfp8_scale = torch.exp2(exponents.float() - 127).repeat_interleave(32, dim=-1)
+        self.assertTrue(
+            torch.equal(weight_param.float() * mxfp8_scale, torch.stack(expected))
+        )
 
     def test_serve_gate(self):
         platform = MagicMock()

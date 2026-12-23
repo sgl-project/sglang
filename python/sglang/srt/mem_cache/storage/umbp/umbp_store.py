@@ -1431,6 +1431,10 @@ class UMBPStore(HiCacheStorage):
             if rank_suffix is None
             else rank_suffix
         )
+        key_tag = getattr(host_pool, "key_tag", "")
+        if key_tag:
+            kv_rank_suffix = f"{kv_rank_suffix}_{key_tag}"
+            mha_suffix = f"{mha_suffix}_{key_tag}"
 
         components = getattr(host_pool, "components", None)
         if pool_name == PoolName.MAMBA:

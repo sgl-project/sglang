@@ -312,6 +312,7 @@ class WorkspaceLease(msgspec.Struct, frozen=True, kw_only=True):
     device: torch.device
     rank: int
     world_size: int
+    multinode: bool
     has_multicast: bool
     # NOTE: never access the fields below outside this file; not stable API
     _workspace: _Workspace
@@ -325,6 +326,7 @@ class WorkspaceLease(msgspec.Struct, frozen=True, kw_only=True):
             device=workspace.device,
             rank=workspace.rank,
             world_size=workspace.world_size,
+            multinode=workspace.multinode,
             has_multicast=workspace.has_multicast,
             _workspace=workspace,
             _cached_communicators={},

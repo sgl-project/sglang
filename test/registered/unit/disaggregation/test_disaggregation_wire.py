@@ -18,7 +18,7 @@ import msgspec
 import numpy as np
 import torch
 
-from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
@@ -89,6 +89,7 @@ from sglang.srt.disaggregation.utils import (
     compute_mamba_state_slice_byte_blocks,
     get_qsa_pending_state_indices,
     pp_sync_polls,
+    setup_state_kv_args,
     should_send_replicated_state,
 )
 from sglang.srt.distributed.communication_tags import P2PTag
@@ -182,6 +183,68 @@ class TestRequestWindowRetention(CustomTestCase):
         self.assertEqual(calls, [(3, 12, 21)])
         self.assertEqual(units.token_start, 12)
         self.assertEqual(units.unit_ids.tolist(), [3, 4, 5])
+
+
+def _static_storage(pool, draft=None) -> StaticKVStorage:
+    allocator = SimpleNamespace(storage=None, state=None, get_kvcache=lambda: pool)
+    return StaticKVStorage(None, allocator, draft_token_to_kv_pool=draft)
+
+
+class TestSWAWindowPoolStateArgs(CustomTestCase):
+    def test_window_pool_sends_the_index_cache_of_its_dsa_sub_pool(self):
+        """A window pool whose full-attention sub-pool is a DSA pool registered
+        only its window rows as state, so the decode side ran its indexer over
+        rows the prefill never sent. The index cache, with the draft's, must
+        ride beside the window state, and both MLA sub-pools must take the
+        one-buffer-per-layer transfer path."""
+        from sglang.srt.disaggregation.utils import is_mla_backend
+        from sglang.srt.mem_cache.memory_pool import (
+            DSATokenToKVPool,
+            MLATokenToKVPool,
+        )
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        mla = dict(
+            page_size=64,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        dsa = dict(**mla, index_head_dim=128, index_buf_size=64, kv_cache_dim=576)
+        target = SWAKVPool(
+            size=64,
+            size_swa=64,
+            page_size=64,
+            dtype=torch.bfloat16,
+            head_num=1,
+            head_dim=576,
+            swa_attention_layer_ids=[1, 2],
+            full_attention_layer_ids=[0],
+            device="cpu",
+            full_kv_pool_class=DSATokenToKVPool,
+            swa_kv_pool_class=MLATokenToKVPool,
+            full_kv_pool_kwargs=dsa,
+            swa_kv_pool_kwargs=mla,
+        )
+        draft = DSATokenToKVPool(size=64, layer_num=1, dtype=torch.bfloat16, **dsa)
+        window_infos = target.swa_kv_pool.get_contiguous_buf_infos()
+        index_infos = target.full_kv_pool.get_state_buf_infos()
+        draft_index_infos = draft.get_state_buf_infos()
+
+        kv_args = KVArgs()
+        setup_state_kv_args(kv_args, _static_storage(target, draft=draft))
+
+        self.assertTrue(is_mla_backend(target))
+        self.assertEqual(kv_args.state_types, [StateType.SWA, StateType.DSA])
+        self.assertEqual(
+            kv_args.state_data_ptrs,
+            [window_infos[0], index_infos[0] + draft_index_infos[0]],
+        )
+        self.assertEqual(
+            kv_args.state_item_lens,
+            [window_infos[2], index_infos[2] + draft_index_infos[2]],
+        )
 
 
 class TestDisaggregationWire(unittest.TestCase):

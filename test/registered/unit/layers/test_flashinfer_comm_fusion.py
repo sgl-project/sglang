@@ -363,6 +363,27 @@ class TestFlashInferAllReduceOnly(CustomTestCase):
             self.assertFalse(non_contiguous.is_contiguous())
             self.assertFalse(self._can_use(non_contiguous))
 
+    def test_shape_guard_rejects_zero_tokens_or_hidden_dim(self):
+        """Zero-token or zero-width tensors must fall back instead of launching grid.x=0."""
+        for backend in ("mnnvl", "trtllm"):
+            manager = self._make_manager(4)
+            manager.backend = backend
+            manager.dtype = torch.bfloat16
+            manager.use_fp32_lamport = False
+            with (
+                self._patched_attn_workspace(manager),
+                get_parallel().override(attn_tp_size=4),
+            ):
+                self.assertFalse(
+                    self._can_use(torch.empty((0, 16), dtype=torch.bfloat16))
+                )
+                self.assertFalse(
+                    self._can_use(torch.empty((4, 0), dtype=torch.bfloat16))
+                )
+                self.assertTrue(
+                    self._can_use(torch.randn((1, 16), dtype=torch.bfloat16))
+                )
+
     def test_rejects_when_unavailable(self):
         original_unavailable = fusion._flashinfer_allreduce_unavailable
         try:

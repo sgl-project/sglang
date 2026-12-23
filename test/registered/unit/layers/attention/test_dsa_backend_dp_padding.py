@@ -1,11 +1,15 @@
-import unittest
+import sys
 from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 
+from sglang.kernels.ops.attention import merge_state
 from sglang.srt.layers.attention import graph_utils
+from sglang.srt.layers.attention.dsa import dsa_loop
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+from sglang.srt.layers.attention.dsa.sparse_rows import SparseRowCache
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
     _apply_q_row_plan,
@@ -16,9 +20,13 @@ from sglang.srt.layers.attention.dsa_backend import (
 )
 from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.layers.moe.utils import MoeA2ABackend
+from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.forward_batch import set_forward_batch
+from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -55,6 +63,8 @@ def _trtllm_backend(metadata, *, dsa_index_topk, **overrides):
         num_dcp_q_heads=2,
         attn_dcp_size=1,
         dsa_shards_index_k=False,
+        loop_fused_h64_decode=False,
+        sparse_rows=lambda kv, **kwargs: SparseRowCache(kv, page_size=1),
     )
     backend.__dict__.update(overrides)
     backend._pad_topk_indices = MethodType(
@@ -130,15 +140,7 @@ class TestDSABackendDPPadding(CustomTestCase):
     def _check_sparse_prefill_padding(self, implementation, real_rows):
         rows = (real_rows + 3) // 4 * 4
         q = torch.arange(rows * 2 * 3, dtype=torch.float32).view(rows, 2, 3)
-        layer = SimpleNamespace(
-            layer_id=0,
-            head_dim=3,
-            qk_head_dim=3,
-            v_head_dim=2,
-            tp_q_head_num=2,
-            is_cross_attention=False,
-            scaling=1.0,
-        )
+        layer = RadixAttention(2, 3, 1.0, 1, 0, v_head_dim=2)
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
             out_cache_loc=torch.arange(rows),
@@ -236,6 +238,17 @@ class TestDSABackendDPPadding(CustomTestCase):
         ):
             _plan_live_rows(2, 3, SimpleNamespace())
 
+    def test_trtllm_decode_runs_real_rows_then_restores_physical_batch(self):
+        self._check_trtllm_padding(is_prefill=False)
+
+    def test_trtllm_prefill_narrows_metadata_to_live_cp_queries(self):
+        self._check_trtllm_padding(is_prefill=True)
+
+    def test_trtllm_prefill_plans_on_per_token_seq_lens(self):
+        # One request of four tokens: cache_seqlens_int32 has one row, but the
+        # prefill caller passes dsa_cache_seqlens_int32 with one row per token.
+        self._check_trtllm_padding(is_prefill=True, per_token_seq_lens=True)
+
     def _trtllm_attn_out(
         self,
         attn_output,
@@ -258,9 +271,7 @@ class TestDSABackendDPPadding(CustomTestCase):
             max_seq_len_k=12,
         )
         backend = _trtllm_backend(metadata, dsa_index_topk=2)
-        layer = SimpleNamespace(
-            layer_id=0, tp_q_head_num=2, head_dim=3, k_scale_float=None, scaling=1.0
-        )
+        layer = RadixAttention(2, 3, 1.0, 1, 0, v_head_dim=2)
         captured = {}
 
         def fake_decode(**kwargs):
@@ -369,14 +380,11 @@ class TestDSABackendDPPadding(CustomTestCase):
         )
         backend = _trtllm_backend(metadata, dsa_index_topk=2)
 
-        layer = SimpleNamespace(
-            layer_id=0,
-            tp_q_head_num=2,
-            head_dim=3,
-            k_scale_float=None,
-            scaling=1.0,
+        layer = RadixAttention(2, 3, 1.0, 1, 0, v_head_dim=2)
+        forward_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND if is_prefill else ForwardMode.DECODE,
+            _attn_output=None if is_prefill else torch.full((4, 4), -7.0),
         )
-        forward_batch = SimpleNamespace()
         q = torch.arange(4 * 2 * 3, dtype=torch.float32).view(4, 2, 3)
         topk_indices = torch.arange(4 * 2, dtype=torch.int32).view(4, 2)
         seq_lens = None
@@ -466,6 +474,189 @@ class TestDSABackendDPPadding(CustomTestCase):
         self.assertEqual(output.shape, (2 if is_prefill else 4, 1, 2, 2))
         self.assertTrue(torch.all(output[:2] == 1))
         self.assertTrue(torch.all(output[2:] == 0))
+        if not is_prefill:
+            self.assertTrue(torch.all(forward_batch._attn_output == -7))
+
+
+def test_merge_banks_hopper_output_contract():
+    """Hopper must reject a destination buffer instead of silently ignoring it."""
+    backend = SimpleNamespace(device_sm_major=9)
+    prefix = (torch.full((2, 2, 2), 2.0), torch.zeros(2, 2))
+    current = (torch.full((2, 2, 2), 6.0), torch.zeros(2, 2))
+    valid_rows = torch.tensor([True, False])
+    output = torch.full((2, 2, 2), -7.0)
+    kwargs = dict(
+        prefix=prefix,
+        current=current,
+        num_heads=2,
+        lse_scale=1.0,
+        valid_rows=valid_rows,
+    )
+    with patch(
+        "sglang.srt.layers.attention.merge_state.merge_state",
+        return_value=(torch.full((2, 2, 2), 4.0), torch.zeros(2, 2)),
+    ) as hopper_merge:
+        with pytest.raises(ValueError, match="caller-supplied.*SM100"):
+            dsa_loop._merge_banks(backend, **kwargs, out=output)
+        torch.testing.assert_close(output, torch.full_like(output, -7))
+        hopper_merge.assert_not_called()
+
+        result = dsa_loop._merge_banks(backend, **kwargs, out=None)
+        hopper_merge.assert_called_once()
+        torch.testing.assert_close(
+            hopper_merge.call_args.args, (prefix[0], prefix[1], current[0], current[1])
+        )
+    torch.testing.assert_close(result[0], torch.full_like(result[0], 4))
+    assert torch.count_nonzero(result[1]) == 0
+
+
+@pytest.mark.parametrize(
+    "tokens,dual_bank,breakable,step,heads,out_dtype,sm_major",
+    [
+        (4, False, False, 8, 64, torch.bfloat16, 10),
+        (3, False, True, 2, 64, torch.bfloat16, 10),
+        (0, False, True, 2, 64, torch.bfloat16, 10),
+        (4, True, False, 8, 64, torch.bfloat16, 10),
+        (3, True, True, 2, 64, torch.bfloat16, 10),
+        (0, True, False, 2, 64, torch.bfloat16, 10),
+        (3, False, True, 2, 16, torch.bfloat16, 10),
+        (3, False, True, 2, 80, torch.bfloat16, 10),
+        (3, True, True, 2, 64, torch.float16, 10),
+        (3, True, True, 2, 64, torch.bfloat16, 9),
+    ],
+)
+def test_trtllm_prefill_writes_graph_output(
+    tokens, dual_bank, breakable, step, heads, out_dtype, sm_major
+):
+    rows, width = 4, 4
+    layer = RadixAttention(heads, 3, 1.0, 1, 0, v_head_dim=2)
+    layer.loop_prefix_layer_id = 1 if dual_bank else None
+    slots = torch.zeros(tokens, width, dtype=torch.int32)
+    lens = torch.full((tokens,), width, dtype=torch.int32)
+    metadata = SimpleNamespace(cache_seqlens_int32=lens, max_seq_len_k=width)
+    backend = _trtllm_backend(
+        metadata,
+        dsa_index_topk=width,
+        use_fused_topk=True,
+        _get_fused_topk_page_table=lambda indices: indices,
+        workspace_buffer=torch.empty(32, dtype=torch.uint8),
+        device_sm_major=sm_major,
+    )
+    backend._multi_ctas_kv_counter_for = lambda rows: None
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        global_num_token_non_padded_cpu=tokens,
+        out_cache_loc=torch.arange(rows),
+        positions=torch.arange(rows),
+        _attn_output=None,
+        mha_return_lse=False,
+    )
+    output = torch.full((rows, heads * 2), float("nan"), dtype=out_dtype)
+    calls = []
+
+    def attention(q, k, v, layer, batch, save_kv_cache, **kwargs):
+        result = DeepseekSparseAttnBackend._forward_trtllm(
+            backend,
+            q,
+            k,
+            v,
+            layer,
+            batch,
+            lens,
+            save_kv_cache=False,
+            is_prefill=True,
+            **kwargs,
+        )
+        if dual_bank and sm_major < 10:
+            assert result.data_ptr() != output.data_ptr()
+            assert torch.isnan(output).all()
+        elif heads <= 64 and out_dtype == torch.bfloat16:
+            assert result.data_ptr() == output.data_ptr()
+        return result
+
+    backend.forward = attention
+    flashinfer = ModuleType("flashinfer")
+    decode = ModuleType("flashinfer.decode")
+    flashinfer.decode = decode
+
+    def kernel(*, query, out=None, lse=None, **kwargs):
+        calls.append(query.shape[0])
+        if out is None:
+            out = torch.empty((*query.shape[:-1], 2), dtype=torch.bfloat16)
+        out.fill_(2)
+        if lse is not None:
+            lse.zero_()
+        return out
+
+    decode.trtllm_batch_decode_with_kv_cache_mla = kernel
+
+    def merge(out, a, a_lse, b, b_lse, valid_rows, *args, **kwargs):
+        out.copy_((a + b) / 2)
+        out[~valid_rows] = 0
+
+    with (
+        patch.dict(
+            sys.modules, {"flashinfer": flashinfer, "flashinfer.decode": decode}
+        ),
+        patch(
+            "sglang.srt.layers.attention.dsa.dsa_dcp.SPARSE_MLA_MAX_ROWS_PER_LAUNCH",
+            step,
+        ),
+        patch(
+            "sglang.srt.layers.attention.dsa.dsa_dcp.trtllm_rows_per_call",
+            return_value=step,
+        ),
+        patch.object(
+            dsa_loop,
+            "_current_bank_window",
+            return_value=(slots, torch.ones(tokens, dtype=torch.bool), lens),
+        ),
+        patch.object(
+            dsa_loop, "_bank_rows", return_value=[(torch.zeros(1), slots)] * 2
+        ),
+        patch.object(merge_state, "_merge_attn_banks_kernel") as merge_kernel,
+        patch(
+            "sglang.srt.layers.attention.merge_state.merge_state",
+            side_effect=lambda a, a_lse, b, b_lse: ((a + b) / 2, a_lse),
+        ) as hopper_merge,
+        patch.object(
+            dsa_loop,
+            "forward_dual_bank_trtllm",
+            wraps=dsa_loop.forward_dual_bank_trtllm,
+        ) as dual_bank_forward,
+        patch(
+            "sglang.srt.layers.radix_attention.allocate_attention_outputs",
+            return_value=(output, None),
+        ),
+        patch(
+            "sglang.srt.layers.radix_attention.is_in_breakable_cuda_graph",
+            return_value=breakable,
+        ),
+        forward_context(ForwardContext(backend)),
+        set_forward_batch(batch),
+        prefill_graph_scope(
+            full_graph=not breakable, raw_num_tokens=tokens, zero_padded_tail=True
+        ),
+    ):
+        merge_kernel.__getitem__.return_value = merge
+        result = layer(
+            torch.zeros(rows, heads, 3, dtype=torch.bfloat16),
+            None,
+            None,
+            batch,
+            save_kv_cache=False,
+            topk_indices=torch.zeros(rows, width, dtype=torch.int32),
+        )
+    if dual_bank and sm_major < 10:
+        assert dual_bank_forward.call_args.kwargs["out"] is None
+        hopper_merge.assert_called_once()
+    assert result is output
+    torch.testing.assert_close(output[:tokens], torch.full_like(output[:tokens], 2))
+    assert torch.count_nonzero(output[tokens:]) == 0
+    assert sum(calls) == tokens * (2 if dual_bank else 1)
+    assert max(calls, default=0) <= step
+    assert batch._attn_output is None
+    assert batch.positions.shape[0] == batch.out_cache_loc.shape[0] == rows
 
 
 class TestDSADeterministicPrefillPath(CustomTestCase):
@@ -502,4 +693,4 @@ class TestDSADeterministicPrefillPath(CustomTestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__]))

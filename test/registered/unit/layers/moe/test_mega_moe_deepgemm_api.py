@@ -203,6 +203,41 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             mega_moe._mega_moe_max_num_sms.cache_clear()
             self._max_num_sms_patcher.start()
 
+    def test_sm90_keeps_residency_margin(self):
+        """SM90 MegaMoE has a whole-grid barrier; a full-grid launch deadlocks
+        against a concurrent NCCL kernel (PP + MTP). An outer budget below one
+        2-SM cluster is rejected instead of launching on 0 SMs."""
+        deep_gemm = self.deep_gemm
+        deep_gemm.set_num_sms(132)
+        self._max_num_sms_patcher.stop()
+        mega_moe._mega_moe_max_num_sms.cache_clear()
+        try:
+            with (
+                patch.object(mega_moe, "_device_sm", 90),
+                patch.object(
+                    mega_moe.envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS,
+                    "get",
+                    return_value=2,
+                ),
+                patch.object(
+                    torch.cuda,
+                    "get_device_properties",
+                    return_value=SimpleNamespace(multi_processor_count=132),
+                ),
+            ):
+                with mega_moe._configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+                    self.assertEqual(deep_gemm.get_num_sms(), 130)
+                self.assertEqual(deep_gemm.get_num_sms(), 132)
+
+                deep_gemm.set_num_sms(1)
+                with self.assertRaises(RuntimeError):
+                    with mega_moe._configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+                        pass
+                self.assertEqual(deep_gemm.get_num_sms(), 1)
+        finally:
+            mega_moe._mega_moe_max_num_sms.cache_clear()
+            self._max_num_sms_patcher.start()
+
     def test_v41_megamoe_selects_image_bias_on_local_rows(self):
         """Image rows must retain their router bias after attention-TP sharding.
 
@@ -231,6 +266,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                             2, dtype=torch.int32
                         ),
                         moe_dp_real_rows=lambda: None,
+                        forward_mode=None,
                     )
 
                     def run_experts(_experts, x, topk_ids, weights, **kwargs):

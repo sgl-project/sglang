@@ -27,6 +27,31 @@ _ERR_ADDRESS_OVERLAPPED = -7
 # Module-level shared engine instance, set by init_mooncake_transfer_engine().
 _mooncake_transfer_engine: Optional[KVTransferEngine] = None
 
+# Per peer, Mooncake's TCP transport holds this many queued plus this many
+# pending work items, one per transfer descriptor, and rejects the rest.
+_MOONCAKE_TCP_ADMISSION_LIMIT_ENVS = (
+    "MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER",
+    "MC_TCP_MAX_PENDING_ADMISSIONS_PER_PEER",
+)
+# Mooncake's bound for both limits, and its default from kvcache-ai/Mooncake#3710 on.
+_MOONCAKE_TCP_MAX_ADMISSION_LIMIT = 65535
+# Mooncake falls back to this for a limit that is not an integer in [1, 65535].
+_MOONCAKE_TCP_FALLBACK_ADMISSION_LIMIT = 1024
+
+
+def get_mooncake_tcp_queued_transfers_per_peer() -> int:
+    """The per-peer TCP queue capacity, parsed the way Mooncake parses it."""
+    value = os.environ.get(
+        _MOONCAKE_TCP_ADMISSION_LIMIT_ENVS[0], str(_MOONCAKE_TCP_MAX_ADMISSION_LIMIT)
+    )
+    if (
+        value.isascii()
+        and value.isdigit()
+        and 0 < int(value) <= _MOONCAKE_TCP_MAX_ADMISSION_LIMIT
+    ):
+        return int(value)
+    return _MOONCAKE_TCP_FALLBACK_ADMISSION_LIMIT
+
 
 def parse_ib_device_config(
     ib_device_str: Optional[str],
@@ -129,6 +154,12 @@ class MooncakeTransferEngine(KVTransferEngine):
                 "https://kvcache-ai.github.io/Mooncake/getting_started/build.html "
                 "to run SGLang with MooncakeTransferEngine."
             ) from e
+
+        # Workaround for kvcache-ai/Mooncake#4063 until the minimum Mooncake is 0.3.14:
+        # 0.3.13.post1 admits 1024 per peer and can stop serving a peer that overflows.
+        # The transport reads these once, when initialize() installs it.
+        for name in _MOONCAKE_TCP_ADMISSION_LIMIT_ENVS:
+            os.environ.setdefault(name, str(_MOONCAKE_TCP_MAX_ADMISSION_LIMIT))
 
         self.engine = TransferEngine()
         self.hostname = hostname

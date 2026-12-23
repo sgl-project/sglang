@@ -106,6 +106,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.load_snapshot import LoadSnapshot
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    engine_world_size,
     get_disagg,
     get_exec,
     get_lora,
@@ -213,12 +214,11 @@ def _check_lora_update_supported() -> None:
 
 
 def check_one_payload_per_engine_rank(payloads: List[bytes]) -> None:
-    parallel = get_parallel()
-    expected = parallel.tp_size * parallel.pp_size
+    expected = engine_world_size(get_parallel())
     if len(payloads) != expected:
         raise ValueError(
             "serialized_named_tensors must hold one payload per engine rank "
-            f"(tp_size * pp_size = {expected}), got {len(payloads)}"
+            f"(expected {expected}), got {len(payloads)}"
         )
 
 

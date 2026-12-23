@@ -16,6 +16,8 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
+    SidecarPoolSpec,
+    host_pool_name,
 )
 from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler
 from sglang.srt.mem_cache.hybrid_cache.host_pool_config import (
@@ -30,6 +32,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
     _check_device_pools_present,
     _KvStrategy,
     _require_single_row_dsv4_swa_pages,
+    _SwaStrategy,
     build_host_pool_group,
     build_hybrid_swa_group,
     build_unified_host_stack,
@@ -223,6 +226,48 @@ class TestHybridStageLayerMappings(CustomTestCase):
                 finally:
                     allocate.assert_not_called()
 
+    def test_swa_pools_desc_renders_normalized_entry_names(self):
+        """A hybrid SWA + HiCache launch died building its pool description.
+
+        `PoolEntry.__post_init__` stores every name as a plain string, so
+        reading `.value` off an `entry_map` key raises AttributeError and takes
+        the scheduler down before the server ever serves.
+        """
+        kvcache = SimpleNamespace(
+            start_layer=0,
+            full_attention_layer_id_mapping={1: 0},
+            layers_mapping={0: (0, True), 1: (0, False)},
+            full_kv_pool=object(),
+            swa_kv_pool=object(),
+            use_mla=False,
+        )
+        params = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(),
+            token_to_kv_pool_allocator=SimpleNamespace(state=SimpleNamespace()),
+            tp_cache_group=None,
+            pp_cache_group=None,
+            attn_cp_cache_group=None,
+            attn_tp_cache_group=None,
+        )
+        group = MagicMock()
+        group.entry_map = {
+            host_pool_name(name): object()
+            for name in (PoolName.KV, PoolName.INDEXER, PoolName.SWA)
+        }
+        with patch.object(
+            hybrid_pool_assembler,
+            "build_hybrid_swa_stack",
+            return_value=(group, SimpleNamespace(transfer_layer_id_max=2)),
+        ):
+            result = _SwaStrategy().build(
+                cache=SimpleNamespace(page_size=1),
+                kvcache=kvcache,
+                params=params,
+                server_args=None,
+                load_cache_event=None,
+            )
+        self.assertEqual(result.pools_desc, "KV + INDEXER + SWA")
+
 
 def _dsa_pool_stub(*, layer_num: int, size: int = 4096, shard: tuple | None = None):
     """DSATokenToKVPool shape without CUDA. ``shard=(rank, size)`` marks the pool
@@ -267,6 +312,22 @@ def _dsa_pool_stub(*, layer_num: int, size: int = 4096, shard: tuple | None = No
             rank, shard_size, layer_num
         )
     return pool
+
+
+def _kv_pool_stub(*, layer_num: int, size: int = 4096):
+    """A plain MLA KV pool without CUDA: declares KV only."""
+    from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+
+    return MLATokenToKVPool(
+        size=size,
+        page_size=64,
+        dtype=torch.bfloat16,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        layer_num=layer_num,
+        device="cpu",
+        enable_memory_saver=False,
+    )
 
 
 def _target_params(drafts=(), page_size=64):
@@ -614,6 +675,132 @@ class TestKvHostPoolRow(CustomTestCase):
                 pool, (draft,), host_cls=hybrid_pool_assembler.MLATokenToKVPoolHost
             )
         self._build(pool, (_dsa_pool_stub(layer_num=1),))
+
+
+class TestHybridSwaDeclaredIndexer(CustomTestCase):
+    """A hybrid-SWA stack whose full side is DSA (GLM LoopLM's window layout)
+    carries the INDEXER beside KV, or a host or storage restore brings back the
+    latent KV with stale index keys and the indexer selects a wrong Top-K. A
+    NextN draft without a window sub-pool packs onto the full side."""
+
+    def setUp(self):
+        # Structural CPU tests allocate pageable memory, without CUDA registration.
+        self.enterContext(
+            patch.object(
+                hybrid_pool_assembler,
+                "DSAIndexerPoolHost",
+                partial(pool_host_dsa.DSAIndexerPoolHost, pin_memory=False),
+            )
+        )
+
+    def _build_group(self, draft):
+        from sglang.srt.mem_cache.pool_host.mla import (
+            MLAHostAllocation,
+            MLATokenToKVPoolHost,
+        )
+
+        full_pool = _dsa_pool_stub(layer_num=3)
+        full_pool.skip_topk_layers = [False, True, False]  # device layer 1: shared
+        swa_pool = _kv_pool_stub(layer_num=2)
+        params = SimpleNamespace(mtp_draft_device_pools=(draft,))
+        drafts = hybrid_pool_assembler._mtp_full_device_pools(params)
+        self.assertEqual(drafts, (draft,))
+        self.assertEqual(
+            hybrid_pool_assembler._mtp_swa_device_pools(params, full_indices=False),
+            (),
+        )
+
+        def dummy_kv_host(**kwargs):
+            pool = kwargs["kv_pool"]
+            packed = kwargs["mtp_draft_device_pools"]
+            width = pool.kv_lora_rank + pool.qk_rope_head_dim
+            return MLATokenToKVPoolHost(
+                MLAHostAllocation(
+                    dtype=pool.store_dtype,
+                    kv_lora_rank=pool.kv_lora_rank,
+                    qk_rope_head_dim=pool.qk_rope_head_dim,
+                    kv_cache_dim=width,
+                    size_per_token=width
+                    * pool.store_dtype.itemsize
+                    * (pool.layer_num + len(packed)),
+                    draft_layer_num=len(packed),
+                ),
+                device_capacity_tokens=pool.size,
+                start_layer=pool.start_layer,
+                end_layer=pool.end_layer,
+                target_layer_num=pool.layer_num,
+                host_to_device_ratio=2,
+                host_size=0,
+                page_size=kwargs["page_size"],
+                layout="page_first",
+                pin_memory=False,
+            )
+
+        with (
+            patch.object(hybrid_pool_assembler, "build_kv_host_pool", dummy_kv_host),
+            patch.object(
+                hybrid_pool_assembler, "_get_allocator_type", return_value="default"
+            ),
+        ):
+            group = hybrid_pool_assembler.build_hybrid_swa_group(
+                page_size=64,
+                full_kv_pool=full_pool,
+                swa_kv_pool=swa_pool,
+                # Transfer layers 0, 2, 4 are full (device 0, 1, 2); 1, 3 window.
+                full_layer_mapping={0: 0, 2: 1, 4: 2},
+                swa_layer_mapping={1: 0, 3: 1},
+                mtp_full_device_pools=drafts,
+            )
+        self.addCleanup(group.get_pool(PoolName.INDEXER).destroy)
+        return group
+
+    def test_full_side_declares_indexer_and_packs_a_plain_draft(self):
+        draft = _dsa_pool_stub(layer_num=1)
+        group = self._build_group(draft)
+        self.assertEqual(
+            [e.name for e in group.entries],
+            [PoolName.KV, PoolName.INDEXER, PoolName.SWA],
+        )
+        kv, indexer, swa = (
+            group.entry_map[name]
+            for name in (PoolName.KV, PoolName.INDEXER, PoolName.SWA)
+        )
+        self.assertTrue(kv.is_primary_index_anchor)
+        # The draft packs as transfer layer 5, device layer 3, on KV and INDEXER.
+        self.assertEqual(
+            [kv.layer_mapper(t) for t in range(6)], [0, None, 1, None, 2, 3]
+        )
+        self.assertEqual(
+            [indexer.layer_mapper(t) for t in range(6)], [0, None, None, None, 2, 3]
+        )
+        self.assertEqual(
+            [swa.layer_mapper(t) for t in range(6)], [None, 0, None, 1, None, None]
+        )
+        self.assertEqual(kv.packed_draft_device_pools, (draft,))
+        self.assertEqual(indexer.packed_draft_device_pools, (draft,))
+        # The tree must issue the INDEXER transfers alongside every KV one.
+        self.assertEqual(
+            hybrid_pool_assembler._full_index_sidecar_specs(group),
+            [
+                SidecarPoolSpec(
+                    pool_name=PoolName.INDEXER, indices_from_pool=PoolName.KV
+                )
+            ],
+        )
+
+    def test_window_layout_pages_key_apart_from_full_length_pages(self):
+        """A window-layout page holds fewer layers than the same model's
+        full-length page. Under one storage name, two servers sharing an L3
+        directory find each other's pages and reject them on size, and since a
+        backup skips keys that exist, the second layout never persists its own."""
+        from sglang.srt.managers.cache_controller import storage_model_name
+
+        group = self._build_group(_dsa_pool_stub(layer_num=1))
+        anchor = group.entry_map[PoolName.KV].host_pool
+        self.assertNotEqual(
+            storage_model_name("org/model", anchor, torch.bfloat16),
+            "org/model-dtype_bfloat16",
+        )
 
 
 class TestDevicePoolPlanning(CustomTestCase):

@@ -1009,6 +1009,8 @@ def can_use_flashinfer_allreduce(
     # Dynamo, so statically-off configs must short-circuit before reaching them
     # (same ordering rule as flashinfer_ar_fusion_applies).
     token_num, hidden_dim = input_.shape
+    if token_num <= 0 or hidden_dim <= 0:
+        return False
 
     # MNNVL hard-fails instead of falling back when the width is not float4-aligned
     # (FlashInfer csrc/trtllm_mnnvl_allreduce.cu).

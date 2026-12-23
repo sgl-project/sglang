@@ -14,8 +14,10 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     build_prefill_registry,
 )
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
+    _resolve_transformer_layer_model,
     get_prefill_num_tokens_to_capture,
 )
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
@@ -152,6 +154,7 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
                         SimpleNamespace(
                             moe_num_token_non_padded=lambda: None,
                             moe_dp_real_rows=lambda: None,
+                            forward_mode=ForwardMode.EXTEND,
                         ),
                         num_tokens=4,
                         raw_num_tokens=2,
@@ -334,6 +337,110 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
         )
 
         self.assertIs(output, live_embeds)
+
+    def test_resolve_transformer_layer_model_accepts_nextn_decoder_only(self):
+        nextn_body = SimpleNamespace(decoder=SimpleNamespace(self_attn=object()))
+        nextn_wrapper = SimpleNamespace(model=nextn_body)
+        self.assertIs(_resolve_transformer_layer_model(nextn_wrapper), nextn_body)
+
+        non_nextn_decoder = SimpleNamespace(model=SimpleNamespace(decoder=object()))
+        with self.assertRaises(RuntimeError):
+            _resolve_transformer_layer_model(non_nextn_decoder)
+
+    def test_fill_input_embeds_slot_masks_oob_ids_and_zeros_padded_tail(self):
+        embed = torch.nn.Embedding(4, 3)
+        with torch.no_grad():
+            embed.weight.copy_(
+                torch.tensor(
+                    [
+                        [10.0, 10.0, 10.0],
+                        [1.0, 1.0, 1.0],
+                        [2.0, 2.0, 2.0],
+                        [3.0, 3.0, 3.0],
+                    ]
+                )
+            )
+        slot_buf = torch.full((6, 3), 99.0)
+        slot = SimpleNamespace(slice_for=lambda _bs, n: slot_buf[:n])
+
+        runner = SimpleNamespace()
+        runner._input_embeds_arg_idx = 3
+        runner.buffer_registry = SimpleNamespace(get_slot=lambda _name: slot)
+        runner.model_runner = SimpleNamespace(
+            is_draft_worker=True,
+            model=SimpleNamespace(get_input_embeddings=lambda: embed),
+        )
+
+        input_ids = torch.tensor([2, -5, 10**12, 3, 999999, -999999], dtype=torch.int64)
+        PrefillCudaGraphRunner._fill_input_embeds_slot(
+            runner,
+            (input_ids,),
+            {},
+            static_num_tokens=6,
+            raw_num_tokens=4,
+        )
+
+        expected = torch.tensor(
+            [
+                [2.0, 2.0, 2.0],
+                [10.0, 10.0, 10.0],
+                [10.0, 10.0, 10.0],
+                [3.0, 3.0, 3.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+            ]
+        )
+        torch.testing.assert_close(slot_buf, expected)
+
+    def test_fill_input_embeds_slot_preserves_draft_mm_embeds_and_embeds_tail(self):
+        embed = torch.nn.Embedding(4, 2)
+        with torch.no_grad():
+            embed.weight.copy_(
+                torch.tensor([[10.0, 10.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0]])
+            )
+        slot_buf = torch.full((5, 2), 99.0)
+        slot = SimpleNamespace(slice_for=lambda _bs, n: slot_buf[:n])
+
+        runner = SimpleNamespace()
+        runner._input_embeds_arg_idx = 3
+        runner.buffer_registry = SimpleNamespace(get_slot=lambda _name: slot)
+        runner.model_runner = SimpleNamespace(
+            is_draft_worker=True,
+            model=SimpleNamespace(get_input_embeddings=lambda: embed),
+        )
+
+        mm_embeds = torch.tensor(
+            [[5.0, 6.0], [7.0, 8.0], [0.0, 0.0]], dtype=torch.float32
+        )
+        mm_before = mm_embeds.clone()
+        fb = SimpleNamespace(
+            mm_input_embeds=mm_embeds,
+            forward_mode=ForwardMode.EXTEND,
+            contains_mm_inputs=lambda: True,
+            extend_start_loc=torch.tensor([0], dtype=torch.int64),
+            extend_seq_lens=torch.tensor([3], dtype=torch.int64),
+        )
+        input_ids = torch.tensor([10**12, 10**12 + 1, 2, 999, 999], dtype=torch.int64)
+        PrefillCudaGraphRunner._fill_input_embeds_slot(
+            runner,
+            (input_ids,),
+            {},
+            static_num_tokens=5,
+            raw_num_tokens=3,
+            forward_batch=fb,
+        )
+
+        expected = torch.tensor(
+            [
+                [5.0, 6.0],
+                [7.0, 8.0],
+                [2.0, 2.0],
+                [0.0, 0.0],
+                [0.0, 0.0],
+            ]
+        )
+        torch.testing.assert_close(slot_buf, expected)
+        torch.testing.assert_close(mm_embeds, mm_before)
 
 
 if __name__ == "__main__":

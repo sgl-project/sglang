@@ -68,9 +68,11 @@ __global__ void TreeSpeculativeSamplingTargetOnly(
   accept_index[bx * num_speculative_tokens] = last_accepted_retrive_idx;
   uint32_t num_accepted_tokens = 0;
   IdType2 cur_index = 0;
+  IdType2 reject_first_child = -1;
 
   for (uint32_t j = 1; j < num_speculative_tokens; ++j) {
-    cur_index = retrive_next_token[bx * num_draft_tokens + cur_index];
+    IdType2 first_child = retrive_next_token[bx * num_draft_tokens + cur_index];
+    cur_index = first_child;
     while (cur_index != -1) {
       IdType2 draft_index = retrive_index[bx * num_draft_tokens + cur_index];
       IdType2 draft_token_id = candidates[bx * num_draft_tokens + cur_index];
@@ -89,14 +91,26 @@ __global__ void TreeSpeculativeSamplingTargetOnly(
         last_accepted_retrive_idx = draft_index;
         break;
       } else {
-        // FIXME: leverage draft probs
-        draft_probs[cur_prob_offset + draft_token_id] = target_probs[cur_prob_offset + draft_token_id];
+        if (draft_probs != nullptr) {
+          draft_probs[cur_prob_offset + draft_token_id] = target_prob_single;
+        }
         cur_index = retrive_next_sibling[bx * num_draft_tokens + cur_index];
       }
     }
-    if (cur_index == -1) break;
+    if (cur_index == -1) {
+      reject_first_child = first_child;
+      break;
+    }
   }
   accept_token_num[bx] = num_accepted_tokens;
+  if (draft_probs == nullptr && num_accepted_tokens != num_speculative_tokens - 1 && reject_first_child != -1) {
+    if (tx == 0) {
+      for (IdType2 c = reject_first_child; c != -1; c = retrive_next_sibling[bx * num_draft_tokens + c]) {
+        target_probs[cur_prob_offset + candidates[bx * num_draft_tokens + c]] = DType(0);
+      }
+    }
+    __syncthreads();
+  }
 
   // we need a different coin for the final sampling
   coin = uniform_samples_for_final_sampling[bx];
@@ -110,7 +124,7 @@ __global__ void TreeSpeculativeSamplingTargetOnly(
     p_vec.fill(DType(0));
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
       q_vec.load(target_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
-      if (num_accepted_tokens != num_speculative_tokens - 1) {
+      if (draft_probs != nullptr && num_accepted_tokens != num_speculative_tokens - 1) {
         // there is no draft_probs for the bonus token
         p_vec.load(draft_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       }
@@ -143,7 +157,7 @@ __global__ void TreeSpeculativeSamplingTargetOnly(
     p_vec.fill(DType(0));
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
       q_vec.load(target_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
-      if (num_accepted_tokens != num_speculative_tokens - 1) {
+      if (draft_probs != nullptr && num_accepted_tokens != num_speculative_tokens - 1) {
         // there is no draft_probs for the bonus token
         p_vec.load(draft_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       }

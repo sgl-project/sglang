@@ -1,12 +1,14 @@
 import concurrent.futures
 import ctypes
+import os
+import sys
 import unittest
 from collections import defaultdict
 from functools import partial
 from queue import SimpleQueue
 from threading import Event, Lock
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 import torch
@@ -19,10 +21,17 @@ from sglang.srt.disaggregation.common.utils import (
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.buffers import group_units
-from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
+from sglang.srt.disaggregation.mooncake.conn import (
+    MooncakeKVManager,
+    MooncakeKVSender,
+    _sync_batch_descriptor_bound,
+)
 from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
+)
+from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+    MooncakeTransferEngine,
 )
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -32,6 +41,9 @@ from sglang.test.test_utils import CustomTestCase
 FOREGROUND = TransferIntent.FOREGROUND
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+
+_TCP_QUEUED = "MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER"
+_TCP_PENDING = "MC_TCP_MAX_PENDING_ADMISSIONS_PER_PEER"
 
 
 def _mock_transfer_parallel(testcase) -> None:
@@ -175,7 +187,10 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
 class TestMooncakeTransferBatching(unittest.TestCase):
     @staticmethod
     def _make_manager(
-        side_effect=None, enable_custom_mem_pool=False, max_batch_indices=0
+        side_effect=None,
+        enable_custom_mem_pool=False,
+        max_batch_indices=0,
+        max_batch_descriptors=0,
     ):
         engine = MagicMock()
         if side_effect is None:
@@ -192,6 +207,7 @@ class TestMooncakeTransferBatching(unittest.TestCase):
             custom_mem_pool_type="NVLINK" if enable_custom_mem_pool else None,
             enable_deferred_decode_kv_release=False,
             max_transfer_batch_indices=max_batch_indices,
+            max_transfer_batch_descriptors=max_batch_descriptors,
             get_mla_kv_ptrs_with_pp=MagicMock(return_value=([0, 1], [0, 1], 2)),
         )
         attach_mooncake_transport(
@@ -204,20 +220,83 @@ class TestMooncakeTransferBatching(unittest.TestCase):
         manager,
         dst_device_data_indices=None,
         dst_device_entries=None,
+        prefill_data_indices=(0, 1, 2, 3, 4),
+        dst_data_indices=(10, 11, 12, 13, 14),
     ):
         with concurrent.futures.ThreadPoolExecutor() as executor:
             return MooncakeKVManager._send_kvcache_generic(
                 manager,
                 mooncake_session_id="session",
                 item_lens=[10, 20],
-                prefill_data_indices=np.array([0, 1, 2, 3, 4], dtype=np.int32),
-                dst_data_indices=np.array([10, 11, 12, 13, 14], dtype=np.int32),
+                prefill_data_indices=np.array(prefill_data_indices, dtype=np.int32),
+                dst_data_indices=np.array(dst_data_indices, dtype=np.int32),
                 executor=executor,
                 dst_device_data_indices=dst_device_data_indices,
                 dst_device_entries=dst_device_entries,
                 src_keys=manager._local_keys.kv,
                 dst_keys=manager._peers["session"].keys.kv,
             )
+
+    def test_splits_descriptors_into_sequential_sync_batches(self):
+        """No synchronous batch may carry more descriptors than the bound.
+
+        Mooncake's TCP transport rejects descriptors past a peer's admission
+        queue and can then stop serving that peer (kvcache-ai/Mooncake#4063);
+        a failed batch must also end the send.
+        """
+        scattered = dict(
+            prefill_data_indices=(0, 2, 4, 6, 8),
+            dst_data_indices=(10, 12, 14, 16, 18),
+        )
+        manager = self._make_manager(max_batch_descriptors=4)
+        self.assertEqual(self._send(manager, **scattered), 0)
+        self.assertEqual(
+            manager.engine.batch_transfer_sync.call_args_list,
+            [
+                call(
+                    "session",
+                    [1000, 1020, 1040, 1060],
+                    [5100, 5120, 5140, 5160],
+                    [10, 10, 10, 10],
+                    FOREGROUND,
+                ),
+                call(
+                    "session",
+                    [1080, 2000, 2040, 2080],
+                    [5180, 6200, 6240, 6280],
+                    [10, 20, 20, 20],
+                    FOREGROUND,
+                ),
+                call("session", [2120, 2160], [6320, 6360], [20, 20], FOREGROUND),
+            ],
+        )
+
+        manager = self._make_manager(side_effect=[0, -1], max_batch_descriptors=4)
+        self.assertEqual(self._send(manager, **scattered), -1)
+        self.assertEqual(manager.engine.batch_transfer_sync.call_count, 2)
+
+    def test_descriptor_bound_fits_every_sender_in_the_tcp_queue(self):
+        """Concurrent senders share the per-peer queue Mooncake actually built.
+
+        Mooncake keeps 1024 for a limit outside [1, 65535], and the bound stays
+        at least 1 because 0 would mean an unbounded batch.
+        """
+        for limit, num_senders, expected in (
+            (None, 12, 65535 // 12),
+            ("4096", 4, 1024),
+            ("70000", 4, 256),
+            ("-8", 4, 256),
+            ("2", 4, 1),
+        ):
+            with self.subTest(limit=limit, num_senders=num_senders):
+                with patch.dict(os.environ):
+                    os.environ.pop(_TCP_QUEUED, None)
+                    if limit is not None:
+                        os.environ[_TCP_QUEUED] = limit
+                    self.assertEqual(
+                        _sync_batch_descriptor_bound(num_senders=num_senders),
+                        expected,
+                    )
 
     def test_pending_transport_result_is_not_success(self):
         manager = self._make_manager()
@@ -234,6 +313,39 @@ class TestMooncakeTransferBatching(unittest.TestCase):
         ret = MooncakeKVManager._transfer_copies(manager, "session", [copy])
 
         self.assertEqual(ret, -1)
+
+
+class TestMooncakeTcpAdmissionLimits(CustomTestCase):
+    def test_engine_exports_limits_before_the_transport_reads_them(self):
+        """Mooncake's TCP transport reads its admission limits once, at install.
+
+        Unset, it admits only 1024 queued descriptors per peer; a limit the user
+        set must survive.
+        """
+        names = (_TCP_QUEUED, _TCP_PENDING)
+        seen = {}
+
+        class FakeTransferEngine:
+            def initialize(self, *args):
+                seen.update({name: os.environ.get(name) for name in names})
+                return 0
+
+            def get_rpc_port(self):
+                return 12345
+
+        engine_module = ModuleType("mooncake.engine")
+        engine_module.TransferEngine = FakeTransferEngine
+        with (
+            patch.dict(os.environ),
+            patch.dict(
+                sys.modules,
+                {"mooncake": ModuleType("mooncake"), "mooncake.engine": engine_module},
+            ),
+        ):
+            os.environ.pop(_TCP_QUEUED, None)
+            os.environ[_TCP_PENDING] = "2048"
+            MooncakeTransferEngine(hostname="127.0.0.1")
+        self.assertEqual(seen, {_TCP_QUEUED: "65535", _TCP_PENDING: "2048"})
 
 
 class TestMooncakeScatteredPages(unittest.TestCase):

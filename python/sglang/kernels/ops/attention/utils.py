@@ -45,6 +45,8 @@ def mla_quantize_and_rope_for_fp8(
     is_neox: bool,
     kv_lora_rank: int,
     qk_rope_head_dim: int,
+    *,
+    pack_kv: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     import flashinfer.rope
 
@@ -70,6 +72,9 @@ def mla_quantize_and_rope_for_fp8(
             is_neox: Whether to use NeoX-style RoPE (interleaved) or GPT-style (half rotation)
             kv_lora_rank: Dimension of the no-position-encoding component
             qk_rope_head_dim: Dimension of the RoPE component
+            pack_kv: Allocate k_nope_out and k_rope_out as adjacent slices of one
+                contiguous [..., kv_lora_rank + qk_rope_head_dim] FP8 buffer so CP
+                all-gather can view them without a torch.cat copy.
 
         Returns:
             tuple: (merged_q_out, k_nope_out, k_rope_out) quantized to FP8
@@ -89,9 +94,16 @@ def mla_quantize_and_rope_for_fp8(
         dtype=attn_dtype,
     )
 
-    # Key outputs maintain original shapes but with FP8 dtype
-    k_rope_out = k_rope.new_empty(k_rope.shape, dtype=attn_dtype)
-    k_nope_out = k_nope.new_empty(k_nope.shape, dtype=attn_dtype)
+    if pack_kv and k_nope.shape[:-1] == k_rope.shape[:-1]:
+        kv_out = k_nope.new_empty(
+            *k_nope.shape[:-1], kv_lora_rank + qk_rope_head_dim, dtype=attn_dtype
+        )
+        k_nope_out = kv_out[..., :kv_lora_rank]
+        k_rope_out = kv_out[..., kv_lora_rank:]
+    else:
+        # Key outputs maintain original shapes but with FP8 dtype
+        k_rope_out = k_rope.new_empty(k_rope.shape, dtype=attn_dtype)
+        k_nope_out = k_nope.new_empty(k_nope.shape, dtype=attn_dtype)
 
     # Apply RoPE and quantize all components in a single fused kernel call
     # This kernel handles:
@@ -130,6 +142,18 @@ def mla_quantize_for_fp8_no_rope(
     qk_rope_head_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     attn_dtype = torch.float8_e4m3fn
+    if _is_cuda:
+        from sglang.kernels.ops.attention.mla_fp8_cast import (
+            mla_cast_fp8,
+            mla_cast_fp8_supported,
+        )
+
+        if (
+            q_nope.shape[-1] == kv_lora_rank
+            and q_rope.shape[-1] == qk_rope_head_dim
+            and mla_cast_fp8_supported(q_nope, q_rope, k_nope, k_rope)
+        ):
+            return mla_cast_fp8(q_nope, q_rope, k_nope, k_rope)
     q_len, num_heads = q_rope.shape[:2]
     q_out = q_rope.new_empty(
         q_len,

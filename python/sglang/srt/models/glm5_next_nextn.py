@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 
 
 class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
+    # The target's load_weights reads this and a draft never skips weights on it.
+    builds_visual = True
     supports_pd_decode_metadata_only_mm_inputs = True
 
     def prepare_cp_inputs(self, forward_batch, **kwargs):

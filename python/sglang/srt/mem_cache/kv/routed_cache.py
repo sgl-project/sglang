@@ -256,6 +256,10 @@ class RoutedKVCache(KVCache):
         return bool(getattr(self._owner_view, "kv_scale_ue8m0", False))
 
     @property
+    def fp8_cast_on_write(self) -> bool:
+        return bool(getattr(self._owner_view, "fp8_cast_on_write", False))
+
+    @property
     def kv_cache_dim(self):
         return getattr(self._owner_view, "kv_cache_dim", None)
 

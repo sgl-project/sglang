@@ -333,6 +333,13 @@ _KV_GEOMETRIES = {
         kv_cache_dtype=torch.bfloat16,
         layer_major=True,
     ),
+    "layer_major_unknown_latent": MLAGeometry(
+        kv_lora_rank=8,
+        qk_rope_head_dim=8,
+        kv_cache_dtype=torch.float8_e4m3fn,
+        row_format=MLARowFormat(name="unknown", row_bytes=32),
+        layer_major=True,
+    ),
 }
 _EXTRA_PARTS = {
     "rows_read_by_page": _TokenRows(row_bytes=16, part_name="paged"),
@@ -348,11 +355,17 @@ def _accepted(kv: str, extras) -> bool:
     if kv in ("mha", "mla"):
         # Token-major KV: its own layout, alone.
         return not extras
-    if kv == "layer_major_plain_latent" or "state" in extras:
+    if kv == "layer_major_unknown_latent" or "state" in extras:
         return False
     flat = kv == "rows_read_flat" or "rows_read_flat" in extras
     # Rows read at one token stride need pages of plain token entries.
-    by_page = {"layer_major_rows", "layer_major_latent", "blobs", "index_keys"}
+    by_page = {
+        "layer_major_rows",
+        "layer_major_latent",
+        "layer_major_plain_latent",
+        "blobs",
+        "index_keys",
+    }
     return not (flat and by_page & {kv, *extras})
 
 

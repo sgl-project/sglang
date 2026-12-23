@@ -223,6 +223,40 @@ class TestFfnExit(CustomTestCase):
             )
         self.assertIsInstance(hidden_states, UnreducedOutput)
 
+    def test_a_complete_output_may_hand_its_finalize_to_the_next_input(self):
+        """An output that owes no sum (attention DP, an MoE that combines itself)
+        still hands a finalize to the next input when the fusion takes it; a
+        tensor from the same exit completes as before."""
+        for accepts in (True, False):
+            with self.subTest(accepts=accepts):
+                fusions = types.SimpleNamespace(
+                    can_defer_finalize=lambda layer, fb, a=accepts: a
+                )
+                communicator = make_communicator(
+                    fuse=False, reduce_scatter=False, fusions=fusions
+                )
+                communicator.paths[BatchVariant.ORDINARY] = ordinary_steps(
+                    OutputContract(Layout(frozenset()))
+                )
+                handoff = object()
+                with communicator.output.ffn_exit(
+                    self.forward_batch, stream=ResidualStream()
+                ) as ffn_exit:
+                    seen = get_forward().defer_moe_finalize
+                self.assertEqual(seen, accepts)
+                if accepts:
+                    self.assertEqual(
+                        finish_exit(ffn_exit, handoff, self.residual),
+                        (handoff, self.residual),
+                    )
+                with communicator.output.ffn_exit(
+                    self.forward_batch, stream=ResidualStream()
+                ) as tensor_exit:
+                    hidden_states, _ = finish_exit(
+                        tensor_exit, self.hidden_states * 2, self.residual
+                    )
+                torch.testing.assert_close(hidden_states, self.hidden_states * 2 + 1)
+
 
 class TestReduceOutput(CustomTestCase):
     def setUp(self):

@@ -2,7 +2,28 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.utils.custom_op import register_custom_op
+
+
+def _use_fp8_local_rows(hidden_states, num_experts, local_num_experts, kwargs):
+    if (
+        hidden_states.shape[0] < 1024
+        or local_num_experts >= num_experts
+        or not envs.SGLANG_ENABLE_TRTLLM_MOE_LOCAL_ROWS.get()
+    ):
+        return False
+    import flashinfer
+    from flashinfer.fused_moe.core import ActivationType, Fp8QuantizationType
+
+    return (
+        flashinfer.__version__ == "0.7.3"
+        and kwargs.get("fp8_quantization_type", Fp8QuantizationType.DeepSeekFp8)
+        == Fp8QuantizationType.DeepSeekFp8
+        and kwargs.get("activation_type", ActivationType.Swiglu)
+        == ActivationType.Swiglu
+        and torch.cuda.get_device_capability(hidden_states.device) in ((10, 0), (10, 3))
+    )
 
 
 def _fake_fp8_block_scale_moe_out(
@@ -115,7 +136,16 @@ def trtllm_fp8_block_scale_moe_out_wrapper(
 
         kwargs["activation_type"] = ActivationType(activation_type)
 
-    trtllm_fp8_block_scale_moe(**kwargs)
+    if not use_shuffled_weight and _use_fp8_local_rows(
+        hidden_states, num_experts, local_num_experts, kwargs
+    ):
+        from sglang.kernels.ops.moe.trtllm_local_rows import (
+            trtllm_fp8_block_scale_local_rows,
+        )
+
+        trtllm_fp8_block_scale_local_rows(**kwargs)
+    else:
+        trtllm_fp8_block_scale_moe(**kwargs)
 
 
 def _fake_fp8_block_scale_routed_moe_out(
@@ -230,7 +260,16 @@ def trtllm_fp8_block_scale_routed_moe_out_wrapper(
 
         kwargs["activation_type"] = ActivationType(activation_type)
 
-    trtllm_fp8_block_scale_routed_moe(**kwargs)
+    if not use_shuffled_weight and _use_fp8_local_rows(
+        hidden_states, num_experts, local_num_experts, kwargs
+    ):
+        from sglang.kernels.ops.moe.trtllm_local_rows import (
+            trtllm_fp8_block_scale_local_rows,
+        )
+
+        trtllm_fp8_block_scale_local_rows(**kwargs)
+    else:
+        trtllm_fp8_block_scale_routed_moe(**kwargs)
 
 
 def _fake_fp8_per_tensor_scale_moe(

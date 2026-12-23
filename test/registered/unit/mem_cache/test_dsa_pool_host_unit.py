@@ -1,19 +1,27 @@
 import inspect
 import os
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
-from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
+from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MLATokenToKVPool
 from sglang.srt.mem_cache.pool_host.dsa import (
     DSAIndexerPoolHost,
 )
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=9, suite="base-b-test-1-gpu-small-amd")
 
@@ -50,6 +58,42 @@ class TestDSAOffloadSignatures(unittest.TestCase):
             with self.subTest(method_name=method_name):
                 signature = inspect.signature(getattr(DSATokenToKVPool, method_name))
                 self.assertIn("mamba_indices", signature.parameters)
+
+
+class TestSWADSALayerLoadWait(unittest.TestCase):
+    def test_swa_pool_index_key_reads_wait_for_the_layer_load(self):
+        page_size = 1 if is_hip() and not aiter_can_use_preshuffle_paged_mqa() else 64
+        mla = dict(
+            page_size=page_size,
+            device="cpu",
+            enable_memory_saver=False,
+            kv_lora_rank=4,
+            qk_rope_head_dim=2,
+        )
+        with get_parallel().override(attn_dcp_size=1):
+            pool = SWAKVPool(
+                size=page_size * 4,
+                size_swa=page_size * 2,
+                page_size=page_size,
+                dtype=torch.bfloat16,
+                head_num=1,
+                head_dim=6,
+                swa_attention_layer_ids=[10, 12],
+                full_attention_layer_ids=[11, 13],
+                device="cpu",
+                full_kv_pool_class=DSATokenToKVPool,
+                swa_kv_pool_class=MLATokenToKVPool,
+                full_kv_pool_kwargs={**mla, "index_head_dim": 128, "kv_cache_dim": 6},
+                swa_kv_pool_kwargs=mla,
+            )
+        waits = []
+        pool.register_layer_transfer_counter(SimpleNamespace(wait_until=waits.append))
+
+        pool.get_index_k_with_scale_buffer(13)
+        with mock.patch.object(pool.full_kv_pool, "get_index_k_scale_buffer") as read:
+            pool.get_index_k_scale_buffer(11, None, None, 0, 0)
+        self.assertEqual(waits, [3, 1])
+        read.assert_called_once_with(0, None, None, 0, 0)
 
 
 class TestDSAHiCacheTransfer(unittest.TestCase):

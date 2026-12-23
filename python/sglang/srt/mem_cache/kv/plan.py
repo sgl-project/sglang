@@ -37,12 +37,14 @@ from sglang.srt.mem_cache.kv.decl import (
 )
 from sglang.srt.mem_cache.kv.layout.base import SubPoolSpec
 from sglang.srt.mem_cache.kv.layout.composite import (
+    DRAFT_KV_PART,
     CompositeSubPoolSpec,
     LayerMajorRows,
     PageBlobs,
     UnitPart,
     UnitPartGeometry,
 )
+from sglang.srt.mem_cache.kv.layout.index_key import DRAFT_INDEX_K_PART
 from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
@@ -574,8 +576,7 @@ def _has_unit_view(geometry: PartGeometry) -> bool:
     return isinstance(geometry, (UnitPartGeometry, IndexKeyGeometry)) or (
         isinstance(geometry, MLAGeometry)
         and geometry.layer_major
-        and geometry.row_format is not None
-        and geometry.row_format.name == FP8_DS_MLA
+        and (geometry.row_format is None or geometry.row_format.name == FP8_DS_MLA)
     )
 
 
@@ -653,19 +654,52 @@ def _composite_spec(
     grow_direction: str,
     fused_draft: Optional[FusedDraftPlacement],
 ) -> CompositeSubPoolSpec:
-    if fused_draft is not None and name in fused_draft.parts:
-        raise ValueError(
-            f"a fused draft cannot ride in composite sub-pool {name!r} yet"
+    draft_part = None if fused_draft is None else fused_draft.parts.get(name)
+    unit_parts: List[UnitPart] = [
+        _unit_part(
+            parts[0].geometry, name=parts[0].name, layer_num=len(parts[0].layer_ids)
+        )
+    ]
+    if draft_part is not None:
+        draft_geometry = draft_part.geometry
+        if (
+            not isinstance(draft_geometry, MLAGeometry)
+            or draft_part.token_replicas != 1
+        ):
+            raise ValueError(
+                f"a fused draft cannot ride in composite sub-pool {name!r} yet"
+            )
+        # Keep draft latent rows immediately after target KV rows so both stay
+        # row-aligned before any variable-width per-page blobs.
+        unit_parts.append(
+            LayerMajorRows(
+                name=DRAFT_KV_PART,
+                layer_num=draft_part.lane_num,
+                row_bytes=(
+                    draft_geometry.kv_lora_rank + draft_geometry.qk_rope_head_dim
+                )
+                * store_dtype_for(draft_geometry.kv_cache_dtype).itemsize,
+            )
+        )
+    unit_parts.extend(
+        _unit_part(p.geometry, name=p.name, layer_num=len(p.layer_ids))
+        for p in parts[1:]
+    )
+    if draft_part is not None and draft_part.index_geometry is not None:
+        unit_parts.append(
+            PageBlobs(
+                name=DRAFT_INDEX_K_PART,
+                layer_num=draft_part.lane_num,
+                bytes_per_token=draft_part.index_geometry.bytes_per_token,
+            )
         )
     return CompositeSubPoolSpec(
         name=name,
         layer_num=len(parts[0].layer_ids),
         grow_direction=grow_direction,
         page_size=page_size,
-        parts=tuple(
-            _unit_part(p.geometry, name=p.name, layer_num=len(p.layer_ids))
-            for p in parts
-        ),
+        parts=tuple(unit_parts),
+        draft_part=draft_part,
     )
 
 

@@ -267,6 +267,7 @@ class DraftPartDecl(msgspec.Struct, frozen=True, kw_only=True):
     geometry: Union[MHAGeometry, MLAGeometry, StateGeometry]
     runner_layers: Tuple[Tuple[int, ...], ...]
     token_replicas: int = 1
+    index_geometry: Optional[IndexKeyGeometry] = None
 
     @property
     def lane_num(self) -> int:

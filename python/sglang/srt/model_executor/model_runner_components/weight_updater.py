@@ -35,7 +35,11 @@ from sglang.srt.model_loader.weight_utils import (
     get_pp_stage_load_group,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import (
+    engine_world_rank,
+    engine_world_size,
+    get_parallel,
+)
 from sglang.srt.utils import (
     MultiprocessingSerializer,
     dynamic_import,
@@ -484,17 +488,9 @@ class WeightUpdater:
         # The payload lists one entry per engine rank. An attention-owning
         # draft records its narrowed rank at init, so read the deployment rank
         # here, on the scheduler thread outside any draft scope.
-        parallel = get_parallel()
-        copies = parallel.tp_size * parallel.pp_size
-        for name, tensor in named_tensors:
-            if (
-                isinstance(tensor, LocalSerializedTensor)
-                and len(tensor.values) != copies
-            ):
-                return False, (
-                    f"{name}: expected one serialized copy per engine rank "
-                    f"({copies}), got {len(tensor.values)}"
-                )
+        count_error = _validate_local_serialized_tensor_counts(named_tensors)
+        if count_error is not None:
+            return False, count_error
         rank = _engine_rank()
         named_tensors = [
             (name, _unwrap_tensor(tensor, rank=rank, device=infered_device))
@@ -707,9 +703,19 @@ def _model_load_weights_direct(model, named_tensors: List[Tuple[str, torch.Tenso
                     module._refresh_after_direct_weight_update()
 
 
+def _validate_local_serialized_tensor_counts(named_tensors) -> Optional[str]:
+    copies = engine_world_size(get_parallel())
+    for name, tensor in named_tensors:
+        if isinstance(tensor, LocalSerializedTensor) and len(tensor.values) != copies:
+            return (
+                f"{name}: expected one serialized copy per engine rank "
+                f"({copies}), got {len(tensor.values)}"
+            )
+    return None
+
+
 def _engine_rank():
-    parallel = get_parallel()
-    return parallel.tp_size * parallel.pp_rank + parallel.tp_rank
+    return engine_world_rank(get_parallel())
 
 
 def _unwrap_tensor(tensor, rank, device):
@@ -721,6 +727,9 @@ def _unwrap_tensor(tensor, rank, device):
 def unwrap_local_serialized_tensors(named_tensors, device: str):
     if not any(isinstance(t, LocalSerializedTensor) for _, t in named_tensors):
         return named_tensors
+    count_error = _validate_local_serialized_tensor_counts(named_tensors)
+    if count_error is not None:
+        raise ValueError(count_error)
     monkey_patch_torch_reductions()
     rank = _engine_rank()
     current_device = torch.get_device_module(device).current_device()
@@ -734,7 +743,7 @@ def unwrap_local_serialized_tensors(named_tensors, device: str):
 class LocalSerializedTensor:
     """torch.Tensor that gets serialized by MultiprocessingSerializer (which only serializes a pointer and not the data).
     The i-th element in the list is the copy for engine rank i
-    (tp_size * pp_rank + tp_rank)."""
+    (engine_world_rank)."""
 
     values: List[bytes]
 

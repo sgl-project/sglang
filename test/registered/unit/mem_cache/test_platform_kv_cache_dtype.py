@@ -81,9 +81,13 @@ class TestPlatformKVCacheDtype(CustomTestCase):
                 kcc,
                 "get_memory",
                 return_value=SimpleNamespace(
-                    enable_page_major_kv_layout=False, enable_unified_memory=False
+                    enable_page_major_kv_layout=False,
+                    enable_unified_memory=False,
+                    enable_hisparse=False,
                 ),
             ),
+            patch.object(kcc, "max_speculative_num_draft_tokens", return_value=None),
+            patch.object(kcc, "_should_elide_dsa_index_k", return_value=False),
             patch.object(
                 kcc,
                 "get_exec",
@@ -110,7 +114,9 @@ class TestPlatformKVCacheDtype(CustomTestCase):
                 ),
                 is_dsa_model=True,
                 is_compressed_kv_model=False,
-                req_to_token_pool=None,
+                req_to_token_pool=SimpleNamespace(
+                    req_to_token=torch.zeros((1, 8), dtype=torch.int32)
+                ),
             )
 
     @staticmethod

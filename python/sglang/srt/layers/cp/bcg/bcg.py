@@ -53,18 +53,47 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 
+def pp_neighbor_uses_global_rows(offset: int) -> bool:
+    """Whether the adjacent pipeline stage at ``pp_rank + offset`` runs without
+    CP and therefore exchanges full-sequence (global) proxy rows."""
+    try:
+        parallel = get_parallel()
+        widths = parallel.pp_stage_tp_sizes
+        cp_sizes = parallel.pp_stage_cp_sizes
+        pp_rank = parallel.pp_rank
+    except (AssertionError, AttributeError, RuntimeError, ValueError):
+        return False
+    if not (widths and cp_sizes):
+        return False
+    from sglang.srt.distributed.pipeline_layout import stage_sizes
+
+    resolved = stage_sizes(tuple(widths), cp_sizes)
+    neighbor = pp_rank + offset
+    return 0 <= neighbor < len(resolved) and resolved[neighbor] == 1
+
+
 def filter_prefill_cp_bcg_capture_num_tokens(
     capture_num_tokens: list[int], server_args: ServerArgs
 ) -> list[int]:
     """Keep only token buckets where the selected CP strategy can run."""
     from sglang.srt.layers.cp.bcg import get_cp_bcg_input_type
 
-    input_type = get_cp_bcg_input_type(
-        ContextParallelStrategyKind.from_string(resolving_view(server_args).cp_strategy)
+    cfg = resolving_view(server_args)
+    kind = ContextParallelStrategyKind.from_string(cfg.cp_strategy)
+    input_type = get_cp_bcg_input_type(kind)
+    try:
+        parallel = get_parallel()
+        stage_cp_size = parallel.attn_cp_size
+        cp_min_tokens = getattr(parallel, "pp_stage_cp_min_tokens", 0)
+    except (AssertionError, AttributeError, RuntimeError, ValueError):
+        stage_cp_size = 1
+        cp_min_tokens = getattr(cfg, "pp_stage_cp_min_tokens", 0)
+    cp_size = (
+        stage_cp_size if stage_cp_size > 1 else resolved_view(server_args).attn_cp_size
     )
-    min_num_tokens = input_type.min_capture_tokens(
-        resolved_view(server_args).attn_cp_size
-    )
+    min_num_tokens = input_type.min_capture_tokens(cp_size)
+    if kind == ContextParallelStrategyKind.INTERLEAVE and cp_min_tokens:
+        min_num_tokens = max(min_num_tokens, int(cp_min_tokens))
     filtered = [size for size in capture_num_tokens if size >= min_num_tokens]
     if not filtered:
         raise ValueError(
@@ -321,9 +350,29 @@ def execute_prefill_cp_bcg(
 
         if not model.pp_group.is_last_rank:
             # A middle stage returns its PP proxy (aux hidden states, if any,
-            # are packed inside it). Send the rows an eager stage would send,
-            # so the next stage may replay or run eagerly on the same shard.
-            return _slice_output_rows(local_output, cp_input.eager_local_tokens)
+            # are packed inside it). Keep global rows when the next stage runs
+            # without CP; otherwise send the CP-local rows an eager CP stage
+            # would exchange.
+            out_rows = (
+                raw_num_tokens
+                if pp_neighbor_uses_global_rows(+1)
+                else cp_input.eager_local_tokens
+            )
+            out = _slice_output_rows(local_output, out_rows)
+            pp_proxy = kwargs.get("pp_proxy_tensors")
+            if (
+                isinstance(out, PPProxyTensors)
+                and pp_proxy is not None
+                and (mm_embeds := pp_proxy.tensors.get("mm_input_embeds")) is not None
+                and "mm_input_embeds" not in out.tensors
+            ):
+                out = PPProxyTensors(
+                    {
+                        **out.tensors,
+                        "mm_input_embeds": mm_embeds[:raw_num_tokens],
+                    }
+                )
+            return out
 
         local_output = _slice_output_rows(local_output, cp_input.live_local_tokens)
         capture_aux_hidden_states = getattr(model, "capture_aux_hidden_states", False)

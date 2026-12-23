@@ -415,6 +415,7 @@ def _prepare_draft_extend_lengths_kernel(
     mrope=None,
     MAKE_POSITIONS: tl.constexpr = False,
     MAKE_MROPE: tl.constexpr = False,
+    POS_SHIFT: tl.constexpr = 0,
 ):
     row = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     base = tl.load(seq_lens + row * STRIDE, row < BS, other=0).to(tl.int64)
@@ -429,7 +430,7 @@ def _prepare_draft_extend_lengths_kernel(
             tl.int64
         )
         prefix = tl.maximum(token_base - FRONT, 0).to(tl.int32)
-        position = prefix + (row % WIDTH).to(tl.int32)
+        position = prefix + (row % WIDTH).to(tl.int32) + POS_SHIFT
         tl.store(positions + row, position.to(tl.int64), row < BS * WIDTH)
         if MAKE_MROPE:
             for axis in tl.static_range(3):
@@ -460,7 +461,9 @@ def prepare_draft_extend_lengths(seq_lens, num_draft_tokens, front_offset):
     return prefix, extend, post
 
 
-def prepare_draft_extend_layout(seq_lens, num_draft_tokens, with_mrope):
+def prepare_draft_extend_layout(
+    seq_lens, num_draft_tokens, with_mrope, position_shift: int = 0
+):
     bs = seq_lens.numel()
     prefix = torch.empty((bs,), dtype=torch.int32, device=seq_lens.device)
     extend = torch.empty_like(prefix)
@@ -494,6 +497,7 @@ def prepare_draft_extend_layout(seq_lens, num_draft_tokens, with_mrope):
             mrope=mrope,
             MAKE_POSITIONS=True,
             MAKE_MROPE=with_mrope,
+            POS_SHIFT=position_shift,
         )
     return prefix, extend, post, (positions, starts, mrope)
 

@@ -68,8 +68,11 @@ class DeepseekModelNextN(nn.Module):
         config: PretrainedConfig,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
+        *,
+        fuse_eh_norm: bool = True,
     ) -> None:
         super().__init__()
+        self.fuse_eh_norm = fuse_eh_norm and _is_cuda
         if enable_nextn_moe_bf16_cast_to_fp8(quant_config):
             # refer to real DeepSeek V3 quant config
             moe_quant_config_override = Fp8Config(
@@ -216,10 +219,16 @@ class DeepseekModelNextN(nn.Module):
                     zero_allocator,
                     prev_topk_indices=index_topk_share.topk_indices,
                 )
-            hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
-            if not forward_batch.forward_mode.is_idle():
+            if forward_batch.forward_mode.is_idle():
+                hidden_states = residual_batch.complete_output(
+                    hidden_states, forward_batch
+                )
+            else:
                 hidden_states = residual_batch.final_norm(
-                    hidden_states, forward_batch, self.shared_head.norm
+                    hidden_states,
+                    forward_batch,
+                    self.shared_head.norm,
+                    finalize_norm=getattr(self, "finalize_norm", None),
                 )
 
             index_topk_share.update(topk_indices)
@@ -263,7 +272,7 @@ class DeepseekModelNextN(nn.Module):
             previous_hidden_states = torch.matmul(
                 previous_hidden_states, self.rot_weight
             )
-        if _is_cuda:
+        if self.fuse_eh_norm:
             eh_input = fused_eh_norm(
                 input_embeds,
                 previous_hidden_states,
@@ -281,6 +290,27 @@ class DeepseekModelNextN(nn.Module):
             )
         if isinstance(self.eh_proj, ReplicatedLinear):
             hidden_states, _ = self.eh_proj(eh_input)
+        elif (
+            isinstance(self.eh_proj, nn.Linear)
+            and self.eh_proj.bias is None
+            and eh_input.shape[0] == 1
+            and eh_input.is_cuda
+            and eh_input.dtype == torch.bfloat16
+        ):
+            from sglang.kernels.ops.gemm.bf16_gemv_small_m import (
+                bf16_gemv_small_m,
+                can_use_bf16_gemv_small_m,
+            )
+            from sglang.srt.batch_invariant_ops.batch_invariant_ops import (
+                is_batch_invariant_mode_enabled,
+            )
+
+            if not is_batch_invariant_mode_enabled() and can_use_bf16_gemv_small_m(
+                eh_input, self.eh_proj.weight
+            ):
+                hidden_states = bf16_gemv_small_m(eh_input, self.eh_proj.weight)
+            else:
+                hidden_states = self.eh_proj(eh_input)
         else:
             hidden_states = self.eh_proj(eh_input)
         return hidden_states
@@ -289,6 +319,8 @@ class DeepseekModelNextN(nn.Module):
 class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
     # The draft checkpoint reports the NextN architecture name.
     fused_shared_experts_architecture = "DeepseekV3ForCausalLMNextN"
+    # The JIT fused_eh_norm rounds some rows 1 ulp apart from RMSNorm (flashinfer).
+    fuse_eh_norm = True
 
     # Support amd/DeepSeek-R1-0528-MXFP4 renaming: model.layers.61*.
     # Ref: HF config.json for amd/DeepSeek-R1-0528-MXFP4
@@ -331,7 +363,10 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
         nextn_quant_config = self._resolve_nextn_quant_config(config, quant_config)
 
         self.model = DeepseekModelNextN(
-            config, nextn_quant_config, prefix=add_prefix("model", prefix)
+            config,
+            nextn_quant_config,
+            prefix=add_prefix("model", prefix),
+            fuse_eh_norm=self.fuse_eh_norm,
         )
         self.lm_head = ParallelLMHead(
             config.vocab_size,

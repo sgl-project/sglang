@@ -9,7 +9,10 @@ import torch
 from sglang.srt.layers.cp.base import (
     init_cp_strategy,
 )
-from sglang.srt.layers.cp.bcg.interleave_bcg import InterleaveCPBCGInput
+from sglang.srt.layers.cp.bcg.interleave_bcg import (
+    InterleaveCPBCGInput,
+    _indexer_with_kv,
+)
 from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.cp.padding import (
     get_cp_padding_align_size,
@@ -123,6 +126,219 @@ class TestPrefillCPBCGReplay(CustomTestCase):
         with get_parallel().override(attn_cp_rank=0, attn_cp_size=4):
             batch.extend_prefix_lens_cpu = [0, 1, 0]
             self.assertTrue(runner.can_run_graph(batch))
+
+    def test_short_prompt_below_cp_size_falls_back_to_eager(self):
+        """A prompt shorter than cp_size cannot activate CP and must not replay CP BCG."""
+        init_cp_strategy(enable_prefill_cp=True, cp_size=8, cp_strategy="interleave")
+        runner = self._make_runner()
+        runner.capture_num_tokens = [32, 64]
+        runner.max_num_tokens = 64
+        runner.prefill_cp_bcg_input = InterleaveCPBCGInput(
+            input_embeds=torch.empty(0),
+            positions=torch.empty(0),
+            bucket_local_tokens={32: 8, 64: 8},
+        )
+        batch = self._make_forward_batch()
+        batch.batch_size = 1
+        batch.input_ids = torch.zeros(1, dtype=torch.int64)
+        batch.extend_seq_lens_cpu = [1]
+        batch.extend_prefix_lens_cpu = [0]
+        batch.seq_lens_cpu = torch.tensor([1], dtype=torch.int64)
+        with get_parallel().override(attn_cp_rank=0, attn_cp_size=8):
+            self.assertFalse(runner.can_run_graph(batch))
+
+    def test_indexer_with_kv_narrows_padded_out_cache_loc_to_live_tokens(self):
+        """Bucket-padded out_cache_loc must narrow to live tokens so index-K writes never mismatch or touch slot 0."""
+        cp_size = 8
+        init_cp_strategy(
+            enable_prefill_cp=True, cp_size=cp_size, cp_strategy="interleave"
+        )
+        cases = [
+            (1, 32),
+            (26, 32),
+            (31, 32),
+            (32, 32),
+            (33, 64),
+        ]
+        for live_tokens, bucket_tokens in cases:
+            strategy = InterleaveCPStrategy(cp_size=cp_size)
+            captured_local = (
+                ((bucket_tokens // cp_size) + cp_size - 1) // cp_size * cp_size
+            )
+            for rank in (0, cp_size - 1):
+                with (
+                    self.subTest(
+                        live_tokens=live_tokens, bucket_tokens=bucket_tokens, rank=rank
+                    ),
+                    get_parallel().override(attn_cp_rank=rank, attn_cp_size=cp_size),
+                ):
+                    meta = strategy.build_metadata(
+                        num_tokens=live_tokens,
+                        seqs_len=[live_tokens],
+                        extend_seqs_len=[live_tokens],
+                    )
+                    pad_logical_token_to_physical(meta)
+                    meta.per_rank_actual_token = [captured_local] * cp_size
+                    meta.max_rank_len = [captured_local] * cp_size
+                    expected_logical = meta.per_rank_logical_token[rank]
+
+                    # Bucket-sized static buffers: live slots in [:live_tokens], zero sentinel in tail.
+                    out_cache_loc = torch.zeros(bucket_tokens, dtype=torch.int64)
+                    out_cache_loc[:live_tokens] = torch.arange(
+                        100, 100 + live_tokens, dtype=torch.int64
+                    )
+                    global_positions = torch.zeros(bucket_tokens, dtype=torch.int64)
+                    global_positions[:live_tokens] = torch.arange(
+                        live_tokens, dtype=torch.int64
+                    )
+                    fb = SimpleNamespace(
+                        extend_seq_lens_cpu=[live_tokens],
+                        attn_cp_metadata=meta,
+                        out_cache_loc=out_cache_loc,
+                        positions=global_positions,
+                    )
+
+                    x = torch.randn(captured_local, 4)
+                    q_lora = torch.randn(captured_local, 4)
+                    local_positions = torch.arange(captured_local, dtype=torch.int64)
+                    kv_local = torch.randn(captured_local, 6)
+                    output = torch.full((captured_local, 3), 99, dtype=torch.int32)
+                    kv_output = torch.full((bucket_tokens, 6), 7.0)
+                    observed = {}
+
+                    def _fake_gather(
+                        indexer, x_in, q_in, pos_in, batch_in, layer_id, kv_in
+                    ):
+                        observed["loc"] = batch_in.out_cache_loc.clone()
+                        observed["pos"] = batch_in.positions.clone()
+                        topk_val = torch.full(
+                            (expected_logical, 3), 5, dtype=torch.int32
+                        )
+                        kv_val = torch.full((live_tokens, 6), 2.0)
+                        return topk_val, kv_val
+
+                    with (
+                        patch(
+                            "sglang.srt.layers.cp.bcg.interleave_bcg.get_tc_piecewise_forward_context",
+                            return_value=SimpleNamespace(forward_batch=fb),
+                        ),
+                        patch(
+                            "sglang.srt.layers.cp.bcg.interleave_bcg.run_indexer_with_kv_gather",
+                            side_effect=_fake_gather,
+                        ),
+                    ):
+                        _indexer_with_kv(
+                            object(),
+                            x,
+                            q_lora,
+                            local_positions,
+                            output,
+                            0,
+                            kv_local,
+                            kv_output,
+                        )
+
+                    self.assertEqual(observed["loc"].shape[0], live_tokens)
+                    self.assertTrue(
+                        torch.equal(observed["loc"], out_cache_loc[:live_tokens])
+                    )
+                    self.assertFalse(bool((observed["loc"] == 0).any()))
+                    self.assertEqual(observed["pos"].shape[0], live_tokens)
+                    self.assertIs(fb.out_cache_loc, out_cache_loc)
+                    self.assertIs(fb.positions, global_positions)
+                    self.assertTrue(
+                        torch.equal(
+                            kv_output[:live_tokens], torch.full((live_tokens, 6), 2.0)
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            kv_output[live_tokens:],
+                            torch.zeros(bucket_tokens - live_tokens, 6),
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            output[:expected_logical],
+                            torch.full((expected_logical, 3), 5, dtype=torch.int32),
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            output[expected_logical:],
+                            torch.full(
+                                (captured_local - expected_logical, 3),
+                                -1,
+                                dtype=torch.int32,
+                            ),
+                        )
+                    )
+
+    def test_indexer_with_kv_rejects_short_out_cache_loc_and_restores_on_error(self):
+        """Short out_cache_loc fails loudly with cp_rank and errors restore static batch buffers."""
+        cp_size = 8
+        init_cp_strategy(
+            enable_prefill_cp=True, cp_size=cp_size, cp_strategy="interleave"
+        )
+        strategy = InterleaveCPStrategy(cp_size=cp_size)
+        meta = strategy.build_metadata(
+            num_tokens=26, seqs_len=[26], extend_seqs_len=[26]
+        )
+        with get_parallel().override(attn_cp_size=cp_size):
+            pad_logical_token_to_physical(meta)
+        meta.per_rank_actual_token = [8] * cp_size
+        meta.max_rank_len = [8] * cp_size
+
+        x = torch.zeros(8, 4)
+        q_lora = torch.zeros(8, 4)
+        local_positions = torch.zeros(8, dtype=torch.int64)
+        kv_local = torch.zeros(8, 6)
+        output = torch.zeros((8, 3), dtype=torch.int32)
+        kv_output = torch.zeros((32, 6))
+
+        short_fb = SimpleNamespace(
+            extend_seq_lens_cpu=[26],
+            attn_cp_metadata=meta,
+            out_cache_loc=torch.arange(1, 20, dtype=torch.int64),
+            positions=torch.arange(32, dtype=torch.int64),
+        )
+        with (
+            get_parallel().override(attn_cp_rank=3, attn_cp_size=cp_size),
+            patch(
+                "sglang.srt.layers.cp.bcg.interleave_bcg.get_tc_piecewise_forward_context",
+                return_value=SimpleNamespace(forward_batch=short_fb),
+            ),
+            self.assertRaisesRegex(ValueError, r"out_cache_loc has 19 rows.*cp_rank=3"),
+        ):
+            _indexer_with_kv(
+                object(), x, q_lora, local_positions, output, 0, kv_local, kv_output
+            )
+
+        full_loc = torch.arange(100, 132, dtype=torch.int64)
+        full_pos = torch.arange(32, dtype=torch.int64)
+        err_fb = SimpleNamespace(
+            extend_seq_lens_cpu=[26],
+            attn_cp_metadata=meta,
+            out_cache_loc=full_loc,
+            positions=full_pos,
+        )
+        with (
+            get_parallel().override(attn_cp_rank=2, attn_cp_size=cp_size),
+            patch(
+                "sglang.srt.layers.cp.bcg.interleave_bcg.get_tc_piecewise_forward_context",
+                return_value=SimpleNamespace(forward_batch=err_fb),
+            ),
+            patch(
+                "sglang.srt.layers.cp.bcg.interleave_bcg.run_indexer_with_kv_gather",
+                side_effect=RuntimeError("boom"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "boom"),
+        ):
+            _indexer_with_kv(
+                object(), x, q_lora, local_positions, output, 0, kv_local, kv_output
+            )
+        self.assertIs(err_fb.out_cache_loc, full_loc)
+        self.assertIs(err_fb.positions, full_pos)
 
     def test_breakable_replay_ignores_the_attention_state_of_other_buckets(self):
         """Each replayed break restores the state its own graph captured, so
@@ -608,6 +824,20 @@ class TestCPZigzagStrategy(CustomTestCase):
             return strategy.can_apply(8, fb), strategy.can_apply(8, fb)
 
 
+class TestCPInterleaveMinTokens(CustomTestCase):
+    def test_batches_below_the_minimum_run_unsharded(self):
+        strategy = InterleaveCPStrategy(cp_size=4, min_tokens=8192)
+
+        def applies(tokens):
+            batch = SimpleNamespace(
+                forward_mode=_ExtendMode(), extend_seq_lens_cpu=[tokens]
+            )
+            return strategy.can_apply(tokens, batch)
+
+        self.assertFalse(applies(8191))
+        self.assertTrue(applies(8192))
+
+
 class TestCPInterleaveStrategy(CustomTestCase):
     def setUp(self):
         init_cp_strategy(
@@ -819,6 +1049,45 @@ class TestCPInterleaveStrategy(CustomTestCase):
                 )
 
             self.assertTrue(torch.equal(gathered, x))
+
+    def test_interleave_shards_mrope_positions_by_token(self):
+        """An MRoPE model's positions are ``[sections, tokens]``. Sharding
+        their first dim hands a rank one rotary section instead of its tokens'
+        positions, so every CP rank rotates its rows at the wrong positions;
+        each section must be sharded and padded like 1-D positions."""
+        cp_size, total_tokens = 4, 10
+        positions = torch.stack(
+            [
+                torch.arange(total_tokens),
+                torch.arange(total_tokens) * 2,
+                torch.arange(total_tokens) * 3,
+            ]
+        )
+        for rank in range(cp_size):
+            metadata = self._metadata_for_rank(
+                rank,
+                cp_size=cp_size,
+                seq_lens=[total_tokens],
+                extend_seq_lens=[total_tokens],
+            )
+            with patch(
+                "sglang.srt.layers.cp.padding.get_cp_padding_align_size",
+                return_value=4,
+            ):
+                pad_logical_token_to_physical(metadata)
+            fb = self._forward_batch(metadata, [total_tokens])
+            strategy = InterleaveCPStrategy(cp_size=cp_size)
+            with get_parallel().override(attn_cp_rank=rank, attn_cp_size=cp_size):
+                local = strategy.shard_position_ids(positions, fb)
+                flat = strategy.shard_position_ids(positions[0], fb)
+
+            logical_len = metadata.per_rank_logical_token[rank]
+            self.assertEqual(local.shape, (3, 4))
+            self.assertTrue(
+                torch.equal(local[:, :logical_len], positions[:, rank::cp_size])
+            )
+            self.assertTrue(torch.count_nonzero(local[:, logical_len:]) == 0)
+            self.assertTrue(torch.equal(local[0], flat))
 
     def test_interleave_gathers_hidden_states_to_original_order(self):
         cp_size = 4

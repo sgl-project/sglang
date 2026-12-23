@@ -760,6 +760,29 @@ class Envs:
     SGLANG_AITER_DECODE_PARTITION_BUCKETS = EnvBool(True)
     # size the KV pool after CUDA-graph capture
     SGLANG_ENABLE_POST_CAPTURE_KV_SIZING = EnvBool(False)
+    # GLM LoopLM: run the few-row sparse decode of an fp8 KV cache on the fused CUDA
+    # kernels (glm_loop_fp8_sparse_decode, SM100 / SM103 / SM107) instead of the Triton
+    # split-K; a JIT toolchain older than CUDA 13.0 keeps the split-K.
+    SGLANG_ENABLE_GLM_LOOP_FUSED_FP8_DECODE = EnvBool(True)
+    # SM100, 64 heads: auto-select measured FP4 sparse decode shapes.
+    # Set 0 for the BF16 gather or 1 for direct FP4 reads on all supported rows.
+    SGLANG_ENABLE_GLM_LOOP_FUSED_FP4_DECODE = EnvBool(None)
+    # Use the FlashMLA block-16 FP4 kernel on SM100 when the wheel provides it.
+    SGLANG_ENABLE_GLM_LOOP_FLASHMLA_FP4_DECODE = EnvBool(False)
+    # Auto-enable compact KV staging addresses on SM100 at 64 heads per rank.
+    # Set 0 to use remapped indices, or 1 to opt in on other SM10x configurations.
+    SGLANG_ENABLE_GLM_LOOP_COMPACT_KV_DECODE = EnvBool(None)
+    SGLANG_OPT_GLM_LOOP_SINGLE_SPLIT_OUTPUT = EnvBool(True)
+    # GLM LoopLM at 64 query heads per rank (DP attention) on an fp8 KV cache: run the
+    # decode-phase sparse MLA of up to 32 rows, both banks of a later cycle in one
+    # launch and one softmax, on the tcgen05 kernel glm_loop_fp8_dual_bank_decode_h64
+    # (SM100 / SM103) instead of the Triton split-K or trtllm-gen.
+    SGLANG_ENABLE_GLM_LOOP_FUSED_H64_DECODE = EnvBool(True)
+    # GLM LoopLM decode at 16 / 8 heads per rank on the split-K sparse decode: one kernel
+    # rotates the query's and the key's RoPE parts (MRoPE), writes the query's in bf16
+    # and stores the KV row as e4m3 (glm_loop_decode_prep), instead of the Triton MRoPE
+    # and the pool's cast + scatter.
+    SGLANG_ENABLE_GLM_LOOP_DECODE_PREP = EnvBool(True)
     # Index a compact-window DFLASH draft KV pool by the hybrid-SWA target's
     # sliding-window slots (pool and HiCache host pool sized like the target's
     # SWA pool) instead of its full-attention slots. Needs draft window <= the
@@ -1189,6 +1212,15 @@ class Envs:
     # every layer whose shape, activation (SiTU, or SwiGLU with a limit) and MXFP8
     # activations they cover; anything else runs flashinfer.
     SGLANG_USE_CUDA_MXFP4_DECODE_MOE = EnvBool(False)
+    # Native MXFP8 SwiGLU on SM100 with the GLM EP8 expert shape.
+    SGLANG_ENABLE_SM100_MXFP8_DECODE_MOE = EnvBool(True)
+    # Under --moe-a2a-backend megamoe, run the CUDA-graph forwards of block-FP8 (fp8xfp8) experts with at most 32
+    # tokens per rank on the expert-parallel block-FP8 decode MoE (kernels/ops/moe/ep_fp8_block_decode_moe.py) instead
+    # of DeepGEMM MegaMoE; eager forwards (prefill) keep MegaMoE.
+    # Its core is block-scaled (MXFP8 tokens and intermediate), so the experts need power-of-two block scales, as
+    # MegaMoE's loader leaves them; every captured graph must hold at most 32 tokens per rank. It reads MegaMoE's copy
+    # of the experts: SGLANG_OPT_DEEPGEMM_MEGA_MOE_MXFP8_LAYOUT's, or the checkpoint layout under _BLOCKWISE_128.
+    SGLANG_USE_EP_FP8_BLOCK_DECODE_MOE = EnvBool(False)
     # Kimi K3.1 full-expert (TP=1/EP=1 or DWDP) MXFP4 MoE on SM100 / SM103:
     # self-contained CUDA JIT path with no FlashInfer dependency (<= 256 tokens ->
     # mxfp4_decode_moe, 257..65536 tokens -> mxfp4_prefill_moe).
@@ -1332,6 +1364,8 @@ class Envs:
     # symmetric-memory kernel), OFF elsewhere (would fall back to RCCL); override
     # explicitly to force on/off on any platform.
     SGLANG_DP_USE_REDUCE_SCATTER = EnvBool(_default_hip)
+    SGLANG_OPT_DP_COLLECTIVES = EnvBool(True)
+    SGLANG_OPT_ZERO_DP_PAD_MOE = EnvBool(True)
     # Quantize the variable-length DP-MoE gather payload (SGLANG_DP_USE_GATHERV
     # path, prefill/extend only) to fp8-e4m3 with per-token-group-128 scales:
     # halves the gathered hidden-state bytes over NCCL; the combine
@@ -1674,6 +1708,11 @@ class Envs:
     # Launch the TRT-LLM MoE grouped GEMMs with PDL only at or below this
     # token count.
     SGLANG_TRTLLM_MOE_PDL_MAX_TOKENS = EnvInt(8192)
+    SGLANG_ENABLE_TRTLLM_MOE_LOCAL_ROWS = EnvBool(True)
+    # Requantize 128x128 block-FP8 MoE experts to MXFP8 at load on SM100, so the
+    # TRT-LLM MoE runs native block-scaled GEMMs. Unset: the quantization config
+    # decides (GLM LoopLM takes it for expert-parallel experts).
+    SGLANG_OPT_TRTLLM_MOE_BLOCK_FP8_AS_MXFP8 = EnvBool(None)
     SGLANG_TRTLLM_MLA_WORKSPACE_MB = EnvInt(_k31_gb_best(256, 150))
     # Use FlashInfer's fused atomic CUTLASS/CuTe DSL MoE finalize.
     SGLANG_FLASHINFER_MOE_FUSED_FINALIZE = EnvBool(False)
@@ -1968,6 +2007,11 @@ class Envs:
     SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
     SGLANG_PPLX_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
     SGLANG_ENABLE_MOE_DEFERRED_FINALIZE = EnvBool(True)
+    # Fuse large routed MXFP8 prefill finalization with the sharded shared add.
+    SGLANG_OPT_MXFP8_PREFILL_FINALIZE = EnvBool(True)
+    SGLANG_OPT_MXFP8_DECODE_FINALIZE_RS = EnvBool(True)
+    # Use the validated SM100 large-prefill TRT-LLM tactic when the cubin offers it.
+    SGLANG_OPT_MXFP8_PREFILL_TACTIC = EnvBool(True)
     # The [M*top_k, hidden] HBM round trip pays only at small M; 0 disables.
     # GLM-5.2 (H=6144): neutral at 192 on B300 TP8, crossover 192-223 on GB300 TP4.
     SGLANG_MOE_DEFERRED_FINALIZE_MAX_TOKENS = EnvInt(192)
@@ -1982,16 +2026,25 @@ class Envs:
     # standard dispatcher, and the triton MoE runner; falls back silently
     # otherwise.
     SGLANG_OPT_MOE_QUANT_ONCE = EnvBool(False)
+    # Gather the exact routed and shared MXFP8 operands for saturated EP8 prefill.
+    SGLANG_OPT_MXFP8_DP_GATHER = EnvBool(True)
 
     # ===================================================================
     # DeepGEMM Mega MoE
     # ===================================================================
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK = EnvInt(8192)
-    # Blackwell MegaMoE uses a whole-grid software barrier. Keep a small
-    # residency margin so every cluster can launch beside other streams.
+    # MegaMoE (Hopper and Blackwell) uses a whole-grid software barrier. Keep a
+    # small residency margin so every CTA can launch beside other streams' kernels.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
+    # Block-FP8 or MXFP8 experts: rewrite them at load into the FlashInfer trtllm-gen MXFP8
+    # layout and read that copy in place (DeepGEMM `row_shuffled`).
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_MXFP8_LAYOUT = EnvBool(False)
+    # Block-FP8 experts: run MegaMoE's blockwise-128 FP8 recipe on the checkpoint's 128x128 block scales
+    # (1x128 activation scales) instead of expanding them to per-32 MX scales; needs DeepGEMM with blockwise-128.
+    # Exclusive with _MXFP8_LAYOUT.
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_BLOCKWISE_128 = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels
@@ -2540,6 +2593,7 @@ class Envs:
     # (after LiteTopK, https://arxiv.org/abs/2607.11976) instead of dense logits + top-k, on SM100. DSA
     # layers the in-repo kernel does not take (FlashIndexer's 8 heads, MXFP4 index K) use the optional HALOps wheel.
     SGLANG_OPT_USE_PREFILL_LITE_TOPK = EnvBool(False)
+    SGLANG_OPT_USE_EXACT_FUSED_INDEXER_TOPK = EnvBool(True)
     SGLANG_OPT_DSV41_TRITON_PREFILL_SELECTION = EnvBool(False)
     # Raise the per-rank prefill Indexer score tile limit to 2 GiB.
     SGLANG_OPT_DSV41_LARGE_PREFILL_SCORE_BUDGET = EnvBool(False)
@@ -3004,6 +3058,10 @@ class Envs:
     # TP4/TP8 GB300 and TP16 GB200/GB300 tuning; set 0/1 to override. See
     # srt/layers/communication/k3_sp_collective.py.
     SGLANG_K3_SP_COLLECTIVE = EnvBool(False)
+
+    # ===================================================================
+    # GLM-5
+    # ===================================================================
     # DCP MLA decode: push each peer's head partials straight into its
     # CustomAllReduceV2 push slot and combine by LSE in one kernel, in place of
     # the pack + all-to-all + combine (W_UV-before-reduce path, 128-wide heads).
@@ -3221,6 +3279,9 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
         "SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH",
     )
 } | {
+    "SGLANG_OPT_FP8_BLOCK_DECODE_MOE_SM_MARGIN": _DeprecatedEnv(
+        note="Block FP8 decode now uses the full SM grid."
+    ),
     "SGLANG_GRPC_WORKER_THREADS": _DeprecatedEnv(
         note="The Python gRPC bridge was removed; the Rust server sizes its own "
         "thread pools."

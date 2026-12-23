@@ -1329,9 +1329,14 @@ def generate_glm_grammar(
         )
     )
 
-    ebnf_lines.append(
-        f"text_block ::= ( {extra_seperator} text_without_special_tokens )?"
-    )
+    if required and functions:
+        # Forced tool_choice must enter tool_call_blocks directly; allowing
+        # text_block lets the model emit unbounded prose while EOS is masked.
+        ebnf_lines.append('text_block ::= ""')
+    else:
+        ebnf_lines.append(
+            f"text_block ::= ( {extra_seperator} text_without_special_tokens )?"
+        )
 
     if functions:
         ebnf_lines.extend(

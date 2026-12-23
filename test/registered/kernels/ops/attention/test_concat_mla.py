@@ -266,6 +266,103 @@ def test_concat_mla_absorb_q_jit_vs_aot(dim_0: int, dim_1: int) -> None:
     triton.testing.assert_close(out_jit, out_aot, atol=0, rtol=0)
 
 
+def _torch_mla_cast_fp8(q_nope, q_rope, k_nope, k_rope):
+    """The torch casts mla_cast_fp8 replaces on the trtllm MLA fp8 KV path."""
+    fp8 = torch.float8_e4m3fn
+    q = torch.cat(
+        [q_nope.to(fp8).view(torch.uint8), q_rope.to(fp8).view(torch.uint8)], -1
+    )
+    return q, k_nope.to(fp8).view(torch.uint8), k_rope.to(fp8).view(torch.uint8)
+
+
+@pytest.mark.parametrize("heads", [8, 6])
+@pytest.mark.parametrize("q_scale", [1.0, 64.0])
+def test_mla_cast_fp8_is_torch_cast_bit_for_bit(q_scale: float, heads: int) -> None:
+    """Every bf16 bit pattern (NaN, inf, the overflow torch saturates to 448,
+    denormals, signed zero) must cast to torch's fp8 byte, through the strided
+    W_UK bmm output and q_pe slice the trtllm path passes, also when the heads
+    do not fill the kernel's last head group."""
+    from sglang.kernels.ops.attention.mla_fp8_cast import (
+        mla_cast_fp8,
+        mla_cast_fp8_supported,
+    )
+
+    every_bf16 = torch.arange(-(2**15), 2**15, dtype=torch.int32, device=DEVICE)
+    every_bf16 = every_bf16.to(torch.int16).view(torch.bfloat16)
+    tokens = 16
+    # [heads, tokens, 512] viewed token-major, as torch.bmm(...).transpose(0, 1).
+    q_nope = every_bf16[: heads * tokens * A_LAST_DIM].view(heads, tokens, A_LAST_DIM)
+    q_nope = (q_nope * q_scale).transpose(0, 1)
+    q_full = torch.randn(tokens, heads, 256, device=DEVICE, dtype=DTYPE) * q_scale
+    q_rope = q_full[..., 256 - B_LAST_DIM :]
+    latent = torch.randn(tokens, A_LAST_DIM + B_LAST_DIM + 64, device=DEVICE).to(DTYPE)
+    k_nope = every_bf16[: tokens * A_LAST_DIM].view(tokens, A_LAST_DIM).flip(0)
+    k_rope = latent[:, A_LAST_DIM : A_LAST_DIM + B_LAST_DIM]
+    assert mla_cast_fp8_supported(q_nope, q_rope, k_nope, k_rope)
+
+    actual = mla_cast_fp8(q_nope, q_rope, k_nope, k_rope)
+    expected = _torch_mla_cast_fp8(q_nope, q_rope, k_nope, k_rope)
+    for got, want in zip(actual, expected):
+        assert got.dtype == torch.float8_e4m3fn and got.is_contiguous()
+        assert torch.equal(got.view(torch.uint8), want)
+
+
+@pytest.mark.parametrize(
+    ("q_tokens", "k_tokens"),
+    [(1, 1), (1, 8), (16, 128), (4096, 32768), (128, 16)],
+)
+def test_mla_cast_fp8_cp_mismatched_tokens_and_prepacked_kv(
+    q_tokens: int, k_tokens: int
+) -> None:
+    """Prefill CP passes local Q rows alongside gathered global K rows, or
+    already-FP8 packed KV slices; both must match torch's casts bit-for-bit."""
+    from sglang.kernels.ops.attention.mla_fp8_cast import (
+        mla_cast_fp8,
+        mla_cast_fp8_supported,
+        mla_pack_kv_fp8,
+        mla_pack_kv_fp8_supported,
+    )
+    from sglang.srt.layers.cp.interleave import _as_packed_kv
+
+    heads = 8
+    q_nope = torch.randn(
+        heads, q_tokens, A_LAST_DIM, device=DEVICE, dtype=DTYPE
+    ).transpose(0, 1)
+    q_rope = torch.randn(q_tokens, heads, 256, device=DEVICE, dtype=DTYPE)[
+        ..., 256 - B_LAST_DIM :
+    ]
+    kv_src = torch.randn(
+        k_tokens, A_LAST_DIM + B_LAST_DIM + 32, device=DEVICE, dtype=DTYPE
+    )
+    k_nope = kv_src[:, :A_LAST_DIM]
+    k_rope = kv_src[:, A_LAST_DIM : A_LAST_DIM + B_LAST_DIM]
+
+    assert mla_cast_fp8_supported(q_nope, q_rope, k_nope, k_rope)
+    actual = mla_cast_fp8(q_nope, q_rope, k_nope, k_rope)
+    expected = _torch_mla_cast_fp8(q_nope, q_rope, k_nope, k_rope)
+    for got, want in zip(actual, expected):
+        assert got.dtype == torch.float8_e4m3fn and got.is_contiguous()
+        assert torch.equal(got.view(torch.uint8), want)
+
+    assert mla_pack_kv_fp8_supported(k_nope, k_rope)
+    kv_fp8 = mla_pack_kv_fp8(k_nope, k_rope)
+    assert kv_fp8.is_contiguous() and kv_fp8.dtype == torch.float8_e4m3fn
+    k_nope_fp8 = kv_fp8[:, :A_LAST_DIM]
+    k_rope_fp8 = kv_fp8[:, A_LAST_DIM:]
+    assert torch.equal(k_nope_fp8.view(torch.uint8), expected[1])
+    assert torch.equal(k_rope_fp8.view(torch.uint8), expected[2])
+
+    packed_view = _as_packed_kv(k_nope_fp8, k_rope_fp8)
+    assert packed_view is not None and packed_view.data_ptr() == kv_fp8.data_ptr()
+    assert _as_packed_kv(k_nope_fp8.clone(), k_rope_fp8.clone()) is None
+
+    assert mla_cast_fp8_supported(q_nope, q_rope, k_nope_fp8, k_rope_fp8)
+    got_q, got_kn, got_kr = mla_cast_fp8(q_nope, q_rope, k_nope_fp8, k_rope_fp8)
+    assert torch.equal(got_q.view(torch.uint8), expected[0])
+    assert got_kn.data_ptr() == k_nope_fp8.data_ptr()
+    assert got_kr.data_ptr() == k_rope_fp8.data_ptr()
+
+
 @pytest.mark.parametrize("dim_0", [1, 7, 64])
 def test_concat_mla_absorb_q_jit_into_padded_heads(dim_0: int) -> None:
     """`out` as the real heads of a zero-padded head buffer (a strided view):

@@ -32,6 +32,7 @@ from sglang.srt.mem_cache.kv.layout.mla import (
     LayerMajorMLAView,
     MLASubPoolSpec,
     MLAView,
+    RawLayerMajorMLAView,
 )
 from sglang.srt.mem_cache.kv.layout.state import NGramView, ShortConvView, StateView
 from sglang.srt.mem_cache.kv.memory.arena import GB, KVArena, plan_bands
@@ -211,7 +212,10 @@ def _unit_view(
             arena=arena, spec=sub_pool.spec, part=part, page_size=plan.page_size
         )
     if isinstance(geometry, MLAGeometry) and geometry.layer_major:
-        return LayerMajorMLAView(
+        view_cls = (
+            RawLayerMajorMLAView if geometry.row_format is None else LayerMajorMLAView
+        )
+        return view_cls(
             arena=arena,
             spec=sub_pool.spec,
             geometry=geometry,
@@ -219,7 +223,7 @@ def _unit_view(
             model_layer_ids=part.layer_ids,
         )
     if isinstance(geometry, IndexKeyGeometry):
-        return IndexKeyView(
+        return IndexKeyView.in_unit(
             arena=arena,
             spec=sub_pool.spec,
             geometry=geometry,

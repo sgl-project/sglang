@@ -1721,6 +1721,82 @@ def test_streaming_harmony_context_continues_after_tool_output():
     assert context.num_output_tokens == len(call_ids) + len(final_ids)
 
 
+def test_text_only_vlm_responses_sends_prompt_ids_not_empty_text():
+    """Text-only VLM Responses requests must reuse prompt_ids instead of empty text."""
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    try:
+        tm = MockTokenizerManager()
+        tm.model_config.is_multimodal = True
+        tm.model_config.hf_config.architectures = ["Qwen2_5_VLForConditionalGeneration"]
+        tm.tokenizer.encode = Mock(
+            side_effect=lambda s, **kw: [] if s == "" else [11, 22, 33]
+        )
+        tm.tokenizer.apply_chat_template = Mock(return_value="rendered prompt")
+        tm.tokenizer.decode = Mock(return_value="decoded")
+
+        template_manager = MockTemplateManager()
+        template_manager.chat_template_name = None
+        serving = OpenAIServingResponses(tm, template_manager)
+        serving._prompt_text_round_trip_is_lossy = False
+        serving._tokenizer_auto_adds_specials = False
+        tm.tokenizer.decode.reset_mock()
+
+        request = ResponsesRequest(model="x", input="hello world")
+        _, _, engine_prompts, processed = asyncio.run(
+            serving._make_request(request, None, tm.tokenizer)
+        )
+        assert processed.prompt == ""
+        assert processed.prompt_ids == [11, 22, 33]
+        assert engine_prompts == [[11, 22, 33]]
+        tm.tokenizer.decode.assert_not_called()
+    finally:
+        reset_context()
+
+
+def test_empty_generate_prompt_rejected_before_scheduling():
+    """TokenizerManager must reject empty GenerateReqInput prompts with ValueError."""
+    from types import SimpleNamespace
+
+    from sglang.srt.managers.io_struct import GenerateReqInput
+    from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    try:
+
+        class _Tokenizer(TokenizerManager):
+            def __init__(self):
+                self.model_config = SimpleNamespace(
+                    is_encoder_decoder=False, joint_head_config=None, pointer_head=None
+                )
+                self.is_single_token_read = False
+                self.max_req_input_len = self.max_req_len = 4096
+                self.num_reserved_tokens = 0
+                self.validate_total_tokens = self.allow_auto_truncate = False
+
+        tm = _Tokenizer()
+
+        with pytest.raises(ValueError, match="empty"):
+            tm._validate_one_request(GenerateReqInput(text="", sampling_params={}), [])
+
+        # Embeddings, pending multimodal encoder inputs, and sessions remain valid.
+        tm._validate_one_request(
+            GenerateReqInput(input_embeds=[[0.1, 0.2]], sampling_params={}), []
+        )
+        tm._validate_one_request(
+            GenerateReqInput(text="", need_wait_for_mm_inputs=True, sampling_params={}),
+            [],
+            is_multimodal=True,
+        )
+        tm._validate_one_request(
+            GenerateReqInput(
+                text="", session_params={"id": "sess-1"}, sampling_params={}
+            ),
+            [],
+        )
+    finally:
+        reset_context()
+
+
 class _FakeBrowserTool(Tool):
     """Records the browser calls a response actually dispatched."""
 

@@ -292,6 +292,7 @@ def init_cp_strategy(
     cp_size: int,
     cp_strategy: str,
     cp_kv_layout: str | None = None,
+    cp_min_tokens: int = 0,
 ) -> None:
     """Bind the CP strategy for this process.
 
@@ -328,7 +329,7 @@ def init_cp_strategy(
     elif kind == ContextParallelStrategyKind.INTERLEAVE:
         from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 
-        _STRATEGY = InterleaveCPStrategy(cp_size=cp_size)
+        _STRATEGY = InterleaveCPStrategy(cp_size=cp_size, min_tokens=cp_min_tokens)
     else:
         raise ValueError(
             f"Unsupported cp_strategy kind {kind} for cp_strategy={cp_strategy!r}"
@@ -357,6 +358,7 @@ def get_cp_strategy() -> Optional[ContextParallelStrategy]:
             cp_size = parallel.attn_cp_size
             cp_strategy = parallel.cp_strategy
             cp_kv_layout = parallel.cp_kv_layout
+            cp_min_tokens = parallel.pp_stage_cp_min_tokens
         except (AssertionError, AttributeError, RuntimeError, ValueError):
             return None
         init_cp_strategy(
@@ -364,6 +366,7 @@ def get_cp_strategy() -> Optional[ContextParallelStrategy]:
             cp_size=cp_size,
             cp_strategy=cp_strategy,
             cp_kv_layout=cp_kv_layout,
+            cp_min_tokens=cp_min_tokens,
         )
     return None if _STRATEGY is False else _STRATEGY
 
