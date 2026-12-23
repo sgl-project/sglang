@@ -15,26 +15,46 @@ from sglang.srt.layers.quantization.modelslim.schemes.modelslim_w8a8_int8 import
 
 
 class NpuShardStore(ShardStore):
-    """Gather directly into each slot except for column-split down projections."""
+    """Gather MXFP8 weights directly into their slots, including TP down shards."""
 
     def _allocate_shard(self, numel: int) -> None:
         self.shard = self.slots.new_empty(numel)
+
+    def _weight_view(self, u: int, param: int, weight: torch.Tensor) -> torch.Tensor:
+        # Store column-split MXFP8 down weights physically as [K, N]. Keep
+        # logical [N, K] views for the common loader and the TP fallback.
+        if (
+            self.dtype == torch.float8_e4m3fn
+            and not self.layouts[u].specs[param].row_blocks
+        ):
+            return weight.view(weight.size(1), weight.size(0)).t()
+        return weight
+
+    def _piece(self, u: int, i: int) -> torch.Tensor:
+        param = self.layouts[u].pieces[i].param
+        return self._weight_view(u, param, super()._piece(u, i))
+
+    def param_view(self, u: int, i: int) -> torch.Tensor:
+        return self._weight_view(u, i, super().param_view(u, i))
 
     def copy_unit(self, u: int, stream: torch.Stream) -> None:
         layout = self.layouts[u]
         n = layout.group_size
         # SlotPrefetcher has made its stream current. The synchronous c10d
         # API queues a wait there for HCCL before the slot-ready event.
-        # Gather down_proj first. Its TP layout needs a transpose, for which
-        # the yet-unfilled gate_up region of this slot is twice as large.
+        # Other column-split dtypes still need the free gate_up region
+        # as scratch for down_proj, so gather down first.
         for i in reversed(range(len(layout.pieces))):
             piece = layout.pieces[i]
             src = self._piece(u, i)
             dst = self.param_view(u, piece.param)
-            # Transport the FP8 payload bit-for-bit, including the local
-            # reorder, without depending on HCCL support for float8.
+            # Transport FP8 bytes without requiring HCCL float8 support.
             if src.dtype == torch.float8_e4m3fn:
                 src, dst = src.view(torch.uint8), dst.view(torch.uint8)
+                if not layout.specs[piece.param].row_blocks:
+                    # [K / group_size, N] -> [K, N] in rank order.
+                    all_gather_single(dst.t(), src.t(), group=self.group)
+                    continue
             if layout.specs[piece.param].row_blocks:
                 # Gate and up are separate row blocks, each in rank order.
                 start = layout.first_row(piece, 0)
@@ -91,6 +111,9 @@ class _DwdpModelSlimLinearMethod(ModelSlimLinearMethod):
     def _prepare(self, layer):
         if isinstance(layer.scheme, ModelSlimMXFP8Scheme):
             super().process_weights_after_loading(layer)
+            if layer.weight.is_contiguous():
+                # Match the non-transposed B layout in MXFP8 quant_matmul.
+                layer.weight_scale_inv.data = layer.weight_scale_inv.data.contiguous()
             return
         # INT8's usual contiguous transpose and NZ cast would detach the
         # weight from the rotating slot or TP shard. Keep an ND view.
