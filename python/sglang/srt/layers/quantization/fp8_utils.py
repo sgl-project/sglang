@@ -3330,14 +3330,12 @@ def _triton_scaled_mm_deterministic(
     output_dtype: torch.dtype,
     bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Fixed K-reduction and N-tiling FP8 GEMM for batch-invariant outputs."""
+    """Use the same FP8 GEMM schedule for every batch size."""
     qinput_2d = qinput.view(-1, qinput.shape[-1])
     if not qinput_2d.is_contiguous():
         qinput_2d = qinput_2d.contiguous()
-    # Keep K reduction and N tiling fixed so prefill, decode, and cache hits
-    # agree across arbitrary batch sizes and orderings. Only the row tile varies.
-    m = qinput_2d.shape[0]
-    block_m = 16 if m <= 16 else 32 if m < 128 else 128
+    # Even changing just the row tile can switch Triton from FP16 MMA to
+    # FP8 WGMMA on Hopper, changing the result for the same input row.
     return triton_scaled_mm(
         qinput_2d,
         weight,
@@ -3345,7 +3343,7 @@ def _triton_scaled_mm_deterministic(
         weight_scale,
         output_dtype,
         bias,
-        block_size_m=block_m,
+        block_size_m=128,
         block_size_n=64,
         block_size_k=128,
         use_heuristic=False,
