@@ -423,6 +423,39 @@ class TestPromptSegments(_EncodeCase):
         ):
             self._assert_segments_match_encode(tokenizer, segments)
 
+    def test_what_another_caller_sets_on_the_tokenizer_does_not_reach_the_segments(
+        self,
+    ):
+        """A media request turns padding on for the tokenizer while a text request
+        is about to encode: its segments came back padded to the longest one, and
+        the cache kept the padded ids for the requests after it."""
+        segments = ["<|user|>", "hi", "<|assistant|>", "hello world, this is a test"]
+        reference = _tokenizer().encode("".join(segments))
+        encode = ppe._SegmentEncoder._encode
+        settings = {
+            "padding": lambda backend: backend.enable_padding(),
+            "truncation": lambda backend: backend.enable_truncation(2),
+        }
+        for name, set_on in settings.items():
+            with self.subTest(name):
+                tokenizer = _tokenizer()
+
+                def encode_after_the_other_caller(encoder, texts):
+                    set_on(tokenizer._tokenizer)
+                    return encode(encoder, texts)
+
+                with unittest.mock.patch.object(
+                    ppe._SegmentEncoder, "_encode", encode_after_the_other_caller
+                ):
+                    ids = ppe.encode_prompt_segments(tokenizer, segments, {})
+                self.assertEqual(ids, reference)
+                # The next plain call clears the setting; this one reads the cache.
+                tokenizer._tokenizer.no_padding()
+                tokenizer._tokenizer.no_truncation()
+                self.assertEqual(
+                    ppe.encode_prompt_segments(tokenizer, segments, {}), reference
+                )
+
     def _assert_falls_back(self, tokenizer, segments, encode_kwargs):
         with (
             unittest.mock.patch.object(

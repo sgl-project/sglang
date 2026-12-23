@@ -30,7 +30,9 @@ segments with their special tokens on their own. Those are the cut points, so
 the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
-SGLANG_PROMPT_SEGMENT_CACHE_MAX_TOKENS bounds that cache.
+SGLANG_PROMPT_SEGMENT_CACHE_MAX_TOKENS bounds that cache. The segments are
+encoded on a copy of the backend with padding and truncation off, so what
+another thread sets on the tokenizer's own backend does not reach a batch.
 
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
@@ -322,13 +324,13 @@ def _cuts_at(token, added_tokens):
 
 class _SegmentEncoder:
     def __init__(self, plan):
-        (
-            self.backend,
-            self.specials_added,
-            self.pattern,
-            self.npattern,
-            self.intra,
-        ) = plan
+        backend, self.specials_added, self.pattern, self.npattern, self.intra = plan
+        # A copy of its own: other threads configure the tokenizer's backend (a media
+        # processor turns padding on), also between a check of it and the encode.
+        self.backend = type(backend).from_str(backend.to_str())
+        self.backend.no_padding()
+        self.backend.no_truncation()
+        self.backend.encode_special_tokens = False
         added = self.backend.get_added_tokens_decoder()
         self.added_tokens = [t.content for t in added.values() if t.content]
         self.raw_ids = {
@@ -438,12 +440,8 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
         set(encode_kwargs) - {"add_special_tokens"}
     ):
         encoder = _segment_encoder_for(tokenizer)
-    if (
-        encoder is None
-        or (encode_kwargs.get("add_special_tokens", True) and encoder.specials_added)
-        or encoder.backend.truncation is not None
-        or encoder.backend.padding is not None
-        or encoder.backend.encode_special_tokens
+    if encoder is None or (
+        encode_kwargs.get("add_special_tokens", True) and encoder.specials_added
     ):
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
     return encoder.encode(segments)
