@@ -2028,6 +2028,9 @@ class Envs:
     # materializing the full-vocab log-softmax. Escape hatch only; the two
     # paths are mathematically identical.
     SGLANG_ENABLE_FAST_INPUT_LOGPROBS = EnvBool(True)
+    # Route CUDA top-p / min-p renormalization and fused softmax+renorm paths
+    # through the zero-float-atomic split-vocab 2-stage histogram Triton kernel.
+    SGLANG_ENABLE_SPLIT_VOCAB_TOP_P = EnvBool(False)
 
     # ===================================================================
     # Deterministic inference and all-reduce

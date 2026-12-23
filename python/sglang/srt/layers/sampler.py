@@ -40,6 +40,9 @@ from sglang.srt.utils.device import (
 
 if is_cuda():
     from sglang.srt.layers.sampling_renorm import (
+        should_use_split_vocab_top_p,
+        softmax_top_p_min_p_renorm,
+        softmax_top_p_min_p_sample,
         top_k_renorm_prob,
         top_p_renorm_prob,
     )
@@ -260,6 +263,79 @@ class Sampler(nn.Module):
                 )
                 if return_logprob and not SGLANG_RETURN_ORIGINAL_LOGPROB:
                     logprobs = logprobs_via_logsoftmax_kernel
+            elif (
+                is_cuda()
+                and not self.enable_deterministic
+                and not simple_sampling_case
+                and not return_logprob
+                and sampling_info.facts.need_min_p
+                and not sampling_info.facts.need_top_k
+                and sampling_info.sampling_seeds is None
+                and get_exec().kernel.sampling_backend == "flashinfer"
+                and should_use_split_vocab_top_p(
+                    logits,
+                    has_min_p=True,
+                    from_logits=True,
+                    has_top_p=sampling_info.facts.need_top_p,
+                    for_sample=not return_sampling_mask,
+                    sampling_info=sampling_info,
+                )
+            ):
+                top_p_arg = (
+                    sampling_info.top_ps if sampling_info.facts.need_top_p else None
+                )
+                if not return_sampling_mask:
+                    # Zero [B, V] renorm/random-tensor materialization: fuse
+                    # softmax + top-p + min-p + Gumbel-max sampling end-to-end.
+                    batch_next_token_ids = softmax_top_p_min_p_sample(
+                        logits,
+                        temperatures=sampling_info.temperatures,
+                        top_p=top_p_arg,
+                        min_p=sampling_info.min_ps,
+                    )
+                else:
+                    filtered_probs = softmax_top_p_min_p_renorm(
+                        logits,
+                        temperatures=sampling_info.temperatures,
+                        top_p=top_p_arg,
+                        min_p=sampling_info.min_ps,
+                        out=logits if logits.dtype == torch.float32 else None,
+                    )
+                    if (
+                        envs.SGLANG_OPT_USE_GUMBEL_SAMPLE.get()
+                        or filtered_probs.shape[-1] == 0
+                    ):
+                        sample_probs = filtered_probs
+                    else:
+                        # Avoid torch.multinomial throwing on all-zero rows (e.g.
+                        # all -inf logits) while keeping filtered_probs exact for
+                        # SamplingMaskOutput invalid-row handling.
+                        empty_rows = filtered_probs.sum(dim=-1) <= 0
+                        sample_probs = filtered_probs.clone()
+                        sample_probs[:, 0] = torch.where(
+                            empty_rows, 1.0, sample_probs[:, 0]
+                        )
+                    batch_next_token_ids = sampling_from_probs_torch(
+                        sample_probs,
+                        sampling_seeds=None,
+                        positions=positions,
+                    )
+                    capture_probs = _select_sampling_mask_rows(
+                        filtered_probs, sampling_mask_batch_indices
+                    )
+                    capture_tokens = _select_sampling_mask_rows(
+                        batch_next_token_ids, sampling_mask_batch_indices
+                    )
+                    selected_weight = torch.gather(
+                        capture_probs, 1, capture_tokens.long().view(-1, 1)
+                    ).squeeze(1)
+                    sampling_mask_capture = _SamplingMaskCapture(
+                        weights=capture_probs,
+                        token_ids=None,
+                        selected_weight=selected_weight,
+                        batch_rows=sampling_mask_batch_indices,
+                    )
+                    del filtered_probs
             else:
                 # Standard path: do softmax and sample from probs.
                 need_log_softmax = (

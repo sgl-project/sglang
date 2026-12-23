@@ -23,6 +23,8 @@ from sglang.srt.layers.sampler import top_p_normalize_probs_torch
 from sglang.srt.layers.sampling_renorm import (
     min_p_renorm_prob,
     request_top_p_renorm,
+    should_use_split_vocab_top_p,
+    softmax_top_p_min_p_renorm,
     top_k_renorm_prob,
     top_p_renorm_prob,
 )
@@ -1366,12 +1368,13 @@ def build_speculative_verify_target_probs(
     device = next_token_logits.device
     need_top_k = sampling_info.facts.need_top_k
     need_top_p = sampling_info.facts.need_top_p
-    expanded_temperature = torch.repeat_interleave(
-        sampling_info.temperatures, draft_token_num, dim=0
-    )
+    expanded_temperature = None
     sparse_topk_applied = False
 
     if use_sparse_topk and need_top_k:
+        expanded_temperature = torch.repeat_interleave(
+            sampling_info.temperatures, draft_token_num, dim=0
+        )
         repeated_top_ks = torch.repeat_interleave(
             sampling_info.top_ks, draft_token_num, dim=0
         ).to(dtype=torch.int64)
@@ -1427,21 +1430,54 @@ def build_speculative_verify_target_probs(
             target_probs.scatter_(1, topk_indices, topk_probs)
             sparse_topk_applied = True
 
+    need_min_p = sampling_info.facts.need_min_p
+    min_p_applied = False
     if not sparse_topk_applied:
-        target_probs = _verify_softmax(next_token_logits, expanded_temperature)
-        if need_top_p:
-            target_probs = request_top_p_renorm(
-                target_probs,
-                torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0),
-                sampling_info,
-                _dflash_top_p_renorm_prob,
+        if (need_top_p or need_min_p) and should_use_split_vocab_top_p(
+            next_token_logits,
+            has_min_p=need_min_p,
+            from_logits=True,
+            has_top_p=need_top_p,
+            sampling_info=sampling_info,
+        ):
+            target_probs = softmax_top_p_min_p_renorm(
+                next_token_logits,
+                temperatures=sampling_info.temperatures,
+                top_p=sampling_info.top_ps if need_top_p else None,
+                min_p=sampling_info.min_ps if need_min_p else None,
+                rows_per_request=draft_token_num,
             )
-        if need_top_k:
-            target_probs = _dflash_top_k_renorm_prob(
-                target_probs,
-                torch.repeat_interleave(sampling_info.top_ks, draft_token_num, dim=0),
-            )
-    if sampling_info.facts.need_min_p:
+            if need_top_k:
+                target_probs = _dflash_top_k_renorm_prob(
+                    target_probs,
+                    torch.repeat_interleave(
+                        sampling_info.top_ks, draft_token_num, dim=0
+                    ),
+                )
+            min_p_applied = need_min_p
+        else:
+            if expanded_temperature is None:
+                expanded_temperature = torch.repeat_interleave(
+                    sampling_info.temperatures, draft_token_num, dim=0
+                )
+            target_probs = _verify_softmax(next_token_logits, expanded_temperature)
+            if need_top_p:
+                target_probs = request_top_p_renorm(
+                    target_probs,
+                    torch.repeat_interleave(
+                        sampling_info.top_ps, draft_token_num, dim=0
+                    ),
+                    sampling_info,
+                    _dflash_top_p_renorm_prob,
+                )
+            if need_top_k:
+                target_probs = _dflash_top_k_renorm_prob(
+                    target_probs,
+                    torch.repeat_interleave(
+                        sampling_info.top_ks, draft_token_num, dim=0
+                    ),
+                )
+    if need_min_p and not min_p_applied:
         target_probs = min_p_renorm_prob(
             target_probs,
             torch.repeat_interleave(sampling_info.min_ps, draft_token_num, dim=0),

@@ -928,6 +928,7 @@ class ModelRunner:
             )
         prepare_moe_topk(model=self.model, model_config=self.model_config)
         self.maybe_warmup_bf16_gemms()
+        self.maybe_warmup_split_vocab_top_p()
 
         self.maybe_init_dwdp()
 
@@ -1709,6 +1710,17 @@ class ModelRunner:
         from sglang.srt.layers.quantization.unquant import warmup_bf16_gemms
 
         warmup_bf16_gemms(self.model, max_m)
+
+    def maybe_warmup_split_vocab_top_p(self):
+        """Pre-compile split-vocab top-p/min-p Triton kernels during engine init."""
+        if not envs.SGLANG_ENABLE_SPLIT_VOCAB_TOP_P.get() or self.device != "cuda":
+            return
+        from sglang.srt.layers.sampling_renorm import warmup_split_vocab_top_p
+
+        warmup_split_vocab_top_p(
+            device=torch.device("cuda", self.gpu_id),
+            vocab_size=self.model_config.vocab_size,
+        )
 
     def load_model(self):
         tic_total = time.perf_counter()

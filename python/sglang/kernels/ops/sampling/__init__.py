@@ -206,4 +206,11 @@ for _op in (
     )
 for _op in ("sampling.gather_logit_bias", "sampling.add_logit_bias"):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_OR_HIP, module="logit_bias")
+for _op in (
+    "sampling.top_p_min_p_renorm_probs",
+    "sampling.softmax_top_p_min_p_renorm",
+    "sampling.top_p_min_p_sample_from_probs",
+    "sampling.softmax_top_p_min_p_sample",
+):
+    register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="split_vocab_top_p")
 del _op
