@@ -433,6 +433,11 @@ def _validate_dwdp(server_args: Any, *, flag: str, size: int) -> int:
             f"{flag} does not support --enable-two-batch-overlap: rotating layer "
             "slots cannot overlap across interleaved micro-batches."
         )
+    if getattr(cfg, "enable_pd_role_switch", False):
+        raise ValueError(
+            f"{flag} does not support --enable-pd-role-switch: dense DWDP is "
+            "prefill-only and cannot switch roles to decode."
+        )
     if (
         getattr(cfg, "cpu_offload_gb", 0) > 0
         or getattr(cfg, "offload_group_size", 0) > 0

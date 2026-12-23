@@ -35,6 +35,12 @@ _ONLINE_UPDATE_ERROR = (
     "--shared-experts-dwdp-size to allow online updates."
 )
 
+_WEIGHT_EXPORT_ERROR = (
+    "Weight export is not supported with dense DWDP: layers share rotating "
+    "slot views while persistent weights live in per-rank shards. Restart "
+    "without --dense-dwdp-size or --shared-experts-dwdp-size to export weights."
+)
+
 
 class ShardStore:
     def __init__(

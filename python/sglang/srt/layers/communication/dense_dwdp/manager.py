@@ -23,6 +23,7 @@ from sglang.srt.layers.communication.dense_dwdp.layout import (
 from sglang.srt.layers.communication.dense_dwdp.prefetch import SlotPrefetcher
 from sglang.srt.layers.communication.dense_dwdp.store import (
     _ONLINE_UPDATE_ERROR,
+    _WEIGHT_EXPORT_ERROR,
     ShardStore,
 )
 from sglang.srt.layers.linear import LinearBase, MergedColumnParallelLinear
@@ -151,10 +152,11 @@ def _materialize_deferred_weight(proj, device: torch.device) -> None:
 
 
 def _mark_online_update_unsupported(module) -> None:
-    """Declare that online weight updates (normal and direct) are unsupported."""
+    """Declare that online weight updates and weight export are unsupported."""
     if module is not None:
         module._derived_weight_cache_error = _ONLINE_UPDATE_ERROR
         module._direct_weight_update_error = _ONLINE_UPDATE_ERROR
+        module._weight_export_error = _WEIGHT_EXPORT_ERROR
 
 
 def _is_supported_quant_method(proj) -> bool:
@@ -524,24 +526,19 @@ class DwdpWeights:
         *,
         owner,
         entries: Sequence[Tuple[str, object, int]],
-        layout: Optional[UnitLayout] = None,
-        slot_numel: Optional[int] = None,
+        layout: UnitLayout,
+        slot_numel: int,
     ) -> None:
         """Bind validated ``(kind, proj, row_blocks)`` entries into one layer unit."""
         if not entries:
             return
 
         u = self._unit_index[layer_idx]
-        if layout is None:
-            layout = UnitLayout(
-                [(tuple(p.weight.shape), blocks) for _, p, blocks in entries],
-                self._group_size,
-            )
         first_w = entries[0][1].weight
         if self._store is None:
             self._store = ShardStore(
                 unit_layers=self.layers,
-                slot_numel=layout.slot_numel if slot_numel is None else slot_numel,
+                slot_numel=slot_numel,
                 num_slots=NUM_SLOTS,
                 dtype=first_w.dtype,
                 device=self._device,

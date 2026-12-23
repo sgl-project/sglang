@@ -23,6 +23,7 @@ from sglang.srt.layers.communication.dense_dwdp.manager import (
 from sglang.srt.layers.communication.dense_dwdp.prefetch import SlotPrefetcher
 from sglang.srt.layers.communication.dense_dwdp.store import (
     _ONLINE_UPDATE_ERROR,
+    _WEIGHT_EXPORT_ERROR,
     ShardStore,
 )
 from sglang.srt.layers.linear import LinearBase, MergedColumnParallelLinear
@@ -1156,6 +1157,18 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
             ):
                 _validate_dwdp(object(), flag=flag, size=4)
 
+    def test_validate_dwdp_rejects_pd_role_switch_upfront(self):
+        for flag, arch, model_type in (
+            ("--dense-dwdp-size", "DeepseekV3ForCausalLM", "deepseek_v3"),
+            ("--shared-experts-dwdp-size", "KimiK3ForConditionalGeneration", "kimi_k3"),
+        ):
+            hf_cfg = types.SimpleNamespace(architectures=[arch], model_type=model_type)
+            with (
+                _validate_dwdp_env(hf_cfg, attn_dp_size=4, enable_pd_role_switch=True),
+                self.assertRaisesRegex(ValueError, "--enable-pd-role-switch"),
+            ):
+                _validate_dwdp(object(), flag=flag, size=4)
+
     def test_deferral_restricted_to_supported_methods_and_preserves_defaults(self):
         # Unquantized (None) without bias can defer; bias=True cannot.
         self.assertTrue(DenseDwdp.can_defer(None, ("layers.0.self_attn.o_proj",)))
@@ -1295,6 +1308,9 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         )
 
     def test_online_weight_updates_and_reloads_rejected_before_mutation(self):
+        from sglang.srt.model_executor.model_runner_components.weight_exporter import (
+            WeightExporter,
+        )
         from sglang.srt.model_executor.model_runner_components.weight_updater import (
             WeightUpdater,
             _model_load_weights_direct,
@@ -1324,9 +1340,29 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
                 dwdp.finish_load()
             self.assertTrue(dwdp.load_complete)
 
-        # Even if owner clears its own _derived_weight_cache_error (as Kimi-K3's
-        # _merge_front_weights does), the bound projection retains the guard.
+        # Even if owner clears its own guards (as Kimi-K3's _merge_front_weights
+        # does), the bound projection retains both update and export guards.
         model.owner._derived_weight_cache_error = None
+        model.owner._weight_export_error = None
+
+        exporter = WeightExporter(
+            tp_rank=0,
+            tp_size=1,
+            gpu_id=0,
+            get_model_path=lambda: "/tmp/unused",
+            get_model=lambda: model,
+        )
+        self.assertEqual(
+            exporter._weight_export_unsupported_reason(), _WEIGHT_EXPORT_ERROR
+        )
+        with self.assertRaisesRegex(RuntimeError, "Weight export"):
+            exporter._check_weight_export_supported()
+        self.assertEqual(
+            exporter.init_weights_send_group_for_remote_instance(
+                "127.0.0.1", "29500", 0, 1, "g"
+            ),
+            (False, _WEIGHT_EXPORT_ERROR),
+        )
 
         sibling_before = model.sibling.weight.detach().clone()
         slot_before = store.slots.detach().clone()
