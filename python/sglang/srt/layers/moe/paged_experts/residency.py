@@ -141,6 +141,10 @@ class DecayedLFUPolicy:
     the relative priority order matches the true decayed frequency exactly. Every distinct expert
     used in a step adds 1 to its decayed count; a missing expert evicts the lowest-priority slot
     unused in this wave (lowest slot index on ties) and enters with frequency 1.
+    Initial residents start at ``step=0`` with priority ``0.0`` and ``place(..., advance_step=True)``
+    advances the clock before scoring (so the first access runs at ``step=1`` and ranks above an
+    untouched initial resident; note that ``aeilot/expert-aware-batching``'s offline fastsim scores
+    the first access at ``step=0``).
 
     CPU/GPU precision contract:
     Both ``DecayedLFUPolicy`` (CPU) and ``paged_experts_decide_kernel`` (GPU) store and update
