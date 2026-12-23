@@ -257,6 +257,7 @@ from sglang.srt.model_executor.runner import (
     PrefillCudaGraphRunner,
     get_batch_sizes_to_capture,
 )
+from sglang.srt.model_executor.runner_utils.pp_proxy import unpack_mm_input_embeds
 from sglang.srt.model_executor.weight_checker import WeightChecker
 from sglang.srt.models.unlimited_ocr_v2_support.greedy_graph import UocrGreedyGraph
 from sglang.srt.observability.profile_utils import build_step_span_name
@@ -2505,6 +2506,9 @@ class ModelRunner:
         err = getattr(getattr(self, "model", None), "_weights_invalid_error", None)
         if isinstance(err, str):
             raise RuntimeError(err)
+        if (unpacked := unpack_mm_input_embeds(pp_proxy_tensors)) is not None:
+            pp_proxy_tensors, forward_batch.mm_input_embeds = unpacked
+
         # The model's hooks must see this model's values.
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
