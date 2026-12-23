@@ -10,6 +10,7 @@ from unittest.mock import patch
 import torch
 from sgl_kernel import merge_state_v2
 
+from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.hardware_backend.xpu.graph_runner.xpu_full_graph_backend import (
     FullXPUGraphBackend,
@@ -584,6 +585,9 @@ class TestXPUGraphMetadata(CustomTestCase):
         backend.topk = 1
         # __init__ always sets use_mla; this fixture bypasses __init__.
         backend.use_mla = False
+        backend.is_draft_runner = False
+        backend.skip_prefill = False
+        backend.speculative_num_draft_tokens = None
 
         backend.req_to_token = torch.zeros((4, max_context_len), dtype=torch.int32)
         backend.init_cuda_graph_state(max_bs=2, max_num_tokens=2)
@@ -2108,6 +2112,27 @@ class TestXPUGraphMetadata(CustomTestCase):
             return backend.decode_cuda_graph_metadata[2]
 
         return run
+
+    @unittest.skipUnless(torch.xpu.is_available(), "Intel XPU not available")
+    def test_verify_mask_layout_follows_topk(self):
+        """topk > 1 cascade verify extracts the tree mask in FULL_MASK layout, so only a
+        chain (topk 1) may declare the compact unread mask."""
+        for topk, expect_mask in ((1, True), (2, False)):
+            with self.subTest(topk=topk):
+                backend = _constructed_backend(
+                    self,
+                    device="xpu",
+                    speculative_algorithm="EAGLE",
+                    speculative_eagle_topk=topk,
+                    speculative_num_draft_tokens=4,
+                )
+                backend.init_cuda_graph_state(max_bs=2, max_num_tokens=8)
+                mask = backend.verify_mask
+                if expect_mask:
+                    self.assertEqual(mask.mode, TreeMaskMode.QLEN_ONLY)
+                    self.assertFalse(mask.is_read)
+                else:
+                    self.assertIsNone(mask)
 
     @unittest.skipUnless(torch.xpu.is_available(), "Intel XPU not available")
     def test_graph_replay_without_host_lens_bounds_the_key_span(self):

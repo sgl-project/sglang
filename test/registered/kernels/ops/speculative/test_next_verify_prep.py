@@ -1,16 +1,29 @@
 import pytest
 import torch
 
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cuda_ci,
+    register_xpu_ci,
+)
 
 register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=25, stage="base-a-jit-kernel-unit", runner_config="amd")
+register_xpu_ci(est_time=45, suite="extra-test-1-gpu-xpu")
 
 from sglang.kernels.ops.speculative.eagle import (
     prepare_draft_extend_inputs,
     prepare_draft_extend_lengths,
     prepare_verify_commit_outputs,
 )
+from sglang.srt.utils import get_device
+
+DEVICE = get_device()
+_DEVICE_MODULE = torch.get_device_module(DEVICE)
+
+
+def _new_graph():
+    return torch.xpu.XPUGraph() if DEVICE == "xpu" else _new_graph()
 
 
 @pytest.mark.parametrize("bs", [0, 1, 3, 128, 256])
@@ -18,20 +31,20 @@ from sglang.kernels.ops.speculative.eagle import (
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_prepare_integer_outputs(bs, width, dtype):
     depth = min(width, 4)
-    accepted = torch.ones(bs * 2, device="cuda", dtype=dtype)[::2]
-    seq = torch.arange(bs * 2, device="cuda", dtype=dtype)[::2] + 8192
-    predict = torch.arange(bs * width * 2, device="cuda", dtype=dtype)[::2]
-    storage = torch.zeros((bs, depth * 2), device="cuda", dtype=torch.int64)
+    accepted = torch.ones(bs * 2, device=DEVICE, dtype=dtype)[::2]
+    seq = torch.arange(bs * 2, device=DEVICE, dtype=dtype)[::2] + 8192
+    predict = torch.arange(bs * width * 2, device=DEVICE, dtype=dtype)[::2]
+    storage = torch.zeros((bs, depth * 2), device=DEVICE, dtype=torch.int64)
     indices = storage[:, ::2]
     if bs:
         indices.copy_(
-            torch.randperm(bs * width, device="cuda").reshape(bs, width)[:, :depth]
+            torch.randperm(bs * width, device=DEVICE).reshape(bs, width)[:, :depth]
         )
         indices[0, -1] = -1
     prepare_verify_commit_outputs(predict, indices, accepted, seq)
     prepare_draft_extend_inputs(accepted, predict, width)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    graph = _new_graph()
+    with _DEVICE_MODULE.graph(graph):
         outputs = prepare_verify_commit_outputs(predict, indices, accepted, seq)
         draft = prepare_draft_extend_inputs(accepted, predict, width)
     for replay in range(depth + 1):
@@ -40,13 +53,13 @@ def test_prepare_integer_outputs(bs, width, dtype):
         predict.add_(17)
         graph.replay()
         expected_bonus = predict[indices][
-            torch.arange(bs, device="cuda"), accepted.long() - 1
+            torch.arange(bs, device=DEVICE), accepted.long() - 1
         ].int()
         references = (
             seq + accepted,
             expected_bonus,
             accepted - 1,
-            torch.arange(bs, device="cuda") * width + accepted - 1,
+            torch.arange(bs, device=DEVICE) * width + accepted - 1,
             predict.long(),
         )
         for actual, expected in zip(outputs + draft, references):
@@ -57,17 +70,17 @@ def test_prepare_integer_outputs(bs, width, dtype):
 @pytest.mark.parametrize("front", [0, 3])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_draft_extend_lengths(bs, front, dtype):
-    seq = torch.arange(bs * 2, device="cuda", dtype=dtype)[::2]
+    seq = torch.arange(bs * 2, device=DEVICE, dtype=dtype)[::2]
     outputs = prepare_draft_extend_lengths(seq, 4, front)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    graph = _new_graph()
+    with _DEVICE_MODULE.graph(graph):
         outputs = prepare_draft_extend_lengths(seq, 4, front)
     for delta in [0, 1, 8192]:
         seq.add_(delta)
         graph.replay()
         expected = (
             (seq - front).clamp(min=0).int(),
-            torch.full((bs,), 4 + front, dtype=torch.int32, device="cuda"),
+            torch.full((bs,), 4 + front, dtype=torch.int32, device=DEVICE),
             seq + 4,
         )
         for a, b in zip(outputs, expected):
@@ -81,21 +94,21 @@ def test_spec_mrope_positions_graph(dtype, mixed):
 
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
-    positions = torch.arange(24, device="cuda", dtype=dtype)[::2]
+    positions = torch.arange(24, device=DEVICE, dtype=dtype)[::2]
     mm_inputs = [None, None, None]
     if mixed:
         mm_inputs[1] = SimpleNamespace(mrope_position_delta=torch.tensor([[7]]))
     batch = SimpleNamespace(
         multimodal_inputs=mm_inputs, spec_info=SimpleNamespace(positions=positions)
     )
-    runner = SimpleNamespace(device="cuda")
+    runner = SimpleNamespace(device=DEVICE)
     output = SimpleNamespace(
-        seq_lens=torch.ones(3, device="cuda"), ragged_verify_layout=None
+        seq_lens=torch.ones(3, device=DEVICE), ragged_verify_layout=None
     )
     ForwardBatch.compute_spec_mrope_positions(output, runner, batch)
-    graph = torch.cuda.CUDAGraph()
+    graph = _new_graph()
     if not mixed:
-        with torch.cuda.graph(graph):
+        with _DEVICE_MODULE.graph(graph):
             ForwardBatch.compute_spec_mrope_positions(output, runner, batch)
     for delta in [0, 17]:
         positions.add_(delta)
@@ -103,7 +116,7 @@ def test_spec_mrope_positions_graph(dtype, mixed):
             ForwardBatch.compute_spec_mrope_positions(output, runner, batch)
         else:
             graph.replay()
-        offsets = torch.tensor([0, 7 if mixed else 0, 0], device="cuda").view(3, 1)
+        offsets = torch.tensor([0, 7 if mixed else 0, 0], device=DEVICE).view(3, 1)
         expected = (positions.view(3, 4) + offsets).flatten().unsqueeze(0).repeat(3, 1)
         torch.testing.assert_close(output.mrope_positions, expected, rtol=0, atol=0)
 
@@ -115,10 +128,10 @@ def test_draft_extend_layout_graph(bs, width, mrope):
     from sglang.kernels.ops.attention.position import compute_position_triton
     from sglang.kernels.ops.speculative.eagle import prepare_draft_extend_layout
 
-    seq = torch.arange(bs * 2, device="cuda", dtype=torch.int64)[::2]
+    seq = torch.arange(bs * 2, device=DEVICE, dtype=torch.int64)[::2]
     prepare_draft_extend_layout(seq, width, mrope)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    graph = _new_graph()
+    with _DEVICE_MODULE.graph(graph):
         prefix, lengths, post, info = prepare_draft_extend_layout(seq, width, mrope)
     for value in [0, 1, 131000]:
         seq.fill_(value)
@@ -152,26 +165,26 @@ def test_chain_tree_graph(bs, depth, preallocated):
     from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
     from sglang.srt.speculative.eagle_utils import build_tree_kernel_efficient
 
-    bonus = torch.arange(bs * 2, device="cuda", dtype=torch.int32)[::2]
-    draft = torch.arange(bs * depth * 4, device="cuda", dtype=torch.int64).reshape(
+    bonus = torch.arange(bs * 2, device=DEVICE, dtype=torch.int32)[::2]
+    draft = torch.arange(bs * depth * 4, device=DEVICE, dtype=torch.int64).reshape(
         bs * 2, depth * 2
     )[::2, ::2]
-    seq = torch.arange(bs * 2, device="cuda", dtype=torch.int64)[::2]
+    seq = torch.arange(bs * 2, device=DEVICE, dtype=torch.int64)[::2]
     parents = (
-        torch.arange(-1, depth - 1, device="cuda").repeat(bs, 1)
+        torch.arange(-1, depth - 1, device=DEVICE).repeat(bs, 1)
         if depth > 1
-        else torch.empty((bs, 0), device="cuda", dtype=torch.int64)
+        else torch.empty((bs, 0), device=DEVICE, dtype=torch.int64)
     )
-    selected = torch.arange(depth, device="cuda").repeat(bs, 1)
+    selected = torch.arange(depth, device=DEVICE).repeat(bs, 1)
     width = depth + 1
     buf = (
-        torch.empty((bs * width * width + 19,), dtype=torch.bool, device="cuda")
+        torch.empty((bs * width * width + 19,), dtype=torch.bool, device=DEVICE)
         if preallocated
         else None
     )
     build_chain_tree(bonus, draft, seq, buf)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    graph = _new_graph()
+    with _DEVICE_MODULE.graph(graph):
         actual = build_chain_tree(bonus, draft, seq, buf)
     for length in [0, 8192, 131000]:
         seq.fill_(length)
@@ -206,13 +219,13 @@ def test_chain_tree_graph(bs, depth, preallocated):
 def test_chain_tree_prepared_outputs_graph(bs, depth, mrope):
     from sglang.kernels.ops.speculative.eagle import build_chain_tree
 
-    table = torch.arange((bs + 3) * 128, dtype=torch.int32, device="cuda").reshape(
+    table = torch.arange((bs + 3) * 128, dtype=torch.int32, device=DEVICE).reshape(
         bs + 3, 128
     )[:, ::2]
-    requests = torch.arange(bs * 2, device="cuda")[::2] % (bs + 3)
-    seq = torch.arange(bs * 2, device="cuda")[::2] % 48
-    bonus = torch.arange(bs, device="cuda")
-    draft = torch.arange(bs * depth, device="cuda").reshape(bs, depth)
+    requests = torch.arange(bs * 2, device=DEVICE)[::2] % (bs + 3)
+    seq = torch.arange(bs * 2, device=DEVICE)[::2] % 48
+    bonus = torch.arange(bs, device=DEVICE)
+    draft = torch.arange(bs * depth, device=DEVICE).reshape(bs, depth)
 
     def run():
         return build_chain_tree(
@@ -225,15 +238,15 @@ def test_chain_tree_prepared_outputs_graph(bs, depth, mrope):
         )
 
     run()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    graph = _new_graph()
+    with _DEVICE_MODULE.graph(graph):
         out = run()
     for i in range(3):
         requests.add_(1).remainder_(bs + 3)
         seq.add_(1).remainder_(48)
         table.add_(13)
         graph.replay()
-        positions = seq[:, None] + torch.arange(depth + 1, device="cuda")
+        positions = seq[:, None] + torch.arange(depth + 1, device=DEVICE)
         expected = table[requests[:, None], positions].flatten().long()
         torch.testing.assert_close(out[6], expected, rtol=0, atol=0)
         torch.testing.assert_close(out[1], positions.flatten(), rtol=0, atol=0)
@@ -253,14 +266,14 @@ def test_draft_cache_positions_graph(bs, steps, mrope):
         assign_draft_cache_locs_contiguous_func,
     )
 
-    table = torch.arange((bs + 3) * 64, dtype=torch.int32, device="cuda").reshape(
+    table = torch.arange((bs + 3) * 64, dtype=torch.int32, device=DEVICE).reshape(
         bs + 3, 64
     )
-    requests = torch.arange(bs, device="cuda")
-    seq = torch.arange(bs, device="cuda", dtype=torch.int64) % 48
-    cache = torch.empty((bs * steps,), device="cuda", dtype=torch.int64)
+    requests = torch.arange(bs, device=DEVICE)
+    seq = torch.arange(bs, device=DEVICE, dtype=torch.int64) % 48
+    cache = torch.empty((bs * steps,), device=DEVICE, dtype=torch.int64)
     positions = torch.empty_like(seq)
-    rope = torch.empty((3, bs), device="cuda", dtype=torch.int64) if mrope else None
+    rope = torch.empty((3, bs), device=DEVICE, dtype=torch.int64) if mrope else None
 
     def run():
         assign_draft_cache_locs_contiguous_func(
@@ -268,8 +281,8 @@ def test_draft_cache_positions_graph(bs, steps, mrope):
         )
 
     run()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    graph = _new_graph()
+    with _DEVICE_MODULE.graph(graph):
         run()
     for i in range(3):
         requests.add_(1).remainder_(bs + 3)
@@ -279,7 +292,7 @@ def test_draft_cache_positions_graph(bs, steps, mrope):
         expected = (
             table[
                 requests[:, None],
-                seq[:, None].long() + torch.arange(steps, device="cuda"),
+                seq[:, None].long() + torch.arange(steps, device=DEVICE),
             ]
             .flatten()
             .long()
@@ -296,17 +309,17 @@ def test_draft_cache_positions_graph(bs, steps, mrope):
 @pytest.mark.parametrize("width", [1, 4, 7])
 @pytest.mark.parametrize("interval", [0, 16, 512])
 def test_combined_verify_commit_metadata(bs, width, interval):
-    seq = torch.arange(bs * 2, device="cuda", dtype=torch.int64)[::2] + 509
-    accepted = torch.ones(bs * 2, device="cuda", dtype=torch.int32)[::2]
-    predict = torch.arange(bs * width * 2, device="cuda", dtype=torch.int32)[::2]
-    accept = torch.arange(bs * width, device="cuda", dtype=torch.int64).reshape(
+    seq = torch.arange(bs * 2, device=DEVICE, dtype=torch.int64)[::2] + 509
+    accepted = torch.ones(bs * 2, device=DEVICE, dtype=torch.int32)[::2]
+    predict = torch.arange(bs * width * 2, device=DEVICE, dtype=torch.int32)[::2]
+    accept = torch.arange(bs * width, device=DEVICE, dtype=torch.int64).reshape(
         bs, width
     )
     outputs = prepare_verify_commit_outputs(
         predict, accept, accepted, seq, width, interval
     )
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    graph = _new_graph()
+    with _DEVICE_MODULE.graph(graph):
         outputs = prepare_verify_commit_outputs(
             predict, accept, accepted, seq, width, interval
         )
@@ -316,7 +329,7 @@ def test_combined_verify_commit_metadata(bs, width, interval):
         predict.add_(13)
         graph.replay()
         new_seq, bonus, (last, tracking), draft = outputs
-        rows = torch.arange(bs, device="cuda")
+        rows = torch.arange(bs, device=DEVICE)
         torch.testing.assert_close(new_seq, seq + accepted, rtol=0, atol=0)
         torch.testing.assert_close(
             bonus, predict[accept[rows, n - 1]].int(), rtol=0, atol=0
@@ -356,19 +369,19 @@ def test_dflash_commit_block_graph(block_size, bs, accept):
     )
     from sglang.srt.speculative.dflash_utils import block_accept_tokens
 
-    gen = torch.Generator(device="cuda").manual_seed(bs * 31 + block_size)
+    gen = torch.Generator(device=DEVICE).manual_seed(bs * 31 + block_size)
 
     def draw(*shape):
-        return torch.randint(0, 1 << 40, shape, device="cuda", generator=gen)
+        return torch.randint(0, 1 << 40, shape, device=DEVICE, generator=gen)
 
     candidates = draw(bs, block_size)
     prefix_lens = draw(bs)
     # A strided int32 view, as a sampler's accept column can be.
-    num_correct_drafts = torch.zeros((bs, 2), device="cuda", dtype=torch.int32)[:, 0]
+    num_correct_drafts = torch.zeros((bs, 2), device=DEVICE, dtype=torch.int32)[:, 0]
     bonus_tokens = draw(bs)
-    out_tokens = torch.full((bs, block_size), -7, device="cuda", dtype=torch.int64)
-    num_accept_tokens = torch.full((bs,), -7, device="cuda", dtype=torch.int32)
-    new_seq_lens = torch.full((bs,), -7, device="cuda", dtype=torch.int64)
+    out_tokens = torch.full((bs, block_size), -7, device=DEVICE, dtype=torch.int64)
+    num_accept_tokens = torch.full((bs,), -7, device=DEVICE, dtype=torch.int32)
+    new_seq_lens = torch.full((bs,), -7, device=DEVICE, dtype=torch.int64)
 
     def launch():
         dflash_commit_block(
@@ -385,15 +398,15 @@ def test_dflash_commit_block_graph(block_size, bs, accept):
         )
 
     launch()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    graph = _new_graph()
+    with _DEVICE_MODULE.graph(graph):
         accept_indices = launch()
     for _ in range(3):
         candidates.copy_(draw(bs, block_size))
         prefix_lens.copy_(draw(bs))
         if accept == "greedy":
             # Each target token matches the next draft with probability 3/4.
-            hit = torch.rand((bs, block_size), device="cuda", generator=gen) < 0.75
+            hit = torch.rand((bs, block_size), device=DEVICE, generator=gen) < 0.75
             target = torch.where(hit, candidates.roll(-1, dims=1), draw(bs, block_size))
             correct, bonus = compute_dflash_correct_drafts_and_bonus(
                 candidates=candidates, target_predict=target
@@ -401,10 +414,10 @@ def test_dflash_commit_block_graph(block_size, bs, accept):
         else:
             correct = {
                 "sampled": torch.randint(
-                    0, block_size, (bs,), device="cuda", generator=gen
+                    0, block_size, (bs,), device=DEVICE, generator=gen
                 ),
-                "reject_all": torch.zeros((bs,), device="cuda"),
-                "accept_all": torch.full((bs,), block_size - 1, device="cuda"),
+                "reject_all": torch.zeros((bs,), device=DEVICE),
+                "accept_all": torch.full((bs,), block_size - 1, device=DEVICE),
             }[accept]
             bonus = draw(bs)
         num_correct_drafts.copy_(correct)
@@ -446,25 +459,25 @@ def test_dynamic_batch_reuses_kernel(operation, monkeypatch):
     }
     kernel = kernels[operation]
     monkeypatch.setattr(kernel, "device_caches", defaultdict(kernel.create_binder))
-    cache = kernel.device_caches[torch.cuda.current_device()][0]
+    cache = kernel.device_caches[_DEVICE_MODULE.current_device()][0]
     width = 4
     max_bs = 257
-    requests = torch.arange(max_bs, device="cuda")
-    seq = torch.full((max_bs,), 17, device="cuda", dtype=torch.int64)
-    accepted = torch.full((max_bs,), 3, device="cuda", dtype=torch.int32)
-    predict = torch.arange(max_bs * width + 3, device="cuda", dtype=torch.int32)
-    indices = torch.arange(max_bs * width, device="cuda").reshape(max_bs, width)
-    draft = torch.arange(max_bs * (width - 1), device="cuda").reshape(max_bs, width - 1)
-    table = torch.arange(max_bs * 64, device="cuda", dtype=torch.int32).reshape(
+    requests = torch.arange(max_bs, device=DEVICE)
+    seq = torch.full((max_bs,), 17, device=DEVICE, dtype=torch.int64)
+    accepted = torch.full((max_bs,), 3, device=DEVICE, dtype=torch.int32)
+    predict = torch.arange(max_bs * width + 3, device=DEVICE, dtype=torch.int32)
+    indices = torch.arange(max_bs * width, device=DEVICE).reshape(max_bs, width)
+    draft = torch.arange(max_bs * (width - 1), device=DEVICE).reshape(max_bs, width - 1)
+    table = torch.arange(max_bs * 64, device=DEVICE, dtype=torch.int32).reshape(
         max_bs, 64
     )
     sizes = [1, 2, 15, 16, 17, 31, 32, 33, 127, 128, 129, 257, 257]
     for i, bs in enumerate(sizes):
         token_count = bs * width + (3 if i == len(sizes) - 1 else 0)
         if operation == "cache":
-            locations = torch.empty((bs * 3,), device="cuda", dtype=torch.int64)
+            locations = torch.empty((bs * 3,), device=DEVICE, dtype=torch.int64)
             positions = torch.empty_like(seq[:bs])
-            mrope = torch.empty((3, bs), device="cuda", dtype=torch.int64)
+            mrope = torch.empty((3, bs), device=DEVICE, dtype=torch.int64)
             cache_locs.assign_draft_cache_locs_contiguous_func(
                 requests[:bs],
                 table,
@@ -509,7 +522,7 @@ def test_dynamic_batch_reuses_kernel(operation, monkeypatch):
                 req_to_token=table,
                 with_mrope=True,
             )
-        torch.cuda.synchronize()
+        _DEVICE_MODULE.synchronize()
         assert len(cache) == 1, (operation, bs, token_count, len(cache))
 
 

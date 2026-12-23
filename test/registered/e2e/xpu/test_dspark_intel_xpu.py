@@ -28,7 +28,7 @@ from sglang.test.kits.spec_server_kits import SpecLogprobKit
 from sglang.test.test_utils import CustomTestCase
 
 register_xpu_ci(
-    est_time=3900,
+    est_time=3000,
     suite="nightly-kernel-main-test-2-gpu-xpu",
     nightly=True,
 )

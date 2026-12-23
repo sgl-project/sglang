@@ -18,6 +18,7 @@ from sglang.srt.layers.attention.local_attention import (
     LocalAttentionMetadata,
     make_local_attention_virtual_batches,
 )
+from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.attention.xpu_tree_verify import (
     TREE_EXPAND_MAX_DRAFT_TOKENS,
     TREE_MLA_SCRATCH_PAGE,
@@ -424,6 +425,8 @@ class XPUAttentionBackend(AttentionBackend):
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
         self._decode_layer_shapes = _decode_layer_shapes(model_runner)
         self.skip_prefill = skip_prefill
+        self.is_draft_runner = model_runner.is_draft_worker
+        self._verify_mask: Optional[VerifyMask] = None
         self.is_hybrid_swa = model_runner.is_hybrid_swa
         self._full_cg_prefill_context_len: Optional[int] = None
         self.use_sliding_window_kv_pool = (
@@ -2386,6 +2389,23 @@ class XPUAttentionBackend(AttentionBackend):
         self._ensure_mla_decode_workspace(max(max_bs, self.req_to_token.shape[0]))
         # TARGET_VERIFY / DRAFT_EXTEND_V2 graphs run flash_mla_prefill but call only this hook.
         self._ensure_mla_prefill_workspace(max(max_bs, self.req_to_token.shape[0]))
+
+        # topk<=1 verify is causal and never extracts the mask; topk > 1 keeps the
+        # FULL_MASK layout the cascade metadata reads.
+        if self.topk <= 1:
+            self._verify_mask = maybe_create_verify_mask(
+                is_draft_runner=self.is_draft_runner,
+                skip_prefill=self.skip_prefill,
+                max_bs=max_bs,
+                max_kv_len=self.max_kv_len,
+                num_draft_tokens=self.speculative_num_draft_tokens,
+                device=self.device,
+                is_read=False,
+            )
+
+    @property
+    def verify_mask(self) -> Optional[VerifyMask]:
+        return self._verify_mask
 
     def _init_full_cg_tree_verify_expand_metadata(
         self,

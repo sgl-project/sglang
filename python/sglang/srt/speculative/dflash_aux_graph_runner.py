@@ -25,7 +25,7 @@ AuxAppendFn = Callable[
 
 
 class DFlashAuxGraphRunner:
-    """CUDA graphs of the DFLASH decode draft-KV append, one per decode batch bucket."""
+    """Device graphs of the DFLASH decode draft-KV append, one per decode batch bucket."""
 
     def __init__(
         self,
@@ -46,7 +46,7 @@ class DFlashAuxGraphRunner:
         self.block_size = int(block_size)
         self.hidden_width = int(hidden_width)
         self.hidden_dtype = hidden_dtype
-        self.device = device
+        self.device = torch.device(device)
         self._append = append_fn
         self._batched_small_copy = batched_small_copy
         rows = self.max_bs * self.block_size
@@ -78,21 +78,29 @@ class DFlashAuxGraphRunner:
         )
 
     def capture(self) -> None:
+        device_module = torch.get_device_module(self.device)
+        graph_cls = (
+            torch.xpu.XPUGraph if self.device.type == "xpu" else torch.cuda.CUDAGraph
+        )
         # A private pool: the graphs may replay on a side stream beside other graphs.
-        self._pool = torch.cuda.graph_pool_handle()
+        self._pool = device_module.graph_pool_handle()
         # Largest first, so smaller buckets reuse the pool's blocks.
         # Warm-up on a fresh stream after the target decode capture
         # removes PDL overlap from target decode graph replays.
-        stream = get_or_create_global_graph_capture_stream()
-        current = torch.cuda.current_stream(self.device)
+        stream = (
+            get_or_create_global_graph_capture_stream()
+            if self.device.type == "cuda"
+            else device_module.Stream(device=self.device)
+        )
+        current = device_module.current_stream(self.device)
         for bs in reversed(self.capture_bs):
             stream.wait_stream(current)
             # Warm up outside capture: the zero commit lengths commit no rows.
-            with torch.cuda.stream(stream):
+            with device_module.stream(stream):
                 self._run(bs)
             current.wait_stream(stream)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self._pool, stream=stream):
+            graph = graph_cls()
+            with device_module.graph(graph, pool=self._pool, stream=stream):
                 self._run(bs)
             current.wait_stream(stream)
             self.graphs[bs] = graph

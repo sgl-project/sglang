@@ -13,7 +13,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.kv_canary.runner.future_tensor import DelayedDeviceHostHandler
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
-from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.device import is_device_stream_capturing, is_pin_memory_available
 
 logger = logging.getLogger(__name__)
 
@@ -262,9 +262,11 @@ class BlockAcceptEstimateRecorder:
 
         self._retained_h2d: List[torch.Tensor] = []
         self._delayed: Optional[DelayedDeviceHostHandler] = None
-        if self._device.type == "cuda":
+        if self._device.type in ("cuda", "xpu"):
             self._delayed = DelayedDeviceHostHandler(
-                d2h_stream=torch.cuda.Stream(device=self._device)
+                d2h_stream=torch.get_device_module(self._device).Stream(
+                    device=self._device
+                )
             )
 
         logger.info(
@@ -295,11 +297,7 @@ class BlockAcceptEstimateRecorder:
         prefix_lens: torch.Tensor,
         layout: Optional[RaggedVerifyLayout],
     ) -> None:
-        if (
-            self._delayed is not None
-            and torch.cuda.is_available()
-            and torch.cuda.is_current_stream_capturing()
-        ):
+        if self._delayed is not None and is_device_stream_capturing(self._device):
             return
 
         skip_reason = self._skip_reason(

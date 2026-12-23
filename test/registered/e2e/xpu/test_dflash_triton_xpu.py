@@ -11,7 +11,7 @@ from sglang.srt.utils.device import is_xpu
 # Put the `test/` root on sys.path so `registered.<...>` resolves regardless of
 # cwd: CI runs each file as `python3 <full_path>` (only the file's own dir is on
 # the path), and pytest inserts only the file's dir too. `test/` is three levels
-# up from this file's dir (test/registered/xpu/e2e/<this>).
+# up from this file's dir (test/registered/e2e/xpu/<this>).
 _TEST_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 if _TEST_ROOT not in sys.path:
     sys.path.insert(0, _TEST_ROOT)
@@ -31,7 +31,7 @@ from registered.spec.dflash.test_dflash import (
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_xpu_ci(est_time=4300, suite="nightly-kernel-main-test-1-gpu-xpu", nightly=True)
+register_xpu_ci(est_time=3200, suite="nightly-kernel-main-test-1-gpu-xpu", nightly=True)
 
 # Appended after the base launch_args by setUpClass: the trailing
 # --mem-fraction-static overrides the base 0.7, and --device selects the Intel
