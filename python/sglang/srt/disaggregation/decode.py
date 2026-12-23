@@ -3017,7 +3017,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             + num_device_transfer_reqs
             + len(self.scheduler.waiting_queue)
             + (
+                # After a MIXED or EXTEND step the decoding rows sit in
+                # last_batch until the next merge; they still hold slots.
                 len(self.scheduler.disagg_decode_prebuilt_queue)
+                + _num_local_prefill_reqs_joining(
+                    last_batch=self.scheduler.last_batch,
+                    chunked_req=self.scheduler.chunked_req,
+                )
                 if self.local_prefill
                 else 0
             )
@@ -4661,8 +4667,12 @@ class SchedulerDisaggregationDecodeMixin:
             return None
 
         if self.enable_priority_scheduling:
+            # Transferred requests' prefix metadata belongs to prealloc and
+            # retraction; sort by priority without matching.
             prebuilt_reqs.reorder(
-                self.schedule_planner.calc_priority(prebuilt_reqs, running_batch.reqs)
+                self.schedule_planner.calc_priority(
+                    prebuilt_reqs, running_batch.reqs, match_prefix=False
+                )
             )
 
         host_restore = get_disagg().disaggregation_decode_host_receive_threshold < 1

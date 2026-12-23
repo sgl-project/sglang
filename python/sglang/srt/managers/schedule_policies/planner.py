@@ -212,6 +212,13 @@ class SchedulePlanner:
         self._forced_skip = ForcedChunkSkip(
             envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
         )
+        self._match_prefix = True
+
+    def _runs_prefill(self) -> bool:
+        """Whether this ranking pass may prefix-match its requests: the server
+        runs prefills and the caller did not hand over transferred requests
+        whose prefix metadata prealloc owns."""
+        return self._match_prefix and runs_prefill_of(get_disagg())
 
     def calc_priority(
         self,
@@ -219,8 +226,17 @@ class SchedulePlanner:
         running_reqs: Optional[List[Req]] = None,
         processed_tokens: int = 0,
         bootstrap_queue: Iterable[Req] = (),
+        *,
+        match_prefix: bool = True,
     ) -> List[Req]:
-        """The waiting requests in the order the policy admits them."""
+        """The waiting requests in the order the policy admits them.
+
+        With match_prefix False, the requests are ordered without touching
+        their prefix metadata: a transferred PD request's prefix_len and
+        last_node belong to prealloc and retraction, and matching would
+        overwrite them even on a server that prefills locally.
+        """
+        self._match_prefix = match_prefix
         waiting_queue = list(waiting)
         if (
             self._bounded is not None
@@ -243,7 +259,7 @@ class SchedulePlanner:
         if (
             self._priority_fcfs.priority_sign is not None
             and not isinstance(ranker.match_plan, NoMatch)
-            and not runs_prefill_of(get_disagg())
+            and not self._runs_prefill()
         ):
             # Decode preallocation and retraction own the prefix metadata. A
             # decode server with local prefill ranks its waiting prompts itself.
@@ -298,7 +314,7 @@ class SchedulePlanner:
         # NOTE: a decode server's prefix_len and last_node come from prealloc or
         # retraction; matching here would overwrite them. With local prefill the
         # waiting queue holds prompts this server prefills, so matching is wanted.
-        if not runs_prefill_of(get_disagg()):
+        if not self._runs_prefill():
             return waiting_queue
         head = waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]
         tail = waiting_queue[WAITING_QUEUE_PREFIX_MATCH_MAX:]
@@ -314,9 +330,7 @@ class SchedulePlanner:
         """Whether waiting requests the ranking does not match get a prefix match
         anyway: cheap on a fast-match cache, and never on a decode server
         without local prefill, which does not prefill."""
-        return self.tree_cache.supports_fast_match_prefix() and runs_prefill_of(
-            get_disagg()
-        )
+        return self.tree_cache.supports_fast_match_prefix() and self._runs_prefill()
 
     def _prepare_unranked_tail(
         self, tail: List[Req], bootstrap_queue: Iterable[Req]
@@ -366,7 +380,7 @@ class SchedulePlanner:
         if (
             not (waiting_queue or (bootstrap_queue and bootstrap_max > 0))
             or not envs.SGLANG_ENABLE_WAITING_PREFIX_REFRESH.get()
-            or not runs_prefill_of(get_disagg())
+            or not self._runs_prefill()
             or get_memory().radix_eviction_policy.lower()
             not in ("lru", "joint_lru", "state_cost")
             or self.tree_cache.supports_fast_match_prefix()

@@ -416,6 +416,52 @@ class TestDecodeLocalPrefillScheduler(CustomTestCase):
                 self.assertEqual(calls, want)
 
 
+class TestPrebuiltPrioritySortSkipsMatching(CustomTestCase):
+    """Transferred requests' prefix metadata belongs to prealloc; the priority
+    sort of the prebuilt queue must never prefix-match them, even though a
+    local-prefill decode server matches its own waiting prompts."""
+
+    def setUp(self):
+        super().setUp()
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                disaggregation_mode="decode",
+                disaggregation_decode_enable_local_prefill=True,
+                chunked_prefill_size=1024,
+            ),
+            role="test",
+        )
+
+    def test_match_prefix_false_sorts_without_touching_prefixes(self):
+        from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+        from sglang.srt.mem_cache.radix_cache import RadixCache
+
+        cache = RadixCache.create_simulated()
+        cache.match_prefix = MagicMock(wraps=cache.match_prefix)
+        planner = SchedulePlanner(
+            policy="lpm",
+            tree_cache=cache,
+            enable_hierarchical_cache=False,
+            enable_priority_scheduling=True,
+            schedule_low_priority_values_first=False,
+        )
+        reqs = [_req(f"t{i}", False) for i in range(3)]
+        for i, req in enumerate(reqs):
+            req.priority = i
+
+        order = planner.calc_priority(list(reqs), match_prefix=False)
+
+        self.assertEqual(sorted(r.rid for r in order), sorted(r.rid for r in reqs))
+        cache.match_prefix.assert_not_called()
+
+        # The same planner matches its own waiting prompts when allowed to.
+        planner.calc_priority(list(reqs))
+        cache.match_prefix.assert_called()
+
+
 class TestDecodeLocalPrefillMemory(CustomTestCase):
     def setUp(self):
         super().setUp()
@@ -475,6 +521,21 @@ class TestDecodeLocalPrefillMemory(CustomTestCase):
             chunked_req=None,
         )
         return queue
+
+    def test_prealloc_counts_rows_parked_in_last_batch(self):
+        """After a MIXED step the decoding rows wait in last_batch until the
+        next merge; dropping their decode reservations would let transfers
+        over-admit and force avoidable retractions."""
+        queue = self._prealloc_queue(local_prefill=True)
+        queue.scheduler.last_batch = SimpleNamespace(
+            reqs=[_req("p", True), _req("d0", False), _req("d1", False)],
+            forward_mode=ForwardMode.MIXED,
+        )
+        queue.scheduler.chunked_req = None
+        # 1 transferred prebuilt request + 3 rows parked in the MIXED batch.
+        self.assertEqual(queue._active_req_count(), 4)
+        queue.scheduler.last_batch = None
+        self.assertEqual(queue._active_req_count(), 1)
 
     def test_prealloc_budget_reserves_remaining_local_chunks(self):
         """Transferred requests admitted while a local prefill is mid-chunk must
