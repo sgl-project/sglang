@@ -36,8 +36,10 @@ from sglang.srt.mem_cache.page_interleave import (
     PageShardSpec,
 )
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
+from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
+_is_npu = is_npu()
 
 # State layer IDs are serialized as uint32 by the disaggregation protocols.
 # Reserve the value below PLE's request-wide sentinel for QSA's request-wide
@@ -280,6 +282,11 @@ class QSACompressedBlockSharding:
         return owner_mask, safe_local_blocks
 
 
+def qsa_pending_ring_size(compress_ratio: int, max_rows_per_request: int = 1) -> int:
+    span = int(compress_ratio) + max(int(max_rows_per_request), 1) - 1
+    return 1 << (span - 1).bit_length()
+
+
 class QSATokenToKVPool(HybridLinearKVPool):
     """Hybrid KV pool with the minimal BF16 state required by simple QSA."""
 
@@ -347,6 +354,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
         quant_method=None,
         post_capture_active: bool = False,
         qsa_indexer_dtype: torch.dtype = torch.bfloat16,
+        qsa_max_rows_per_request: int = 1,
     ):
         if page_size <= 1 or page_size % qsa_compress_ratio != 0:
             raise ValueError(
@@ -437,15 +445,19 @@ class QSATokenToKVPool(HybridLinearKVPool):
         self.qsa_raw_kv_sharding = None
         self.qsa_owner_group = None
         # Pre-compression index-K state is a per-request ring, not a per-token cache:
-        # only the pending group's ``ratio`` members must survive a forward,
-        # addressed as ``req_pool_idx * ratio + position % ratio``.
-        # Request slot 0 is never allocated, so rows [0, ratio) are the inert dump.
+        # only the members of groups still to be compressed must survive a
+        # forward, addressed as ``req_pool_idx * ring + position % ring``
+        # (qsa_pending_ring_size). Request slot 0 is never allocated, so rows
+        # [0, ring) are the inert dump.
         if num_request_slots <= 0:
             raise ValueError(
                 f"QSA pending ring needs request slots, got {num_request_slots}"
             )
         self.qsa_num_request_slots = int(num_request_slots)
-        ring_slots = self.qsa_num_request_slots * self.qsa_compress_ratio
+        self.qsa_ring_size = qsa_pending_ring_size(
+            self.qsa_compress_ratio, qsa_max_rows_per_request
+        )
+        ring_slots = self.qsa_num_request_slots * self.qsa_ring_size
         self.qsa_compressed_sharding = None
         if cache_sharding_runtime.enabled:
             self.qsa_owner_group = cache_sharding_runtime.group
@@ -584,7 +596,12 @@ class QSATokenToKVPool(HybridLinearKVPool):
             raise ValueError(
                 f"QSA RoPE positions must be [tokens] or [3, tokens], got {positions.shape}"
             )
-        self.qsa_rope_position_buffer[loc.long()] = positions.transpose(0, 1)
+        positions_t = positions.transpose(0, 1)
+        if _is_npu:
+            # On 950DT, IndexPut can crash on non-contiguous positions
+            # when the last prefill chunk contains only one token.
+            positions_t = positions_t.contiguous()
+        self.qsa_rope_position_buffer[loc.long()] = positions_t
 
     def get_qsa_rope_position_buffer(self, loc: torch.Tensor) -> torch.Tensor:
         return self.qsa_rope_position_buffer[loc.long()]
@@ -626,7 +643,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
         tensors = [*self.qsa_key_state_buffer_pool, self.qsa_rope_position_buffer]
         return self._get_paged_state_buf_infos(
             tensors,
-            self.qsa_compress_ratio,
+            self.qsa_ring_size,
         )
 
     def get_qsa_pending_state_layer_ids(self):

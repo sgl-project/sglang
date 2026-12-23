@@ -1,4 +1,4 @@
-"""GPU builders for QSA CUDA-graph replay metadata.
+"""Device kernels for QSA graph replay metadata.
 
 Compressed addressing is pure arithmetic over the page-aligned full-KV cache:
 a group's compressed slot is any of its raw slots floor-divided by the compress ratio,
@@ -85,6 +85,7 @@ def _qsa_graph_row_metadata_kernel(
     req_to_token_row_stride,
     max_pages,
     RATIO: tl.constexpr,
+    RING: tl.constexpr,
     FULL_PAGE: tl.constexpr,  # full-KV tokens per page
     COMPRESSED_PAGE: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
@@ -137,11 +138,11 @@ def _qsa_graph_row_metadata_kernel(
         tl.store(write_owner_ptr + row, write_owner)
 
         tl.store(logical_positions_ptr + row, current)
-        tl.store(state_slots_ptr + row, req * RATIO + (current % RATIO).to(tl.int64))
+        tl.store(state_slots_ptr + row, req * RING + (current % RING).to(tl.int64))
         ring_base = row.to(tl.int64) * RATIO
         for k in tl.static_range(RATIO):
             member = tl.maximum(current - (RATIO - 1 - k), 0)
-            slot = req * RATIO + (member % RATIO).to(tl.int64)
+            slot = req * RING + (member % RING).to(tl.int64)
             tl.store(ring_locs_ptr + ring_base + k, slot.to(tl.int32))
 
     # Page-table entries are the request's FULL-KV page ids, read from the
@@ -153,7 +154,9 @@ def _qsa_graph_row_metadata_kernel(
     visible_pages = tl.cdiv(compressed, COMPRESSED_PAGE)
     if WORLD_SIZE == 1:
         idx = tl.program_id(1) * PAGE_BLOCK + offs
-        valid = idx < tl.minimum(visible_pages, tl.minimum(max_pages, row_width_pages))
+        # Grouped target verification shares the full request page table
+        # across its rows; per-row compressed lengths enforce visibility.
+        valid = idx < tl.minimum(max_pages, row_width_pages)
         loc = tl.load(
             req_to_token_ptr + token_row + idx * FULL_PAGE, mask=valid, other=0
         )
@@ -195,11 +198,13 @@ def _qsa_graph_row_metadata_kernel(
 
 
 def supports_graph_metadata_kernels(pool, device) -> bool:
-    """Whether the CUDA fast path can serve this pool/device pair."""
+    """Whether the device kernel can read this pool's paged layout."""
 
     from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 
-    return torch.device(device).type == "cuda" and isinstance(pool, QSATokenToKVPool)
+    return torch.device(device).type in ("cuda", "npu") and isinstance(
+        pool, QSATokenToKVPool
+    )
 
 
 def launch_graph_metadata(
@@ -262,6 +267,7 @@ def launch_graph_metadata(
         req_to_token.stride(0),
         max_pages,
         RATIO=indexer.compress_ratio,
+        RING=pool.qsa_ring_size,
         FULL_PAGE=pool.qsa_compressed_page_size * indexer.compress_ratio,
         COMPRESSED_PAGE=pool.qsa_compressed_page_size,
         WORLD_SIZE=world_size,
@@ -290,6 +296,7 @@ def _qsa_draft_graph_metadata_kernel(
     num_padding,
     MAX_PAGES: tl.constexpr,
     RATIO: tl.constexpr,
+    RING: tl.constexpr,
     FULL_PAGE: tl.constexpr,
     COMPRESSED_PAGE: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
@@ -313,6 +320,7 @@ def _qsa_draft_graph_metadata_kernel(
                 row_stride,
                 MAX_PAGES,
                 RATIO,
+                RING,
                 FULL_PAGE,
                 COMPRESSED_PAGE,
                 WORLD_SIZE,
@@ -353,6 +361,7 @@ def prepare_draft_graph_metadata(metadata, req_to_token, pool):
         req_to_token.stride(0),
         metadata[0].indexer_metadata.graph_compressed_page_table.shape[1],
         pool.qsa_compress_ratio,
+        pool.qsa_ring_size,
         pool.qsa_compressed_page_size * pool.qsa_compress_ratio,
         pool.qsa_compressed_page_size,
         (compressed_sharding.world_size if compressed_sharding is not None else 1),
@@ -367,6 +376,7 @@ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_paddin
         row_stride,
         max_pages,
         ratio,
+        ring,
         full_page,
         compressed_page,
         world_size,
@@ -386,6 +396,7 @@ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_paddin
         max(0, min(int(num_padding or 0), bs)),
         max_pages,
         ratio,
+        ring,
         full_page,
         compressed_page,
         world_size,
